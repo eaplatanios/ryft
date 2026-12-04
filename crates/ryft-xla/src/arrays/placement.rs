@@ -56,15 +56,15 @@ use sealed::PlaceableParameter;
 ///     implement [`SessionPlacementRequestParameter`]. A consumed [`Sharding`](ryft_core::Sharding) resolves against
 ///     the session's default mesh. To mix resolved placements and explicit requests in a prefix, use
 ///     [`PlacementRequest::from`].
-///   - `Donate` has `bool` leaves. A `true` leaf permits reusing the input array's buffers for the output when donation
-///     is possible.
+///   - `DonationFlags` has `bool` leaves. A `true` leaf permits reusing the input array's buffers for the output when
+///     donation is possible.
 ///   - `MayAlias` has leaves that convert into `Option<bool>`. A `false` or `Some(false)` leaf requests a copy, `true`
 ///     or `Some(true)` permits sharing, and `None` leaves the policy unspecified for that branch.
 ///
-/// Each field is optional, so `None` can omit an entire prefix. Omitting `donate` disables donation, and omitting
-/// `may_alias` leaves the policy unspecified. `Donate` and `MayAlias` both default to the single-leaf type `bool`,
-/// giving both fields type `Option<bool>` by default. An explicit aliasing tree can use `Option<bool>` leaves to set
-/// a policy for some branches and leave others unspecified.
+/// Each field is optional, so `None` can omit an entire prefix. Omitting `donation_flags` disables donation, and
+/// omitting `may_alias` leaves the policy unspecified. `DonationFlags` and `MayAlias` both default to the single-leaf
+/// type `bool`, giving both fields type `Option<bool>` by default. An explicit aliasing tree can use `Option<bool>`
+/// leaves to set a policy for some branches and leave others unspecified.
 ///
 /// # Example
 ///
@@ -73,11 +73,12 @@ use sealed::PlaceableParameter;
 /// ```rust
 /// # use ryft_xla::PlacementOptions;
 /// let options = PlacementOptions::default()
-///     .with_donate((true, false))
+///     .with_donation_flags((true, false))
 ///     .with_may_alias((None::<bool>, Some(false)));
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PlacementOptions<Target = PlacementRequest, Source = PlacementRequest, Donate = bool, MayAlias = bool> {
+pub struct PlacementOptions<Target = PlacementRequest, Source = PlacementRequest, DonationFlags = bool, MayAlias = bool>
+{
     /// Target placement tree prefix. When absent, host leaves are uploaded to the default device of the session
     /// (refer to [`Session::with_default_device`]) or, without one, to the first addressable device of its client,
     /// whether or not the session has a default mesh, without being [committed](Array::is_committed) to it, as
@@ -89,12 +90,12 @@ pub struct PlacementOptions<Target = PlacementRequest, Source = PlacementRequest
     /// source is validated for [`Array`] leaves and ignored for eager host leaves.
     source: Option<Source>,
 
-    /// Donation tree prefix. A donated [`Array`] leaf lets a compiled reshard reuse its buffers for the output. The
-    /// donation only takes effect when the leaf is the only handle of its buffers. Only concrete [`Array`] leaves
+    /// Donation flags tree prefix. A donated [`Array`] leaf lets a compiled reshard reuse its buffers for the output.
+    /// The donation only takes effect when the leaf is the only handle of its buffers. Only concrete [`Array`] leaves
     /// apply it, and host leaves and traced leaves ignore it. A leaf cannot be donated while its aliasing option is
     /// `Some(true)`, and a donated leaf ignores an aliasing option of `Some(false)`, because donation gives the leaf
     /// up, as in JAX (refer to [`Session::place`]).
-    donate: Option<Donate>,
+    donation_flags: Option<DonationFlags>,
 
     /// Aliasing tree prefix. With `false` or `Some(false)` and without donation, a resulting array shares no buffer
     /// with any other array, which copies the buffers that it would otherwise share. Concrete [`Array`] leaves apply it
@@ -105,39 +106,48 @@ pub struct PlacementOptions<Target = PlacementRequest, Source = PlacementRequest
     may_alias: Option<MayAlias>,
 }
 
-impl<Target, Source, Donate, MayAlias> PlacementOptions<Target, Source, Donate, MayAlias> {
+impl<Target, Source, DonationFlags, MayAlias> PlacementOptions<Target, Source, DonationFlags, MayAlias> {
     /// Creates a new [`PlacementOptions`].
     #[inline]
     pub fn new(
         target: Option<Target>,
         source: Option<Source>,
-        donate: Option<Donate>,
+        donation_flags: Option<DonationFlags>,
         may_alias: Option<MayAlias>,
     ) -> Self {
-        Self { target, source, donate, may_alias }
+        Self { target, source, donation_flags, may_alias }
     }
 
     /// Returns these options with the target tree prefix replaced by `target`, which can have another type than the
     /// current one. Each other option keeps its type, so `PlacementOptions::default().with_target(device)` uses the
     /// standard types for the other options without annotations.
     #[inline]
-    pub fn with_target<NewTarget>(self, target: NewTarget) -> PlacementOptions<NewTarget, Source, Donate, MayAlias> {
-        PlacementOptions::new(Some(target), self.source, self.donate, self.may_alias)
+    pub fn with_target<NewTarget>(
+        self,
+        target: NewTarget,
+    ) -> PlacementOptions<NewTarget, Source, DonationFlags, MayAlias> {
+        PlacementOptions::new(Some(target), self.source, self.donation_flags, self.may_alias)
     }
 
     /// Returns these options with the source tree prefix replaced by `source`, which can have another type than the
     /// current one. The type of each other option is kept, as in [`Self::with_target`].
     #[inline]
-    pub fn with_source<NewSource>(self, source: NewSource) -> PlacementOptions<Target, NewSource, Donate, MayAlias> {
-        PlacementOptions::new(self.target, Some(source), self.donate, self.may_alias)
+    pub fn with_source<NewSource>(
+        self,
+        source: NewSource,
+    ) -> PlacementOptions<Target, NewSource, DonationFlags, MayAlias> {
+        PlacementOptions::new(self.target, Some(source), self.donation_flags, self.may_alias)
     }
 
-    /// Returns these options with the donation tree prefix replaced by `donate`, which can have another type than the
-    /// current one. The type of each other option is kept, as in [`Self::with_target`]
-    /// (e.g., `PlacementOptions::to(device).with_donate(true)`).
+    /// Returns these options with the donation flags tree prefix replaced by `donation_flags`, which can have another
+    /// type than the current one. The type of each other option is kept, as in [`Self::with_target`]
+    /// (e.g., `PlacementOptions::to(device).with_donation_flags(true)`).
     #[inline]
-    pub fn with_donate<NewDonate>(self, donate: NewDonate) -> PlacementOptions<Target, Source, NewDonate, MayAlias> {
-        PlacementOptions::new(self.target, self.source, Some(donate), self.may_alias)
+    pub fn with_donation_flags<NewDonationFlags>(
+        self,
+        donation_flags: NewDonationFlags,
+    ) -> PlacementOptions<Target, Source, NewDonationFlags, MayAlias> {
+        PlacementOptions::new(self.target, self.source, Some(donation_flags), self.may_alias)
     }
 
     /// Returns these options with the aliasing tree prefix replaced by `may_alias`, which can have another type than
@@ -149,8 +159,8 @@ impl<Target, Source, Donate, MayAlias> PlacementOptions<Target, Source, Donate, 
     pub fn with_may_alias<NewMayAlias>(
         self,
         may_alias: NewMayAlias,
-    ) -> PlacementOptions<Target, Source, Donate, NewMayAlias> {
-        PlacementOptions::new(self.target, self.source, self.donate, Some(may_alias))
+    ) -> PlacementOptions<Target, Source, DonationFlags, NewMayAlias> {
+        PlacementOptions::new(self.target, self.source, self.donation_flags, Some(may_alias))
     }
 
     /// Returns the target placement tree prefix, if one was provided.
@@ -165,10 +175,10 @@ impl<Target, Source, Donate, MayAlias> PlacementOptions<Target, Source, Donate, 
         self.source.as_ref()
     }
 
-    /// Returns the donation tree prefix, if one was provided.
+    /// Returns the donation flags tree prefix, if one was provided.
     #[inline]
-    pub fn donate(&self) -> Option<&Donate> {
-        self.donate.as_ref()
+    pub fn donation_flags(&self) -> Option<&DonationFlags> {
+        self.donation_flags.as_ref()
     }
 
     /// Returns the aliasing tree prefix, if one was provided.
@@ -177,9 +187,9 @@ impl<Target, Source, Donate, MayAlias> PlacementOptions<Target, Source, Donate, 
         self.may_alias.as_ref()
     }
 
-    /// Returns the target, source, donation, and aliasing tree prefixes of these options.
-    fn into_parts(self) -> (Option<Target>, Option<Source>, Option<Donate>, Option<MayAlias>) {
-        (self.target, self.source, self.donate, self.may_alias)
+    /// Returns the target, source, donation flags, and aliasing tree prefixes of these options.
+    fn into_parts(self) -> (Option<Target>, Option<Source>, Option<DonationFlags>, Option<MayAlias>) {
+        (self.target, self.source, self.donation_flags, self.may_alias)
     }
 }
 
@@ -1645,13 +1655,13 @@ impl Session {
         Target: Parameterized<TargetPlacement>,
         SourcePlacement: SessionPlacementRequestParameter,
         Source: Parameterized<SourcePlacement>,
-        Donate: Parameterized<bool>,
+        DonationFlags: Parameterized<bool>,
         Aliasing: Clone + Parameter + Into<Option<bool>>,
         MayAlias: Parameterized<Aliasing>,
     >(
         &self,
         x: Input,
-        options: PlacementOptions<Target, Source, Donate, MayAlias>,
+        options: PlacementOptions<Target, Source, DonationFlags, MayAlias>,
     ) -> Result<<Input as Parameterized<P>>::To<P::Output>, Error>
     where
         <Input as Parameterized<P>>::Family: ParameterizedFamily<P::Output>,
@@ -1668,13 +1678,13 @@ impl Session {
         Target: Parameterized<TargetPlacement>,
         SourcePlacement: SessionPlacementRequestParameter,
         Source: Parameterized<SourcePlacement>,
-        Donate: Parameterized<bool>,
+        DonationFlags: Parameterized<bool>,
         Aliasing: Clone + Parameter + Into<Option<bool>>,
         MayAlias: Parameterized<Aliasing>,
     >(
         &self,
         x: Input,
-        options: PlacementOptions<Target, Source, Donate, MayAlias>,
+        options: PlacementOptions<Target, Source, DonationFlags, MayAlias>,
         comparison: Option<&ValueComparison>,
     ) -> Result<<Input as Parameterized<P>>::To<P::Output>, Error>
     where
@@ -2500,7 +2510,7 @@ mod tests {
         let options: PlacementOptions = PlacementOptions::new(Some(target.clone()), None, Some(true), Some(false));
         assert_eq!(options.target(), Some(&target));
         assert_eq!(options.source(), None);
-        assert_eq!(options.donate(), Some(&true));
+        assert_eq!(options.donation_flags(), Some(&true));
         assert_eq!(options.may_alias(), Some(&false));
         assert_eq!(options.into_parts(), (Some(target), None, Some(true), Some(false)));
 
@@ -2550,21 +2560,21 @@ mod tests {
     }
 
     #[test]
-    fn test_placement_options_with_donate() {
+    fn test_placement_options_with_donation_flags() {
         let client = cpu_client(2);
         let session = Session::builder().client(client).build().unwrap();
         let device = Device::from_pjrt(&client.addressable_devices().unwrap()[1]).unwrap();
         let array = session.place(2.5f32, PlacementOptions::default()).unwrap();
         let buffer = Arc::downgrade(array.shards()[0].buffer().unwrap());
 
-        // The donation changes its type, and a donated leaf is consumed.
-        let options = PlacementOptions::to(device).with_donate(true);
+        // The donation flags change their type, and a donated leaf is consumed.
+        let options = PlacementOptions::to(device).with_donation_flags(true);
         assert_eq!(options.clone().into_parts(), (Some(device), None, Some(true), None));
         let placed = session.place(array, options).unwrap();
         assert_eq!(placed.mesh().devices(), [device]);
         assert_eq!(shard_values(&placed), vec![vec![2.5]]);
         assert!(buffer.upgrade().is_none());
-        let options = PlacementOptions::default().with_donate((true, false));
+        let options = PlacementOptions::default().with_donation_flags((true, false));
         assert_eq!(options.into_parts(), (None, None, Some((true, false)), None));
     }
 
@@ -9069,7 +9079,7 @@ mod tests {
 
         // The primal moves to the target device, and the pullback moves the cotangent back to the source mesh. The
         // donation option does not apply to the traced leaf, so the input stays readable.
-        let options = PlacementOptions::to(devices[1]).with_donate(true).with_may_alias(Some(false));
+        let options = PlacementOptions::to(devices[1]).with_donation_flags(true).with_may_alias(Some(false));
         let (value, pullback) =
             differentiate_at(input.clone()).vjp(|x| Ok(session.place(x, options).unwrap())).unwrap();
         assert_eq!(value.mesh().devices(), [devices[1]]);
@@ -9930,7 +9940,7 @@ mod tests {
         // The path of a leaf is still reported when one of its options is invalid.
         let mut donate = vec![false; array_count];
         donate[array_count - 1] = true;
-        let options = PlacementOptions::default().with_donate(donate).with_may_alias(Some(true));
+        let options = PlacementOptions::default().with_donation_flags(donate).with_may_alias(Some(true));
         assert_eq!(
             session.place(input, options).map(|_| ()).map_err(|error| error.to_string()),
             Err("array `$[3999]` cannot be donated while `may_alias` is `Some(true)`".to_string()),
@@ -10090,7 +10100,7 @@ mod tests {
         assert_eq!(parameter_error(session.place(vec![vec![1f32]], options)), unused("$[1]"));
         let options = PlacementOptions::default().with_source(vec![vec![devices[0]], Vec::new()]);
         assert_eq!(parameter_error(session.place(vec![vec![1f32]], options)), unused("$[1]"));
-        let options = PlacementOptions::default().with_donate(vec![vec![false], Vec::new()]);
+        let options = PlacementOptions::default().with_donation_flags(vec![vec![false], Vec::new()]);
         assert_eq!(parameter_error(session.place(vec![vec![1f32]], options)), unused("$[1]"));
         let options = PlacementOptions::default().with_may_alias(vec![vec![None], Vec::new()]);
         assert_eq!(parameter_error(session.place(vec![vec![1f32]], options)), unused("$[1]"));

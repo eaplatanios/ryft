@@ -5281,7 +5281,7 @@ mod tests {
         let staged = stage::<_, ArrayType, ArrayType>(
             |x| x.sin().unwrap(),
             input_type.clone(),
-            CompilationOptions::new(mesh.clone()).with_donate(true),
+            CompilationOptions::new(mesh.clone()).with_donation_flags(true),
         )
         .unwrap()
         .into_inner();

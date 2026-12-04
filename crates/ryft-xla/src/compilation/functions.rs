@@ -3043,7 +3043,7 @@ mod tests {
         let dispatcher: CompiledFunctionDispatcher<_, (), (ArrayType, ArrayType), ArrayType> = jit(
             |(), (x, _): (CompileTracer, CompileTracer)| Ok::<_, Error>(x.clone() + x),
             &session,
-            CompilationOptions::new(mesh).with_donate((false, true)),
+            CompilationOptions::new(mesh).with_donation_flags((false, true)),
         );
         let output = dispatcher.execute((), (x, unread.clone())).unwrap();
         assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![2.0, 4.0, 6.0]);
@@ -8071,7 +8071,7 @@ mod tests {
             |x| x.clone() + x,
             vector_type.clone(),
             &session,
-            CompilationOptions::new(mesh.clone()).with_donate(true),
+            CompilationOptions::new(mesh.clone()).with_donation_flags(true),
         )
         .unwrap();
         let input = Array::from_host_buffer(
@@ -11473,7 +11473,7 @@ mod tests {
             |(x, _)| x.clone() + x,
             (input_type.clone(), input_type.clone()),
             &session,
-            CompilationOptions::new(mesh.clone()).with_donate((false, true)),
+            CompilationOptions::new(mesh.clone()).with_donation_flags((false, true)),
         )
         .unwrap();
 
@@ -11917,7 +11917,7 @@ mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let engine = Session::builder().client(client).build().unwrap();
         let input_type = replicated_vector_type(&mesh, 3);
-        let options = CompilationOptions::new(mesh.clone()).with_donate(true);
+        let options = CompilationOptions::new(mesh.clone()).with_donation_flags(true);
         let compiled: CompiledFunction<ArrayType, ArrayType> =
             compile(|x| x.sin().unwrap(), input_type.clone(), &engine, options).unwrap();
 
@@ -11956,7 +11956,7 @@ mod tests {
             |(x, y, _)| (x.clone() + x, y.reduce(&[0], ReductionKind::Sum).unwrap()),
             (vector_type.clone(), other_type, vector_type),
             &engine,
-            CompilationOptions::new(mesh).with_donate((true, true, true)),
+            CompilationOptions::new(mesh).with_donation_flags((true, true, true)),
         )
         .unwrap();
         assert_eq!(compiled.unusable_donations(), &[false, true, true]);
@@ -11975,7 +11975,7 @@ mod tests {
                 .with_output_shardings(vec![replicated]),
         ] {
             let compiled: CompiledFunction<ArrayType, ArrayType> =
-                compile(|x| x.clone() + x, input_type.clone(), &engine, options.with_donate(true)).unwrap();
+                compile(|x| x.clone() + x, input_type.clone(), &engine, options.with_donation_flags(true)).unwrap();
             assert_eq!(compiled.unusable_donations(), &[false]);
             let input = Array::from_host_buffer(
                 &engine,
@@ -11997,7 +11997,7 @@ mod tests {
         let engine = Session::builder().client(client).build().unwrap();
         let input_type = replicated_vector_type(&mesh, 2);
         // A tree of three donation flags does not match the one flat input of the function.
-        let options = CompilationOptions::new(mesh.clone()).with_donate((true, false, false));
+        let options = CompilationOptions::new(mesh.clone()).with_donation_flags((true, false, false));
         let result: Result<CompiledFunction<ArrayType, ArrayType>, Error> =
             compile(|x| x.sin().unwrap(), input_type, &engine, options);
         assert!(matches!(

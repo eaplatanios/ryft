@@ -1962,7 +1962,7 @@ mod tests {
             add_capture,
             vec![Value::Array(capture.clone())],
             Type::Array(input_type.clone()),
-            CompilationOptions::new(mesh.clone()).with_donate(true),
+            CompilationOptions::new(mesh.clone()).with_donation_flags(true),
         )
         .unwrap();
         let lowered = staged.lower(&session).unwrap();

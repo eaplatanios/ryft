@@ -327,7 +327,7 @@ impl<'o> Inkling2Trainer<'o> {
                 Ok((loss, decoder, optimizer_state))
             },
             session,
-            CompilationOptions::new(mesh.clone()).with_donate(donation),
+            CompilationOptions::new(mesh.clone()).with_donation_flags(donation),
         );
         Ok(Self {
             session,

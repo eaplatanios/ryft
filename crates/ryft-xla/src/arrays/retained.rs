@@ -1510,7 +1510,7 @@ mod tests {
             assert_eq!(array.addressable_shards().count(), usize::from(holds_buffer));
             let copy = PlacementOptions::default().with_may_alias(false);
             let copy_on_device = PlacementOptions::to(device).with_may_alias(false);
-            let donated_copy = PlacementOptions::default().with_donate(true).with_may_alias(false);
+            let donated_copy = PlacementOptions::default().with_donation_flags(true).with_may_alias(false);
 
             // Commitment is part of the identity of a retained array but not of the logical array, so the input is
             // compared with the commitment of each output.

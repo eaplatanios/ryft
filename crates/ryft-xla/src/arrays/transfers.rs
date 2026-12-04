@@ -3344,7 +3344,7 @@ impl ReshardProgram {
         let options = CompilationOptions::new(mesh)
             .with_input_shardings(vec![input])
             .with_output_shardings(vec![output])
-            .with_donate(donate);
+            .with_donation_flags(donate);
         let staged = stage(|input| input, input_type, options)?;
 
         Ok(Some(session.compile_staged_function(staged)?))

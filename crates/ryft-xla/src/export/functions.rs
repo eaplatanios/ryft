@@ -1958,7 +1958,7 @@ mod tests {
             |_, captures, input| Ok(captures[0].clone() + input),
             vec![f32_vector(&session, &mesh, &[1.0, 2.0, 3.0, 4.0])],
             ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)])),
-            CompilationOptions::new(mesh.clone()).with_donate(true),
+            CompilationOptions::new(mesh.clone()).with_donation_flags(true),
         )
         .unwrap();
         let exported = session.export_staged_function(&staged, &ExportOptions::new()).unwrap();

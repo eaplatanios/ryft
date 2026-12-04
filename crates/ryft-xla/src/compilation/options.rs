@@ -651,49 +651,42 @@ impl CompilationOptions {
     /// executor may reuse its device buffer for an output, leaving the caller's runtime value in a donated state after
     /// the call returns. The tree is flattened into [`Self::donation_flags`], and the length of the resulting vector is
     /// validated against the function's flat public input arity at lowering time. A single input leaf takes a single
-    /// `bool` (e.g., `with_donate(true)` for a closure with one argument), while nested tuple or struct inputs take the
-    /// matching nested tuple or struct of `bool`s.
+    /// `bool` (e.g., `with_donation_flags(true)` for a closure with one argument), while nested tuple or struct inputs
+    /// take the matching nested tuple or struct of `bool`s.
     #[inline]
-    pub fn with_donate<P: Parameterized<bool>>(mut self, donate: P) -> Self {
-        self.donation_flags = Some(donate.into_parameters().collect());
+    pub fn with_donation_flags<P: Parameterized<bool>>(mut self, donation_flags: P) -> Self {
+        self.donation_flags = Some(donation_flags.into_parameters().collect());
         self
     }
 
-    // TODO(eaplatanios): Review from here onwards.
-
-    /// Sets whether the executable takes every public input, including those that the function never reads.
-    ///
-    /// By default, the executable of a compiled function does not take the public inputs that the function never
-    /// reads, as `jax.jit` drops unused arguments unless `keep_unused=True`. Such an input of a static shape is
-    /// therefore neither transferred to the devices of the function nor validated beyond its type, it does not commit
-    /// the outputs, and a donation of it is ignored. Inputs of a dynamic shape and external reference states are always
-    /// kept. `with_keep_unused(true)` keeps every public input.
+    /// Sets whether the executable takes every public input, including those that the function never reads. By default,
+    /// the executable of a compiled function does not take the public inputs that the function never reads. Such an
+    /// input of a static shape is therefore neither transferred to the devices of the function nor validated beyond its
+    /// type, it does not commit the outputs, and a donation of it is ignored. Inputs of a dynamic shape and external
+    /// reference states are always kept. `with_keep_unused(true)` keeps every public input.
     #[inline]
     pub fn with_keep_unused(mut self, keep_unused: bool) -> Self {
         self.keep_unused = keep_unused;
         self
     }
 
-    /// Supplies an opaque feedback-directed optimization profile for manual profile-guided recompilation.
-    ///
-    /// The profile must have been produced for compatible StableHLO, topology, and compiler settings. XLA performs
-    /// backend-specific validation according to its debug options, and Ryft includes the exact bytes in every cache
-    /// key.
+    /// Supplies an opaque feedback-directed optimization profile for manual profile-guided recompilation. The profile
+    /// must have been produced for compatible StableHLO, topology, and compiler settings. XLA performs backend-specific
+    /// validation according to its debug options, and Ryft includes the exact bytes in every cache key.
     #[inline]
     pub fn with_feedback_directed_profile(mut self, profile: FeedbackDirectedProfile) -> Self {
         self.feedback_directed_profile = Some(profile);
         self
     }
 
-    /// Enables bucketing of the input extents of retained JIT dispatch on the host.
-    ///
-    /// Static runtime array axes become bounded dynamic axes in the staged signature, with bounds selected by
-    /// `bucketing`. The observed extent remains entirely on the host, participates in dispatch identity only through
-    /// its bucket, and is transported through the existing ABI for bounded inputs. Extents that the program derives
-    /// from data are deliberately unaffected because observing them here would require a device-to-host
-    /// synchronization and a split compilation boundary. Bucketing currently accepts only array inputs on a mesh with a
-    /// single device, because bucketed signatures are dynamic and therefore require disabling the Shardy partitioner,
-    /// which Ryft does not do implicitly for a request over multiple devices.
+    /// Enables bucketing of the input extents of retained Just-In-Time (JIT) compilation dispatch on the host. Static
+    /// runtime array axes become bounded dynamic axes in the staged signature, with bounds selected by `bucketing`. The
+    /// observed extent remains entirely on the host, participates in dispatch identity only through its bucket, and is
+    /// transported through the existing ABI for bounded inputs. Extents that the program derives from data are
+    /// deliberately unaffected because observing them here would require a device-to-host synchronization and a split
+    /// compilation boundary. Bucketing currently accepts only array inputs on a mesh with a single device, because
+    /// bucketed signatures are dynamic and therefore require disabling the Shardy partitioner, which Ryft does not
+    /// do implicitly for a request over multiple devices.
     #[inline]
     pub fn with_input_extent_bucketing(mut self, bucketing: InputExtentBucketing) -> Self {
         self.input_extent_bucketing = Some(bucketing);
@@ -708,18 +701,16 @@ impl CompilationOptions {
         self
     }
 
-    /// Supplies the PJRT [`PjrtCompilationOptions`] that this compilation starts from, in place of the PJRT template
-    /// and PJRT compilation option overrides of its session (i.e.,
-    /// [`Session::compilation_options`](crate::Session::compilation_options)). This plays the role of the
-    /// `compiler_options` argument of `jax.jit`.
-    ///
-    /// The supplied options replace the session's PJRT options as a whole and are not merged with them. Lowering still
-    /// overlays the settings that it derives for the program (i.e., the replica and partition counts, the partitioner
-    /// selection, the assignment of the program to the devices of [`Self::mesh`], and the profile of
-    /// [`Self::with_feedback_directed_profile`]). Use this function for settings of one program signature (e.g.,
-    /// argument layouts and the result layout) and for compiler settings of one function (e.g., environment option
-    /// overrides). The options are part of every cache key of the compilation, and two [`CompilationOptions`] are equal
-    /// only if their compilation options have the same canonical encoding.
+    /// Supplies the PJRT [`PjrtCompilationOptions`] that this compilation starts from,
+    /// in place of the PJRT template and PJRT compilation option overrides of its session (i.e.,
+    /// [`Session::compilation_options`](crate::Session::compilation_options)). The supplied options replace the
+    /// session's PJRT options as a whole and are not merged with them. Lowering still overlays the settings that it
+    /// derives for the program (i.e., the replica and partition counts, the partitioner selection, the assignment of
+    /// the program to the devices of [`Self::mesh`], and the profile of [`Self::with_feedback_directed_profile`]).
+    /// Use this function for settings of one program signature (e.g., argument layouts and the result layout) and for
+    /// compiler settings of one function (e.g., environment option overrides). The options are part of every cache key
+    /// of the compilation, and two [`CompilationOptions`] are equal only if their compilation options have the same
+    /// canonical encoding.
     #[inline]
     pub fn with_pjrt_compilation_options(mut self, compilation_options: PjrtCompilationOptions) -> Self {
         self.session_options = self.session_options.with_pjrt_compilation_options(compilation_options);
@@ -761,9 +752,8 @@ impl CompilationOptions {
     }
 
     /// Returns the optional override for the shardings of the inputs. An override may place an input over auto mesh
-    /// axes, which the staged input type does not record (refer to
-    /// [`ArrayType::with_sharding`](ryft_core::ArrayType::with_sharding)). The type carries the override without its
-    /// auto mesh axes, and the executable input is placed as the override requests.
+    /// axes, which the staged input type does not record. The type carries the override without its auto mesh axes,
+    /// and the executable input is placed as the override requests.
     #[inline]
     pub fn input_shardings(&self) -> Option<&[Sharding]> {
         self.input_shardings.as_deref()
@@ -789,10 +779,9 @@ impl CompilationOptions {
     }
 
     /// Returns the runtime placements of the flat public inputs of one executable specialization, which retained
-    /// dispatch derives from the concrete input arrays (refer to
-    /// [`CompilationDomain::dispatch_signature`](ryft_core::CompilationDomain::dispatch_signature)). They place the
-    /// executable input of each input without an override over the auto mesh axes that input types never record, like
-    /// JAX compiles for the shardings of committed input arrays. Entries of inputs that are not arrays are [`None`].
+    /// dispatch derives from the concrete input arrays. They place the executable input of each input without an
+    /// override over the auto mesh axes that input types never record. Entries of inputs that are not arrays are
+    /// [`None`].
     #[inline]
     pub(crate) fn input_placements(&self) -> Option<&[Option<Sharding>]> {
         self.input_placements.as_deref()
@@ -805,22 +794,21 @@ impl CompilationOptions {
         self.capture_placements.as_deref()
     }
 
-    /// Returns, for each flat public input, whether the program never reads it, so that it has no executable input
-    /// (refer to [`Self::with_unread_inputs`]). `None` states that the program reads every public input.
+    /// Returns, for each flat public input, whether the program never reads it, so that it has no executable input.
+    /// [`None`] states that the program reads every public input.
     #[inline]
     pub(crate) fn unread_inputs(&self) -> Option<&[bool]> {
         self.unread_inputs.as_deref()
     }
 
-    /// Returns the optional flat donation flags, one for each input. `None` donates nothing, and a present vector must
-    /// match the program's flat public input arity exactly, which lowering validates.
+    /// Returns the optional flat donation flags, one for each input. [`None`] donates nothing, and a present vector
+    /// must match the program's flat public input arity exactly, which lowering validates.
     #[inline]
     pub fn donation_flags(&self) -> Option<&[bool]> {
         self.donation_flags.as_deref()
     }
 
-    /// Returns whether the executable takes every public input, including those that the function never reads (refer
-    /// to [`Self::with_keep_unused`]).
+    /// Returns whether the executable takes every public input, including those that the function never reads.
     #[inline]
     pub fn keep_unused(&self) -> bool {
         self.keep_unused
@@ -891,21 +879,31 @@ impl Hash for CompilationOptions {
     }
 }
 
-/// Compilation probes shared by sessions using the same process-lifetime PJRT client.
-struct ClientCompilationProbes {
-    /// Client whose compiler is being queried.
+// TODO(eaplatanios): Review from here onwards.
+
+/// Cache of compilation probe results keyed by PJRT [`Client`] and shared across sessions.
+///
+/// PJRT does not expose direct APIs to query some compiler capabilities and resolved defaults, so Ryft discovers them
+/// lazily by compiling minimal synthetic MLIR modules (i.e., compilation probes) without executing them. Caching those
+/// outcomes per `'static` [`Client`] avoids repeating the dummy compilations across sessions that share the same
+/// client.
+struct ClientCompilationProbeCache {
+    /// PJRT [`Client`] whose compiler is being probed.
     client: &'static Client<'static>,
 
-    /// Whether the compiler accepts Shardy. A failed query leaves the slot empty for a later attempt.
+    /// Cached result of [`supports_shardy`], recording whether the compiler accepts Shardy modules. A failed probe
+    /// leaves this slot empty so a later call can retry.
     shardy: Mutex<Option<bool>>,
 
-    /// Result of the portable compilation probe, including when the plugin cannot provide defaults.
+    /// Cached result of [`probe_debug_options`], storing the client's effective [`DebugOptions`] or `None` when the
+    /// plugin cannot compile the portable probe or does not expose an optimized HLO module with configuration.
     defaults: OnceLock<Option<DebugOptions>>,
 }
 
-impl ClientCompilationProbes {
+impl ClientCompilationProbeCache {
+    /// Returns the shared cache entry for `client`, creating one on first lookup.
     fn for_client(client: &'static Client<'static>) -> Arc<Self> {
-        static CLIENTS: Mutex<Vec<Arc<ClientCompilationProbes>>> = Mutex::new(Vec::new());
+        static CLIENTS: Mutex<Vec<Arc<ClientCompilationProbeCache>>> = Mutex::new(Vec::new());
         let mut clients = CLIENTS.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = clients.iter().find(|entry| std::ptr::eq(entry.client, client)) {
             return Arc::clone(entry);
@@ -919,7 +917,7 @@ impl ClientCompilationProbes {
 /// Returns whether this client's compiler accepts a static Shardy module with the Shardy partitioner enabled.
 /// The first query compiles a one-device identity without executing it. Sessions sharing a client reuse its answer.
 pub(crate) fn supports_shardy(client: &'static Client<'static>) -> Result<bool, PjrtError> {
-    let entry = ClientCompilationProbes::for_client(client);
+    let entry = ClientCompilationProbeCache::for_client(client);
     let mut cached = entry.shardy.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(supported) = *cached {
         return Ok(supported);
@@ -1039,7 +1037,7 @@ pub(crate) fn resolve_shardy_debug_options(client: &'static Client<'static>, opt
 
     // TODO(eaplatanios): Remove this workaround when CPU and CUDA PJRT resolve defaults and apply option overrides
     //  before MLIR export. Reference: https://github.com/openxla/xla/issues/52711
-    let entry = ClientCompilationProbes::for_client(client);
+    let entry = ClientCompilationProbeCache::for_client(client);
     if let Some(defaults) = entry.defaults.get_or_init(|| probe_debug_options(client))
         && requested_v3.or(defaults.xla_enable_hlo_sharding_v3) == Some(true)
     {
@@ -1215,9 +1213,9 @@ mod tests {
     fn test_supports_shardy() {
         let first = crate::tests::cpu_client(1);
         let second = crate::tests::cpu_client(2);
-        let first_entry = ClientCompilationProbes::for_client(first);
-        assert!(Arc::ptr_eq(&first_entry, &ClientCompilationProbes::for_client(first)));
-        assert!(!Arc::ptr_eq(&first_entry, &ClientCompilationProbes::for_client(second)));
+        let first_entry = ClientCompilationProbeCache::for_client(first);
+        assert!(Arc::ptr_eq(&first_entry, &ClientCompilationProbeCache::for_client(first)));
+        assert!(!Arc::ptr_eq(&first_entry, &ClientCompilationProbeCache::for_client(second)));
         assert_eq!(supports_shardy(first), Ok(true));
         assert_eq!(*first_entry.shardy.lock().unwrap(), Some(true));
     }
@@ -1522,8 +1520,8 @@ mod tests {
     }
 
     #[test]
-    fn test_options_with_donate() {
-        let options = CompilationOptions::new(device_mesh_2x2()).with_donate((true, (false, true)));
+    fn test_options_with_donation_flags() {
+        let options = CompilationOptions::new(device_mesh_2x2()).with_donation_flags((true, (false, true)));
         assert_eq!(options.donation_flags(), Some([true, false, true].as_slice()));
     }
 
@@ -1641,9 +1639,9 @@ mod tests {
     #[test]
     fn test_options_hash() {
         let options = CompilationOptions::new(device_mesh_2x2());
-        let donated = options.clone().with_donate(true);
+        let donated = options.clone().with_donation_flags(true);
         assert_eq!(hash_of(&options), hash_of(&options.clone()));
-        assert_eq!(hash_of(&donated), hash_of(&options.clone().with_donate(true)));
+        assert_eq!(hash_of(&donated), hash_of(&options.clone().with_donation_flags(true)));
         assert_ne!(donated, options);
         assert_ne!(hash_of(&donated), hash_of(&options));
 

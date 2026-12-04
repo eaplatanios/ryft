@@ -3529,7 +3529,7 @@ mod tests {
         let donated_staged: StagedFunction<Session, Type, Type> = stage::<_, ArrayType, ArrayType>(
             |input| input,
             input_type.clone(),
-            CompilationOptions::new(mesh.clone()).with_donate(true),
+            CompilationOptions::new(mesh.clone()).with_donation_flags(true),
         )
         .unwrap()
         .into_inner();
@@ -3574,7 +3574,7 @@ mod tests {
         let zero_type = ArrayType::new(DataType::Zero, Shape::new(vec![Dimension::Static(3)]))
             .with_sharding(sharding)
             .unwrap();
-        let options = CompilationOptions::new(mesh.clone()).with_donate((false, true));
+        let options = CompilationOptions::new(mesh.clone()).with_donation_flags((false, true));
         let staged = stage::<_, (ArrayType, ArrayType), (ArrayType, ArrayType)>(
             |(value, zero)| (zero, value),
             (value_type.clone(), zero_type.clone()),
