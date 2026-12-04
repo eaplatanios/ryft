@@ -35,13 +35,10 @@ use crate::{
     Operation, ProgramLoweringExtension, ProgramLoweringOptions, RetainedArray, Session, Type, Value,
 };
 
-// TODO(eaplatanios): Review from here onwards.
-
 impl Session {
-    /// Lowers a staged program after validating that its boundary types carry the sharding overrides of its options and
-    /// that no reference crosses its output boundary. This function implements [`CompilationDomain::lower`] with
-    /// [`None`] as its `target_platforms`, and the export of staged functions (refer to [`crate::export`]) lowers
-    /// for the platforms that it targets (refer to [`Self::lower_program_invocation`] for that parameter).
+    /// Lowers a staged program after validating that its boundary types carry the sharding overrides of its options
+    /// and that no reference crosses its output boundary. This function implements [`CompilationDomain::lower`] with
+    /// [`None`] as its `target_platforms`, and the export of staged functions lowers for the platforms that it targets.
     pub(crate) fn lower_staged_program(
         &self,
         staged: &StagedProgram<Self>,
@@ -53,18 +50,20 @@ impl Session {
         let input_types = staged.input_types();
         let output_types = staged.output_types();
         let options = staged.options();
+
         let mut declared_input_types = input_types.to_vec();
         apply_input_shardings(&mut declared_input_types, options, |r#type| r#type)?;
         if declared_input_types != input_types {
             return Err(Error::Compilation(CompilationError::InvalidOptions {
-                reason: "staged input types do not carry the shardings requested by `input_shardings`; apply them to \
-                         the input types before staging (e.g., with `with_input_shardings`)"
+                reason: "staged input types do not carry the shardings requested by `input_shardings`; \
+                         apply them to the input types before staging (e.g., with `with_input_shardings`)"
                     .to_string(),
             }));
         }
+
         // Reject every output of reference type before lowering into an executable. The stateful XLA ABI opens and
-        // commits external input references and has no protocol for turning an array that the backend created into a
-        // host reference with persistent identity, nor for handing an entering reference back through an output.
+        // commits external input references and has no protocol for turning an array that the backend created into
+        // a host reference with persistent identity, nor for handing an entering reference back through an output.
         // References returned by nested calls inside a program never cross that ABI, so only the outputs of the
         // lowered program itself are checked.
         if let Some(output_index) = output_types.iter().position(|r#type| r#type.is_reference()) {
@@ -86,8 +85,10 @@ impl Session {
             };
             return Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi { reason }));
         }
+
         validate_output_shardings(output_types, options)?;
         validate_mesh_devices(self, options.mesh())?;
+
         let target_platforms = self.resolve_target_platforms(target_platforms)?;
 
         // Prune dead instructions and unused region outputs once before checking which captures are read, so that a
@@ -106,8 +107,8 @@ impl Session {
         // error with which a session constant of another client fails (refer to `placed_constant`), because every
         // execution would reject it. Staging already pruned the captures that the function does not use, which are
         // therefore never checked. A capture that only regions which lowering omits read (e.g., the body of a scan
-        // that admits no iteration) is not checked either, because the executable never reads it, and lowering erases
-        // its input through the same decision (refer to `used_captures`).
+        // that admits no iteration) is not checked either, because the executable never reads it, and lowering
+        // erases its input through the same decision.
         let mut is_read = vec![false; capture_count];
         for platform in &target_platforms {
             let platform_reads = pruned_program.entry_region_ref().used_captures(
@@ -119,6 +120,7 @@ impl Session {
                 *read |= platform_read;
             }
         }
+
         let capture_placements = staged
             .source_program()
             .captures()
@@ -130,18 +132,23 @@ impl Session {
                     if !std::ptr::eq(array.client(), self.client()) {
                         RetainedArray::new(array).validate_client(self.client())?;
                     }
+
                     admit_capture(array.sharding(), index, capture_count)?;
+
                     let sharding = capture_sharding(
                         &format!("capture #{index}"),
                         &array.r#type(),
                         array.sharding(),
                         options.mesh().logical_mesh(),
                     )?;
+
                     Ok((&sharding != array.sharding() || sharding.references_auto_axis()).then_some(sharding))
                 }
                 _ => Ok(None),
             })
             .collect::<Result<Vec<_>, Error>>()?;
+
+        // TODO(eaplatanios): I don't like this syntax where we declare and assign later. Can you refactor to avoid it?
         let placed_options;
         let options = if capture_placements.iter().any(Option::is_some) {
             placed_options = options.clone().with_capture_placements(capture_placements.into());
@@ -152,6 +159,7 @@ impl Session {
         let lowered_program = self
             .lower_pruned_program_invocation(&pruned_program, capture_count, options, &target_platforms, true)?
             .with_target_identity(self.target()?)?;
+
         // A compiled function accepts exactly the inputs that its declared input types describe, so the public input
         // types of its executable are those types, which lowering never changes. Reference inputs become array-typed
         // state inputs after discharge and are checked by `reference_state_input_indices`, so non-array declared types
@@ -171,6 +179,7 @@ impl Session {
             ))
             .into());
         }
+
         // Lowering gives the program outputs the types of the output sharding overrides without their auto mesh axes,
         // so the staged output types are checked against the lowered ones with those same overrides applied.
         let mut declared_output_types = output_types.to_vec();
@@ -187,6 +196,7 @@ impl Session {
             }
             .into());
         }
+
         for (declared, actual) in declared_output_types.iter().zip(actual_output_types) {
             let declared = <&ArrayType>::try_from(declared).map_err(ProgramError::from)?;
             if !declared.is_refined_by(actual) {
@@ -196,12 +206,16 @@ impl Session {
                 .into());
             }
         }
+
         Ok(lowered_program)
     }
 
+    // TODO(eaplatanios): Review from here onwards.
+
     /// Lowers a staged program to StableHLO and derives its logical metadata and executable boundary mapping for this
     /// session. The program is lowered as the program of an eager application, whose mesh is where its inputs are, so
-    /// the mesh does not commit its outputs for being named (refer to [`commits_public_outputs`]).
+    /// the mesh does not commit its outputs for being named.
+    #[inline]
     pub(crate) fn lower_program(
         &self,
         program: &FlatProgram<Session>,

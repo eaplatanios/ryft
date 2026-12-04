@@ -81,11 +81,13 @@ pub(super) fn apply_input_shardings<T>(
     let Some(input_shardings) = options.input_shardings() else {
         return Ok(());
     };
+
     if inputs.iter_mut().any(|input| input_type(input).is_reference()) {
         return Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi {
             reason: "external reference inputs do not support explicit input shardings".to_string(),
         }));
     }
+
     apply_signature_shardings(inputs.iter_mut().map(input_type), Some(input_shardings), ProgramBoundarySide::Input)
 }
 
