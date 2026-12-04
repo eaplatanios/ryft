@@ -40,8 +40,9 @@
 //! schema version other than the current one with [`KernelSerializationError::Schema`].
 
 use ryft_core::{
-    Array, ArrayIrValue, ProgramError, SerializationDecoder, SerializationEncoder, SerializationError,
-    SerializationMode, SerializedDimensionVariable, SerializedProgram, TypeError, deserialize_bounded_records,
+    Array, ArrayIrValue, ArrayReferenceTransform, ProgramError, SerializationDecoder, SerializationEncoder,
+    SerializationError, SerializationMode, SerializedDimensionVariable, SerializedProgram, TypeError,
+    deserialize_bounded_records,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
@@ -84,6 +85,14 @@ impl From<SerializationError> for KernelSerializationError {
             SerializationError::Program(error) => Self::Program(error),
             SerializationError::Type(error) => Self::Program(ProgramError::Type(error)),
         }
+    }
+}
+
+/// Returns the number of records nested in `transform`. The enclosing transform list counts the transform itself.
+pub(crate) fn reference_transform_nested_record_count(transform: &ArrayReferenceTransform) -> usize {
+    match transform {
+        ArrayReferenceTransform::Index { .. } => 0,
+        ArrayReferenceTransform::Slice { axes } => axes.len(),
     }
 }
 

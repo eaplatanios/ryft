@@ -66,6 +66,8 @@ use ryft_core::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::serialization::reference_transform_nested_record_count;
+
 // TODO(eaplatanios): Review this module.
 
 /// Errors encountered when declaring or accessing kernel memory.
@@ -889,7 +891,7 @@ impl WindowMaskOperation {
     pub(crate) fn validate_encoded(&self, encoder: &mut SerializationEncoder) -> Result<(), SerializationError> {
         encoder.validate_records(self.transforms.len())?;
         for transform in &self.transforms {
-            transform.validate_encoded(encoder)?;
+            encoder.validate_records(reference_transform_nested_record_count(transform))?;
         }
         Ok(())
     }
@@ -898,7 +900,7 @@ impl WindowMaskOperation {
     pub(crate) fn validate_decoded(&self, decoder: &SerializationDecoder) -> Result<(), SerializationError> {
         decoder.validate_records(self.transforms.len())?;
         for transform in &self.transforms {
-            transform.validate_decoded(decoder)?;
+            decoder.validate_records(reference_transform_nested_record_count(transform))?;
         }
         Ok(())
     }
@@ -1478,9 +1480,9 @@ mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
     use ryft_core::{
-        ArrayReferenceTransformIndex, ArraySliceAxis, Context, Dimension, DimensionBounds, Layout, LogicalMesh, Memory,
-        MeshAxis, MeshAxisType, ReferenceError, SerializationMode, Shape, Sharding, StridedLayout, UnreducedKind,
-        check_operation_type_inference,
+        ArrayReferenceTransformIndex, ArraySliceAxis, Context, Dimension, DimensionBounds, Layout, LogicalMesh,
+        MAXIMUM_SERIALIZED_RECORDS, Memory, MeshAxis, MeshAxisType, ReferenceError, SerializationMode, Shape, Sharding,
+        StridedLayout, UnreducedKind, check_operation_type_inference,
     };
 
     use crate::operations::KernelOperation;
@@ -3097,16 +3099,15 @@ mod tests {
     }
 
     #[test]
-    fn test_memory_operations_encode_and_decode() {
-        let scratch = ScratchOperation::new(ArrayType::new_static(DataType::F32, [2, 4]), 16).unwrap();
-        let wire = scratch.encode(&mut SerializationEncoder::new(SerializationMode::Transport)).unwrap();
+    fn test_memory_operations_encode_and_decode() -> Result<(), Box<dyn std::error::Error>> {
+        let scratch = ScratchOperation::new(ArrayType::new_static(DataType::F32, [2, 4]), 16)?;
+        let wire = scratch.encode(&mut SerializationEncoder::new(SerializationMode::Transport))?;
         assert_eq!(ScratchOperation::decode(wire, &SerializationDecoder::new(Vec::new())), Ok(scratch));
 
         // Invalid alignment is rejected on decode through `ScratchOperation::new`.
         let invalid_scratch = SerializedScratchOperation {
             referent: ArrayType::scalar(DataType::F32)
-                .encode(&mut SerializationEncoder::new(SerializationMode::Transport))
-                .unwrap(),
+                .encode(&mut SerializationEncoder::new(SerializationMode::Transport))?,
             alignment: 3,
         };
         assert_eq!(
@@ -3118,16 +3119,30 @@ mod tests {
 
         // `WindowMaskOperation` serializes directly, omitting empty transform lists and enforcing record budgets.
         let empty = WindowMaskOperation::new();
-        assert_eq!(serde_json::to_string(&empty).unwrap(), "{}");
-        assert_eq!(serde_json::from_str::<WindowMaskOperation>("{}").unwrap(), empty);
+        assert_eq!(serde_json::to_string(&empty)?, "{}");
+        assert_eq!(serde_json::from_str::<WindowMaskOperation>("{}")?, empty);
         let viewed = WindowMaskOperation::new().with_transforms(vec![
             ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic },
             ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(1, 2, 1)] },
         ]);
-        viewed.validate_encoded(&mut SerializationEncoder::new(SerializationMode::Transport)).unwrap();
-        let viewed_json = serde_json::to_string(&viewed).unwrap();
-        let decoded_viewed = serde_json::from_str::<WindowMaskOperation>(&viewed_json).unwrap();
-        decoded_viewed.validate_decoded(&SerializationDecoder::new(Vec::new())).unwrap();
+        // The two transforms and one slice axis bring the record count to the limit.
+        let mut encoder = SerializationEncoder::new(SerializationMode::Transport);
+        encoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 3)?;
+        viewed.validate_encoded(&mut encoder)?;
+        assert_eq!(
+            encoder.validate_records(1),
+            Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+        let viewed_json = serde_json::to_string(&viewed)?;
+        let decoded_viewed = serde_json::from_str::<WindowMaskOperation>(&viewed_json)?;
+        let decoder = SerializationDecoder::new(Vec::new());
+        decoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 3)?;
+        decoded_viewed.validate_decoded(&decoder)?;
+        assert_eq!(
+            decoder.validate_records(1),
+            Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
         assert_eq!(decoded_viewed, viewed);
+        Ok(())
     }
 }

@@ -1,6 +1,9 @@
 use std::fmt::Display;
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::programs::deserialize_bounded_records;
 
 /// Represents [`Layout`]-related errors.
 #[derive(Error, Clone, Debug, PartialEq, Eq, Hash)]
@@ -10,7 +13,8 @@ pub enum LayoutError {
 }
 
 /// Describes one dimension of a [`Tile`].
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum TileDimension {
     /// Tile dimension with a fixed size (i.e., number of elements).
     Sized(usize),
@@ -55,10 +59,12 @@ impl Display for TileDimension {
 
 /// Tile used in a [`TiledLayout`]. Ryft tiled layouts match XLA tiled layouts. Refer to the
 /// [official XLA documentation](https://openxla.org/xla/tiled_layout) for more information.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Tile {
     /// Dimensions of this [`Tile`], ordered from the most major dimension to the most minor dimension.
     /// The dimensions of a tile correspond to a suffix of the dimensions of the tiled array.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     dimensions: Vec<TileDimension>,
 }
 
@@ -98,16 +104,19 @@ impl From<Vec<TileDimension>> for Tile {
 
 /// Tiling-based [`Layout`]. Ryft tiled layouts match XLA tiled layouts. Refer to the
 /// [official XLA documentation](https://openxla.org/xla/tiled_layout) for more information.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TiledLayout {
     /// Sequence of logical dimension indices ordered from the most minor physical dimension (i.e., the one with the
     /// fastest varying index) to the most major physical dimension (i.e., the one with the slowest varying index).
     /// This is effectively a map from physical dimension indices to logical dimension indices, and it must have the
     /// same length as the rank of the corresponding array value.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     minor_to_major: Vec<usize>,
 
     /// Sequence of [`Tile`]s that are used in this [`TiledLayout`]. The tiles are nested, with the outermost tiling
     /// appearing first and the innermost tiling appearing last.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     tiles: Vec<Tile>,
 }
 
@@ -166,11 +175,13 @@ impl Display for TiledLayout {
 /// Strided [`Layout`]. The storage offset of the element at logical index `(i, j, k)` in a 3-dimensional array,
 /// for example, is computed as follows when using this layout: `i * strides[0] + j * strides[1] + k * strides[2]`.
 /// This offset is relative to the storage location pointed to by the underlying array data.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StridedLayout {
     /// Sequence of dimension strides (i.e., number of bytes to traverse per dimension). This sequence must have the
     /// same length as the rank of the corresponding array value. Strides are allowed to be negative, in which case the
     /// underlying data pointer may need to refer to the interior of the array storage rather than its beginning.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     strides: Vec<isize>,
 }
 
@@ -211,7 +222,8 @@ impl Display for StridedLayout {
 
 /// Memory/storage layout of a (potentially) multi-dimensional array that determines the mapping from logical indices
 /// to physical offsets in the underlying memory/storage.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum Layout {
     /// Tiling-based [`Layout`]. Refer to [`TiledLayout`] for more information.
     Tiled(TiledLayout),
@@ -309,5 +321,23 @@ mod tests {
 
         let strided_layout = Layout::Strided(StridedLayout::new(vec![16, 4]));
         assert_eq!(format!("{strided_layout}"), "strided{16,4}");
+    }
+
+    #[test]
+    fn test_layout_serialization() -> Result<(), serde_json::Error> {
+        for (layout, json) in [
+            (
+                Layout::Tiled(TiledLayout::new(
+                    vec![1, 0],
+                    vec![Tile::new(vec![TileDimension::Sized(4), TileDimension::Combined])],
+                )),
+                r#"{"Tiled":{"minor_to_major":[1,0],"tiles":[{"dimensions":[{"Sized":4},"Combined"]}]}}"#,
+            ),
+            (Layout::Strided(StridedLayout::new(vec![16, -4])), r#"{"Strided":{"strides":[16,-4]}}"#),
+        ] {
+            assert_eq!(serde_json::to_string(&layout)?, json);
+            assert_eq!(serde_json::from_str::<Layout>(json)?, layout);
+        }
+        Ok(())
     }
 }

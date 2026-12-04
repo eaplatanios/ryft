@@ -111,6 +111,7 @@ pub mod programs;
 pub mod provenance;
 pub mod references;
 pub mod regions;
+pub mod serialization;
 pub mod statistics;
 pub mod transforms;
 pub mod types;
@@ -134,7 +135,7 @@ pub use operations::{
     prune_projected_operation_boundary, validate_projected_operation_region_interfaces,
 };
 pub use programs::{FlatProgram, Program, ProgramLiveSets, ProgramRenderingMode};
-pub use provenance::{Provenance, ProvenanceScope, ProvenanceState};
+pub use provenance::{Provenance, ProvenanceScope, ProvenanceState, SerializedProvenance};
 pub use references::{
     BatchableReferenceTransform, BoundReferenceTransform, ExternalReferenceBinding, NoReferenceTransform,
     NoReferenceTransformBinding, NoReferent, PartialReferenceDischargeResult, PreparedReferenceReplacement,
@@ -161,6 +162,14 @@ pub use regions::{
     RegionDataFlowSource, RegionDataFlowSources, RegionDriver, RegionId, RegionInterface, RegionKey, RegionLiveness,
     RegionRef, RegionReplayMappings, RegionRole, RegionSlot, ReplayRegionDriver,
 };
+pub use serialization::{
+    MAXIMUM_SERIALIZED_LITERAL_BYTES, MAXIMUM_SERIALIZED_PROVENANCE_DEPTH, MAXIMUM_SERIALIZED_RECORDS,
+    MAXIMUM_SERIALIZED_REGION_DEPTH, MAXIMUM_SERIALIZED_STRING_BYTES, SerializableOperation, SerializableValue,
+    SerializationDecoder, SerializationEncoder, SerializationError, SerializationMode, SerializedDimensionVariable,
+    SerializedNoReferenceTransform, SerializedProgram, deserialize_bounded_dot_dimensions,
+    deserialize_bounded_literal_bytes, deserialize_bounded_optional_string, deserialize_bounded_records,
+    deserialize_bounded_string, deserialize_bounded_tiles,
+};
 pub use statistics::{AttachedRegionStatistics, ProgramStatistics, RegionStatistics};
 pub use transforms::{RegionContentIdentity, Transform, TransformArtifact, TransformCache};
 pub use types::{Type, TypeError, TypeRefinements, Typed, TypedProgram, type_identities_needing_runtime_checks};
@@ -170,6 +179,7 @@ pub use values::{
 };
 
 pub(crate) use programs::{AttachedRegionLiveness, RegionPruningAnalysis};
+pub(crate) use serialization::{f32_bits, f32_vec_bits, f64_bits, f64_vec_bits};
 
 /// Represents errors related to [`Program`]s in `ryft-core`.
 #[derive(Clone, Debug, Error, PartialEq, Eq, Hash)]

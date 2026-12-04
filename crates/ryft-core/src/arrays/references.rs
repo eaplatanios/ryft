@@ -3,6 +3,7 @@ use std::fmt::{Debug, Display};
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use ryft_macros::Parameter;
@@ -29,7 +30,7 @@ use crate::programs::{
     ReadyOrPendingReferenceGuard, Reference, ReferenceAccessDescriptor, ReferenceAccessMode, ReferenceAccessOperation,
     ReferenceAccumulationPolicy, ReferenceDischargePolicy, ReferenceDischargeableType, ReferenceError, ReferenceId,
     ReferenceTransform, ReferenceTransformPath, ReferenceType, ReferenceView, ReferenceViewAnalysis,
-    ReferenceViewOverlap, Type, TypeError, TypeIdentityRenaming, Typed, Value, ValueId,
+    ReferenceViewOverlap, Type, TypeError, TypeIdentityRenaming, Typed, Value, ValueId, deserialize_bounded_records,
 };
 
 /// Error produced by an invalid eager array-reference view operation.
@@ -673,7 +674,7 @@ impl ArrayReferenceTransformPath<NoReferenceTransformBinding> {
 }
 
 /// Index selected by an [`Index`](ArrayReferenceTransform::Index) transform.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Parameter)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Parameter, Serialize, Deserialize)]
 pub enum ArrayReferenceTransformIndex {
     /// An index known when the transform is described.
     Static(usize),
@@ -698,7 +699,8 @@ pub enum ArrayReferenceTransformIndex {
 /// transforms when an access applies its path. Discharge reconstructs dynamic indices with dynamic slicing and updates.
 /// A negative runtime index counts from the end of the indexed axis once, then the result is clamped to that axis's
 /// valid range, following the array dynamic-slicing contract. Strided slicing remains unsupported.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Parameter)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Parameter, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ArrayReferenceTransform {
     /// Selects a position along one axis and removes that axis from the shape.
     Index {
@@ -712,6 +714,7 @@ pub enum ArrayReferenceTransform {
     /// Selects one static unit-stride range on every axis while preserving rank.
     Slice {
         /// Per-axis slices of the transform's input.
+        #[serde(deserialize_with = "deserialize_bounded_records")]
         axes: Vec<ArraySliceAxis>,
     },
 }
@@ -3823,6 +3826,28 @@ mod tests {
                     %13:{varying_matrix} = dynamic_update_slice %1 %11 %12 %12
                 in (%7, %10, %13)"},
         );
+    }
+
+    #[test]
+    fn test_array_reference_transform_serialization() -> Result<(), serde_json::Error> {
+        for (transform, json) in [
+            (
+                ArrayReferenceTransform::Index { axis: 1, index: ArrayReferenceTransformIndex::Static(3) },
+                r#"{"Index":{"axis":1,"index":{"Static":3}}}"#,
+            ),
+            (
+                ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic },
+                r#"{"Index":{"axis":0,"index":"Dynamic"}}"#,
+            ),
+            (
+                ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(1, 2, 1)] },
+                r#"{"Slice":{"axes":[{"start":1,"size":2,"stride":1}]}}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&transform)?, json);
+            assert_eq!(serde_json::from_str::<ArrayReferenceTransform>(json)?, transform);
+        }
+        Ok(())
     }
 
     #[test]

@@ -53,6 +53,7 @@ use crate::memory::{
     AsyncCopyOperation, MaskedAtomicAddUpdateOperation, MaskedLoadOperation, MaskedStoreOperation, MaskedSwapOperation,
     ScratchOperation, SerializedScratchOperation, WaitOperation, WindowMaskOperation,
 };
+use crate::serialization::reference_transform_nested_record_count;
 use crate::validation::KernelReferenceOperation;
 
 // TODO(eaplatanios): Review this module.
@@ -808,7 +809,7 @@ impl<Extension: KernelExtension> SerializableOperation<ArrayIrValue<Array>> for 
         transform: &ArrayReferenceTransform,
         encoder: &mut SerializationEncoder,
     ) -> Result<(), SerializationError> {
-        transform.validate_encoded(encoder)
+        encoder.validate_records(reference_transform_nested_record_count(transform))
     }
 
     #[inline]
@@ -816,7 +817,7 @@ impl<Extension: KernelExtension> SerializableOperation<ArrayIrValue<Array>> for 
         transform: &ArrayReferenceTransform,
         decoder: &SerializationDecoder,
     ) -> Result<(), SerializationError> {
-        transform.validate_decoded(decoder)
+        decoder.validate_records(reference_transform_nested_record_count(transform))
     }
 
     fn encode_operation(
@@ -1007,15 +1008,15 @@ pub(crate) mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::macros::check_count;
     use ryft_core::{
-        Add, AddOperation, ArrayReference, ArrayReferenceDischarge, ArrayReferenceTransformIndex, AssertOperation,
-        AssertionError, AttachedRegions, Compare, Condition, DataType, Dimension, DimensionBounds, DimensionError,
-        DimensionMulOperation, DimensionVariable, EagerContext, EffectClasses, Effects, EmptyRegionDriver,
-        ErasedOperation, GuardOperation, LogicalMesh, MeshAxis, MeshAxisType, NegOperation, OperationFoldOutput,
-        OperationPayloadProjection, PartialEvaluation, PartialEvaluationOutput, PartialValue, PartitionedProgram,
-        Placeholder, ProgramBuilder, RecursiveReferenceDischargeDriver, ReferenceAccessMode, ReferenceEffect,
-        ReferencePlacement, ReferenceRead, ReferenceSwap, ReferenceType, ReferenceWrite, RegionDataFlow, RegionDriver,
-        RegionRef, ScanOperation, Select, Shape, Sharding, StagingContext, SubOperation, TagOperation, Tracer,
-        TracingContext, TypeIdentityRenaming,
+        Add, AddOperation, ArrayReference, ArrayReferenceDischarge, ArrayReferenceTransformIndex, ArraySliceAxis,
+        AssertOperation, AssertionError, AttachedRegions, Compare, Condition, DataType, Dimension, DimensionBounds,
+        DimensionError, DimensionMulOperation, DimensionVariable, EagerContext, EffectClasses, Effects,
+        EmptyRegionDriver, ErasedOperation, GuardOperation, LogicalMesh, MAXIMUM_SERIALIZED_RECORDS, MeshAxis,
+        MeshAxisType, NegOperation, OperationFoldOutput, OperationPayloadProjection, PartialEvaluation,
+        PartialEvaluationOutput, PartialValue, PartitionedProgram, Placeholder, ProgramBuilder,
+        RecursiveReferenceDischargeDriver, ReferenceAccessMode, ReferenceEffect, ReferencePlacement, ReferenceRead,
+        ReferenceSwap, ReferenceType, ReferenceWrite, RegionDataFlow, RegionDriver, RegionRef, ScanOperation, Select,
+        Shape, Sharding, StagingContext, SubOperation, TagOperation, Tracer, TracingContext, TypeIdentityRenaming,
     };
 
     use crate::authoring::{MappingExpression, ParameterWindow, mapped_call};
@@ -3010,5 +3011,36 @@ pub(crate) mod tests {
             KernelOperation::<NoKernelExtension>::decode_operation(wire, &[], &SerializationDecoder::new(Vec::new())),
             Ok(atomic_add)
         );
+    }
+
+    #[test]
+    fn test_kernel_operation_serialization_charges_reference_transform_records() -> Result<(), SerializationError> {
+        let index = ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic };
+        let slice = ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(0, 1, 1)] };
+
+        // The transform list already counts each transform. The index adds zero records and the slice adds one.
+        let mut encoder = SerializationEncoder::new(SerializationMode::Transport);
+        encoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 1)?;
+        KernelOperation::<NoKernelExtension>::validate_encoded_transform(&index, &mut encoder)?;
+        KernelOperation::<NoKernelExtension>::validate_encoded_transform(&slice, &mut encoder)?;
+        assert_eq!(
+            KernelOperation::<NoKernelExtension>::validate_encoded_transform(&slice, &mut encoder),
+            Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+
+        let decoder = SerializationDecoder::new(Vec::new());
+        decoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 1)?;
+        KernelOperation::<NoKernelExtension>::validate_decoded_transform(&index, &decoder)?;
+        KernelOperation::<NoKernelExtension>::validate_decoded_transform(&slice, &decoder)?;
+        assert_eq!(
+            KernelOperation::<NoKernelExtension>::validate_decoded_transform(&slice, &decoder),
+            Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+
+        let large_slice =
+            ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(0, 1, 1); MAXIMUM_SERIALIZED_RECORDS + 1] };
+        let mut key_encoder = SerializationEncoder::new(SerializationMode::Key);
+        KernelOperation::<NoKernelExtension>::validate_encoded_transform(&large_slice, &mut key_encoder)?;
+        Ok(())
     }
 }
