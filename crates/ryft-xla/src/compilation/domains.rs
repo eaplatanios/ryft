@@ -246,11 +246,9 @@ impl Session {
         Ok(lowered_program)
     }
 
-    // TODO(eaplatanios): Review from here onwards.
-
-    /// Lowers a staged program to StableHLO and derives its logical metadata and executable boundary mapping for this
-    /// session. The program is lowered as the program of an eager application, whose mesh is where its inputs are, so
-    /// the mesh does not commit its outputs for being named.
+    /// Lowers a program to StableHLO and derives its logical metadata and executable boundary mapping for this session.
+    /// The program is lowered as the program of an eager application, whose mesh is where its inputs are, so the mesh
+    /// does not commit its outputs for being named.
     #[inline]
     pub(crate) fn lower_program(
         &self,
@@ -262,46 +260,7 @@ impl Session {
             .with_target_identity(self.target()?)
     }
 
-    /// Prepares the executable or remote output metadata for an eager application, deriving both from the same
-    /// lowering.
-    pub(crate) fn prepare_eager_program(
-        &self,
-        program: &FlatProgram<Session>,
-        options: &CompilationOptions,
-        session_constants: &[SessionConstant],
-    ) -> Result<(EagerDispatch, Vec<usize>), Error> {
-        let lowered = self.lower_program_invocation(program, 0, options, None, false)?;
-        let target = self.target()?;
-
-        // Record the first application slot of each hidden input's source constant.
-        let mut slots = HashMap::with_capacity(session_constants.len());
-        for (slot, constant) in session_constants.iter().enumerate() {
-            slots.entry(constant).or_insert(slot);
-        }
-        let constants = lowered
-            .session_constants()
-            .iter()
-            .map(|binding| {
-                let source = binding.source();
-                slots.get(source).copied().ok_or_else(|| {
-                    Error::from(ProgramError::MalformedProgram(format!(
-                        "lowered session constant `{source}` comes from no session constant of the eager application",
-                    )))
-                })
-            })
-            .collect::<Result<_, _>>()?;
-
-        let program = if matches!(
-            options.mesh().devices(),
-            [device] if device.process_index() != target.process_index()
-        ) {
-            RemoteEagerOutputs::new(&lowered).map(|outputs| EagerDispatch::Remote(Arc::new(outputs)))
-        } else {
-            let lowered = lowered.with_target_identity(target)?;
-            self.compilation_cache().compile(self, &lowered).map(EagerDispatch::Local)
-        }?;
-        Ok((program, constants))
-    }
+    // TODO(eaplatanios): Review from here onwards.
 
     /// Compiles a lowering through this session's client after resolving its runtime requirements, then derives the
     /// reusable execution metadata. A lowering without a target identity is rejected before anything is compiled.
@@ -410,6 +369,47 @@ impl Session {
             .into());
         }
         Ok(())
+    }
+
+    /// Prepares the executable or remote output metadata for an eager application, deriving both from the same
+    /// lowering.
+    pub(crate) fn prepare_eager_dispatch(
+        &self,
+        program: &FlatProgram<Session>,
+        options: &CompilationOptions,
+        session_constants: &[SessionConstant],
+    ) -> Result<(EagerDispatch, Vec<usize>), Error> {
+        let lowered = self.lower_program_invocation(program, 0, options, None, false)?;
+        let target = self.target()?;
+
+        // Record the first application slot of each hidden input's source constant.
+        let mut slots = HashMap::with_capacity(session_constants.len());
+        for (slot, constant) in session_constants.iter().enumerate() {
+            slots.entry(constant).or_insert(slot);
+        }
+        let constants = lowered
+            .session_constants()
+            .iter()
+            .map(|binding| {
+                let source = binding.source();
+                slots.get(source).copied().ok_or_else(|| {
+                    Error::from(ProgramError::MalformedProgram(format!(
+                        "lowered session constant `{source}` comes from no session constant of the eager application",
+                    )))
+                })
+            })
+            .collect::<Result<_, _>>()?;
+
+        let dispatch = if matches!(
+            options.mesh().devices(),
+            [device] if device.process_index() != target.process_index()
+        ) {
+            RemoteEagerOutputs::new(&lowered).map(|outputs| EagerDispatch::Remote(Arc::new(outputs)))
+        } else {
+            let lowered = lowered.with_target_identity(target)?;
+            self.compilation_cache().compile(self, &lowered).map(EagerDispatch::Local)
+        }?;
+        Ok((dispatch, constants))
     }
 
     /// Resolves `target_platforms` into a non-empty deduplicated list of case-sensitive PJRT platform names,
@@ -1355,7 +1355,7 @@ impl Session {
             } else {
                 ProgramBoundaryPosition::Input(index - lowered_capture_count)
             };
-            validate_even_sharding(position, array_type, sharding)?;
+            validate_even_sharding(sharding, array_type, position)?;
         }
         for &index in &reference_state_indices {
             if types[index].static_shape().is_some() {
@@ -1462,7 +1462,7 @@ impl Session {
         // The executable returns its outputs split evenly as well, so an output that its annotation splits unevenly
         // could not be reconstructed with its runtime placement. Hidden reference states are placed as their inputs.
         for (index, (array_type, sharding)) in types.iter().zip(&annotations).enumerate() {
-            validate_even_sharding(ProgramBoundaryPosition::Output(index), array_type, sharding)?;
+            validate_even_sharding(sharding, array_type, ProgramBoundaryPosition::Output(index))?;
         }
         // Reconstruct the outputs with the placements of their executable annotations, preserving authored
         // unconstrained dimensions in runtime metadata (which are represented with replicated buffers).
@@ -1809,19 +1809,21 @@ struct LogicalOutputBoundary {
 /// Returns [`CompilationError::UnevenBoundarySharding`] for the first dimension whose static extent is not divisible
 /// by its shard count.
 fn validate_even_sharding(
-    position: ProgramBoundaryPosition,
-    array_type: &ArrayType,
     sharding: &Sharding,
+    array_type: &ArrayType,
+    position: ProgramBoundaryPosition,
 ) -> Result<(), Error> {
     if array_type.data_type().is_zero() && array_type.static_shape().is_some() {
         return Ok(());
     }
+
     for (dimension, (extent, sharding_dimension)) in
         array_type.shape().dimensions().iter().zip(sharding.dimensions()).enumerate()
     {
         let (Dimension::Static(extent), ShardingDimension::Sharded(axes)) = (extent, sharding_dimension) else {
             continue;
         };
+
         let shard_count = axes.iter().filter_map(|axis| sharding.mesh().axis_size(axis)).product::<usize>();
         if extent % shard_count != 0 {
             return Err(Error::Compilation(CompilationError::UnevenBoundarySharding {
@@ -1832,6 +1834,7 @@ fn validate_even_sharding(
             }));
         }
     }
+
     Ok(())
 }
 
@@ -6338,114 +6341,6 @@ mod tests {
     }
 
     #[test]
-    fn test_session_prepare_eager_program() {
-        let client = cpu_client(1);
-        let local = Device::from_pjrt(&client.addressable_devices().unwrap()[0]).unwrap();
-        let remote = Device::new(999, local.process_index() + 1);
-        let session = session_with_remote_devices(client, [remote]);
-        let local_mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![local]).unwrap();
-        let remote_mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![remote]).unwrap();
-        let scalar_type = ArrayType::scalar(DataType::F32);
-
-        let first_array = f32_scalar(&session, &local_mesh, 2.0);
-        let second_array = f32_scalar(&session, &local_mesh, 5.0);
-        let first_retained = RetainedArray::new(&first_array).with_declared_type(scalar_type.clone());
-        let second_retained = RetainedArray::new(&second_array).with_declared_type(scalar_type.clone());
-        let first_constant = SessionConstant::from(first_retained.clone());
-        let second_constant = SessionConstant::from(second_retained.clone());
-
-        let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let input = builder.add_input(scalar_type.clone().into());
-        let first = builder.add_constant(Constant::Session(first_retained));
-        let second = builder.add_constant(Constant::Session(second_retained));
-        let sum = builder.add_instruction(AddOperation::new(), Vec::new(), vec![input, first], None).unwrap()[0];
-        let output = builder.add_instruction(AddOperation::new(), Vec::new(), vec![sum, second], None).unwrap()[0];
-        let local_program: FlatProgram<Session> =
-            builder.build(vec![output], vec![Placeholder], vec![Placeholder]).unwrap();
-
-        // A local eager application compiles locally and maps each lowered session constant to its first application
-        // slot, ignoring later duplicates.
-        let (dispatch, slots) = session
-            .prepare_eager_program(
-                &local_program,
-                &CompilationOptions::new(local_mesh.clone()),
-                &[second_constant.clone(), first_constant.clone(), second_constant.clone()],
-            )
-            .unwrap();
-        let EagerDispatch::Local(compiled) = dispatch else {
-            panic!("expected local eager dispatch");
-        };
-        assert_eq!(slots, vec![1, 0]);
-        let outputs = session
-            .execute_program(&compiled, vec![first_array, second_array, f32_scalar(&session, &local_mesh, 3.0)])
-            .unwrap();
-        assert_eq!(read_first_shard::<f32>(client, &outputs[0]), vec![10.0]);
-
-        // Omitting a lowered session constant from the application's constant table reports a malformed program error.
-        let expected_message = format!(
-            "lowered session constant `{second_constant}` comes from no session constant of the eager application",
-        );
-        assert!(matches!(
-            session.prepare_eager_program(&local_program, &CompilationOptions::new(local_mesh), &[first_constant]),
-            Err(Error::Core(core_error)) if matches!(
-                core_error.as_ref(),
-                CoreError::Program(ProgramError::MalformedProgram(message)) if *message == expected_message,
-            ),
-        ));
-
-        // A pure static eager application on a remote singleton returns remote output metadata without compiling.
-        let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let input = builder.add_input(scalar_type.clone().into());
-        let output = builder.add_instruction(NegOperation::new(), Vec::new(), vec![input], None).unwrap()[0];
-        let remote_program: FlatProgram<Session> =
-            builder.build(vec![output], vec![Placeholder], vec![Placeholder]).unwrap();
-        let compilations_before = session.compilation_cache().statistics().compilations;
-        let (dispatch, slots) = session
-            .prepare_eager_program(&remote_program, &CompilationOptions::new(remote_mesh.clone()), &[])
-            .unwrap();
-        let EagerDispatch::Remote(remote_outputs) = dispatch else {
-            panic!("expected remote eager dispatch");
-        };
-        assert!(slots.is_empty());
-        assert_eq!(session.compilation_cache().statistics().compilations, compilations_before);
-        let remote_input =
-            Array::from_addressable_buffers(&session, scalar_type.clone(), remote_mesh.clone(), None, Vec::new())
-                .unwrap();
-        let reconstructed = remote_outputs.reconstruct(&session, &[remote_input]).unwrap();
-        assert_eq!(reconstructed.len(), 1);
-        assert_eq!(reconstructed[0].r#type().as_ref(), &scalar_type);
-        assert_eq!(reconstructed[0].mesh(), &remote_mesh);
-        assert_eq!(reconstructed[0].addressable_shards().count(), 0);
-    }
-
-    #[test]
-    fn test_session_eager_dispatch_describes_remote_singleton_outputs() {
-        let client = cpu_client(1);
-        let local = Device::from_pjrt(&client.addressable_devices().unwrap()[0]).unwrap();
-        let remote = Device::new(999, local.process_index() + 1);
-        let session = session_with_remote_devices(client, [remote]);
-        let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("q", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
-        let sharding = Sharding::replicated(logical_mesh.clone(), 0);
-        let mesh = DeviceMesh::new(logical_mesh, vec![remote]).unwrap();
-        let input = Array::from_addressable_buffers(
-            &session,
-            ArrayType::scalar(DataType::F32),
-            mesh.clone(),
-            Some(sharding.clone()),
-            Vec::new(),
-        )
-        .unwrap();
-
-        let output = input.sin().unwrap();
-        assert_eq!(output.r#type(), input.r#type());
-        assert_eq!(output.mesh(), &mesh);
-        assert_eq!(output.sharding(), &sharding);
-        assert_eq!(output.shards().len(), 1);
-        assert_eq!(output.addressable_shards().count(), 0);
-        assert_eq!(session.compilation_cache().statistics().compilations, 0);
-    }
-
-    #[test]
     fn test_session_compile_program_keeps_singleton_axes_of_open_outputs() {
         let client = cpu_client(2);
         let session = Session::builder().client(client).build().unwrap();
@@ -6529,6 +6424,114 @@ mod tests {
             Err(Error::Compilation(CompilationError::IncompatibleExecutable { reason }))
                 if reason == "replacement executable has incompatible output layouts",
         ));
+    }
+
+    #[test]
+    fn test_session_prepare_eager_dispatch() {
+        let client = cpu_client(1);
+        let local = Device::from_pjrt(&client.addressable_devices().unwrap()[0]).unwrap();
+        let remote = Device::new(999, local.process_index() + 1);
+        let session = session_with_remote_devices(client, [remote]);
+        let local_mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![local]).unwrap();
+        let remote_mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![remote]).unwrap();
+        let scalar_type = ArrayType::scalar(DataType::F32);
+
+        let first_array = f32_scalar(&session, &local_mesh, 2.0);
+        let second_array = f32_scalar(&session, &local_mesh, 5.0);
+        let first_retained = RetainedArray::new(&first_array).with_declared_type(scalar_type.clone());
+        let second_retained = RetainedArray::new(&second_array).with_declared_type(scalar_type.clone());
+        let first_constant = SessionConstant::from(first_retained.clone());
+        let second_constant = SessionConstant::from(second_retained.clone());
+
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let input = builder.add_input(scalar_type.clone().into());
+        let first = builder.add_constant(Constant::Session(first_retained));
+        let second = builder.add_constant(Constant::Session(second_retained));
+        let sum = builder.add_instruction(AddOperation::new(), Vec::new(), vec![input, first], None).unwrap()[0];
+        let output = builder.add_instruction(AddOperation::new(), Vec::new(), vec![sum, second], None).unwrap()[0];
+        let local_program: FlatProgram<Session> =
+            builder.build(vec![output], vec![Placeholder], vec![Placeholder]).unwrap();
+
+        // A local eager application compiles locally and maps each lowered session constant to its first application
+        // slot, ignoring later duplicates.
+        let (dispatch, slots) = session
+            .prepare_eager_dispatch(
+                &local_program,
+                &CompilationOptions::new(local_mesh.clone()),
+                &[second_constant.clone(), first_constant.clone(), second_constant.clone()],
+            )
+            .unwrap();
+        let EagerDispatch::Local(compiled) = dispatch else {
+            panic!("expected local eager dispatch");
+        };
+        assert_eq!(slots, vec![1, 0]);
+        let outputs = session
+            .execute_program(&compiled, vec![first_array, second_array, f32_scalar(&session, &local_mesh, 3.0)])
+            .unwrap();
+        assert_eq!(read_first_shard::<f32>(client, &outputs[0]), vec![10.0]);
+
+        // Omitting a lowered session constant from the application's constant table reports a malformed program error.
+        let expected_message = format!(
+            "lowered session constant `{second_constant}` comes from no session constant of the eager application",
+        );
+        assert!(matches!(
+            session.prepare_eager_dispatch(&local_program, &CompilationOptions::new(local_mesh), &[first_constant]),
+            Err(Error::Core(core_error)) if matches!(
+                core_error.as_ref(),
+                CoreError::Program(ProgramError::MalformedProgram(message)) if *message == expected_message,
+            ),
+        ));
+
+        // A pure static eager application on a remote singleton returns remote output metadata without compiling.
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let input = builder.add_input(scalar_type.clone().into());
+        let output = builder.add_instruction(NegOperation::new(), Vec::new(), vec![input], None).unwrap()[0];
+        let remote_program: FlatProgram<Session> =
+            builder.build(vec![output], vec![Placeholder], vec![Placeholder]).unwrap();
+        let compilations_before = session.compilation_cache().statistics().compilations;
+        let (dispatch, slots) = session
+            .prepare_eager_dispatch(&remote_program, &CompilationOptions::new(remote_mesh.clone()), &[])
+            .unwrap();
+        let EagerDispatch::Remote(remote_outputs) = dispatch else {
+            panic!("expected remote eager dispatch");
+        };
+        assert!(slots.is_empty());
+        assert_eq!(session.compilation_cache().statistics().compilations, compilations_before);
+        let remote_input =
+            Array::from_addressable_buffers(&session, scalar_type.clone(), remote_mesh.clone(), None, Vec::new())
+                .unwrap();
+        let reconstructed = remote_outputs.reconstruct(&session, &[remote_input]).unwrap();
+        assert_eq!(reconstructed.len(), 1);
+        assert_eq!(reconstructed[0].r#type().as_ref(), &scalar_type);
+        assert_eq!(reconstructed[0].mesh(), &remote_mesh);
+        assert_eq!(reconstructed[0].addressable_shards().count(), 0);
+    }
+
+    #[test]
+    fn test_session_prepare_eager_dispatch_describes_remote_singleton_outputs() {
+        let client = cpu_client(1);
+        let local = Device::from_pjrt(&client.addressable_devices().unwrap()[0]).unwrap();
+        let remote = Device::new(999, local.process_index() + 1);
+        let session = session_with_remote_devices(client, [remote]);
+        let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("q", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let sharding = Sharding::replicated(logical_mesh.clone(), 0);
+        let mesh = DeviceMesh::new(logical_mesh, vec![remote]).unwrap();
+        let input = Array::from_addressable_buffers(
+            &session,
+            ArrayType::scalar(DataType::F32),
+            mesh.clone(),
+            Some(sharding.clone()),
+            Vec::new(),
+        )
+        .unwrap();
+
+        let output = input.sin().unwrap();
+        assert_eq!(output.r#type(), input.r#type());
+        assert_eq!(output.mesh(), &mesh);
+        assert_eq!(output.sharding(), &sharding);
+        assert_eq!(output.shards().len(), 1);
+        assert_eq!(output.addressable_shards().count(), 0);
+        assert_eq!(session.compilation_cache().statistics().compilations, 0);
     }
 
     #[test]

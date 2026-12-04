@@ -2489,7 +2489,7 @@ impl Context for Session {
                         };
 
                         let (dispatch, constants) =
-                            self.prepare_eager_program(&program, &options, &session_constants)?;
+                            self.prepare_eager_dispatch(&program, &options, &session_constants)?;
                         producer.insert(EagerDispatchEntry { dispatch, constants: constants.into(), mesh, outputs })
                     }
                 }
