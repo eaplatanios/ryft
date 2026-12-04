@@ -16,7 +16,7 @@ use ryft_pjrt::protos::OpShardingType;
 
 use crate::arrays::host::validate_mesh_devices;
 use crate::arrays::retained::SessionConstant;
-use crate::compilation::keys::{CompilationKey, DispatchKey, dispatch_signature};
+use crate::compilation::keys::{CompilationKey, DispatchKey};
 use crate::compilation::options::{ClientShardyExtension, CompilationOptions, PjrtCompilationOptionsExtension};
 use crate::compilation::placements::{
     apply_input_shardings, apply_signature_shardings, capture_sharding, commits_public_outputs,
@@ -622,14 +622,20 @@ impl Session {
             target_platforms,
         )?;
 
-        let input_annotations = inputs.annotations();
+        // Lowering annotates inputs and outputs as their runtime arrays store them, replicating dimensions that their
+        // placements leave unconstrained, while execution still expects and reconstructs the placements themselves
+        // (which describe the same buffers).
+        let input_annotations =
+            inputs.shardings.iter().map(Sharding::with_unconstrained_dimensions_replicated).collect::<Vec<_>>();
+        let output_annotations =
+            outputs.shardings.iter().map(Sharding::with_unconstrained_dimensions_replicated).collect::<Vec<_>>();
 
         // The effective placements of the inputs and outputs (i.e., their annotations) are checked rather than their
         // types, which do not record placements along auto mesh axes (e.g., an output override that splits an output
         // along an auto axis), so that no replica returns a full buffer where the runtime placement describes a part.
         if !use_shardy_partitioner
             && options.mesh().devices().len() > 1
-            && input_annotations.iter().chain(&outputs.annotations).any(|sharding| !sharding.is_replicated())
+            && input_annotations.iter().chain(&output_annotations).any(|sharding| !sharding.is_replicated())
         {
             return Err(Error::Compilation(CompilationError::InvalidOptions {
                 reason: "bounded-dynamic multi-device programs currently require fully replicated shardings \
@@ -665,7 +671,7 @@ impl Session {
         let lowering_options = if use_shardy_partitioner {
             lowering_options
                 .with_exact_input_shardings(input_annotations.into_iter().map(Some).collect())
-                .with_exact_output_shardings(outputs.annotations.into_iter().map(Some).collect())
+                .with_exact_output_shardings(output_annotations.into_iter().map(Some).collect())
         } else {
             // Shardy rejects bounded dynamic tensors. Fully replicated dynamic programs can run one replica per mesh
             // device with an unannotated boundary.
@@ -1499,7 +1505,7 @@ impl Session {
         // An output without a placement is replicated. These are the output annotations that lowering emits, and an
         // output is never left without one, which would let the compiler place it differently (e.g., as the output of
         // a `shard_map` that it is derived from) than execution expects.
-        let mut annotations =
+        let annotations =
             entry_output_shardings(&types, options.output_shardings(), &sharding_sources, &program_input_shardings)?
                 .into_iter()
                 .zip(&types)
@@ -1571,7 +1577,6 @@ impl Session {
         for (state, &index) in reference_states.iter().zip(&inputs.reference_state_indices) {
             if state.is_mutated() {
                 types.push(inputs.types[index].clone());
-                annotations.push(inputs.shardings[index].with_unconstrained_dimensions_replicated());
                 shardings.push(inputs.shardings[index].clone());
             }
         }
@@ -1611,7 +1616,7 @@ impl Session {
             OutputDeviceAssignment::FromCaller
         };
 
-        Ok(LogicalOutputBoundary { types, annotations, shardings, open, committed, device_assignment })
+        Ok(LogicalOutputBoundary { types, shardings, open, committed, device_assignment })
     }
 
     /// Returns the configuration key of the live execution facts of this session for `mesh` when the module that
@@ -1653,12 +1658,12 @@ impl CompilationDomain for Session {
     type Options = CompilationOptions;
     type Error = Error;
 
+    #[inline]
     fn dispatch_signature(
         inputs: DispatchInputs<'_, Self::Value>,
         options: &Self::Options,
     ) -> Result<(Self::DispatchKey, Arc<[Type]>, Option<Self::Options>), Self::Error> {
-        // TODO(eaplatanios): Ideally, we should inline this; why not?
-        dispatch_signature(inputs, options)
+        DispatchKey::signature(inputs, options)
     }
 
     #[inline]
@@ -1804,12 +1809,9 @@ impl CompilationCacheDomain for Session {
         program: &Self::LoweredProgram,
         bytes: &[u8],
     ) -> Result<Option<Self::CompiledProgram>, Self::Error> {
-        // TODO(eaplatanios): Ideally, we should inline this; why not?
         self.restore_compiled_program(program, bytes)
     }
 }
-
-// TODO(eaplatanios): Review from here onwards.
 
 /// Logical input boundary of a program, which holds its captures, the arrays of its session constants, and its public
 /// inputs, in that order.
@@ -1836,16 +1838,6 @@ impl LogicalInputBoundary {
     fn capture_count(&self) -> usize {
         self.source_capture_count + self.session_constants.len()
     }
-
-    // TODO(eaplatanios): Inline this.
-    /// Returns the sharding annotation of each logical input in the lowered module. An input is annotated as its
-    /// runtime array stores it, which replicates the dimensions that its placement leaves unconstrained, as the
-    /// StableHLO export of traced programs annotates it (refer to
-    /// [`Sharding::with_unconstrained_dimensions_replicated`]). Execution still expects the placement itself, which
-    /// describes the same buffers.
-    fn annotations(&self) -> Vec<Sharding> {
-        self.shardings.iter().map(Sharding::with_unconstrained_dimensions_replicated).collect()
-    }
 }
 
 /// Logical output boundary of a program, which holds its public outputs followed by the final states of its mutated
@@ -1854,10 +1846,6 @@ struct LogicalOutputBoundary {
     /// Type of each logical output.
     types: Vec<ArrayType>,
 
-    /// Sharding annotation of each logical output in the lowered module.
-    annotations: Vec<Sharding>,
-
-    // TODO(eaplatanios): How does this differ from `annotations`?
     /// Placement with which execution reconstructs each logical output, including over auto mesh axes.
     shardings: Vec<Sharding>,
 

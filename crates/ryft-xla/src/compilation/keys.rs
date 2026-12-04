@@ -57,6 +57,62 @@ impl DispatchKey {
         Self { kind, placements: None }
     }
 
+    /// Derives the retained dispatch key, the effective staged input types, and any options specialized on input
+    /// placements for one dispatch request. This function implements
+    /// [`CompilationDomain::dispatch_signature`](ryft_core::CompilationDomain::dispatch_signature) for
+    /// [`Session`](crate::Session).
+    pub(super) fn signature(
+        inputs: DispatchInputs<'_, Value>,
+        options: &CompilationOptions,
+    ) -> Result<(Self, Arc<[Type]>, Option<CompilationOptions>), Error> {
+        let mut inputs = match inputs {
+            DispatchInputs::Call(mut inputs) => {
+                // Available runtime values inform the staged types. The enclosing call determines actual placement.
+                for (input_type, input) in &mut inputs {
+                    if let (Type::Array(array_type), Some(Value::Array(array))) = (&*input_type, *input)
+                        && let Some(relocated_type) = array.relocatable_input_type(array_type)
+                    {
+                        *input_type = Type::Array(relocated_type);
+                    }
+                }
+                let (key, input_types) = normalize_dispatch_signature(inputs, options, None)?;
+                return Ok((key, input_types, None));
+            }
+            DispatchInputs::Values(inputs) => inputs,
+        };
+
+        // A relocatable input is specialized for the same type as in a staged call. The executable signature for
+        // other inputs records runtime placements that name auto mesh axes, which the input types omit.
+        let mut placements = None::<Vec<Option<Sharding>>>;
+        for (index, (input_type, input)) in inputs.iter_mut().enumerate() {
+            let placement = match (*input, &*input_type) {
+                (Value::Array(array), Type::Array(array_type)) => match array.relocatable_input_type(array_type) {
+                    Some(relocated_type) => {
+                        *input_type = Type::Array(relocated_type);
+                        None
+                    }
+                    None => array.sharding().references_auto_axis().then(|| array.sharding().clone()),
+                },
+                (Value::Array(array), _) => array.sharding().references_auto_axis().then(|| array.sharding().clone()),
+                _ => None,
+            };
+            match (placement, &mut placements) {
+                (Some(placement), placements) => {
+                    placements.get_or_insert_with(|| vec![None; index]).push(Some(placement))
+                }
+                (None, Some(placements)) => placements.push(None),
+                (None, None) => {}
+            }
+        }
+        let (key, input_types) = normalize_dispatch_signature(inputs, options, options.input_extent_bucketing())?;
+        let Some(placements) = placements.filter(|_| options.input_shardings().is_none()) else {
+            return Ok((key, input_types, None));
+        };
+        let placements: Arc<[_]> = placements.into();
+        let options = options.clone().with_input_placements(Arc::clone(&placements));
+        Ok((Self { placements: Some(placements), ..key }, input_types, Some(options)))
+    }
+
     /// Describes the ways in which this key differs from a `retained` key, for the explanations of dispatch misses that
     /// [`Session`](crate::Session) produces through
     /// [`CompilationDomain::dispatch_key_differences`](ryft_core::CompilationDomain::dispatch_key_differences). Exact
@@ -520,60 +576,6 @@ impl EagerDispatchKeyView for EagerDispatchQuery<'_> {
     fn mesh(&self) -> Option<&DeviceMesh> {
         self.mesh
     }
-}
-
-/// Derives the retained dispatch key, the effective staged input types, and any options specialized on input
-/// placements for one dispatch request. This function implements
-/// [`CompilationDomain::dispatch_signature`](ryft_core::CompilationDomain::dispatch_signature) for
-/// [`Session`](crate::Session).
-pub(super) fn dispatch_signature(
-    inputs: DispatchInputs<'_, Value>,
-    options: &CompilationOptions,
-) -> Result<(DispatchKey, Arc<[Type]>, Option<CompilationOptions>), Error> {
-    let mut inputs = match inputs {
-        DispatchInputs::Call(mut inputs) => {
-            // Available runtime values inform the staged types. The enclosing call determines actual placement.
-            for (input_type, input) in &mut inputs {
-                if let (Type::Array(array_type), Some(Value::Array(array))) = (&*input_type, *input)
-                    && let Some(relocated_type) = array.relocatable_input_type(array_type)
-                {
-                    *input_type = Type::Array(relocated_type);
-                }
-            }
-            let (key, input_types) = normalize_dispatch_signature(inputs, options, None)?;
-            return Ok((key, input_types, None));
-        }
-        DispatchInputs::Values(inputs) => inputs,
-    };
-
-    // A relocatable input is specialized for the same type as in a staged call. The executable signature for
-    // other inputs records runtime placements that name auto mesh axes, which the input types omit.
-    let mut placements = None::<Vec<Option<Sharding>>>;
-    for (index, (input_type, input)) in inputs.iter_mut().enumerate() {
-        let placement = match (*input, &*input_type) {
-            (Value::Array(array), Type::Array(array_type)) => match array.relocatable_input_type(array_type) {
-                Some(relocated_type) => {
-                    *input_type = Type::Array(relocated_type);
-                    None
-                }
-                None => array.sharding().references_auto_axis().then(|| array.sharding().clone()),
-            },
-            (Value::Array(array), _) => array.sharding().references_auto_axis().then(|| array.sharding().clone()),
-            _ => None,
-        };
-        match (placement, &mut placements) {
-            (Some(placement), placements) => placements.get_or_insert_with(|| vec![None; index]).push(Some(placement)),
-            (None, Some(placements)) => placements.push(None),
-            (None, None) => {}
-        }
-    }
-    let (key, input_types) = normalize_dispatch_signature(inputs, options, options.input_extent_bucketing())?;
-    let Some(placements) = placements.filter(|_| options.input_shardings().is_none()) else {
-        return Ok((key, input_types, None));
-    };
-    let placements: Arc<[_]> = placements.into();
-    let options = options.clone().with_input_placements(Arc::clone(&placements));
-    Ok((DispatchKey { placements: Some(placements), ..key }, input_types, Some(options)))
 }
 
 /// Encodes one boundary's input and output types using the canonical numbering of dimension variables of the
