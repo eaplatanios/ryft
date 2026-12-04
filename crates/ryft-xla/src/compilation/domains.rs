@@ -260,18 +260,18 @@ impl Session {
             .with_target_identity(self.target()?)
     }
 
-    // TODO(eaplatanios): Review from here onwards.
-
     /// Compiles a lowering through this session's client after resolving its runtime requirements, then derives the
     /// reusable execution metadata. A lowering without a target identity is rejected before anything is compiled.
     pub(crate) fn compile_program(&self, program: &LoweredProgram) -> Result<CompiledProgram, Error> {
         program.required_identity()?;
         let invocation = program.invocation();
         self.ensure_runtime_requirements(invocation.runtime_requirements())?;
+
         let pjrt_program = PjrtProgram::Mlir { bytecode: program.stable_hlo().as_bytes().to_vec() };
         let compilation_start = Instant::now();
         let executable = self.client().compile(&pjrt_program, invocation.pjrt_compilation_options())?;
         let compilation_duration = compilation_start.elapsed();
+
         // Resolve the runtime placement of every logical output. For outputs that lowering left open over auto mesh
         // axes, read the compiler's chosen `OpSharding`, restore any size-one declared axes omitted from storage
         // metadata ahead of any compiler-added auto axes, and verify agreement over all non-auto axes.
@@ -279,18 +279,22 @@ impl Session {
         let logical_output_shardings: Arc<[Sharding]> = if !logical_open_outputs.contains(&true) {
             invocation.logical_output_shardings().into()
         } else {
-            let incompatible = |reason: String| Error::Compilation(CompilationError::IncompatibleExecutable { reason });
             let op_shardings = executable.executable()?.output_shardings()?.ok_or_else(|| {
-                incompatible("the PJRT plugin does not report the output shardings that the compiler chose".to_string())
+                Error::Compilation(CompilationError::IncompatibleExecutable {
+                    reason: "the PJRT plugin does not report the output shardings that the compiler chose".to_string(),
+                })
             })?;
+
             let op_shardings = match op_shardings.as_slice() {
                 [sharding] if sharding.r#type == OpShardingType::Tuple as i32 => sharding.tuple_shardings.clone(),
                 _ => op_shardings,
             };
+
             let dimension_axes = |dimension: &ShardingDimension| match dimension {
                 ShardingDimension::Sharded(axes) => axes.clone(),
                 ShardingDimension::Replicated | ShardingDimension::Unconstrained => Vec::new(),
             };
+
             invocation
                 .logical_output_shardings()
                 .iter()
@@ -301,9 +305,13 @@ impl Session {
                     else {
                         return Ok(declared.clone());
                     };
+
                     let op_sharding = op_shardings.get(executable_index).ok_or_else(|| {
-                        incompatible(format!("the executable reports no sharding for output {executable_index}"))
+                        Error::Compilation(CompilationError::IncompatibleExecutable {
+                            reason: format!("the executable reports no sharding for output {executable_index}"),
+                        })
                     })?;
+
                     let mesh = declared.mesh();
                     op_sharding
                         .to_sharding(mesh, declared.rank())
@@ -320,11 +328,13 @@ impl Session {
                                             mesh.axis_index(axis).is_some_and(|index| mesh.axes()[index].size() > 1)
                                         })
                                         .collect::<Vec<_>>();
+
                                     if reported.len() < stored.len()
                                         || !reported.iter().zip(&stored).all(|(reported, stored)| reported == *stored)
                                     {
                                         return None;
                                     }
+
                                     declared.extend(reported[stored.len()..].iter().cloned());
                                     Some(if declared.is_empty() {
                                         ShardingDimension::Replicated
@@ -337,16 +347,21 @@ impl Session {
                         })
                         .filter(|sharding| sharding.without_auto_axes() == declared.without_auto_axes())
                         .ok_or_else(|| {
-                            incompatible(format!(
-                                "the compiler placed output {index} as {op_sharding:?}, which is not a placement over \
-                                 the mesh axes that agrees with its declared sharding `{declared}`",
-                            ))
+                            Error::Compilation(CompilationError::IncompatibleExecutable {
+                                reason: format!(
+                                    "the compiler placed output {index} as {op_sharding:?}, which is not a placement \
+                                     over the mesh axes that agrees with its declared sharding `{declared}`",
+                                ),
+                            })
                         })
                 })
                 .collect::<Result<_, _>>()?
         };
+
         CompiledProgram::new(program, executable, logical_output_shardings, compilation_duration)
     }
+
+    // TODO(eaplatanios): Review from here onwards.
 
     /// Validates ownership and the complete invocation contract before replacing a compiled executable.
     pub(crate) fn validate_replacement(
