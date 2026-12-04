@@ -227,7 +227,7 @@ mod tests {
                     },
                     vec![],
                     vec![Type::Array(r#type.clone())],
-                    CompilationOptions::new(mesh.clone()).with_kernel_compiler(binding),
+                    CompilationOptions::new(mesh.clone()).with_kernel_compiler_binding(binding),
                 )
                 .unwrap();
                 let compiled = staged.lower(&session).unwrap().compile(&session).unwrap();

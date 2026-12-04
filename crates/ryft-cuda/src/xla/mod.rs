@@ -1349,7 +1349,7 @@ mod tests {
             },
             vec![],
             definition.operation().input_types(),
-            CompilationOptions::new(mesh.clone()).with_kernel_compiler(compiler),
+            CompilationOptions::new(mesh.clone()).with_kernel_compiler_binding(compiler),
         )
         .unwrap();
         let lowered = staged.lower(&producer).unwrap();

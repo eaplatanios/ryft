@@ -68,7 +68,7 @@ let compiled = verified.compile(&compiler, &target, &options, &schedule)?;
 ```
 
 For XLA, enable this crate's `xla` feature and pass these choices with `ryft_triton::xla::TritonEmbedding` to
-`KernelCompilerBinding::new`, then select the binding through `CompilationOptions::with_kernel_compiler`. CUDA artifacts execute
+`KernelCompilerBinding::new`, then select the binding through `CompilationOptions::with_kernel_compiler_binding`. CUDA artifacts execute
 through the CUDA kernel runtime of `ryft-cuda` and ROCm artifacts through the ROCm kernel runtime of `ryft-rocm`.
 Sessions install neither, so add `ryft_cuda::xla::runtime_provider()` or `ryft_rocm::xla::runtime_provider()` to the
 session's `RuntimeExtensions`. Compiler and target selection are explicit.

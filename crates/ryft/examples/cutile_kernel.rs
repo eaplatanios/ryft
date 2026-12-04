@@ -93,7 +93,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         |_, _, inputs: Vec<CompilationTracer<Session>>| Ok(stage_kernel(inputs[0].context(), &definition, &inputs)?),
         vec![],
         definition.operation().input_types(),
-        CompilationOptions::new(mesh).with_kernel_compiler(binding),
+        CompilationOptions::new(mesh).with_kernel_compiler_binding(binding),
     )?;
 
     // Step 5. Lower and compile the program. Lowering compiles the kernel with cuTile and replaces its call with a

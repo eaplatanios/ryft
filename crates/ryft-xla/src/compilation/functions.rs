@@ -1455,14 +1455,14 @@ where
     }
 
     /// Returns the [`CompilationOptions`] with which functions derived from this one (e.g., its gradient) are compiled.
-    /// They keep the options that select how programs lower and compile (i.e., the mesh, the kernel compiler, the
-    /// ragged dot lowering strategy, whether unused inputs are kept, and the compiler option overrides) and drop the
-    /// ones that describe this function's own executable (i.e., its donation flags, input extent bucketing, and
-    /// feedback-directed profile), which do not apply to a derived function. `input_shardings` and `output_shardings`
-    /// are the sharding overrides of the inputs and outputs of the derived function, which carries the overrides of
-    /// this function for the inputs and outputs that it shares with it (refer to `repeated_boundary_shardings`), so
-    /// that its executable receives each such input where an execution of this function does, rather than gathering it
-    /// at its entry to split it again at the call of this function.
+    /// They keep the options that select how programs lower and compile (i.e., the mesh, the PJRT compilation option
+    /// overrides, the kernel compiler binding, the ragged dot lowering strategy, and whether unused inputs are kept)
+    /// and drop the ones that describe this function's own executable (i.e., its PJRT compilation options template,
+    /// donation flags, input extent bucketing, and feedback-directed profile), which do not apply to a derived
+    /// function. `input_shardings` and `output_shardings` are the sharding overrides of the inputs and outputs of the
+    /// derived function, which carries the overrides of this function for the inputs and outputs that it shares with
+    /// it (refer to `repeated_boundary_shardings`), so that its executable receives each such input where an execution
+    /// of this function does, rather than gathering it at its entry to split it again at the call of this function.
     fn derived_options(
         &self,
         input_shardings: Option<Vec<Sharding>>,
@@ -9467,24 +9467,24 @@ mod tests {
     }
 
     #[test]
-    fn test_compiled_function_gradient_keeps_compiler_options() {
+    fn test_compiled_function_gradient_keeps_pjrt_compilation_option_overrides() {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
         let engine = Session::builder().client(client).build().unwrap();
         let input_type = replicated_scalar_type(&mesh, DataType::F32);
 
-        // The gradient is compiled with the compiler option overrides of the function that it differentiates.
+        // The gradient is compiled with the PJRT compilation option overrides of the function that it differentiates.
         let function: CompiledFunction<ArrayType, ArrayType> = compile(
             |x| x.clone() * x,
             input_type,
             &engine,
             CompilationOptions::new(mesh)
-                .with_compiler_option("xla_cpu_enable_fast_math", OptionValue::BoolField(false)),
+                .with_pjrt_compilation_option_override("xla_cpu_enable_fast_math", OptionValue::BoolField(false)),
         )
         .unwrap();
         let gradient = function.gradient(&engine).unwrap();
         assert_eq!(
-            gradient.function.staged().options().compiler_options().collect::<Vec<_>>(),
+            gradient.function.staged().options().pjrt_compilation_option_overrides().collect::<Vec<_>>(),
             vec![("xla_cpu_enable_fast_math", &OptionValue::BoolField(false))],
         );
         assert_eq!(

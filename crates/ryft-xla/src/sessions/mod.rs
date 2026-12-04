@@ -4573,7 +4573,7 @@ pub(crate) mod tests {
                 matrix_unit_operand_precision: Precision::Highest as i32,
                 ..Default::default()
             })
-            .with_compiler_option("xla_cpu_enable_fast_math", OptionValue::BoolField(false));
+            .with_pjrt_compilation_option_override("xla_cpu_enable_fast_math", OptionValue::BoolField(false));
         let session =
             Session::builder().client(client).compilation_options(compilation_options.clone()).build().unwrap();
         assert_eq!(

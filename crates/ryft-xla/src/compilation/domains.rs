@@ -345,9 +345,9 @@ impl Session {
         let program = &program.pruned_for_lowering(target_platform, self.lowering_rules())?;
         // Kernel selection validates the actual attached body and discharges only its owned local state before the
         // ordinary reference discharge and effect gates. Existing lowering, caching, and runtime lifecycle then apply.
-        let kernel_compiler =
-            self.compilation_options().effective_kernel_compiler(options.session_compilation_options());
-        let selected = crate::kernels::select_kernels(program, kernel_compiler, || {
+        let kernel_compiler_binding =
+            self.compilation_options().effective_kernel_compiler_binding(options.session_compilation_options());
+        let selected = crate::kernels::select_kernels(program, kernel_compiler_binding, || {
             let target = self
                 .target()
                 .map_err(|error| crate::kernels::KernelEmbeddingError::Invalid { message: error.to_string() })?;
@@ -1777,7 +1777,7 @@ mod tests {
     }
 
     #[test]
-    fn test_session_lower_program_compilation_options_with_compiler_options() {
+    fn test_session_lower_program_compilation_options_with_pjrt_compilation_option_overrides() {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
         let option = |value| OptionOverride { value: Some(value) };
@@ -1791,15 +1791,15 @@ mod tests {
             .insert("xla_cpu_fast_math_honor_nans".to_string(), option(OptionValue::BoolField(false)));
         let compilation_options = SessionCompilationOptions::new()
             .with_pjrt_compilation_options(pjrt_options)
-            .with_compiler_option("xla_cpu_fast_math_honor_division", OptionValue::BoolField(true));
+            .with_pjrt_compilation_option_override("xla_cpu_fast_math_honor_division", OptionValue::BoolField(true));
         let session = Session::builder().client(client).compilation_options(compilation_options).build().unwrap();
         let program = external_reference_read_program(replicated_vector_type(&mesh, 2));
 
-        // Compiler option overrides are added to the template of the session, and they win over the overrides of the
-        // same names that the template holds.
+        // PJRT compilation option overrides are added to the template of the session, and they win over the overrides
+        // of the same names that the template holds.
         let options = CompilationOptions::new(mesh)
-            .with_compiler_option("xla_cpu_enable_fast_math", OptionValue::BoolField(false))
-            .with_compiler_option("xla_cpu_fast_math_honor_infs", OptionValue::BoolField(true));
+            .with_pjrt_compilation_option_override("xla_cpu_enable_fast_math", OptionValue::BoolField(false))
+            .with_pjrt_compilation_option_override("xla_cpu_fast_math_honor_infs", OptionValue::BoolField(true));
         let lowered = session.lower_program(&program, 0, &options).unwrap();
         let options = lowered.invocation().pjrt_compilation_options();
         assert_eq!(options.matrix_unit_operand_precision, Precision::Highest as i32);

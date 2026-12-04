@@ -775,7 +775,7 @@ fn execute_aot_case(
     let bundle = KernelAotBundle::compile(
         &definition,
         &producer,
-        CompilationOptions::new(mesh.clone()).with_kernel_compiler(binding.clone()),
+        CompilationOptions::new(mesh.clone()).with_kernel_compiler_binding(binding.clone()),
         1024,
     )
     .unwrap();
@@ -1081,7 +1081,7 @@ mod gpu {
             },
             input_types.clone(),
             &session,
-            CompilationOptions::new(mesh.clone()).with_kernel_compiler(binding),
+            CompilationOptions::new(mesh.clone()).with_kernel_compiler_binding(binding),
         )
         .unwrap();
         let inputs = input_types
@@ -1764,7 +1764,7 @@ mod cutile {
             },
             vec![],
             case.input_types.iter().cloned().map(ArrayIrType::Array).collect(),
-            ryft_xla::CompilationOptions::new(mesh.clone()).with_kernel_compiler(binding),
+            ryft_xla::CompilationOptions::new(mesh.clone()).with_kernel_compiler_binding(binding),
         )
         .unwrap();
         let lowered = staged.lower(&producer).unwrap();
@@ -2006,7 +2006,7 @@ mod cutile {
                     },
                     r#type.clone(),
                     &session,
-                    CompilationOptions::new(mesh.clone()).with_kernel_compiler(binding),
+                    CompilationOptions::new(mesh.clone()).with_kernel_compiler_binding(binding),
                 )
                 .unwrap();
                 let values = (0..17).map(|value| value as f32 - 8.0).collect::<Vec<_>>();
@@ -2167,7 +2167,7 @@ mod tuning {
                 },
                 vec![],
                 self.case.input_types.iter().cloned().map(ArrayIrType::Array).collect(),
-                CompilationOptions::new(self.mesh.clone()).with_kernel_compiler(binding),
+                CompilationOptions::new(self.mesh.clone()).with_kernel_compiler_binding(binding),
             )
             .map_err(error)?;
             // The existing lower/compile path performs real adapter admission before artifact lookup.
@@ -2721,7 +2721,7 @@ mod triton {
             },
             vec![],
             case.input_types.iter().cloned().map(ArrayIrType::Array).collect(),
-            CompilationOptions::new(mesh.clone()).with_kernel_compiler(binding),
+            CompilationOptions::new(mesh.clone()).with_kernel_compiler_binding(binding),
         )
         .unwrap();
         let lowered = staged.lower(&producer).unwrap();
