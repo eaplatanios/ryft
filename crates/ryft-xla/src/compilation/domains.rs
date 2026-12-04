@@ -1837,6 +1837,7 @@ impl LogicalInputBoundary {
         self.source_capture_count + self.session_constants.len()
     }
 
+    // TODO(eaplatanios): Inline this.
     /// Returns the sharding annotation of each logical input in the lowered module. An input is annotated as its
     /// runtime array stores it, which replicates the dimensions that its placement leaves unconstrained, as the
     /// StableHLO export of traced programs annotates it (refer to
@@ -1856,6 +1857,7 @@ struct LogicalOutputBoundary {
     /// Sharding annotation of each logical output in the lowered module.
     annotations: Vec<Sharding>,
 
+    // TODO(eaplatanios): How does this differ from `annotations`?
     /// Placement with which execution reconstructs each logical output, including over auto mesh axes.
     shardings: Vec<Sharding>,
 
@@ -1910,6 +1912,9 @@ fn validate_even_sharding(
 
     Ok(())
 }
+
+// TODO(eaplatanios): Make a pass over the `tests` module below making sure that its code complies with all of our
+//  conventions around test naming, placement, coverage, non-redundancy, code style, structure, documentation, etc.
 
 #[cfg(test)]
 mod tests {
