@@ -1,11 +1,3 @@
-//! Compiler diagnostics of compiled XLA programs.
-//!
-//! [`CompilationAnalysis`] normalizes the cost and memory properties that PJRT reports for one [`CompiledProgram`]
-//! into typed fields, retaining every raw property as an [`AnalysisValue`], and [`MemoryAnalysis`] holds the executable
-//! and allocator memory statistics. The [`AnalyzableCompilationDomain`] implementation of [`Session`] caches each
-//! analysis on its program. [`OptimizedProgram`] holds the optimized program that the backend returns on explicit
-//! inspection.
-
 use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
 use std::time::Duration;

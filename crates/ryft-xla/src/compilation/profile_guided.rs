@@ -1,15 +1,3 @@
-//! Adaptive XLA profile-guided recompilation.
-//!
-//! [`AdaptiveProfileGuidedFunction`] mirrors JAX's automatic Profile-Guided Latency Estimator flow while keeping
-//! the policy and lifecycle explicit. One caller at a time profiles the baseline executable. Other callers continue
-//! dispatching without waiting, and compilation occurs outside all adaptive state and dispatch locks. A compatible
-//! optimized executable is published only after compilation succeeds, and every failure path is bounded and observable.
-//!
-//! The processes of a distributed session that share compiled artifacts through an artifact exchange also share the
-//! aggregated profile, so that they all recompile the same program and can share its optimized executable as well.
-//! The exchange leader of the baseline program publishes its profile and the other processes recompile with it, as
-//! JAX shares its profiles between processes.
-
 // TODO(eaplatanios): Review this module.
 
 use std::sync::atomic::{AtomicUsize, Ordering};

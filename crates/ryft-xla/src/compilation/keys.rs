@@ -1,11 +1,3 @@
-//! Dispatch and cache keys of the XLA [`Session`](crate::Session).
-//!
-//! Three keys identify work at different levels. A [`DispatchKey`] selects a retained specialization of a dispatcher
-//! from the types and placements of its inputs. A [`CompilationKey`] is the complete canonical compilation contract
-//! of a [`LoweredProgram`], so equal keys mean that compiled artifacts are interchangeable, both in the compilation
-//! cache of a session and in a persistent cache. An `EagerDispatchKey` maps one eager operation application directly
-//! to its compiled program.
-
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, LazyLock};

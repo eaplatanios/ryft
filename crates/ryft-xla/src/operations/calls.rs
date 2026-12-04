@@ -6,7 +6,7 @@
 //! Lowering and eager application of [`CallOperation`], the staged call of a flat program, whose payload, boundary,
 //! type rule, and transform rules `ryft-core` owns (refer to the documentation of [`CallOperation`] for the boundary
 //! of a call and how program transforms keep it). A call whose callee names no devices runs where
-//! [Where Compiled Functions Run](crate::compilation::functions#where-compiled-functions-run) states, which is that an
+//! [Where Compiled Functions Run](crate::compilation#where-compiled-functions-run) states, which is that an
 //! application by a session reads the mesh of its function (refer to [`CallOperation::function_mesh`]) and that a
 //! nested call follows its caller. Each entry point of this crate honors the boundary of a call as follows:
 //!

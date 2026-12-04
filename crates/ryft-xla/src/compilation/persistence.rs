@@ -1,22 +1,3 @@
-//! Persistent serialization of compiled XLA executables together with their invocation contracts.
-//!
-//! `CompiledProgram::serialize` writes a versioned envelope that consists of a fixed magic header, the little-endian
-//! length of a JSON metadata record, that record, and the serialized PJRT executable bytes. The metadata records
-//! everything that executions need besides the native executable (i.e., the logical signature with its shared dynamic
-//! dimension variables, the mapping between logical values and executable slots, external reference states,
-//! effects, runtime requirements, shardings, the device mesh and assignment, and the identity of the target and the
-//! compiler) in stable explicit encodings rather than Rust enum discriminants.
-//!
-//! `Session::restore_compiled_program` validates that metadata against the loading session and the requesting
-//! lowered program before it loads the native bytes, and binds the executable to the devices of that program when the
-//! platform identifies devices by position. `Session::load_compiled_program` loads an envelope with the contract and
-//! the devices that it was written with. Envelopes from other schemas, targets, compilers, meshes, or device
-//! assignments load as `None` so that callers can recompile, while malformed metadata of a supported schema is an
-//! error. Persistent cache directories must be trusted sources of executable code.
-//!
-//! `PersistentArraySignature::into_canonical` also provides the representation of program input and output types
-//! that compilation keys use, which omits the diagnostic names of dimension variables.
-
 use std::time::Duration;
 
 use prost::Message;

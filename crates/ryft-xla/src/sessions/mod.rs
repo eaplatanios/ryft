@@ -374,7 +374,7 @@ impl Session {
     /// inputs and arrays move onto `mesh` whatever their logical mesh. A region that was traced at the type of an
     /// uncommitted input over another logical mesh (i.e., one split along the axes of that mesh) is rejected before
     /// any work is submitted, because the move would change that type. Place such an input on `mesh` first. Refer to
-    /// [Where Compiled Functions Run](crate::compilation::functions#where-compiled-functions-run) for the analogous
+    /// [Where Compiled Functions Run](crate::compilation#where-compiled-functions-run) for the analogous
     /// rule of compiled functions.
     #[inline]
     pub fn with_device_mesh(&self, mesh: DeviceMesh) -> Self {

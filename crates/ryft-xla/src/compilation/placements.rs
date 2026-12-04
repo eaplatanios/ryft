@@ -1,13 +1,3 @@
-//! Placement rules of the boundary of an executable: where the inputs, the captures, the session constants, and the
-//! outputs of a compiled program live, and which executions commit their outputs to their devices.
-//!
-//! Lowering resolves the boundary of an executable with these rules (refer to
-//! [`domains`](crate::compilation::domains)). [`with_input_shardings`] applies input sharding overrides to input types
-//! before staging, `placed_constant` places a captured array on the mesh of a function, `validate_placements` checks
-//! the placement requests of a program against its mesh, and `commits_public_outputs` owns the rule by which
-//! executions commit their outputs. Compilation then reads the placements that the compiler chose for the outputs that
-//! lowering left open (refer to `resolve_logical_output_shardings`).
-
 use std::sync::Arc;
 
 use ryft_core::{

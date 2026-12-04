@@ -422,7 +422,7 @@ impl CompilationOptions {
     /// Constructs options for `mesh` with no sharding overrides or donation and with no per-compilation overrides of
     /// the session's [`SessionCompilationOptions`]. Where a function compiled with these options runs, and whether it
     /// commits its results, is stated in
-    /// ["Where Compiled Functions Run"](crate::compilation::functions#where-compiled-functions-run).
+    /// ["Where Compiled Functions Run"](crate::compilation#where-compiled-functions-run).
     #[inline]
     pub fn new(mesh: DeviceMesh) -> Self {
         Self {
@@ -446,7 +446,7 @@ impl CompilationOptions {
     /// Executions reshard concrete inputs to them, and calls of the staged function bring their inputs to them in the
     /// calling context. Their number must equal the flat input arity, and a mismatch surfaces as
     /// [`CompilationError::ShardingCountMismatch`](crate::CompilationError::ShardingCountMismatch).
-    /// Refer to the [`functions`](crate::compilation::functions) module documentation for more information.
+    /// Refer to the [`compilation`](crate::compilation) module documentation for more information.
     #[inline]
     pub fn with_input_shardings(mut self, input_shardings: Vec<Sharding>) -> Self {
         self.input_shardings = Some(input_shardings);
