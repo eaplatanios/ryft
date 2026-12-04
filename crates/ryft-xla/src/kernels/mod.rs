@@ -482,6 +482,7 @@ pub(crate) mod tests {
 
     use indoc::{formatdoc, indoc};
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         Array, ArrayIrOperation, ArrayIrValue, ArrayOperation, Context, DataType, Dimension, DimensionBounds,
         DimensionSubOperation, DimensionType, DimensionValue, EffectClasses, LogicalMesh, MeshAxis,
@@ -497,6 +498,107 @@ pub(crate) mod tests {
     use crate::{Constant, Operation};
 
     use super::*;
+
+    /// Typed fixture compiler of any extension family that admits only a caller-selected target and retains exact
+    /// option identity.
+    pub(super) struct FixtureCompiler;
+
+    impl<Extension: PortableKernelExtension> KernelCompiler<Extension> for FixtureCompiler {
+        type Target = FixtureTarget;
+        type Options = u32;
+        type Output = ();
+        type Error = std::io::Error;
+
+        fn admit(
+            &self,
+            kernel: &VerifiedKernel<'_, Extension>,
+            target: &FixtureTarget,
+            options: &u32,
+            schedule: &KernelSchedule,
+        ) -> Result<(), KernelCompilationError<std::io::Error>> {
+            let _ = (kernel, options, schedule);
+            if target.0 {
+                Ok(())
+            } else {
+                Err(KernelCompilationError::Unavailable { message: "fixture target unavailable".to_owned() })
+            }
+        }
+
+        fn configuration_key(
+            &self,
+            target: &FixtureTarget,
+            options: &u32,
+            schedule: &KernelSchedule,
+        ) -> Result<Vec<u8>, KernelCompilationError<std::io::Error>> {
+            let _ = schedule;
+            let mut key = vec![u8::from(target.0)];
+            key.extend_from_slice(&options.to_le_bytes());
+            Ok(key)
+        }
+
+        fn compile(
+            &self,
+            kernel: &VerifiedKernel<'_, Extension>,
+            target: &FixtureTarget,
+            options: &u32,
+            schedule: &KernelSchedule,
+        ) -> Result<(), KernelCompilationError<std::io::Error>> {
+            let _ = (kernel, target, schedule);
+            if *options == u32::MAX {
+                return Err(KernelCompilationError::Compiler(std::io::Error::other("fixture compiler failed")));
+            }
+            Ok(())
+        }
+    }
+
+    /// Explicit fixture target whose admission checks the actual execution platform first.
+    pub(super) struct FixtureTarget(pub(super) bool);
+
+    impl KernelTarget for FixtureTarget {
+        fn admit_execution(&self, facts: &KernelExecutionFacts) -> Result<(), KernelEmbeddingError> {
+            if facts.platform_name() != "fixture" {
+                return Err(KernelEmbeddingError::Invalid {
+                    message: "fixture execution platform mismatch".to_owned(),
+                });
+            }
+            Ok(())
+        }
+    }
+
+    /// Deferred output written by hand, whose identity includes its actual handler selection.
+    pub(super) struct FixtureEmbedding(pub(super) &'static str);
+
+    impl<Extension: PortableKernelExtension> KernelOutputEmbedding<(), Extension> for FixtureEmbedding {
+        fn configuration_key(&self) -> Result<Vec<u8>, KernelEmbeddingError> {
+            Ok(self.0.as_bytes().to_vec())
+        }
+
+        fn custom_call(
+            &self,
+            kernel: &VerifiedKernel<'_, Extension>,
+            output: &(),
+        ) -> Result<CustomCallOperation, KernelEmbeddingError> {
+            let _ = output;
+            Ok(CustomCallOperation::new(
+                self.0,
+                vec![kernel.definition().operation().parameters()[0].r#type().into_owned()],
+            )
+            .with_input_output_alias(0, 0)?)
+        }
+    }
+
+    /// Shares an inert compiler identity for option, selection, and persistence tests.
+    pub(crate) fn binding(options: u32) -> KernelCompilerBinding {
+        KernelCompilerBinding::new(
+            FixtureCompiler,
+            FixtureTarget(true),
+            options,
+            KernelSchedule::default(),
+            FixtureEmbedding("ryft.test.aot"),
+            1,
+        )
+        .unwrap()
+    }
 
     /// A scalar identity with a functional read-write alias and no external reference slot.
     pub(crate) fn definition() -> KernelDefinition {

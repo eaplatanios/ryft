@@ -449,8 +449,7 @@ pub(crate) mod tests {
     };
     use ryft_kernels::{Grid, KernelCallOperation};
 
-    use crate::kernels::staging::tests::binding;
-    use crate::kernels::tests::definition;
+    use crate::kernels::tests::{binding, definition};
     use crate::tests::execution_client;
     use crate::{FromPjrt, Session};
 

@@ -1817,7 +1817,7 @@ fn definition_from_body(
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use std::error::Error as _;
     use std::hash::{BuildHasher, RandomState};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1843,6 +1843,7 @@ pub(crate) mod tests {
     };
     use ryft_pjrt::{ClientOptions, CpuClientOptions};
 
+    use crate::kernels::tests::{FixtureCompiler as Compiler, FixtureEmbedding as Embedding, FixtureTarget, binding};
     use crate::kernels::{KernelEmbeddingError, KernelOutputEmbedding};
     use crate::{Array, ArrayConstant, CompilationOptions, FromPjrt, Platform, Session, Value};
 
@@ -1931,94 +1932,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Typed fixture compiler of any extension family that admits only a caller-selected target and retains exact
-    /// option identity.
-    struct Compiler;
-
-    impl<Extension: PortableKernelExtension> KernelCompiler<Extension> for Compiler {
-        type Target = FixtureTarget;
-        type Options = u32;
-        type Output = ();
-        type Error = std::io::Error;
-
-        fn admit(
-            &self,
-            kernel: &VerifiedKernel<'_, Extension>,
-            target: &FixtureTarget,
-            options: &u32,
-            schedule: &KernelSchedule,
-        ) -> Result<(), KernelCompilationError<std::io::Error>> {
-            let _ = (kernel, options, schedule);
-            if target.0 {
-                Ok(())
-            } else {
-                Err(KernelCompilationError::Unavailable { message: "fixture target unavailable".to_owned() })
-            }
-        }
-
-        fn configuration_key(
-            &self,
-            target: &FixtureTarget,
-            options: &u32,
-            schedule: &KernelSchedule,
-        ) -> Result<Vec<u8>, KernelCompilationError<std::io::Error>> {
-            let _ = schedule;
-            let mut key = vec![u8::from(target.0)];
-            key.extend_from_slice(&options.to_le_bytes());
-            Ok(key)
-        }
-
-        fn compile(
-            &self,
-            kernel: &VerifiedKernel<'_, Extension>,
-            target: &FixtureTarget,
-            options: &u32,
-            schedule: &KernelSchedule,
-        ) -> Result<(), KernelCompilationError<std::io::Error>> {
-            let _ = (kernel, target, schedule);
-            if *options == u32::MAX {
-                return Err(KernelCompilationError::Compiler(std::io::Error::other("fixture compiler failed")));
-            }
-            Ok(())
-        }
-    }
-
-    /// Explicit fixture target whose admission checks the actual execution platform first.
-    struct FixtureTarget(bool);
-
-    impl KernelTarget for FixtureTarget {
-        fn admit_execution(&self, facts: &KernelExecutionFacts) -> Result<(), KernelEmbeddingError> {
-            if facts.platform_name != "fixture" {
-                return Err(KernelEmbeddingError::Invalid {
-                    message: "fixture execution platform mismatch".to_owned(),
-                });
-            }
-            Ok(())
-        }
-    }
-
-    /// Deferred output written by hand, whose identity includes its actual handler selection.
-    struct Embedding(&'static str);
-
-    impl<Extension: PortableKernelExtension> KernelOutputEmbedding<(), Extension> for Embedding {
-        fn configuration_key(&self) -> Result<Vec<u8>, KernelEmbeddingError> {
-            Ok(self.0.as_bytes().to_vec())
-        }
-
-        fn custom_call(
-            &self,
-            kernel: &VerifiedKernel<'_, Extension>,
-            output: &(),
-        ) -> Result<CustomCallOperation, KernelEmbeddingError> {
-            let _ = output;
-            Ok(CustomCallOperation::new(
-                self.0,
-                vec![kernel.definition().operation().parameters()[0].r#type().into_owned()],
-            )
-            .with_input_output_alias(0, 0)?)
-        }
-    }
-
     /// Deterministic execution facts for the embedding fixture written by hand.
     fn facts() -> Result<KernelExecutionFacts, KernelEmbeddingError> {
         Ok(KernelExecutionFacts {
@@ -2029,20 +1942,6 @@ pub(crate) mod tests {
             attributes: Default::default(),
             devices: vec![],
         })
-    }
-
-    /// Shares an inert compiler identity for selection tests and for persistence tests that execute ordinary PJRT
-    /// programs.
-    pub(crate) fn binding(options: u32) -> KernelCompilerBinding {
-        KernelCompilerBinding::new(
-            Compiler,
-            FixtureTarget(true),
-            options,
-            KernelSchedule::default(),
-            Embedding("ryft.test.aot"),
-            1,
-        )
-        .unwrap()
     }
 
     /// A scalar floating-point identity whose native body stays opaque to derivative construction.

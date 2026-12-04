@@ -774,6 +774,7 @@ mod tests {
     use ryft_pjrt::{ClientOptions, CpuClientOptions, load_cpu_plugin};
 
     use crate::distributed::tests::{run_cpu_processes, test_process};
+    use crate::kernels::tests::binding;
     use crate::tests::{cpu_client, execution_client};
     use crate::{Platform, Session};
 
@@ -781,7 +782,7 @@ mod tests {
 
     /// Produces a real scalar identity loaded on the CPU through the existing AOT persistence fixture.
     fn loaded(session: &crate::Session, mesh: &DeviceMesh, compiler_options: u32) -> LoadedKernel {
-        let compiler = crate::kernels::staging::tests::binding(compiler_options);
+        let compiler = binding(compiler_options);
         crate::kernels::aot::tests::executable_bundle(session, mesh, DataType::I32, false, &compiler)
             .load(session, &compiler, mesh)
             .unwrap()

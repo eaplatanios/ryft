@@ -1239,37 +1239,25 @@ impl ClientCompilationProbeCache {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::io::ErrorKind;
 
     use pretty_assertions::assert_eq;
     use ryft_core::{Device, ShardingDimension};
     use ryft_pjrt::protos::{OptionOverride, Precision};
 
-    use crate::tests::{device_mesh_2x2, hash_of};
+    use crate::kernels::tests::binding;
+    use crate::tests::{cpu_client, device_mesh_2x2, hash_of};
 
     use super::*;
-
-    #[test]
-    fn test_supports_shardy() {
-        let first = crate::tests::cpu_client(1);
-        let second = crate::tests::cpu_client(2);
-        let first_entry = ClientCompilationProbeCache::for_client(first);
-        assert!(Arc::ptr_eq(&first_entry, &ClientCompilationProbeCache::for_client(first)));
-        assert!(!Arc::ptr_eq(&first_entry, &ClientCompilationProbeCache::for_client(second)));
-        assert_eq!(first.supports_shardy(), Ok(true));
-        assert_eq!(*first_entry.shardy.lock().unwrap(), Some(true));
-    }
 
     #[test]
     fn test_feedback_directed_profile_new() {
         let profile = FeedbackDirectedProfile::new(vec![1, 2, 3, 4]);
         assert_eq!(profile.bytes(), &[1, 2, 3, 4]);
         assert_eq!(profile.version(), 0);
-        assert_eq!(profile.clone().with_version(7).version(), 7);
         assert_eq!(
             profile.digest(),
             [
@@ -1277,6 +1265,13 @@ mod tests {
                 197, 53, 110, 108, 119, 232, 155, 106, 128, 106,
             ],
         );
+
+        let versioned = profile.clone().with_version(7);
+        assert_eq!(versioned.version(), 7);
+        assert_eq!(versioned.bytes(), profile.bytes());
+        assert_eq!(versioned.digest(), profile.digest());
+        assert_ne!(versioned, profile);
+        assert_ne!(hash_of(&versioned), hash_of(&profile));
     }
 
     #[test]
@@ -1288,13 +1283,6 @@ mod tests {
         let restored = FeedbackDirectedProfile::from_file(&path).unwrap().with_version(7);
         assert_eq!(restored, profile);
         assert_eq!(restored.digest(), profile.digest());
-
-        let devices = [Device::new(0, 0), Device::new(1, 0)];
-        let baseline = PjrtCompilationOptions::default().for_program(&devices, true, None);
-        let profiled = PjrtCompilationOptions::default().for_program(&devices, true, Some(&profile));
-        assert_eq!(baseline.executable_build_options.unwrap().fdo_profile, Vec::<u8>::new());
-        assert_eq!(profiled.executable_build_options.unwrap().fdo_profile, vec![1, 2, 3, 4]);
-        assert_eq!(profiled.profile_version, 7);
     }
 
     #[test]
@@ -1309,32 +1297,72 @@ mod tests {
     #[test]
     fn test_canonical_new() {
         let mut left = PjrtCompilationOptions::default();
-        left.environment_option_overrides.insert("z".into(), OptionOverride::default());
-        left.environment_option_overrides.insert("a".into(), OptionOverride::default());
+        left.environment_option_overrides.insert("z".to_string(), OptionOverride::default());
+        left.environment_option_overrides.insert("a".to_string(), OptionOverride::default());
         left.executable_build_options = Some(ExecutableCompilationOptions {
             debug_options: Some(DebugOptions {
-                xla_backend_extra_options: [("z".into(), "2".into()), ("a".into(), "1".into())].into_iter().collect(),
+                xla_backend_extra_options: [("z".to_string(), "2".to_string()), ("a".to_string(), "1".to_string())]
+                    .into_iter()
+                    .collect(),
                 ..DebugOptions::default()
             }),
             ..ExecutableCompilationOptions::default()
         });
         let mut right = PjrtCompilationOptions::default();
-        right.environment_option_overrides.insert("a".into(), OptionOverride::default());
-        right.environment_option_overrides.insert("z".into(), OptionOverride::default());
+        right.environment_option_overrides.insert("a".to_string(), OptionOverride::default());
+        right.environment_option_overrides.insert("z".to_string(), OptionOverride::default());
         right.executable_build_options = Some(ExecutableCompilationOptions {
             debug_options: Some(DebugOptions {
-                xla_backend_extra_options: [("a".into(), "1".into()), ("z".into(), "2".into())].into_iter().collect(),
+                xla_backend_extra_options: [("a".to_string(), "1".to_string()), ("z".to_string(), "2".to_string())]
+                    .into_iter()
+                    .collect(),
                 ..DebugOptions::default()
             }),
             ..ExecutableCompilationOptions::default()
         });
 
-        assert_eq!(left, right);
-        // Options whose maps were filled in another order are equal and hash alike, and their encodings are the same.
-        assert_eq!(Canonical::new(left.clone()), Canonical::new(right.clone()));
-        assert_eq!(hash_of(&Canonical::new(left.clone())), hash_of(&Canonical::new(right.clone())));
-        assert_eq!(left.encode_canonical(), right.encode_canonical());
-        assert_ne!(Canonical::new(left), Canonical::new(PjrtCompilationOptions::default()));
+        // Options whose maps were filled in another order are equal, hash alike, and match in map lookups.
+        let canonical_left = Canonical::new(left);
+        let canonical_right = Canonical::new(right);
+        assert_eq!(canonical_left, canonical_right);
+        assert_eq!(hash_of(&canonical_left), hash_of(&canonical_right));
+        assert_ne!(canonical_left, Canonical::new(PjrtCompilationOptions::default()));
+        let entries = HashMap::from([(canonical_left, "matched")]);
+        assert_eq!(entries.get(&canonical_right), Some(&"matched"));
+    }
+
+    #[test]
+    fn test_canonical_option_overrides() {
+        // Insertion order and replaced entries leave no trace in the canonical encoding.
+        let mut first = Canonical::<BTreeMap<String, OptionOverride>>::default();
+        first.insert("second".to_string(), OptionOverride { value: Some(OptionValue::IntField(2)) });
+        first.insert("first".to_string(), OptionOverride { value: Some(OptionValue::BoolField(true)) });
+        first.insert("second".to_string(), OptionOverride { value: Some(OptionValue::StringField("3".to_string())) });
+
+        let mut second = Canonical::<BTreeMap<String, OptionOverride>>::default();
+        second.insert("first".to_string(), OptionOverride { value: Some(OptionValue::BoolField(true)) });
+        let mut extension = Canonical::<BTreeMap<String, OptionOverride>>::default();
+        extension
+            .insert("second".to_string(), OptionOverride { value: Some(OptionValue::StringField("3".to_string())) });
+        second.extend(&extension);
+
+        assert_eq!(first, second);
+        assert_eq!(hash_of(&first), hash_of(&second));
+        assert_ne!(first, Canonical::default());
+
+        // Floating-point option values compare and hash by their bit representation.
+        let mut first_nan = Canonical::<BTreeMap<String, OptionOverride>>::default();
+        first_nan.insert("x".to_string(), OptionOverride { value: Some(OptionValue::DoubleField(f64::NAN)) });
+        let mut second_nan = Canonical::<BTreeMap<String, OptionOverride>>::default();
+        second_nan.insert("x".to_string(), OptionOverride { value: Some(OptionValue::DoubleField(f64::NAN)) });
+        let mut positive_zero = Canonical::<BTreeMap<String, OptionOverride>>::default();
+        positive_zero.insert("x".to_string(), OptionOverride { value: Some(OptionValue::DoubleField(0.0)) });
+        let mut negative_zero = Canonical::<BTreeMap<String, OptionOverride>>::default();
+        negative_zero.insert("x".to_string(), OptionOverride { value: Some(OptionValue::DoubleField(-0.0)) });
+
+        assert_eq!(first_nan, second_nan);
+        assert_eq!(hash_of(&first_nan), hash_of(&second_nan));
+        assert_ne!(positive_zero, negative_zero);
     }
 
     #[test]
@@ -1356,7 +1384,32 @@ mod tests {
         assert_eq!(configured.pjrt_compilation_options(), Some(&pjrt_options));
         assert_ne!(configured, options);
         assert_ne!(hash_of(&configured), hash_of(&options));
+
+        // Explicit default PJRT options still differ from leaving the template unset.
         assert_ne!(options.clone().with_pjrt_compilation_options(PjrtCompilationOptions::default()), options);
+    }
+
+    #[test]
+    fn test_session_compilation_options_without_pjrt_compilation_options() {
+        let compiler_binding = binding(1);
+        let options = SessionCompilationOptions::new()
+            .with_pjrt_compilation_options(PjrtCompilationOptions {
+                matrix_unit_operand_precision: Precision::Highest as i32,
+                ..Default::default()
+            })
+            .with_pjrt_compilation_option_override("shared", OptionValue::IntField(2))
+            .with_pjrt_compilation_option_override("from_session", OptionValue::BoolField(true))
+            .with_kernel_compiler_binding(compiler_binding.clone())
+            .with_ragged_dot_lowering_strategy(RaggedDotLoweringStrategy::Instruction);
+
+        let stripped = options.without_pjrt_compilation_options();
+        assert_eq!(stripped.pjrt_compilation_options(), None);
+        assert_eq!(
+            stripped.pjrt_compilation_option_overrides().collect::<Vec<_>>(),
+            vec![("from_session", &OptionValue::BoolField(true)), ("shared", &OptionValue::IntField(2))],
+        );
+        assert_eq!(stripped.kernel_compiler_binding(), Some(&compiler_binding));
+        assert_eq!(stripped.ragged_dot_lowering_strategy(), Some(RaggedDotLoweringStrategy::Instruction));
     }
 
     #[test]
@@ -1370,6 +1423,25 @@ mod tests {
             vec![("first", &OptionValue::BoolField(true)), ("second", &OptionValue::StringField("3".to_string()))],
         );
         assert_eq!(options.pjrt_compilation_options(), None);
+
+        let ordered = SessionCompilationOptions::new()
+            .with_pjrt_compilation_option_override("first", OptionValue::BoolField(true))
+            .with_pjrt_compilation_option_override("second", OptionValue::StringField("3".to_string()));
+        assert_eq!(options, ordered);
+        assert_eq!(hash_of(&options), hash_of(&ordered));
+        assert_ne!(options, SessionCompilationOptions::new());
+    }
+
+    #[test]
+    fn test_session_compilation_options_with_kernel_compiler_binding() {
+        let first = binding(1);
+        let second = binding(2);
+        let options = SessionCompilationOptions::new().with_kernel_compiler_binding(first.clone());
+        let other = SessionCompilationOptions::new().with_kernel_compiler_binding(second);
+        assert_eq!(options.kernel_compiler_binding(), Some(&first));
+        assert_ne!(options, SessionCompilationOptions::new());
+        assert_ne!(options, other);
+        assert_ne!(hash_of(&options), hash_of(&other));
     }
 
     #[test]
@@ -1377,6 +1449,7 @@ mod tests {
         let options =
             SessionCompilationOptions::new().with_ragged_dot_lowering_strategy(RaggedDotLoweringStrategy::Instruction);
         assert_eq!(options.ragged_dot_lowering_strategy(), Some(RaggedDotLoweringStrategy::Instruction));
+
         // An explicit default differs from leaving the strategy unset so a per-compilation override can revert a
         // session default back to `Decomposition`.
         let explicit_default = SessionCompilationOptions::new()
@@ -1386,59 +1459,84 @@ mod tests {
     }
 
     #[test]
-    fn test_session_compilation_options_merge() {
-        let option = |value| OptionOverride { value: Some(value) };
-        let mut session_pjrt =
+    fn test_session_compilation_options_pjrt_compilation_options_with_overrides() {
+        // Without a template, overrides layer onto default PJRT compilation options.
+        let from_default = SessionCompilationOptions::new()
+            .with_pjrt_compilation_option_override("only_override", OptionValue::BoolField(true))
+            .pjrt_compilation_options_with_overrides();
+        assert_eq!(from_default.matrix_unit_operand_precision, Precision::Default as i32);
+        assert_eq!(
+            from_default.environment_option_overrides.get("only_override"),
+            Some(&OptionOverride { value: Some(OptionValue::BoolField(true)) }),
+        );
+
+        // With a template, overrides preserve template fields and template-only overrides while winning on collisions.
+        let mut template =
             PjrtCompilationOptions { matrix_unit_operand_precision: Precision::Highest as i32, ..Default::default() };
-        session_pjrt
+        template
             .environment_option_overrides
-            .insert("from_pjrt".to_string(), option(OptionValue::BoolField(true)));
-        session_pjrt
+            .insert("from_template".to_string(), OptionOverride { value: Some(OptionValue::BoolField(true)) });
+        template
             .environment_option_overrides
-            .insert("shared".to_string(), option(OptionValue::IntField(1)));
-        let session = SessionCompilationOptions::new()
-            .with_pjrt_compilation_options(session_pjrt)
+            .insert("shared".to_string(), OptionOverride { value: Some(OptionValue::IntField(1)) });
+
+        let effective = SessionCompilationOptions::new()
+            .with_pjrt_compilation_options(template)
             .with_pjrt_compilation_option_override("shared", OptionValue::IntField(2))
             .with_pjrt_compilation_option_override("from_session", OptionValue::BoolField(true))
+            .pjrt_compilation_options_with_overrides();
+        assert_eq!(effective.matrix_unit_operand_precision, Precision::Highest as i32);
+        assert_eq!(
+            effective.environment_option_overrides.get("from_template"),
+            Some(&OptionOverride { value: Some(OptionValue::BoolField(true)) }),
+        );
+        assert_eq!(
+            effective.environment_option_overrides.get("shared"),
+            Some(&OptionOverride { value: Some(OptionValue::IntField(2)) }),
+        );
+        assert_eq!(
+            effective.environment_option_overrides.get("from_session"),
+            Some(&OptionOverride { value: Some(OptionValue::BoolField(true)) }),
+        );
+    }
+
+    #[test]
+    fn test_session_compilation_options_merge() {
+        let session_binding = binding(1);
+        let override_binding = binding(2);
+        let mut session_pjrt_options =
+            PjrtCompilationOptions { matrix_unit_operand_precision: Precision::Highest as i32, ..Default::default() };
+        session_pjrt_options
+            .environment_option_overrides
+            .insert("from_pjrt".to_string(), OptionOverride { value: Some(OptionValue::BoolField(true)) });
+        session_pjrt_options
+            .environment_option_overrides
+            .insert("shared".to_string(), OptionOverride { value: Some(OptionValue::IntField(1)) });
+        let session = SessionCompilationOptions::new()
+            .with_pjrt_compilation_options(session_pjrt_options)
+            .with_pjrt_compilation_option_override("shared", OptionValue::IntField(2))
+            .with_pjrt_compilation_option_override("from_session", OptionValue::BoolField(true))
+            .with_kernel_compiler_binding(session_binding.clone())
             .with_ragged_dot_lowering_strategy(RaggedDotLoweringStrategy::Instruction);
 
         // Unset overrides inherit session settings, while explicit overrides win (including reverting to defaults).
-        assert_eq!(
-            SessionCompilationOptions::new()
-                .merge(&SessionCompilationOptions::new())
-                .ragged_dot_lowering_strategy(),
-            None,
-        );
-        assert_eq!(
-            session.merge(&SessionCompilationOptions::new()).ragged_dot_lowering_strategy(),
-            Some(RaggedDotLoweringStrategy::Instruction),
-        );
-        assert_eq!(
-            session
-                .merge(
-                    &SessionCompilationOptions::new()
-                        .with_ragged_dot_lowering_strategy(RaggedDotLoweringStrategy::Decomposition),
-                )
-                .ragged_dot_lowering_strategy(),
-            Some(RaggedDotLoweringStrategy::Decomposition),
-        );
+        let empty_merged = SessionCompilationOptions::new().merge(&SessionCompilationOptions::new());
+        assert_eq!(empty_merged.kernel_compiler_binding(), None);
+        assert_eq!(empty_merged.ragged_dot_lowering_strategy(), None);
 
-        // `pjrt_compilation_options_with_overrides` layers `pjrt_compilation_option_overrides` onto
-        // `pjrt_compilation_options`.
-        let effective = session.pjrt_compilation_options_with_overrides();
-        assert_eq!(effective.matrix_unit_operand_precision, Precision::Highest as i32);
-        assert_eq!(
-            effective.environment_option_overrides.get("from_pjrt"),
-            Some(&option(OptionValue::BoolField(true))),
-        );
-        assert_eq!(effective.environment_option_overrides.get("shared"), Some(&option(OptionValue::IntField(2))));
-        assert_eq!(
-            effective.environment_option_overrides.get("from_session"),
-            Some(&option(OptionValue::BoolField(true))),
-        );
+        let inherited = session.merge(&SessionCompilationOptions::new());
+        assert_eq!(inherited.kernel_compiler_binding(), Some(&session_binding));
+        assert_eq!(inherited.ragged_dot_lowering_strategy(), Some(RaggedDotLoweringStrategy::Instruction));
 
-        // Per-compilation option overrides layer on top of session options, while `pjrt_compilation_options` replaces
-        // the session PJRT template and session overrides as a whole.
+        let overridden = session.merge(
+            &SessionCompilationOptions::new()
+                .with_kernel_compiler_binding(override_binding.clone())
+                .with_ragged_dot_lowering_strategy(RaggedDotLoweringStrategy::Decomposition),
+        );
+        assert_eq!(overridden.kernel_compiler_binding(), Some(&override_binding));
+        assert_eq!(overridden.ragged_dot_lowering_strategy(), Some(RaggedDotLoweringStrategy::Decomposition));
+
+        // Option overrides without a PJRT template layer on top of session options.
         let layered = session
             .merge(
                 &SessionCompilationOptions::new()
@@ -1446,13 +1544,20 @@ mod tests {
             )
             .pjrt_compilation_options_with_overrides();
         assert_eq!(layered.matrix_unit_operand_precision, Precision::Highest as i32);
-        assert_eq!(layered.environment_option_overrides.get("from_pjrt"), Some(&option(OptionValue::BoolField(true))),);
-        assert_eq!(layered.environment_option_overrides.get("shared"), Some(&option(OptionValue::IntField(3))));
+        assert_eq!(
+            layered.environment_option_overrides.get("from_pjrt"),
+            Some(&OptionOverride { value: Some(OptionValue::BoolField(true)) }),
+        );
+        assert_eq!(
+            layered.environment_option_overrides.get("shared"),
+            Some(&OptionOverride { value: Some(OptionValue::IntField(3)) }),
+        );
         assert_eq!(
             layered.environment_option_overrides.get("from_session"),
-            Some(&option(OptionValue::BoolField(true))),
+            Some(&OptionOverride { value: Some(OptionValue::BoolField(true)) }),
         );
 
+        // Providing `pjrt_compilation_options` replaces the session PJRT template and session overrides as a whole.
         let replaced = session
             .merge(
                 &SessionCompilationOptions::new()
@@ -1468,34 +1573,25 @@ mod tests {
         assert_eq!(replaced.environment_option_overrides.get("from_session"), None);
         assert_eq!(
             replaced.environment_option_overrides.get("override_only"),
-            Some(&option(OptionValue::BoolField(true))),
+            Some(&OptionOverride { value: Some(OptionValue::BoolField(true)) }),
         );
 
         // Merging preserves canonical equality and hashing for option overrides.
-        let merged_a = SessionCompilationOptions::new()
+        let first_merged = SessionCompilationOptions::new()
             .with_pjrt_compilation_option_override("first", OptionValue::BoolField(true))
             .merge(
                 &SessionCompilationOptions::new()
                     .with_pjrt_compilation_option_override("second", OptionValue::IntField(2)),
             );
-        let merged_b = SessionCompilationOptions::new()
+        let second_merged = SessionCompilationOptions::new()
             .with_pjrt_compilation_option_override("second", OptionValue::IntField(2))
             .with_pjrt_compilation_option_override("first", OptionValue::BoolField(true));
-        assert_eq!(merged_a, merged_b);
-        assert_eq!(hash_of(&merged_a), hash_of(&merged_b));
-
-        // Stripping PJRT compilation options keeps the rest of the session options for derived functions.
-        let stripped = session.without_pjrt_compilation_options();
-        assert_eq!(stripped.pjrt_compilation_options(), None);
-        assert_eq!(stripped.ragged_dot_lowering_strategy(), Some(RaggedDotLoweringStrategy::Instruction));
-        assert_eq!(
-            stripped.pjrt_compilation_option_overrides().collect::<Vec<_>>(),
-            vec![("from_session", &OptionValue::BoolField(true)), ("shared", &OptionValue::IntField(2))],
-        );
+        assert_eq!(first_merged, second_merged);
+        assert_eq!(hash_of(&first_merged), hash_of(&second_merged));
     }
 
     #[test]
-    fn test_options_new() {
+    fn test_compilation_options_new() {
         let mesh = device_mesh_2x2();
         let options = CompilationOptions::new(mesh.clone());
         assert_eq!(options.mesh(), &mesh);
@@ -1518,7 +1614,7 @@ mod tests {
     }
 
     #[test]
-    fn test_options_with_input_shardings() {
+    fn test_compilation_options_with_input_shardings() {
         let mesh = device_mesh_2x2();
         let sharding = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
         let options = CompilationOptions::new(mesh).with_input_shardings(vec![sharding.clone()]);
@@ -1527,7 +1623,7 @@ mod tests {
     }
 
     #[test]
-    fn test_options_with_output_shardings() {
+    fn test_compilation_options_with_output_shardings() {
         let mesh = device_mesh_2x2();
         let sharding = Sharding::replicated(mesh.logical_mesh().clone(), 1);
         let options = CompilationOptions::new(mesh).with_output_shardings(vec![sharding.clone()]);
@@ -1536,124 +1632,153 @@ mod tests {
     }
 
     #[test]
-    fn test_options_with_donation_flags() {
-        let options = CompilationOptions::new(device_mesh_2x2()).with_donation_flags((true, (false, true)));
-        assert_eq!(options.donation_flags(), Some([true, false, true].as_slice()));
+    fn test_compilation_options_with_automatic_input_layouts() {
+        let options = CompilationOptions::new(device_mesh_2x2()).with_automatic_input_layouts(vec![true, false]);
+        assert_eq!(options.automatic_input_layouts(), &[true, false]);
+        assert!(options.automatic_output_layouts().is_empty());
     }
 
     #[test]
-    fn test_options_with_keep_unused() {
+    fn test_compilation_options_with_automatic_output_layouts() {
+        let options = CompilationOptions::new(device_mesh_2x2()).with_automatic_output_layouts(vec![false, true]);
+        assert_eq!(options.automatic_output_layouts(), &[false, true]);
+        assert!(options.automatic_input_layouts().is_empty());
+    }
+
+    #[test]
+    fn test_compilation_options_with_input_placements() {
+        let mesh = device_mesh_2x2();
+        let sharding = Sharding::replicated(mesh.logical_mesh().clone(), 1);
+        let placements: Arc<[Option<Sharding>]> = Arc::from([Some(sharding.clone()), None]);
+        let options = CompilationOptions::new(mesh).with_input_placements(placements);
+        assert_eq!(options.input_placements(), Some([Some(sharding), None].as_slice()));
+        assert_eq!(options.capture_placements(), None);
+    }
+
+    #[test]
+    fn test_compilation_options_with_capture_placements() {
+        let mesh = device_mesh_2x2();
+        let sharding = Sharding::replicated(mesh.logical_mesh().clone(), 1);
+        let placements: Arc<[Option<Sharding>]> = Arc::from([None, Some(sharding.clone())]);
+        let options = CompilationOptions::new(mesh).with_capture_placements(placements);
+        assert_eq!(options.capture_placements(), Some([None, Some(sharding)].as_slice()));
+        assert_eq!(options.input_placements(), None);
+    }
+
+    #[test]
+    fn test_compilation_options_with_unread_inputs() {
+        let unread: Arc<[bool]> = Arc::from([false, true]);
+        let options = CompilationOptions::new(device_mesh_2x2()).with_unread_inputs(unread);
+        assert_eq!(options.unread_inputs(), Some([false, true].as_slice()));
+    }
+
+    #[test]
+    fn test_compilation_options_with_donation_flags() {
+        let single = CompilationOptions::new(device_mesh_2x2()).with_donation_flags(true);
+        assert_eq!(single.donation_flags(), Some([true].as_slice()));
+
+        let nested = CompilationOptions::new(device_mesh_2x2()).with_donation_flags((true, (false, true)));
+        assert_eq!(nested.donation_flags(), Some([true, false, true].as_slice()));
+    }
+
+    #[test]
+    fn test_compilation_options_with_keep_unused() {
         let options = CompilationOptions::new(device_mesh_2x2()).with_keep_unused(true);
         assert!(options.keep_unused());
         assert!(!options.with_keep_unused(false).keep_unused());
     }
 
     #[test]
-    fn test_options_with_feedback_directed_profile() {
+    fn test_compilation_options_with_feedback_directed_profile() {
         let profile = FeedbackDirectedProfile::new(vec![1, 2, 3]);
         let options = CompilationOptions::new(device_mesh_2x2()).with_feedback_directed_profile(profile.clone());
         assert_eq!(options.feedback_directed_profile(), Some(&profile));
     }
 
     #[test]
-    fn test_options_with_input_extent_bucketing() {
+    fn test_compilation_options_with_input_extent_bucketing() {
         let options =
             CompilationOptions::new(device_mesh_2x2()).with_input_extent_bucketing(InputExtentBucketing::PowerOfTwo);
         assert_eq!(options.input_extent_bucketing(), Some(InputExtentBucketing::PowerOfTwo));
     }
 
     #[test]
-    fn test_options_with_session_compilation_options() {
+    fn test_compilation_options_with_session_compilation_options() {
+        let pjrt_options =
+            PjrtCompilationOptions { matrix_unit_operand_precision: Precision::Highest as i32, ..Default::default() };
+        let compiler_binding = binding(1);
         let session_options = SessionCompilationOptions::new()
+            .with_pjrt_compilation_options(pjrt_options.clone())
             .with_pjrt_compilation_option_override("xla_cpu_enable_fast_math", OptionValue::BoolField(false))
+            .with_kernel_compiler_binding(compiler_binding.clone())
             .with_ragged_dot_lowering_strategy(RaggedDotLoweringStrategy::Instruction);
         let options =
             CompilationOptions::new(device_mesh_2x2()).with_session_compilation_options(session_options.clone());
         assert_eq!(options.session_compilation_options(), &session_options);
+        assert_eq!(options.pjrt_compilation_options(), Some(&pjrt_options));
         assert_eq!(
             options.pjrt_compilation_option_overrides().collect::<Vec<_>>(),
             vec![("xla_cpu_enable_fast_math", &OptionValue::BoolField(false))],
         );
+        assert_eq!(options.kernel_compiler_binding(), Some(&compiler_binding));
         assert_eq!(options.ragged_dot_lowering_strategy(), Some(RaggedDotLoweringStrategy::Instruction));
     }
 
     #[test]
-    fn test_options_with_pjrt_compilation_options() {
-        let compilation_options =
+    fn test_compilation_options_with_pjrt_compilation_options() {
+        let pjrt_options =
             PjrtCompilationOptions { matrix_unit_operand_precision: Precision::Highest as i32, ..Default::default() };
         let options = CompilationOptions::new(device_mesh_2x2());
-        let configured = options.clone().with_pjrt_compilation_options(compilation_options.clone());
-        assert_eq!(configured.pjrt_compilation_options(), Some(&compilation_options));
+        let configured = options.clone().with_pjrt_compilation_options(pjrt_options.clone());
+        assert_eq!(configured.pjrt_compilation_options(), Some(&pjrt_options));
         assert_ne!(configured, options);
         assert_ne!(hash_of(&configured), hash_of(&options));
 
-        // Default options that are supplied explicitly still differ from the absence of an override, because the
-        // template of the session then no longer applies.
+        // Explicit default options still differ from leaving the session template active.
         assert_ne!(options.clone().with_pjrt_compilation_options(PjrtCompilationOptions::default()), options);
 
-        // Options compare and hash through their canonical encoding, which does not depend on the order in which the
-        // entries of their maps were inserted.
-        let with_overrides = |names: [&str; 2]| {
-            let mut compilation_options = PjrtCompilationOptions::default();
-            for name in names {
-                compilation_options.environment_option_overrides.insert(name.to_string(), OptionOverride::default());
-            }
-            options.clone().with_pjrt_compilation_options(compilation_options)
-        };
-        assert_eq!(with_overrides(["first", "second"]), with_overrides(["second", "first"]));
-        assert_eq!(hash_of(&with_overrides(["first", "second"])), hash_of(&with_overrides(["second", "first"])));
-        assert_ne!(with_overrides(["first", "second"]), with_overrides(["first", "third"]));
-        assert_ne!(with_overrides(["first", "second"]), configured);
-
-        // PJRT compilation option overrides are kept separately from the compilation options that they are added to.
+        // PJRT compilation option overrides are kept separately from the template that they are added to.
         let overridden =
             configured.clone().with_pjrt_compilation_option_override("first", OptionValue::BoolField(true));
-        assert_eq!(overridden.pjrt_compilation_options(), Some(&compilation_options));
+        assert_eq!(overridden.pjrt_compilation_options(), Some(&pjrt_options));
         assert_ne!(overridden, configured);
     }
 
     #[test]
-    fn test_options_with_pjrt_compilation_option_override() {
+    fn test_compilation_options_with_pjrt_compilation_option_override() {
         let options = CompilationOptions::new(device_mesh_2x2())
             .with_pjrt_compilation_option_override("second", OptionValue::IntField(2))
             .with_pjrt_compilation_option_override("first", OptionValue::BoolField(true))
             .with_pjrt_compilation_option_override(String::from("second"), OptionValue::StringField("3".to_string()));
-
-        // The overrides are listed in name order, and a later override of a name replaces the earlier one.
         assert_eq!(
             options.pjrt_compilation_option_overrides().collect::<Vec<_>>(),
             vec![("first", &OptionValue::BoolField(true)), ("second", &OptionValue::StringField("3".to_string()))],
         );
         assert_eq!(options.pjrt_compilation_options(), None);
 
-        // Overrides compare through their encoding, so that floating-point values compare by their bits.
-        let with_double = |value: f64| {
-            CompilationOptions::new(device_mesh_2x2())
-                .with_pjrt_compilation_option_override("x", OptionValue::DoubleField(value))
-        };
-        assert_eq!(with_double(f64::NAN), with_double(f64::NAN));
-        assert_eq!(hash_of(&with_double(f64::NAN)), hash_of(&with_double(f64::NAN)));
-        assert_ne!(with_double(0.0), with_double(-0.0));
-
-        // The encoding is recomputed on every change and lists the overrides in name order, so the order in which
-        // they were added and an override that was replaced leave no trace.
         let ordered = CompilationOptions::new(device_mesh_2x2())
             .with_pjrt_compilation_option_override("first", OptionValue::BoolField(true))
             .with_pjrt_compilation_option_override("second", OptionValue::StringField("3".to_string()));
         assert_eq!(options, ordered);
         assert_eq!(hash_of(&options), hash_of(&ordered));
-        assert_ne!(options, CompilationOptions::new(device_mesh_2x2()));
     }
 
     #[test]
-    fn test_options_with_ragged_dot_lowering_strategy() {
+    fn test_compilation_options_with_kernel_compiler_binding() {
+        let compiler_binding = binding(1);
+        let options = CompilationOptions::new(device_mesh_2x2()).with_kernel_compiler_binding(compiler_binding.clone());
+        assert_eq!(options.kernel_compiler_binding(), Some(&compiler_binding));
+    }
+
+    #[test]
+    fn test_compilation_options_with_ragged_dot_lowering_strategy() {
         let options = CompilationOptions::new(device_mesh_2x2())
             .with_ragged_dot_lowering_strategy(RaggedDotLoweringStrategy::Instruction);
         assert_eq!(options.ragged_dot_lowering_strategy(), Some(RaggedDotLoweringStrategy::Instruction));
     }
 
     #[test]
-    fn test_options_hash() {
+    fn test_compilation_options_hash() {
         let options = CompilationOptions::new(device_mesh_2x2());
         let donated = options.clone().with_donation_flags(true);
         assert_eq!(hash_of(&options), hash_of(&options.clone()));
@@ -1661,35 +1786,135 @@ mod tests {
         assert_ne!(donated, options);
         assert_ne!(hash_of(&donated), hash_of(&options));
 
+        let entries = HashMap::from([(donated.clone(), "donated")]);
+        assert_eq!(entries.get(&options.clone().with_donation_flags(true)), Some(&"donated"));
+        assert_eq!(entries.get(&options), None);
+
+        // Input and output layout requests hash into distinct fields.
         let input_layouts = options.clone().with_automatic_input_layouts(vec![true, false]);
         let output_layouts = options.clone().with_automatic_output_layouts(vec![true, false]);
-        assert_eq!(input_layouts.automatic_input_layouts(), &[true, false]);
-        assert_eq!(output_layouts.automatic_output_layouts(), &[true, false]);
         assert_ne!(hash_of(&input_layouts), hash_of(&output_layouts));
         assert_ne!(hash_of(&input_layouts), hash_of(&options));
         assert_ne!(hash_of(&output_layouts), hash_of(&options));
 
-        // Keeping unused inputs changes the executable, so it is part of the identity of the options.
+        // Keeping unused inputs changes the executable, so it participates in equality and hashing.
         let kept = options.clone().with_keep_unused(true);
         assert_eq!(kept, options.clone().with_keep_unused(true));
         assert_eq!(hash_of(&kept), hash_of(&options.clone().with_keep_unused(true)));
         assert_ne!(kept, options);
         assert_ne!(hash_of(&kept), hash_of(&options));
 
-        // PJRT compilation option overrides hash in name order, whatever the order in which they were added.
-        let overridden = |names: [&str; 2]| {
-            names.into_iter().fold(options.clone(), |options, name| {
-                options.with_pjrt_compilation_option_override(name, OptionValue::BoolField(true))
-            })
+        // Distinct override values produce distinct hashes.
+        let fast_math_enabled =
+            options.clone().with_pjrt_compilation_option_override("first", OptionValue::BoolField(true));
+        let fast_math_disabled =
+            options.clone().with_pjrt_compilation_option_override("first", OptionValue::BoolField(false));
+        assert_ne!(fast_math_enabled, fast_math_disabled);
+        assert_ne!(hash_of(&fast_math_enabled), hash_of(&fast_math_disabled));
+
+        // `unread_inputs` is excluded from `Hash` because it is only used for one-shot eager call lowering.
+        let unread = options.clone().with_unread_inputs(Arc::from([true]));
+        assert_ne!(unread, options);
+        assert_eq!(hash_of(&unread), hash_of(&options));
+    }
+
+    #[test]
+    fn test_client_supports_shardy() {
+        let first = cpu_client(1);
+        let second = cpu_client(2);
+        let first_entry = ClientCompilationProbeCache::for_client(first);
+        assert!(Arc::ptr_eq(&first_entry, &ClientCompilationProbeCache::for_client(first)));
+        assert!(!Arc::ptr_eq(&first_entry, &ClientCompilationProbeCache::for_client(second)));
+        assert_eq!(first.supports_shardy(), Ok(true));
+        assert_eq!(*first_entry.shardy.lock().unwrap(), Some(true));
+    }
+
+    #[test]
+    fn test_client_resolve_shardy_debug_options() {
+        let client = cpu_client(1);
+
+        // Without executable build options, Shardy, multiple partitions, or unset debug options, nothing changes.
+        let mut without_build_options = PjrtCompilationOptions::default();
+        client.resolve_shardy_debug_options(&mut without_build_options);
+        assert_eq!(without_build_options.executable_build_options, None);
+
+        let mut single_partition = PjrtCompilationOptions {
+            executable_build_options: Some(ExecutableCompilationOptions {
+                use_shardy_partitioner: true,
+                partition_count: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
         };
-        assert_eq!(overridden(["first", "second"]), overridden(["second", "first"]));
-        assert_eq!(hash_of(&overridden(["first", "second"])), hash_of(&overridden(["second", "first"])));
-        assert_ne!(overridden(["first", "second"]), options);
-        assert_ne!(hash_of(&overridden(["first", "second"])), hash_of(&options));
-        assert_ne!(
-            hash_of(&options.clone().with_pjrt_compilation_option_override("first", OptionValue::BoolField(true))),
-            hash_of(&options.clone().with_pjrt_compilation_option_override("first", OptionValue::BoolField(false))),
+        client.resolve_shardy_debug_options(&mut single_partition);
+        assert_eq!(single_partition.executable_build_options.unwrap().debug_options, None);
+
+        let mut without_shardy = PjrtCompilationOptions {
+            executable_build_options: Some(ExecutableCompilationOptions {
+                use_shardy_partitioner: false,
+                partition_count: 2,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        client.resolve_shardy_debug_options(&mut without_shardy);
+        assert_eq!(without_shardy.executable_build_options.unwrap().debug_options, None);
+
+        let explicit_debug_options = DebugOptions { xla_cpu_enable_fast_math: Some(false), ..Default::default() };
+        let mut with_explicit_debug_options = PjrtCompilationOptions {
+            executable_build_options: Some(ExecutableCompilationOptions {
+                use_shardy_partitioner: true,
+                partition_count: 2,
+                debug_options: Some(explicit_debug_options.clone()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        client.resolve_shardy_debug_options(&mut with_explicit_debug_options);
+        assert_eq!(
+            with_explicit_debug_options.executable_build_options.unwrap().debug_options,
+            Some(explicit_debug_options),
         );
+
+        // An override disabling HLO sharding V3 skips populating debug options.
+        let mut disabled_v3 = PjrtCompilationOptions {
+            environment_option_overrides: [(
+                "xla_enable_hlo_sharding_v3".to_string(),
+                OptionOverride { value: Some(OptionValue::BoolField(false)) },
+            )]
+            .into_iter()
+            .collect(),
+            executable_build_options: Some(ExecutableCompilationOptions {
+                use_shardy_partitioner: true,
+                partition_count: 2,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        client.resolve_shardy_debug_options(&mut disabled_v3);
+        assert_eq!(disabled_v3.executable_build_options.unwrap().debug_options, None);
+
+        // Requesting HLO sharding V3 via boolean or `"True"` string populates the probed defaults with V3 enabled.
+        for value in [OptionValue::BoolField(true), OptionValue::StringField("True".to_string())] {
+            let mut options = PjrtCompilationOptions {
+                environment_option_overrides: [(
+                    "xla_enable_hlo_sharding_v3".to_string(),
+                    OptionOverride { value: Some(value) },
+                )]
+                .into_iter()
+                .collect(),
+                executable_build_options: Some(ExecutableCompilationOptions {
+                    use_shardy_partitioner: true,
+                    partition_count: 2,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            client.resolve_shardy_debug_options(&mut options);
+            let debug_options = options.executable_build_options.unwrap().debug_options.unwrap();
+            assert_eq!(debug_options.xla_enable_hlo_sharding_v3, Some(true));
+        }
+        assert!(ClientCompilationProbeCache::for_client(client).defaults.get().is_some());
     }
 
     #[test]
@@ -1701,6 +1926,7 @@ mod tests {
         // Static programs compile as one replica that Shardy partitions over the devices, in the provided order.
         let options = base.for_program(&devices, true, None);
         assert_eq!(options.matrix_unit_operand_precision, Precision::Highest as i32);
+        assert_eq!(options.profile_version, 0);
         assert_eq!(
             options.executable_build_options,
             Some(ExecutableCompilationOptions {
@@ -1742,35 +1968,84 @@ mod tests {
         let portable = PjrtCompilationOptions { compile_portable_executable: true, ..Default::default() };
         let options = portable.for_program(&devices[..1], true, None);
         assert_eq!(options.executable_build_options.unwrap().device_assignment, None);
+
+        // Supplying a feedback-directed profile attaches its payload bytes and profile version.
+        let profile = FeedbackDirectedProfile::new(vec![1, 2, 3, 4]).with_version(7);
+        let profiled = base.for_program(&devices, true, Some(&profile));
+        assert_eq!(profiled.executable_build_options.unwrap().fdo_profile, vec![1, 2, 3, 4]);
+        assert_eq!(profiled.profile_version, 7);
+    }
+
+    #[test]
+    fn test_pjrt_compilation_options_encode_canonical() {
+        let mut first = PjrtCompilationOptions::default();
+        first.environment_option_overrides.insert("second".to_string(), OptionOverride::default());
+        first.environment_option_overrides.insert("first".to_string(), OptionOverride::default());
+        first.executable_build_options = Some(ExecutableCompilationOptions {
+            debug_options: Some(DebugOptions {
+                xla_backend_extra_options: [("z".to_string(), "2".to_string()), ("a".to_string(), "1".to_string())]
+                    .into_iter()
+                    .collect(),
+                ..DebugOptions::default()
+            }),
+            ..ExecutableCompilationOptions::default()
+        });
+
+        let mut second = PjrtCompilationOptions::default();
+        second.environment_option_overrides.insert("first".to_string(), OptionOverride::default());
+        second.environment_option_overrides.insert("second".to_string(), OptionOverride::default());
+        second.executable_build_options = Some(ExecutableCompilationOptions {
+            debug_options: Some(DebugOptions {
+                xla_backend_extra_options: [("a".to_string(), "1".to_string()), ("z".to_string(), "2".to_string())]
+                    .into_iter()
+                    .collect(),
+                ..DebugOptions::default()
+            }),
+            ..ExecutableCompilationOptions::default()
+        });
+
+        let mut third = second.clone();
+        third.environment_option_overrides.insert("third".to_string(), OptionOverride::default());
+
+        assert_eq!(first.encode_canonical(), second.encode_canonical());
+        assert_ne!(first.encode_canonical(), third.encode_canonical());
+        assert_ne!(first.encode_canonical(), PjrtCompilationOptions::default().encode_canonical());
     }
 
     #[test]
     fn test_pjrt_compilation_options_encode_persistent() {
-        let options = |debug_options: DebugOptions, overrides: Vec<(&str, OptionValue)>| PjrtCompilationOptions {
-            environment_option_overrides: overrides
-                .into_iter()
-                .map(|(name, value)| (name.to_string(), OptionOverride { value: Some(value) }))
-                .collect(),
+        let baseline = PjrtCompilationOptions {
             executable_build_options: Some(ExecutableCompilationOptions {
-                debug_options: Some(debug_options),
+                debug_options: Some(DebugOptions::default()),
                 ..ExecutableCompilationOptions::default()
             }),
             ..PjrtCompilationOptions::default()
         };
-        let baseline = options(DebugOptions::default(), Vec::new());
-        let dumping = options(
-            DebugOptions {
-                xla_dump_to: Some("/tmp/first".to_string()),
-                xla_dump_hlo_as_text: Some(true),
-                xla_force_host_platform_device_count: Some(8),
-                xla_gpu_cuda_data_dir: Some("/usr/local/cuda".to_string()),
-                ..DebugOptions::default()
-            },
-            vec![
-                ("xla_dump_to", OptionValue::StringField("/tmp/second".to_string())),
-                ("xla_dump_include_timestamp", OptionValue::BoolField(true)),
-            ],
-        );
+        let dumping = PjrtCompilationOptions {
+            environment_option_overrides: [
+                (
+                    "xla_dump_to".to_string(),
+                    OptionOverride { value: Some(OptionValue::StringField("/tmp/second".to_string())) },
+                ),
+                (
+                    "xla_dump_include_timestamp".to_string(),
+                    OptionOverride { value: Some(OptionValue::BoolField(true)) },
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            executable_build_options: Some(ExecutableCompilationOptions {
+                debug_options: Some(DebugOptions {
+                    xla_dump_to: Some("/tmp/first".to_string()),
+                    xla_dump_hlo_as_text: Some(true),
+                    xla_force_host_platform_device_count: Some(8),
+                    xla_gpu_cuda_data_dir: Some("/usr/local/cuda".to_string()),
+                    ..DebugOptions::default()
+                }),
+                ..ExecutableCompilationOptions::default()
+            }),
+            ..PjrtCompilationOptions::default()
+        };
 
         // Options that only write diagnostics, name local paths, or set the host device count change the exact
         // encoding but not the persistent one, which otherwise equals the exact encoding.
@@ -1779,10 +2054,26 @@ mod tests {
         assert_eq!(baseline.encode_persistent(false), baseline.encode_canonical());
 
         // Options that change generated code change the persistent encoding, as debug options and as overrides.
-        let command_buffers =
-            options(DebugOptions { xla_gpu_enable_command_buffer: vec![1], ..DebugOptions::default() }, Vec::new());
-        let fast_math =
-            options(DebugOptions::default(), vec![("xla_cpu_enable_fast_math", OptionValue::BoolField(true))]);
+        let command_buffers = PjrtCompilationOptions {
+            executable_build_options: Some(ExecutableCompilationOptions {
+                debug_options: Some(DebugOptions { xla_gpu_enable_command_buffer: vec![1], ..DebugOptions::default() }),
+                ..ExecutableCompilationOptions::default()
+            }),
+            ..PjrtCompilationOptions::default()
+        };
+        let fast_math = PjrtCompilationOptions {
+            environment_option_overrides: [(
+                "xla_cpu_enable_fast_math".to_string(),
+                OptionOverride { value: Some(OptionValue::BoolField(true)) },
+            )]
+            .into_iter()
+            .collect(),
+            executable_build_options: Some(ExecutableCompilationOptions {
+                debug_options: Some(DebugOptions::default()),
+                ..ExecutableCompilationOptions::default()
+            }),
+            ..PjrtCompilationOptions::default()
+        };
         assert_ne!(baseline.encode_persistent(false), command_buffers.encode_persistent(false));
         assert_ne!(baseline.encode_persistent(false), fast_math.encode_persistent(false));
     }
@@ -1790,21 +2081,25 @@ mod tests {
     #[test]
     fn test_pjrt_compilation_options_encode_persistent_positional_devices() {
         let base = PjrtCompilationOptions::default();
-        let shardy = |devices: &[Device]| base.for_program(devices, true, None);
-        let replicas = |devices: &[Device]| base.for_program(devices, false, None);
-        let first = [Device::new(0, 0), Device::new(1, 0)];
-        let second = [Device::new(3, 0), Device::new(2, 0)];
-        let triple = [Device::new(0, 0), Device::new(1, 0), Device::new(2, 0)];
+        let first_devices = [Device::new(0, 0), Device::new(1, 0)];
+        let second_devices = [Device::new(3, 0), Device::new(2, 0)];
+        let three_devices = [Device::new(0, 0), Device::new(1, 0), Device::new(2, 0)];
+
+        let shardy_first = base.for_program(&first_devices, true, None);
+        let shardy_second = base.for_program(&second_devices, true, None);
+        let shardy_three = base.for_program(&three_devices, true, None);
+        let replicas_first = base.for_program(&first_devices, false, None);
+        let replicas_second = base.for_program(&second_devices, false, None);
 
         // Positional encodings identify the devices of an assignment by position, so that assignments to other
         // devices share them while the identifiers that the exact encoding keeps tell them apart.
-        assert_ne!(shardy(&first).encode_canonical(), shardy(&second).encode_canonical());
-        assert_ne!(shardy(&first).encode_persistent(false), shardy(&second).encode_persistent(false));
-        assert_eq!(shardy(&first).encode_persistent(true), shardy(&second).encode_persistent(true));
-        assert_eq!(replicas(&first).encode_persistent(true), replicas(&second).encode_persistent(true));
+        assert_ne!(shardy_first.encode_canonical(), shardy_second.encode_canonical());
+        assert_ne!(shardy_first.encode_persistent(false), shardy_second.encode_persistent(false));
+        assert_eq!(shardy_first.encode_persistent(true), shardy_second.encode_persistent(true));
+        assert_eq!(replicas_first.encode_persistent(true), replicas_second.encode_persistent(true));
 
         // The replica and computation structure and the device count remain part of the positional encoding.
-        assert_ne!(shardy(&first).encode_persistent(true), replicas(&first).encode_persistent(true));
-        assert_ne!(shardy(&first).encode_persistent(true), shardy(&triple).encode_persistent(true));
+        assert_ne!(shardy_first.encode_persistent(true), replicas_first.encode_persistent(true));
+        assert_ne!(shardy_first.encode_persistent(true), shardy_three.encode_persistent(true));
     }
 }
