@@ -133,13 +133,13 @@ impl Session {
         };
         let pruned_program = program.pruned_for_lowering(pruning_platform, self.lowering_rules())?;
 
-        // The captures that survive pruning are placed as `capture_sharding` resolves them, which is as they are at
-        // runtime, including over the auto mesh axes that their types do not record, so that executions need not
+        // The captures that survive pruning are placed as `capture_sharding` resolves them, which is as they are
+        // at runtime, including over the auto mesh axes that their types do not record, so that executions need not
         // reshard them. A capture whose placement the function cannot keep fails here, and only if the function uses
         // it on at least one target platform. So does a capture of another client than that of this session, with the
-        // error with which a session constant of another client fails (refer to `placed_constant`), because every
-        // execution would reject it. Staging already pruned the captures that the function does not use, which are
-        // therefore never checked. A capture that only regions which lowering omits read (e.g., the body of a scan
+        // error with which a session constant of another client fails (refer to `Session::place_constant`), because
+        // every execution would reject it. Staging already pruned the captures that the function does not use, which
+        // are therefore never checked. A capture that only regions which lowering omits read (e.g., the body of a scan
         // that admits no iteration) is not checked either, because the executable never reads it, and lowering
         // erases its input through the same decision.
         let mut is_read = vec![false; capture_count];
@@ -2481,11 +2481,12 @@ mod tests {
 
     #[test]
     fn test_session_lower_staged_program_rejects_used_captures_of_another_client() {
-        // A capture of another client that the function uses is rejected at compilation with the error with which a
-        // session constant of another client is rejected (refer to
-        // `test_placed_constant_rejects_another_client_before_the_placement_attempt`), whereas staging prunes one that
-        // the function does not use, which therefore compiles. Before, a split capture of another client, which stays
-        // an ordinary capture, compiled into an executable whose every execution failed with `CaptureClientMismatch`.
+        // A capture of another client that the function uses is rejected at compilation
+        // with the error with which a session constant of another client is rejected (refer to
+        // `test_session_place_constant_rejects_another_client_before_the_placement_attempt`), whereas staging prunes
+        // one that the function does not use, which therefore compiles. Before, a split capture of another client,
+        // which stays an ordinary capture, compiled into an executable whose every execution failed with
+        // `CaptureClientMismatch`.
         let session = Session::builder().client(cpu_client(2)).build().unwrap();
         let foreign_session = Session::builder().client(other_cpu_client(2)).build().unwrap();
         let foreign_mesh = two_device_mesh(foreign_session.client(), MeshAxisType::Explicit);
@@ -2968,10 +2969,9 @@ mod tests {
         // A function compiled for a mesh that assigns the device of this process to another process, a device that
         // this process cannot address to this process, or a device of another process that the session does not know
         // (e.g., a mistyped identifier) is rejected before anything is lowered or compiled, as a placement of a capture
-        // rejects it (refer to `test_placed_constant_rejects_misattributed_devices_before_the_placement_attempt`), so
-        // every process rejects it alike, also for a function without captures. Declaring the remote device in the
-        // session admits its mesh, but the CPU client lists only local devices. Assigning the program to that device
-        // therefore fails with `UnknownTargetDevice`.
+        // rejects it), so every process rejects it alike, also for a function without captures. Declaring the remote
+        // device in the session admits its mesh, but the CPU client lists only local devices. Assigning the program
+        // to that device therefore fails with `UnknownTargetDevice`.
         let client = cpu_client(1);
         let session = Session::builder().client(client).build().unwrap();
         let local = Device::from_pjrt(&client.addressable_devices().unwrap()[0]).unwrap();

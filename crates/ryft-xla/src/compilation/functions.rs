@@ -3253,7 +3253,7 @@ mod tests {
     #[test]
     fn test_stateful_compiled_function_compile_shares_one_placement_of_each_capture() {
         // Every compiled signature that captures one array and every retention of that array share one placed copy of
-        // it for each destination (refer to `placed_constant`), so the number of copies does not grow with the number
+        // it for each destination (refer to `Session::place_constant`), so the number of copies does not grow with the number
         // of signatures, stagings, or differently named meshes that capture the array.
         let client = cpu_client(2);
         let session = Session::builder().client(client).build().unwrap();
@@ -4784,7 +4784,7 @@ mod tests {
     #[test]
     fn test_compiled_function_places_captures_once_for_each_mesh() {
         // A capture that is not on the devices where a function receives it is placed there once for the array
-        // and mesh (refer to `placed_constant`), whether it is on the same devices, on other devices of the same mesh
+        // and mesh (refer to `Session::place_constant`), whether it is on the same devices, on other devices of the same mesh
         // topology, or on a mesh of another topology, so that repeated executions, eager calls, and interpretations of
         // a call, after the first application of each path, create the same arrays wherever the capture lives.
         let client = cpu_client(4);

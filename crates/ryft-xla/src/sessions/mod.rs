@@ -127,7 +127,6 @@ use crate::arrays::placement::place_operation_bindings;
 use crate::arrays::retained::SessionConstant;
 use crate::arrays::statistics::ArrayTracker;
 use crate::compilation::keys::{EagerDispatchKey, EagerDispatchKeyView, EagerDispatchQuery};
-use crate::compilation::placements::placed_constant;
 use crate::compilation::programs::EagerDispatch;
 use crate::lowering::programs::{
     CallTraversal, ProgramSessionConstants, RegionLoweringExtension, RegionPlacementRequestsExtension,
@@ -1325,7 +1324,7 @@ impl Context for Session {
             // an array receives it on those devices.
             Constant::Session(constant) => match self.default_mesh.mesh() {
                 Some(mesh) if constant.r#type().sharding().is_none() => {
-                    placed_constant(self, &constant, mesh)
+                    self.place_constant(&constant, mesh)
                         .and_then(|placed| {
                             // Reuse the placed capture for these devices, with the original capture's commitment,
                             // which is what the capture means to its function (a capture never commits the outputs of
@@ -3363,12 +3362,11 @@ struct EagerDispatchEntry {
     /// of the outputs that this process reconstructs without submitting anything.
     dispatch: EagerDispatch,
 
-    /// Positions, among the session constants of the regions of the application (refer to [`DispatchRegion`]), of
-    /// the constants whose arrays, placed where the program receives them (refer to `placed_constant`), the compiled
-    /// program receives as hidden inputs ahead of the array inputs of the application, in that order. Applications
-    /// with equal keys have equal regions, so the same positions name their own constants, and the entry holds no
-    /// constant at all (the constants in the key keep no storage either), so that the cache never keeps a captured
-    /// array alive after the programs that hold it are released.
+    /// Positions, among the session constants of the regions of the application, of the constants whose arrays, placed
+    /// where the program receives them, the compiled program receives as hidden inputs ahead of the array inputs of the
+    /// application, in that order. Applications with equal keys have equal regions, so the same positions name their
+    /// own constants, and the entry holds no constant at all (the constants in the key keep no storage either), so that
+    /// the cache never keeps a captured array alive after the programs that hold it are released.
     constants: Arc<[usize]>,
 
     /// Device mesh that the compiled program runs on.

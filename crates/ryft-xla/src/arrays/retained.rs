@@ -17,7 +17,6 @@ use crate::arrays::metadata::ArrayMetadata;
 use crate::arrays::shards::{ArrayShard, ShardContribution};
 use crate::arrays::transfers::PlacementPlanningView;
 use crate::arrays::{Array, ArrayError, ArrayParts};
-use crate::compilation::placements::placed_constant;
 use crate::{Error, Session};
 
 /// Storage of an [`Array`] that is kept alive without the [`Session`] of that array, so that staged
@@ -825,19 +824,19 @@ impl SessionConstant {
     }
 
     /// Returns the array of this constant placed where the executable of a program that `session` compiles for `mesh`
-    /// receives it. A retained array is placed as [`placed_constant`] describes, and a host constant is first uploaded
-    /// onto `mesh` (using [`HostConstant::uploaded`]) and then placed in the same way, which hands out the upload as
-    /// its placement onto the devices of `mesh`.
+    /// receives it. A retained array is placed as [`Session::place_constant`] describes, and a host constant is first
+    /// uploaded onto `mesh` (using [`HostConstant::uploaded`]) and then placed in the same way, which hands out the
+    /// upload as its placement onto the devices of `mesh`.
     ///
     /// # Errors
     ///
-    /// Returns the errors of the upload and of [`placed_constant`].
+    /// Returns the errors of the upload and of [`Session::place_constant`].
     pub(crate) fn placed(&self, session: &Session, mesh: &DeviceMesh) -> Result<RetainedArray, Error> {
         let source = match self {
             Self::Retained(constant) => Cow::Borrowed(constant),
             Self::Host(constant) => Cow::Owned(constant.uploaded(session, mesh)?),
         };
-        Ok(placed_constant(session, &source, mesh)?.unwrap_or_else(|| source.into_owned()))
+        Ok(session.place_constant(&source, mesh)?.unwrap_or_else(|| source.into_owned()))
     }
 }
 
