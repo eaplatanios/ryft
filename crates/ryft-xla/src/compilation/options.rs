@@ -1,12 +1,3 @@
-//! Compilation options of the XLA [`Session`](crate::Session).
-//!
-//! [`Options`] configures one compilation. It carries the device mesh, sharding overrides, donation flags, backend
-//! lowering choices, policies of retained dispatch, optional PJRT compilation options that replace the template of the
-//! session, and compiler option overrides that are added to them, and it is retained by staged functions for their
-//! later lowering and compilation.
-//! [`FeedbackDirectedProfile`] holds an opaque XLA profile for profile-guided recompilation, and
-//! [`InputBoundBucketing`] groups concrete input extents into bounded specializations of retained JIT dispatchers.
-
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
@@ -24,13 +15,10 @@ use ryft_pjrt::{Client, Error as PjrtError, Program};
 
 use crate::{Error, KernelCompilerBinding, RaggedDotLoweringStrategy};
 
-// TODO(eaplatanios): Review this module.
-
 /// Names of the XLA flags, without their leading `--`, that persistent compilation keys exclude both from the
 /// environment option overrides of the compilation options and from `XLA_FLAGS`. They only write diagnostics, name
-/// local paths, or set the device count of the host platform, which the device mesh of a program already covers, so
-/// they do not change generated code. This is the list that JAX excludes from its persistent cache keys in
-/// [`jax/_src/cache_key.py`](https://github.com/jax-ml/jax/blob/main/jax/_src/cache_key.py).
+/// local paths, or set the device count of the host platform, which the device mesh of a program already covers,
+/// so they do not change generated code.
 pub(crate) const PERSISTENT_KEY_EXCLUDED_XLA_FLAGS: [&str; 24] = [
     "xla_dump_compress_protos",
     "xla_dump_module_metadata",
@@ -58,11 +46,10 @@ pub(crate) const PERSISTENT_KEY_EXCLUDED_XLA_FLAGS: [&str; 24] = [
     "xla_gpu_experimental_autotune_cache_mode",
 ];
 
-/// Opaque XLA feedback-directed optimization profile used for profile-guided latency estimation.
-///
-/// XLA defines the binary payload consumed by `ExecutableCompilationOptions::fdo_profile`, and Ryft intentionally does
-/// not reinterpret it. Profiles are specific to the compiler and the program. Supplying one changes exact, persistent,
-/// and distributed compilation identity because its bytes are encoded in the canonical compilation options.
+/// Opaque XLA feedback-directed optimization profile used for profile-guided latency estimation. XLA defines the binary
+/// payload consumed by [`ExecutableCompilationOptions::fdo_profile`], and Ryft intentionally does not reinterpret it.
+/// Profiles are specific to the compiler and the program. Supplying one changes exact, persistent, and distributed
+/// compilation identity because its bytes are encoded in the canonical compilation options.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct FeedbackDirectedProfile {
     /// Opaque compiler profile payload passed to XLA.
@@ -73,18 +60,19 @@ pub struct FeedbackDirectedProfile {
 }
 
 impl FeedbackDirectedProfile {
-    /// Creates a profile with XLA profile version zero.
+    /// Creates a [`FeedbackDirectedProfile`] with XLA profile version `0`.
     #[inline]
     pub fn new(bytes: impl Into<Vec<u8>>) -> Self {
         Self { bytes: bytes.into().into(), version: 0 }
     }
 
-    /// Loads opaque profile bytes from `path`.
+    /// Loads a serialized [`FeedbackDirectedProfile`] from the provided [`Path`].
+    #[inline]
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, Error> {
         Ok(Self::new(std::fs::read(path)?))
     }
 
-    /// Sets the XLA compilation profile version associated with these bytes.
+    /// Sets the XLA compilation profile version associated with this [`FeedbackDirectedProfile`].
     #[inline]
     pub fn with_version(mut self, version: i64) -> Self {
         self.version = version;
@@ -117,7 +105,10 @@ impl FeedbackDirectedProfile {
     }
 }
 
-/// Policy on the host for grouping concrete input extents into bounded specializations of retained JIT dispatchers.
+// TODO(eaplatanios): Review from here onwards.
+
+/// Policy on the host for grouping concrete input extents into bounded specializations of retained Just-In-Time (JIT)
+/// compilation dispatchers.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum InputBoundBucketing {
     /// Rounds each positive axis extent observed on the host up to the next power of two. The resulting dynamic type
