@@ -13,7 +13,7 @@ use ryft_pjrt::Program as PjrtProgram;
 use crate::arrays::host::validate_mesh_devices;
 use crate::arrays::retained::SessionConstant;
 use crate::compilation::keys::{CompilationKey, DispatchKey, dispatch_signature};
-use crate::compilation::options::{ClientShardyExtension, CompilationOptions, jit_compilation_options};
+use crate::compilation::options::{ClientShardyExtension, CompilationOptions, PjrtCompilationOptionsExtension};
 use crate::compilation::placements::{
     admit_capture, apply_input_shardings, apply_signature_shardings, capture_sharding, commits_public_outputs,
     receivable_input_sharding, requests_placement, resolve_logical_output_shardings, runtime_output_sharding,
@@ -394,8 +394,7 @@ impl Session {
             }));
         }
         let session_options = self.compilation_options().merge(options.session_compilation_options());
-        let mut compilation_options = jit_compilation_options(
-            &session_options.pjrt_compilation_options_with_overrides(),
+        let mut compilation_options = session_options.pjrt_compilation_options_with_overrides().for_program(
             options.mesh().devices(),
             use_shardy_partitioner,
             options.feedback_directed_profile(),
@@ -3770,8 +3769,7 @@ mod tests {
                     .with_exact_output_shardings(vec![Some(replicated.clone())]),
             )
             .unwrap();
-        let mut shardy_options = jit_compilation_options(
-            &session.compilation_options().pjrt_compilation_options_with_overrides(),
+        let mut shardy_options = session.compilation_options().pjrt_compilation_options_with_overrides().for_program(
             mesh.devices(),
             true,
             None,

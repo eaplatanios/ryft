@@ -124,7 +124,7 @@ pub enum InputExtentBucketing {
 /// value is created or changed, and not when it is compared or hashed, because [`CompilationOptions`] are compared and
 /// hashed on every dispatch of a retained function.
 #[derive(Clone, Debug)]
-pub(crate) struct Canonical<T> {
+struct Canonical<T> {
     /// Value that this canonical form identifies.
     value: T,
 
@@ -133,143 +133,12 @@ pub(crate) struct Canonical<T> {
 }
 
 impl Canonical<PjrtCompilationOptions> {
-    /// Creates the canonical form of `options`, whose encoding is that of [`Self::encode`].
+    /// Creates the canonical form of `options`, whose encoding is that of
+    /// [`PjrtCompilationOptionsExtension::encode_canonical`].
     #[inline]
-    pub(crate) fn new(options: PjrtCompilationOptions) -> Self {
-        let canonical_bytes = Self::encode(&options).into();
+    fn new(options: PjrtCompilationOptions) -> Self {
+        let canonical_bytes = options.encode_canonical().into();
         Self { value: options, canonical_bytes }
-    }
-
-    /// Returns the canonical encoding of `options`, for callers that need the encoding alone and not a value to compare
-    /// or hash. The encoding is deterministic even though Prost represents Protobuf maps as randomly seeded `HashMap`s.
-    /// Map entries are removed from a copy before normal Protobuf encoding and appended as records that are delimited
-    /// by lengths, qualified by paths, and sorted by their encoded keys and values.
-    pub(crate) fn encode(options: &PjrtCompilationOptions) -> Vec<u8> {
-        /// Appends one sorted protobuf map record with an explicit path and length delimiters.
-        fn append_record(output: &mut Vec<u8>, path: &[u8], mut entries: Vec<(Vec<u8>, Vec<u8>)>) {
-            entries.sort_unstable();
-            output.extend_from_slice(&(path.len() as u64).to_le_bytes());
-            output.extend_from_slice(path);
-            output.extend_from_slice(&(entries.len() as u64).to_le_bytes());
-            for (key, value) in entries {
-                output.extend_from_slice(&(key.len() as u64).to_le_bytes());
-                output.extend_from_slice(key.as_slice());
-                output.extend_from_slice(&(value.len() as u64).to_le_bytes());
-                output.extend_from_slice(value.as_slice());
-            }
-        }
-
-        /// Removes tuning knobs from a protobuf algorithm key and appends their sorted canonical record.
-        fn drain_algorithm_map(
-            output: &mut Vec<u8>,
-            path: &[u8],
-            algorithm: &mut ryft_pjrt::protos::AutoTuneAlgorithmKey,
-        ) {
-            append_record(
-                output,
-                path,
-                std::mem::take(&mut algorithm.tuning_knobs)
-                    .into_iter()
-                    .map(|(key, value)| (key.to_le_bytes().to_vec(), value.to_le_bytes().to_vec()))
-                    .collect(),
-            );
-        }
-
-        let mut options = options.clone();
-        let mut maps = Vec::new();
-
-        append_record(
-            &mut maps,
-            b"compilation.environment_option_overrides",
-            std::mem::take(&mut options.environment_option_overrides)
-                .into_iter()
-                .map(|(key, value)| (key.into_bytes(), value.encode_to_vec()))
-                .collect(),
-        );
-
-        if let Some(debug_options) =
-            options.executable_build_options.as_mut().and_then(|options| options.debug_options.as_mut())
-        {
-            append_record(
-                &mut maps,
-                b"executable.debug.analytical_latency_estimator",
-                std::mem::take(&mut debug_options.xla_gpu_analytical_latency_estimator_options)
-                    .into_iter()
-                    .map(|(key, value)| (key.into_bytes(), value.into_bytes()))
-                    .collect(),
-            );
-
-            append_record(
-                &mut maps,
-                b"executable.debug.experimental_cost_model_gemm_tiling",
-                std::mem::take(&mut debug_options.xla_gpu_experimental_cost_model_gemm_tiling_options)
-                    .into_iter()
-                    .map(|(key, value)| (key.into_bytes(), value.into_bytes()))
-                    .collect(),
-            );
-
-            append_record(
-                &mut maps,
-                b"executable.debug.backend_extra_options",
-                std::mem::take(&mut debug_options.xla_backend_extra_options)
-                    .into_iter()
-                    .map(|(key, value)| (key.into_bytes(), value.into_bytes()))
-                    .collect(),
-            );
-        }
-
-        if let Some(target) = options.target_config.as_mut() {
-            if let Some(device) = target.gpu_device_information.as_mut() {
-                for (name, description) in [
-                    (b"target.device.scalar_rates".as_slice(), device.scalar_unit_description.as_mut()),
-                    (b"target.device.matrix_rates".as_slice(), device.matrix_unit_description.as_mut()),
-                ] {
-                    if let Some(description) = description {
-                        append_record(
-                            &mut maps,
-                            name,
-                            std::mem::take(&mut description.rate_information)
-                                .into_iter()
-                                .map(|(key, value)| (key.to_le_bytes().to_vec(), value.encode_to_vec()))
-                                .collect(),
-                        );
-                    }
-                }
-            }
-
-            if let Some(autotune_results) = target.autotune_results.as_mut() {
-                for (index, entry) in autotune_results.results.iter_mut().enumerate() {
-                    let Some(result) = entry.result.as_mut() else {
-                        continue;
-                    };
-
-                    if let Some(AutoTuneResultKey::Algorithm(algorithm)) = result.key.as_mut() {
-                        drain_algorithm_map(
-                            &mut maps,
-                            format!("target.autotune.{index}.algorithm").as_bytes(),
-                            algorithm,
-                        );
-                    }
-
-                    if let Some(AutoTuneReferenceKey::ReferenceAlgorithm(algorithm)) =
-                        result.failure.as_mut().and_then(|failure| failure.key.as_mut())
-                    {
-                        drain_algorithm_map(
-                            &mut maps,
-                            format!("target.autotune.{index}.reference_algorithm").as_bytes(),
-                            algorithm,
-                        );
-                    }
-                }
-            }
-        }
-
-        let protobuf = options.encode_to_vec();
-        let mut bytes = b"RYFT_XLA_COMPILATION_OPTIONS_V1".to_vec();
-        bytes.extend_from_slice(&(protobuf.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(protobuf.as_slice());
-        bytes.extend_from_slice(maps.as_slice());
-        bytes
     }
 }
 
@@ -885,8 +754,8 @@ pub(crate) trait ClientShardyExtension {
     /// The first query compiles a one-device identity without executing it. Sessions sharing a client reuse its answer.
     fn supports_shardy(&'static self) -> Result<bool, PjrtError>;
 
-    /// Supplies this client's default debug options to MLIR export for multi-partition CPU or CUDA programs that use
-    /// Shardy and will import V3.
+    /// Supplies this client's default debug options to MLIR export for multi-partition CPU, CUDA, or ROCm programs
+    /// that use Shardy and will import V3.
     fn resolve_shardy_debug_options(&'static self, options: &mut PjrtCompilationOptions);
 }
 
@@ -1002,10 +871,11 @@ impl ClientShardyExtension for Client<'static> {
             return;
         }
 
-        if !self
-            .platform_name()
-            .is_ok_and(|platform| platform.eq_ignore_ascii_case("cpu") || platform.eq_ignore_ascii_case("cuda"))
-        {
+        if !self.platform_name().is_ok_and(|platform| {
+            platform.eq_ignore_ascii_case("cpu")
+                || platform.eq_ignore_ascii_case("cuda")
+                || platform.eq_ignore_ascii_case("rocm")
+        }) {
             return;
         }
 
@@ -1018,8 +888,8 @@ impl ClientShardyExtension for Client<'static> {
             },
         };
 
-        // TODO(eaplatanios): Remove this workaround when CPU and CUDA PJRT resolve defaults and apply option overrides
-        //  before MLIR export. Reference: https://github.com/openxla/xla/issues/52711.
+        // TODO(eaplatanios): Remove this workaround when CPU, CUDA, and ROCm PJRT resolve defaults and apply option
+        //  overrides before MLIR export. Reference: https://github.com/openxla/xla/issues/52711.
         let entry = ClientCompilationProbeCache::for_client(self);
         let defaults = entry.defaults.get_or_init(|| {
             /// Configuration field of XLA's `HloModuleProtoWithConfig`.
@@ -1078,6 +948,265 @@ impl ClientShardyExtension for Client<'static> {
     }
 }
 
+/// Extends PJRT [`PjrtCompilationOptions`] with program execution overlay and deterministic canonical encoding
+/// operations used by lowering, caching, and persistence.
+pub(crate) trait PjrtCompilationOptionsExtension {
+    /// Overlays the selected multi-device execution mode and optional feedback-directed profile on `self`. Static
+    /// programs use Shardy Single Program Multiple Data (SPMD) partitioning, while bounded dynamic programs use one
+    /// fully replicated executable replica per device because Shardy does not yet accept dynamic tensors. The
+    /// executable is pinned to `devices`, which are the devices of the mesh that the program is compiled for, in mesh
+    /// order. Without an explicit assignment, PJRT assigns the first devices of the client, irrespective of the devices
+    /// that the mesh names. Portable executables are the exception, because they are compiled for no particular device
+    /// and PJRT rejects an assignment for them.
+    fn for_program(
+        &self,
+        devices: &[Device],
+        use_shardy_partitioner: bool,
+        feedback_directed_profile: Option<&FeedbackDirectedProfile>,
+    ) -> PjrtCompilationOptions;
+
+    /// Returns the deterministic canonical encoding of `self`, even though Prost represents Protobuf maps as randomly
+    /// seeded `HashMap`s. Map entries are removed from a copy before normal Protobuf encoding and appended as records
+    /// that are delimited by lengths, qualified by paths, and sorted by their encoded keys and values.
+    fn encode_canonical(&self) -> Vec<u8>;
+
+    /// Encodes `self` for persistent compilation keys, which processes and runs that compile the same program
+    /// share. The options are encoded as [`Self::encode_canonical`] encodes them, after clearing the debug options and
+    /// removing the environment option overrides that only write diagnostics, name local paths, or set the device count
+    /// of the host platform, which the device mesh of the program already covers. None of them changes generated code,
+    /// so an executable compiled under one setting of them serves every other one. When `positional_devices` is set,
+    /// the device of each replica and computation in the device assignment is replaced by its position in the
+    /// assignment (i.e., `replica * computation_count + computation`), which keeps the replica and computation counts
+    /// but not which devices they name, as JAX strips the device assignment from its GPU keys. This is sound because
+    /// [`Self::for_program`] assigns the devices of the mesh in mesh order, so the assignment is determined by the
+    /// mesh, which persistent keys identify by position as well, and by the partitioning mode, which the options
+    /// still record.
+    fn encode_persistent(&self, positional_devices: bool) -> Vec<u8>;
+}
+
+impl PjrtCompilationOptionsExtension for PjrtCompilationOptions {
+    fn for_program(
+        &self,
+        devices: &[Device],
+        use_shardy_partitioner: bool,
+        feedback_directed_profile: Option<&FeedbackDirectedProfile>,
+    ) -> PjrtCompilationOptions {
+        let mut options = self.clone();
+        let executable_options =
+            options.executable_build_options.get_or_insert_with(ExecutableCompilationOptions::default);
+        if executable_options.device_ordinal == 0 {
+            executable_options.device_ordinal = -1;
+        }
+
+        let device_count = devices.len();
+        executable_options.replica_count = if use_shardy_partitioner { 1 } else { device_count as i64 };
+        executable_options.partition_count = if use_shardy_partitioner { device_count as i64 } else { 1 };
+        executable_options.use_spmd_partitioning = use_shardy_partitioner;
+        executable_options.use_shardy_partitioner = use_shardy_partitioner;
+
+        if !options.compile_portable_executable {
+            // Each computation lists the device of every one of its replicas. Shardy runs one replica of one
+            // computation per device, while the replica path runs one computation with one replica per device.
+            let device_ids = devices.iter().map(|device| device.id() as i64);
+            let computation_devices = if use_shardy_partitioner {
+                device_ids.map(|id| ComputationDeviceAssignment { replica_device_ids: vec![id] }).collect()
+            } else {
+                vec![ComputationDeviceAssignment { replica_device_ids: device_ids.collect() }]
+            };
+
+            executable_options.device_assignment = Some(DeviceAssignment {
+                replica_count: executable_options.replica_count as i32,
+                computation_count: executable_options.partition_count as i32,
+                computation_devices,
+            });
+        }
+
+        if let Some(profile) = feedback_directed_profile {
+            executable_options.fdo_profile = profile.bytes().to_vec();
+            options.profile_version = profile.version();
+        }
+
+        options
+    }
+
+    fn encode_canonical(&self) -> Vec<u8> {
+        /// Appends one sorted protobuf map record with an explicit path and length delimiters.
+        fn append_record(output: &mut Vec<u8>, path: &[u8], mut entries: Vec<(Vec<u8>, Vec<u8>)>) {
+            entries.sort_unstable();
+            output.extend_from_slice(&(path.len() as u64).to_le_bytes());
+            output.extend_from_slice(path);
+            output.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+            for (key, value) in entries {
+                output.extend_from_slice(&(key.len() as u64).to_le_bytes());
+                output.extend_from_slice(key.as_slice());
+                output.extend_from_slice(&(value.len() as u64).to_le_bytes());
+                output.extend_from_slice(value.as_slice());
+            }
+        }
+
+        /// Removes tuning knobs from a protobuf algorithm key and appends their sorted canonical record.
+        fn drain_algorithm_map(
+            output: &mut Vec<u8>,
+            path: &[u8],
+            algorithm: &mut ryft_pjrt::protos::AutoTuneAlgorithmKey,
+        ) {
+            append_record(
+                output,
+                path,
+                std::mem::take(&mut algorithm.tuning_knobs)
+                    .into_iter()
+                    .map(|(key, value)| (key.to_le_bytes().to_vec(), value.to_le_bytes().to_vec()))
+                    .collect(),
+            );
+        }
+
+        let mut options = self.clone();
+        let mut maps = Vec::new();
+
+        append_record(
+            &mut maps,
+            b"compilation.environment_option_overrides",
+            std::mem::take(&mut options.environment_option_overrides)
+                .into_iter()
+                .map(|(key, value)| (key.into_bytes(), value.encode_to_vec()))
+                .collect(),
+        );
+
+        if let Some(debug_options) =
+            options.executable_build_options.as_mut().and_then(|options| options.debug_options.as_mut())
+        {
+            append_record(
+                &mut maps,
+                b"executable.debug.analytical_latency_estimator",
+                std::mem::take(&mut debug_options.xla_gpu_analytical_latency_estimator_options)
+                    .into_iter()
+                    .map(|(key, value)| (key.into_bytes(), value.into_bytes()))
+                    .collect(),
+            );
+
+            append_record(
+                &mut maps,
+                b"executable.debug.experimental_cost_model_gemm_tiling",
+                std::mem::take(&mut debug_options.xla_gpu_experimental_cost_model_gemm_tiling_options)
+                    .into_iter()
+                    .map(|(key, value)| (key.into_bytes(), value.into_bytes()))
+                    .collect(),
+            );
+
+            append_record(
+                &mut maps,
+                b"executable.debug.backend_extra_options",
+                std::mem::take(&mut debug_options.xla_backend_extra_options)
+                    .into_iter()
+                    .map(|(key, value)| (key.into_bytes(), value.into_bytes()))
+                    .collect(),
+            );
+        }
+
+        if let Some(target) = options.target_config.as_mut() {
+            if let Some(device) = target.gpu_device_information.as_mut() {
+                for (name, description) in [
+                    (b"target.device.scalar_rates".as_slice(), device.scalar_unit_description.as_mut()),
+                    (b"target.device.matrix_rates".as_slice(), device.matrix_unit_description.as_mut()),
+                ] {
+                    if let Some(description) = description {
+                        append_record(
+                            &mut maps,
+                            name,
+                            std::mem::take(&mut description.rate_information)
+                                .into_iter()
+                                .map(|(key, value)| (key.to_le_bytes().to_vec(), value.encode_to_vec()))
+                                .collect(),
+                        );
+                    }
+                }
+            }
+
+            if let Some(autotune_results) = target.autotune_results.as_mut() {
+                for (index, entry) in autotune_results.results.iter_mut().enumerate() {
+                    let Some(result) = entry.result.as_mut() else {
+                        continue;
+                    };
+
+                    if let Some(AutoTuneResultKey::Algorithm(algorithm)) = result.key.as_mut() {
+                        drain_algorithm_map(
+                            &mut maps,
+                            format!("target.autotune.{index}.algorithm").as_bytes(),
+                            algorithm,
+                        );
+                    }
+
+                    if let Some(AutoTuneReferenceKey::ReferenceAlgorithm(algorithm)) =
+                        result.failure.as_mut().and_then(|failure| failure.key.as_mut())
+                    {
+                        drain_algorithm_map(
+                            &mut maps,
+                            format!("target.autotune.{index}.reference_algorithm").as_bytes(),
+                            algorithm,
+                        );
+                    }
+                }
+            }
+        }
+
+        let proto = options.encode_to_vec();
+        let mut bytes = b"RYFT_XLA_COMPILATION_OPTIONS_V1".to_vec();
+        bytes.extend_from_slice(&(proto.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(proto.as_slice());
+        bytes.extend_from_slice(maps.as_slice());
+        bytes
+    }
+
+    fn encode_persistent(&self, positional_devices: bool) -> Vec<u8> {
+        let mut options = self.clone();
+        if positional_devices
+            && let Some(assignment) =
+                options.executable_build_options.as_mut().and_then(|options| options.device_assignment.as_mut())
+        {
+            let computation_count = i64::from(assignment.computation_count);
+            for (computation, devices) in assignment.computation_devices.iter_mut().enumerate() {
+                for (replica, device) in devices.replica_device_ids.iter_mut().enumerate() {
+                    *device = replica as i64 * computation_count + computation as i64;
+                }
+            }
+        }
+
+        options
+            .environment_option_overrides
+            .retain(|name, _| !PERSISTENT_KEY_EXCLUDED_XLA_FLAGS.contains(&name.as_str()));
+
+        if let Some(debug_options) =
+            options.executable_build_options.as_mut().and_then(|options| options.debug_options.as_mut())
+        {
+            debug_options.xla_force_host_platform_device_count = None;
+            debug_options.xla_dump_to = None;
+            debug_options.xla_dump_hlo_module_re = None;
+            debug_options.xla_dump_hlo_pass_re = None;
+            debug_options.xla_dump_hlo_as_text = None;
+            debug_options.xla_dump_hlo_as_proto = None;
+            debug_options.xla_dump_hlo_as_dot = None;
+            debug_options.xla_dump_hlo_as_url = None;
+            debug_options.xla_dump_hlo_as_html = None;
+            debug_options.xla_dump_hlo_as_long_text = None;
+            debug_options.xla_dump_fusion_visualization = None;
+            debug_options.xla_dump_hlo_snapshots = None;
+            debug_options.xla_dump_max_hlo_modules = None;
+            debug_options.xla_dump_module_metadata = None;
+            debug_options.xla_dump_compress_protos = None;
+            debug_options.xla_dump_disable_metadata = None;
+            debug_options.xla_dump_hlo_pipeline_re = None;
+            #[allow(deprecated)]
+            {
+                // The deprecated field remains a field of the proto, which a client can still set.
+                debug_options.xla_gpu_experimental_autotune_cache_mode = None;
+            }
+            debug_options.xla_gpu_cuda_data_dir = None;
+        }
+
+        options.encode_canonical()
+    }
+}
+
 /// Cache of compilation probe results keyed by PJRT [`Client`] and shared across sessions. PJRT does not expose direct
 /// APIs to query some compiler capabilities and resolved defaults, so Ryft discovers them lazily by compiling minimal
 /// synthetic MLIR modules (i.e., compilation probes) without executing them. Caching those outcomes per `'static`
@@ -1111,115 +1240,6 @@ impl ClientCompilationProbeCache {
 }
 
 // TODO(eaplatanios): Review from here onwards.
-
-/// Overlays the selected multi-device execution mode on the base [`PjrtCompilationOptions`] template. Static programs
-/// use Shardy SPMD partitioning, while bounded dynamic programs use one fully replicated executable replica per
-/// device because Shardy does not yet accept dynamic tensors.
-///
-/// The executable is pinned to `devices`, which are the devices of the mesh that the program is compiled for, in
-/// mesh order, as JAX pins its executables to the devices of their shardings. Without an explicit assignment, PJRT
-/// assigns the first devices of the client, irrespective of the devices that the mesh names. Portable executables
-/// are the exception, because they are compiled for no particular device and PJRT rejects an assignment for them.
-pub(crate) fn jit_compilation_options(
-    base: &PjrtCompilationOptions,
-    devices: &[Device],
-    use_shardy_partitioner: bool,
-    feedback_directed_profile: Option<&FeedbackDirectedProfile>,
-) -> PjrtCompilationOptions {
-    let mut options = base.clone();
-    let executable_options = options.executable_build_options.get_or_insert_with(ExecutableCompilationOptions::default);
-    if executable_options.device_ordinal == 0 {
-        executable_options.device_ordinal = -1;
-    }
-    let device_count = devices.len();
-    executable_options.replica_count = if use_shardy_partitioner { 1 } else { device_count as i64 };
-    executable_options.partition_count = if use_shardy_partitioner { device_count as i64 } else { 1 };
-    executable_options.use_spmd_partitioning = use_shardy_partitioner;
-    executable_options.use_shardy_partitioner = use_shardy_partitioner;
-    if !options.compile_portable_executable {
-        // Each computation lists the device of every one of its replicas. Shardy runs one replica of one computation
-        // per device, while the replica path runs one computation with one replica per device.
-        let device_ids = devices.iter().map(|device| device.id() as i64);
-        let computation_devices = if use_shardy_partitioner {
-            device_ids.map(|id| ComputationDeviceAssignment { replica_device_ids: vec![id] }).collect()
-        } else {
-            vec![ComputationDeviceAssignment { replica_device_ids: device_ids.collect() }]
-        };
-        executable_options.device_assignment = Some(DeviceAssignment {
-            replica_count: executable_options.replica_count as i32,
-            computation_count: executable_options.partition_count as i32,
-            computation_devices,
-        });
-    }
-    if let Some(profile) = feedback_directed_profile {
-        executable_options.fdo_profile = profile.bytes().to_vec();
-        options.profile_version = profile.version();
-    }
-    options
-}
-
-/// Encodes compilation options for persistent compilation keys, which processes and runs that compile the same
-/// program share. The options are encoded as [`Canonical::encode`] encodes them, after clearing the
-/// debug options and removing the environment option overrides that only write diagnostics, name local paths, or set
-/// the device count of the host platform, which the device mesh of the program already covers. None of them changes
-/// generated code, so an executable compiled under one setting of them serves every other one, as JAX clears the same
-/// fields before it hashes compilation options in
-/// [`jax/_src/cache_key.py`](https://github.com/jax-ml/jax/blob/main/jax/_src/cache_key.py).
-///
-/// When `positional_devices` is set, the device of each replica and computation in the device assignment is replaced
-/// by its position in the assignment (i.e., `replica * computation_count + computation`), which keeps the replica and
-/// computation counts but not which devices they name, as JAX strips the device assignment from its GPU keys. This is
-/// sound because [`jit_compilation_options`] assigns the devices of the mesh in mesh order, so the assignment is
-/// determined by the mesh, which persistent keys identify by position as well, and by the partitioning mode, which
-/// the options still record.
-pub(crate) fn persistent_compilation_options_bytes(
-    options: &PjrtCompilationOptions,
-    positional_devices: bool,
-) -> Vec<u8> {
-    let mut options = options.clone();
-    if positional_devices
-        && let Some(assignment) =
-            options.executable_build_options.as_mut().and_then(|options| options.device_assignment.as_mut())
-    {
-        let computation_count = i64::from(assignment.computation_count);
-        for (computation, devices) in assignment.computation_devices.iter_mut().enumerate() {
-            for (replica, device) in devices.replica_device_ids.iter_mut().enumerate() {
-                *device = replica as i64 * computation_count + computation as i64;
-            }
-        }
-    }
-    options
-        .environment_option_overrides
-        .retain(|name, _| !PERSISTENT_KEY_EXCLUDED_XLA_FLAGS.contains(&name.as_str()));
-    if let Some(debug_options) =
-        options.executable_build_options.as_mut().and_then(|options| options.debug_options.as_mut())
-    {
-        debug_options.xla_force_host_platform_device_count = None;
-        debug_options.xla_dump_to = None;
-        debug_options.xla_dump_hlo_module_re = None;
-        debug_options.xla_dump_hlo_pass_re = None;
-        debug_options.xla_dump_hlo_as_text = None;
-        debug_options.xla_dump_hlo_as_proto = None;
-        debug_options.xla_dump_hlo_as_dot = None;
-        debug_options.xla_dump_hlo_as_url = None;
-        debug_options.xla_dump_hlo_as_html = None;
-        debug_options.xla_dump_hlo_as_long_text = None;
-        debug_options.xla_dump_fusion_visualization = None;
-        debug_options.xla_dump_hlo_snapshots = None;
-        debug_options.xla_dump_max_hlo_modules = None;
-        debug_options.xla_dump_module_metadata = None;
-        debug_options.xla_dump_compress_protos = None;
-        debug_options.xla_dump_disable_metadata = None;
-        debug_options.xla_dump_hlo_pipeline_re = None;
-        // The deprecated field remains a field of the proto, which a client can still set.
-        #[allow(deprecated)]
-        {
-            debug_options.xla_gpu_experimental_autotune_cache_mode = None;
-        }
-        debug_options.xla_gpu_cuda_data_dir = None;
-    }
-    Canonical::encode(&options)
-}
 
 #[cfg(test)]
 mod tests {
@@ -1270,8 +1290,8 @@ mod tests {
         assert_eq!(restored.digest(), profile.digest());
 
         let devices = [Device::new(0, 0), Device::new(1, 0)];
-        let baseline = jit_compilation_options(&PjrtCompilationOptions::default(), &devices, true, None);
-        let profiled = jit_compilation_options(&PjrtCompilationOptions::default(), &devices, true, Some(&profile));
+        let baseline = PjrtCompilationOptions::default().for_program(&devices, true, None);
+        let profiled = PjrtCompilationOptions::default().for_program(&devices, true, Some(&profile));
         assert_eq!(baseline.executable_build_options.unwrap().fdo_profile, Vec::<u8>::new());
         assert_eq!(profiled.executable_build_options.unwrap().fdo_profile, vec![1, 2, 3, 4]);
         assert_eq!(profiled.profile_version, 7);
@@ -1313,7 +1333,7 @@ mod tests {
         // Options whose maps were filled in another order are equal and hash alike, and their encodings are the same.
         assert_eq!(Canonical::new(left.clone()), Canonical::new(right.clone()));
         assert_eq!(hash_of(&Canonical::new(left.clone())), hash_of(&Canonical::new(right.clone())));
-        assert_eq!(Canonical::encode(&left), Canonical::encode(&right));
+        assert_eq!(left.encode_canonical(), right.encode_canonical());
         assert_ne!(Canonical::new(left), Canonical::new(PjrtCompilationOptions::default()));
     }
 
@@ -1673,13 +1693,13 @@ mod tests {
     }
 
     #[test]
-    fn test_jit_compilation_options() {
+    fn test_pjrt_compilation_options_for_program() {
         let devices = [Device::new(3, 0), Device::new(1, 0)];
         let base =
             PjrtCompilationOptions { matrix_unit_operand_precision: Precision::Highest as i32, ..Default::default() };
 
         // Static programs compile as one replica that Shardy partitions over the devices, in the provided order.
-        let options = jit_compilation_options(&base, &devices, true, None);
+        let options = base.for_program(&devices, true, None);
         assert_eq!(options.matrix_unit_operand_precision, Precision::Highest as i32);
         assert_eq!(
             options.executable_build_options,
@@ -1702,7 +1722,7 @@ mod tests {
         );
 
         // Bounded dynamic programs compile as one computation with one replica per device.
-        let options = jit_compilation_options(&base, &devices, false, None);
+        let options = base.for_program(&devices, false, None);
         assert_eq!(
             options.executable_build_options,
             Some(ExecutableCompilationOptions {
@@ -1720,12 +1740,12 @@ mod tests {
 
         // Portable executables are compiled for no particular device, so they are not pinned.
         let portable = PjrtCompilationOptions { compile_portable_executable: true, ..Default::default() };
-        let options = jit_compilation_options(&portable, &devices[..1], true, None);
+        let options = portable.for_program(&devices[..1], true, None);
         assert_eq!(options.executable_build_options.unwrap().device_assignment, None);
     }
 
     #[test]
-    fn test_persistent_compilation_options_bytes() {
+    fn test_pjrt_compilation_options_encode_persistent() {
         let options = |debug_options: DebugOptions, overrides: Vec<(&str, OptionValue)>| PjrtCompilationOptions {
             environment_option_overrides: overrides
                 .into_iter()
@@ -1754,61 +1774,37 @@ mod tests {
 
         // Options that only write diagnostics, name local paths, or set the host device count change the exact
         // encoding but not the persistent one, which otherwise equals the exact encoding.
-        assert_ne!(Canonical::encode(&baseline), Canonical::encode(&dumping));
-        assert_eq!(
-            persistent_compilation_options_bytes(&baseline, false),
-            persistent_compilation_options_bytes(&dumping, false),
-        );
-        assert_eq!(persistent_compilation_options_bytes(&baseline, false), Canonical::encode(&baseline));
+        assert_ne!(baseline.encode_canonical(), dumping.encode_canonical());
+        assert_eq!(baseline.encode_persistent(false), dumping.encode_persistent(false));
+        assert_eq!(baseline.encode_persistent(false), baseline.encode_canonical());
 
         // Options that change generated code change the persistent encoding, as debug options and as overrides.
         let command_buffers =
             options(DebugOptions { xla_gpu_enable_command_buffer: vec![1], ..DebugOptions::default() }, Vec::new());
         let fast_math =
             options(DebugOptions::default(), vec![("xla_cpu_enable_fast_math", OptionValue::BoolField(true))]);
-        assert_ne!(
-            persistent_compilation_options_bytes(&baseline, false),
-            persistent_compilation_options_bytes(&command_buffers, false),
-        );
-        assert_ne!(
-            persistent_compilation_options_bytes(&baseline, false),
-            persistent_compilation_options_bytes(&fast_math, false),
-        );
+        assert_ne!(baseline.encode_persistent(false), command_buffers.encode_persistent(false));
+        assert_ne!(baseline.encode_persistent(false), fast_math.encode_persistent(false));
     }
 
     #[test]
-    fn test_persistent_compilation_options_bytes_positional_devices() {
+    fn test_pjrt_compilation_options_encode_persistent_positional_devices() {
         let base = PjrtCompilationOptions::default();
-        let shardy = |devices: &[Device]| jit_compilation_options(&base, devices, true, None);
-        let replicas = |devices: &[Device]| jit_compilation_options(&base, devices, false, None);
+        let shardy = |devices: &[Device]| base.for_program(devices, true, None);
+        let replicas = |devices: &[Device]| base.for_program(devices, false, None);
         let first = [Device::new(0, 0), Device::new(1, 0)];
         let second = [Device::new(3, 0), Device::new(2, 0)];
         let triple = [Device::new(0, 0), Device::new(1, 0), Device::new(2, 0)];
 
         // Positional encodings identify the devices of an assignment by position, so that assignments to other
         // devices share them while the identifiers that the exact encoding keeps tell them apart.
-        assert_ne!(Canonical::encode(&shardy(&first)), Canonical::encode(&shardy(&second)));
-        assert_ne!(
-            persistent_compilation_options_bytes(&shardy(&first), false),
-            persistent_compilation_options_bytes(&shardy(&second), false),
-        );
-        assert_eq!(
-            persistent_compilation_options_bytes(&shardy(&first), true),
-            persistent_compilation_options_bytes(&shardy(&second), true),
-        );
-        assert_eq!(
-            persistent_compilation_options_bytes(&replicas(&first), true),
-            persistent_compilation_options_bytes(&replicas(&second), true),
-        );
+        assert_ne!(shardy(&first).encode_canonical(), shardy(&second).encode_canonical());
+        assert_ne!(shardy(&first).encode_persistent(false), shardy(&second).encode_persistent(false));
+        assert_eq!(shardy(&first).encode_persistent(true), shardy(&second).encode_persistent(true));
+        assert_eq!(replicas(&first).encode_persistent(true), replicas(&second).encode_persistent(true));
 
         // The replica and computation structure and the device count remain part of the positional encoding.
-        assert_ne!(
-            persistent_compilation_options_bytes(&shardy(&first), true),
-            persistent_compilation_options_bytes(&replicas(&first), true),
-        );
-        assert_ne!(
-            persistent_compilation_options_bytes(&shardy(&first), true),
-            persistent_compilation_options_bytes(&shardy(&triple), true),
-        );
+        assert_ne!(shardy(&first).encode_persistent(true), replicas(&first).encode_persistent(true));
+        assert_ne!(shardy(&first).encode_persistent(true), shardy(&triple).encode_persistent(true));
     }
 }

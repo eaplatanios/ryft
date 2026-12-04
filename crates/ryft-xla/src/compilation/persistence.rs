@@ -31,7 +31,7 @@ use ryft_pjrt::protos::{CompilationOptions as PjrtCompilationOptions, DeviceAssi
 use ryft_pjrt::{BufferType, LoadOptions};
 
 use crate::compilation::keys::COMPILER_IDENTITY;
-use crate::compilation::options::persistent_compilation_options_bytes;
+use crate::compilation::options::PjrtCompilationOptionsExtension;
 use crate::compilation::programs::{
     CompiledProgram, LoweredProgram, OutputDeviceAssignment, ProgramInvocationMetadata,
 };
@@ -959,8 +959,8 @@ impl Session {
         }
         let positional_devices = metadata.identity.identifies_devices_by_position();
         let invocation = program.invocation();
-        if persistent_compilation_options_bytes(&metadata.compilation_options()?, positional_devices)
-            != persistent_compilation_options_bytes(invocation.pjrt_compilation_options(), positional_devices)
+        if metadata.compilation_options()?.encode_persistent(positional_devices)
+            != invocation.pjrt_compilation_options().encode_persistent(positional_devices)
         {
             return Ok(None);
         }

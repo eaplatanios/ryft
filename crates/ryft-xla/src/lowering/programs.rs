@@ -4686,18 +4686,18 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        AddOperation, ArrayOperation, ArrayType, CALL_OPERATION_NAME, CaptureReference, CastOperation, CompositeKey,
-        CompositeOperation, ConditionOperation, ConstrainSharding, Context, Cos, CustomRuleDefinition,
-        CustomRuleRegistration, DataType, Device, DeviceMesh, Dimension, DimensionBounds, DimensionToScalarOperation,
-        DimensionType, DimensionValue, DimensionVariable, DomainTracingContext, Dot, DotDimensionNumbers, EffectClass,
-        FlatProgram, ImportingContext, LinearCallOperation, LogicalMesh, Max, MaxOperation, Memory, MeshAxis,
-        MeshAxisType, MulOperation, NamedComposite, NegOperation, OneLike, PLACE_OPERATION_NAME, Place, PlaceOperation,
-        Placeholder, Placement, PlacementRequest, Print, PrintOperation, ProgramBuilder, Provenance, ProvenanceScope,
-        ReferenceFreezeOperation, ReferenceNewOperation, ReferenceReadOperation, ReferenceSource, ReferenceType,
-        ReferenceWriteOperation, ReshapeOperation, Reshard, SCAN_OPERATION_NAME, ScaledDotOperation, ScanOperation,
-        Shape, ShardMapOptions, Sharding, ShardingDimension, Sin, StopGradient, StridedLayout, Tag, TiledLayout,
-        TransferToMemory, Transpose, TypeError, Typed, ValueProjection, ZeroLike, differentiate_in_parent_at,
-        shard_map,
+        AddOperation, ArrayOperation, ArrayType, CALL_OPERATION_NAME, CaptureReference, CastOperation,
+        CompilationCacheDomain, CompositeKey, CompositeOperation, ConditionOperation, ConstrainSharding, Context, Cos,
+        CustomRuleDefinition, CustomRuleRegistration, DataType, Device, DeviceMesh, Dimension, DimensionBounds,
+        DimensionToScalarOperation, DimensionType, DimensionValue, DimensionVariable, DomainTracingContext, Dot,
+        DotDimensionNumbers, EffectClass, FlatProgram, ImportingContext, LinearCallOperation, LogicalMesh, Max,
+        MaxOperation, Memory, MeshAxis, MeshAxisType, MulOperation, NamedComposite, NegOperation, OneLike,
+        PLACE_OPERATION_NAME, Place, PlaceOperation, Placeholder, Placement, PlacementRequest, Print, PrintOperation,
+        ProgramBuilder, Provenance, ProvenanceScope, ReferenceFreezeOperation, ReferenceNewOperation,
+        ReferenceReadOperation, ReferenceSource, ReferenceType, ReferenceWriteOperation, ReshapeOperation, Reshard,
+        SCAN_OPERATION_NAME, ScaledDotOperation, ScanOperation, Shape, ShardMapOptions, Sharding, ShardingDimension,
+        Sin, StopGradient, StridedLayout, Tag, TiledLayout, TransferToMemory, Transpose, TypeError, Typed,
+        ValueProjection, ZeroLike, differentiate_in_parent_at, shard_map,
     };
     use ryft_kernels::{KernelBoundaryContract, KernelParameterAccess, validate_kernel_body};
     use ryft_pjrt::{
@@ -6761,7 +6761,7 @@ mod tests {
         let relabeled =
             build_program(&input_type, Provenance::scope(ProvenanceScope::new("other_label"), Provenance::unknown()));
         let relabeled = session.lower_program(&relabeled, 0, &options).unwrap();
-        assert_ne!(lowered.compilation_key().unwrap(), relabeled.compilation_key().unwrap());
+        assert_ne!(session.compilation_key(&lowered).unwrap(), session.compilation_key(&relabeled).unwrap());
         let unlabeled = build_program(&input_type, Provenance::unknown());
         let unlabeled = session.lower_program(&unlabeled, 0, &options).unwrap();
         assert_eq!(

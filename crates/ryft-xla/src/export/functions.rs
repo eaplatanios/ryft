@@ -32,7 +32,7 @@ use sha2::{Digest, Sha256};
 
 use crate::arrays::host::validate_mesh_devices;
 use crate::arrays::retained::SessionConstant;
-use crate::compilation::options::{ClientShardyExtension, jit_compilation_options};
+use crate::compilation::options::{ClientShardyExtension, PjrtCompilationOptionsExtension};
 use crate::compilation::programs::OutputDeviceAssignment;
 use crate::{
     Array, ArrayTypeLoweringExtension, CompilationOptions, CompileTracer, Constant, EXPORTED_CALL_OPERATION_NAME,
@@ -1242,8 +1242,7 @@ impl Session {
         let location_free_digest = Sha256::digest(stable_hlo.as_bytes()).into();
         let runtime_requirements: Arc<[RuntimeRequirement]> = exported.runtime_requirements().into();
 
-        let mut compilation_options = jit_compilation_options(
-            &self.compilation_options().pjrt_compilation_options_with_overrides(),
+        let mut compilation_options = self.compilation_options().pjrt_compilation_options_with_overrides().for_program(
             mesh.devices(),
             exported.shardy_partitioner(),
             None,
@@ -1613,8 +1612,10 @@ mod tests {
         let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(8)).unwrap());
         let dynamic_staged = stage::<_, (ArrayType, ArrayType), ArrayType>(
             |(size, value)| {
-                let dimension = size.to_dimension(extent.clone()).unwrap();
-                value.dynamic_broadcast(&[dimension], &[]).unwrap().reduce_sum(&[0], None).unwrap()
+                let dimension = size.into_value().to_dimension(extent.clone()).unwrap();
+                let output =
+                    value.into_value().dynamic_broadcast(&[dimension], &[]).unwrap().reduce_sum(&[0], None).unwrap();
+                ValueProjection::<ArrayType>::into_projected(output).unwrap()
             },
             (ArrayType::scalar(DataType::I32), ArrayType::scalar(DataType::F32)),
             CompilationOptions::new(mesh),
