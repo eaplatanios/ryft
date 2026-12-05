@@ -23,10 +23,9 @@ use crate::parameters::Parameterized;
 use crate::programs::programs::Program;
 use crate::programs::references::ReferenceAccessOperation;
 use crate::programs::serialization::{
-    SerializableOperation, SerializableType, SerializableValue, SerializationEncoder, SerializationError,
-    SerializedProgram, encode_program,
+    SerializableOperation, SerializableValue, SerializationEncoder, SerializationError, SerializedProgram,
+    encode_program,
 };
-use crate::programs::types::Typed;
 
 /// Stateful encoder for one semantic key. It owns a [`SerializationEncoder`] that numbers nominal
 /// [`DimensionVariable`](crate::DimensionVariable) identities in occurrence order without their diagnostic names and
@@ -82,14 +81,8 @@ pub trait SemanticKeyOperation<V: SerializableValue>: SerializableOperation<V> {
 }
 
 /// Semantic key of a [`Program`] over the [`SerializableValue`] family `V` and the [`SemanticKeyOperation`] family `O`.
-/// It is a [`SerializedProgram`], as a [`ProgramWire`](crate::programs::serialization::ProgramWire) is, with key
-/// records in the operation position.
-pub type ProgramKey<V, O> = SerializedProgram<
-    <<V as Typed>::Type as SerializableType>::Serialized,
-    <V as SerializableValue>::Serialized,
-    <O as SemanticKeyOperation<V>>::Key,
-    <O as ReferenceAccessOperation>::Transform,
->;
+/// It is a [`SerializedProgram`] with key records in the operation position.
+pub type ProgramKey<V, O> = SerializedProgram<V, O, <O as SemanticKeyOperation<V>>::Key>;
 
 impl<V: SerializableValue, O: SemanticKeyOperation<V>, Input: Parameterized<V>, Output: Parameterized<V>>
     Program<V, O, Input, Output>

@@ -58,7 +58,7 @@ use std::fmt::Display;
 use std::hash::Hash;
 
 use ryft_core::programs::serialization::{
-    ProgramWire, SerializationDecoder, SerializationEncoder, SerializationError, deserialize_bounded_records,
+    SerializedProgram, SerializationDecoder, SerializationEncoder, SerializationError, deserialize_bounded_records,
 };
 use ryft_core::{
     Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayReferenceTransform, ArraySliceAxis, ArrayType,
@@ -1548,7 +1548,7 @@ pub struct SerializedKernelParameter {
     access: KernelParameterAccess,
 
     /// Serialized block mapping program from grid coordinates and scalar prefetches to element starts.
-    mapping: ProgramWire<ArrayIrValue<Array>, ArrayIrOperation<Array>>,
+    mapping: SerializedProgram<ArrayIrValue<Array>, ArrayIrOperation<Array>>,
 
     /// Static shape of the block that each program accesses.
     #[serde(deserialize_with = "deserialize_bounded_records")]

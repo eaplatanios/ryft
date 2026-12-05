@@ -634,9 +634,9 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        AddOperation, ArrayOperations, ArrayType, BroadcastOperation, Compare, Condition, ConstrainSharding, Device,
-        DeviceMesh, Dimension, Max, MeshAxis, Placeholder, ProgramBuilder, Real, Reduce, ScanOptions, Shape,
-        ValueProjection, WhileOptions, scan, r#while,
+        AddOperation, ArrayOperations, ArrayType, BroadcastOperation, Compare, CompilationTracer, Condition,
+        ConstrainSharding, Device, DeviceMesh, Dimension, Max, MeshAxis, Placeholder, ProgramBuilder, Real, Reduce,
+        ScanOptions, Shape, ValueProjection, WhileOptions, scan, r#while,
     };
     use ryft_mlir::{Context as MlirContext, DialectHandle};
     use ryft_pjrt::BufferType;

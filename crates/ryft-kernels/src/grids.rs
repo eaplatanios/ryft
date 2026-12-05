@@ -23,14 +23,14 @@
 //! other coordinates. Two grid points are therefore ordered only when they agree on every parallel coordinate and all
 //! of their differing sequential coordinates move in the same direction. Points that move in opposite directions along
 //! two sequential dimensions are incomparable, because serial host replay alone does not establish a semantic order
-//! between them. [`validate_kernel_initialization`](crate::initialization::validate_kernel_initialization) uses this
-//! partial order and requires the mutable windows of every two unordered programs to be disjoint.
+//! between them. [`validate_kernel_initialization`](crate::validate_kernel_initialization) uses this partial order
+//! and requires the mutable windows of every two unordered programs to be disjoint.
 //!
 //! # Enumeration and Specialization
 //!
 //! [`Grid::points`] binds concrete extents and returns [`GridPoints`], which enumerates the grid points in row-major
-//! order (i.e., the last dimension varies fastest). That order is deterministic, but it implies no execution order
-//! for parallel dimensions. Binding extents through [`Grid::points`] leaves the grid unchanged, whereas
+//! order (i.e., the last dimension varies fastest). That order is deterministic, but it implies no execution order for
+//! parallel dimensions. Binding extents through [`Grid::points`] leaves the grid unchanged, whereas
 //! [`Grid::specialize`] returns a new grid whose dynamic extents are replaced by the bound static extents and which
 //! therefore has its own semantic identity. [`Grid::rename_type_identities`] renames the dimension variables of a grid
 //! together with the surrounding program.
@@ -40,6 +40,9 @@ use std::fmt::Display;
 use std::iter::FusedIterator;
 use std::ops::Index;
 
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
 use ryft_core::programs::serialization::{
     SerializationDecoder, SerializationEncoder, SerializationError, deserialize_bounded_optional_string,
 };
@@ -48,13 +51,11 @@ use ryft_core::{
     SerializedDimension, TypeError, TypeIdentityRenaming,
 };
 use ryft_macros::Parameter;
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
 
 use crate::calls::KernelError;
 use crate::serialization::KernelSerializationError;
 
-// TODO(eaplatanios): Review this module.
+// TODO(eaplatanios): Review from here onwards.
 
 /// Error produced when constructing a [`Grid`], resolving one of its dimensions, or binding its runtime extents.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]

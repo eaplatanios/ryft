@@ -140,12 +140,13 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        Add, BatchAxis, Context, DataType, Device, DeviceMesh, DifferentiableType, Differentiate, DifferentiationError,
-        DimensionBounds, DimensionVariable, EmptyRegionDriver, InterpretableOperation, Layout, LogicalMesh, Memory,
-        MeshAxis, MeshAxisType, Neg, NegOperation, Operation as CoreOperation, PartialEvaluationContext, PartialTracer,
-        PartialValue, Place, Placed, Placeholder, Placement, ProgramBuilder, ProjectedContext, ProjectedValue, Reduce,
-        ReductionKind, Shape, ShardMapOptions, Sharding, ShardingDimension, Sin, StopGradient, TiledLayout, TypeError,
-        Typed, UnreducedKind, Value as CoreValue, ValueProjection, batch, differentiate_at, shard_map,
+        Add, BatchAxis, CompilationTracer, Context, DataType, Device, DeviceMesh, DifferentiableType, Differentiate,
+        DifferentiationError, DimensionBounds, DimensionVariable, EmptyRegionDriver, InterpretableOperation, Layout,
+        LogicalMesh, Memory, MeshAxis, MeshAxisType, Neg, NegOperation, Operation as CoreOperation,
+        PartialEvaluationContext, PartialTracer, PartialValue, Place, Placed, Placeholder, Placement, ProgramBuilder,
+        ProjectedContext, ProjectedValue, Reduce, ReductionKind, Shape, ShardMapOptions, Sharding, ShardingDimension,
+        Sin, StopGradient, TiledLayout, TypeError, Typed, UnreducedKind, Value as CoreValue, ValueProjection, batch,
+        differentiate_at, shard_map,
     };
     use ryft_pjrt::Client;
 

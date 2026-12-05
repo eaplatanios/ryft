@@ -2324,12 +2324,13 @@ mod tests {
 
     use ryft_core::{
         Add, BatchAxis, BatchingError, CompilationArtifactExchange, CompilationArtifactExchangeError,
-        CompilationArtifactExchangePolicy, CompilationCache, CompilationDomain, Complex, ConvertElementType, DataType,
-        DeviceMesh, DifferentiableType, Dimension, DomainTracingContext, Error as CoreError, Exp, FlatProgram, Layout,
-        LogicalMesh, Memory, MeshAxis, Neg, Operation as CoreOperation, PLACE_OPERATION_NAME, ParameterError, Place,
-        PlaceOperation, Placed, ProgramBuilder, ProgramError, Shape, ShardMapOptions, ShardingDimension,
-        SpecializationCacheStatistics, StaticShape, StridedLayout, Tile, TileDimension, TiledLayout, TypeError, Typed,
-        ValueDomainDispatch, ValueProjection, batch, differentiate_at, f8e4m3fn, shard_map,
+        CompilationArtifactExchangePolicy, CompilationCache, CompilationDomain, CompilationTracer, Complex,
+        ConvertElementType, DataType, DeviceMesh, DifferentiableType, Dimension, DomainTracingContext,
+        Error as CoreError, Exp, FlatProgram, Layout, LogicalMesh, Memory, MeshAxis, Neg, Operation as CoreOperation,
+        PLACE_OPERATION_NAME, ParameterError, Place, PlaceOperation, Placed, ProgramBuilder, ProgramError, Shape,
+        ShardMapOptions, ShardingDimension, SpecializationCacheStatistics, StaticShape, StridedLayout, Tile,
+        TileDimension, TiledLayout, TypeError, Typed, ValueDomainDispatch, ValueProjection, batch, differentiate_at,
+        f8e4m3fn, shard_map,
     };
     use ryft_pjrt::{
         BufferSpecification, BufferType, Client, ClientOptions, CpuClientOptions, ExecutionFence, KeyValueStore,

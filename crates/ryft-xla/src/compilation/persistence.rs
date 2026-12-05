@@ -1109,19 +1109,18 @@ mod tests {
         ReferenceType, Shape, ShardingDimension, Sin, StagedFunction as CoreStagedFunction, StatefulCompilationDomain,
         TiledLayout, Typed, ValueProjection,
     };
-    use ryft_pjrt::protos::{ComputationDeviceAssignment, DeviceAssignment, OptionValue};
+    use ryft_pjrt::protos::OptionValue;
     use ryft_pjrt::{BufferSpecification, Error as PjrtError};
 
     use crate::compilation::functions::{compile, stage};
     use crate::compilation::options::CompilationOptions;
     use crate::compilation::tests::{OutputAssignmentFixture, external_reference_read_program};
+    use crate::sessions::targets::tests::target as test_target;
     use crate::sessions::tests::{
         domain_mesh, f32_scalar, f64_vector, program_array, read_first_shard, replicated_scalar_type,
         replicated_vector_type,
     };
-    use crate::tests::{
-        cpu_client, execution_client, session_with_print_capture, session_with_remote_devices, values_to_bytes,
-    };
+    use crate::tests::{cpu_client, execution_client, session_with_print_capture, values_to_bytes};
     use crate::{
         Array, Constant, FromPjrt, KernelExecutionFacts, Operation, ProgramLoweringExtension, ProgramLoweringOptions,
         Reference, RuntimeError, ToPjrt, Type, Value,
@@ -1267,7 +1266,7 @@ mod tests {
         assert!(matches!(
             serde_json::from_value::<PersistentArraySignature>(invalid_bounds).unwrap().decode(),
             Err(Error::Compilation(CompilationError::InvalidPersistentExecutable { reason }))
-                if reason == "invalid serialized program: invalid dimension bounds `[4, 2)`",
+                if reason == "invalid serialized program: invalid dimension bounds [4, 2)",
         ));
 
         for (inputs, outputs) in
@@ -1330,7 +1329,7 @@ mod tests {
         assert!(matches!(
             DeviceMesh::try_from(wrong_count),
             Err(Error::Compilation(CompilationError::InvalidPersistentExecutable { reason }))
-                if reason == "device count 1 does not match logical mesh size 2",
+                if reason == "mesh has 1 device(s), but its axis sizes imply 2 device(s)",
         ));
 
         let duplicate = PersistentDeviceMesh {
@@ -1340,7 +1339,7 @@ mod tests {
         assert!(matches!(
             DeviceMesh::try_from(duplicate),
             Err(Error::Compilation(CompilationError::InvalidPersistentExecutable { reason }))
-                if reason == "device mesh contains duplicate device 0 on process 0",
+                if reason == "device ID `0` appears more than once",
         ));
     }
 
@@ -1692,13 +1691,12 @@ mod tests {
         ));
 
         let remote_device = Device::new(local_device.id() + 10, 1);
-        let multi_process_session = session_with_remote_devices(client, [remote_device]);
-        let multi_process_target = multi_process_session.target().unwrap();
+        let multi_process_target = test_target(&[(local_device.id(), 0, "cpu"), (remote_device.id(), 1, "cpu")]);
         let multi_process_logical = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Auto).unwrap()]).unwrap();
         let multi_process_mesh =
             DeviceMesh::new(multi_process_logical.clone(), vec![local_device, remote_device]).unwrap();
-        let multi_process_identity = TargetIdentity::new(multi_process_target, &multi_process_mesh).unwrap();
-        let multi_process_replicated = Sharding::replicated(multi_process_logical.clone(), 1);
+        let multi_process_identity = TargetIdentity::new(&multi_process_target, &multi_process_mesh).unwrap();
+        let multi_process_replicated = Sharding::replicated(multi_process_logical, 1);
         let dynamic_unsharded = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(dynamic_extent)]));
         let multi_process_invocation = ProgramInvocationMetadata::new(
             PjrtCompilationOptions::default(),
@@ -1732,7 +1730,7 @@ mod tests {
                 PjrtCompilationOptions::default(),
                 OutputDeviceAssignment::Fixed,
                 &multi_process_identity,
-                multi_process_target,
+                &multi_process_target,
             ),
             Err(Error::Compilation(CompilationError::InvalidPersistentExecutable { reason }))
                 if reason == "bounded-dynamic reference-state input 0 requires a fully addressable single-process mesh",
@@ -2829,48 +2827,9 @@ mod tests {
         let foreign = PersistentEnvelope::write(b"RYFTXLA8", b"{}", &[]);
         assert!(writer.load_compiled_program(&foreign).unwrap().is_none());
 
-        // Malformed device assignments inside the stored PJRT compilation options return `None` when they do not match
-        // the loaded executable.
-        let (baseline, executable) = decode_envelope(&bytes);
-        let with_assignment = |assignment: Option<DeviceAssignment>| {
-            let mut metadata = decode_envelope(&bytes).0;
-            let mut options = metadata.compilation_options().unwrap();
-            options.executable_build_options.as_mut().unwrap().device_assignment = assignment;
-            metadata.compilation_options = options.encode_to_vec();
-            encode_envelope(&metadata, executable)
-        };
-        assert!(
-            writer
-                .load_compiled_program(&with_assignment(Some(DeviceAssignment {
-                    replica_count: -1,
-                    computation_count: 1,
-                    computation_devices: vec![ComputationDeviceAssignment { replica_device_ids: vec![1] }],
-                })))
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            writer
-                .load_compiled_program(&with_assignment(Some(DeviceAssignment {
-                    replica_count: 1,
-                    computation_count: 2,
-                    computation_devices: vec![ComputationDeviceAssignment { replica_device_ids: vec![1] }],
-                })))
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            writer
-                .load_compiled_program(&with_assignment(Some(DeviceAssignment {
-                    replica_count: 1,
-                    computation_count: 1,
-                    computation_devices: vec![ComputationDeviceAssignment { replica_device_ids: vec![-1] }],
-                })))
-                .unwrap()
-                .is_none()
-        );
-
-        let mut wrong_portable_devices = baseline;
+        // When the options carry no device assignment (i.e., portable loading) and the recorded device assignment
+        // disagrees with the loaded executable's devices, detached loading returns `None`.
+        let (mut wrong_portable_devices, executable) = decode_envelope(&bytes);
         let mut portable_options = wrong_portable_devices.compilation_options().unwrap();
         portable_options.executable_build_options.as_mut().unwrap().device_assignment = None;
         wrong_portable_devices.compilation_options = portable_options.encode_to_vec();

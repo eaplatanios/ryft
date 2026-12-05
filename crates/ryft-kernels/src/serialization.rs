@@ -11,15 +11,15 @@
 //! # Source Model
 //!
 //! A [`KernelSource`] wraps the shared serialization infrastructure of `ryft-core` (i.e., [`SerializationEncoder`],
-//! [`SerializationDecoder`], [`SerializedDimensionVariable`], and [`ProgramWire`]) together with the colocated wire
+//! [`SerializationDecoder`], [`SerializedDimensionVariable`], and [`SerializedProgram`]) together with the colocated wire
 //! representations of [`Grid`](crate::grids::Grid), [`BlockMapping`](crate::mappings::BlockMapping),
 //! [`KernelParameter`](crate::calls::KernelParameter), [`KernelCallOperation`], and [`KernelOperation`].
 //!
 //!   - Each nominal [`DimensionVariable`](ryft_core::DimensionVariable) is recorded once with its bounds in a shared
 //!     identity table spanning the call metadata, every parameter mapping program, and every region of the body.
 //!     Symbolic dimensions index that table directly and reconstruct one fresh variable per entry.
-//!   - Mapping programs serialize as [`ProgramWire`]s over [`ArrayIrOperation`](ryft_core::ArrayIrOperation), and the
-//!     kernel body serializes as a [`ProgramWire`] over [`KernelOperation`], preserving shared region edges, exact
+//!   - Mapping programs serialize as [`SerializedProgram`]s over [`ArrayIrOperation`](ryft_core::ArrayIrOperation), and the
+//!     kernel body serializes as a [`SerializedProgram`] over [`KernelOperation`], preserving shared region edges, exact
 //!     literal bytes, instruction provenance, and canonical reference access transform paths.
 //!   - Portable operations delegate to [`SerializedArrayIrOperation`](ryft_core::SerializedArrayIrOperation), while
 //!     kernel memory and tile operations use their colocated wire records and revalidate omitted runtime window checks
@@ -41,7 +41,7 @@
 //! schema version other than the current one with [`KernelSerializationError::Schema`].
 
 use ryft_core::programs::serialization::{
-    ProgramWire, SerializationDecoder, SerializationEncoder, SerializationError, deserialize_bounded_records,
+    SerializedProgram, SerializationDecoder, SerializationEncoder, SerializationError, deserialize_bounded_records,
 };
 use ryft_core::{
     Array, ArrayIrValue, ArrayReferenceTransform, Program, ProgramError, ProgramKey, SemanticKeyEncoder,
@@ -91,14 +91,6 @@ impl From<SerializationError> for KernelSerializationError {
     }
 }
 
-/// Returns the number of records nested in `transform`. The enclosing transform list counts the transform itself.
-pub(crate) fn reference_transform_nested_record_count(transform: &ArrayReferenceTransform) -> usize {
-    match transform {
-        ArrayReferenceTransform::Index { .. } => 0,
-        ArrayReferenceTransform::Slice { axes } => axes.len(),
-    }
-}
-
 /// Version of the encoding of a [`KernelSource`], which is independent of [`KERNEL_KEY_VERSION`]. The version stays at
 /// 1 until the first release of `ryft-kernels`, and after that release every incompatible change to the produced
 /// records increments it.
@@ -124,7 +116,7 @@ pub struct KernelSource<Extension: KernelExtension = NoKernelExtension> {
     call: SerializedKernelCallOperation,
 
     /// Serialized kernel body program.
-    body: ProgramWire<ArrayIrValue<Array>, KernelOperation<Extension>>,
+    body: SerializedProgram<ArrayIrValue<Array>, KernelOperation<Extension>>,
 }
 
 impl<Extension: KernelExtension> KernelSource<Extension> {

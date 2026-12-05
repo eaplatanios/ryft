@@ -24,7 +24,7 @@ use crate::operations::{
     Reshape, ReshapeOperation, Slice, SliceOperation, UpdateSlice, UpdateSliceOperation,
 };
 use crate::parameters::Parameter;
-use crate::programs::serialization::deserialize_bounded_records;
+use crate::programs::serialization::{SerializableReferenceTransform, deserialize_bounded_records};
 use crate::programs::{
     BatchableReferenceTransform, BoundReferenceTransform, Concretizable, NoReferenceTransform,
     NoReferenceTransformBinding, NoReferent, Operation, OperationProjection, ProgramError,
@@ -1106,6 +1106,16 @@ impl BatchableReferenceTransform for ArrayReferenceTransform {
                 axes.insert(position, ArraySliceAxis::new(0, size, 1));
                 Ok((Self::Slice { axes }, batch_axis))
             }
+        }
+    }
+}
+
+impl SerializableReferenceTransform for ArrayReferenceTransform {
+    #[inline]
+    fn record_count(&self) -> usize {
+        match self {
+            Self::Index { .. } => 0,
+            Self::Slice { axes } => axes.len(),
         }
     }
 }
@@ -3255,6 +3265,17 @@ mod tests {
                 .batch(&ArrayIrType::Reference(ReferenceType::new(dynamic.clone())), BatchAxis::new(0)),
             Err(BatchingError::DynamicBatchAxis { r#type: Box::new(dynamic), axis: Axis::from(0) }),
         );
+    }
+
+    #[test]
+    fn test_array_reference_transform_record_count() {
+        // An index nests no records and a slice nests one record per axis.
+        let index = ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic };
+        assert_eq!(index.record_count(), 0);
+        let slice =
+            |axis_count| ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(0, 1, 1); axis_count] };
+        assert_eq!(slice(0).record_count(), 0);
+        assert_eq!(slice(3).record_count(), 3);
     }
 
     #[test]

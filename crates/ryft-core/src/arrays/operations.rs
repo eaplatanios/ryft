@@ -1484,28 +1484,6 @@ impl<A: Value<Type = ArrayType>> From<ArrayOperation<A>> for ArrayIrOperation<A>
 impl SerializableOperation<ArrayIrValue<Array>> for ArrayIrOperation<Array> {
     type Serialized = SerializedArrayIrOperation;
 
-    #[inline]
-    fn validate_encoded_transform(
-        transform: &ArrayReferenceTransform,
-        encoder: &mut SerializationEncoder,
-    ) -> Result<(), SerializationError> {
-        match transform {
-            ArrayReferenceTransform::Index { .. } => Ok(()),
-            ArrayReferenceTransform::Slice { axes } => encoder.reserve_records(axes.len()),
-        }
-    }
-
-    #[inline]
-    fn validate_decoded_transform(
-        transform: &ArrayReferenceTransform,
-        decoder: &SerializationDecoder,
-    ) -> Result<(), SerializationError> {
-        match transform {
-            ArrayReferenceTransform::Index { .. } => Ok(()),
-            ArrayReferenceTransform::Slice { axes } => decoder.reserve_records(axes.len()),
-        }
-    }
-
     fn encode(
         &self,
         input_types: &[ArrayIrType],
@@ -1953,7 +1931,7 @@ mod tests {
     };
     use crate::parameters::Placeholder;
     use crate::partial::{PartialEvaluationContext, PartialValue, ResidualPolicyReference};
-    use crate::programs::serialization::{MAXIMUM_SERIALIZED_RECORDS, MAXIMUM_SERIALIZED_STRING_BYTES, ProgramWire};
+    use crate::programs::serialization::{MAXIMUM_SERIALIZED_RECORDS, MAXIMUM_SERIALIZED_STRING_BYTES, SerializedProgram};
     use crate::programs::{
         Atom, AtomId, EffectClass, EffectClasses, LiteralIdentity, Operation, OperationProjection, Program,
         ProgramBuilder, ProgramError, ReferenceAccessOperation, ReferenceType, RegionInterface, Type, TypeError,
@@ -5687,7 +5665,7 @@ mod tests {
             assert_eq!(ArrayIrOperation::decode(wire, &input_types, &SerializationDecoder::new(vec![])), Ok(operation),);
         }
 
-        // Verify a full `ProgramWire` roundtrip with reference transforms.
+        // Verify a full `SerializedProgram` roundtrip with reference transforms.
         let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
         let reference = builder.add_input(ArrayIrType::Reference(ReferenceType::new(vector_f32)));
         let constant = builder.add_constant(ArrayIrValue::Array(Array::scalar(3.0f32).unwrap()));
@@ -5723,7 +5701,7 @@ mod tests {
         let mut program_encoder = SerializationEncoder::new();
         let wire_program = program.encode(&mut program_encoder).unwrap();
         let program_json = serde_json::to_string(&wire_program).unwrap();
-        let reparsed: ProgramWire<ArrayIrValue<Array>, ArrayIrOperation<Array>> =
+        let reparsed: SerializedProgram<ArrayIrValue<Array>, ArrayIrOperation<Array>> =
             serde_json::from_str(&program_json).unwrap();
         let program_decoder = SerializationDecoder::from_variables(program_encoder.into_variables()).unwrap();
         let decoded_program =

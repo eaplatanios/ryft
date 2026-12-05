@@ -7,11 +7,12 @@ use std::sync::OnceLock;
 
 use pretty_assertions::assert_eq;
 use ryft_core::{
-    Add, ArgMax, Array as CoreArray, ArrayOperation, ArrayType, Broadcast, Compare, ComparisonDirection, Context,
-    CustomCall, CustomCallOperation, DataType, Device, DeviceMesh, Dimension, Div, DomainTracingContext, Dot,
-    DotDimensionNumbers, DynamicSlice, DynamicUpdateSlice, EagerContext, Exp, Fill, Iota, LogicalMesh, Logistic,
-    MeshAxis, MeshAxisType, Mul, OneLike, ProgramError, ProjectedValue, Random, Reduce, ReductionKind, Reshape, Select,
-    Shape, Sharding, Sub, Tanh, TopK, Typed, Value as CoreValue, ValueProjection, WhileOperation, ZeroLike,
+    Add, ArgMax, Array as CoreArray, ArrayOperation, ArrayType, Broadcast, Compare, ComparisonDirection,
+    CompilationTracer, Context, CustomCall, CustomCallOperation, DataType, Device, DeviceMesh, Dimension, Div,
+    DomainTracingContext, Dot, DotDimensionNumbers, DynamicSlice, DynamicUpdateSlice, EagerContext, Exp, Fill, Iota,
+    LogicalMesh, Logistic, MeshAxis, MeshAxisType, Mul, OneLike, ProgramError, ProjectedValue, Random, Reduce,
+    ReductionKind, Reshape, Select, Shape, Sharding, Sub, Tanh, TopK, Typed, Value as CoreValue, ValueProjection,
+    WhileOperation, ZeroLike,
 };
 use ryft_pjrt::extensions::ffi::{
     FfiBufferType, FfiCallFrame, FfiError, FfiExecutionStage, FfiHandler, FfiHandlerTraits, FfiInput, FfiOutput,

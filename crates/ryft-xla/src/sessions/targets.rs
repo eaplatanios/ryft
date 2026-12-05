@@ -326,7 +326,7 @@ impl TargetIdentity {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{FlatProgram, LogicalMesh, MeshAxis, MeshAxisType, NegOperation, Placeholder, ProgramBuilder};
@@ -339,7 +339,7 @@ mod tests {
 
     /// Builds a target of process 0 over `devices`, each given as its identifier, owning process, and kind.
     /// A device is addressable when it belongs to process 0.
-    fn target(devices: &[(DeviceId, usize, &str)]) -> Target {
+    pub(crate) fn target(devices: &[(DeviceId, usize, &str)]) -> Target {
         Target {
             platform_name: "test".into(),
             platform_version: "test".into(),

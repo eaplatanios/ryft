@@ -35,6 +35,7 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::fmt::Debug;
 use std::marker::PhantomData;
 
 use serde::de::DeserializeOwned;
@@ -49,9 +50,11 @@ use crate::programs::identities::{TypeIdentityPosition, TypeIdentityRenaming};
 use crate::programs::instructions::Instruction;
 use crate::programs::programs::Program;
 use crate::programs::provenance::{Provenance, SerializedProvenance};
-use crate::programs::references::{ReferenceAccessOperation, validated_reference_access_descriptors};
+use crate::programs::references::{
+    ReferenceAccessOperation, ReferenceTransform, validated_reference_access_descriptors,
+};
 use crate::programs::regions::{Region, RegionArena, RegionId, RegionInterface, RegionRef};
-use crate::programs::types::{Type, TypeError, Typed};
+use crate::programs::types::{Type, TypeError};
 use crate::programs::values::Value;
 
 /// Errors produced while encoding or decoding serialized programs, types, values, and operations.
@@ -608,7 +611,7 @@ impl SerializationDecoder {
 /// [`Type`] that has a checked wire representation.
 pub trait SerializableType: Type {
     /// Wire representation of this type.
-    type Serialized: Serialize + DeserializeOwned;
+    type Serialized: Clone + Debug + PartialEq + Eq + Serialize + DeserializeOwned;
 
     /// Encodes this type into its wire representation using `encoder`.
     fn encode(&self, encoder: &mut SerializationEncoder) -> Result<Self::Serialized, SerializationError>;
@@ -621,7 +624,7 @@ pub trait SerializableType: Type {
 /// [`SerializableType`]s.
 pub trait SerializableValue: Value<Type: SerializableType> {
     /// Wire representation of stored constants of this value family.
-    type Serialized: Serialize + DeserializeOwned;
+    type Serialized: Clone + Debug + PartialEq + Eq + Serialize + DeserializeOwned;
 
     /// Encodes this constant value into its wire representation using `encoder`.
     fn encode(&self, encoder: &mut SerializationEncoder) -> Result<Self::Serialized, SerializationError>;
@@ -632,33 +635,20 @@ pub trait SerializableValue: Value<Type: SerializableType> {
 
 // TODO(eaplatanios): Review from here onwards.
 
+/// [`ReferenceTransform`] that is its own wire record.
+pub trait SerializableReferenceTransform: ReferenceTransform + Serialize + DeserializeOwned {
+    /// Returns the number of records nested in this transform (e.g., the axes of a slice). They are charged against
+    /// the record budget in addition to the transform itself, which the enclosing transform list counts.
+    fn record_count(&self) -> usize;
+}
+
 /// [`ReferenceAccessOperation`] family whose operation payloads and reference transforms have checked wire
 /// representations over [`SerializableValue`] `V`.
 pub trait SerializableOperation<V: SerializableValue>:
-    ReferenceAccessOperation<Type = V::Type, Transform: Serialize + DeserializeOwned> + Sized
+    ReferenceAccessOperation<Type = V::Type, Transform: SerializableReferenceTransform> + Sized
 {
     /// Wire representation of operation payloads in this family.
-    type Serialized: Serialize + DeserializeOwned;
-
-    /// Validates cumulative transport budgets for one reference access `transform` using `encoder`.
-    #[inline]
-    fn validate_encoded_transform(
-        transform: &Self::Transform,
-        encoder: &mut SerializationEncoder,
-    ) -> Result<(), SerializationError> {
-        let _ = (transform, encoder);
-        Ok(())
-    }
-
-    /// Validates cumulative transport budgets for one decoded reference access `transform` using `decoder`.
-    #[inline]
-    fn validate_decoded_transform(
-        transform: &Self::Transform,
-        decoder: &SerializationDecoder,
-    ) -> Result<(), SerializationError> {
-        let _ = (transform, decoder);
-        Ok(())
-    }
+    type Serialized: Clone + Debug + PartialEq + Eq + Serialize + DeserializeOwned;
 
     /// Encodes this operation payload into its wire representation using the instruction's `input_types` and `encoder`.
     fn encode(
@@ -678,19 +668,17 @@ pub trait SerializableOperation<V: SerializableValue>:
     /// Finalizes this decoded operation after its reference access transforms have been reattached and validated,
     /// using the instruction's `input_types`. The default implementation returns `self` unchanged.
     #[inline]
-    fn finalize_decoded_operation(self, input_types: &[V::Type]) -> Result<Self, SerializationError> {
+    fn finalize_decoded(self, input_types: &[V::Type]) -> Result<Self, SerializationError> {
         let _ = input_types;
         Ok(self)
     }
 }
 
-/// Serialized form of a [`Program`], which holds its shared [`Region`] arena and entry region index and is generic over
-/// its records. `T` is the record of a [`Type`], `C` the record of a stored constant, `O` the record of an operation
-/// payload, and `R` the record of a reference access transform.
-///
-/// The wire representation of a program is the [`ProgramWire`] instance of this type, which holds the wire records of a
-/// value and operation family, and is produced by [`Program::encode`] and consumed by [`Program::decode`]. A semantic
-/// key is the [`ProgramKey`](crate::programs::keys::ProgramKey) instance, which holds key records in the operation
+/// Serialized form of a [`Program`] over the [`SerializableValue`] family `V` and the [`SerializableOperation`] family
+/// `O`, which holds its shared [`Region`] arena and entry region index. `K` is the record of an operation payload. By
+/// default it is the wire record of the family, and this type is then the wire representation of the program, which
+/// [`Program::encode`] produces and [`Program::decode`] consumes. A semantic key is the
+/// [`ProgramKey`](crate::ProgramKey) instance, which holds key records in the operation
 /// position and is never decoded.
 ///
 /// [`Program`] uses this type rather than deriving [`Serialize`] and [`Deserialize`] directly so that encoding and
@@ -698,33 +686,26 @@ pub trait SerializableOperation<V: SerializableValue>:
 /// topological [`RegionArena`] Directed Acyclic Graph (DAG), detach canonical reference access transform paths onto
 /// instructions, and re-run full region interface and instruction type inference before sealing via [`Program::new`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(
-    deny_unknown_fields,
-    bound(deserialize = "T: Deserialize<'de>, C: Deserialize<'de>, O: Deserialize<'de>, R: Deserialize<'de>")
-)]
-pub struct SerializedProgram<T, C, O, R> {
+#[serde(deny_unknown_fields, bound(serialize = "K: Serialize", deserialize = "K: Deserialize<'de>"))]
+pub struct SerializedProgram<
+    V: SerializableValue,
+    O: SerializableOperation<V>,
+    K = <O as SerializableOperation<V>>::Serialized,
+> {
     /// Serialized [`Region`] arena in topological order, with every attached region before the regions that attach it.
     #[serde(deserialize_with = "deserialize_bounded_records")]
-    regions: Vec<SerializedRegion<T, C, O, R>>,
+    regions: Vec<SerializedRegion<<V::Type as SerializableType>::Serialized, V::Serialized, K, O::Transform>>,
 
     /// Zero-based index of the entry [`Region`] in `regions`.
     entry: usize,
 }
 
-/// Wire representation of a [`Program`] over the [`SerializableValue`] family `V` and the [`SerializableOperation`]
-/// family `O`. Refer to the documentation of [`SerializedProgram`] for more information.
-pub type ProgramWire<V, O> = SerializedProgram<
-    <<V as Typed>::Type as SerializableType>::Serialized,
-    <V as SerializableValue>::Serialized,
-    <O as SerializableOperation<V>>::Serialized,
-    <O as ReferenceAccessOperation>::Transform,
->;
-
 impl<V: SerializableValue, O: SerializableOperation<V>, Input: Parameterized<V>, Output: Parameterized<V>>
     Program<V, O, Input, Output>
 {
-    /// Encodes this [`Program`] into its [`ProgramWire`] using `encoder`, preserving region sharing and arena order.
-    pub fn encode(&self, encoder: &mut SerializationEncoder) -> Result<ProgramWire<V, O>, SerializationError> {
+    /// Encodes this [`Program`] into its [`SerializedProgram`] using `encoder`, preserving region sharing and arena
+    /// order.
+    pub fn encode(&self, encoder: &mut SerializationEncoder) -> Result<SerializedProgram<V, O>, SerializationError> {
         encode_program(
             self,
             encoder,
@@ -738,7 +719,7 @@ impl<V: SerializableValue, O: SerializableOperation<V>> Program<V, O, Vec<V>, Ve
     /// Validates and reconstructs a flat [`Program`] from its `wire` representation using `decoder`. Every region is
     /// decoded and type-checked in arena order, so that each one can inspect the interfaces of the regions attached to
     /// it, and the arena is then sealed through [`Program::new`].
-    pub fn decode(wire: ProgramWire<V, O>, decoder: &SerializationDecoder) -> Result<Self, SerializationError> {
+    pub fn decode(wire: SerializedProgram<V, O>, decoder: &SerializationDecoder) -> Result<Self, SerializationError> {
         // Charge the region list against the cumulative record budget and check that the entry index is in bounds
         // before decoding any region payloads.
         decoder.reserve_records(wire.regions.len())?;
@@ -827,7 +808,7 @@ impl<V: SerializableValue, O: SerializableOperation<V>> Program<V, O, Vec<V>, Ve
                     for path in instruction.reference_transforms {
                         decoder.reserve_records(path.transforms.len())?;
                         for transform in &path.transforms {
-                            O::validate_decoded_transform(transform, decoder)?;
+                            decoder.reserve_records(transform.record_count())?;
                         }
                         operation = operation.with_reference_access_transforms(path.input_index, path.transforms)?;
                     }
@@ -840,7 +821,7 @@ impl<V: SerializableValue, O: SerializableOperation<V>> Program<V, O, Vec<V>, Ve
 
                     // Allow operations whose validity depends on reattached reference transforms (e.g., tile window
                     // proofs) to run the checks that need those transforms before full type inference.
-                    operation = operation.finalize_decoded_operation(&input_types)?;
+                    operation = operation.finalize_decoded(&input_types)?;
 
                     // Validate attached child region signatures, infer the operation's expected output types, and
                     // check its effect application contract.
@@ -1012,10 +993,7 @@ pub(crate) fn encode_program<V, O, Input, Output, E, K>(
     encoder: &mut E,
     wire_encoder: fn(&mut E) -> &mut SerializationEncoder,
     encode_operation: impl Fn(&O, &[V::Type], &mut E) -> Result<K, SerializationError>,
-) -> Result<
-    SerializedProgram<<V::Type as SerializableType>::Serialized, V::Serialized, K, O::Transform>,
-    SerializationError,
->
+) -> Result<SerializedProgram<V, O, K>, SerializationError>
 where
     V: SerializableValue,
     O: SerializableOperation<V>,
@@ -1086,7 +1064,7 @@ where
                         let Some(descriptor) = descriptor else { continue };
                         wire_encoder(encoder).reserve_records(descriptor.transforms().len())?;
                         for transform in descriptor.transforms() {
-                            O::validate_encoded_transform(transform, wire_encoder(encoder))?;
+                            wire_encoder(encoder).reserve_records(transform.record_count())?;
                         }
                         reference_transforms.push(SerializedReferenceAccessDescriptor {
                             input_index,
@@ -1304,8 +1282,8 @@ mod tests {
 
     use super::*;
 
-    /// Compact operation fixture over [`ArrayIrValue<Array>`] used to test [`ProgramWire`] independently of the full
-    /// operation-family codecs.
+    /// Compact operation fixture over [`ArrayIrValue<Array>`] used to test [`SerializedProgram`] independently of the
+    /// full operation-family codecs.
     #[derive(Clone, Debug, PartialEq, Eq)]
     enum TestSerializableOperation {
         /// Elementwise array addition.
@@ -1324,7 +1302,7 @@ mod tests {
         /// slot count equals `slot_count`.
         Call { slot_count: usize },
 
-        /// Unary array identity operation that records whether [`SerializableOperation::finalize_decoded_operation`]
+        /// Unary array identity operation that records whether [`SerializableOperation::finalize_decoded`]
         /// ran after reference transform reattachment.
         Finalized { finalized: bool },
     }
@@ -1526,7 +1504,7 @@ mod tests {
             })
         }
 
-        fn finalize_decoded_operation(self, input_types: &[ArrayIrType]) -> Result<Self, SerializationError> {
+        fn finalize_decoded(self, input_types: &[ArrayIrType]) -> Result<Self, SerializationError> {
             match self {
                 Self::Finalized { .. } => {
                     if input_types.len() != 1 {
@@ -1542,7 +1520,7 @@ mod tests {
     type TestProgram =
         Program<ArrayIrValue<Array>, TestSerializableOperation, Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>;
 
-    type TestProgramWire = ProgramWire<ArrayIrValue<Array>, TestSerializableOperation>;
+    type TestSerializedProgram = SerializedProgram<ArrayIrValue<Array>, TestSerializableOperation>;
 
     /// Builds a [`TestProgram`] with a callee region that is attached twice, symbolic dimension arithmetic that mints a
     /// fresh identity, reference accesses with transform paths, an operation that is finalized during decoding, and
@@ -2395,7 +2373,7 @@ mod tests {
 
         // The wire representation survives a format roundtrip unchanged.
         let json = serde_json::to_string(&wire).unwrap();
-        let reparsed: TestProgramWire = serde_json::from_str(&json).unwrap();
+        let reparsed: TestSerializedProgram = serde_json::from_str(&json).unwrap();
         assert_eq!(reparsed, wire);
 
         // The record budgets of the encoder and of the decoder bound the whole program.
@@ -2707,7 +2685,7 @@ mod tests {
                 }],
             });
         }
-        let wire: TestProgramWire = SerializedProgram { regions, entry: depth_count - 1 };
+        let wire: TestSerializedProgram = SerializedProgram { regions, entry: depth_count - 1 };
         assert_eq!(
             TestProgram::decode(wire, &SerializationDecoder::new(Vec::new())).unwrap_err(),
             SerializationError::invalid(format!("region nesting exceeds {MAXIMUM_SERIALIZED_REGION_DEPTH}")),

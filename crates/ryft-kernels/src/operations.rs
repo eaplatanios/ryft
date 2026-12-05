@@ -55,7 +55,6 @@ use crate::memory::{
     AsyncCopyOperation, MaskedAtomicAddUpdateOperation, MaskedLoadOperation, MaskedStoreOperation, MaskedSwapOperation,
     ScratchOperation, SerializedScratchOperation, WaitOperation, WindowMaskOperation,
 };
-use crate::serialization::reference_transform_nested_record_count;
 use crate::validation::KernelReferenceOperation;
 
 // TODO(eaplatanios): Review this module.
@@ -841,22 +840,6 @@ pub enum SerializedKernelOperation {
 impl<Extension: KernelExtension> SerializableOperation<ArrayIrValue<Array>> for KernelOperation<Extension> {
     type Serialized = SerializedKernelOperation;
 
-    #[inline]
-    fn validate_encoded_transform(
-        transform: &ArrayReferenceTransform,
-        encoder: &mut SerializationEncoder,
-    ) -> Result<(), SerializationError> {
-        encoder.reserve_records(reference_transform_nested_record_count(transform))
-    }
-
-    #[inline]
-    fn validate_decoded_transform(
-        transform: &ArrayReferenceTransform,
-        decoder: &SerializationDecoder,
-    ) -> Result<(), SerializationError> {
-        decoder.reserve_records(reference_transform_nested_record_count(transform))
-    }
-
     fn encode(
         &self,
         input_types: &[ArrayIrType],
@@ -885,7 +868,7 @@ impl<Extension: KernelExtension> SerializableOperation<ArrayIrValue<Array>> for 
             Self::WindowMask(operation) => {
                 encoder.reserve_records(operation.transforms().len())?;
                 for transform in operation.transforms() {
-                    Self::validate_encoded_transform(transform, encoder)?;
+                    encoder.reserve_records(transform.record_count())?;
                 }
                 SerializedKernelOperation::WindowMask(operation.clone())
             }
@@ -924,16 +907,16 @@ impl<Extension: KernelExtension> SerializableOperation<ArrayIrValue<Array>> for 
             SerializedKernelOperation::WindowMask(operation) => {
                 decoder.reserve_records(operation.transforms().len())?;
                 for transform in operation.transforms() {
-                    Self::validate_decoded_transform(transform, decoder)?;
+                    decoder.reserve_records(transform.record_count())?;
                 }
                 Self::WindowMask(operation)
             }
         })
     }
 
-    fn finalize_decoded_operation(self, input_types: &[ArrayIrType]) -> Result<Self, SerializationError> {
+    fn finalize_decoded(self, input_types: &[ArrayIrType]) -> Result<Self, SerializationError> {
         Ok(match self {
-            Self::Portable(operation) => Self::Portable(operation.finalize_decoded_operation(input_types)?),
+            Self::Portable(operation) => Self::Portable(operation.finalize_decoded(input_types)?),
             Self::TileLoad(operation) => Self::TileLoad(operation.finalize_decoded(input_types)?),
             Self::TileStore(operation) => Self::TileStore(operation.finalize_decoded(input_types)?),
             Self::Call(_)
@@ -3032,36 +3015,5 @@ pub(crate) mod tests {
             KernelOperation::<NoKernelExtension>::decode(wire, &[], &SerializationDecoder::new(Vec::new())),
             Ok(atomic_add)
         );
-    }
-
-    #[test]
-    fn test_kernel_operation_serialization_charges_reference_transform_records() -> Result<(), SerializationError> {
-        let index = ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic };
-        let slice = ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(0, 1, 1)] };
-
-        // The transform list already counts each transform. The index adds zero records and the slice adds one.
-        let mut encoder = SerializationEncoder::new();
-        encoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 1)?;
-        KernelOperation::<NoKernelExtension>::validate_encoded_transform(&index, &mut encoder)?;
-        KernelOperation::<NoKernelExtension>::validate_encoded_transform(&slice, &mut encoder)?;
-        assert_eq!(
-            KernelOperation::<NoKernelExtension>::validate_encoded_transform(&slice, &mut encoder),
-            Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
-        );
-
-        let decoder = SerializationDecoder::new(Vec::new());
-        decoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 1)?;
-        KernelOperation::<NoKernelExtension>::validate_decoded_transform(&index, &decoder)?;
-        KernelOperation::<NoKernelExtension>::validate_decoded_transform(&slice, &decoder)?;
-        assert_eq!(
-            KernelOperation::<NoKernelExtension>::validate_decoded_transform(&slice, &decoder),
-            Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
-        );
-
-        let large_slice =
-            ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(0, 1, 1); MAXIMUM_SERIALIZED_RECORDS + 1] };
-        let mut key_encoder = SemanticKeyEncoder::new();
-        KernelOperation::<NoKernelExtension>::validate_encoded_transform(&large_slice, key_encoder.encoder())?;
-        Ok(())
     }
 }

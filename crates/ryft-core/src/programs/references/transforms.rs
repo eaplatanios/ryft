@@ -12,6 +12,7 @@ use crate::parameters::Parameter;
 use crate::programs::ProgramError;
 use crate::programs::effects::ReferenceAccessMode;
 use crate::programs::references::types::ReferenceType;
+use crate::programs::serialization::SerializableReferenceTransform;
 use crate::programs::types::{Type, TypeError};
 use crate::programs::values::ValueId;
 
@@ -456,6 +457,14 @@ impl<T: 'static + Type, U: 'static + Type> ReferenceTransform for NoReferenceTra
 
 impl<T: 'static + Type, U: 'static + Type> BatchableReferenceTransform for NoReferenceTransform<T, U> {
     fn batch(&self, _type: &U, _batch_axis: BatchAxis) -> Result<(Self, BatchAxis), BatchingError> {
+        match self {
+            Self::Never(never, _) => match *never {},
+        }
+    }
+}
+
+impl<T: 'static + Type, U: 'static + Type> SerializableReferenceTransform for NoReferenceTransform<T, U> {
+    fn record_count(&self) -> usize {
         match self {
             Self::Never(never, _) => match *never {},
         }
