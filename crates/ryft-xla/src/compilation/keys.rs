@@ -467,7 +467,15 @@ impl EagerDispatchKey {
         inputs: &[Value],
         mesh: Option<DeviceMesh>,
     ) -> Self {
-        let inputs = inputs.iter().map(|input| EagerDispatchInputRef::for_value(input).into_owned()).collect();
+        let inputs = inputs
+            .iter()
+            .map(|input| match EagerDispatchInputRef::for_value(input) {
+                EagerDispatchInputRef::Array(r#type, sharding) => {
+                    EagerDispatchInput::Array(r#type.into_owned(), sharding.clone())
+                }
+                EagerDispatchInputRef::Dimension(dimension) => EagerDispatchInput::Dimension(dimension.clone()),
+            })
+            .collect();
         Self { operation, regions, inputs, mesh }
     }
 }
@@ -547,14 +555,6 @@ impl<'o> EagerDispatchInputRef<'o> {
             Value::Array(array) => Self::Array(array.r#type(), array.sharding()),
             Value::Dimension(dimension) => Self::Dimension(dimension.value()),
             Value::Reference(_) => unreachable!("reference inputs are rejected before the dispatch cache lookup"),
-        }
-    }
-
-    /// Returns the owned [`EagerDispatchInput`] that this reference borrows from or describes.
-    fn into_owned(self) -> EagerDispatchInput {
-        match self {
-            Self::Array(r#type, sharding) => EagerDispatchInput::Array(r#type.into_owned(), sharding.clone()),
-            Self::Dimension(dimension) => EagerDispatchInput::Dimension(dimension.clone()),
         }
     }
 }
