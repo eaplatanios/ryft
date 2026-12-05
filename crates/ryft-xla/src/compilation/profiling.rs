@@ -289,12 +289,9 @@ impl ProfileGuidedStatistics {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Executable that profiles a bounded number of executions of its baseline at runtime and then recompiles once with
-/// the aggregated profile, which mirrors JAX's automatic Profile-Guided Latency Estimator flow. Created by
-/// [`CompiledFunction::profile_guided`](crate::compilation::CompiledFunction::profile_guided). Clones share their
-/// state.
+/// the aggregated profile, which mirrors JAX's automatic Profile-Guided Latency Estimator flow. This is created by
+/// [`CompiledFunction::profile_guided`](crate::CompiledFunction::profile_guided). Clones share their state.
 ///
 /// At most one call at a time owns a profiling attempt, and only that call synchronizes its own baseline execution so
 /// that the XProf trace is complete. Concurrent calls clone the currently active executable handle and execute without
@@ -304,8 +301,8 @@ impl ProfileGuidedStatistics {
 /// It either installs one compatible executable or records a permanent failure while continuing to serve the baseline.
 ///
 /// Each process of a distributed session profiles and recompiles on its own, so processes can switch from the baseline
-/// to the optimized executable at different calls, and one process can execute the baseline while another executes
-/// the optimized executable for the same call.
+/// to the optimized executable at different calls, and one process can execute the baseline while another executes the
+/// optimized executable for the same call.
 pub struct ProfileGuidedFunction<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>>
 where
     Input::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
@@ -326,8 +323,8 @@ where
     /// # Errors
     ///
     /// Returns an error when `lowered_program` already carries a feedback-directed profile, when the platform of
-    /// `session` is neither CUDA nor ROCm, when the client has no profiler extension, or when the persistent key of the
-    /// profile cannot be computed.
+    /// `session` is neither CUDA nor ROCm, when the client has no profiler extension, or when the persistent key
+    /// of the profile cannot be computed.
     pub(crate) fn new(
         session: Session,
         baseline: ExecutableFunction<Input, Output>,
@@ -340,14 +337,19 @@ where
             .executable_build_options
             .as_ref()
             .is_some_and(|build_options| !build_options.fdo_profile.is_empty());
+
         if profiled {
             return Err(Error::Compilation(CompilationError::InvalidOptions {
                 reason: "profile-guided recompilation requires an unprofiled baseline".to_string(),
             }));
         }
+
         let client = session.client();
+
         validate_profile_guided_platform(client.platform_name()?.as_ref())?;
+
         client.profiler_extension()?;
+
         let profile_key = persistent_profile_key(&session, &lowered_program, options)?;
         let function = Self {
             state: Arc::new(ProfileGuidedFunctionState {
@@ -361,6 +363,7 @@ where
             }),
         };
         function.restore_persisted_profile();
+
         Ok(function)
     }
 
@@ -371,6 +374,7 @@ where
     }
 
     /// Returns a snapshot of the current [`ProfileGuidedPhase`].
+    #[inline]
     pub fn phase(&self) -> ProfileGuidedPhase {
         self.lifecycle().phase.clone()
     }
@@ -384,6 +388,7 @@ where
     /// Returns the flat output types of the currently active executable. A replacement may place an output that the
     /// lowering left open differently from the baseline, so these types can change when the optimized executable is
     /// installed.
+    #[inline]
     pub fn output_types(&self) -> Vec<ArrayType> {
         self.lifecycle().active.output_types().to_vec()
     }
@@ -419,6 +424,8 @@ where
             }
         }
     }
+
+    // TODO(eaplatanios): Review from here onwards.
 
     /// Locks and returns the [`ProfileGuidedLifecycle`] of this function.
     fn lifecycle(&self) -> MutexGuard<'_, ProfileGuidedLifecycle<ExecutableFunction<Input, Output>>> {
@@ -659,6 +666,40 @@ where
     }
 }
 
+/// State shared by the clones of a [`ProfileGuidedFunction`]. Its single `lifecycle` mutex guards the phase, the
+/// collected profiles, and the active executable together, and it is never held while an executable executes or
+/// compiles or while the profile exchange is used. A call claims its dispatch and clones the active executable handle
+/// under one hold of the mutex, and the single caller that owns recompilation or restoration installs the optimized
+/// executable and advances the phase under one hold as well. A call therefore always executes the executable that its
+/// dispatch names.
+struct ProfileGuidedFunctionState<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>>
+where
+    Input::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Output::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+{
+    /// [`Session`] that executes and recompiles the function.
+    session: Session,
+
+    /// Unprofiled baseline executable, which also defines the invocation contract of every replacement.
+    baseline: ExecutableFunction<Input, Output>,
+
+    /// Lowering of the baseline, which recompilation reuses with a feedback-directed profile attached.
+    program: LoweredProgram,
+
+    /// Profiling and aggregation policy.
+    options: ProfileGuidedOptions,
+
+    /// Key of the persisted aggregated profile, which also addresses it in the artifact exchange, or [`None`] when
+    /// profiles are neither persisted nor exchanged.
+    profile_key: Option<Vec<u8>>,
+
+    /// Phase, collected profiles, and active executable.
+    lifecycle: Mutex<ProfileGuidedLifecycle<ExecutableFunction<Input, Output>>>,
+
+    /// Activity counters behind [`ProfileGuidedFunction::statistics`].
+    statistics: ProfileGuidedStatisticsAccumulator,
+}
+
 /// Counters behind [`ProfileGuidedStatistics`], updated with relaxed atomic operations so that recording activity
 /// never takes a lock.
 #[derive(Default)]
@@ -723,40 +764,6 @@ impl ProfileGuidedStatisticsAccumulator {
             profile_persistence_failures: self.profile_persistence_failures.load(Ordering::Relaxed),
         }
     }
-}
-
-/// State shared by the clones of a [`ProfileGuidedFunction`]. Its single `lifecycle` mutex guards the phase, the
-/// collected profiles, and the active executable together, and it is never held while an executable executes or
-/// compiles or while the profile exchange is used. A call claims its dispatch and clones the active executable handle
-/// under one hold of the mutex, and the single caller that owns recompilation or restoration installs the optimized
-/// executable and advances the phase under one hold as well. A call therefore always executes the executable that its
-/// dispatch names.
-struct ProfileGuidedFunctionState<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>>
-where
-    Input::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-    Output::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-{
-    /// [`Session`] that executes and recompiles the function.
-    session: Session,
-
-    /// Unprofiled baseline executable, which also defines the invocation contract of every replacement.
-    baseline: ExecutableFunction<Input, Output>,
-
-    /// Lowering of the baseline, which recompilation reuses with a feedback-directed profile attached.
-    program: LoweredProgram,
-
-    /// Profiling and aggregation policy.
-    options: ProfileGuidedOptions,
-
-    /// Key of the persisted aggregated profile, which also addresses it in the artifact exchange, or [`None`] when
-    /// profiles are neither persisted nor exchanged.
-    profile_key: Option<Vec<u8>>,
-
-    /// Phase, collected profiles, and active executable.
-    lifecycle: Mutex<ProfileGuidedLifecycle<ExecutableFunction<Input, Output>>>,
-
-    /// Activity counters behind [`ProfileGuidedFunction::statistics`].
-    statistics: ProfileGuidedStatisticsAccumulator,
 }
 
 /// Executable that one call of a [`ProfileGuidedFunction`] is dispatched to.
