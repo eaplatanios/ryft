@@ -27,8 +27,8 @@ use crate::operations::ElementType;
 use crate::parameters::Parameter;
 use crate::programs::{
     Concretizable, LiteralIdentity, MAXIMUM_SERIALIZED_LITERAL_BYTES, ProgramError, SerializableValue,
-    SerializationDecoder, SerializationEncoder, SerializationError, SerializationMode, TypeError, Typed, Value,
-    ValueDirectDispatch, ValueProjection, deserialize_bounded_literal_bytes,
+    SerializationDecoder, SerializationEncoder, SerializationError, TypeError, Typed, Value, ValueDirectDispatch,
+    ValueProjection, literal_bytes,
 };
 
 /// Dense multidimensional [`Value`] whose [`Type`](crate::Type) is an [`ArrayType`]. It is the reference array value
@@ -574,17 +574,45 @@ impl Array {
         output
     }
 
-    /// Encodes this [`Array`] into its [`SerializedArray`] wire representation using `encoder`, preserving exact
-    /// logical element bits including signed zeros and NaN payloads.
-    #[inline]
+    /// Encodes this [`Array`] into its [`SerializedArray`] wire representation using `encoder`, preserving
+    /// exact logical element bits including signed zeros and NaN payloads. A transport document enforces
+    /// [`MAXIMUM_SERIALIZED_LITERAL_BYTES`] on the physical storage and on the element count of the literal.
     pub fn encode(&self, encoder: &mut SerializationEncoder) -> Result<SerializedArray, SerializationError> {
-        SerializedArray::encode(self, encoder)
+        if encoder.is_portable() {
+            let addressing = ArrayAddressing::new(self.r#type().into_owned())?;
+            if addressing.element_count() > MAXIMUM_SERIALIZED_LITERAL_BYTES {
+                return Err(SerializationError::unsupported(format!(
+                    "literal storage exceeding {MAXIMUM_SERIALIZED_LITERAL_BYTES} bytes",
+                )));
+            }
+            encoder.reserve_literal_bytes(addressing.storage_byte_len())?;
+        }
+        Ok(SerializedArray { r#type: self.r#type().encode(encoder)?, bytes: self.logical_bytes() })
     }
 
-    /// Reconstructs and validates an [`Array`] from its [`SerializedArray`] wire representation using `decoder`.
-    #[inline]
+    /// Reconstructs and validates an [`Array`] from its [`SerializedArray`] wire representation using `decoder`,
+    /// checking the logical byte length, the physical storage budget, and the element encodings.
     pub fn decode(wire: SerializedArray, decoder: &SerializationDecoder) -> Result<Self, SerializationError> {
-        wire.decode(decoder)
+        let r#type = ArrayType::decode(wire.r#type, decoder)?;
+
+        let addressing = ArrayAddressing::new(r#type.clone())?;
+        if addressing.logical_byte_len() != wire.bytes.len() {
+            return Err(SerializationError::invalid(format!(
+                "literal expects {} bytes but received {}",
+                addressing.logical_byte_len(),
+                wire.bytes.len(),
+            )));
+        }
+
+        if addressing.element_count() > MAXIMUM_SERIALIZED_LITERAL_BYTES {
+            return Err(SerializationError::invalid(format!(
+                "literal storage exceeds {MAXIMUM_SERIALIZED_LITERAL_BYTES} bytes",
+            )));
+        }
+
+        decoder.reserve_literal_bytes(addressing.storage_byte_len())?;
+
+        Ok(Self::from_logical_bytes(r#type, &wire.bytes)?)
     }
 
     /// Validates the types of a [`map_elements`](Self::map_elements) application whose decoded input and encoded
@@ -1035,72 +1063,11 @@ impl_array_scalar_concretization!(@exact Complex<f64>);
 #[serde(deny_unknown_fields)]
 pub struct SerializedArray {
     /// Serialized [`ArrayType`] of the literal.
-    #[serde(rename = "type")]
     r#type: SerializedArrayType,
 
     /// Concatenated logical element encodings in row-major order.
-    #[serde(deserialize_with = "deserialize_bounded_literal_bytes")]
+    #[serde(with = "literal_bytes")]
     bytes: Vec<u8>,
-}
-
-impl SerializedArray {
-    /// Creates a new [`SerializedArray`] from its serialized `r#type` and logical `bytes`.
-    #[inline]
-    pub fn new(r#type: SerializedArrayType, bytes: Vec<u8>) -> Self {
-        Self { r#type, bytes }
-    }
-
-    /// Returns the [`SerializedArrayType`] of this literal.
-    #[inline]
-    pub const fn r#type(&self) -> &SerializedArrayType {
-        &self.r#type
-    }
-
-    /// Returns the concatenated logical element bytes of this literal.
-    #[inline]
-    pub fn bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-
-    /// Encodes `value` into a [`SerializedArray`] using `encoder`, enforcing [`MAXIMUM_SERIALIZED_LITERAL_BYTES`] on
-    /// physical storage and element count in [`SerializationMode::Transport`].
-    pub fn encode(value: &Array, encoder: &mut SerializationEncoder) -> Result<Self, SerializationError> {
-        if encoder.mode() == SerializationMode::Transport {
-            let addressing = ArrayAddressing::new(value.r#type().into_owned())?;
-            if addressing.element_count() > MAXIMUM_SERIALIZED_LITERAL_BYTES {
-                return Err(SerializationError::unsupported(format!(
-                    "literal storage exceeding {MAXIMUM_SERIALIZED_LITERAL_BYTES} bytes",
-                )));
-            }
-            encoder.reserve_literal_bytes(addressing.storage_byte_len())?;
-        }
-        Ok(Self { r#type: value.r#type().encode(encoder)?, bytes: value.logical_bytes() })
-    }
-
-    /// Validates logical byte length, physical storage budget, and element encodings before reconstructing an
-    /// [`Array`] from this [`SerializedArray`].
-    pub fn decode(self, decoder: &SerializationDecoder) -> Result<Array, SerializationError> {
-        let r#type = ArrayType::decode(self.r#type, decoder)?;
-
-        let addressing = ArrayAddressing::new(r#type.clone())?;
-        if addressing.logical_byte_len() != self.bytes.len() {
-            return Err(SerializationError::invalid(format!(
-                "literal expects {} bytes but received {}",
-                addressing.logical_byte_len(),
-                self.bytes.len(),
-            )));
-        }
-
-        if addressing.element_count() > MAXIMUM_SERIALIZED_LITERAL_BYTES {
-            return Err(SerializationError::invalid(format!(
-                "literal storage exceeds {MAXIMUM_SERIALIZED_LITERAL_BYTES} bytes",
-            )));
-        }
-
-        decoder.reserve_literal_bytes(addressing.storage_byte_len())?;
-
-        Ok(Array::from_logical_bytes(r#type, &self.bytes)?)
-    }
 }
 
 #[cfg(test)]
@@ -2650,36 +2617,46 @@ mod tests {
     }
 
     #[test]
-    fn test_array_serialization() {
+    fn test_array_encode() {
         let r#type =
             ArrayType::new_static(DataType::F32, [2]).with_layout(Layout::Strided(StridedLayout::new(vec![-4])));
         let bytes = [0x00, 0x00, 0x00, 0x80, 0x34, 0x12, 0xc0, 0x7f];
-        let array = Array::from_logical_bytes(r#type.clone(), &bytes).unwrap();
+        let array = Array::from_logical_bytes(r#type, &bytes).unwrap();
 
-        let mut encoder = SerializationEncoder::new(SerializationMode::Transport);
+        // Logical bytes keep signed zeros and NaN payloads exactly.
+        let mut encoder = SerializationEncoder::new();
         let wire = array.encode(&mut encoder).unwrap();
-        let json = serde_json::to_string(&wire).unwrap();
         assert_eq!(
-            json,
+            serde_json::to_string(&wire).unwrap(),
             concat!(
                 r#"{"type":{"data_type":"F32","shape":[{"Static":2}],"#,
-                r#""layout":{"Strided":{"strides":[-4]}},"memory":"Device"},"bytes":[0,0,0,128,52,18,192,127]}"#,
+                r#""layout":{"Strided":{"strides":[-4]}},"memory":"Device","sharding":null},"bytes":"000000803412c07f"}"#,
             ),
         );
+    }
+
+    #[test]
+    fn test_array_decode() {
+        let r#type =
+            ArrayType::new_static(DataType::F32, [2]).with_layout(Layout::Strided(StridedLayout::new(vec![-4])));
+        let bytes = [0x00, 0x00, 0x00, 0x80, 0x34, 0x12, 0xc0, 0x7f];
+        let array = Array::from_logical_bytes(r#type, &bytes).unwrap();
+        let json = concat!(
+            r#"{"type":{"data_type":"F32","shape":[{"Static":2}],"#,
+            r#""layout":{"Strided":{"strides":[-4]}},"memory":"Device","sharding":null},"bytes":"000000803412c07f"}"#,
+        );
         let decoded =
-            Array::decode(serde_json::from_str::<SerializedArray>(&json).unwrap(), &SerializationDecoder::new(vec![]))
+            Array::decode(serde_json::from_str::<SerializedArray>(json).unwrap(), &SerializationDecoder::new(vec![]))
                 .unwrap();
         assert_eq!(decoded.r#type(), array.r#type());
         assert_eq!(decoded.logical_bytes(), bytes);
         assert!(decoded.literal_eq(&array));
 
         // Mismatched logical byte lengths and physical storage budget violations are rejected on decode.
-        let bad_bytes = SerializedArray::new(
-            ArrayType::scalar(DataType::F32)
-                .encode(&mut SerializationEncoder::new(SerializationMode::Transport))
-                .unwrap(),
-            vec![0],
-        );
+        let bad_bytes = SerializedArray {
+            r#type: ArrayType::scalar(DataType::F32).encode(&mut SerializationEncoder::new()).unwrap(),
+            bytes: vec![0],
+        };
         assert_eq!(
             Array::decode(bad_bytes, &SerializationDecoder::new(vec![])).unwrap_err(),
             SerializationError::invalid("literal expects 4 bytes but received 1"),
@@ -2687,10 +2664,10 @@ mod tests {
 
         let oversized_layout = ArrayType::new_static(DataType::U8, [2])
             .with_layout(Layout::Strided(StridedLayout::new(vec![MAXIMUM_SERIALIZED_LITERAL_BYTES as isize])));
-        let oversized_wire = SerializedArray::new(
-            oversized_layout.encode(&mut SerializationEncoder::new(SerializationMode::Transport)).unwrap(),
-            vec![1, 2],
-        );
+        let oversized_wire = SerializedArray {
+            r#type: oversized_layout.encode(&mut SerializationEncoder::new()).unwrap(),
+            bytes: vec![1, 2],
+        };
         assert_eq!(
             Array::decode(oversized_wire, &SerializationDecoder::new(vec![])).unwrap_err(),
             SerializationError::invalid(format!("literal storage exceeds {MAXIMUM_SERIALIZED_LITERAL_BYTES} bytes")),

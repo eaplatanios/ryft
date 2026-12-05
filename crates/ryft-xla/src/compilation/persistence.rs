@@ -4,9 +4,9 @@ use prost::Message;
 use serde::{Deserialize, Serialize};
 
 use ryft_core::{
-    ArrayType, DataType, Device, DeviceMesh, Dimension, DimensionBounds, DimensionVariable, ExternalReferenceBinding,
-    Layout, LogicalMesh, Memory, MeshAxis, MeshAxisType, ReferenceSource, Shape, Sharding, ShardingDimension,
-    StridedLayout, Tile, TileDimension, TiledLayout, UnreducedKind,
+    ArrayType, Device, DeviceMesh, ExternalReferenceBinding, LogicalMesh, ReferenceSource, SemanticKeyEncoder,
+    SerializationDecoder, SerializationEncoder, SerializationError, SerializedArrayType, SerializedDimensionVariable,
+    Sharding,
 };
 use ryft_pjrt::protos::CompilationOptions as PjrtCompilationOptions;
 use ryft_pjrt::{BufferType, LoadOptions};
@@ -37,307 +37,55 @@ const PERSISTENT_EXECUTABLE_SCHEMA_VERSION: u32 = 1;
 #[derive(Serialize, Deserialize)]
 pub(crate) struct PersistentArraySignature {
     /// Shared dynamic variables numbered by first occurrence across inputs and outputs.
-    variables: Vec<PersistentDimensionVariable>,
+    variables: Vec<SerializedDimensionVariable>,
 
     /// Logical input array types, which start with the captures.
-    logical_input_types: Vec<PersistentArrayType>,
+    logical_input_types: Vec<SerializedArrayType>,
 
     /// Logical output array types, which end with the hidden final reference states.
-    logical_output_types: Vec<PersistentArrayType>,
+    logical_output_types: Vec<SerializedArrayType>,
 }
 
 impl PersistentArraySignature {
     /// Encodes logical input and output types with shared dynamic dimension variables numbered by first occurrence.
-    pub(crate) fn encode(logical_input_types: &[ArrayType], logical_output_types: &[ArrayType]) -> Self {
-        let mut variables = Vec::<DimensionVariable>::new();
-        let mut encode_type = |r#type: &ArrayType| {
-            let shape = r#type
-                .shape()
-                .dimensions()
-                .iter()
-                .map(|dimension| match dimension {
-                    Dimension::Static(value) => PersistentDimension::Static(*value as u64),
-                    Dimension::Dynamic(variable) => {
-                        let index = variables.iter().position(|existing| existing == variable).unwrap_or_else(|| {
-                            variables.push(variable.clone());
-                            variables.len() - 1
-                        });
-                        PersistentDimension::Dynamic { variable: index as u64 }
-                    }
+    /// A `canonical` signature is the stable representation that compilation keys use. It omits the names of the
+    /// variables, which only serve diagnostics, and it is not subject to the limits of transport documents, so
+    /// encoding it does not fail.
+    pub(crate) fn encode(
+        logical_input_types: &[ArrayType],
+        logical_output_types: &[ArrayType],
+        canonical: bool,
+    ) -> Result<Self, Error> {
+        let mut key_encoder = SemanticKeyEncoder::new();
+        let mut transport_encoder = SerializationEncoder::new();
+        let encoder = if canonical { key_encoder.encoder() } else { &mut transport_encoder };
+        let mut encode_types = |types: &[ArrayType]| {
+            types.iter().map(|r#type| r#type.encode(encoder)).collect::<Result<Vec<_>, _>>().map_err(|error| {
+                Error::Compilation(CompilationError::EncodingFailed {
+                    reason: format!("logical array signature: {error}"),
                 })
-                .collect();
-            let data_type = match r#type.data_type() {
-                DataType::Token => 0,
-                DataType::Boolean => 1,
-                DataType::I1 => 2,
-                DataType::I2 => 3,
-                DataType::I4 => 4,
-                DataType::I8 => 5,
-                DataType::I16 => 6,
-                DataType::I32 => 7,
-                DataType::I64 => 8,
-                DataType::U1 => 9,
-                DataType::U2 => 10,
-                DataType::U4 => 11,
-                DataType::U8 => 12,
-                DataType::U16 => 13,
-                DataType::U32 => 14,
-                DataType::U64 => 15,
-                DataType::F4E2M1FN => 16,
-                DataType::F8E3M4 => 17,
-                DataType::F8E4M3 => 18,
-                DataType::F8E4M3FN => 19,
-                DataType::F8E4M3FNUZ => 20,
-                DataType::F8E4M3B11FNUZ => 21,
-                DataType::F8E5M2 => 22,
-                DataType::F8E5M2FNUZ => 23,
-                DataType::F8E8M0FNU => 24,
-                DataType::BF16 => 25,
-                DataType::F16 => 26,
-                DataType::F32 => 27,
-                DataType::F64 => 28,
-                DataType::C64 => 29,
-                DataType::C128 => 30,
-                DataType::F6E2M3FN => 31,
-                DataType::F6E3M2FN => 32,
-                DataType::Zero => 33,
-            };
-            PersistentArrayType {
-                data_type,
-                shape,
-                layout: r#type.layout().map(PersistentLayout::from),
-                sharding: r#type.sharding().map(PersistentSharding::from),
-                memory: match r#type.memory() {
-                    Memory::Device => PersistentMemory::Device,
-                    Memory::Host { pinned } => PersistentMemory::Host(pinned),
-                },
-            }
-        };
-        let logical_input_types = logical_input_types.iter().map(&mut encode_type).collect();
-        let logical_output_types = logical_output_types.iter().map(&mut encode_type).collect();
-        let variables = variables
-            .into_iter()
-            .map(|variable| PersistentDimensionVariable {
-                name: variable.name().to_string(),
-                lower: variable.bounds().lower() as u64,
-                upper: variable.bounds().upper().map(|upper| upper as u64),
             })
-            .collect();
-        Self { variables, logical_input_types, logical_output_types }
-    }
-
-    /// Removes variable names, which only serve diagnostics, from the stable representation that compilation keys use.
-    pub(super) fn into_canonical(self) -> PersistentCanonicalArraySignature {
-        PersistentCanonicalArraySignature {
-            variables: self
-                .variables
-                .into_iter()
-                .map(|variable| PersistentCanonicalDimensionVariable { lower: variable.lower, upper: variable.upper })
-                .collect(),
-            logical_input_types: self.logical_input_types,
-            logical_output_types: self.logical_output_types,
-        }
+        };
+        let logical_input_types = encode_types(logical_input_types)?;
+        let logical_output_types = encode_types(logical_output_types)?;
+        let variables = if canonical { key_encoder.into_variables() } else { transport_encoder.into_variables() };
+        Ok(Self { variables, logical_input_types, logical_output_types })
     }
 
     /// Decodes input and output types while recreating each shared dynamic dimension variable exactly once.
     pub(crate) fn decode(self) -> Result<(Vec<ArrayType>, Vec<ArrayType>), Error> {
-        let variables = self
-            .variables
-            .into_iter()
-            .map(|variable| {
-                let bounds = DimensionBounds::new(
-                    usize::try_from(variable.lower).map_err(|_| {
-                        Error::Compilation(CompilationError::InvalidPersistentExecutable {
-                            reason: format!("value {} does not fit in `usize`", variable.lower),
-                        })
-                    })?,
-                    variable
-                        .upper
-                        .map(|value| {
-                            usize::try_from(value).map_err(|_| {
-                                Error::Compilation(CompilationError::InvalidPersistentExecutable {
-                                    reason: format!("value {value} does not fit in `usize`"),
-                                })
-                            })
-                        })
-                        .transpose()?,
-                )
-                .map_err(|error| {
-                    Error::Compilation(CompilationError::InvalidPersistentExecutable { reason: error.to_string() })
-                })?;
-                Ok(DimensionVariable::new(variable.name, bounds))
-            })
-            .collect::<Result<Vec<_>, Error>>()?;
-        let decode_type = |r#type: PersistentArrayType| -> Result<ArrayType, Error> {
-            let shape = Shape::new(
-                r#type
-                    .shape
-                    .into_iter()
-                    .map(|dimension| match dimension {
-                        PersistentDimension::Static(value) => usize::try_from(value)
-                            .map_err(|_| {
-                                Error::Compilation(CompilationError::InvalidPersistentExecutable {
-                                    reason: format!("value {value} does not fit in `usize`"),
-                                })
-                            })
-                            .map(Dimension::Static),
-                        PersistentDimension::Dynamic { variable } => variables
-                            .get(usize::try_from(variable).map_err(|_| {
-                                Error::Compilation(CompilationError::InvalidPersistentExecutable {
-                                    reason: format!("value {variable} does not fit in `usize`"),
-                                })
-                            })?)
-                            .cloned()
-                            .map(Dimension::Dynamic)
-                            .ok_or_else(|| {
-                                Error::Compilation(CompilationError::InvalidPersistentExecutable {
-                                    reason: "array type references an unknown dimension variable".into(),
-                                })
-                            }),
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-            );
-            let memory = match r#type.memory {
-                PersistentMemory::Device => Memory::Device,
-                PersistentMemory::Host(pinned) => Memory::Host { pinned },
-            };
-            let data_type = match r#type.data_type {
-                0 => DataType::Token,
-                1 => DataType::Boolean,
-                2 => DataType::I1,
-                3 => DataType::I2,
-                4 => DataType::I4,
-                5 => DataType::I8,
-                6 => DataType::I16,
-                7 => DataType::I32,
-                8 => DataType::I64,
-                9 => DataType::U1,
-                10 => DataType::U2,
-                11 => DataType::U4,
-                12 => DataType::U8,
-                13 => DataType::U16,
-                14 => DataType::U32,
-                15 => DataType::U64,
-                16 => DataType::F4E2M1FN,
-                17 => DataType::F8E3M4,
-                18 => DataType::F8E4M3,
-                19 => DataType::F8E4M3FN,
-                20 => DataType::F8E4M3FNUZ,
-                21 => DataType::F8E4M3B11FNUZ,
-                22 => DataType::F8E5M2,
-                23 => DataType::F8E5M2FNUZ,
-                24 => DataType::F8E8M0FNU,
-                25 => DataType::BF16,
-                26 => DataType::F16,
-                27 => DataType::F32,
-                28 => DataType::F64,
-                29 => DataType::C64,
-                30 => DataType::C128,
-                31 => DataType::F6E2M3FN,
-                32 => DataType::F6E3M2FN,
-                33 => DataType::Zero,
-                value => {
-                    return Err(Error::Compilation(CompilationError::InvalidPersistentExecutable {
-                        reason: format!("unknown data type tag {value}"),
-                    }));
-                }
-            };
-            ArrayType::new(data_type, shape)
-                .with_layout(r#type.layout.map(Layout::try_from).transpose()?)
-                .with_sharding(r#type.sharding.map(Sharding::try_from).transpose()?)
-                .map(|r#type| r#type.with_memory(memory))
-                .map_err(|error| {
-                    Error::Compilation(CompilationError::InvalidPersistentExecutable { reason: error.to_string() })
-                })
-        };
-        let logical_input_types =
-            self.logical_input_types.into_iter().map(&decode_type).collect::<Result<Vec<_>, _>>()?;
-        let logical_output_types =
-            self.logical_output_types.into_iter().map(decode_type).collect::<Result<Vec<_>, _>>()?;
-        Ok((logical_input_types, logical_output_types))
-    }
-}
-
-/// Cache identity for program input and output types. Variable names are omitted and variables are numbered by
-/// first occurrence, preserving their sharing and bounds.
-#[derive(Serialize)]
-pub(super) struct PersistentCanonicalArraySignature {
-    /// Shared dynamic variables numbered by first occurrence across inputs and outputs.
-    variables: Vec<PersistentCanonicalDimensionVariable>,
-
-    /// Logical input array types, which start with the captures.
-    logical_input_types: Vec<PersistentArrayType>,
-
-    /// Logical output array types, which end with the hidden final reference states.
-    logical_output_types: Vec<PersistentArrayType>,
-}
-
-/// Stable logical sharding record. Conversions retain the mesh, dimension assignments, and reduction state.
-#[derive(Serialize, Deserialize)]
-pub(crate) struct PersistentSharding {
-    /// Logical mesh used by the sharding.
-    mesh: PersistentLogicalMesh,
-
-    /// Sharding of each array dimension in axis order.
-    dimensions: Vec<PersistentShardingDimension>,
-
-    /// Mesh axes whose partial values await reduction.
-    unreduced_axes: Vec<String>,
-
-    /// Reduction required to combine partial values.
-    unreduced_kind: PersistentUnreducedKind,
-
-    /// Mesh axes along which the value has already been reduced.
-    reduced_axes: Vec<String>,
-
-    /// Manual mesh axes across which the value can vary.
-    varying_manual_axes: Vec<String>,
-}
-
-impl From<&Sharding> for PersistentSharding {
-    fn from(value: &Sharding) -> Self {
-        Self {
-            mesh: PersistentLogicalMesh::from(value.mesh()),
-            dimensions: value
-                .dimensions()
-                .iter()
-                .map(|dimension| match dimension {
-                    ShardingDimension::Replicated => PersistentShardingDimension::Replicated,
-                    ShardingDimension::Sharded(axes) => PersistentShardingDimension::Sharded(axes.clone()),
-                    ShardingDimension::Unconstrained => PersistentShardingDimension::Unconstrained,
-                })
-                .collect(),
-            unreduced_axes: value.unreduced_axes().iter().cloned().collect(),
-            unreduced_kind: value.unreduced_kind().into(),
-            reduced_axes: value.reduced_axes().iter().cloned().collect(),
-            varying_manual_axes: value.varying_manual_axes().iter().cloned().collect(),
-        }
-    }
-}
-
-impl TryFrom<PersistentSharding> for Sharding {
-    type Error = Error;
-
-    fn try_from(value: PersistentSharding) -> Result<Self, Self::Error> {
-        Sharding::new(
-            LogicalMesh::try_from(value.mesh)?,
-            value
-                .dimensions
-                .into_iter()
-                .map(|dimension| match dimension {
-                    PersistentShardingDimension::Replicated => ShardingDimension::Replicated,
-                    PersistentShardingDimension::Sharded(axes) => ShardingDimension::Sharded(axes),
-                    PersistentShardingDimension::Unconstrained => ShardingDimension::Unconstrained,
-                })
-                .collect(),
-        )
-        .and_then(|sharding| sharding.with_unreduced_axes(value.unreduced_axes))
-        .and_then(|sharding| sharding.with_unreduced_kind(value.unreduced_kind.into()))
-        .and_then(|sharding| sharding.with_reduced_axes(value.reduced_axes))
-        .and_then(|sharding| sharding.with_varying_manual_axes(value.varying_manual_axes))
-        .map_err(|error| {
+        let invalid = |error: SerializationError| {
             Error::Compilation(CompilationError::InvalidPersistentExecutable { reason: error.to_string() })
-        })
+        };
+        let decoder = SerializationDecoder::from_variables(self.variables).map_err(invalid)?;
+        let decode_types = |types: Vec<SerializedArrayType>| {
+            types
+                .into_iter()
+                .map(|r#type| ArrayType::decode(r#type, &decoder))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(invalid)
+        };
+        Ok((decode_types(self.logical_input_types)?, decode_types(self.logical_output_types)?))
     }
 }
 
@@ -345,7 +93,7 @@ impl TryFrom<PersistentSharding> for Sharding {
 #[derive(PartialEq, Serialize, Deserialize)]
 struct PersistentDeviceMesh {
     /// Logical shape and axis kinds of the mesh.
-    logical_mesh: PersistentLogicalMesh,
+    logical_mesh: LogicalMesh,
 
     /// Devices in the concrete mesh order.
     devices: Vec<PersistentDevice>,
@@ -378,7 +126,7 @@ impl PersistentDeviceMesh {
                 PersistentDevice { id: position as u64, process_index: process as u64 }
             })
             .collect();
-        Self { logical_mesh: PersistentLogicalMesh::from(mesh.logical_mesh()), devices }
+        Self { logical_mesh: mesh.logical_mesh().clone(), devices }
     }
 }
 
@@ -387,7 +135,7 @@ impl TryFrom<PersistentDeviceMesh> for DeviceMesh {
 
     fn try_from(value: PersistentDeviceMesh) -> Result<Self, Self::Error> {
         DeviceMesh::new(
-            LogicalMesh::try_from(value.logical_mesh)?,
+            value.logical_mesh,
             value
                 .devices
                 .into_iter()
@@ -470,14 +218,14 @@ pub(super) struct PersistentInvocation {
     automatic_input_layouts: Vec<bool>,
 
     /// Array input shardings in executable order.
-    executable_input_shardings: Vec<PersistentSharding>,
+    executable_input_shardings: Vec<Sharding>,
 
     /// Public outputs whose physical layout the compiler chooses, or empty when none is requested.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     automatic_output_layouts: Vec<bool>,
 
     /// Runtime placements of all logical outputs, including the auto mesh axes that output types never record.
-    logical_output_shardings: Vec<PersistentSharding>,
+    logical_output_shardings: Vec<Sharding>,
 
     /// Whether executions commit each program output whatever the commitment of their inputs. Lowerings of the same
     /// module can differ here. For example, placing an array in memory it already occupies lowers to the same module
@@ -509,17 +257,9 @@ impl PersistentInvocation {
             runtime_requirements: invocation.runtime_requirements().to_vec(),
             donation_flags: invocation.donation_flags().to_vec(),
             automatic_input_layouts: invocation.automatic_input_layouts().to_vec(),
-            executable_input_shardings: invocation
-                .executable_input_shardings()
-                .iter()
-                .map(PersistentSharding::from)
-                .collect(),
+            executable_input_shardings: invocation.executable_input_shardings().to_vec(),
             automatic_output_layouts: invocation.automatic_output_layouts().to_vec(),
-            logical_output_shardings: invocation
-                .logical_output_shardings()
-                .iter()
-                .map(PersistentSharding::from)
-                .collect(),
+            logical_output_shardings: invocation.logical_output_shardings().to_vec(),
             logical_committed_outputs: invocation.logical_committed_outputs().to_vec(),
             kernel_execution_facts: invocation.kernel_execution_facts().map(<[u8]>::to_vec),
         })
@@ -690,16 +430,14 @@ impl PersistentInvocation {
         {
             return Err(invalid("input or output sharding mesh does not match executable mesh".into()));
         }
-        let executable_input_shardings =
-            self.executable_input_shardings.into_iter().map(Sharding::try_from).collect::<Result<Vec<_>, _>>()?;
+        let executable_input_shardings = self.executable_input_shardings;
         if executable_input_shardings
             .iter()
             .any(|sharding| !sharding.mesh().has_same_topology(mesh.logical_mesh()))
         {
             return Err(invalid("input sharding mesh does not match executable mesh".into()));
         }
-        let logical_output_shardings =
-            self.logical_output_shardings.into_iter().map(Sharding::try_from).collect::<Result<Vec<_>, _>>()?;
+        let logical_output_shardings = self.logical_output_shardings;
         if logical_output_shardings.len() != logical_output_types.len()
             || logical_output_types.iter().zip(&logical_output_shardings).any(|(output_type, sharding)| {
                 !sharding.mesh().has_same_topology(mesh.logical_mesh())
@@ -853,7 +591,8 @@ impl CompiledProgram {
             signature: PersistentArraySignature::encode(
                 invocation.logical_input_types(),
                 invocation.logical_output_types(),
-            ),
+                false,
+            )?,
             invocation: PersistentInvocation::encode(invocation, false)?,
             output_device_assignment: invocation.output_device_assignment(),
             identity: self.target_identity().clone(),
@@ -1222,299 +961,6 @@ pub(crate) enum PersistentEnvelopeError {
     TruncatedRecord,
 }
 
-/// Named dynamic dimension in the executable signature, together with its inclusive lower and exclusive upper bound.
-#[derive(Serialize, Deserialize)]
-struct PersistentDimensionVariable {
-    /// Diagnostic name restored with this dynamic variable.
-    name: String,
-
-    /// Inclusive lower bound on the runtime extent.
-    lower: u64,
-
-    /// Exclusive upper bound on the runtime extent, or `None` for an unbounded dimension.
-    upper: Option<u64>,
-}
-
-/// Dynamic dimension bounds in a canonical key, with diagnostic names omitted.
-#[derive(Serialize)]
-struct PersistentCanonicalDimensionVariable {
-    /// Inclusive lower bound on the runtime extent.
-    lower: u64,
-
-    /// Exclusive upper bound on the runtime extent, or `None` for an unbounded dimension.
-    upper: Option<u64>,
-}
-
-/// Stable array type record, using explicit tags rather than Rust enum discriminants.
-#[derive(Serialize, Deserialize)]
-struct PersistentArrayType {
-    /// Stable numeric element type tag. New types receive fresh tags so existing records decode to the same types.
-    data_type: u8,
-
-    /// Logical dimensions in array axis order.
-    shape: Vec<PersistentDimension>,
-
-    /// Explicit physical layout, or `None` when unspecified.
-    layout: Option<PersistentLayout>,
-
-    /// Logical sharding, or `None` when unspecified.
-    sharding: Option<PersistentSharding>,
-
-    /// Memory placement of the array.
-    memory: PersistentMemory,
-}
-
-/// Static extent or index into the shared dynamic dimension table.
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
-enum PersistentDimension {
-    /// Concrete dimension extent.
-    Static(u64),
-
-    /// Index into the signature's shared dynamic dimension table.
-    Dynamic { variable: u64 },
-}
-
-/// Stable encoding of tiled and strided physical layouts.
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum PersistentLayout {
-    /// Minor-to-major axis order and tile dimensions from outermost to innermost tile.
-    Tiled { minor_to_major: Vec<u64>, tiles: Vec<Vec<PersistentTileDimension>> },
-
-    /// Signed byte strides in logical axis order.
-    Strided { strides: Vec<i64> },
-}
-
-impl From<&Layout> for PersistentLayout {
-    fn from(value: &Layout) -> Self {
-        match value {
-            Layout::Tiled(layout) => Self::Tiled {
-                minor_to_major: layout.minor_to_major().iter().map(|dimension| *dimension as u64).collect(),
-                tiles: layout
-                    .tiles()
-                    .iter()
-                    .map(|tile| {
-                        tile.dimensions()
-                            .iter()
-                            .map(|dimension| match dimension {
-                                TileDimension::Sized(size) => PersistentTileDimension::Sized(*size as u64),
-                                TileDimension::Combined => PersistentTileDimension::Combined,
-                            })
-                            .collect()
-                    })
-                    .collect(),
-            },
-            Layout::Strided(layout) => {
-                Self::Strided { strides: layout.strides().iter().map(|stride| *stride as i64).collect() }
-            }
-        }
-    }
-}
-
-impl TryFrom<PersistentLayout> for Layout {
-    type Error = Error;
-
-    fn try_from(value: PersistentLayout) -> Result<Self, Self::Error> {
-        Ok(match value {
-            PersistentLayout::Tiled { minor_to_major, tiles } => TiledLayout::new(
-                minor_to_major
-                    .into_iter()
-                    .map(|value| {
-                        usize::try_from(value).map_err(|_| {
-                            Error::Compilation(CompilationError::InvalidPersistentExecutable {
-                                reason: format!("value {value} does not fit in `usize`"),
-                            })
-                        })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-                tiles
-                    .into_iter()
-                    .map(|tile| {
-                        tile.into_iter()
-                            .map(|dimension| match dimension {
-                                PersistentTileDimension::Sized(size) => usize::try_from(size)
-                                    .map_err(|_| {
-                                        Error::Compilation(CompilationError::InvalidPersistentExecutable {
-                                            reason: format!("value {size} does not fit in `usize`"),
-                                        })
-                                    })
-                                    .map(TileDimension::Sized),
-                                PersistentTileDimension::Combined => Ok(TileDimension::Combined),
-                            })
-                            .collect::<Result<Vec<_>, _>>()
-                            .map(Tile::new)
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-            )
-            .into(),
-            PersistentLayout::Strided { strides } => StridedLayout::new(
-                strides
-                    .into_iter()
-                    .map(|stride| {
-                        isize::try_from(stride).map_err(|_| {
-                            Error::Compilation(CompilationError::InvalidPersistentExecutable {
-                                reason: "layout stride does not fit in `isize`".into(),
-                            })
-                        })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?,
-            )
-            .into(),
-        })
-    }
-}
-
-/// Stable encoding of a tile extent or a combined tile dimension.
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
-enum PersistentTileDimension {
-    /// Fixed extent of one tile dimension.
-    Sized(u64),
-
-    /// Combines this dimension with the next more minor logical dimension.
-    Combined,
-}
-
-/// Stable encoding of device or host memory placement.
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "kind", content = "pinned", rename_all = "snake_case")]
-enum PersistentMemory {
-    /// Default device memory.
-    Device,
-
-    /// Host memory, with a flag indicating whether it is pinned.
-    Host(bool),
-}
-
-/// Stable reduction tag for partial values.
-#[derive(Copy, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum PersistentUnreducedKind {
-    /// Partial values combined by addition.
-    Sum,
-
-    /// Partial values combined by a maximum.
-    Max,
-
-    /// Partial values combined by a minimum.
-    Min,
-}
-
-impl From<UnreducedKind> for PersistentUnreducedKind {
-    fn from(value: UnreducedKind) -> Self {
-        match value {
-            UnreducedKind::Sum => Self::Sum,
-            UnreducedKind::Max => Self::Max,
-            UnreducedKind::Min => Self::Min,
-        }
-    }
-}
-
-impl From<PersistentUnreducedKind> for UnreducedKind {
-    fn from(value: PersistentUnreducedKind) -> Self {
-        match value {
-            PersistentUnreducedKind::Sum => Self::Sum,
-            PersistentUnreducedKind::Max => Self::Max,
-            PersistentUnreducedKind::Min => Self::Min,
-        }
-    }
-}
-
-/// Stable sharding assignment for one array dimension.
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "kind", content = "axes", rename_all = "snake_case")]
-enum PersistentShardingDimension {
-    /// Array dimension partitioned over no mesh axes.
-    Replicated,
-
-    /// Array dimension partitioned over the named mesh axes, in order.
-    Sharded(Vec<String>),
-
-    /// Array dimension left unconstrained for the partitioner.
-    Unconstrained,
-}
-
-/// Ordered logical mesh axes in the transport format.
-#[derive(PartialEq, Serialize, Deserialize)]
-pub(crate) struct PersistentLogicalMesh {
-    /// Mesh axes in their declared order.
-    axes: Vec<PersistentMeshAxis>,
-}
-
-impl From<&LogicalMesh> for PersistentLogicalMesh {
-    fn from(value: &LogicalMesh) -> Self {
-        Self {
-            axes: value
-                .axes()
-                .iter()
-                .map(|axis| PersistentMeshAxis {
-                    name: axis.name().into(),
-                    size: axis.size() as u64,
-                    r#type: match axis.r#type() {
-                        MeshAxisType::Auto => 0,
-                        MeshAxisType::Explicit => 1,
-                        MeshAxisType::Manual => 2,
-                    },
-                })
-                .collect(),
-        }
-    }
-}
-
-impl TryFrom<PersistentLogicalMesh> for LogicalMesh {
-    type Error = Error;
-
-    fn try_from(value: PersistentLogicalMesh) -> Result<Self, Self::Error> {
-        LogicalMesh::new(
-            value
-                .axes
-                .into_iter()
-                .map(|axis| {
-                    let r#type = match axis.r#type {
-                        0 => MeshAxisType::Auto,
-                        1 => MeshAxisType::Explicit,
-                        2 => MeshAxisType::Manual,
-                        value => {
-                            return Err(Error::Compilation(CompilationError::InvalidPersistentExecutable {
-                                reason: format!("unknown mesh axis type {value}"),
-                            }));
-                        }
-                    };
-                    MeshAxis::new(
-                        axis.name,
-                        usize::try_from(axis.size).map_err(|_| {
-                            Error::Compilation(CompilationError::InvalidPersistentExecutable {
-                                reason: format!("value {} does not fit in `usize`", axis.size),
-                            })
-                        })?,
-                        r#type,
-                    )
-                    .map_err(|error| {
-                        Error::Compilation(CompilationError::InvalidPersistentExecutable { reason: error.to_string() })
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()?,
-        )
-        .map_err(|error| {
-            Error::Compilation(CompilationError::InvalidPersistentExecutable { reason: error.to_string() })
-        })
-    }
-}
-
-/// Named mesh axis and the stable tag of its partitioning kind.
-#[derive(PartialEq, Serialize, Deserialize)]
-struct PersistentMeshAxis {
-    /// Name used to identify this mesh axis in shardings.
-    name: String,
-
-    /// Number of devices along the axis.
-    size: u64,
-
-    /// Stable tag of the axis kind, which selects automatic, explicit, or manual partitioning.
-    r#type: u8,
-}
-
 /// Device identity used to reconstruct a concrete mesh without retaining live PJRT handles, or the positional
 /// identity of a device in a mesh (refer to [`PersistentDeviceMesh::new`]).
 #[derive(PartialEq, Serialize, Deserialize)]
@@ -1536,9 +982,10 @@ mod tests {
         AddOperation, AnalyzableCompilationDomain, ArrayReference, ArrayType, AssertOperation, CompilationCacheDomain,
         CompilationDomain, CompilationTracer, CompiledFunction, DataType, Device, DeviceMesh, Dimension,
         DimensionBounds, DimensionVariable, DiskCache, Error as CoreError, ExternalReferenceBinding, FlatProgram,
-        LogicalMesh, Memory, MeshAxis, MeshAxisType, Place, Placeholder, Placement, PrintOperation, ProgramBuilder,
-        ProgramError, ReferenceAddUpdateOperation, ReferenceReadOperation, ReferenceSource, ReferenceType, Shape,
-        Sharding, ShardingDimension, Sin, StagedFunction, StatefulCompilationDomain, Typed, ValueProjection,
+        Layout, LogicalMesh, Memory, MeshAxis, MeshAxisType, Place, Placeholder, Placement, PrintOperation,
+        ProgramBuilder, ProgramError, ReferenceAddUpdateOperation, ReferenceReadOperation, ReferenceSource,
+        ReferenceType, Shape, Sharding, ShardingDimension, Sin, StagedFunction, StatefulCompilationDomain, TiledLayout,
+        Typed, ValueProjection,
     };
     use tempfile::tempdir;
 
@@ -1622,63 +1069,96 @@ mod tests {
         metadata.to_envelope(executable).unwrap()
     }
 
-    #[test]
-    fn test_persistent_array_signature_round_trips_data_type_tags() -> Result<(), Error> {
-        let data_types = [
-            (DataType::Token, 0),
-            (DataType::Boolean, 1),
-            (DataType::I1, 2),
-            (DataType::I2, 3),
-            (DataType::I4, 4),
-            (DataType::I8, 5),
-            (DataType::I16, 6),
-            (DataType::I32, 7),
-            (DataType::I64, 8),
-            (DataType::U1, 9),
-            (DataType::U2, 10),
-            (DataType::U4, 11),
-            (DataType::U8, 12),
-            (DataType::U16, 13),
-            (DataType::U32, 14),
-            (DataType::U64, 15),
-            (DataType::F4E2M1FN, 16),
-            (DataType::F8E3M4, 17),
-            (DataType::F8E4M3, 18),
-            (DataType::F8E4M3FN, 19),
-            (DataType::F8E4M3FNUZ, 20),
-            (DataType::F8E4M3B11FNUZ, 21),
-            (DataType::F8E5M2, 22),
-            (DataType::F8E5M2FNUZ, 23),
-            (DataType::F8E8M0FNU, 24),
-            (DataType::BF16, 25),
-            (DataType::F16, 26),
-            (DataType::F32, 27),
-            (DataType::F64, 28),
-            (DataType::C64, 29),
-            (DataType::C128, 30),
-            (DataType::F6E2M3FN, 31),
-            (DataType::F6E3M2FN, 32),
-            (DataType::Zero, 33),
-        ];
-        for (data_type, tag) in data_types {
-            let array_type = ArrayType::scalar(data_type);
-            let signature = PersistentArraySignature::encode(std::slice::from_ref(&array_type), &[]);
-            assert_eq!(signature.logical_input_types[0].data_type, tag);
-            assert_eq!(signature.decode()?, (vec![array_type], vec![]));
-        }
-
-        let mut signature = PersistentArraySignature::encode(&[ArrayType::scalar(DataType::F32)], &[]);
-        signature.logical_input_types[0].data_type = 34;
-        assert!(matches!(
-            signature.decode(),
-            Err(Error::Compilation(CompilationError::InvalidPersistentExecutable { reason }))
-                if reason == "unknown data type tag 34",
-        ));
-        Ok(())
+    /// Replaces the logical signature of `metadata` with that of its logical input and output types after `change`
+    /// has changed them.
+    fn change_signature<F: FnOnce(&mut Vec<ArrayType>, &mut Vec<ArrayType>)>(
+        metadata: &mut PersistentExecutableMetadata,
+        change: F,
+    ) {
+        let empty = PersistentArraySignature::encode(&[], &[], false).unwrap();
+        let (mut logical_input_types, mut logical_output_types) =
+            std::mem::replace(&mut metadata.signature, empty).decode().unwrap();
+        change(&mut logical_input_types, &mut logical_output_types);
+        metadata.signature =
+            PersistentArraySignature::encode(&logical_input_types, &logical_output_types, false).unwrap();
     }
 
     #[test]
-    fn test_persistent_array_type_round_trips_zero_space_metadata() {
+    fn test_persistent_array_signature_encode() {
+        let batch = DimensionVariable::new("batch", DimensionBounds::non_negative(Some(4)).unwrap());
+        let width = DimensionVariable::new("width", DimensionBounds::non_negative(Some(8)).unwrap());
+        let input_types = [
+            ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(width.clone()), Dimension::Static(2)]))
+                .with_layout(Layout::Tiled(TiledLayout::new(vec![0, 1], vec![]))),
+            ArrayType::new(DataType::Zero, Shape::new(vec![Dimension::Dynamic(batch.clone())]))
+                .with_memory(Memory::Host { pinned: true }),
+        ];
+        let output_types = [ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(batch)]))];
+
+        // Variables are shared between inputs and outputs and numbered by first occurrence. A bounded dynamic type may
+        // carry an explicit layout.
+        let signature = PersistentArraySignature::encode(&input_types, &output_types, false).unwrap();
+        assert_eq!(
+            serde_json::to_value(&signature).unwrap(),
+            serde_json::json!({
+                "variables": [
+                    {"name": "width", "lower": 0, "upper": 8},
+                    {"name": "batch", "lower": 0, "upper": 4},
+                ],
+                "logical_input_types": [
+                    {
+                        "data_type": "F32",
+                        "shape": [{"Dynamic": 0}, {"Static": 2}],
+                        "layout": {"Tiled": {"minor_to_major": [0, 1], "tiles": []}},
+                        "memory": "Device",
+                        "sharding": null,
+                    },
+                    {
+                        "data_type": "Zero",
+                        "shape": [{"Dynamic": 1}],
+                        "layout": null,
+                        "memory": {"Host": {"pinned": true}},
+                        "sharding": null,
+                    },
+                ],
+                "logical_output_types": [
+                    {
+                        "data_type": "F32",
+                        "shape": [{"Dynamic": 1}],
+                        "layout": null,
+                        "memory": "Device",
+                        "sharding": null,
+                    },
+                ],
+            }),
+        );
+
+        // A canonical signature differs only in that it omits the names of the variables.
+        let mut expected = serde_json::to_value(&signature).unwrap();
+        expected["variables"][0]["name"] = "".into();
+        expected["variables"][1]["name"] = "".into();
+        let canonical = PersistentArraySignature::encode(&input_types, &output_types, true).unwrap();
+        assert_eq!(serde_json::to_value(&canonical).unwrap(), expected);
+
+        // A stored signature is subject to the limits of transport documents, unlike a canonical one.
+        let oversized = [ArrayType::new(
+            DataType::F32,
+            Shape::new(vec![Dimension::Dynamic(DimensionVariable::new(
+                "n".repeat(64 * 1024 + 1),
+                DimensionBounds::non_negative(Some(4)).unwrap(),
+            ))]),
+        )];
+        assert!(matches!(
+            PersistentArraySignature::encode(&oversized, &[], false),
+            Err(Error::Compilation(CompilationError::EncodingFailed { reason }))
+                if reason == "logical array signature: serialization does not support string byte length 65537 \
+                              exceeding 65536",
+        ));
+        assert!(PersistentArraySignature::encode(&oversized, &[], true).is_ok());
+    }
+
+    #[test]
+    fn test_persistent_array_signature_decode() {
         let batch = DimensionVariable::new("batch", DimensionBounds::non_negative(Some(4)).unwrap());
         let array_type =
             ArrayType::new(DataType::Zero, Shape::new(vec![Dimension::Static(2), Dimension::Dynamic(batch.clone())]))
@@ -1686,11 +1166,15 @@ mod tests {
         let output_type =
             ArrayType::new(DataType::Zero, Shape::new(vec![Dimension::Dynamic(batch), Dimension::Static(2)]));
 
-        let (restored_inputs, restored_outputs) =
-            PersistentArraySignature::encode(std::slice::from_ref(&array_type), std::slice::from_ref(&output_type))
-                .decode()
-                .unwrap();
-
+        // Decoding recreates each variable once, with its name and bounds, and preserves its sharing.
+        let (restored_inputs, restored_outputs) = PersistentArraySignature::encode(
+            std::slice::from_ref(&array_type),
+            std::slice::from_ref(&output_type),
+            false,
+        )
+        .unwrap()
+        .decode()
+        .unwrap();
         assert_eq!(restored_inputs[0].data_type(), array_type.data_type());
         assert_eq!(restored_inputs[0].memory(), array_type.memory());
         assert_eq!(restored_inputs[0].dimension(0), Dimension::Static(2));
@@ -1701,63 +1185,31 @@ mod tests {
         );
         assert_eq!(restored_outputs[0].data_type(), output_type.data_type());
         assert_eq!(restored_inputs[0].dimension(1), restored_outputs[0].dimension(0));
-    }
 
-    #[test]
-    fn test_persistent_array_signature_decodes_legacy_anonymous_sharding() {
-        let plain = ArrayType::new_static(DataType::F32, [2]);
-        let boundary = std::slice::from_ref(&plain);
-        let mut signature = PersistentArraySignature::encode(boundary, boundary);
-        let legacy = Sharding::replicated(LogicalMesh::single_device(), 1);
-        signature.logical_input_types[0].sharding = Some(PersistentSharding::from(&legacy));
-        signature.logical_output_types[0].sharding = Some(PersistentSharding::from(&legacy));
+        // Static types decode to equal types.
+        let static_types = [
+            ArrayType::new_static(DataType::F32, [2, 3])
+                .with_layout(Layout::Tiled(TiledLayout::new(vec![0, 1], vec![]))),
+            ArrayType::scalar(DataType::Boolean),
+        ];
+        assert_eq!(
+            PersistentArraySignature::encode(&static_types, &static_types[1..], false)
+                .unwrap()
+                .decode()
+                .unwrap(),
+            (static_types.to_vec(), static_types[1..].to_vec()),
+        );
 
-        assert_eq!(signature.decode().unwrap(), (vec![plain.clone()], vec![plain]));
-    }
-
-    #[test]
-    fn test_persistent_sharding_round_trips_placement_over_auto_axes() {
-        // Persisted output shardings are runtime placements, which may name auto mesh axes that types never record, so
-        // their encoding preserves both the placement and the axis types of the mesh.
-        let mesh = LogicalMesh::new(vec![
-            MeshAxis::new("x", 2, MeshAxisType::Auto).unwrap(),
-            MeshAxis::new("y", 2, MeshAxisType::Explicit).unwrap(),
-        ])
+        // A type that names a variable that the signature does not record is rejected.
+        let mut record = serde_json::to_value(
+            PersistentArraySignature::encode(std::slice::from_ref(&array_type), &[], false).unwrap(),
+        )
         .unwrap();
-        let sharding =
-            Sharding::new(mesh, vec![ShardingDimension::sharded(["x"]), ShardingDimension::sharded(["y"])]).unwrap();
-        let payload = serde_json::to_string(&PersistentSharding::from(&sharding)).unwrap();
-        let restored = Sharding::try_from(serde_json::from_str::<PersistentSharding>(&payload).unwrap()).unwrap();
-        assert_eq!(restored, sharding);
-    }
-
-    #[test]
-    fn test_persistent_sharding_unreduced_kinds() {
-        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
-        let sum = Sharding::replicated(mesh, 1).with_unreduced_axes(["x"]).unwrap();
-        let encode = |sharding: &Sharding| serde_json::to_string(&PersistentSharding::from(sharding)).unwrap();
-        let decode =
-            |payload: &str| Sharding::try_from(serde_json::from_str::<PersistentSharding>(payload).unwrap()).unwrap();
-
-        // Every kind round trips through its name.
-        for kind in [UnreducedKind::Sum, UnreducedKind::Max, UnreducedKind::Min] {
-            let sharding = sum.clone().with_unreduced_kind(kind).unwrap();
-            assert_eq!(
-                encode(&sharding),
-                format!(
-                    r#"{{"mesh":{{"axes":[{{"name":"x","size":2,"type":1}}]}},"dimensions":[{{"kind":"replicated"}}],"unreduced_axes":["x"],"unreduced_kind":"{kind}","reduced_axes":[],"varying_manual_axes":[]}}"#,
-                ),
-            );
-            assert_eq!(decode(&encode(&sharding)), sharding);
-        }
-
-        // A kind without unreduced axes is malformed.
-        let malformed = encode(&Sharding::replicated(sum.mesh().clone(), 1))
-            .replace("\"unreduced_kind\":\"sum\"", "\"unreduced_kind\":\"max\"");
+        record["variables"] = serde_json::json!([]);
         assert!(matches!(
-            Sharding::try_from(serde_json::from_str::<PersistentSharding>(&malformed).unwrap()),
+            serde_json::from_value::<PersistentArraySignature>(record).unwrap().decode(),
             Err(Error::Compilation(CompilationError::InvalidPersistentExecutable { reason }))
-                if reason == "unreduced kind `max` requires at least one unreduced mesh axis",
+                if reason == "invalid serialized program: dimension identity 0 is out of bounds",
         ));
     }
 
@@ -1833,7 +1285,7 @@ mod tests {
             let restored = persistent
                 .decode(
                     Some(&mesh),
-                    PersistentArraySignature::encode(&types, &types),
+                    PersistentArraySignature::encode(&types, &types, false).unwrap(),
                     PjrtCompilationOptions::default(),
                     OutputDeviceAssignment::Fixed,
                     &identity,
@@ -2386,6 +1838,17 @@ mod tests {
         };
         let (_, executable) = decode_envelope(&bytes);
         let corrupt = |metadata: PersistentExecutableMetadata| encode_envelope(&metadata, executable);
+        let unreduced = |sharding: &Sharding| sharding.clone().with_unreduced_axes(["x"]).unwrap();
+        let unreduced_type =
+            |r#type: &ArrayType| r#type.clone().with_sharding(unreduced(r#type.sharding().unwrap())).unwrap();
+        let dynamic_vector_type = |r#type: &ArrayType, extent: DimensionVariable, dimension: ShardingDimension| {
+            let mesh = r#type.sharding().unwrap().mesh().clone();
+            r#type
+                .clone()
+                .with_shape(Shape::new(vec![Dimension::Dynamic(extent)]))
+                .with_sharding(Sharding::new(mesh, vec![dimension]).unwrap())
+                .unwrap()
+        };
         let mut mutated_public_input = decode_envelope(&bytes).0;
         mutated_public_input.invocation.reference_states = vec![
             ExternalReferenceBinding::new(ReferenceSource::Capture { index: 0 }, None),
@@ -2453,9 +1916,8 @@ mod tests {
         ));
 
         let mut mismatched_executable_sharding = decode_envelope(&bytes).0;
-        mismatched_executable_sharding.invocation.executable_input_shardings[0]
-            .unreduced_axes
-            .push("x".to_string());
+        mismatched_executable_sharding.invocation.executable_input_shardings[0] =
+            unreduced(&mismatched_executable_sharding.invocation.executable_input_shardings[0]);
         let corrupted = corrupt(mismatched_executable_sharding);
         assert!(matches!(
             session.restore_compiled_program(&lowered, corrupted.as_slice()),
@@ -2464,19 +1926,12 @@ mod tests {
         ));
 
         let mut mismatched_input = decode_envelope(&bytes).0;
-        mismatched_input.signature.logical_input_types[0]
-            .sharding
-            .as_mut()
-            .unwrap()
-            .unreduced_axes
-            .push("x".to_string());
-        mismatched_input.signature.logical_output_types[1]
-            .sharding
-            .as_mut()
-            .unwrap()
-            .unreduced_axes
-            .push("x".to_string());
-        mismatched_input.invocation.logical_output_shardings[1].unreduced_axes.push("x".to_string());
+        change_signature(&mut mismatched_input, |logical_input_types, logical_output_types| {
+            logical_input_types[0] = unreduced_type(&logical_input_types[0]);
+            logical_output_types[1] = unreduced_type(&logical_output_types[1]);
+        });
+        mismatched_input.invocation.logical_output_shardings[1] =
+            unreduced(&mismatched_input.invocation.logical_output_shardings[1]);
         let corrupted = corrupt(mismatched_input);
         assert!(matches!(
             session.restore_compiled_program(&lowered, corrupted.as_slice()),
@@ -2485,13 +1940,11 @@ mod tests {
         ));
 
         let mut mismatched_output = decode_envelope(&bytes).0;
-        mismatched_output.signature.logical_output_types[1]
-            .sharding
-            .as_mut()
-            .unwrap()
-            .unreduced_axes
-            .push("x".to_string());
-        mismatched_output.invocation.logical_output_shardings[1].unreduced_axes.push("x".to_string());
+        change_signature(&mut mismatched_output, |_, logical_output_types| {
+            logical_output_types[1] = unreduced_type(&logical_output_types[1]);
+        });
+        mismatched_output.invocation.logical_output_shardings[1] =
+            unreduced(&mismatched_output.invocation.logical_output_shardings[1]);
         let corrupted = corrupt(mismatched_output);
         assert!(matches!(
             session.restore_compiled_program(&lowered, corrupted.as_slice()),
@@ -2501,9 +1954,8 @@ mod tests {
 
         // The runtime placement of every output must agree with its type over the mesh axes that are not auto.
         let mut mismatched_output_sharding = decode_envelope(&bytes).0;
-        mismatched_output_sharding.invocation.logical_output_shardings[1]
-            .unreduced_axes
-            .push("x".to_string());
+        mismatched_output_sharding.invocation.logical_output_shardings[1] =
+            unreduced(&mismatched_output_sharding.invocation.logical_output_shardings[1]);
         let corrupted = corrupt(mismatched_output_sharding);
         assert!(matches!(
             session.restore_compiled_program(&lowered, corrupted.as_slice()),
@@ -2512,8 +1964,9 @@ mod tests {
         ));
 
         let mut zero_space = decode_envelope(&bytes).0;
-        // Tag 33 encodes the zero-space data type in executable metadata.
-        zero_space.signature.logical_input_types[0].data_type = 33;
+        change_signature(&mut zero_space, |logical_input_types, _| {
+            logical_input_types[0] = logical_input_types[0].clone().with_data_type(DataType::Zero);
+        });
         let corrupted = corrupt(zero_space);
         assert!(matches!(
             session.restore_compiled_program(&lowered, corrupted.as_slice()),
@@ -2525,7 +1978,9 @@ mod tests {
         ));
 
         let mut host_memory = decode_envelope(&bytes).0;
-        host_memory.signature.logical_input_types[0].memory = PersistentMemory::Host(true);
+        change_signature(&mut host_memory, |logical_input_types, _| {
+            logical_input_types[0] = logical_input_types[0].clone().with_memory(Memory::Host { pinned: true });
+        });
         let corrupted = corrupt(host_memory);
         assert!(matches!(
             session.restore_compiled_program(&lowered, corrupted.as_slice()),
@@ -2534,14 +1989,13 @@ mod tests {
         ));
 
         let mut unbounded_dynamic = decode_envelope(&bytes).0;
-        unbounded_dynamic.signature.variables.push(PersistentDimensionVariable {
-            name: "unbounded".to_string(),
-            lower: 0,
-            upper: None,
+        change_signature(&mut unbounded_dynamic, |logical_input_types, _| {
+            logical_input_types[1] = dynamic_vector_type(
+                &logical_input_types[1],
+                DimensionVariable::new("unbounded", DimensionBounds::non_negative(None).unwrap()),
+                ShardingDimension::Replicated,
+            );
         });
-        unbounded_dynamic.signature.logical_input_types[1].shape = vec![PersistentDimension::Dynamic { variable: 0 }];
-        unbounded_dynamic.signature.logical_input_types[1].sharding.as_mut().unwrap().dimensions =
-            vec![PersistentShardingDimension::Replicated];
         let corrupted = corrupt(unbounded_dynamic);
         assert!(matches!(
             session.restore_compiled_program(&lowered, corrupted.as_slice()),
@@ -2552,14 +2006,13 @@ mod tests {
         ));
 
         let mut mutated_dynamic = decode_envelope(&bytes).0;
-        mutated_dynamic.signature.variables.push(PersistentDimensionVariable {
-            name: "bounded_mutation".to_string(),
-            lower: 0,
-            upper: Some(5),
+        change_signature(&mut mutated_dynamic, |logical_input_types, _| {
+            logical_input_types[0] = dynamic_vector_type(
+                &logical_input_types[0],
+                DimensionVariable::new("bounded_mutation", DimensionBounds::non_negative(Some(5)).unwrap()),
+                ShardingDimension::Replicated,
+            );
         });
-        mutated_dynamic.signature.logical_input_types[0].shape = vec![PersistentDimension::Dynamic { variable: 0 }];
-        mutated_dynamic.signature.logical_input_types[0].sharding.as_mut().unwrap().dimensions =
-            vec![PersistentShardingDimension::Replicated];
         let corrupted = corrupt(mutated_dynamic);
         assert!(matches!(
             session.restore_compiled_program(&lowered, corrupted.as_slice()),
@@ -2571,14 +2024,13 @@ mod tests {
         ));
 
         let mut sharded_dynamic = decode_envelope(&bytes).0;
-        sharded_dynamic.signature.variables.push(PersistentDimensionVariable {
-            name: "bounded_sharded".to_string(),
-            lower: 0,
-            upper: Some(5),
+        change_signature(&mut sharded_dynamic, |logical_input_types, _| {
+            logical_input_types[1] = dynamic_vector_type(
+                &logical_input_types[1],
+                DimensionVariable::new("bounded_sharded", DimensionBounds::non_negative(Some(5)).unwrap()),
+                ShardingDimension::sharded(["x"]),
+            );
         });
-        sharded_dynamic.signature.logical_input_types[1].shape = vec![PersistentDimension::Dynamic { variable: 0 }];
-        sharded_dynamic.signature.logical_input_types[1].sharding.as_mut().unwrap().dimensions =
-            vec![PersistentShardingDimension::Sharded(vec!["x".to_string()])];
         let corrupted = corrupt(sharded_dynamic);
         assert!(matches!(
             session.restore_compiled_program(&lowered, corrupted.as_slice()),

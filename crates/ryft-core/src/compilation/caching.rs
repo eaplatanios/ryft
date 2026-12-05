@@ -433,11 +433,6 @@ impl<'o, C: CompilationCacheDomain> InFlightProducer<'o, C> {
         Self { cache, cache_key: Some(cache_key), in_flight: Some(in_flight) }
     }
 
-    /// Returns the cache key owned by this producer.
-    fn cache_key(&self) -> &C::CacheKey {
-        self.cache_key.as_ref().unwrap()
-    }
-
     /// Publishes `program` to the in-memory tier and to every waiter, and returns the shared program.
     fn finish(mut self, program: Arc<C::CompiledProgram>) -> Arc<C::CompiledProgram> {
         let cache_key = self.cache_key.take().unwrap();
@@ -802,12 +797,13 @@ impl<'o, C: CompilationCacheDomain> CompilationCache<'o, C> {
     ///
     /// # Errors
     ///
-    /// Returns the errors of [`CompilationCacheDomain::compilation_key`] and of
+    /// Returns errors from [`CompilationCacheDomain::compilation_key`], from
+    /// [`CompilationCacheDomain::persistent_cache_key`] when a persistent key is needed, and from
     /// [`CompilationCacheDomain::compile_uncached`] when this caller compiles the program. It also returns the error
     /// of [`CompilationCacheDomain::reuse_cached_program`] when the domain rejects a program from the in-memory tier or
     /// from another producer. When the artifact exchange policy requires sharing, it also returns the exchange failures
     /// that prevent this process from obtaining or publishing an artifact, including deserialization errors of
-    /// received artifacts. Persistent tier failures never fail this function.
+    /// received artifacts.
     pub fn compile(&self, domain: &C, program: &C::LoweredProgram) -> Result<Arc<C::CompiledProgram>, C::Error> {
         // Derive the exact key once so every retry after a failed producer refers to the same request.
         let cache_key = domain.compilation_key(program)?;
@@ -907,9 +903,13 @@ impl<'o, C: CompilationCacheDomain> CompilationCache<'o, C> {
                 .as_deref()
                 .zip(self.artifact_exchange_policy.timeout())
                 .filter(|(exchange, _)| exchange.process_count() != 1);
-            let persistent_key = (self.disk_cache.is_some() || configured_exchange.is_some())
-                .then(|| domain.persistent_cache_key(producer.cache_key()))
-                .flatten();
+
+            let persistent_key = if self.disk_cache.is_some() || configured_exchange.is_some() {
+                domain.persistent_cache_key(program)?
+            } else {
+                None
+            };
+
             let persistent = self
                 .disk_cache
                 .as_ref()
@@ -2111,6 +2111,9 @@ mod tests {
         /// Provides persistent keys and serialized programs, which the disk cache and artifact exchange require.
         persistent: bool,
 
+        /// Counts persistent key requests across clones of this fixture.
+        persistent_key_calls: Arc<AtomicUsize>,
+
         /// Makes serialization fail.
         serialization_fails: bool,
 
@@ -2214,8 +2217,9 @@ mod tests {
             }
         }
 
-        fn persistent_cache_key(&self, key: &u8) -> Option<Vec<u8>> {
-            self.persistent.then(|| vec![*key])
+        fn persistent_cache_key(&self, _program: &TestLoweredProgram) -> Result<Option<Vec<u8>>, ProgramError> {
+            self.persistent_key_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(self.persistent.then(|| vec![self.cache_key]))
         }
 
         fn artifact_exchange_leader(&self, _program: &TestLoweredProgram) -> usize {
@@ -2986,16 +2990,16 @@ mod tests {
 
     #[test]
     fn test_compilation_cache_with_artifact_exchange_inactive() {
+        let domain = TestDomain::persistent();
+
         // A disabled policy never consults the exchange, so a follower compiles without waiting for its leader.
         let state = Arc::new(TestExchangeState::default());
         let context = CompilationCache::<TestDomain>::new().with_event_capacity(8).with_artifact_exchange(
             Arc::new(TestExchange::new(1, Arc::clone(&state))),
             CompilationArtifactExchangePolicy::Disabled,
         );
-        assert_eq!(
-            compile_with(&context, &TestDomain::persistent(), 1, move || Ok(TestCompiledProgram(3))).unwrap().0,
-            3,
-        );
+        let program = compile_with(&context, &domain, 1, move || Ok(TestCompiledProgram(3))).unwrap();
+        assert_eq!(program.0, 3);
         assert_eq!(
             event_steps(&context),
             vec![
@@ -3012,10 +3016,8 @@ mod tests {
             Arc::new(TestExchange { process_index: 0, process_count: 1, state: Arc::clone(&state) }),
             CompilationArtifactExchangePolicy::RequireSharing { timeout: Duration::from_secs(1) },
         );
-        assert_eq!(
-            compile_with(&context, &TestDomain::persistent(), 1, move || Ok(TestCompiledProgram(3))).unwrap().0,
-            3,
-        );
+        let program = compile_with(&context, &domain, 1, move || Ok(TestCompiledProgram(3))).unwrap();
+        assert_eq!(program.0, 3);
         assert_eq!(
             event_steps(&context),
             vec![
@@ -3027,6 +3029,7 @@ mod tests {
             ],
         );
         assert!(state.artifacts.lock().unwrap().is_empty());
+        assert_eq!(domain.persistent_key_calls.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -3915,6 +3918,26 @@ mod tests {
                 },
             ],
         );
+    }
+
+    #[test]
+    fn test_compilation_cache_compile_derives_persistent_keys_on_demand() -> Result<(), ProgramError> {
+        let domain = TestDomain::persistent();
+        let program = TestLoweredProgram(vec![ArrayType::scalar(DataType::F32)]);
+
+        let memory_only = CompilationCache::<TestDomain>::new();
+        memory_only.compile(&domain, &program)?;
+        assert_eq!(domain.persistent_key_calls.load(Ordering::Relaxed), 0);
+
+        let directory = tempfile::tempdir().unwrap();
+        let disk_cache = DiskCache::open(directory.path()).unwrap().with_write_thresholds(Duration::ZERO, 0);
+        let cache = CompilationCache::<TestDomain>::new().with_disk_cache(disk_cache);
+        let first = cache.compile(&domain, &program)?;
+        assert_eq!(domain.persistent_key_calls.load(Ordering::Relaxed), 1);
+        let hit = cache.compile(&domain, &program)?;
+        assert!(Arc::ptr_eq(&first, &hit));
+        assert_eq!(domain.persistent_key_calls.load(Ordering::Relaxed), 1);
+        Ok(())
     }
 
     #[test]

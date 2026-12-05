@@ -321,15 +321,19 @@ pub trait CompilationCacheDomain: CompilationDomain {
         Ok(compiled)
     }
 
-    /// Returns canonical bytes identifying the compilation for persistent caching, or [`None`] when this domain does
-    /// not support persistent executable caching. For the same compilation, every process that may share a cache entry
-    /// must produce identical bytes. The key must cover the complete computation, options, compiler and backend
-    /// versions, and target topology. Core hashes these bytes only to obtain safe filenames and does not add any
-    /// missing semantic state.
+    /// Returns canonical bytes identifying `program` for persistent caching, or `Ok(None)` when this domain does not
+    /// support persistent executable caching. The compilation cache calls this hook for a memory miss when a disk cache
+    /// or active artifact exchange can use the key. Every process sharing a cache entry must produce identical bytes
+    /// covering the computation, options, compiler and backend versions, and target topology. Core hashes these bytes
+    /// to obtain safe filenames.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when encoding a supported persistent compilation key fails.
     #[inline]
-    fn persistent_cache_key(&self, key: &Self::CacheKey) -> Option<Vec<u8>> {
-        let _ = key;
-        None
+    fn persistent_cache_key(&self, program: &Self::LoweredProgram) -> Result<Option<Vec<u8>>, Self::Error> {
+        let _ = program;
+        Ok(None)
     }
 
     /// Returns the index of the exchange leader of `program` (i.e., of the process that compiles it and publishes its

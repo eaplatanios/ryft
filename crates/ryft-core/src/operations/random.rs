@@ -3272,6 +3272,34 @@ mod tests {
     }
 
     #[test]
+    fn test_dropout_operation_serialization() {
+        // `DropoutOperation` encodes `rate` by its IEEE 754 `f64` bit pattern, preserving `-0.0`, and roundtrips
+        // signed `broadcast_axes`.
+        let negative_zero = DropoutOperation::new(-0.0, [0, -1]);
+        let encoded = serde_json::to_value(&negative_zero).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "rate": (-0.0f64).to_bits(),
+                "broadcast_axes": [0, -1],
+            }),
+        );
+        let decoded = serde_json::from_value::<DropoutOperation>(encoded).unwrap();
+        assert_eq!(decoded, negative_zero);
+        assert_eq!(decoded.rate().to_bits(), (-0.0f64).to_bits());
+        assert_ne!(decoded, DropoutOperation::new(0.0, [0, -1]));
+
+        assert!(
+            serde_json::from_value::<DropoutOperation>(serde_json::json!({
+                "rate": 0.5f64.to_bits(),
+                "broadcast_axes": [],
+                "extra": true,
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
     fn test_dropout_type_inference() {
         let input_type = ArrayType::new_static(DataType::BF16, [2, 3]);
         let state_type = RandomAlgorithm::Philox.state_type();

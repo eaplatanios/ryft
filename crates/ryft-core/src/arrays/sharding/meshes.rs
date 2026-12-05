@@ -47,17 +47,21 @@ impl Display for MeshAxisType {
 /// Named axis in a [`LogicalMesh`]. Each axis represents one dimension of the device grid with a human-readable name,
 /// a size (i.e., the number of devices along that dimension), and a [`MeshAxisType`] that controls sharding propagation
 /// behavior for that axis.
+///
+/// Note that deserialization enforces the invariants of [`MeshAxis::new`] on each field, namely that the name is not
+/// empty and that the size is positive.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(try_from = "UncheckedMeshAxis")]
+#[serde(deny_unknown_fields)]
 pub struct MeshAxis {
     /// Name of this [`MeshAxis`].
+    #[serde(deserialize_with = "deserialize_mesh_axis_name")]
     name: String,
 
     /// Number of devices along this [`MeshAxis`].
+    #[serde(deserialize_with = "deserialize_mesh_axis_size")]
     size: usize,
 
     /// Type of this [`MeshAxis`], controlling sharding propagation behavior.
-    #[serde(rename = "type")]
     r#type: MeshAxisType,
 }
 
@@ -101,34 +105,6 @@ impl Display for MeshAxis {
     }
 }
 
-/// Unvalidated deserialization helper for [`MeshAxis`] that enforces [`MeshAxis::new`] invariants. A separate shadow
-/// struct is needed because [`MeshAxis::new`] validates `name` and `size` together (reporting `name` when `size` is
-/// zero), which per-field `deserialize_with` hooks cannot observe without exposing `#[serde(remote = "Self")]` inherent
-/// functions on the public type.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UncheckedMeshAxis {
-    /// Name of the mesh axis.
-    #[serde(deserialize_with = "deserialize_bounded_string")]
-    name: String,
-
-    /// Number of devices along the mesh axis.
-    size: usize,
-
-    /// Sharding propagation [`MeshAxisType`] of the mesh axis.
-    #[serde(rename = "type")]
-    r#type: MeshAxisType,
-}
-
-impl TryFrom<UncheckedMeshAxis> for MeshAxis {
-    type Error = ShardingError;
-
-    #[inline]
-    fn try_from(axis: UncheckedMeshAxis) -> Result<Self, Self::Error> {
-        Self::new(axis.name, axis.size, axis.r#type)
-    }
-}
-
 /// Key used to intern [`LogicalMesh`] instances.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct LogicalMeshKey {
@@ -145,11 +121,60 @@ struct LogicalMeshPayload {
     axis_indices: HashMap<String, usize>,
 }
 
-/// Returns all interned [`LogicalMesh`] instances.
+/// Table of interned [`LogicalMesh`] payloads. The table holds weak handles, so it never keeps a mesh alive, and it
+/// removes the entries of dropped meshes whenever it has doubled in size since it last did so. Its size therefore
+/// stays proportional to the number of live meshes, even when a process decodes many distinct meshes from untrusted
+/// documents and drops them again.
+struct LogicalMeshInterner {
+    /// Weak handles to the payloads of the interned meshes, some of which may have been dropped.
+    meshes: HashMap<LogicalMeshKey, Weak<LogicalMeshPayload>>,
+
+    /// Number of entries at which the next [`Self::intern`] call first removes the entries of dropped meshes.
+    sweep_threshold: usize,
+}
+
+impl LogicalMeshInterner {
+    /// Smallest number of entries at which [`Self::intern`] removes the entries of dropped meshes.
+    const MINIMUM_SWEEP_THRESHOLD: usize = 64;
+
+    /// Creates a new empty [`LogicalMeshInterner`].
+    #[inline]
+    fn new() -> Self {
+        Self { meshes: HashMap::new(), sweep_threshold: Self::MINIMUM_SWEEP_THRESHOLD }
+    }
+
+    /// Returns the shared payload of the mesh with the provided `axes`, creating it from `axes` and `axis_indices`
+    /// when no live mesh has the same axes.
+    fn intern(&mut self, axes: Vec<MeshAxis>, axis_indices: HashMap<String, usize>) -> Arc<LogicalMeshPayload> {
+        if self.meshes.len() >= self.sweep_threshold {
+            self.meshes.retain(|_, mesh| mesh.strong_count() > 0);
+            self.sweep_threshold = (2 * self.meshes.len()).max(Self::MINIMUM_SWEEP_THRESHOLD);
+        }
+
+        match self.meshes.entry(LogicalMeshKey { axes }) {
+            Entry::Occupied(mut occupied) => {
+                if let Some(mesh) = occupied.get().upgrade() {
+                    mesh
+                } else {
+                    let mesh = Arc::new(LogicalMeshPayload { axes: occupied.key().axes.clone(), axis_indices });
+                    occupied.insert(Arc::downgrade(&mesh));
+                    mesh
+                }
+            }
+            Entry::Vacant(vacant) => {
+                let mesh = Arc::new(LogicalMeshPayload { axes: vacant.key().axes.clone(), axis_indices });
+                vacant.insert(Arc::downgrade(&mesh));
+                mesh
+            }
+        }
+    }
+}
+
+/// Returns the process-wide [`LogicalMeshInterner`].
 #[inline]
-fn interned_logical_meshes() -> &'static Mutex<HashMap<LogicalMeshKey, Weak<LogicalMeshPayload>>> {
-    static INTERNER: OnceLock<Mutex<HashMap<LogicalMeshKey, Weak<LogicalMeshPayload>>>> = OnceLock::new();
-    INTERNER.get_or_init(|| Mutex::new(HashMap::new()))
+fn interned_logical_meshes() -> &'static Mutex<LogicalMeshInterner> {
+    static INTERNER: OnceLock<Mutex<LogicalMeshInterner>> = OnceLock::new();
+    INTERNER.get_or_init(|| Mutex::new(LogicalMeshInterner::new()))
 }
 
 /// Logical mesh that represent a device topology that is to be used for sharding. A [`LogicalMesh`] captures the mesh
@@ -186,22 +211,7 @@ impl LogicalMesh {
         }
 
         let mut interner = interned_logical_meshes().lock().expect("poisoned logical mesh interner mutex");
-        match interner.entry(LogicalMeshKey { axes }) {
-            Entry::Occupied(mut occupied) => {
-                if let Some(mesh) = occupied.get().upgrade() {
-                    Ok(Self(mesh))
-                } else {
-                    let mesh = Arc::new(LogicalMeshPayload { axes: occupied.key().axes.clone(), axis_indices });
-                    occupied.insert(Arc::downgrade(&mesh));
-                    Ok(Self(mesh))
-                }
-            }
-            Entry::Vacant(vacant) => {
-                let mesh = Arc::new(LogicalMeshPayload { axes: vacant.key().axes.clone(), axis_indices });
-                vacant.insert(Arc::downgrade(&mesh));
-                Ok(Self(mesh))
-            }
-        }
+        Ok(Self(interner.intern(axes, axis_indices)))
     }
 
     /// Returns the canonical [`LogicalMesh`] of a single device, which has one [`MeshAxisType::Auto`] axis
@@ -563,6 +573,24 @@ pub(crate) fn render_mesh_axis_name(name: &str) -> String {
     format!("'{}'", name.chars().flat_map(char::escape_debug).collect::<String>())
 }
 
+/// Deserializes the name of a [`MeshAxis`], which must not be empty and must fit the serialized string limit.
+fn deserialize_mesh_axis_name<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let name = deserialize_bounded_string(deserializer)?;
+    if name.is_empty() {
+        return Err(serde::de::Error::custom(ShardingError::EmptyMeshAxisName));
+    }
+    Ok(name)
+}
+
+/// Deserializes the size of a [`MeshAxis`], which must be positive.
+fn deserialize_mesh_axis_size<'de, D: Deserializer<'de>>(deserializer: D) -> Result<usize, D::Error> {
+    let size = usize::deserialize(deserializer)?;
+    if size == 0 {
+        return Err(serde::de::Error::custom("mesh axes must have size > 0"));
+    }
+    Ok(size)
+}
+
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
@@ -622,8 +650,36 @@ mod tests {
             assert_eq!(encoded, json);
             assert_eq!(serde_json::from_str::<MeshAxis>(&encoded).unwrap(), axis);
         }
-        assert!(serde_json::from_str::<MeshAxis>(r#"{"name":"","size":2,"type":"Auto"}"#).is_err());
-        assert!(serde_json::from_str::<MeshAxis>(r#"{"name":"x","size":0,"type":"Auto"}"#).is_err());
+        assert_eq!(
+            serde_json::from_str::<MeshAxis>(r#"{"name":"","size":2,"type":"Auto"}"#).unwrap_err().to_string(),
+            "mesh axis names must not be empty at line 1 column 10",
+        );
+        assert_eq!(
+            serde_json::from_str::<MeshAxis>(r#"{"name":"x","size":0,"type":"Auto"}"#).unwrap_err().to_string(),
+            "mesh axes must have size > 0 at line 1 column 20",
+        );
+        assert!(serde_json::from_str::<MeshAxis>(r#"{"name":"x","size":2,"type":"Auto","extra":0}"#).is_err());
+    }
+
+    #[test]
+    fn test_logical_mesh_interner_intern() {
+        let axes = |name: String| vec![MeshAxis::new(name, 2, MeshAxisType::Explicit).unwrap()];
+        let indices = |name: String| HashMap::from([(name, 0)]);
+        let mut interner = LogicalMeshInterner::new();
+
+        // A live mesh is shared by every request for the same axes.
+        let live = interner.intern(axes("live".to_owned()), indices("live".to_owned()));
+        assert!(Arc::ptr_eq(&interner.intern(axes("live".to_owned()), indices("live".to_owned())), &live));
+        assert_eq!(interner.meshes.len(), 1);
+
+        // Dropped meshes are removed once the table has doubled, so the table does not grow with the number
+        // of distinct meshes that were ever interned. The live mesh survives every sweep.
+        for index in 0..1000 {
+            drop(interner.intern(axes(format!("axis_{index}")), indices(format!("axis_{index}"))));
+        }
+        assert_eq!(interner.meshes.len(), 56);
+        assert_eq!(interner.sweep_threshold, 64);
+        assert!(Arc::ptr_eq(&interner.intern(axes("live".to_owned()), indices("live".to_owned())), &live));
     }
 
     #[test]
@@ -822,11 +878,13 @@ mod tests {
         let encoded = serde_json::to_string(&mesh).unwrap();
         assert_eq!(encoded, r#"[{"name":"x","size":2,"type":"Explicit"},{"name":"y","size":4,"type":"Manual"}]"#);
         assert_eq!(serde_json::from_str::<LogicalMesh>(&encoded).unwrap(), mesh);
-        assert!(
+        assert_eq!(
             serde_json::from_str::<LogicalMesh>(
                 r#"[{"name":"x","size":2,"type":"Auto"},{"name":"x","size":2,"type":"Auto"}]"#,
             )
-            .is_err()
+            .unwrap_err()
+            .to_string(),
+            "mesh axis name `x` appears more than once",
         );
     }
 

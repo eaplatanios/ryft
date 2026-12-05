@@ -64,16 +64,21 @@ impl ArrayIrValue<Array> {
     ///
     /// Returns [`SerializationError::Type`] if `self` is an [`ArrayIrValue::Reference`], because reference handles
     /// cannot be serialized as program constants.
-    #[inline]
     pub fn encode(&self, encoder: &mut SerializationEncoder) -> Result<SerializedArrayIrValue, SerializationError> {
-        SerializedArrayIrValue::encode(self, encoder)
+        match self {
+            Self::Array(value) => Ok(SerializedArrayIrValue::Array(Box::new(value.encode(encoder)?))),
+            Self::Dimension(value) => Ok(SerializedArrayIrValue::Dimension(value.clone())),
+            Self::Reference(_) => Err(TypeError::invalid("reference constants cannot be serialized").into()),
+        }
     }
 
     /// Reconstructs and validates an [`ArrayIrValue<Array>`] constant from its [`SerializedArrayIrValue`] wire
     /// representation using `decoder`.
-    #[inline]
     pub fn decode(wire: SerializedArrayIrValue, decoder: &SerializationDecoder) -> Result<Self, SerializationError> {
-        wire.decode(decoder)
+        match wire {
+            SerializedArrayIrValue::Array(value) => Ok(Self::Array(Array::decode(*value, decoder)?)),
+            SerializedArrayIrValue::Dimension(value) => Ok(Self::Dimension(value)),
+        }
     }
 }
 
@@ -364,6 +369,20 @@ where
     }
 }
 
+/// Wire representation of a storable [`ArrayIrValue<Array>`] constant. [`ArrayIrValue`] cannot derive [`Serialize`] and
+/// [`Deserialize`] directly because its [`ArrayIrValue::Array`] variant requires [`SerializedArray`]'s shared identity
+/// table and literal byte budget, and its [`ArrayIrValue::Reference`] variant holds process-local runtime state that is
+/// excluded from storable constants.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum SerializedArrayIrValue {
+    /// Array literal.
+    Array(Box<SerializedArray>),
+
+    /// First-class dimension literal.
+    Dimension(DimensionValue),
+}
+
 /// Extension of [`Context`] for contexts over the mixed [`ArrayIrType`] universe.
 ///
 /// The operation family of such a context contains ordinary array operations only through its [`ArrayType`] member
@@ -413,40 +432,6 @@ impl<C: Context<Type = ArrayIrType, Operation: OperationProjection<ArrayType>>> 
     }
 }
 
-/// Wire representation of a storable [`ArrayIrValue<Array>`] constant. [`ArrayIrValue`] cannot derive [`Serialize`] and
-/// [`Deserialize`] directly because its [`ArrayIrValue::Array`] variant requires [`SerializedArray`]'s shared identity
-/// table and literal byte budget, and its [`ArrayIrValue::Reference`] variant holds process-local runtime state that is
-/// excluded from storable constants.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub enum SerializedArrayIrValue {
-    /// Array literal.
-    Array(Box<SerializedArray>),
-
-    /// First-class dimension literal.
-    Dimension(DimensionValue),
-}
-
-impl SerializedArrayIrValue {
-    /// Encodes `value` into a [`SerializedArrayIrValue`] using `encoder`, rejecting [`ArrayIrValue::Reference`]
-    /// constants.
-    pub fn encode(value: &ArrayIrValue<Array>, encoder: &mut SerializationEncoder) -> Result<Self, SerializationError> {
-        match value {
-            ArrayIrValue::Array(value) => Ok(Self::Array(Box::new(value.encode(encoder)?))),
-            ArrayIrValue::Dimension(value) => Ok(Self::Dimension(value.clone())),
-            ArrayIrValue::Reference(_) => Err(TypeError::invalid("reference constants cannot be serialized").into()),
-        }
-    }
-
-    /// Reconstructs and validates an [`ArrayIrValue<Array>`] from this [`SerializedArrayIrValue`] using `decoder`.
-    pub fn decode(self, decoder: &SerializationDecoder) -> Result<ArrayIrValue<Array>, SerializationError> {
-        match self {
-            Self::Array(value) => Ok(ArrayIrValue::Array(Array::decode(*value, decoder)?)),
-            Self::Dimension(value) => Ok(ArrayIrValue::Dimension(value)),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
@@ -462,7 +447,7 @@ mod tests {
     use crate::operations::ConstantOperation;
     use crate::parameters::Placeholder;
     use crate::partial::PartialTracer;
-    use crate::programs::{Atom, Program, ProgramBuilder, Region, RegionArena, RegionId, SerializationMode};
+    use crate::programs::{Atom, Program, ProgramBuilder, Region, RegionArena, RegionId};
     use crate::tests::literal_hash_of;
     use crate::tracing::{Tracer, TracingContext};
 
@@ -758,27 +743,55 @@ mod tests {
     }
 
     #[test]
-    fn test_array_ir_value_serialization() {
+    fn test_array_ir_value_encode() {
         let array_value = ArrayIrValue::Array(Array::scalar(-0.0f32).unwrap());
-        let mut encoder = SerializationEncoder::new(SerializationMode::Transport);
+        let mut encoder = SerializationEncoder::new();
         let array_wire = array_value.encode(&mut encoder).unwrap();
-        let decoded_array = ArrayIrValue::decode(array_wire, &SerializationDecoder::new(vec![])).unwrap();
-        assert!(decoded_array.literal_eq(&array_value));
+        assert_eq!(
+            serde_json::to_string(&array_wire).unwrap(),
+            concat!(
+                r#"{"Array":{"type":{"data_type":"F32","shape":[],"layout":null,"memory":"Device","sharding":null},"#,
+                r#""bytes":"00000080"}}"#,
+            ),
+        );
 
         let dimension_value = ArrayIrValue::<Array>::Dimension(DimensionValue::constant(3).unwrap());
         let dimension_wire = dimension_value.encode(&mut encoder).unwrap();
         assert_eq!(serde_json::to_string(&dimension_wire).unwrap(), r#"{"Dimension":{"extent":3}}"#);
+
+        // Reference constants are rejected in both transport documents and semantic keys with the canonical
+        // `TypeError`.
+        let reference = ArrayIrValue::Reference(ArrayReference::new(Array::scalar(1.0f32).unwrap()));
+        for mut encoder in [SerializationEncoder::new(), SerializationEncoder::for_semantic_key()] {
+            assert_eq!(
+                reference.encode(&mut encoder),
+                Err(SerializationError::Type(TypeError::invalid("reference constants cannot be serialized"))),
+            );
+        }
+    }
+
+    #[test]
+    fn test_array_ir_value_decode() {
+        let array_value = ArrayIrValue::Array(Array::scalar(-0.0f32).unwrap());
+        let array_wire = serde_json::from_str::<SerializedArrayIrValue>(concat!(
+            r#"{"Array":{"type":{"data_type":"F32","shape":[],"layout":null,"memory":"Device","sharding":null},"#,
+            r#""bytes":"00000080"}}"#,
+        ))
+        .unwrap();
+        let decoded_array = ArrayIrValue::decode(array_wire, &SerializationDecoder::new(vec![])).unwrap();
+        assert!(decoded_array.literal_eq(&array_value));
+
+        let dimension_value = ArrayIrValue::<Array>::Dimension(DimensionValue::constant(3).unwrap());
+        let dimension_wire = serde_json::from_str::<SerializedArrayIrValue>(r#"{"Dimension":{"extent":3}}"#).unwrap();
         assert_eq!(ArrayIrValue::decode(dimension_wire, &SerializationDecoder::new(vec![])), Ok(dimension_value));
         if let Some(wide) = MAX_DIMENSION_EXTENT.checked_add(1) {
-            assert!(serde_json::from_str::<DimensionValue>(&format!(r#"{{"extent":{wide}}}"#)).is_err());
-        }
-
-        // Reference constants are rejected in both transport and key modes with the canonical `TypeError`.
-        let reference = ArrayIrValue::Reference(ArrayReference::new(Array::scalar(1.0f32).unwrap()));
-        for mode in [SerializationMode::Transport, SerializationMode::Key] {
+            let json = format!(r#"{{"extent":{wide}}}"#);
             assert_eq!(
-                reference.encode(&mut SerializationEncoder::new(mode)),
-                Err(SerializationError::Type(TypeError::invalid("reference constants cannot be serialized"))),
+                serde_json::from_str::<DimensionValue>(&json).unwrap_err().to_string(),
+                format!(
+                    "dimension extent {wide} exceeds backend maximum {MAX_DIMENSION_EXTENT} at line 1 column {}",
+                    json.len(),
+                ),
             );
         }
     }

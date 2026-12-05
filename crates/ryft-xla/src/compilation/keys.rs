@@ -11,9 +11,7 @@ use ryft_core::{
 
 use crate::compilation::domains::apply_shardings;
 use crate::compilation::options::{CompilationOptions, InputExtentBucketing, PjrtCompilationOptionsExtension};
-use crate::compilation::persistence::{
-    PersistentArraySignature, PersistentCanonicalArraySignature, PersistentInvocation,
-};
+use crate::compilation::persistence::{PersistentArraySignature, PersistentInvocation};
 use crate::compilation::programs::LoweredProgram;
 use crate::compilation::{CompilationError, ProgramBoundarySide};
 use crate::sessions::targets::TargetIdentity;
@@ -368,8 +366,8 @@ impl LoweredProgram {
             signature: PersistentArraySignature::encode(
                 invocation.logical_input_types(),
                 invocation.logical_output_types(),
-            )
-            .into_canonical(),
+                true,
+            )?,
             invocation: PersistentInvocation::encode(invocation, positional_devices)?,
             identity,
         };
@@ -655,7 +653,7 @@ struct PersistentKey<'o> {
     compilation_options: &'o [u8],
 
     /// Logical array types with shared dynamic dimension variables, without the diagnostic names of the variables.
-    signature: PersistentCanonicalArraySignature,
+    signature: PersistentArraySignature,
 
     /// Invocation contract of the executable.
     invocation: PersistentInvocation,
@@ -670,8 +668,8 @@ struct PersistentKey<'o> {
 /// compatibility must therefore be compared through the same canonical form without identities that the compilation
 /// cache key uses.
 pub(super) fn canonical_boundary_types(input_types: &[ArrayType], output_types: &[ArrayType]) -> Vec<u8> {
-    // Serializing the plain persistent data model cannot fail.
-    serde_json::to_vec(&PersistentArraySignature::encode(input_types, output_types).into_canonical()).unwrap()
+    // Neither encoding a canonical signature nor serializing the plain persistent data model can fail.
+    serde_json::to_vec(&PersistentArraySignature::encode(input_types, output_types, true).unwrap()).unwrap()
 }
 
 /// Applies input sharding declarations, automatic layout requests, and optional executable bucketing.
@@ -2101,8 +2099,9 @@ mod tests {
             signature: PersistentArraySignature::encode(
                 invocation.logical_input_types(),
                 invocation.logical_output_types(),
+                true,
             )
-            .into_canonical(),
+            .unwrap(),
             invocation: PersistentInvocation::encode(invocation, positional_devices).unwrap(),
             identity,
         })

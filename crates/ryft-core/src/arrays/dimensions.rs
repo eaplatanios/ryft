@@ -297,7 +297,14 @@ mod tests {
             assert_eq!(serde_json::from_str::<DimensionValue>(&encoded).unwrap(), value);
         }
         if let Some(wide) = MAX_DIMENSION_EXTENT.checked_add(1) {
-            assert!(serde_json::from_str::<DimensionValue>(&format!(r#"{{"extent":{wide}}}"#)).is_err());
+            let json = format!(r#"{{"extent":{wide}}}"#);
+            assert_eq!(
+                serde_json::from_str::<DimensionValue>(&json).unwrap_err().to_string(),
+                format!(
+                    "dimension extent {wide} exceeds backend maximum {MAX_DIMENSION_EXTENT} at line 1 column {}",
+                    json.len(),
+                ),
+            );
         }
         assert!(serde_json::from_str::<DimensionValue>(r#"{"extent":1,"extra":2}"#).is_err());
     }

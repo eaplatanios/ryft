@@ -88,8 +88,10 @@ mod tests {
         let map = HashMap::from([(Memory::Device, 0), (Memory::Host { pinned: true }, 1)]);
         assert_eq!(map[&Memory::Device], 0);
         assert_eq!(map[&Memory::Host { pinned: true }], 1);
+    }
 
-        // `Memory` serializes with explicit tags and rejects unknown fields.
+    #[test]
+    fn test_memory_serialization() {
         for (memory, json) in [
             (Memory::Device, r#""Device""#),
             (Memory::Host { pinned: true }, r#"{"Host":{"pinned":true}}"#),

@@ -552,6 +552,25 @@ mod tests {
     }
 
     #[test]
+    fn test_reshard_operation_serialization() {
+        let target = Sharding::new(mesh(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let operation = ReshardOperation::new(target.clone());
+
+        // `ReshardOperation` serializes transparently as its target `Sharding` and validates `Sharding` invariants on
+        // deserialization.
+        let encoded = serde_json::to_value(&operation).unwrap();
+        assert_eq!(encoded, serde_json::to_value(&target).unwrap());
+        assert_eq!(serde_json::from_value::<ReshardOperation>(encoded.clone()).unwrap(), operation);
+
+        let mut invalid = encoded;
+        invalid["dimensions"] = serde_json::json!([{ "Sharded": ["missing"] }]);
+        assert_eq!(
+            serde_json::from_value::<ReshardOperation>(invalid).unwrap_err().to_string(),
+            "unknown mesh axis name: `missing`",
+        );
+    }
+
+    #[test]
     fn test_reshard_type_inference() {
         let mesh = mesh();
         let target = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();

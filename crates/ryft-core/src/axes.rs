@@ -855,6 +855,17 @@ mod tests {
     }
 
     #[test]
+    fn test_axis_serialization() {
+        for (axis, json) in
+            [(Axis::from(0), "0"), (Axis::from(-2), "-2"), (Axis::from(usize::MAX), &usize::MAX.to_string())]
+        {
+            let encoded = serde_json::to_string(&axis).unwrap();
+            assert_eq!(encoded, json);
+            assert_eq!(serde_json::from_str::<Axis>(&encoded).unwrap(), axis);
+        }
+    }
+
+    #[test]
     fn test_axes() {
         let axes = Axes::from([0, -1, 1]);
         assert_eq!(axes.as_slice(), &[Axis::from(0), Axis::from(-1), Axis::from(1)]);
@@ -863,6 +874,15 @@ mod tests {
         assert_eq!(Axes::from(Axis::from(1)).as_slice(), &[Axis::from(1)]);
         assert_eq!(Axes::from(&axes), axes);
         assert_eq!(Axes::default().normalize(0), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn test_axes_serialization() {
+        for (axes, json) in [(Axes::default(), "[]"), (Axes::from([0, -1, 2]), "[0,-1,2]")] {
+            let encoded = serde_json::to_string(&axes).unwrap();
+            assert_eq!(encoded, json);
+            assert_eq!(serde_json::from_str::<Axes>(&encoded).unwrap(), axes);
+        }
     }
 
     #[test]

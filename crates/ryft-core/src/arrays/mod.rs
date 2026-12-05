@@ -48,8 +48,9 @@ pub use elements::{
 pub use ir::{ArrayIrContext, ArrayIrValue, SerializedArrayIrValue};
 pub use macros::dispatch_on_array_element_type;
 pub use operations::{
-    ArrayIrOperation, ArrayIrOperations, ArrayOperation, ArrayOperations, DimensionOperation, DimensionOperations,
-    SerializedArrayIrOperation, SerializedArrayOperation, SerializedDimensionOperation,
+    ArrayIrOperation, ArrayIrOperationKey, ArrayIrOperations, ArrayOperation, ArrayOperationKey, ArrayOperations,
+    DimensionOperation, DimensionOperationKey, DimensionOperations, SerializedArrayIrOperation,
+    SerializedArrayOperation, SerializedDimensionOperation,
 };
 pub use references::{
     ArrayReference, ArrayReferenceAnalysis, ArrayReferenceDischarge, ArrayReferenceTransform,

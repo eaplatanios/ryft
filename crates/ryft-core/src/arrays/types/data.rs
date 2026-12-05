@@ -2208,4 +2208,20 @@ mod tests {
         assert_eq!(DataType::F64.to_string(), "f64");
         assert_eq!(DataType::C128.to_string(), "c128");
     }
+
+    #[test]
+    fn test_data_type_serialization() {
+        for (data_type, json) in [
+            (DataType::Token, r#""Token""#),
+            (DataType::Boolean, r#""Boolean""#),
+            (DataType::U4, r#""U4""#),
+            (DataType::BF16, r#""BF16""#),
+            (DataType::F32, r#""F32""#),
+            (DataType::C128, r#""C128""#),
+        ] {
+            let encoded = serde_json::to_string(&data_type).unwrap();
+            assert_eq!(encoded, json);
+            assert_eq!(serde_json::from_str::<DataType>(&encoded).unwrap(), data_type);
+        }
+    }
 }

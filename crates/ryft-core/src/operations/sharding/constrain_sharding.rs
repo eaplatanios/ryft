@@ -602,6 +602,25 @@ mod tests {
     }
 
     #[test]
+    fn test_constrain_sharding_operation_serialization() {
+        let constraint = Sharding::new(mesh(), vec![ShardingDimension::sharded(["a"])]).unwrap();
+        let operation = ConstrainShardingOperation::new(constraint.clone());
+
+        // `ConstrainShardingOperation` serializes transparently as its `Sharding` constraint and validates `Sharding`
+        // invariants on deserialization.
+        let encoded = serde_json::to_value(&operation).unwrap();
+        assert_eq!(encoded, serde_json::to_value(&constraint).unwrap());
+        assert_eq!(serde_json::from_value::<ConstrainShardingOperation>(encoded.clone()).unwrap(), operation);
+
+        let mut invalid = encoded;
+        invalid["dimensions"] = serde_json::json!([{ "Sharded": ["missing"] }]);
+        assert_eq!(
+            serde_json::from_value::<ConstrainShardingOperation>(invalid).unwrap_err().to_string(),
+            "unknown mesh axis name: `missing`",
+        );
+    }
+
+    #[test]
     fn test_constrain_sharding_type_inference() {
         let mesh = mesh();
         let constraint = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["a"])]).unwrap();

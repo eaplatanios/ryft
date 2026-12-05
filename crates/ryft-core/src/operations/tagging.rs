@@ -257,7 +257,7 @@ mod tests {
     };
     use crate::operations::SinOperation;
     use crate::parameters::Placeholder;
-    use crate::programs::{EffectClasses, EmptyRegionDriver, ProgramBuilder};
+    use crate::programs::{EffectClasses, EmptyRegionDriver, MAXIMUM_SERIALIZED_STRING_BYTES, ProgramBuilder};
     use crate::tracing::{DomainTracer, Trace, Tracer, TracingContext};
 
     use super::*;
@@ -278,6 +278,24 @@ mod tests {
         assert_eq!(TagOperation::<ArrayIrType>::key_of(&ArrayIrOperation::<Array>::from(tag)), Some("residual"));
         let sin = ArrayOperation::<Array>::from(SinOperation::<ArrayType>::new());
         assert_eq!(TagOperation::<ArrayType>::key_of(&sin), None);
+    }
+
+    #[test]
+    fn test_tag_operation_serialization() {
+        for key in ["", "residual", &"k".repeat(MAXIMUM_SERIALIZED_STRING_BYTES)] {
+            let operation = TagOperation::<ArrayType>::new(key);
+            let encoded = serde_json::to_value(&operation).unwrap();
+            assert_eq!(encoded, serde_json::json!(key));
+            assert_eq!(serde_json::from_value::<TagOperation<ArrayType>>(encoded).unwrap(), operation);
+        }
+
+        let oversized_key = "k".repeat(MAXIMUM_SERIALIZED_STRING_BYTES + 1);
+        assert_eq!(
+            serde_json::from_value::<TagOperation<ArrayType>>(serde_json::json!(oversized_key))
+                .unwrap_err()
+                .to_string(),
+            format!("serialized string exceeds {MAXIMUM_SERIALIZED_STRING_BYTES} bytes"),
+        );
     }
 
     #[test]

@@ -1247,13 +1247,17 @@ mod tests {
         assert_eq!(variable.name(), "programs");
         assert_eq!(variable.bounds(), DimensionBounds::new(2, Some(3)).unwrap());
 
+        // A layout that a document adds to a dynamically shaped atom decodes as part of its type, which type inference
+        // then finds to differ from the output type of the operation that defines the atom.
         let mut document = serde_json::to_value(&dynamic_definition).unwrap();
         document["body"]["regions"][0]["atoms"][2]["Variable"]["Array"]["layout"] =
             serde_json::json!({ "Strided": { "strides": [4] } });
         assert_eq!(
             KernelDefinition::from_source(serde_json::from_value(document).unwrap()).map(|_| ()),
-            Err(KernelSerializationError::Unsupported {
-                feature: "dynamically shaped array with explicit layout".to_owned(),
+            Err(KernelSerializationError::Invalid {
+                message: "operation `broadcast` output 0 has type `f32[program_0]` but the instruction output atom \
+                          has type `f32[program_0][layout=strided{4}]`"
+                    .to_owned(),
             }),
         );
     }

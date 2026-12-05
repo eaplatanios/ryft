@@ -19,8 +19,7 @@ use ryft_core::{Array as CoreArray, ArrayType, DifferentiableType, LogicalMesh, 
 use ryft_mlir::dialects::stable_hlo::{stable_hlo_current_version, stable_hlo_minimum_version};
 
 use crate::compilation::persistence::{
-    PersistentArraySignature, PersistentEnvelope, PersistentEnvelopeError, PersistentLogicalMesh, PersistentSharding,
-    decode_automatic_layouts, persistent_mapping,
+    PersistentArraySignature, PersistentEnvelope, PersistentEnvelopeError, decode_automatic_layouts, persistent_mapping,
 };
 use crate::compilation::programs::OutputDeviceAssignment;
 use crate::compilation::{CompilationError, ProgramBoundarySide};
@@ -213,16 +212,16 @@ struct ExportedFunctionRecord {
     platform_index: bool,
 
     /// Logical mesh over which the shardings are expressed.
-    mesh: PersistentLogicalMesh,
+    mesh: LogicalMesh,
 
     /// Number of devices that the module runs on.
     device_count: u64,
 
     /// Sharding with which the module receives each array input, in executable order.
-    executable_input_shardings: Vec<PersistentSharding>,
+    executable_input_shardings: Vec<Sharding>,
 
     /// Placement of each logical output over all mesh axes.
-    output_shardings: Vec<PersistentSharding>,
+    output_shardings: Vec<Sharding>,
 
     /// Public inputs whose physical layout the compiler chooses, or empty when none is requested.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -273,7 +272,7 @@ impl ExportedFunctionRecord {
             .map(|input| {
                 let size = input.array().storage_bytes().len() as u64;
                 let hidden_input = PersistentHiddenInput {
-                    sharding: PersistentSharding::from(input.sharding()),
+                    sharding: input.sharding().clone(),
                     offset,
                     size,
                     digest: hex::encode(input.digest()),
@@ -288,7 +287,8 @@ impl ExportedFunctionRecord {
             stable_hlo_version: function.stable_hlo_version().to_string(),
             module_size: function.module().len() as u64,
             module_digest: hex::encode(Sha256::digest(function.module())),
-            signature: PersistentArraySignature::encode(function.logical_input_types(), function.output_types()),
+            signature: PersistentArraySignature::encode(function.logical_input_types(), function.output_types(), false)
+                .map_err(rewrap)?,
             input_structure: function.input_structure().clone(),
             output_structure: function.output_structure().clone(),
             hidden_inputs,
@@ -302,14 +302,10 @@ impl ExportedFunctionRecord {
             runtime_requirements: function.runtime_requirements().to_vec(),
             platforms: function.platforms().to_vec(),
             platform_index: boundary_mapping.platform_index_input_index().is_some(),
-            mesh: PersistentLogicalMesh::from(function.mesh()),
+            mesh: function.mesh().clone(),
             device_count: function.device_count() as u64,
-            executable_input_shardings: function
-                .executable_input_shardings()
-                .iter()
-                .map(PersistentSharding::from)
-                .collect(),
-            output_shardings: function.output_shardings().iter().map(PersistentSharding::from).collect(),
+            executable_input_shardings: function.executable_input_shardings().to_vec(),
+            output_shardings: function.output_shardings().to_vec(),
             automatic_input_layouts: function.automatic_input_layouts().to_vec(),
             automatic_output_layouts: function.automatic_output_layouts().to_vec(),
             open_outputs: function.open_outputs().to_vec(),
@@ -448,7 +444,7 @@ impl ExportedFunctionRecord {
 
         // The device count is that of the logical mesh, and a module that Shardy does not partition runs as one
         // replica, which export admits on one device only.
-        let mesh = LogicalMesh::try_from(self.mesh).map_err(rewrap)?;
+        let mesh = self.mesh;
         let device_count = to_usize(self.device_count, "device count")?;
         if device_count != mesh.device_count() {
             return Err(malformed(format!(
@@ -528,13 +524,10 @@ impl ExportedFunctionRecord {
         // Shardings are over the logical mesh, with its axis types, one per array input, one per logical output, and
         // one per hidden input, and the output types record the placements of the outputs without their auto mesh
         // axes.
-        let decode_shardings = |shardings: Vec<PersistentSharding>| {
-            shardings.into_iter().map(Sharding::try_from).collect::<Result<Vec<_>, _>>().map_err(rewrap)
-        };
-        let executable_input_shardings = decode_shardings(self.executable_input_shardings)?;
-        let output_shardings = decode_shardings(self.output_shardings)?;
+        let executable_input_shardings = self.executable_input_shardings;
+        let output_shardings = self.output_shardings;
         let hidden_input_shardings =
-            decode_shardings(self.hidden_inputs.into_iter().map(|hidden_input| hidden_input.sharding).collect())?;
+            self.hidden_inputs.into_iter().map(|hidden_input| hidden_input.sharding).collect::<Vec<_>>();
         if logical_input_types
             .iter()
             .chain(&output_types)
@@ -680,7 +673,7 @@ struct PersistentPayloadSection {
 #[derive(Serialize, Deserialize)]
 struct PersistentHiddenInput {
     /// Sharding over the logical mesh with which loading places the hidden input.
-    sharding: PersistentSharding,
+    sharding: Sharding,
 
     /// Offset of the dense row-major bytes of the hidden input from the start of the payload.
     offset: u64,
@@ -921,7 +914,7 @@ mod tests {
             reason(|record| {
                 record["automatic_input_layouts"] = JsonValue::from(vec![true]);
                 record["signature"]["logical_input_types"][0]["layout"] =
-                    serde_json::json!({ "kind": "tiled", "minor_to_major": [0], "tiles": [] });
+                    serde_json::json!({ "Tiled": { "minor_to_major": [0], "tiles": [] } });
             }),
             "public input 0 requests both an automatic layout and an explicit layout",
         );
@@ -959,7 +952,7 @@ mod tests {
         );
         assert_eq!(
             reason(|record| {
-                record["mesh"]["axes"][0]["size"] = 4.into();
+                record["mesh"][0]["size"] = 4.into();
                 record["device_count"] = 4.into();
                 record["shardy_partitioner"] = false.into();
             }),
@@ -968,7 +961,7 @@ mod tests {
 
         // Shardings name the logical mesh exactly, including the types of its axes.
         assert_eq!(
-            reason(|record| record["output_shardings"][0]["mesh"]["axes"][0]["type"] = 1.into()),
+            reason(|record| record["output_shardings"][0]["mesh"][0]["type"] = "Explicit".into()),
             format!("a sharding is not over the logical mesh `{}`", exported.mesh()),
         );
     }

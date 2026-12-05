@@ -10,10 +10,10 @@ use ryft_macros::Parameter;
 
 use crate::arrays::addressing::ArraySliceAxis;
 use crate::arrays::ir::{ArrayIrContext, ArrayIrValue};
-use crate::arrays::operations::{ArrayIrOperation, ArrayOperation};
+use crate::arrays::operations::{ArrayIrOperation, ArrayOperation, DimensionOperation};
 use crate::arrays::sharding::shardings::Sharding;
 use crate::arrays::types::arrays::ArrayType;
-use crate::arrays::types::dimensions::{Dimension, Shape, StaticShape};
+use crate::arrays::types::dimensions::{Dimension, DimensionType, Shape, StaticShape};
 use crate::arrays::types::ir::ArrayIrType;
 use crate::batching::{BatchAxis, BatchingError};
 use crate::contexts::Context;
@@ -1368,6 +1368,36 @@ impl<A: Value<Type = ArrayType>> ReferenceAccessOperation for ArrayOperation<A> 
         _transforms: Vec<Self::Transform>,
     ) -> Result<Self, ProgramError> {
         Err(ProgramError::MalformedProgram("array-only operations have no reference inputs".to_owned()))
+    }
+}
+
+impl<V: Value<Type = DimensionType>> ReferenceAccessOperation for DimensionOperation<V> {
+    // Dimension operations have no reference inputs and therefore declare no reference access descriptors.
+
+    type Transform = NoReferenceTransform<NoReferent, DimensionType>;
+
+    #[inline]
+    fn base_input_count(&self) -> usize {
+        0
+    }
+
+    #[inline]
+    fn reference_access_descriptor(
+        &self,
+        input_index: usize,
+    ) -> Option<ReferenceAccessDescriptor<'_, Self::Transform>> {
+        let _ = input_index;
+        None
+    }
+
+    #[inline]
+    fn with_reference_access_transforms(
+        &self,
+        input_index: usize,
+        transforms: Vec<Self::Transform>,
+    ) -> Result<Self, ProgramError> {
+        let _ = (input_index, transforms);
+        Err(ProgramError::MalformedProgram("dimension operations have no reference inputs".to_owned()))
     }
 }
 
@@ -3227,6 +3257,40 @@ mod tests {
     }
 
     #[test]
+    fn test_array_reference_transform_index_serialization() -> Result<(), serde_json::Error> {
+        for (index, json) in [
+            (ArrayReferenceTransformIndex::Static(3), r#"{"Static":3}"#),
+            (ArrayReferenceTransformIndex::Dynamic, r#""Dynamic""#),
+        ] {
+            assert_eq!(serde_json::to_string(&index)?, json);
+            assert_eq!(serde_json::from_str::<ArrayReferenceTransformIndex>(json)?, index);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_array_reference_transform_serialization() -> Result<(), serde_json::Error> {
+        for (transform, json) in [
+            (
+                ArrayReferenceTransform::Index { axis: 1, index: ArrayReferenceTransformIndex::Static(3) },
+                r#"{"Index":{"axis":1,"index":{"Static":3}}}"#,
+            ),
+            (
+                ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic },
+                r#"{"Index":{"axis":0,"index":"Dynamic"}}"#,
+            ),
+            (
+                ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(1, 2, 1)] },
+                r#"{"Slice":{"axes":[{"start":1,"size":2,"stride":1}]}}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&transform)?, json);
+            assert_eq!(serde_json::from_str::<ArrayReferenceTransform>(json)?, transform);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_reference_view_index() {
         let allocation = TestValue::Array(Array::matrix(2, 3, vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0]).unwrap())
             .reference_new()
@@ -3826,28 +3890,6 @@ mod tests {
                     %13:{varying_matrix} = dynamic_update_slice %1 %11 %12 %12
                 in (%7, %10, %13)"},
         );
-    }
-
-    #[test]
-    fn test_array_reference_transform_serialization() -> Result<(), serde_json::Error> {
-        for (transform, json) in [
-            (
-                ArrayReferenceTransform::Index { axis: 1, index: ArrayReferenceTransformIndex::Static(3) },
-                r#"{"Index":{"axis":1,"index":{"Static":3}}}"#,
-            ),
-            (
-                ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic },
-                r#"{"Index":{"axis":0,"index":"Dynamic"}}"#,
-            ),
-            (
-                ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(1, 2, 1)] },
-                r#"{"Slice":{"axes":[{"start":1,"size":2,"stride":1}]}}"#,
-            ),
-        ] {
-            assert_eq!(serde_json::to_string(&transform)?, json);
-            assert_eq!(serde_json::from_str::<ArrayReferenceTransform>(json)?, transform);
-        }
-        Ok(())
     }
 
     #[test]

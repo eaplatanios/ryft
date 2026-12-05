@@ -8,8 +8,8 @@ use ryft_macros::Parameter;
 use crate::arrays::sharding::ShardingError;
 use crate::arrays::sharding::meshes::{LogicalMesh, MeshAxisType, render_mesh_axis_name};
 use crate::parameters::Parameter;
+use crate::programs::deserialize_bounded_records;
 use crate::programs::serialization::deserialize_bounded_strings;
-use crate::programs::{SerializationDecoder, SerializationEncoder, SerializationError, deserialize_bounded_records};
 
 /// Describes how a single dimension of an array/tensor is distributed across [`LogicalMesh`] axes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -917,32 +917,19 @@ impl Sharding {
         Ok(())
     }
 
-    /// Validates cumulative transport string and record budgets for this [`Sharding`] using `encoder`.
-    pub(crate) fn validate_encoded(&self, encoder: &mut SerializationEncoder) -> Result<(), SerializationError> {
-        for axis in self.mesh.axes() {
-            encoder.validate_string(axis.name())?;
-        }
-        encoder.validate_records(self.record_count())
-    }
-
-    /// Validates cumulative decoded record budgets for this [`Sharding`] using `decoder`.
-    #[inline]
-    pub(crate) fn validate_decoded(&self, decoder: &SerializationDecoder) -> Result<(), SerializationError> {
-        decoder.validate_records(self.record_count())
-    }
-
-    /// Returns the total number of sequence records nested inside this [`Sharding`].
-    fn record_count(&self) -> usize {
+    /// Returns the number of sequence records nested inside this [`Sharding`] in its serialized form.
+    pub(crate) fn record_count(&self) -> usize {
+        let sharded_axis_records = self
+            .dimensions
+            .iter()
+            .map(|dimension| match dimension {
+                ShardingDimension::Sharded(axes) => axes.len(),
+                ShardingDimension::Replicated | ShardingDimension::Unconstrained => 0,
+            })
+            .sum::<usize>();
         self.mesh.axes().len()
             + self.dimensions.len()
-            + self
-                .dimensions
-                .iter()
-                .map(|dimension| match dimension {
-                    ShardingDimension::Sharded(axes) => axes.len(),
-                    ShardingDimension::Replicated | ShardingDimension::Unconstrained => 0,
-                })
-                .sum::<usize>()
+            + sharded_axis_records
             + self.unreduced_axes.len()
             + self.reduced_axes.len()
             + self.varying_manual_axes.len()
@@ -993,6 +980,19 @@ impl Display for Sharding {
     }
 }
 
+impl TryFrom<UncheckedSharding> for Sharding {
+    type Error = ShardingError;
+
+    #[inline]
+    fn try_from(sharding: UncheckedSharding) -> Result<Self, Self::Error> {
+        Self::new(sharding.mesh, sharding.dimensions)?
+            .with_unreduced_axes(sharding.unreduced_axes)?
+            .with_unreduced_kind(sharding.unreduced_kind)?
+            .with_reduced_axes(sharding.reduced_axes)?
+            .with_varying_manual_axes(sharding.varying_manual_axes)
+    }
+}
+
 /// Unvalidated deserialization helper for [`Sharding`] that enforces [`Sharding::new`] and reduction-axis invariants.
 /// A separate shadow struct is needed because [`Sharding`] validates axis membership, axis types, and mutual
 /// disjointness across `mesh`, `dimensions`, and all three axis sets together while converting bounded `Vec<String>`
@@ -1021,19 +1021,6 @@ struct UncheckedSharding {
     /// Manual mesh axes along which values vary across devices.
     #[serde(deserialize_with = "deserialize_bounded_strings")]
     varying_manual_axes: Vec<String>,
-}
-
-impl TryFrom<UncheckedSharding> for Sharding {
-    type Error = ShardingError;
-
-    #[inline]
-    fn try_from(sharding: UncheckedSharding) -> Result<Self, Self::Error> {
-        Self::new(sharding.mesh, sharding.dimensions)?
-            .with_unreduced_axes(sharding.unreduced_axes)?
-            .with_unreduced_kind(sharding.unreduced_kind)?
-            .with_reduced_axes(sharding.reduced_axes)?
-            .with_varying_manual_axes(sharding.varying_manual_axes)
-    }
 }
 
 /// Kind of reduction state that a [`Sharding`] records along a mesh axis. Besides placing dimensions, a sharding
@@ -1146,6 +1133,19 @@ mod tests {
         assert!(!ShardingDimension::Replicated.has_explicit_axis(&mesh));
         assert!(!ShardingDimension::Unconstrained.has_explicit_axis(&mesh));
         assert!(!ShardingDimension::sharded(["unknown"]).has_explicit_axis(&mesh));
+    }
+
+    #[test]
+    fn test_sharding_dimension_serialization() {
+        for (dimension, json) in [
+            (ShardingDimension::Replicated, r#""Replicated""#),
+            (ShardingDimension::sharded(["x", "y"]), r#"{"Sharded":["x","y"]}"#),
+            (ShardingDimension::Unconstrained, r#""Unconstrained""#),
+        ] {
+            let encoded = serde_json::to_string(&dimension).unwrap();
+            assert_eq!(encoded, json);
+            assert_eq!(serde_json::from_str::<ShardingDimension>(&encoded).unwrap(), dimension);
+        }
     }
 
     #[test]
@@ -1994,6 +1994,115 @@ mod tests {
     }
 
     #[test]
+    fn test_sharding_serialization() {
+        let mesh = LogicalMesh::new(vec![
+            MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap(),
+            MeshAxis::new("y", 2, MeshAxisType::Explicit).unwrap(),
+            MeshAxis::new("m", 2, MeshAxisType::Manual).unwrap(),
+        ])
+        .unwrap();
+        let replicated = Sharding::replicated(mesh.clone(), 1);
+        let complex = Sharding::new(mesh, vec![ShardingDimension::sharded(["x"]), ShardingDimension::Unconstrained])
+            .unwrap()
+            .with_unreduced_axes(["y"])
+            .unwrap()
+            .with_unreduced_kind(UnreducedKind::Max)
+            .unwrap()
+            .with_varying_manual_axes(["m"])
+            .unwrap();
+
+        // A runtime placement may name auto mesh axes, which keep their type.
+        let placement = Sharding::new(
+            LogicalMesh::new(vec![
+                MeshAxis::new("a", 2, MeshAxisType::Auto).unwrap(),
+                MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap(),
+            ])
+            .unwrap(),
+            vec![ShardingDimension::sharded(["a"]), ShardingDimension::sharded(["x"])],
+        )
+        .unwrap();
+        for (sharding, json) in [
+            (
+                replicated,
+                concat!(
+                    r#"{"mesh":[{"name":"x","size":2,"type":"Explicit"},{"name":"y","size":2,"type":"Explicit"},"#,
+                    r#"{"name":"m","size":2,"type":"Manual"}],"dimensions":["Replicated"],"unreduced_axes":[],"#,
+                    r#""unreduced_kind":"Sum","reduced_axes":[],"varying_manual_axes":[]}"#,
+                ),
+            ),
+            (
+                complex,
+                concat!(
+                    r#"{"mesh":[{"name":"x","size":2,"type":"Explicit"},{"name":"y","size":2,"type":"Explicit"},"#,
+                    r#"{"name":"m","size":2,"type":"Manual"}],"dimensions":[{"Sharded":["x"]},"Unconstrained"],"#,
+                    r#""unreduced_axes":["y"],"unreduced_kind":"Max","reduced_axes":[],"varying_manual_axes":["m"]}"#,
+                ),
+            ),
+            (
+                placement,
+                concat!(
+                    r#"{"mesh":[{"name":"a","size":2,"type":"Auto"},{"name":"x","size":2,"type":"Explicit"}],"#,
+                    r#""dimensions":[{"Sharded":["a"]},{"Sharded":["x"]}],"unreduced_axes":[],"#,
+                    r#""unreduced_kind":"Sum","reduced_axes":[],"varying_manual_axes":[]}"#,
+                ),
+            ),
+        ] {
+            let encoded = serde_json::to_string(&sharding).unwrap();
+            assert_eq!(encoded, json);
+            assert_eq!(serde_json::from_str::<Sharding>(&encoded).unwrap(), sharding);
+        }
+
+        // Deserialization enforces the invariants of the checked constructors and reports their messages.
+        let mesh = r#"[{"name":"x","size":2,"type":"Explicit"},{"name":"m","size":2,"type":"Manual"}]"#;
+        for (dimensions, unreduced_axes, unreduced_kind, reduced_axes, varying_manual_axes, message) in [
+            (r#"[{"Sharded":[]}]"#, "[]", "Sum", "[]", "[]", "sharding dimension #0 has no axes"),
+            (r#"[{"Sharded":["z"]}]"#, "[]", "Sum", "[]", "[]", "unknown mesh axis name: `z`"),
+            (
+                r#"[{"Sharded":["x"]},{"Sharded":["x"]}]"#,
+                "[]",
+                "Sum",
+                "[]",
+                "[]",
+                "mesh axis name `x` appears more than once",
+            ),
+            (
+                r#"["Replicated"]"#,
+                "[]",
+                "Max",
+                "[]",
+                "[]",
+                "unreduced kind `max` requires at least one unreduced mesh axis",
+            ),
+            (r#"["Replicated"]"#, "[]", "Sum", "[]", r#"["x"]"#, "mesh axis `x` must have type `manual`"),
+            (
+                r#"["Replicated"]"#,
+                r#"["m"]"#,
+                "Sum",
+                "[]",
+                r#"["m"]"#,
+                "manual axis `m` cannot be both varying and unreduced",
+            ),
+            (
+                r#"["Replicated"]"#,
+                "[]",
+                "Sum",
+                r#"["m"]"#,
+                r#"["m"]"#,
+                "manual axis `m` cannot be both varying and reduced",
+            ),
+        ] {
+            let json = format!(
+                concat!(
+                    r#"{{"mesh":{},"dimensions":{},"unreduced_axes":{},"unreduced_kind":"{}","#,
+                    r#""reduced_axes":{},"varying_manual_axes":{}}}"#,
+                ),
+                mesh, dimensions, unreduced_axes, unreduced_kind, reduced_axes, varying_manual_axes,
+            );
+            assert_eq!(serde_json::from_str::<Sharding>(&json).unwrap_err().to_string(), message);
+        }
+    }
+
+    #[test]
     fn test_sharding_unreduced_kind() {
         let mesh = LogicalMesh::new(vec![
             MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap(),
@@ -2068,5 +2177,16 @@ mod tests {
         );
         assert_eq!(UnreducedKind::Sum.to_string(), "sum");
         assert_eq!(UnreducedKind::Min.to_string(), "min");
+    }
+
+    #[test]
+    fn test_unreduced_kind_serialization() {
+        for (kind, json) in
+            [(UnreducedKind::Sum, r#""Sum""#), (UnreducedKind::Max, r#""Max""#), (UnreducedKind::Min, r#""Min""#)]
+        {
+            let encoded = serde_json::to_string(&kind).unwrap();
+            assert_eq!(encoded, json);
+            assert_eq!(serde_json::from_str::<UnreducedKind>(&encoded).unwrap(), kind);
+        }
     }
 }

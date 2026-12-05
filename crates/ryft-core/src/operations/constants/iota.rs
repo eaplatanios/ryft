@@ -1,8 +1,10 @@
 use std::fmt::Display;
 
+use serde::{Deserialize, Serialize};
+
 use crate::arrays::{
     Array, ArrayBatch, ArrayBatchingPolicy, ArrayElement, ArrayIrBatchingPolicy, ArrayIrOperation, ArrayIrType,
-    ArrayOperation, ArrayType, Dimension, dispatch_on_array_element_type,
+    ArrayOperation, ArrayType, Dimension, SerializedArrayType, dispatch_on_array_element_type,
 };
 use crate::batching::{BatchAxis, BatchingContext, BatchingTracer};
 use crate::contexts::{Context, ContextProjection, Domain, EagerContext, ProjectedContext, StagingContext};
@@ -19,8 +21,8 @@ use crate::operations::constants::{
 };
 use crate::partial::{PartialEvaluationContext, PartialTracer, PartiallyEvaluatableOperation};
 use crate::programs::{
-    Operation, OperationFormatter, OperationProjection, ProgramError, RegionInterface, Type, TypeError,
-    TypeIdentityRenaming, Typed, Value, ValueProjection,
+    Operation, OperationFormatter, OperationProjection, ProgramError, RegionInterface, SerializationDecoder,
+    SerializationEncoder, SerializationError, Type, TypeError, TypeIdentityRenaming, Typed, Value, ValueProjection,
 };
 use crate::tracing::Tracer;
 
@@ -76,6 +78,25 @@ impl IotaOperation<ArrayType> {
             )));
         }
         Ok(Self { r#type, dimension })
+    }
+
+    /// Encodes this [`IotaOperation`] into its [`SerializedIotaOperation`] wire representation using `encoder`.
+    #[inline]
+    pub(crate) fn encode(
+        &self,
+        encoder: &mut SerializationEncoder,
+    ) -> Result<SerializedIotaOperation, SerializationError> {
+        Ok(SerializedIotaOperation { r#type: self.r#type.encode(encoder)?, dimension: self.dimension })
+    }
+
+    /// Reconstructs and validates an [`IotaOperation`] from its [`SerializedIotaOperation`] wire representation using
+    /// `decoder`.
+    #[inline]
+    pub(crate) fn decode(
+        wire: SerializedIotaOperation,
+        decoder: &SerializationDecoder,
+    ) -> Result<Self, SerializationError> {
+        Ok(Self::new(ArrayType::decode(wire.r#type, decoder)?, wire.dimension)?)
     }
 }
 
@@ -171,6 +192,20 @@ impl<A: Value<Type = ArrayType>> From<IotaOperation<ArrayType>> for ArrayIrOpera
             Self::Array(ArrayOperation::Iota(operation))
         }
     }
+}
+
+/// Wire representation of an [`IotaOperation<ArrayType>`]. [`IotaOperation`] uses [`SerializedIotaOperation`]
+/// instead of deriving [`Serialize`] and [`Deserialize`] directly because its [`ArrayType`] may contain symbolic
+/// [`DimensionVariable`](crate::DimensionVariable)s that resolve through the shared [`SerializationEncoder`] and
+/// [`SerializationDecoder`] identity table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SerializedIotaOperation {
+    /// Serialized output [`ArrayType`] produced by the operation.
+    r#type: SerializedArrayType,
+
+    /// Zero-based dimension of `type` along which the produced coordinates increase from `0`.
+    dimension: usize,
 }
 
 /// Represents the ability to synthesize a value for a given [`Type`] whose elements increase from `0` along a chosen
@@ -388,7 +423,7 @@ mod tests {
     use crate::macros::{check_operation_partial_evaluation, check_operation_type_inference};
     use crate::parameters::Placeholder;
     use crate::partial::PartialValue;
-    use crate::programs::{EmptyRegionDriver, MaybeZero, Operation, ProgramBuilder};
+    use crate::programs::{EmptyRegionDriver, MaybeZero, Operation, ProgramBuilder, SerializedDimensionVariable};
     use crate::tracing::TracingContext;
 
     use super::*;
@@ -426,6 +461,124 @@ mod tests {
                 in (%0)
             "}
             .trim_end(),
+        );
+    }
+
+    #[test]
+    fn test_iota_operation_encode() {
+        let static_operation = IotaOperation::new(ArrayType::new_static(DataType::F64, [2, 3]), 1).unwrap();
+        let wire = static_operation.encode(&mut SerializationEncoder::new()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&wire).unwrap(),
+            serde_json::json!({
+                "type": {
+                    "data_type": "F64",
+                    "shape": [{ "Static": 2 }, { "Static": 3 }],
+                    "layout": null,
+                    "memory": "Device",
+                    "sharding": null,
+                },
+                "dimension": 1,
+            }),
+        );
+
+        // Dynamic extents encode as identity table indices, so the encoder registers the variable they reference.
+        let extent = DimensionVariable::new("extent", DimensionBounds::positive(Some(8)).unwrap());
+        let dynamic_operation = IotaOperation::new(
+            ArrayType::new(DataType::I32, Shape::new(vec![Dimension::Dynamic(extent), Dimension::Static(4)])),
+            0,
+        )
+        .unwrap();
+        let mut encoder = SerializationEncoder::new();
+        let dynamic_wire = dynamic_operation.encode(&mut encoder).unwrap();
+        assert_eq!(
+            serde_json::to_value(&dynamic_wire).unwrap(),
+            serde_json::json!({
+                "type": {
+                    "data_type": "I32",
+                    "shape": [{ "Dynamic": 0 }, { "Static": 4 }],
+                    "layout": null,
+                    "memory": "Device",
+                    "sharding": null,
+                },
+                "dimension": 0,
+            }),
+        );
+        assert_eq!(encoder.into_variables(), vec![SerializedDimensionVariable::new("extent", 1, Some(8))]);
+    }
+
+    #[test]
+    fn test_iota_operation_decode() {
+        let static_json = serde_json::json!({
+            "type": {
+                "data_type": "F64",
+                "shape": [{ "Static": 2 }, { "Static": 3 }],
+                "layout": null,
+                "memory": "Device",
+                "sharding": null,
+            },
+            "dimension": 1,
+        });
+        assert_eq!(
+            IotaOperation::decode(
+                serde_json::from_value::<SerializedIotaOperation>(static_json.clone()).unwrap(),
+                &SerializationDecoder::new(Vec::new()),
+            ),
+            Ok(IotaOperation::new(ArrayType::new_static(DataType::F64, [2, 3]), 1).unwrap()),
+        );
+
+        // Dynamic extents resolve through the decoder's identity table.
+        let extent = DimensionVariable::new("extent", DimensionBounds::positive(Some(8)).unwrap());
+        let dynamic_wire = serde_json::from_value::<SerializedIotaOperation>(serde_json::json!({
+            "type": {
+                "data_type": "I32",
+                "shape": [{ "Dynamic": 0 }, { "Static": 4 }],
+                "layout": null,
+                "memory": "Device",
+                "sharding": null,
+            },
+            "dimension": 0,
+        }))
+        .unwrap();
+        assert_eq!(
+            IotaOperation::decode(dynamic_wire, &SerializationDecoder::new(vec![extent.clone()])),
+            Ok(IotaOperation::new(
+                ArrayType::new(DataType::I32, Shape::new(vec![Dimension::Dynamic(extent), Dimension::Static(4)])),
+                0,
+            )
+            .unwrap()),
+        );
+
+        // Out-of-bounds dimensions, non-numeric element types, and unknown fields are rejected when decoding.
+        let mut out_of_bounds = static_json;
+        out_of_bounds["dimension"] = serde_json::json!(2);
+        assert_eq!(
+            IotaOperation::decode(
+                serde_json::from_value::<SerializedIotaOperation>(out_of_bounds).unwrap(),
+                &SerializationDecoder::new(Vec::new()),
+            ),
+            Err(SerializationError::Type(TypeError::invalid("`iota` dimension 2 is out of bounds for rank 2"))),
+        );
+        let boolean_wire = SerializedIotaOperation {
+            r#type: ArrayType::new_static(DataType::Boolean, [2]).encode(&mut SerializationEncoder::new()).unwrap(),
+            dimension: 0,
+        };
+        assert_eq!(
+            IotaOperation::decode(boolean_wire, &SerializationDecoder::new(Vec::new())),
+            Err(SerializationError::Type(TypeError::invalid("`iota` requires a numeric element type but has bool"))),
+        );
+        assert!(
+            serde_json::from_value::<SerializedIotaOperation>(serde_json::json!({
+                "type": serde_json::to_value(
+                    ArrayType::new_static(DataType::I32, [2])
+                        .encode(&mut SerializationEncoder::new())
+                        .unwrap(),
+                )
+                .unwrap(),
+                "dimension": 0,
+                "extra": true,
+            }))
+            .is_err()
         );
     }
 

@@ -344,6 +344,48 @@ mod tests {
     }
 
     #[test]
+    fn test_iota_like_operation_serialization() {
+        for (operation, expected) in [
+            (iota_like(0, DataType::I32), serde_json::json!({ "dimension": 0, "data_type": "I32" })),
+            (iota_like(2, DataType::F64), serde_json::json!({ "dimension": 2, "data_type": "F64" })),
+            (iota_like(1, DataType::C64), serde_json::json!({ "dimension": 1, "data_type": "C64" })),
+        ] {
+            let encoded = serde_json::to_value(operation).unwrap();
+            assert_eq!(encoded, expected);
+            assert_eq!(serde_json::from_value::<IotaLikeOperation<ArrayType>>(encoded).unwrap(), operation);
+        }
+
+        // Non-numeric element types are rejected during deserialization with the constructor's message, and unknown
+        // fields are rejected by serde.
+        assert_eq!(
+            serde_json::from_value::<IotaLikeOperation<ArrayType>>(serde_json::json!({
+                "dimension": 0,
+                "data_type": "Token",
+            }))
+            .unwrap_err()
+            .to_string(),
+            format!("`{IOTA_LIKE_OPERATION_NAME}` requires a numeric element type but has token"),
+        );
+        assert_eq!(
+            serde_json::from_value::<IotaLikeOperation<ArrayType>>(serde_json::json!({
+                "dimension": 0,
+                "data_type": "Boolean",
+            }))
+            .unwrap_err()
+            .to_string(),
+            format!("`{IOTA_LIKE_OPERATION_NAME}` requires a numeric element type but has bool"),
+        );
+        assert!(
+            serde_json::from_value::<IotaLikeOperation<ArrayType>>(serde_json::json!({
+                "dimension": 0,
+                "data_type": "I32",
+                "extra": true,
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
     fn test_iota_like_type_inference() {
         // The output has the exemplar's shape, including its dynamic dimensions, at the requested data type.
         let size = DimensionVariable::new("size", DimensionBounds::non_negative(Some(8)).unwrap());

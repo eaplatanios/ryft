@@ -613,6 +613,18 @@ mod tests {
     }
 
     #[test]
+    fn test_rounding_method_serialization() {
+        for (method, tag) in
+            [(RoundingMethod::ToNearestEven, "ToNearestEven"), (RoundingMethod::AwayFromZero, "AwayFromZero")]
+        {
+            let encoded = serde_json::to_value(method).unwrap();
+            assert_eq!(encoded, serde_json::json!(tag));
+            assert_eq!(serde_json::from_value::<RoundingMethod>(encoded).unwrap(), method);
+        }
+        assert!(serde_json::from_str::<RoundingMethod>(r#""Unknown""#).is_err());
+    }
+
+    #[test]
     fn test_round() -> Result<(), ProgramError> {
         let input_type = ArrayType::scalar(DataType::F64);
         let default = RoundOperation::<ArrayType>::provide((), &[&input_type])?;

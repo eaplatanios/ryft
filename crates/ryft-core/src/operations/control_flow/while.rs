@@ -516,7 +516,7 @@ pub const WHILE_OPERATION_NAME: &str = "while";
 #[serde(deny_unknown_fields, bound = "")]
 pub struct WhileOperation<T: Type> {
     /// Optional bound for the number of iterations of the loop.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_iteration_bound")]
+    #[serde(deserialize_with = "deserialize_iteration_bound")]
     iteration_bound: Option<usize>,
 
     /// [`PhantomData`] marker tying this [`Operation`] to the [`Type`] universe in which it is valid.
@@ -4710,6 +4710,69 @@ mod tests {
         // The iteration bound reads back as configured, and a loop without one reports `None`.
         assert_eq!(WhileOperation::<ArrayType>::new().iteration_bound(), None);
         assert_eq!(WhileOperation::<ArrayType>::new().with_iteration_bound(5).unwrap().iteration_bound(), Some(5));
+    }
+
+    #[test]
+    fn test_while_operation_serialization() {
+        // Unbounded loops encode a null `iteration_bound`, which is required on decode, and bounded loops preserve
+        // valid bounds across type families.
+        let unbounded_array = WhileOperation::<ArrayType>::new();
+        assert_eq!(serde_json::to_value(unbounded_array).unwrap(), serde_json::json!({ "iteration_bound": null }));
+        assert!(serde_json::from_value::<WhileOperation<ArrayType>>(serde_json::json!({})).is_err());
+        assert_eq!(
+            serde_json::from_value::<WhileOperation<ArrayType>>(serde_json::json!({ "iteration_bound": null }))
+                .unwrap(),
+            unbounded_array,
+        );
+
+        let unbounded_ir = WhileOperation::<ArrayIrType>::new();
+        assert_eq!(serde_json::to_value(unbounded_ir).unwrap(), serde_json::json!({ "iteration_bound": null }));
+        assert_eq!(
+            serde_json::from_value::<WhileOperation<ArrayIrType>>(serde_json::json!({ "iteration_bound": null }))
+                .unwrap(),
+            unbounded_ir,
+        );
+
+        for bound in [1, 5, MAX_DIMENSION_EXTENT] {
+            let bounded = WhileOperation::<ArrayType>::new().with_iteration_bound(bound).unwrap();
+            let encoded = serde_json::to_value(bounded).unwrap();
+            assert_eq!(encoded, serde_json::json!({ "iteration_bound": bound }));
+            assert_eq!(serde_json::from_value::<WhileOperation<ArrayType>>(encoded).unwrap(), bounded);
+
+            let bounded_ir = WhileOperation::<ArrayIrType>::new().with_iteration_bound(bound).unwrap();
+            let encoded_ir = serde_json::to_value(bounded_ir).unwrap();
+            assert_eq!(encoded_ir, serde_json::json!({ "iteration_bound": bound }));
+            assert_eq!(serde_json::from_value::<WhileOperation<ArrayIrType>>(encoded_ir).unwrap(), bounded_ir);
+        }
+
+        // Zero and out-of-range bounds are rejected during deserialization with the messages of
+        // `with_iteration_bound`, and unknown fields are rejected by serde.
+        assert_eq!(
+            serde_json::from_value::<WhileOperation<ArrayType>>(serde_json::json!({ "iteration_bound": 0 }))
+                .unwrap_err()
+                .to_string(),
+            format!("`{WHILE_OPERATION_NAME}` iteration bound must be at least 1"),
+        );
+
+        if let Some(bound) = MAX_DIMENSION_EXTENT.checked_add(1) {
+            assert_eq!(
+                serde_json::from_value::<WhileOperation<ArrayType>>(serde_json::json!({ "iteration_bound": bound }))
+                    .unwrap_err()
+                    .to_string(),
+                format!(
+                    "`{WHILE_OPERATION_NAME}` iteration bound {bound} exceeds the maximum supported extent \
+                     {MAX_DIMENSION_EXTENT}",
+                ),
+            );
+        }
+
+        assert!(
+            serde_json::from_value::<WhileOperation<ArrayType>>(serde_json::json!({
+                "iteration_bound": 2,
+                "extra": true,
+            }))
+            .is_err()
+        );
     }
 
     #[test]

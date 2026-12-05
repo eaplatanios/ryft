@@ -1,9 +1,10 @@
 use std::fmt::Display;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 
-use crate::programs::{SerializationDecoder, SerializationEncoder, SerializationError, deserialize_bounded_records};
+use crate::programs::serialization::BoundedCollection;
+use crate::programs::{MAXIMUM_SERIALIZED_LAYOUT_TILES, deserialize_bounded_records};
 
 /// Represents [`Layout`]-related errors.
 #[derive(Error, Clone, Debug, PartialEq, Eq, Hash)]
@@ -116,7 +117,7 @@ pub struct TiledLayout {
 
     /// Sequence of [`Tile`]s that are used in this [`TiledLayout`]. The tiles are nested, with the outermost tiling
     /// appearing first and the innermost tiling appearing last.
-    #[serde(deserialize_with = "deserialize_bounded_records")]
+    #[serde(deserialize_with = "deserialize_bounded_tiles")]
     tiles: Vec<Tile>,
 }
 
@@ -233,19 +234,7 @@ pub enum Layout {
 }
 
 impl Layout {
-    /// Validates cumulative transport record budgets for this [`Layout`] using `encoder`.
-    #[inline]
-    pub(crate) fn validate_encoded(&self, encoder: &mut SerializationEncoder) -> Result<(), SerializationError> {
-        encoder.validate_records(self.record_count())
-    }
-
-    /// Validates cumulative decoded record budgets for this [`Layout`] using `decoder`.
-    #[inline]
-    pub(crate) fn validate_decoded(&self, decoder: &SerializationDecoder) -> Result<(), SerializationError> {
-        decoder.validate_records(self.record_count())
-    }
-
-    /// Returns the number of sequence records nested inside this [`Layout`].
+    /// Returns the number of sequence records nested inside this [`Layout`] in its serialized form.
     pub(crate) fn record_count(&self) -> usize {
         match self {
             Self::Tiled(layout) => {
@@ -279,9 +268,17 @@ impl From<StridedLayout> for Layout {
     }
 }
 
+/// Deserializes the nested [`Tile`]s of a [`TiledLayout`], accepting at most [`MAXIMUM_SERIALIZED_LAYOUT_TILES`]
+/// of them.
+fn deserialize_bounded_tiles<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Tile>, D::Error> {
+    Ok(BoundedCollection::<Tile, MAXIMUM_SERIALIZED_LAYOUT_TILES>::deserialize(deserializer)?.0)
+}
+
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
+
+    use crate::programs::MAXIMUM_SERIALIZED_LAYOUT_TILES;
 
     use super::{Layout, StridedLayout, Tile, TileDimension, TiledLayout};
 
@@ -299,6 +296,17 @@ mod tests {
     }
 
     #[test]
+    fn test_tile_dimension_serialization() -> Result<(), serde_json::Error> {
+        for (dimension, json) in
+            [(TileDimension::Sized(16), r#"{"Sized":16}"#), (TileDimension::Combined, r#""Combined""#)]
+        {
+            assert_eq!(serde_json::to_string(&dimension)?, json);
+            assert_eq!(serde_json::from_str::<TileDimension>(json)?, dimension);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_tile() {
         let tile = Tile::new(vec![
             TileDimension::Sized(16),
@@ -307,6 +315,21 @@ mod tests {
             TileDimension::Sized(2),
         ]);
         assert_eq!(format!("{tile}"), "(16,*,4,2)");
+    }
+
+    #[test]
+    fn test_tile_serialization() -> Result<(), serde_json::Error> {
+        for (tile, json) in [
+            (
+                Tile::new(vec![TileDimension::Sized(8), TileDimension::Combined]),
+                r#"{"dimensions":[{"Sized":8},"Combined"]}"#,
+            ),
+            (Tile::new(Vec::new()), r#"{"dimensions":[]}"#),
+        ] {
+            assert_eq!(serde_json::to_string(&tile)?, json);
+            assert_eq!(serde_json::from_str::<Tile>(json)?, tile);
+        }
+        Ok(())
     }
 
     #[test]
@@ -330,11 +353,50 @@ mod tests {
     }
 
     #[test]
+    fn test_tiled_layout_serialization() -> Result<(), serde_json::Error> {
+        for (layout, json) in [
+            (
+                TiledLayout::new(vec![1, 0], vec![Tile::new(vec![TileDimension::Sized(4), TileDimension::Combined])]),
+                r#"{"minor_to_major":[1,0],"tiles":[{"dimensions":[{"Sized":4},"Combined"]}]}"#,
+            ),
+            (TiledLayout::new(Vec::new(), Vec::new()), r#"{"minor_to_major":[],"tiles":[]}"#),
+        ] {
+            assert_eq!(serde_json::to_string(&layout)?, json);
+            assert_eq!(serde_json::from_str::<TiledLayout>(json)?, layout);
+        }
+
+        // Tile nesting is bounded so that untrusted documents cannot request deeply nested addressing.
+        let nested =
+            |tile_count: usize| TiledLayout::new(vec![0], vec![Tile::new(vec![TileDimension::Sized(1)]); tile_count]);
+        let largest = nested(MAXIMUM_SERIALIZED_LAYOUT_TILES);
+        assert_eq!(serde_json::from_str::<TiledLayout>(&serde_json::to_string(&largest)?)?, largest);
+        assert_eq!(
+            serde_json::from_str::<TiledLayout>(&serde_json::to_string(&nested(MAXIMUM_SERIALIZED_LAYOUT_TILES + 1))?)
+                .unwrap_err()
+                .to_string(),
+            "serialized sequence exceeds 16 entries at line 1 column 524",
+        );
+        Ok(())
+    }
+
+    #[test]
     fn test_strided_layout() {
         let layout = StridedLayout::new(vec![24, 8, -4]);
         assert_eq!(layout.rank(), 3);
         assert_eq!(layout.strides, vec![24, 8, -4]);
         assert_eq!(format!("{layout}"), "strided{24,8,-4}");
+    }
+
+    #[test]
+    fn test_strided_layout_serialization() -> Result<(), serde_json::Error> {
+        for (layout, json) in [
+            (StridedLayout::new(vec![24, 8, -4]), r#"{"strides":[24,8,-4]}"#),
+            (StridedLayout::new(Vec::new()), r#"{"strides":[]}"#),
+        ] {
+            assert_eq!(serde_json::to_string(&layout)?, json);
+            assert_eq!(serde_json::from_str::<StridedLayout>(json)?, layout);
+        }
+        Ok(())
     }
 
     #[test]

@@ -28,8 +28,8 @@ use crate::parameters::Parameter;
 use crate::programs::types::type_signature_pairs;
 use crate::programs::{
     NoReferent, ProgramError, ReferenceMemberType, ReferenceType, SerializationDecoder, SerializationEncoder,
-    SerializationError, SerializationMode, Type, TypeError, TypeIdentityClass, TypeIdentityPosition,
-    TypeIdentityRenaming, TypeRefinements, Typed, Value, ValueDirectDispatch, deserialize_bounded_records,
+    SerializationError, Type, TypeError, TypeIdentityClass, TypeIdentityPosition, TypeIdentityRenaming,
+    TypeRefinements, Typed, Value, ValueDirectDispatch, deserialize_bounded_records,
     type_identities_needing_runtime_checks,
 };
 
@@ -696,19 +696,56 @@ impl ArrayType {
         Ok(Some(sharding.clone()))
     }
 
-    /// Encodes this [`ArrayType`] into its [`SerializedArrayType`] wire representation using `encoder`.
-    /// [`SerializationMode::Transport`] rejects dynamically shaped types with explicit layouts as
-    /// [`SerializationError::Unsupported`].
-    #[inline]
+    /// Encodes this [`ArrayType`] into its [`SerializedArrayType`] wire representation using `encoder`. A transport
+    /// document validates the explicit layout of a dynamically shaped type at the lower bounds of its dynamic extents,
+    /// as [`Self::validate_layout`] does.
     pub fn encode(&self, encoder: &mut SerializationEncoder) -> Result<SerializedArrayType, SerializationError> {
-        SerializedArrayType::encode(self, encoder)
+        let sharding = self.sharding();
+        if let Some(sharding) = sharding {
+            encoder.validate_sharding(sharding)?;
+        }
+
+        let shape = self.shape().encode(encoder)?;
+
+        let layout = self.layout();
+        if let Some(layout) = layout {
+            encoder.validate_layout(layout)?;
+        }
+
+        if encoder.is_portable() {
+            validate_serialized_array_type(self)?;
+        }
+
+        Ok(SerializedArrayType {
+            data_type: self.data_type(),
+            shape,
+            layout: layout.cloned(),
+            memory: self.memory(),
+            sharding: sharding.cloned().map(Box::new),
+        })
     }
 
     /// Reconstructs and validates an [`ArrayType`] from its [`SerializedArrayType`] wire representation using
     /// `decoder`.
-    #[inline]
     pub fn decode(wire: SerializedArrayType, decoder: &SerializationDecoder) -> Result<Self, SerializationError> {
-        wire.decode(decoder)
+        let shape = Shape::decode(wire.shape, decoder)?;
+        if let Some(layout) = &wire.layout {
+            decoder.validate_records(layout.record_count())?;
+        }
+
+        if let Some(sharding) = &wire.sharding {
+            decoder.validate_records(sharding.record_count())?;
+        }
+
+        let r#type = Self::new(wire.data_type, shape)
+            .with_layout(wire.layout)
+            .with_memory(wire.memory)
+            .with_sharding(wire.sharding.map(|sharding| *sharding))
+            .map_err(|error| SerializationError::invalid(error.to_string()))?;
+
+        validate_serialized_array_type(&r#type)?;
+
+        Ok(r#type)
     }
 
     /// Returns whether `other` has the same element [`DataType`] and [`Memory`] placement as this [`ArrayType`] and
@@ -961,6 +998,29 @@ impl From<ReferenceType<NoReferent>> for ArrayType {
     }
 }
 
+/// Wire representation of an [`ArrayType`]. [`ArrayType`] cannot derive [`Serialize`] and [`Deserialize`] directly
+/// because its [`Shape`] may contain symbolic [`DimensionVariable`]s that must resolve through a shared
+/// [`SerializationEncoder`] / [`SerializationDecoder`] identity table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SerializedArrayType {
+    /// Element [`DataType`] of the array.
+    data_type: DataType,
+
+    /// Serialized extent of each dimension, in dimension order.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    shape: Vec<SerializedDimension>,
+
+    /// Explicit storage [`Layout`], or [`None`] for the default layout.
+    layout: Option<Layout>,
+
+    /// [`Memory`] placement of the array.
+    memory: Memory,
+
+    /// Logical [`Sharding`] of the array, or [`None`] when unsharded.
+    sharding: Option<Box<Sharding>>,
+}
+
 /// Array type metadata shared by immutable copies of an [`ArrayType`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct ArrayTypePayload {
@@ -1200,121 +1260,27 @@ impl ArrayMemberType for NoReferent {
     }
 }
 
-/// Wire representation of an [`ArrayType`]. [`ArrayType`] cannot derive [`Serialize`] and [`Deserialize`]
-/// directly because its [`Shape`] may contain symbolic [`DimensionVariable`]s that must resolve through a shared
-/// [`SerializationEncoder`] / [`SerializationDecoder`] identity table, and decoding defers layout and addressing
-/// validation until after outer document schema checks.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SerializedArrayType {
-    /// Element [`DataType`] of the array.
-    data_type: DataType,
-
-    /// Serialized extent of each dimension, in dimension order.
-    #[serde(deserialize_with = "deserialize_bounded_records")]
-    shape: Vec<SerializedDimension>,
-
-    /// Explicit storage [`Layout`], or [`None`] for the default layout.
-    layout: Option<Layout>,
-
-    /// [`Memory`] placement of the array.
-    memory: Memory,
-
-    /// Logical [`Sharding`] of the array, or [`None`] when unsharded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    sharding: Option<Box<Sharding>>,
-}
-
-impl SerializedArrayType {
-    /// Returns the element [`DataType`] recorded in this [`SerializedArrayType`].
-    #[inline]
-    pub const fn data_type(&self) -> DataType {
-        self.data_type
-    }
-
-    /// Returns the serialized dimensions recorded in this [`SerializedArrayType`].
-    #[inline]
-    pub fn shape(&self) -> &[SerializedDimension] {
-        &self.shape
-    }
-
-    /// Returns the optional [`Layout`] recorded in this [`SerializedArrayType`].
-    #[inline]
-    pub fn layout(&self) -> Option<&Layout> {
-        self.layout.as_ref()
-    }
-
-    /// Returns the [`Memory`] placement recorded in this [`SerializedArrayType`].
-    #[inline]
-    pub const fn memory(&self) -> Memory {
-        self.memory
-    }
-
-    /// Returns the optional [`Sharding`] recorded in this [`SerializedArrayType`].
-    #[inline]
-    pub fn sharding(&self) -> Option<&Sharding> {
-        self.sharding.as_deref()
-    }
-
-    /// Encodes `r#type` into a [`SerializedArrayType`] using `encoder`.
-    pub fn encode(r#type: &ArrayType, encoder: &mut SerializationEncoder) -> Result<Self, SerializationError> {
-        let sharding = r#type.sharding();
-        if let Some(sharding) = sharding {
-            sharding.validate_encoded(encoder)?;
-        }
-
-        let shape = r#type.shape().encode(encoder)?;
-
-        let layout = r#type.layout();
-        if let Some(layout) = layout {
-            layout.validate_encoded(encoder)?;
-        }
-
-        if encoder.mode() == SerializationMode::Transport {
-            validate_serialized_array_type(r#type)?;
-        }
-
-        Ok(Self {
-            data_type: r#type.data_type(),
-            shape,
-            layout: layout.cloned(),
-            memory: r#type.memory(),
-            sharding: sharding.cloned().map(Box::new),
-        })
-    }
-
-    /// Reconstructs and validates an [`ArrayType`] from this [`SerializedArrayType`] using `decoder`.
-    pub fn decode(self, decoder: &SerializationDecoder) -> Result<ArrayType, SerializationError> {
-        let shape = Shape::decode(self.shape, decoder)?;
-        if let Some(layout) = &self.layout {
-            layout.validate_decoded(decoder)?;
-        }
-
-        if let Some(sharding) = &self.sharding {
-            sharding.validate_decoded(decoder)?;
-        }
-
-        let r#type = ArrayType::new(self.data_type, shape)
-            .with_layout(self.layout)
-            .with_memory(self.memory)
-            .with_sharding(self.sharding.map(|sharding| *sharding))
-            .map_err(|error| SerializationError::invalid(error.to_string()))?;
-
-        validate_serialized_array_type(&r#type)?;
-
-        Ok(r#type)
-    }
-}
-
-/// Validates local [`ArrayType`] storage invariants shared by transport encoding and decoding. Static shapes must have
-/// valid layout ranks and representable physical storage sizes, while dynamically shaped types cannot carry explicit
-/// layouts in transport mode.
+/// Validates local [`ArrayType`] invariants shared by transport encoding and decoding. A [`Sharding`] must have the
+/// rank of the [`Shape`], which [`ArrayType::with_shape`] does not maintain, so that encoding never produces a record
+/// that decoding rejects. Static shapes must have valid layouts and representable physical storage sizes. The layout
+/// of a dynamically shaped type is validated at the lower bounds of its dynamic extents, as
+/// [`ArrayType::validate_layout`] does, because a symbolic type does not know its runtime extents.
 fn validate_serialized_array_type(r#type: &ArrayType) -> Result<(), SerializationError> {
+    if let Some(sharding) = r#type.sharding()
+        && sharding.rank() != r#type.rank()
+    {
+        return Err(SerializationError::invalid(
+            ShardingError::ShardingRankMismatch { sharding_rank: sharding.rank(), array_rank: r#type.rank() }
+                .to_string(),
+        ));
+    }
+
     if r#type.shape().dimensions().iter().all(|dimension| matches!(dimension, Dimension::Static(_))) {
         ArrayAddressing::new(r#type.clone())?;
-    } else if r#type.layout().is_some() {
-        return Err(SerializationError::unsupported("dynamically shaped array with explicit layout"));
+    } else {
+        r#type.validate_layout()?;
     }
+
     Ok(())
 }
 
@@ -1331,9 +1297,18 @@ mod tests {
     use crate::arrays::types::dimensions::{DimensionBounds, DimensionError, DimensionType, DimensionVariable};
     use crate::arrays::types::ir::ArrayIrType;
     use crate::arrays::types::layouts::{StridedLayout, Tile, TileDimension, TiledLayout};
-    use crate::programs::MAXIMUM_SERIALIZED_RECORDS;
+    use crate::programs::{MAXIMUM_SERIALIZED_LAYOUT_TILES, MAXIMUM_SERIALIZED_RECORDS, SerializedDimensionVariable};
 
     use super::*;
+
+    /// Transport JSON of the sharded `f32[4, 2]` array type shared by the encode and decode tests.
+    const SHARDED_ARRAY_TYPE_JSON: &str = concat!(
+        r#"{"data_type":"F32","shape":[{"Static":4},{"Static":2}],"layout":null,"memory":"Device","#,
+        r#""sharding":{"mesh":[{"name":"x","size":2,"type":"Explicit"},"#,
+        r#"{"name":"y","size":2,"type":"Explicit"},{"name":"z","size":2,"type":"Manual"}],"#,
+        r#""dimensions":[{"Sharded":["x"]},"Unconstrained"],"#,
+        r#""unreduced_axes":["y"],"unreduced_kind":"Max","reduced_axes":[],"varying_manual_axes":["z"]}}"#,
+    );
 
     #[test]
     fn test_array_type_clone_shares_immutable_metadata() {
@@ -2729,36 +2704,59 @@ mod tests {
     }
 
     #[test]
-    fn test_array_type_serialization() {
-        // Local static and dynamic array types roundtrip through transport JSON.
+    fn test_array_type_encode() {
+        // Local static and dynamic array types encode into stable transport JSON.
         let extent = DimensionVariable::new("extent", DimensionBounds::positive(Some(8)).unwrap());
-        for r#type in [
-            ArrayType::new_static(F32, [2, 3]).with_memory(Memory::Host { pinned: true }),
-            ArrayType::new_static(F32, [2, 3]).with_layout(Layout::Strided(StridedLayout::new(vec![16, -4]))),
-            ArrayType::new(F32, Shape::new(vec![Dimension::Dynamic(extent.clone()), Dimension::Static(4)])),
+        let mut encoder = SerializationEncoder::new();
+        for (r#type, json) in [
+            (
+                ArrayType::new_static(F32, [2, 3]).with_memory(Memory::Host { pinned: true }),
+                concat!(
+                    r#"{"data_type":"F32","shape":[{"Static":2},{"Static":3}],"layout":null,"#,
+                    r#""memory":{"Host":{"pinned":true}},"sharding":null}"#,
+                ),
+            ),
+            (
+                ArrayType::new_static(F32, [2, 3]).with_layout(Layout::Strided(StridedLayout::new(vec![16, -4]))),
+                concat!(
+                    r#"{"data_type":"F32","shape":[{"Static":2},{"Static":3}],"#,
+                    r#""layout":{"Strided":{"strides":[16,-4]}},"memory":"Device","sharding":null}"#,
+                ),
+            ),
+            (
+                ArrayType::new(F32, Shape::new(vec![Dimension::Dynamic(extent.clone()), Dimension::Static(4)])),
+                concat!(
+                    r#"{"data_type":"F32","shape":[{"Dynamic":0},{"Static":4}],"layout":null,"#,
+                    r#""memory":"Device","sharding":null}"#,
+                ),
+            ),
         ] {
-            let mut encoder = SerializationEncoder::new(SerializationMode::Transport);
             let wire = r#type.encode(&mut encoder).unwrap();
-            let json = serde_json::to_string(&wire).unwrap();
-            let reparsed: SerializedArrayType = serde_json::from_str(&json).unwrap();
-            let decoder = SerializationDecoder::from_variables(encoder.into_variables()).unwrap();
-            let decoded = ArrayType::decode(reparsed, &decoder).unwrap();
-            assert_eq!(decoded.data_type(), r#type.data_type());
-            assert_eq!(decoded.layout(), r#type.layout());
-            assert_eq!(decoded.memory(), r#type.memory());
-            assert_eq!(decoded.to_string(), r#type.to_string());
+            assert_eq!(serde_json::to_string(&wire).unwrap(), json);
         }
+        assert_eq!(encoder.into_variables(), vec![SerializedDimensionVariable::new("extent", 1, Some(8))]);
 
-        // Dynamic shapes with explicit layouts are rejected in transport mode and on decode, and accepted in key mode.
-        let dynamic_with_layout = ArrayType::new(F32, Shape::new(vec![Dimension::Dynamic(extent)]))
-            .with_layout(Layout::Strided(StridedLayout::new(vec![4])));
+        // Dynamic shapes with explicit layouts encode identically into transport documents and semantic keys.
+        // A transport document validates the layout at the lower bounds of the dynamic extents.
+        let dynamic = ArrayType::new(F32, Shape::new(vec![Dimension::Dynamic(extent)]));
+        let dynamic_with_layout = dynamic.clone().with_layout(Layout::Strided(StridedLayout::new(vec![4])));
+        for mut encoder in [SerializationEncoder::new(), SerializationEncoder::for_semantic_key()] {
+            assert_eq!(
+                serde_json::to_string(&dynamic_with_layout.encode(&mut encoder).unwrap()).unwrap(),
+                concat!(
+                    r#"{"data_type":"F32","shape":[{"Dynamic":0}],"layout":{"Strided":{"strides":[4]}},"#,
+                    r#""memory":"Device","sharding":null}"#,
+                ),
+            );
+        }
         assert_eq!(
-            dynamic_with_layout.encode(&mut SerializationEncoder::new(SerializationMode::Transport)),
-            Err(SerializationError::unsupported("dynamically shaped array with explicit layout")),
+            dynamic
+                .with_layout(Layout::Strided(StridedLayout::new(vec![4, 4])))
+                .encode(&mut SerializationEncoder::new()),
+            Err(SerializationError::Type(TypeError::invalid("strided layout rank 2 does not match array rank 1"))),
         );
-        assert!(dynamic_with_layout.encode(&mut SerializationEncoder::new(SerializationMode::Key)).is_ok());
 
-        // Sharded array types roundtrip in both transport and key modes and reject rank mismatches on decode.
+        // Sharded array types encode identically into transport documents and semantic keys.
         let mesh = LogicalMesh::new(vec![
             MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap(),
             MeshAxis::new("y", 2, MeshAxisType::Explicit).unwrap(),
@@ -2773,50 +2771,109 @@ mod tests {
             .unwrap()
             .with_varying_manual_axes(["z"])
             .unwrap();
-        let sharded = ArrayType::new_static(F32, [4, 2]).with_sharding(sharding.clone()).unwrap();
-        for mode in [SerializationMode::Transport, SerializationMode::Key] {
-            let sharded_wire = sharded.encode(&mut SerializationEncoder::new(mode)).unwrap();
-            let sharded_json = serde_json::to_string(&sharded_wire).unwrap();
-            assert_eq!(
-                sharded_json,
-                concat!(
-                    r#"{"data_type":"F32","shape":[{"Static":4},{"Static":2}],"layout":null,"memory":"Device","#,
-                    r#""sharding":{"mesh":[{"name":"x","size":2,"type":"Explicit"},"#,
-                    r#"{"name":"y","size":2,"type":"Explicit"},{"name":"z","size":2,"type":"Manual"}],"#,
-                    r#""dimensions":[{"Sharded":["x"]},"Unconstrained"],"#,
-                    r#""unreduced_axes":["y"],"unreduced_kind":"Max","reduced_axes":[],"varying_manual_axes":["z"]}}"#,
-                ),
-            );
-            let reparsed_sharded: SerializedArrayType = serde_json::from_str(&sharded_json).unwrap();
-            assert_eq!(ArrayType::decode(reparsed_sharded, &SerializationDecoder::new(vec![])), Ok(sharded.clone()));
+        let sharded = ArrayType::new_static(F32, [4, 2]).with_sharding(sharding).unwrap();
+        for mut encoder in [SerializationEncoder::new(), SerializationEncoder::for_semantic_key()] {
+            let sharded_wire = sharded.encode(&mut encoder).unwrap();
+            assert_eq!(serde_json::to_string(&sharded_wire).unwrap(), SHARDED_ARRAY_TYPE_JSON);
         }
 
-        let mut rank_mismatch =
-            serde_json::to_value(sharded.encode(&mut SerializationEncoder::new(SerializationMode::Transport)).unwrap())
-                .unwrap();
-        rank_mismatch["shape"] = serde_json::json!([{ "Static": 4 }]);
-        assert!(
-            ArrayType::decode(
-                serde_json::from_value::<SerializedArrayType>(rank_mismatch).unwrap(),
-                &SerializationDecoder::new(vec![]),
-            )
-            .is_err()
-        );
-
-        let sharding_json = serde_json::to_string(&sharding).unwrap();
-        assert_eq!(serde_json::from_str::<Sharding>(&sharding_json).unwrap(), sharding);
-        assert!(serde_json::from_str::<MeshAxis>(r#"{"name":"","size":2,"type":"Auto"}"#).is_err());
-        assert!(
-            serde_json::from_str::<Sharding>(concat!(
-                r#"{"mesh":[{"name":"x","size":2,"type":"Explicit"}],"dimensions":["Replicated"],"#,
-                r#""unreduced_axes":[],"unreduced_kind":"Max","reduced_axes":[],"varying_manual_axes":[]}"#,
-            ))
-            .is_err()
+        // A sharding whose rank no longer matches the shape is rejected on encode, as it would be on decode.
+        assert_eq!(
+            sharded.clone().with_shape([4]).encode(&mut SerializationEncoder::new()),
+            Err(SerializationError::invalid("sharding rank (2) does not match array rank (1)")),
         );
     }
 
     #[test]
-    fn test_array_type_serialization_charges_layout_records() -> Result<(), SerializationError> {
+    fn test_array_type_decode() {
+        // Local static and dynamic array types decode from transport JSON.
+        let extent = DimensionVariable::new("extent", DimensionBounds::positive(Some(8)).unwrap());
+        let decoder =
+            SerializationDecoder::from_variables(vec![SerializedDimensionVariable::new("extent", 1, Some(8))]).unwrap();
+        for (json, r#type) in [
+            (
+                concat!(
+                    r#"{"data_type":"F32","shape":[{"Static":2},{"Static":3}],"layout":null,"#,
+                    r#""memory":{"Host":{"pinned":true}},"sharding":null}"#,
+                ),
+                ArrayType::new_static(F32, [2, 3]).with_memory(Memory::Host { pinned: true }),
+            ),
+            (
+                concat!(
+                    r#"{"data_type":"F32","shape":[{"Static":2},{"Static":3}],"#,
+                    r#""layout":{"Strided":{"strides":[16,-4]}},"memory":"Device","sharding":null}"#,
+                ),
+                ArrayType::new_static(F32, [2, 3]).with_layout(Layout::Strided(StridedLayout::new(vec![16, -4]))),
+            ),
+            (
+                concat!(
+                    r#"{"data_type":"F32","shape":[{"Dynamic":0},{"Static":4}],"layout":null,"#,
+                    r#""memory":"Device","sharding":null}"#,
+                ),
+                ArrayType::new(F32, Shape::new(vec![Dimension::Dynamic(extent), Dimension::Static(4)])),
+            ),
+        ] {
+            let decoded = ArrayType::decode(serde_json::from_str(json).unwrap(), &decoder).unwrap();
+            assert_eq!(decoded.data_type(), r#type.data_type());
+            assert_eq!(decoded.layout(), r#type.layout());
+            assert_eq!(decoded.memory(), r#type.memory());
+            assert_eq!(decoded.to_string(), r#type.to_string());
+        }
+
+        // Dynamic shapes with explicit layouts decode, with the layout validated at the lower bounds of the dynamic
+        // extents.
+        let dynamic = ArrayType::new(F32, Shape::new(vec![Dimension::Dynamic(decoder.variable(0).unwrap())]));
+        let dynamic_with_layout = |strides: &str| {
+            serde_json::from_str::<SerializedArrayType>(&format!(
+                concat!(
+                    r#"{{"data_type":"F32","shape":[{{"Dynamic":0}}],"layout":{{"Strided":{{"strides":{}}}}},"#,
+                    r#""memory":"Device","sharding":null}}"#,
+                ),
+                strides,
+            ))
+            .unwrap()
+        };
+        assert_eq!(
+            ArrayType::decode(dynamic_with_layout("[4]"), &decoder),
+            Ok(dynamic.with_layout(Layout::Strided(StridedLayout::new(vec![4])))),
+        );
+        assert_eq!(
+            ArrayType::decode(dynamic_with_layout("[4,4]"), &decoder),
+            Err(SerializationError::Type(TypeError::invalid("strided layout rank 2 does not match array rank 1"))),
+        );
+
+        // Sharded array types decode to an equal type, and shardings whose rank differs from the shape are rejected.
+        let mesh = LogicalMesh::new(vec![
+            MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap(),
+            MeshAxis::new("y", 2, MeshAxisType::Explicit).unwrap(),
+            MeshAxis::new("z", 2, MeshAxisType::Manual).unwrap(),
+        ])
+        .unwrap();
+        let sharding = Sharding::new(mesh, vec![ShardingDimension::sharded(["x"]), ShardingDimension::Unconstrained])
+            .unwrap()
+            .with_unreduced_axes(["y"])
+            .unwrap()
+            .with_unreduced_kind(UnreducedKind::Max)
+            .unwrap()
+            .with_varying_manual_axes(["z"])
+            .unwrap();
+        let sharded = ArrayType::new_static(F32, [4, 2]).with_sharding(sharding).unwrap();
+        let sharded_wire = serde_json::from_str::<SerializedArrayType>(SHARDED_ARRAY_TYPE_JSON).unwrap();
+        assert_eq!(ArrayType::decode(sharded_wire, &SerializationDecoder::new(vec![])), Ok(sharded));
+
+        let mut rank_mismatch = serde_json::from_str::<serde_json::Value>(SHARDED_ARRAY_TYPE_JSON).unwrap();
+        rank_mismatch["shape"] = serde_json::json!([{ "Static": 4 }]);
+        assert_eq!(
+            ArrayType::decode(
+                serde_json::from_value::<SerializedArrayType>(rank_mismatch).unwrap(),
+                &SerializationDecoder::new(vec![]),
+            ),
+            Err(SerializationError::invalid("sharding rank (2) does not match array rank (1)")),
+        );
+    }
+
+    #[test]
+    fn test_array_type_encode_charges_layout_records() -> Result<(), SerializationError> {
         let tiled = Layout::Tiled(TiledLayout::new(
             vec![1, 0],
             vec![Tile::new(vec![TileDimension::Sized(2), TileDimension::Sized(2)])],
@@ -2826,7 +2883,7 @@ mod tests {
             let r#type = ArrayType::new_static(F32, [4, 4]).with_layout(layout);
             let already_used = MAXIMUM_SERIALIZED_RECORDS - r#type.rank() - layout_records;
 
-            let mut encoder = SerializationEncoder::new(SerializationMode::Transport);
+            let mut encoder = SerializationEncoder::new();
             encoder.validate_records(already_used)?;
             let wire = r#type.encode(&mut encoder)?;
             assert_eq!(
@@ -2846,10 +2903,27 @@ mod tests {
         let large_layout = Layout::Strided(StridedLayout::new(vec![4; MAXIMUM_SERIALIZED_RECORDS + 1]));
         let large_type = ArrayType::scalar(F32).with_layout(large_layout);
         assert_eq!(
-            large_type.encode(&mut SerializationEncoder::new(SerializationMode::Transport)),
+            large_type.encode(&mut SerializationEncoder::new()),
             Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
-        large_type.encode(&mut SerializationEncoder::new(SerializationMode::Key))?;
+        large_type.encode(&mut SerializationEncoder::for_semantic_key())?;
+
+        // Tile nesting is bounded on both sides, because addressing costs grow with the cube of the nesting depth.
+        let nested = |tile_count: usize| {
+            ArrayType::new_static(F32, [4]).with_layout(Layout::Tiled(TiledLayout::new(
+                vec![0],
+                vec![Tile::new(vec![TileDimension::Sized(1)]); tile_count],
+            )))
+        };
+
+        let largest = nested(MAXIMUM_SERIALIZED_LAYOUT_TILES);
+        let wire = largest.encode(&mut SerializationEncoder::new())?;
+        assert_eq!(ArrayType::decode(wire, &SerializationDecoder::new(Vec::new()))?, largest);
+        assert_eq!(
+            nested(MAXIMUM_SERIALIZED_LAYOUT_TILES + 1).encode(&mut SerializationEncoder::new()),
+            Err(SerializationError::unsupported("tiled layout with more than 16 tiles")),
+        );
+
         Ok(())
     }
 }

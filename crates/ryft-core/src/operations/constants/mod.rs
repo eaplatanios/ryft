@@ -316,7 +316,7 @@ pub mod zero_like;
 pub use constant::{CONSTANT_OPERATION_NAME, Constant, ConstantOperation, DimensionConstant};
 pub use fill::{DynamicFill, Fill};
 pub use fill_like::{FILL_LIKE_OPERATION_NAME, FillLike, FillLikeOperation};
-pub use iota::{DynamicIota, IOTA_OPERATION_NAME, Iota, IotaOperation};
+pub use iota::{DynamicIota, IOTA_OPERATION_NAME, Iota, IotaOperation, SerializedIotaOperation};
 pub use iota_like::{IOTA_LIKE_OPERATION_NAME, IotaLike, IotaLikeOperation};
 pub use one::{DynamicOne, ONE_OPERATION_NAME, One, OneOperation};
 pub use one_like::{ONE_LIKE_OPERATION_NAME, OneLike, OneLikeOperation};

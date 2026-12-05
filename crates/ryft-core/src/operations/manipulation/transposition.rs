@@ -736,6 +736,18 @@ mod tests {
     }
 
     #[test]
+    fn test_permutation_serialization() {
+        for (permutation, expected_json) in [
+            (Permutation::default(), serde_json::json!([])),
+            (Permutation::from([-1, 0, 2]), serde_json::json!([-1, 0, 2])),
+        ] {
+            let encoded = serde_json::to_value(&permutation).unwrap();
+            assert_eq!(encoded, expected_json);
+            assert_eq!(serde_json::from_value::<Permutation>(encoded).unwrap(), permutation);
+        }
+    }
+
+    #[test]
     fn test_transpose() {
         let operation = TransposeOperation::new(vec![1, 0]);
 
@@ -760,6 +772,14 @@ mod tests {
             "}
             .trim_end(),
         );
+    }
+
+    #[test]
+    fn test_transpose_operation_serialization() {
+        let operation = TransposeOperation::new([-1, 0, 1]);
+        let encoded = serde_json::to_value(&operation).unwrap();
+        assert_eq!(encoded, serde_json::json!([-1, 0, 1]));
+        assert_eq!(serde_json::from_value::<TransposeOperation>(encoded).unwrap(), operation);
     }
 
     #[test]

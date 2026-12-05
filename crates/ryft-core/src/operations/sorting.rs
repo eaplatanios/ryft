@@ -967,10 +967,30 @@ mod tests {
     }
 
     #[test]
+    fn test_sort_direction_serialization() {
+        for (direction, tag) in [(SortDirection::Ascending, "Ascending"), (SortDirection::Descending, "Descending")] {
+            let encoded = serde_json::to_value(direction).unwrap();
+            assert_eq!(encoded, serde_json::json!(tag));
+            assert_eq!(serde_json::from_value::<SortDirection>(encoded).unwrap(), direction);
+        }
+        assert!(serde_json::from_str::<SortDirection>(r#""Unknown""#).is_err());
+    }
+
+    #[test]
     fn test_sort_ordering() {
         assert_eq!(SortOrdering::default(), SortOrdering::Canonical);
         assert_eq!(SortOrdering::Canonical.to_string(), "canonical");
         assert_eq!(SortOrdering::Total.to_string(), "total");
+    }
+
+    #[test]
+    fn test_sort_ordering_serialization() {
+        for (ordering, tag) in [(SortOrdering::Canonical, "Canonical"), (SortOrdering::Total, "Total")] {
+            let encoded = serde_json::to_value(ordering).unwrap();
+            assert_eq!(encoded, serde_json::json!(tag));
+            assert_eq!(serde_json::from_value::<SortOrdering>(encoded).unwrap(), ordering);
+        }
+        assert!(serde_json::from_str::<SortOrdering>(r#""Unknown""#).is_err());
     }
 
     #[test]
@@ -1007,6 +1027,57 @@ mod tests {
                 in (%2, %3)
             "}
             .trim_end(),
+        );
+    }
+
+    #[test]
+    fn test_sort_operation_serialization() {
+        for (operation, expected) in [
+            (
+                SortOperation::new(0, SortDirection::Ascending),
+                serde_json::json!({
+                    "axis": 0,
+                    "key_count": 1,
+                    "direction": "Ascending",
+                    "ordering": "Canonical",
+                }),
+            ),
+            (
+                SortOperation::new(1, SortDirection::Descending)
+                    .with_key_count(NonZeroUsize::new(2).unwrap())
+                    .with_ordering(SortOrdering::Total),
+                serde_json::json!({
+                    "axis": 1,
+                    "key_count": 2,
+                    "direction": "Descending",
+                    "ordering": "Total",
+                }),
+            ),
+        ] {
+            let encoded = serde_json::to_value(operation).unwrap();
+            assert_eq!(encoded, expected);
+            assert_eq!(serde_json::from_value::<SortOperation>(encoded).unwrap(), operation);
+        }
+
+        // Zero key counts and unknown fields are rejected during deserialization.
+        assert!(
+            serde_json::from_value::<SortOperation>(serde_json::json!({
+                "axis": 0,
+                "key_count": 0,
+                "direction": "Ascending",
+                "ordering": "Canonical",
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<SortOperation>(serde_json::json!({
+                "axis": 0,
+                "key_count": 1,
+                "direction": "Ascending",
+                "ordering": "Canonical",
+                "extra": true,
+            }))
+            .is_err()
         );
     }
 
