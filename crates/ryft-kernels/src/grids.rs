@@ -348,12 +348,9 @@ impl Grid {
         Ok(GridPoints { extents: extents.to_vec(), coordinate: vec![0; extents.len()], remaining })
     }
 
-    // TODO(eaplatanios): Review from here onwards.
-
-    /// Specializes bounded symbolic extents to checked concrete values. Names and execution semantics are retained,
-    /// and repeated symbolic identities must receive the same extent. The original grid remains unchanged. A
-    /// specialized grid has its own semantic identity, unlike merely enumerating runtime bindings with
-    /// [`Self::points`].
+    /// Specializes bounded symbolic extents to checked concrete values. Names and execution semantics are retained, and
+    /// repeated symbolic identities must receive the same extent. The original grid remains unchanged. A specialized
+    /// grid has its own semantic identity, unlike merely enumerating runtime bindings with [`Self::points`].
     ///
     /// # Errors
     ///
@@ -371,13 +368,13 @@ impl Grid {
         })
     }
 
-    /// Renames symbolic extents with the surrounding program and revalidates their finite bounds. Names and
-    /// execution semantics are preserved, and no concrete runtime extent is added to the specialization metadata.
+    /// Renames symbolic extents with the surrounding program and revalidates their finite bounds. Names and execution
+    /// semantics are preserved, and no concrete runtime extent is added to the specialization metadata.
     ///
     /// # Errors
     ///
-    /// Returns a [`TypeError`] when `renaming` rejects a dimension variable replacement (e.g., when the target
-    /// variable has wider bounds) or when a renamed extent violates [`Self::new`].
+    /// Returns a [`TypeError`] when `renaming` rejects a dimension variable replacement (e.g., when the target variable
+    /// has wider bounds) or when a renamed extent violates [`Self::new`].
     pub fn rename_type_identities(
         &self,
         renaming: &TypeIdentityRenaming<DimensionVariable>,
@@ -400,9 +397,9 @@ impl Grid {
         })
     }
 
-    /// Returns whether two validated coordinates are ordered by the sequential axes. Parallel coordinates must
-    /// agree, and all changing sequential coordinates must move in the same direction. Opposite moves along two
-    /// sequential axes are incomparable, because serial host replay alone does not establish a semantic ordering.
+    /// Returns whether two validated coordinates are ordered by the sequential axes. Parallel coordinates must agree,
+    /// and all changing sequential coordinates must move in the same direction. Opposite moves along two sequential
+    /// axes are incomparable, because serial host replay alone does not establish a semantic ordering.
     pub(crate) fn points_are_ordered(&self, first: &[usize], second: &[usize]) -> bool {
         assert_eq!(first.len(), self.dimensions.len(), "grid coordinate rank must match grid rank");
         assert_eq!(second.len(), self.dimensions.len(), "grid coordinate rank must match grid rank");
@@ -469,6 +466,8 @@ impl Grid {
         Ok(Self::new(dimensions).map_err(KernelError::from)?)
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 impl Display for Grid {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
