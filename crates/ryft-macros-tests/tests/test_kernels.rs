@@ -13,7 +13,7 @@ use core_alias::{
 };
 use indoc::indoc;
 use kernels_alias::{
-    BoundaryPolicy, Grid, GridDimension, GridExecution, KernelDefinition, KernelError, KernelOperation,
+    BoundaryPolicy, Grid, GridAxis, GridExecution, KernelDefinition, KernelError, KernelOperation,
     KernelParameterAccess, MappingExpression, ParameterWindow, async_copy, compare, compare_dimension, dot, for_loop,
     full, mapped_call, masked_load_or, ones, scratch, select, tile_load, tile_store, wait, window_mask, zeros,
 };
@@ -791,9 +791,9 @@ fn carried_matmul_definition(shape: [usize; 3], boundary: BoundaryPolicy) -> Ker
         indices: axes.map(MappingExpression::GridCoordinate).to_vec(),
     };
     let grid = Grid::new(vec![
-        GridDimension::new(m.div_ceil(2), GridExecution::Parallel).with_name("i").unwrap(),
-        GridDimension::new(n.div_ceil(2), GridExecution::Parallel).with_name("j").unwrap(),
-        GridDimension::new(k.div_ceil(2), GridExecution::Sequential).with_name("k").unwrap(),
+        GridAxis::new(m.div_ceil(2), GridExecution::Parallel).with_name("i").unwrap(),
+        GridAxis::new(n.div_ceil(2), GridExecution::Parallel).with_name("j").unwrap(),
+        GridAxis::new(k.div_ceil(2), GridExecution::Sequential).with_name("k").unwrap(),
     ])
     .unwrap();
     let operation = mapped_call(
@@ -1211,7 +1211,7 @@ fn test_kernel_two_outputs() {
         indices: vec![MappingExpression::GridCoordinate(0)],
     };
     let operation = mapped_call(
-        Grid::new(vec![GridDimension::new(2usize, GridExecution::Parallel).with_name("i").unwrap()]).unwrap(),
+        Grid::new(vec![GridAxis::new(2usize, GridExecution::Parallel).with_name("i").unwrap()]).unwrap(),
         vec![
             (ArrayType::new_static(DataType::F32, [4]), KernelParameterAccess::ReadOnly, window()),
             (ArrayType::new_static(DataType::I32, [4]), KernelParameterAccess::WriteOnly, window()),
@@ -1245,7 +1245,7 @@ fn test_kernel_inout() {
         count::definition(&ArrayType::new_static(DataType::I32, [3]), &ArrayType::scalar(DataType::I32)).unwrap();
     assert_eq!(generated.operation().aliases(), vec![(0, 0), (1, 1)]);
     let operation = mapped_call(
-        Grid::new(vec![GridDimension::new(3usize, GridExecution::Parallel).with_name("i").unwrap()]).unwrap(),
+        Grid::new(vec![GridAxis::new(3usize, GridExecution::Parallel).with_name("i").unwrap()]).unwrap(),
         vec![
             (
                 ArrayType::new_static(DataType::I32, [3]),
@@ -1294,7 +1294,7 @@ fn test_kernel_window_mask() {
         indices: vec![MappingExpression::GridCoordinate(0)],
     };
     let operation = mapped_call(
-        Grid::new(vec![GridDimension::new(2usize, GridExecution::Parallel).with_name("i").unwrap()]).unwrap(),
+        Grid::new(vec![GridAxis::new(2usize, GridExecution::Parallel).with_name("i").unwrap()]).unwrap(),
         vec![
             (
                 ArrayType::new_static(DataType::I32, [3]),
@@ -1371,7 +1371,7 @@ fn test_kernel_prefetch() {
     let generated =
         gather::definition(&ArrayType::new_static(DataType::I32, [8]), &ArrayType::scalar(DataType::I32)).unwrap();
     let operation = mapped_call(
-        Grid::new(vec![GridDimension::new(1usize, GridExecution::Parallel).with_name("i").unwrap()]).unwrap(),
+        Grid::new(vec![GridAxis::new(1usize, GridExecution::Parallel).with_name("i").unwrap()]).unwrap(),
         vec![
             (
                 ArrayType::new_static(DataType::I32, [8]),
@@ -1402,7 +1402,7 @@ fn test_kernel_element_starts() {
 
     let generated = reverse_blocks::definition(&ArrayType::new_static(DataType::I32, [6])).unwrap();
     let operation = mapped_call(
-        Grid::new(vec![GridDimension::new(3usize, GridExecution::Parallel).with_name("i").unwrap()]).unwrap(),
+        Grid::new(vec![GridAxis::new(3usize, GridExecution::Parallel).with_name("i").unwrap()]).unwrap(),
         vec![
             (
                 ArrayType::new_static(DataType::I32, [6]),

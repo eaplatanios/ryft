@@ -105,10 +105,10 @@
 //! # Launch Qualification
 //!
 //! The launch must have no scalar prefetch, static grid extents, and static full array shapes, and otherwise it fails
-//! with [`KernelInitializationError::UnsupportedLaunch`]. A parameter whose mapping has a separable tiling proof from
-//! [`BlockMapping::tiling_axes`](crate::mappings::BlockMapping::tiling_axes) that uses every grid axis at most once is
-//! qualified without enumerating the grid. Interpreting its mapping at the maximal grid coordinate checks the bounds of
-//! every window and the coverage of a write-only output, and its mutable windows may repeat only along one sequential
+//! with [`KernelInitializationError::UnsupportedLaunch`]. Qualification skips grid enumeration for a parameter when
+//! [`BlockMapping::tiling_axes`](crate::mappings::BlockMapping::tiling_axes) recognizes its mapping and each grid
+//! coordinate is used by at most one block axis. Interpreting the mapping at the maximal grid point checks every
+//! window's bounds and the coverage of a write-only output. Its mutable windows may repeat only along one sequential
 //! grid axis, which orders the grid points that share a window. Every other mapping is interpreted at every grid point,
 //! which requires the grid to have at most `maximum_programs` points, and otherwise the launch fails with
 //! [`KernelInitializationError::QualificationLimit`] before the body is analyzed. The overlapping mutable windows of
@@ -134,7 +134,7 @@ use std::ops::Range;
 
 use ryft_core::{
     Array, ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayReferenceTransform,
-    ArrayReferenceTransformPath, ArraySliceAxis, ArrayType, Atom, AtomId, ComparisonDirection, DataType, Dimension,
+    ArrayReferenceTransformPath, ArraySliceAxis, ArrayType, Atom, AtomId, ComparisonDirection, DataType,
     DimensionValue, InstructionId, Operation, ProgramError, ReferenceAccessMode, ReferenceEffect, ReferenceRoot,
     ReferenceType, ReferenceViewOverlap, RegionId, RegionRef, Typed, TypedProgram, ValueId,
 };
@@ -253,9 +253,10 @@ pub enum KernelInitializationError {
 ///
 ///   - `region`: Actual attached body being qualified.
 ///   - `call`: Canonical grid, full array types, accesses, and mappings for `region`.
-///   - `maximum_programs`: Maximum grid size to enumerate when a mapping lacks a separable tiling proof or when its
-///     recognized axes repeat a grid axis. Such larger launches are rejected before body traversal. This resource
-///     limit does not participate in kernel semantic identity. Only the debug interpreter entry points (e.g.,
+///   - `maximum_programs`: Maximum grid size to enumerate when a mapping lacks a separable tiling proof or when
+///     multiple block axes use the same grid coordinate. Larger launches that require enumeration are rejected before
+///     body traversal. This resource limit is excluded from kernel semantic identity. Only the debug interpreter
+///     entry points (e.g.,
 ///     [`KernelDefinition::interpret_with_limits`](crate::calls::KernelDefinition::interpret_with_limits)) also cap
 ///     grid points when no enumeration is needed here.
 ///
@@ -289,13 +290,8 @@ pub(crate) fn validated_kernel_references<Extension: KernelExtension>(
     }
     let extents = call
         .grid()
-        .dimensions()
-        .iter()
-        .map(|dimension| match dimension.extent() {
-            Dimension::Static(extent) => Ok(*extent),
-            _ => Err(KernelInitializationError::UnsupportedLaunch { boundary: "grid extents" }),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+        .static_extents()
+        .ok_or(KernelInitializationError::UnsupportedLaunch { boundary: "grid extents" })?;
     let points = call.grid().points(&extents).map_err(KernelError::from)?;
     let tiling_axes = call
         .parameters()
@@ -323,7 +319,7 @@ pub(crate) fn validated_kernel_references<Extension: KernelExtension>(
             let [axis] = repeated_axes(&extents, axes)[..] else {
                 return None;
             };
-            (call.grid().dimensions()[axis].execution() == GridExecution::Sequential).then_some(axis)
+            (call.grid().axes()[axis].execution() == GridExecution::Sequential).then_some(axis)
         })
         .collect::<Vec<_>>();
     let carried_axes = carry_axes.iter().flatten().copied().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
@@ -452,7 +448,7 @@ pub(crate) fn validated_kernel_references<Extension: KernelExtension>(
                 if repeated_axes.len() > 1
                     || repeated_axes
                         .first()
-                        .is_some_and(|&axis| call.grid().dimensions()[axis].execution() == GridExecution::Parallel)
+                        .is_some_and(|&axis| call.grid().axes()[axis].execution() == GridExecution::Parallel)
                 {
                     return Err(KernelInitializationError::OverlappingWindows { parameter });
                 }
@@ -1560,8 +1556,8 @@ mod tests {
         AXIS_INDEX_OPERATION_NAME, ArrayReferenceTransformIndex, AxisIndexOperation,
         COMPOSITE_TRANSPOSE_OPERATION_NAME, CONSTRAIN_SHARDING_OPERATION_NAME, CollectiveOptions, CompareOperation,
         CompositeTransposeOperation, ConditionOperation, ConstrainShardingOperation, CustomRuleDefinition,
-        CustomRuleRegistration, DimensionAddOperation, DimensionBounds, DimensionMulOperation, DimensionType,
-        EagerContext, FlatProgram, LogicalMesh, MeshAxis, MeshAxisType, NotOperation,
+        CustomRuleRegistration, Dimension, DimensionAddOperation, DimensionBounds, DimensionMulOperation,
+        DimensionType, EagerContext, FlatProgram, LogicalMesh, MeshAxis, MeshAxisType, NotOperation,
         PARALLEL_ALL_GATHER_OPERATION_NAME, PARALLEL_REDUCE_OPERATION_NAME, PLACE_OPERATION_NAME,
         ParallelAllGatherOperation, ParallelAllGatherOutputVariance, ParallelReduceOperation, PlaceOperation,
         Placeholder, ProgramBuilder, REFERENCE_FREEZE_OPERATION_NAME, REFERENCE_READ_OPERATION_NAME,
@@ -1573,7 +1569,7 @@ mod tests {
     };
 
     use crate::calls::{KERNEL_CALL_OPERATION_NAME, KernelDefinition, KernelParameter};
-    use crate::grids::{Grid, GridDimension};
+    use crate::grids::{Grid, GridAxis};
     use crate::mappings::BlockMapping;
     use crate::memory::{
         AsyncCopyOperation, MaskedLoadOperation, MaskedStoreOperation, MaskedSwapOperation, ScratchOperation,
@@ -1607,7 +1603,7 @@ mod tests {
         )
         .unwrap();
         KernelCallOperation::new(
-            Grid::new(vec![GridDimension::new(Dimension::Static(programs), GridExecution::Parallel)]).unwrap(),
+            Grid::new(vec![GridAxis::new(Dimension::Static(programs), GridExecution::Parallel)]).unwrap(),
             vec![
                 KernelParameter::new(
                     ArrayType::new_static(DataType::I32, vec![extent]),
@@ -1646,10 +1642,8 @@ mod tests {
         )
         .unwrap();
         KernelCallOperation::new(
-            Grid::new(
-                executions.iter().map(|&execution| GridDimension::new(Dimension::Static(2), execution)).collect(),
-            )
-            .unwrap(),
+            Grid::new(executions.iter().map(|&execution| GridAxis::new(Dimension::Static(2), execution)).collect())
+                .unwrap(),
             vec![
                 KernelParameter::new(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadWrite, mapping)
                     .unwrap(),
@@ -1803,10 +1797,10 @@ mod tests {
 
     /// Builds a write-only `i32[2, 2]` output whose row windows follow only the first grid axis and a read-only
     /// `i32[2, 2 * extent]` input whose windows follow the first and the last grid axis, where `extent` is the extent
-    /// of the last axis. The first axis is parallel with extent 2 and `dimensions` lists the remaining axes.
-    fn carried_call(dimensions: &[(usize, GridExecution)]) -> KernelCallOperation {
-        let rank = dimensions.len() + 1;
-        let extent = dimensions.last().unwrap().0;
+    /// of the last axis. The first axis is parallel with extent 2 and `axes` describes the remaining axes.
+    fn carried_call(axes: &[(usize, GridExecution)]) -> KernelCallOperation {
+        let rank = axes.len() + 1;
+        let extent = axes.last().unwrap().0;
         let mappings = [false, true].map(|input| {
             let mut mapping = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
             let coordinate_types = (0..rank)
@@ -1838,12 +1832,8 @@ mod tests {
             .unwrap()
         });
         let [output, input] = mappings;
-        let mut grid = vec![GridDimension::new(Dimension::Static(2), GridExecution::Parallel)];
-        grid.extend(
-            dimensions
-                .iter()
-                .map(|&(extent, execution)| GridDimension::new(Dimension::Static(extent), execution)),
-        );
+        let mut grid = vec![GridAxis::new(Dimension::Static(2), GridExecution::Parallel)];
+        grid.extend(axes.iter().map(|&(extent, execution)| GridAxis::new(Dimension::Static(extent), execution)));
         KernelCallOperation::new(
             Grid::new(grid).unwrap(),
             vec![
@@ -3487,7 +3477,7 @@ mod tests {
         // An empty launch runs no body, but its extension declarations are structural, so a misclassified extension
         // is rejected for an empty grid exactly as for a grid with one point.
         for programs in [1, 0] {
-            let grid = Grid::new(vec![GridDimension::new(Dimension::Static(programs), GridExecution::Parallel)]);
+            let grid = Grid::new(vec![GridAxis::new(Dimension::Static(programs), GridExecution::Parallel)]);
             let call = KernelCallOperation::new(grid.unwrap(), vec![]).unwrap();
             let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation<TestExtension>>::new();
             builder.add_input(ArrayIrType::Dimension(call.coordinate_types()[0].clone()));
@@ -3569,7 +3559,7 @@ mod tests {
 
         // Nests eight conditions around one extension, where each condition attaches the region of the next one as
         // both of its branches. The extension is reachable along 256 paths, but its declarations are validated once.
-        let grid = Grid::new(vec![GridDimension::new(Dimension::Static(0), GridExecution::Parallel)]);
+        let grid = Grid::new(vec![GridAxis::new(Dimension::Static(0), GridExecution::Parallel)]);
         let call = KernelCallOperation::new(grid.unwrap(), vec![]).unwrap();
         let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation<CountingExtension>>::new();
         builder
@@ -3606,7 +3596,7 @@ mod tests {
         // structural, so the body is rejected for an empty grid exactly as for a grid with one point.
         for completion in [TestExtension::Commit { strict: false }, TestExtension::Wait { strict: false }] {
             for programs in [1, 0] {
-                let grid = Grid::new(vec![GridDimension::new(Dimension::Static(programs), GridExecution::Parallel)]);
+                let grid = Grid::new(vec![GridAxis::new(Dimension::Static(programs), GridExecution::Parallel)]);
                 let call = KernelCallOperation::new(grid.unwrap(), vec![]).unwrap();
                 let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation<TestExtension>>::new();
                 builder.add_input(ArrayIrType::Dimension(call.coordinate_types()[0].clone()));
@@ -4280,7 +4270,7 @@ mod tests {
             })
             .to_vec();
         let call = KernelCallOperation::new(
-            Grid::new(vec![GridDimension::new(Dimension::Static(2), GridExecution::Sequential); 2]).unwrap(),
+            Grid::new(vec![GridAxis::new(Dimension::Static(2), GridExecution::Sequential); 2]).unwrap(),
             parameters,
         )
         .unwrap();
@@ -4371,10 +4361,10 @@ mod tests {
     fn test_validate_kernel_initialization_first_step_initialization_requires_one_sequential_axis() {
         // A window repeated along a parallel axis or along two axes has no carry axis, so the conditional write is not
         // credited, and body qualification rejects the accumulation before launch qualification sees the overlap.
-        for dimensions in
+        for axes in
             [vec![(3, GridExecution::Parallel)], vec![(2, GridExecution::Sequential), (3, GridExecution::Sequential)]]
         {
-            let call = carried_call(&dimensions);
+            let call = carried_call(&axes);
             let body = carried_body(&call, 0, false);
             let region = body.entry_region_ref().id();
             assert_eq!(
@@ -4593,7 +4583,7 @@ mod tests {
         // Structural loop, operation, and completion-protocol checks run across every region in the closure, even on
         // an empty launch (i.e., `programs == 0`) and inside an untaken `k == 0` branch on `extent == 1`.
         let empty_call = KernelCallOperation::new(
-            Grid::new(vec![GridDimension::new(Dimension::Static(0), GridExecution::Parallel)]).unwrap(),
+            Grid::new(vec![GridAxis::new(Dimension::Static(0), GridExecution::Parallel)]).unwrap(),
             vec![],
         )
         .unwrap();
@@ -4964,8 +4954,8 @@ mod tests {
                     .unwrap()
                 })
                 .collect::<Vec<_>>();
-            let mut grid = vec![GridDimension::new(Dimension::Static(first), GridExecution::Parallel)];
-            grid.extend((0..carried).map(|_| GridDimension::new(Dimension::Static(2), GridExecution::Sequential)));
+            let mut grid = vec![GridAxis::new(Dimension::Static(first), GridExecution::Parallel)];
+            grid.extend((0..carried).map(|_| GridAxis::new(Dimension::Static(2), GridExecution::Sequential)));
             let call = KernelCallOperation::new(Grid::new(grid).unwrap(), parameters).unwrap();
             let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
             for parameter in call.parameters() {
@@ -4991,17 +4981,16 @@ mod tests {
             Err(KernelInitializationError::IncompleteOutput { parameter: 0 }),
         );
         // A grid with that many nonzero static carry axes is already rejected by `Grid::new`.
-        let mut overflowing_grid = vec![GridDimension::new(Dimension::Static(1), GridExecution::Parallel)];
-        overflowing_grid.extend(
-            (0..usize::BITS as usize).map(|_| GridDimension::new(Dimension::Static(2), GridExecution::Sequential)),
-        );
+        let mut overflowing_grid = vec![GridAxis::new(Dimension::Static(1), GridExecution::Parallel)];
+        overflowing_grid
+            .extend((0..usize::BITS as usize).map(|_| GridAxis::new(Dimension::Static(2), GridExecution::Sequential)));
         assert_eq!(Grid::new(overflowing_grid), Err(GridError::ProgramCountOverflow));
     }
 
     #[test]
     fn test_validate_kernel_initialization_program_count_overflow() {
         assert_eq!(
-            Grid::new(vec![GridDimension::new(Dimension::Static(usize::MAX / 2), GridExecution::Sequential); 2]),
+            Grid::new(vec![GridAxis::new(Dimension::Static(usize::MAX / 2), GridExecution::Sequential); 2]),
             Err(GridError::ProgramCountOverflow),
         );
     }
@@ -5029,7 +5018,7 @@ mod tests {
         .unwrap();
         assert_eq!(mapping.tiling_axes(), None);
         let non_empty = KernelCallOperation::new(
-            Grid::new(vec![GridDimension::new(Dimension::Static(1), GridExecution::Parallel)]).unwrap(),
+            Grid::new(vec![GridAxis::new(Dimension::Static(1), GridExecution::Parallel)]).unwrap(),
             vec![
                 KernelParameter::new(
                     ArrayType::new_static(DataType::I32, vec![1]),
@@ -5100,7 +5089,7 @@ mod tests {
             )
             .unwrap();
             let call = KernelCallOperation::new(
-                Grid::new(vec![GridDimension::new(Dimension::Static(2), GridExecution::Parallel); rank]).unwrap(),
+                Grid::new(vec![GridAxis::new(Dimension::Static(2), GridExecution::Parallel); rank]).unwrap(),
                 vec![
                     KernelParameter::new(
                         ArrayType::new_static(DataType::I32, vec![2, 2]),

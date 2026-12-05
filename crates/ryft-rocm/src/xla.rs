@@ -150,13 +150,13 @@ impl<Extension: Operation<Type = Type>> KernelOutputEmbedding<RocmKernelArtifact
             }
         }
         let mut parallel = 1usize;
-        for dimension in logical.grid().dimensions() {
-            let Dimension::Static(extent) = dimension.extent() else {
+        for axis in logical.grid().axes() {
+            let Dimension::Static(extent) = axis.extent() else {
                 return Err(KernelEmbeddingError::Invalid {
                     message: "rocm embedding requires a static parallel grid".into(),
                 });
             };
-            if dimension.execution() != GridExecution::Parallel {
+            if axis.execution() != GridExecution::Parallel {
                 return Err(KernelEmbeddingError::Invalid {
                     message: "rocm embedding requires a static parallel grid".into(),
                 });

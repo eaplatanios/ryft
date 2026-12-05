@@ -158,9 +158,8 @@ pub fn deserialize_bounded_strings<'de, D: Deserializer<'de>>(deserializer: D) -
 /// Serialization helpers for the bytes of one literal. Human-readable formats carry the bytes as one lowercase
 /// hexadecimal string, which is several times smaller than a sequence of numbers, and every other format carries
 /// them as a native byte string. Parsing does not bound the bytes, because it cannot see the literal budget of the
-/// [`SerializationDecoder`](super::SerializationDecoder), which is charged when the literal is decoded. Refer to
-/// [`SerializationDecoder::reserve_literal_bytes`](super::SerializationDecoder::reserve_literal_bytes) for more
-/// information.
+/// [`SerializationDecoder`], which is charged when the literal is decoded. Refer to
+/// [`SerializationDecoder::reserve_literal_bytes`] for more information.
 pub(crate) mod literal_bytes {
     use serde::{Deserializer, Serializer};
 

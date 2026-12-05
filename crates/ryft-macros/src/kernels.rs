@@ -144,8 +144,7 @@ pub(crate) struct KernelCodeGenerator {
     /// Constraint over the shapes of the arguments, provided through the `requires = ...` argument.
     requirement: Option<syn::Expr>,
 
-    /// [`GridAxis`]es declared through the `grid(...)` argument, in order, which is [`None`] when the kernel declares
-    /// no grid.
+    /// Grid axes in declaration order, or [`None`] if the kernel omits the `grid(...)` argument.
     grid: Option<Vec<GridAxis>>,
 
     /// [`Parameter`]s of the kernel, in declaration order.
@@ -258,8 +257,8 @@ impl KernelCodeGenerator {
     }
 
     /// Extracts the kernel namespace path from the `crate = "..."` argument, which defaults to `ryft::kernels`, the
-    /// shape requirement from the `requires = ...` argument, and the [`GridAxis`]es from the `grid(...)` argument of
-    /// the attribute. Each grid axis is written as `name = extent`, `name = parallel(extent)`, or
+    /// shape requirement from the `requires = ...` argument, and the grid axes from the `grid(...)` argument.
+    /// Each [`GridAxis`] is written as `name = extent`, `name = parallel(extent)`, or
     /// `name = sequential(extent)`, where `extent` is shape metadata, and grid axis names must be unique.
     fn extract_arguments(
         attributes: TokenStream,
@@ -634,7 +633,7 @@ impl KernelCodeGenerator {
         self.parameters.iter().filter(|parameter| parameter.access == Access::Prefetch)
     }
 
-    /// Returns the [`GridAxis`]es of the kernel, which are empty when it declares no grid.
+    /// Returns the grid axes in declaration order, or an empty slice if the kernel declares no grid.
     fn axes(&self) -> &[GridAxis] {
         self.grid.as_deref().unwrap_or_default()
     }
@@ -968,7 +967,7 @@ impl KernelCodeGenerator {
                 let execution = if *sequential { quote!(Sequential) } else { quote!(Parallel) };
                 let name = name.unraw().to_string();
                 Ok(quote! {
-                    #kernels::GridDimension::new(
+                    #kernels::GridAxis::new(
                         #core::arrays::Dimension::Static(#extent),
                         #kernels::GridExecution::#execution,
                     )
@@ -1115,7 +1114,7 @@ impl KernelCodeGenerator {
                     if self.axes().iter().any(|axis| same_name(&axis.name, name)) {
                         return Err(syn::Error::new_spanned(
                             name,
-                            "kernel grid axis cannot be used as static shape metadata",
+                            "kernel grid coordinate cannot be used as static shape metadata",
                         ));
                     }
                 }
@@ -2361,12 +2360,11 @@ impl KernelCodeGenerator {
 
     /// Generates the lowering of a helper call, whose name and number of arguments are matched against a closed table
     /// (i.e., `zeros::<T>(shape)`, `ones::<T>(shape)`, `full(shape, literal)`, `iota::<T>(extent)`,
-    /// `iota_nd::<T>(shape, dimension)`, `scratch::<T>(shape)`, `scratch_aligned::<T>(shape, alignment)`,
+    /// `iota_nd::<T>(shape, axis)`, `scratch::<T>(shape)`, `scratch_aligned::<T>(shape, alignment)`,
     /// `concatenate([inputs], axis)`, and `select(mask, on_true, on_false)`). Shapes, extents, axes, and alignments
     /// are shape metadata, `T` is the element type, and `full` may also name its element type explicitly (e.g.,
     /// `full::<f32>(shape, 0.5)`) instead of taking it from its literal. `iota` counts along the only axis of a
-    /// vector, `iota_nd` counts along `dimension` of a multi-dimensional shape, and `scratch` uses the natural
-    /// alignment of `T`.
+    /// vector, `iota_nd` counts along the selected axis of a tile, and `scratch` uses the natural alignment of `T`.
     fn generate_call(&self, call: &syn::ExprCall, scope: &Scope) -> syn::Result<TokenStream> {
         let Self { kernels, core, .. } = self;
         let syn::Expr::Path(syn::ExprPath { qself: None, path, .. }) = ungroup(&call.func) else {
@@ -2437,8 +2435,8 @@ impl KernelCodeGenerator {
             }
             "iota_nd" => {
                 let shape = self.generate_shape(&call.args[0], true)?;
-                let dimension = self.generate_shape(&call.args[1], true)?;
-                Ok(quote!(#kernels::iota::<#element, _>(&__kernel_context, #shape, #dimension)?))
+                let axis = self.generate_shape(&call.args[1], true)?;
+                Ok(quote!(#kernels::iota::<#element, _>(&__kernel_context, #shape, #axis)?))
             }
             "scratch" | "scratch_aligned" => {
                 let shape = self.generate_shape(&call.args[0], true)?;
@@ -2648,13 +2646,13 @@ impl KernelCodeGenerator {
             (Some(constant), None) if is_dimension(&binary.right) => Some((&binary.right, mirrored, constant?)),
             _ => None,
         };
-        if let Some((axis, direction, constant)) = dimension {
-            let axis = self.generate_value(axis, scope)?;
+        if let Some((expression, direction, constant)) = dimension {
+            let value = self.generate_value(expression, scope)?;
             let direction = format_ident!("{}", direction);
             return Ok(quote! {
                 #kernels::compare_dimension(
                     &__kernel_context,
-                    &(#axis),
+                    &(#value),
                     #core::operations::ComparisonDirection::#direction,
                     #constant,
                 )?
@@ -4100,8 +4098,8 @@ mod tests {
 
     #[test]
     fn test_kernel_code_generator_generate_definition_mapped() {
-        // Every argument is checked and every output type is constructed, and the grid axes and the prefetched values
-        // are bound after the references.
+        // Every argument is checked and every output type is constructed, and the grid coordinates and prefetched
+        // values are bound after the references.
         let generator = mapped_generator();
         let operation = generator.generate_operation().unwrap();
         let (module_documentation, definition_documentation) = definition_documentation("update");
@@ -4208,14 +4206,14 @@ mod tests {
             quote! {
                 kernels::mapped_call(
                     kernels::Grid::new(::std::vec![
-                        kernels::GridDimension::new(
+                        kernels::GridAxis::new(
                             kernels::__private::core::arrays::Dimension::Static(
                                 kernels::__private::shape_div_ceil(kernels::__private::static_extent(left, 0usize)?, 8)?
                             ),
                             kernels::GridExecution::Parallel,
                         )
                         .with_name("i")?,
-                        kernels::GridDimension::new(
+                        kernels::GridAxis::new(
                             kernels::__private::core::arrays::Dimension::Static(4),
                             kernels::GridExecution::Sequential,
                         )
@@ -4274,7 +4272,7 @@ mod tests {
                 .map_err(|error| error.to_string())
         };
 
-        // Grid axes, prefetched values, and constants combine through operators and functions.
+        // Grid coordinates, prefetched values, and constants combine through operators and functions.
         assert_eq!(
             mapping(parse_quote!((k % 2).max(offset).saturating_sub(i / 2).min(left.shape()[1]))),
             Ok(quote! {
@@ -4375,6 +4373,10 @@ mod tests {
         assert_eq!(
             error(parse_quote!(indices.shape()[1])),
             "shape axis `1` is out of bounds for kernel input `indices` with rank `1`",
+        );
+        assert_eq!(
+            mapped_generator().generate_shape(&parse_quote!(k), false).unwrap_err().to_string(),
+            "kernel grid coordinate cannot be used as static shape metadata",
         );
     }
 
@@ -5421,8 +5423,8 @@ mod tests {
             .to_string()),
         );
 
-        // A grid axis compared with an integer literal compares a dimension with a constant, and the direction is
-        // mirrored when the literal is on the left.
+        // Comparing a grid coordinate with an integer literal compares a dimension value with a constant. A literal
+        // on the left reverses the comparison direction.
         let dimension = |direction: TokenStream, constant: usize| {
             quote! {
                 kernels::compare_dimension(

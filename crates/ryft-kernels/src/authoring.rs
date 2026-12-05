@@ -57,7 +57,7 @@ use ryft_core::{
 };
 
 use crate::calls::{KernelCallOperation, KernelDefinition, KernelError, KernelParameter};
-use crate::grids::{Grid, GridDimension, GridExecution};
+use crate::grids::{Grid, GridAxis, GridExecution};
 use crate::indexing::{TileLoadOperation, TileStoreOperation};
 use crate::interpretation::DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS;
 use crate::mappings::{BlockMapping, BlockMappingError, BoundaryPolicy};
@@ -162,10 +162,9 @@ pub fn call_kernel_in<C: KernelCallContext>(
 ///
 /// Host arrays are interpreted through [`KernelDefinition::interpret`] with
 /// [`DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS`] as the maximum grid size to enumerate during qualification.
-/// Qualification enumerates the grid when the mapping of a parameter is not recognized by
-/// [`BlockMapping::tiling_axes`] or when its recognized axes repeat a grid axis (e.g., the diagonal element starts
-/// `(i, i)`, for which `tiling_axes` returns `Some`). Grid points are otherwise not capped, and replay has no step
-/// limit because kernel bodies admit only bounded loops.
+/// Qualification enumerates the grid when [`BlockMapping::tiling_axes`] cannot recognize a parameter's mapping or
+/// when several block axes use the same grid coordinate (e.g., the diagonal element starts `(i, i)`). Grid points
+/// are otherwise not capped, and replay has no step limit because kernel bodies admit only bounded loops.
 pub trait KernelCall: Clone + Typed<Type = ArrayType> {
     /// Invokes or stages one portable definition with its ordinary array inputs and results.
     fn call_kernel(definition: &KernelDefinition, inputs: &[Self]) -> Result<Vec<Self>, ProgramError>;
@@ -350,9 +349,8 @@ pub enum ParameterWindow {
         indices: Vec<MappingExpression>,
     },
 
-    /// Block whose element start along each axis is an arbitrary expression. A start that is a constant zero, or a
-    /// grid coordinate along an axis whose block extent is 1, is recognized by [`BlockMapping::tiling_axes`], and
-    /// every other start leaves the mapping without a separable tiling proof.
+    /// Block whose element start along each axis is an arbitrary expression. [`BlockMapping::tiling_axes`] recognizes
+    /// a constant zero start or a mapping input scaled by the block extent. A unit extent admits the input directly.
     ElementStarts {
         /// Static extents of the block, including any elements that a masked window must exclude.
         block_shape: Vec<usize>,
@@ -392,17 +390,17 @@ pub fn mapped_call(
     prefetch_types: Vec<ArrayType>,
 ) -> Result<KernelCallOperation, KernelError> {
     let mut input_types = grid
-        .dimensions()
+        .axes()
         .iter()
         .enumerate()
-        .map(|(axis, dimension)| {
+        .map(|(index, axis)| {
             // A coordinate is at most the maximum extent of its axis minus one, and `Grid::new` guarantees that every
             // dynamic extent has a finite upper bound, which is exclusive.
-            let maximum = match dimension.extent() {
+            let maximum = match axis.extent() {
                 Dimension::Static(extent) => *extent,
                 Dimension::Dynamic(variable) => variable.bounds().upper().unwrap().saturating_sub(1),
             };
-            let name = dimension.name().map_or_else(|| format!("grid_axis_{axis}"), str::to_string);
+            let name = axis.name().map_or_else(|| format!("grid_axis_{index}"), str::to_string);
             DimensionType::new(name, DimensionBounds::non_negative(Some(maximum.max(1))).unwrap())
         })
         .collect::<Vec<_>>();
@@ -410,7 +408,7 @@ pub fn mapped_call(
         (0..prefetch_types.len())
             .map(|index| DimensionType::new(format!("prefetch_{index}"), DimensionBounds::unbounded())),
     );
-    let grid_rank = grid.dimensions().len();
+    let grid_rank = grid.rank();
     let parameters = parameters
         .into_iter()
         .enumerate()
@@ -1170,7 +1168,7 @@ where
 }
 
 /// Constructs a statically shaped tile with the canonical element type of `T` whose elements count up from zero along
-/// the axis `dimension` and are constant along every other axis, through the ordinary [`IotaOperation`]. For example,
+/// `axis` and are constant along every other axis, through the ordinary [`IotaOperation`]. For example,
 /// `iota::<i32, _>(context, [n], 0)` stages the vector `[0, 1, ..., n - 1]`.
 ///
 /// # Errors
@@ -1179,12 +1177,12 @@ where
 pub fn iota<T: ArrayElement, C: Context<Type = ArrayIrType>>(
     context: &C,
     shape: impl Into<Vec<usize>>,
-    dimension: usize,
+    axis: usize,
 ) -> Result<C::Value, ProgramError>
 where
     C::Operation: From<ArrayIrOperation<Array>>,
 {
-    let operation = IotaOperation::new(ArrayType::new_static(T::data_type(), shape), dimension)?;
+    let operation = IotaOperation::new(ArrayType::new_static(T::data_type(), shape), axis)?;
     let operation = ArrayIrOperation::<Array>::from(ArrayOperation::Iota(operation));
     bind_one(context, operation, Vec::new(), &[])
 }
@@ -1248,7 +1246,7 @@ pub fn tiled_call(
         .zip(&block_shape)
         .map(|(&extent, &block)| shape_div_ceil(extent, block))
         .collect::<Result<Vec<_>, _>>()?;
-    let grid = Grid::new(extents.iter().map(|&extent| GridDimension::new(extent, GridExecution::Parallel)).collect())?;
+    let grid = Grid::new(extents.iter().map(|&extent| GridAxis::new(extent, GridExecution::Parallel)).collect())?;
     let mut parameters = input_types
         .iter()
         .map(|r#type| (r#type.clone(), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray))
@@ -1598,9 +1596,9 @@ mod tests {
             indices: axes.map(MappingExpression::GridCoordinate).to_vec(),
         };
         let grid = Grid::new(vec![
-            GridDimension::new(m.div_ceil(block), GridExecution::Parallel).with_name("i").unwrap(),
-            GridDimension::new(n.div_ceil(block), GridExecution::Parallel).with_name("j").unwrap(),
-            GridDimension::new(k.div_ceil(block), GridExecution::Sequential).with_name("k").unwrap(),
+            GridAxis::new(m.div_ceil(block), GridExecution::Parallel).with_name("i").unwrap(),
+            GridAxis::new(n.div_ceil(block), GridExecution::Parallel).with_name("j").unwrap(),
+            GridAxis::new(k.div_ceil(block), GridExecution::Sequential).with_name("k").unwrap(),
         ])
         .unwrap();
         let operation = mapped_call(
@@ -1777,8 +1775,8 @@ mod tests {
     fn test_mapped_call() {
         // A whole array window, a tiled block, and an element offset window over a grid with one named axis.
         let grid = Grid::new(vec![
-            GridDimension::new(3usize, GridExecution::Parallel).with_name("i").unwrap(),
-            GridDimension::new(2usize, GridExecution::Sequential),
+            GridAxis::new(3usize, GridExecution::Parallel).with_name("i").unwrap(),
+            GridAxis::new(2usize, GridExecution::Sequential),
         ])
         .unwrap();
         let operation = mapped_call(
@@ -1811,7 +1809,7 @@ mod tests {
             vec![ArrayType::scalar(DataType::I32)],
         )
         .unwrap();
-        assert_eq!(operation.grid().named_axis("i"), Some(0));
+        assert_eq!(operation.grid().axis_index_by_name("i"), Some(0));
         assert_eq!(operation.coordinate_types().len(), 2);
         assert_eq!(operation.prefetch_types(), &[ArrayType::scalar(DataType::I32)]);
         let mappings = operation.parameters().iter().map(KernelParameter::mapping).collect::<Vec<_>>();
@@ -1873,7 +1871,7 @@ mod tests {
     fn test_mapped_call_element_starts() {
         // The input windows run backwards through the input, which no separable tiling proof describes, so
         // qualification enumerates the grid.
-        let grid = Grid::new(vec![GridDimension::new(3usize, GridExecution::Parallel)]).unwrap();
+        let grid = Grid::new(vec![GridAxis::new(3usize, GridExecution::Parallel)]).unwrap();
         let reversed =
             MappingExpression::Constant(4) - MappingExpression::GridCoordinate(0) * MappingExpression::Constant(2);
         let operation = mapped_call(
@@ -1924,7 +1922,7 @@ mod tests {
         let prefetch = || MappingExpression::Prefetch(0);
         let constant = MappingExpression::Constant;
         let operation = mapped_call(
-            Grid::new(vec![GridDimension::new(8usize, GridExecution::Parallel)]).unwrap(),
+            Grid::new(vec![GridAxis::new(8usize, GridExecution::Parallel)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::I32, [64; 8]),
                 KernelParameterAccess::ReadOnly,
@@ -1959,7 +1957,7 @@ mod tests {
     fn test_mapped_call_prefetch() {
         // The input window starts at the block whose index is the prefetched scalar.
         let operation = mapped_call(
-            Grid::new(vec![GridDimension::new(1usize, GridExecution::Parallel)]).unwrap(),
+            Grid::new(vec![GridAxis::new(1usize, GridExecution::Parallel)]).unwrap(),
             vec![
                 (
                     ArrayType::new_static(DataType::I32, [8]),
@@ -1979,6 +1977,8 @@ mod tests {
             vec![ArrayType::scalar(DataType::I32)],
         )
         .unwrap();
+        // Input 0 is the grid coordinate. The only block axis uses input 1, the prefetched value.
+        assert_eq!(operation.parameters()[0].mapping().tiling_axes(), Some(vec![Some(1)]));
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _coordinates)| {
             references[1].write(&references[0].read()?)
         })
@@ -2002,7 +2002,7 @@ mod tests {
             indices: vec![MappingExpression::GridCoordinate(0)],
         };
         let operation = mapped_call(
-            Grid::new(vec![GridDimension::new(2usize, GridExecution::Parallel)]).unwrap(),
+            Grid::new(vec![GridAxis::new(2usize, GridExecution::Parallel)]).unwrap(),
             vec![
                 (ArrayType::new_static(DataType::F32, [4]), KernelParameterAccess::ReadOnly, window()),
                 (ArrayType::new_static(DataType::I32, [4]), KernelParameterAccess::WriteOnly, window()),
@@ -2032,7 +2032,7 @@ mod tests {
         // Each grid point increments its own element of the first parameter and atomically increments the whole second
         // parameter, whose windows overlap across the parallel grid.
         let operation = mapped_call(
-            Grid::new(vec![GridDimension::new(3usize, GridExecution::Parallel)]).unwrap(),
+            Grid::new(vec![GridAxis::new(3usize, GridExecution::Parallel)]).unwrap(),
             vec![
                 (
                     ArrayType::new_static(DataType::I32, [3]),
@@ -2063,7 +2063,7 @@ mod tests {
 
     #[test]
     fn test_mapped_call_invalid() {
-        let grid = || Grid::new(vec![GridDimension::new(2usize, GridExecution::Parallel)]).unwrap();
+        let grid = || Grid::new(vec![GridAxis::new(2usize, GridExecution::Parallel)]).unwrap();
         let vector = ArrayType::new_static(DataType::I32, [4]);
         let window = |indices: Vec<MappingExpression>| ParameterWindow::BlockIndices {
             block_shape: vec![2],
@@ -2155,7 +2155,7 @@ mod tests {
     #[test]
     fn test_mapped_call_invalid_prefetch_index() {
         // The prefetch index is checked against the prefetch suffix, so it cannot overflow into the grid coordinates.
-        let grid = Grid::new(vec![GridDimension::new(2usize, GridExecution::Parallel)]).unwrap();
+        let grid = Grid::new(vec![GridAxis::new(2usize, GridExecution::Parallel)]).unwrap();
         let window = ParameterWindow::BlockIndices {
             block_shape: vec![2],
             boundary: BoundaryPolicy::InBounds,
@@ -2637,7 +2637,7 @@ mod tests {
     fn test_masked_load() {
         // The input window extends past its array, so its padding elements take the fill value as well.
         let operation = mapped_call(
-            Grid::new(vec![GridDimension::new(1usize, GridExecution::Parallel)]).unwrap(),
+            Grid::new(vec![GridAxis::new(1usize, GridExecution::Parallel)]).unwrap(),
             vec![
                 (
                     ArrayType::new_static(DataType::I32, [2]),
@@ -2711,7 +2711,7 @@ mod tests {
     #[test]
     fn test_masked_load_or() {
         let operation = mapped_call(
-            Grid::new(vec![GridDimension::new(2usize, GridExecution::Parallel)]).unwrap(),
+            Grid::new(vec![GridAxis::new(2usize, GridExecution::Parallel)]).unwrap(),
             vec![
                 (
                     ArrayType::new_static(DataType::I32, [3]),
@@ -2809,7 +2809,7 @@ mod tests {
     fn test_masked_store() {
         // A store under the validity mask of its own window initializes the masked write-only output.
         let operation = mapped_call(
-            Grid::new(vec![GridDimension::new(2usize, GridExecution::Parallel)]).unwrap(),
+            Grid::new(vec![GridAxis::new(2usize, GridExecution::Parallel)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::I32, [3]),
                 KernelParameterAccess::WriteOnly,
@@ -2842,7 +2842,7 @@ mod tests {
         };
         let r#type = ArrayType::new_static(DataType::I32, [5]);
         let operation = mapped_call(
-            Grid::new(vec![GridDimension::new(2usize, GridExecution::Parallel)]).unwrap(),
+            Grid::new(vec![GridAxis::new(2usize, GridExecution::Parallel)]).unwrap(),
             vec![
                 (r#type.clone(), KernelParameterAccess::ReadWrite, window()),
                 (r#type, KernelParameterAccess::WriteOnly, window()),
@@ -2911,7 +2911,7 @@ mod tests {
             indices: vec![MappingExpression::GridCoordinate(0)],
         };
         let operation = mapped_call(
-            Grid::new(vec![GridDimension::new(2usize, GridExecution::Parallel)]).unwrap(),
+            Grid::new(vec![GridAxis::new(2usize, GridExecution::Parallel)]).unwrap(),
             vec![
                 (
                     ArrayType::new_static(DataType::I32, [3]),
@@ -2940,7 +2940,7 @@ mod tests {
     #[test]
     fn test_accumulate() {
         let operation = mapped_call(
-            Grid::new(vec![GridDimension::new(3usize, GridExecution::Parallel)]).unwrap(),
+            Grid::new(vec![GridAxis::new(3usize, GridExecution::Parallel)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::I32, [3]),
                 KernelParameterAccess::ReadWrite,
@@ -2978,7 +2978,7 @@ mod tests {
     fn test_accumulate_masked() {
         // The edge window of the second grid point loads, adds, and publishes only its one valid element.
         let operation = mapped_call(
-            Grid::new(vec![GridDimension::new(2usize, GridExecution::Parallel)]).unwrap(),
+            Grid::new(vec![GridAxis::new(2usize, GridExecution::Parallel)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::I32, [3]),
                 KernelParameterAccess::ReadWrite,
@@ -3024,7 +3024,7 @@ mod tests {
         let accumulate_into = |boundary: BoundaryPolicy, value: Array| {
             let extent = if boundary == BoundaryPolicy::InBounds { 4 } else { 3 };
             let operation = mapped_call(
-                Grid::new(vec![GridDimension::new(2usize, GridExecution::Parallel)]).unwrap(),
+                Grid::new(vec![GridAxis::new(2usize, GridExecution::Parallel)]).unwrap(),
                 vec![(
                     ArrayType::new_static(DataType::I32, [extent]),
                     KernelParameterAccess::ReadWrite,
@@ -3331,7 +3331,7 @@ mod tests {
 
         // The comparison of a grid coordinate with a constant stays a staged instruction over a constant atom.
         let operation = mapped_call(
-            Grid::new(vec![GridDimension::new(2usize, GridExecution::Sequential)]).unwrap(),
+            Grid::new(vec![GridAxis::new(2usize, GridExecution::Sequential)]).unwrap(),
             vec![(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray)],
             vec![],
         )

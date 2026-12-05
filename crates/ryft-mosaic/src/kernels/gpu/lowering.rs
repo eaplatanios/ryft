@@ -651,18 +651,18 @@ pub(super) fn validate<Extension: KernelExtension + Into<GpuOperation>>(
                     .instructions()
                     .iter()
                     .find(|candidate| candidate.outputs().contains(&instruction.inputs()[1]));
-                let grid_dimensions = kernel.definition().operation().grid().dimensions();
+                let grid_axes = kernel.definition().operation().grid().axes();
                 instruction_id.region() == entry.id()
                     && consistent_destination
                     && source.is_some_and(|index| {
                         kernel.definition().operation().parameters().get(index).is_some_and(|parameter| {
-                            parameter.mapping().tiling_axes().is_some_and(|axes| {
-                                axes.iter().all(|axis| {
-                                    axis.is_none_or(|grid_axis| {
+                            parameter.mapping().tiling_axes().is_some_and(|tiling| {
+                                tiling.iter().all(|input| {
+                                    input.is_none_or(|input_index| {
                                         !options.tma()
-                                            && grid_dimensions
-                                                .get(grid_axis)
-                                                .is_some_and(|dimension| dimension.extent() == &Dimension::Static(1))
+                                            && grid_axes
+                                                .get(input_index)
+                                                .is_some_and(|axis| axis.extent() == &Dimension::Static(1))
                                     })
                                 })
                             }) && parameter
@@ -708,10 +708,10 @@ pub(super) fn module<'c, 't, Extension: KernelExtension + Into<GpuOperation>>(
     let call = kernel.definition().operation();
     let parallel_count = call
         .grid()
-        .dimensions()
+        .axes()
         .iter()
         .zip(&plan.grid_extents)
-        .filter(|(dimension, _)| dimension.execution() == GridExecution::Parallel)
+        .filter(|(axis, _)| axis.execution() == GridExecution::Parallel)
         .map(|(_, extent)| *extent)
         .product::<usize>();
     let empty = plan.grid_extents.contains(&0);
@@ -828,7 +828,7 @@ pub(super) fn module<'c, 't, Extension: KernelExtension + Into<GpuOperation>>(
             let mut remaining = block.argument(if target.blocks_per_cluster() == 2 { 12 } else { 0 })?.as_ref();
             let mut coordinates = vec![lowering.index(block, 0)?; plan.grid_extents.len()];
             for axis in (0..coordinates.len()).rev() {
-                if call.grid().dimensions()[axis].execution() == GridExecution::Parallel {
+                if call.grid().axes()[axis].execution() == GridExecution::Parallel {
                     let extent = lowering.index(block, plan.grid_extents[axis])?;
                     coordinates[axis] = append(block, arith::remui(remaining, extent, location)?)?;
                     remaining = append(block, arith::divui(remaining, extent, location)?)?;
@@ -868,7 +868,7 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<(), Error> {
         let call = kernel.definition().operation();
         if axis < coordinates.len() {
-            if call.grid().dimensions()[axis].execution() == GridExecution::Parallel {
+            if call.grid().axes()[axis].execution() == GridExecution::Parallel {
                 return self.grid(block, kernel, plan, globals, coordinates, axis + 1);
             }
             let lower = self.index(block, 0)?;
@@ -1731,7 +1731,7 @@ mod tests {
         ReferenceWriteOperation, TypeError, WhileOperation,
     };
     use ryft_kernels::{
-        AsyncCopyOperation, Grid, GridDimension, KernelCallOperation, KernelDefinition, KernelParameterAccess,
+        AsyncCopyOperation, Grid, GridAxis, KernelCallOperation, KernelDefinition, KernelParameterAccess,
         MappingExpression, MaskedLoadOperation, ParameterWindow, ScratchOperation, WaitOperation, accumulate,
         compare_dimension, mapped_call, masked_store, whole_array_parameter, window_mask,
     };
@@ -1827,7 +1827,7 @@ mod tests {
     fn unreachable_tile_load_definitions() -> Vec<KernelDefinition> {
         let source = ArrayType::new_static(DataType::F32, [4]);
         let empty_grid = mapped_call(
-            Grid::new(vec![GridDimension::parallel(0usize)]).unwrap(),
+            Grid::new(vec![GridAxis::parallel(0usize)]).unwrap(),
             vec![
                 (source.clone(), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray),
                 (
@@ -2074,7 +2074,7 @@ mod tests {
     #[test]
     fn test_module_cluster_coordinates() {
         use ryft_mlir::{BlockArgumentRef, OperationResultRef};
-        let grid = Grid::new(vec![GridDimension::new(Dimension::Static(4), GridExecution::Parallel)]).unwrap();
+        let grid = Grid::new(vec![GridAxis::new(Dimension::Static(4), GridExecution::Parallel)]).unwrap();
         let definition: KernelDefinition =
             KernelDefinition::trace(KernelCallOperation::new(grid, vec![]).unwrap(), |_| Ok(())).unwrap();
         let verified = VerifiedKernel::new(&definition, 4).unwrap();
@@ -2236,7 +2236,7 @@ mod tests {
     fn test_module_window_mask() {
         // The second window has one valid element, and a store under the window mask initializes the masked output.
         let operation = mapped_call(
-            Grid::new(vec![GridDimension::new(Dimension::Static(2), GridExecution::Parallel)]).unwrap(),
+            Grid::new(vec![GridAxis::new(Dimension::Static(2), GridExecution::Parallel)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::I32, [3]),
                 KernelParameterAccess::WriteOnly,
@@ -2284,7 +2284,7 @@ mod tests {
     fn test_module_dimension_comparison() {
         // The first step of the sequential axis zeroes the output block, and every step then adds its input block, so
         // the comparison of the step coordinate with zero becomes the predicate of the native condition.
-        let grid = Grid::new(vec![GridDimension::new(Dimension::Static(2), GridExecution::Sequential)]).unwrap();
+        let grid = Grid::new(vec![GridAxis::new(Dimension::Static(2), GridExecution::Sequential)]).unwrap();
         let window = |index| ParameterWindow::BlockIndices {
             block_shape: vec![2],
             boundary: BoundaryPolicy::InBounds,
@@ -2717,7 +2717,7 @@ mod tests {
         // which admission rejects in a block mapping exactly as lowering does.
         let coordinate = || Box::new(MappingExpression::GridCoordinate(0));
         let operation = mapped_call(
-            Grid::new(vec![GridDimension::new(Dimension::Static(2), GridExecution::Parallel)]).unwrap(),
+            Grid::new(vec![GridAxis::new(Dimension::Static(2), GridExecution::Parallel)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::F32, [2]),
                 KernelParameterAccess::ReadOnly,
@@ -2769,8 +2769,7 @@ mod tests {
         for (extent, expected) in
             [(0, vec!["gpu.launch", "gpu.terminator"]), (2, vec!["gpu.launch", "scf.for", "gpu.terminator"])]
         {
-            let grid =
-                Grid::new(vec![GridDimension::new(Dimension::Static(extent), GridExecution::Sequential)]).unwrap();
+            let grid = Grid::new(vec![GridAxis::new(Dimension::Static(extent), GridExecution::Sequential)]).unwrap();
             let definition: KernelDefinition =
                 KernelDefinition::trace(KernelCallOperation::new(grid, vec![]).unwrap(), |_| Ok(())).unwrap();
             let verified = VerifiedKernel::new(&definition, 2).unwrap();
@@ -3127,7 +3126,7 @@ mod tests {
     #[test]
     fn test_module_while_preserves_dimension_captures() {
         for replace_coordinate in [false, true] {
-            let grid = Grid::new(vec![GridDimension::new(Dimension::Static(2), GridExecution::Parallel)]).unwrap();
+            let grid = Grid::new(vec![GridAxis::new(Dimension::Static(2), GridExecution::Parallel)]).unwrap();
             let definition: KernelDefinition =
                 KernelDefinition::trace(KernelCallOperation::new(grid, vec![]).unwrap(), |(_, coordinates)| {
                     let context = coordinates[0].context().clone();

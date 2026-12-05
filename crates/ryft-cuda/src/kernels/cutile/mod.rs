@@ -607,14 +607,14 @@ impl Configuration {
 /// Computes the physical tile grid shared by lowering and runtime manifest verification.
 fn launch_grid(kernel: &VerifiedKernel<'_, NoKernelExtension>) -> Result<[u32; 3], Error> {
     let mut parallel = 1usize;
-    for dimension in kernel.definition().operation().grid().dimensions() {
-        let Dimension::Static(extent) = dimension.extent() else {
+    for axis in kernel.definition().operation().grid().axes() {
+        let Dimension::Static(extent) = axis.extent() else {
             return Err(Error::Unsupported {
                 operation: "kernel_call",
                 reason: "requires a statically specialized grid".into(),
             });
         };
-        if dimension.execution() == GridExecution::Parallel {
+        if axis.execution() == GridExecution::Parallel {
             parallel = parallel.checked_mul(*extent).filter(|value| *value <= i32::MAX as usize).ok_or_else(|| {
                 Error::Invalid { message: "parallel grid exceeds the signed native launch range".into() }
             })?;

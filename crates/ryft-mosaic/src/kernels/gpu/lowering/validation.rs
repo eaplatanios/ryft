@@ -29,7 +29,7 @@ pub(in crate::kernels::gpu) struct Plan {
     /// Conservative aligned byte count for all private storage.
     pub(super) shared_memory_bytes: usize,
 
-    /// Static logical grid dimensions in source order.
+    /// Static extents of the logical grid axes in source order.
     pub(super) grid_extents: Vec<usize>,
 
     /// TMA descriptor and transaction-barrier owners in canonical instruction order.
@@ -74,20 +74,20 @@ impl Plan {
         }
         let grid_extents = logical
             .grid()
-            .dimensions()
+            .axes()
             .iter()
-            .map(|dimension| match dimension.extent() {
+            .map(|axis| match axis.extent() {
                 Dimension::Static(extent) => Ok(*extent),
                 _ => Err(Error::Unsupported {
                     operation: "kernel_call",
-                    reason: "grid dimensions must be static extents".to_owned(),
+                    reason: "grid extents must be static".to_owned(),
                 }),
             })
             .collect::<Result<Vec<_>, _>>()?;
         grid_extents
             .iter()
-            .zip(logical.grid().dimensions())
-            .filter(|(_, dimension)| dimension.execution() == GridExecution::Parallel)
+            .zip(logical.grid().axes())
+            .filter(|(_, axis)| axis.execution() == GridExecution::Parallel)
             .try_fold(target.blocks_per_cluster() as usize, |size, (extent, _)| size.checked_mul(*extent))
             .filter(|size| *size <= i32::MAX as usize)
             .ok_or_else(|| Error::Invalid {
@@ -567,7 +567,7 @@ mod tests {
         TiledLayout,
     };
     use ryft_kernels::{
-        AsyncCopyOperation, BlockMapping, BoundaryPolicy, Grid, GridDimension, KernelCallOperation, KernelDefinition,
+        AsyncCopyOperation, BlockMapping, BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelDefinition,
         KernelInitializationError, KernelParameter, ScratchOperation, WaitOperation, whole_array_parameter,
     };
 
@@ -869,8 +869,8 @@ mod tests {
     #[test]
     fn test_plan_new_sequential_and_empty_grids() {
         let grid = Grid::new(vec![
-            GridDimension::new(Dimension::Static(2), GridExecution::Sequential),
-            GridDimension::new(Dimension::Static(0), GridExecution::Parallel),
+            GridAxis::new(Dimension::Static(2), GridExecution::Sequential),
+            GridAxis::new(Dimension::Static(0), GridExecution::Parallel),
         ])
         .unwrap();
         let definition: KernelDefinition =

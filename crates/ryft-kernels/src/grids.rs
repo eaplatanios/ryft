@@ -1,36 +1,37 @@
 //! Logical kernel grids, which determine the programs that one kernel call runs.
 //!
-//! A [`Grid`] is an ordered list of [`GridDimension`]s, each with an extent, an optional name, and a [`GridExecution`].
-//! A kernel body runs once per grid point (i.e., once per tuple with one coordinate per dimension), and the block
-//! mappings of its parameters turn that tuple into the windows the program accesses. The grid is logical, so its
-//! dimensions are independent of the physical launch dimensions that a compiler adapter chooses.
+//! A [`Grid`] has an ordered list of logical axes. Each [`GridAxis`] has an extent, an optional name, and a
+//! [`GridExecution`] policy. A grid point has one coordinate per axis. The kernel body runs once per point, and the
+//! block mappings of its parameters turn those coordinates into the windows the program accesses. A compiler adapter
+//! chooses the physical launch dimensions independently of the logical grid axes.
 //!
 //! # Extents and Names
 //!
 //! Each extent is a [`Dimension`], which is either static or a [`DimensionVariable`] with bounds that execution binds
 //! to a concrete value. [`Grid::new`] requires every dynamic extent to have a finite upper bound, every extent to fit
 //! within [`MAX_DIMENSION_EXTENT`], and the product of the nonzero static extents to fit in a `usize`, so the number
-//! of programs is always bounded. Dimensions that share a variable share its identity and must therefore receive
-//! identical extents. A rank-0 grid contains exactly one program, and a grid with any zero extent contains none.
+//! of programs is always bounded. Axes whose extents share a dimension variable must receive the same extent, but
+//! their coordinates vary independently. A rank-0 grid contains exactly one program, and a grid with any zero extent
+//! contains none.
 //!
-//! Names are optional labels that [`Grid::named_axis`] resolves to positions. They must be non-empty and unique within
-//! a grid, and they do not affect which programs run or in which order.
+//! [`Grid::axis_index_by_name`] resolves an axis name to its position. Names must be non-empty and unique within a
+//! grid, and they do not affect which programs run or in which order.
 //!
 //! # Execution Order
 //!
-//! Programs at different coordinates of a [`GridExecution::Parallel`] dimension may run concurrently, and the
-//! coordinates of a [`GridExecution::Sequential`] dimension run in increasing order within each fixed tuple of the
+//! Programs at different coordinates of a [`GridExecution::Parallel`] axis may run concurrently, and the
+//! coordinates of a [`GridExecution::Sequential`] axis run in increasing order within each fixed tuple of the
 //! other coordinates. Two grid points are therefore ordered only when they agree on every parallel coordinate and all
 //! of their differing sequential coordinates move in the same direction. Points that move in opposite directions along
-//! two sequential dimensions are incomparable, because serial host replay alone does not establish a semantic order
+//! two sequential axes are incomparable, because serial host replay alone does not establish a semantic order
 //! between them. [`validate_kernel_initialization`](crate::validate_kernel_initialization) uses this partial order
 //! and requires the mutable windows of every two unordered programs to be disjoint.
 //!
 //! # Enumeration and Specialization
 //!
 //! [`Grid::points`] binds concrete extents and returns [`GridPoints`], which enumerates the grid points in row-major
-//! order (i.e., the last dimension varies fastest). That order is deterministic, but it implies no execution order for
-//! parallel dimensions. Binding extents through [`Grid::points`] leaves the grid unchanged, whereas
+//! order (i.e., the coordinate along the last axis varies fastest). That order is deterministic, but it implies no
+//! execution order for parallel axes. Binding extents through [`Grid::points`] leaves the grid unchanged, whereas
 //! [`Grid::specialize`] returns a new grid whose dynamic extents are replaced by the bound static extents and which
 //! therefore has its own semantic identity. [`Grid::rename_type_identities`] renames the dimension variables of a grid
 //! together with the surrounding program.
@@ -55,7 +56,7 @@ use ryft_macros::Parameter;
 use crate::calls::KernelError;
 use crate::serialization::KernelSerializationError;
 
-/// Error produced when constructing a [`Grid`], resolving one of its dimensions, or binding its runtime extents.
+/// Error produced when constructing a [`Grid`], resolving one of its axes, or binding its runtime extents.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
 pub enum GridError {
     #[error(transparent)]
@@ -67,14 +68,14 @@ pub enum GridError {
     #[error("kernel grid expects {expected} extents but received {actual}")]
     RankMismatch { expected: usize, actual: usize },
 
-    #[error("kernel grid dimension {axis} expected extent {expected} but received {actual}")]
+    #[error("kernel grid axis {axis} expected extent {expected} but received {actual}")]
     ExtentMismatch { axis: usize, expected: usize, actual: usize },
 
     #[error("kernel grid program count exceeds the host index range")]
     ProgramCountOverflow,
 }
 
-/// Ordering semantics of one grid dimension.
+/// Ordering semantics of one grid axis.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Parameter, Serialize, Deserialize)]
 pub enum GridExecution {
     /// Programs at different coordinates may execute concurrently.
@@ -95,49 +96,46 @@ impl Display for GridExecution {
     }
 }
 
-/// One logical grid dimension, including its optional name and ordering contract.
+/// One logical grid axis, including its optional name and ordering contract.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Parameter)]
-pub struct GridDimension {
+pub struct GridAxis {
     /// Canonical extent and symbolic identity.
     extent: Dimension,
 
-    /// Optional label that [`Grid::named_axis`] resolves to the position of this dimension.
+    /// Optional label that [`Grid::axis_index_by_name`] resolves to the position of this axis.
     name: Option<String>,
 
     /// Whether distinct coordinates may execute concurrently.
     execution: GridExecution,
 }
 
-impl GridDimension {
-    /// Creates an unnamed dimension. [`Grid::new`] validates finite bounds before the dimension is used.
+impl GridAxis {
+    /// Creates an unnamed axis. [`Grid::new`] validates finite bounds before the axis is used.
     #[inline]
     pub fn new(extent: impl Into<Dimension>, execution: GridExecution) -> Self {
         Self { extent: extent.into(), name: None, execution }
     }
 
-    /// Creates an unnamed [`GridExecution::Parallel`] dimension. [`Grid::new`] validates finite bounds before the
-    /// dimension is used.
+    /// Creates an unnamed [`GridExecution::Parallel`] axis. [`Grid::new`] validates its extent.
     #[inline]
     pub fn parallel(extent: impl Into<Dimension>) -> Self {
         Self::new(extent, GridExecution::Parallel)
     }
 
-    /// Creates an unnamed [`GridExecution::Sequential`] dimension. [`Grid::new`] validates finite bounds before the
-    /// dimension is used.
+    /// Creates an unnamed [`GridExecution::Sequential`] axis. [`Grid::new`] validates its extent.
     #[inline]
     pub fn sequential(extent: impl Into<Dimension>) -> Self {
         Self::new(extent, GridExecution::Sequential)
     }
 
-    /// Returns this dimension with `extent` as its extent. [`Grid::new`] validates finite bounds before the dimension
-    /// is used.
+    /// Returns this axis with the given extent. [`Grid::new`] validates its bounds.
     #[inline]
     pub fn with_extent(mut self, extent: impl Into<Dimension>) -> Self {
         self.extent = extent.into();
         self
     }
 
-    /// Names this dimension. Names must be non-empty and unique within a [`Grid`].
+    /// Names this axis. Names must be non-empty and unique within a [`Grid`].
     ///
     /// # Errors
     ///
@@ -152,33 +150,33 @@ impl GridDimension {
         Ok(self)
     }
 
-    /// Returns this dimension with `execution` as its ordering semantics.
+    /// Returns this axis with `execution` as its ordering semantics.
     #[inline]
     pub fn with_execution(mut self, execution: GridExecution) -> Self {
         self.execution = execution;
         self
     }
 
-    /// Returns the canonical dimension extent.
+    /// Returns the canonical axis extent.
     #[inline]
     pub fn extent(&self) -> &Dimension {
         &self.extent
     }
 
-    /// Returns this dimension's name, when one was supplied.
+    /// Returns the optional name of this axis.
     #[inline]
     pub fn name(&self) -> Option<&str> {
         self.name.as_deref()
     }
 
-    /// Returns the ordering semantics of this dimension.
+    /// Returns the ordering semantics of this axis.
     #[inline]
     pub fn execution(&self) -> GridExecution {
         self.execution
     }
 }
 
-impl Display for GridDimension {
+impl Display for GridAxis {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         if let Some(name) = &self.name {
             write!(formatter, "{name:?}=")?;
@@ -197,23 +195,23 @@ impl Display for GridDimension {
 /// coordinate tuple.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Parameter)]
 pub struct Grid {
-    /// Dimensions in logical order, independent of a backend's physical launch dimensions.
-    dimensions: Vec<GridDimension>,
+    /// Axes in logical order, independent of a backend's physical launch dimensions.
+    axes: Vec<GridAxis>,
 }
 
 impl Grid {
-    /// Creates a grid with finite portable extents and unique dimension names.
+    /// Creates a grid with finite portable extents and unique axis names.
     ///
     /// # Errors
     ///
     /// Returns [`GridError::Dimension`] when a dynamic extent has no finite upper bound or when a static extent or the
-    /// largest value of a dynamic extent exceeds [`MAX_DIMENSION_EXTENT`], [`GridError::Axis`] when two dimensions have
+    /// largest value of a dynamic extent exceeds [`MAX_DIMENSION_EXTENT`], [`GridError::Axis`] when two axes have
     /// the same name, and [`GridError::ProgramCountOverflow`] when the product of the nonzero static extents overflows
     /// `usize`.
-    pub fn new(dimensions: Vec<GridDimension>) -> Result<Self, GridError> {
+    pub fn new(axes: Vec<GridAxis>) -> Result<Self, GridError> {
         let mut names = HashSet::new();
-        for dimension in &dimensions {
-            let maximum = match dimension.extent() {
+        for axis in &axes {
+            let maximum = match axis.extent() {
                 Dimension::Static(extent) => *extent,
                 Dimension::Dynamic(variable) => {
                     variable
@@ -232,87 +230,85 @@ impl Grid {
                 .into());
             }
 
-            if let Some(name) = dimension.name()
+            if let Some(name) = axis.name()
                 && !names.insert(name)
             {
                 return Err(AxisError::DuplicateAxisName { name: name.to_owned() }.into());
             }
         }
 
-        dimensions
-            .iter()
-            .filter_map(|dimension| match dimension.extent() {
+        axes.iter()
+            .filter_map(|axis| match axis.extent() {
                 Dimension::Static(extent) => Some(*extent),
                 Dimension::Dynamic(_) => None,
             })
             .try_fold(1usize, |count, extent| if extent == 0 { Some(count) } else { count.checked_mul(extent) })
             .ok_or(GridError::ProgramCountOverflow)?;
 
-        Ok(Self { dimensions })
+        Ok(Self { axes })
     }
 
     /// Creates the rank-0 grid, which executes a single program at the empty coordinate tuple.
     #[inline]
     pub const fn empty() -> Self {
-        Self { dimensions: Vec::new() }
+        Self { axes: Vec::new() }
     }
 
-    /// Returns the dimensions in logical order.
+    /// Returns the axes in logical order.
     #[inline]
-    pub fn dimensions(&self) -> &[GridDimension] {
-        &self.dimensions
+    pub fn axes(&self) -> &[GridAxis] {
+        &self.axes
     }
 
-    /// Returns the number of dimensions in this grid.
+    /// Returns the number of axes in this grid.
     #[inline]
     pub fn rank(&self) -> usize {
-        self.dimensions.len()
+        self.axes.len()
     }
 
-    /// Returns the static extent of every dimension in logical order, or [`None`] when any dimension has a dynamic
-    /// extent.
+    /// Returns the static extent of every axis in logical order, or [`None`] when any extent is dynamic.
     pub fn static_extents(&self) -> Option<Vec<usize>> {
-        self.dimensions.iter().map(|dimension| dimension.extent().value()).collect()
+        self.axes.iter().map(|axis| axis.extent().value()).collect()
     }
 
-    /// Resolves a positional axis, including negative indices, using the canonical [`Axis`] rules.
+    /// Returns the grid axis at `index`. Negative indices count from the end according to the [`Axis`] rules.
     ///
     /// # Errors
     ///
-    /// Returns [`GridError::Axis`] when `axis` lies outside the rank of this grid.
+    /// Returns [`GridError::Axis`] when `index` lies outside the rank of this grid.
     #[inline]
-    pub fn dimension(&self, axis: impl Into<Axis>) -> Result<&GridDimension, GridError> {
-        Ok(&self.dimensions[axis.into().normalize(self.dimensions.len())?])
+    pub fn axis(&self, index: impl Into<Axis>) -> Result<&GridAxis, GridError> {
+        Ok(&self.axes[index.into().normalize(self.rank())?])
     }
 
-    /// Returns the positional index of a named grid dimension.
+    /// Returns the position of the axis named `name`, or [`None`] if no axis has that name.
     #[inline]
-    pub fn named_axis(&self, name: &str) -> Option<usize> {
-        self.dimensions.iter().position(|dimension| dimension.name() == Some(name))
+    pub fn axis_index_by_name(&self, name: &str) -> Option<usize> {
+        self.axes.iter().position(|axis| axis.name() == Some(name))
     }
 
-    /// Binds concrete extents and enumerates coordinates without changing the grid's specialization identity. Repeated
-    /// symbolic dimensions must receive identical extents. Static extents must match exactly, and dynamic extents must
-    /// satisfy their declared bounds. The product of the nonzero extents and the total program count are checked before
-    /// iteration begins.
+    /// Binds concrete extents and enumerates grid points without changing the grid's specialization identity. Axes
+    /// that share a dimension variable must receive identical extents. Static extents must match, and dynamic extents
+    /// must satisfy their declared bounds. The product of the nonzero extents and the total program count are checked
+    /// before iteration begins.
     ///
     /// # Errors
     ///
     /// Returns [`GridError::RankMismatch`] when `extents.len()` differs from [`Self::rank`],
-    /// [`GridError::ExtentMismatch`] when a bound value differs from a static dimension extent,
-    /// [`GridError::Dimension`] when a dynamic binding lies outside its declared bounds or disagrees across dimensions
+    /// [`GridError::ExtentMismatch`] when a bound value differs from a static axis extent,
+    /// [`GridError::Dimension`] when a dynamic binding lies outside its declared bounds or disagrees across axes
     /// that share a [`DimensionVariable`], and [`GridError::ProgramCountOverflow`] when the product of the nonzero
     /// extents overflows `usize`.
     pub fn points(&self, extents: &[usize]) -> Result<GridPoints, GridError> {
-        if extents.len() != self.dimensions.len() {
-            return Err(GridError::RankMismatch { expected: self.dimensions.len(), actual: extents.len() });
+        if extents.len() != self.rank() {
+            return Err(GridError::RankMismatch { expected: self.rank(), actual: extents.len() });
         }
 
         let mut bindings = HashMap::<&DimensionVariable, usize>::new();
-        for (axis, (dimension, actual)) in self.dimensions.iter().zip(extents).enumerate() {
-            match dimension.extent() {
+        for (index, (axis, actual)) in self.axes.iter().zip(extents).enumerate() {
+            match axis.extent() {
                 Dimension::Static(expected) if expected != actual => {
-                    return Err(GridError::ExtentMismatch { axis, expected: *expected, actual: *actual });
+                    return Err(GridError::ExtentMismatch { axis: index, expected: *expected, actual: *actual });
                 }
                 Dimension::Dynamic(variable) => {
                     if !variable.bounds().contains(*actual) {
@@ -359,11 +355,11 @@ impl Grid {
     pub fn specialize(&self, extents: &[usize]) -> Result<Self, GridError> {
         self.points(extents)?;
         Ok(Self {
-            dimensions: self
-                .dimensions
+            axes: self
+                .axes
                 .iter()
                 .zip(extents)
-                .map(|(dimension, &extent)| GridDimension { extent: Dimension::Static(extent), ..dimension.clone() })
+                .map(|(axis, &extent)| GridAxis { extent: Dimension::Static(extent), ..axis.clone() })
                 .collect(),
         })
     }
@@ -380,14 +376,14 @@ impl Grid {
         renaming: &TypeIdentityRenaming<DimensionVariable>,
     ) -> Result<Self, TypeError> {
         Self::new(
-            self.dimensions
+            self.axes
                 .iter()
-                .map(|dimension| {
-                    let extent = match &dimension.extent {
+                .map(|axis| {
+                    let extent = match &axis.extent {
                         Dimension::Static(extent) => Dimension::Static(*extent),
                         Dimension::Dynamic(variable) => Dimension::Dynamic(variable.renamed(renaming)?),
                     };
-                    Ok(GridDimension { extent, name: dimension.name.clone(), execution: dimension.execution })
+                    Ok(GridAxis { extent, name: axis.name.clone(), execution: axis.execution })
                 })
                 .collect::<Result<Vec<_>, TypeError>>()?,
         )
@@ -401,12 +397,12 @@ impl Grid {
     /// and all changing sequential coordinates must move in the same direction. Opposite moves along two sequential
     /// axes are incomparable, because serial host replay alone does not establish a semantic ordering.
     pub(crate) fn points_are_ordered(&self, first: &[usize], second: &[usize]) -> bool {
-        assert_eq!(first.len(), self.dimensions.len(), "grid coordinate rank must match grid rank");
-        assert_eq!(second.len(), self.dimensions.len(), "grid coordinate rank must match grid rank");
+        assert_eq!(first.len(), self.rank(), "grid coordinate rank must match grid rank");
+        assert_eq!(second.len(), self.rank(), "grid coordinate rank must match grid rank");
         let mut increasing = false;
         let mut decreasing = false;
-        for ((dimension, first), second) in self.dimensions.iter().zip(first).zip(second) {
-            if first != second && dimension.execution() == GridExecution::Parallel {
+        for ((axis, first), second) in self.axes.iter().zip(first).zip(second) {
+            if first != second && axis.execution() == GridExecution::Parallel {
                 return false;
             }
             increasing |= first < second;
@@ -415,55 +411,55 @@ impl Grid {
         !increasing || !decreasing
     }
 
-    /// Encodes the semantic key records of this [`Grid`] using `encoder`. They are its [`SerializedGridDimension`]
+    /// Encodes the semantic key records of this [`Grid`] using `encoder`. They are its [`SerializedGridAxis`]
     /// records without the axis names, which are diagnostic.
     pub(crate) fn encode_key(
         &self,
         encoder: &mut SemanticKeyEncoder,
-    ) -> Result<Vec<SerializedGridDimension>, SerializationError> {
-        self.dimensions
+    ) -> Result<Vec<SerializedGridAxis>, SerializationError> {
+        self.axes
             .iter()
-            .map(|dimension| {
-                let extent = dimension.extent().encode(encoder.encoder())?;
-                Ok(SerializedGridDimension { extent, name: None, execution: dimension.execution() })
+            .map(|axis| {
+                let extent = axis.extent().encode(encoder.encoder())?;
+                Ok(SerializedGridAxis { extent, name: None, execution: axis.execution() })
             })
             .collect()
     }
 
-    /// Encodes this [`Grid`] into [`SerializedGridDimension`] wire records using `encoder`, validating the byte
+    /// Encodes this [`Grid`] into [`SerializedGridAxis`] wire records using `encoder`, validating the byte
     /// lengths of axis names.
     pub(crate) fn encode(
         &self,
         encoder: &mut SerializationEncoder,
-    ) -> Result<Vec<SerializedGridDimension>, SerializationError> {
-        encoder.reserve_records(self.dimensions.len())?;
-        self.dimensions
+    ) -> Result<Vec<SerializedGridAxis>, SerializationError> {
+        encoder.reserve_records(self.rank())?;
+        self.axes
             .iter()
-            .map(|dimension| {
-                let extent = dimension.extent().encode(encoder)?;
-                let name = dimension.name().map(|name| encoder.validate_string(name).map(|()| name.to_owned()));
-                Ok(SerializedGridDimension { extent, name: name.transpose()?, execution: dimension.execution() })
+            .map(|axis| {
+                let extent = axis.extent().encode(encoder)?;
+                let name = axis.name().map(|name| encoder.validate_string(name).map(|()| name.to_owned()));
+                Ok(SerializedGridAxis { extent, name: name.transpose()?, execution: axis.execution() })
             })
             .collect()
     }
 
-    /// Reconstructs and validates a [`Grid`] from its [`SerializedGridDimension`] wire records using `decoder`.
+    /// Reconstructs and validates a [`Grid`] from its [`SerializedGridAxis`] wire records using `decoder`.
     pub(crate) fn decode(
-        wire: Vec<SerializedGridDimension>,
+        wire: Vec<SerializedGridAxis>,
         decoder: &SerializationDecoder,
     ) -> Result<Self, KernelSerializationError> {
         decoder.reserve_records(wire.len())?;
-        let dimensions = wire
+        let axes = wire
             .into_iter()
-            .map(|dimension| {
-                let mut result = GridDimension::new(Dimension::decode(dimension.extent, decoder)?, dimension.execution);
-                if let Some(name) = dimension.name {
+            .map(|axis| {
+                let mut result = GridAxis::new(Dimension::decode(axis.extent, decoder)?, axis.execution);
+                if let Some(name) = axis.name {
                     result = result.with_name(name).map_err(KernelError::from)?;
                 }
                 Ok(result)
             })
             .collect::<Result<Vec<_>, KernelSerializationError>>()?;
-        Ok(Self::new(dimensions).map_err(KernelError::from)?)
+        Ok(Self::new(axes).map_err(KernelError::from)?)
     }
 }
 
@@ -472,42 +468,42 @@ impl Grid {
 impl Display for Grid {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("[")?;
-        for (index, dimension) in self.dimensions.iter().enumerate() {
+        for (index, axis) in self.axes.iter().enumerate() {
             if index != 0 {
                 formatter.write_str(", ")?;
             }
-            write!(formatter, "{dimension}")?;
+            write!(formatter, "{axis}")?;
         }
         formatter.write_str("]")
     }
 }
 
 impl Index<usize> for Grid {
-    type Output = GridDimension;
+    type Output = GridAxis;
 
     #[inline]
     fn index(&self, index: usize) -> &Self::Output {
-        &self.dimensions[index]
+        &self.axes[index]
     }
 }
 
 impl IntoIterator for Grid {
-    type Item = GridDimension;
-    type IntoIter = std::vec::IntoIter<GridDimension>;
+    type Item = GridAxis;
+    type IntoIter = std::vec::IntoIter<GridAxis>;
 
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
-        self.dimensions.into_iter()
+        self.axes.into_iter()
     }
 }
 
 impl<'o> IntoIterator for &'o Grid {
-    type Item = &'o GridDimension;
-    type IntoIter = std::slice::Iter<'o, GridDimension>;
+    type Item = &'o GridAxis;
+    type IntoIter = std::slice::Iter<'o, GridAxis>;
 
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
-        self.dimensions.iter()
+        self.axes.iter()
     }
 }
 
@@ -559,18 +555,18 @@ impl Iterator for GridPoints {
 impl ExactSizeIterator for GridPoints {}
 impl FusedIterator for GridPoints {}
 
-/// Wire representation of one [`GridDimension`] in a serialized [`Grid`].
+/// Wire representation of one [`GridAxis`] in a serialized [`Grid`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SerializedGridDimension {
-    /// Extent of the dimension.
+pub struct SerializedGridAxis {
+    /// Extent of the axis.
     extent: SerializedDimension,
 
-    /// Optional diagnostic name of the dimension, which is [`None`] in semantic keys.
+    /// Optional diagnostic name of the axis, which is [`None`] in semantic keys.
     #[serde(deserialize_with = "deserialize_bounded_optional_string")]
     name: Option<String>,
 
-    /// Execution ordering of the dimension.
+    /// Execution ordering of the axis.
     execution: GridExecution,
 }
 
@@ -609,7 +605,7 @@ mod tests {
         );
         assert_eq!(
             GridError::ExtentMismatch { axis: 0, expected: 2, actual: 3 }.to_string(),
-            "kernel grid dimension 0 expected extent 2 but received 3",
+            "kernel grid axis 0 expected extent 2 but received 3",
         );
         assert_eq!(
             GridError::ProgramCountOverflow.to_string(),
@@ -632,106 +628,106 @@ mod tests {
     }
 
     #[test]
-    fn test_grid_dimension_new() {
-        let dimension = GridDimension::new(Dimension::Static(3), GridExecution::Parallel);
-        assert_eq!(dimension.to_string(), "3:parallel");
-        assert_eq!(format!("{dimension:?}"), "GridDimension { extent: Static(3), name: None, execution: Parallel }");
-        assert_eq!(dimension.clone(), dimension);
-        assert_eq!(GridDimension::new(3, GridExecution::Parallel), dimension);
+    fn test_grid_axis_new() {
+        let axis = GridAxis::new(Dimension::Static(3), GridExecution::Parallel);
+        assert_eq!(axis.to_string(), "3:parallel");
+        assert_eq!(format!("{axis:?}"), "GridAxis { extent: Static(3), name: None, execution: Parallel }");
+        assert_eq!(axis.clone(), axis);
+        assert_eq!(GridAxis::new(3, GridExecution::Parallel), axis);
 
         let variable = DimensionVariable::new("rows", DimensionBounds::non_negative(Some(5)).unwrap());
-        let dynamic = GridDimension::new(variable.clone(), GridExecution::Parallel);
-        assert_eq!(dynamic, GridDimension::new(Dimension::Dynamic(variable), GridExecution::Parallel));
+        let dynamic = GridAxis::new(variable.clone(), GridExecution::Parallel);
+        assert_eq!(dynamic, GridAxis::new(Dimension::Dynamic(variable), GridExecution::Parallel));
         assert_eq!(dynamic.to_string(), "rows ∈ [0, 5):parallel");
     }
 
     #[test]
-    fn test_grid_dimension_parallel() {
-        assert_eq!(GridDimension::parallel(3), GridDimension::new(Dimension::Static(3), GridExecution::Parallel));
+    fn test_grid_axis_parallel() {
+        assert_eq!(GridAxis::parallel(3), GridAxis::new(Dimension::Static(3), GridExecution::Parallel));
         let variable = DimensionVariable::new("rows", DimensionBounds::non_negative(Some(5)).unwrap());
         assert_eq!(
-            GridDimension::parallel(variable.clone()),
-            GridDimension::new(Dimension::Dynamic(variable), GridExecution::Parallel),
+            GridAxis::parallel(variable.clone()),
+            GridAxis::new(Dimension::Dynamic(variable), GridExecution::Parallel),
         );
     }
 
     #[test]
-    fn test_grid_dimension_sequential() {
-        assert_eq!(GridDimension::sequential(3), GridDimension::new(Dimension::Static(3), GridExecution::Sequential));
+    fn test_grid_axis_sequential() {
+        assert_eq!(GridAxis::sequential(3), GridAxis::new(Dimension::Static(3), GridExecution::Sequential));
         let variable = DimensionVariable::new("steps", DimensionBounds::non_negative(Some(5)).unwrap());
         assert_eq!(
-            GridDimension::sequential(variable.clone()),
-            GridDimension::new(Dimension::Dynamic(variable), GridExecution::Sequential),
+            GridAxis::sequential(variable.clone()),
+            GridAxis::new(Dimension::Dynamic(variable), GridExecution::Sequential),
         );
     }
 
     #[test]
-    fn test_grid_dimension_with_extent() {
-        let dimension = GridDimension::sequential(3).with_name("row").unwrap().with_extent(5);
-        assert_eq!(dimension.extent(), &Dimension::Static(5));
-        assert_eq!(dimension.name(), Some("row"));
-        assert_eq!(dimension.execution(), GridExecution::Sequential);
+    fn test_grid_axis_with_extent() {
+        let axis = GridAxis::sequential(3).with_name("row").unwrap().with_extent(5);
+        assert_eq!(axis.extent(), &Dimension::Static(5));
+        assert_eq!(axis.name(), Some("row"));
+        assert_eq!(axis.execution(), GridExecution::Sequential);
 
         let variable = DimensionVariable::new("rows", DimensionBounds::non_negative(Some(8)).unwrap());
-        let dynamic = dimension.with_extent(variable.clone());
+        let dynamic = axis.with_extent(variable.clone());
         assert_eq!(dynamic.extent(), &Dimension::Dynamic(variable));
     }
 
     #[test]
-    fn test_grid_dimension_with_name() {
-        let dimension = GridDimension::parallel(3).with_name("row").unwrap();
-        assert_eq!(dimension.name(), Some("row"));
-        assert_eq!(dimension.to_string(), "\"row\"=3:parallel");
-        assert_eq!(dimension.clone().with_name("row\nnext").unwrap().to_string(), "\"row\\nnext\"=3:parallel");
-        assert_eq!(dimension.with_name(""), Err(GridError::Axis(AxisError::EmptyAxisName)));
+    fn test_grid_axis_with_name() {
+        let axis = GridAxis::parallel(3).with_name("row").unwrap();
+        assert_eq!(axis.name(), Some("row"));
+        assert_eq!(axis.to_string(), "\"row\"=3:parallel");
+        assert_eq!(axis.clone().with_name("row\nnext").unwrap().to_string(), "\"row\\nnext\"=3:parallel");
+        assert_eq!(axis.with_name(""), Err(GridError::Axis(AxisError::EmptyAxisName)));
     }
 
     #[test]
-    fn test_grid_dimension_with_execution() {
-        let dimension = GridDimension::parallel(3).with_name("row").unwrap().with_execution(GridExecution::Sequential);
-        assert_eq!(dimension.extent(), &Dimension::Static(3));
-        assert_eq!(dimension.name(), Some("row"));
-        assert_eq!(dimension.execution(), GridExecution::Sequential);
+    fn test_grid_axis_with_execution() {
+        let axis = GridAxis::parallel(3).with_name("row").unwrap().with_execution(GridExecution::Sequential);
+        assert_eq!(axis.extent(), &Dimension::Static(3));
+        assert_eq!(axis.name(), Some("row"));
+        assert_eq!(axis.execution(), GridExecution::Sequential);
     }
 
     #[test]
-    fn test_grid_dimension_extent() {
-        assert_eq!(GridDimension::parallel(3).extent(), &Dimension::Static(3));
+    fn test_grid_axis_extent() {
+        assert_eq!(GridAxis::parallel(3).extent(), &Dimension::Static(3));
     }
 
     #[test]
-    fn test_grid_dimension_name() {
-        assert_eq!(GridDimension::parallel(3).name(), None);
+    fn test_grid_axis_name() {
+        assert_eq!(GridAxis::parallel(3).name(), None);
     }
 
     #[test]
-    fn test_grid_dimension_execution() {
-        assert_eq!(GridDimension::sequential(3).execution(), GridExecution::Sequential);
+    fn test_grid_axis_execution() {
+        assert_eq!(GridAxis::sequential(3).execution(), GridExecution::Sequential);
     }
 
     #[test]
     fn test_grid_new() {
-        let dimension = GridDimension::parallel(3).with_name("row").unwrap();
-        let grid = Grid::new(vec![dimension.clone()]).unwrap();
+        let axis = GridAxis::parallel(3).with_name("row").unwrap();
+        let grid = Grid::new(vec![axis.clone()]).unwrap();
         assert_eq!(grid.to_string(), "[\"row\"=3:parallel]");
         assert_eq!(
             format!("{grid:?}"),
-            "Grid { dimensions: [GridDimension { extent: Static(3), name: Some(\"row\"), execution: Parallel }] }",
+            "Grid { axes: [GridAxis { extent: Static(3), name: Some(\"row\"), execution: Parallel }] }",
         );
         assert_eq!(HashMap::from([(grid.clone(), 7)])[&grid], 7);
         assert_ne!(grid, Grid::empty());
         assert_eq!(
-            Grid::new(vec![dimension.clone(), dimension]),
+            Grid::new(vec![axis.clone(), axis]),
             Err(GridError::Axis(AxisError::DuplicateAxisName { name: "row".into() })),
         );
 
         let unbounded = DimensionVariable::new("count", DimensionBounds::unbounded());
         assert_eq!(
-            Grid::new(vec![GridDimension::parallel(unbounded)]),
+            Grid::new(vec![GridAxis::parallel(unbounded)]),
             Err(GridError::Dimension(DimensionError::Unbounded { dimension: "count".into() })),
         );
         assert_eq!(
-            Grid::new(vec![GridDimension::parallel(MAX_DIMENSION_EXTENT + 1)]),
+            Grid::new(vec![GridAxis::parallel(MAX_DIMENSION_EXTENT + 1)]),
             Err(GridError::Dimension(DimensionError::ExtentExceedsBackendWidth {
                 value: MAX_DIMENSION_EXTENT + 1,
                 maximum: MAX_DIMENSION_EXTENT,
@@ -740,7 +736,7 @@ mod tests {
         let too_wide =
             DimensionVariable::new("wide", DimensionBounds::non_negative(Some(MAX_DIMENSION_EXTENT + 2)).unwrap());
         assert_eq!(
-            Grid::new(vec![GridDimension::parallel(too_wide)]),
+            Grid::new(vec![GridAxis::parallel(too_wide)]),
             Err(GridError::Dimension(DimensionError::ExtentExceedsBackendWidth {
                 value: MAX_DIMENSION_EXTENT + 1,
                 maximum: MAX_DIMENSION_EXTENT,
@@ -751,15 +747,11 @@ mod tests {
     #[test]
     fn test_grid_new_program_count_overflow() {
         assert_eq!(
-            Grid::new(vec![GridDimension::parallel(MAX_DIMENSION_EXTENT), GridDimension::parallel(3)]),
+            Grid::new(vec![GridAxis::parallel(MAX_DIMENSION_EXTENT), GridAxis::parallel(3)]),
             Err(GridError::ProgramCountOverflow),
         );
         assert_eq!(
-            Grid::new(vec![
-                GridDimension::parallel(0),
-                GridDimension::parallel(MAX_DIMENSION_EXTENT),
-                GridDimension::parallel(3),
-            ]),
+            Grid::new(vec![GridAxis::parallel(0), GridAxis::parallel(MAX_DIMENSION_EXTENT), GridAxis::parallel(3),]),
             Err(GridError::ProgramCountOverflow),
         );
     }
@@ -769,51 +761,54 @@ mod tests {
         let empty = Grid::empty();
         assert_eq!(empty, Grid::default());
         assert_eq!(empty, Grid::new(vec![]).unwrap());
-        assert_eq!(empty.dimensions(), &[]);
+        assert_eq!(empty.axes(), &[]);
         assert_eq!(empty.rank(), 0);
         assert_eq!(empty.to_string(), "[]");
     }
 
     #[test]
-    fn test_grid_dimensions() {
-        let dimensions = vec![GridDimension::parallel(2)];
-        assert_eq!(Grid::new(dimensions.clone()).unwrap().dimensions(), dimensions);
+    fn test_grid_axes() {
+        let axes = vec![GridAxis::parallel(2)];
+        assert_eq!(Grid::new(axes.clone()).unwrap().axes(), axes);
     }
 
     #[test]
     fn test_grid_rank() {
         assert_eq!(Grid::empty().rank(), 0);
-        assert_eq!(Grid::new(vec![GridDimension::parallel(2), GridDimension::sequential(3)]).unwrap().rank(), 2);
+        assert_eq!(Grid::new(vec![GridAxis::parallel(2), GridAxis::sequential(3)]).unwrap().rank(), 2);
     }
 
     #[test]
     fn test_grid_static_extents() {
         assert_eq!(Grid::empty().static_extents(), Some(vec![]));
-        let static_grid = Grid::new(vec![GridDimension::parallel(2), GridDimension::sequential(0)]).unwrap();
+        let static_grid = Grid::new(vec![GridAxis::parallel(2), GridAxis::sequential(0)]).unwrap();
         assert_eq!(static_grid.static_extents(), Some(vec![2, 0]));
 
         let variable = DimensionVariable::new("rows", DimensionBounds::non_negative(Some(4)).unwrap());
-        let dynamic_grid = Grid::new(vec![GridDimension::parallel(variable), GridDimension::parallel(3)]).unwrap();
+        let dynamic_grid = Grid::new(vec![GridAxis::parallel(variable), GridAxis::parallel(3)]).unwrap();
         assert_eq!(dynamic_grid.static_extents(), None);
     }
 
     #[test]
-    fn test_grid_dimension() {
-        let grid = Grid::new(vec![GridDimension::parallel(2)]).unwrap();
-        assert_eq!(grid.dimension(-1), Ok(&grid.dimensions()[0]));
-        assert_eq!(grid.dimension(1), Err(GridError::Axis(AxisError::OutOfBounds { axis: Axis::from(1), rank: 1 })));
+    fn test_grid_axis() -> Result<(), GridError> {
+        let grid = Grid::new(vec![GridAxis::parallel(2), GridAxis::sequential(3)])?;
+        assert_eq!(grid.axis(0), Ok(&GridAxis::parallel(2)));
+        assert_eq!(grid.axis(-1), Ok(&GridAxis::sequential(3)));
+        assert_eq!(grid.axis(2), Err(GridError::Axis(AxisError::OutOfBounds { axis: Axis::from(2), rank: 2 })));
+        Ok(())
     }
 
     #[test]
-    fn test_grid_named_axis() {
-        let grid = Grid::new(vec![GridDimension::parallel(2).with_name("row").unwrap()]).unwrap();
-        assert_eq!(grid.named_axis("row"), Some(0));
-        assert_eq!(grid.named_axis("column"), None);
+    fn test_grid_axis_index_by_name() -> Result<(), GridError> {
+        let grid = Grid::new(vec![GridAxis::parallel(2), GridAxis::sequential(3).with_name("column")?])?;
+        assert_eq!(grid.axis_index_by_name("column"), Some(1));
+        assert_eq!(grid.axis_index_by_name("row"), None);
+        Ok(())
     }
 
     #[test]
     fn test_grid_points() {
-        let grid = Grid::new(vec![GridDimension::parallel(2), GridDimension::sequential(3)]).unwrap();
+        let grid = Grid::new(vec![GridAxis::parallel(2), GridAxis::sequential(3)]).unwrap();
         let mut points = grid.points(&[2, 3]).unwrap();
         assert_eq!(format!("{points:?}"), "GridPoints { extents: [2, 3], coordinate: [0, 0], remaining: 6 }");
         assert_eq!(points.clone(), grid.points(&[2, 3]).unwrap());
@@ -829,7 +824,7 @@ mod tests {
 
         // `GridPoints::count` returns the remaining coordinate count in O(1) without advancing `MAX_DIMENSION_EXTENT`
         // coordinates.
-        let large_grid = Grid::new(vec![GridDimension::parallel(MAX_DIMENSION_EXTENT)]).unwrap();
+        let large_grid = Grid::new(vec![GridAxis::parallel(MAX_DIMENSION_EXTENT)]).unwrap();
         assert_eq!(large_grid.points(&[MAX_DIMENSION_EXTENT]).unwrap().count(), MAX_DIMENSION_EXTENT);
 
         assert_eq!(grid.points(&[3, 3]), Err(GridError::ExtentMismatch { axis: 0, expected: 2, actual: 3 }));
@@ -839,8 +834,7 @@ mod tests {
     #[test]
     fn test_grid_points_dynamic_identity_and_bounds() {
         let variable = DimensionVariable::new("count", DimensionBounds::non_negative(Some(4)).unwrap());
-        let grid =
-            Grid::new(vec![GridDimension::parallel(variable.clone()), GridDimension::parallel(variable)]).unwrap();
+        let grid = Grid::new(vec![GridAxis::parallel(variable.clone()), GridAxis::parallel(variable)]).unwrap();
         assert_eq!(grid.points(&[0, 0]).unwrap().count(), 0);
         assert_eq!(grid.points(&[2, 2]).unwrap().count(), 4);
         assert_eq!(
@@ -865,21 +859,20 @@ mod tests {
     fn test_grid_points_overflow_and_empty() {
         let count = DimensionVariable::new("count", DimensionBounds::non_negative(Some(4)).unwrap());
         let grid =
-            Grid::new(vec![GridDimension::parallel(MAX_DIMENSION_EXTENT), GridDimension::parallel(count.clone())])
-                .unwrap();
+            Grid::new(vec![GridAxis::parallel(MAX_DIMENSION_EXTENT), GridAxis::parallel(count.clone())]).unwrap();
         assert_eq!(grid.points(&[MAX_DIMENSION_EXTENT, 3]), Err(GridError::ProgramCountOverflow));
 
         let empty = DimensionVariable::new("empty", DimensionBounds::non_negative(Some(4)).unwrap());
         let grid_with_zero_axis = Grid::new(vec![
-            GridDimension::parallel(empty),
-            GridDimension::parallel(MAX_DIMENSION_EXTENT),
-            GridDimension::parallel(count),
+            GridAxis::parallel(empty),
+            GridAxis::parallel(MAX_DIMENSION_EXTENT),
+            GridAxis::parallel(count),
         ])
         .unwrap();
         assert_eq!(grid_with_zero_axis.points(&[0, MAX_DIMENSION_EXTENT, 3]), Err(GridError::ProgramCountOverflow));
         assert_eq!(grid_with_zero_axis.specialize(&[0, MAX_DIMENSION_EXTENT, 3]), Err(GridError::ProgramCountOverflow));
 
-        let grid = Grid::new(vec![GridDimension::parallel(0), GridDimension::parallel(MAX_DIMENSION_EXTENT)]).unwrap();
+        let grid = Grid::new(vec![GridAxis::parallel(0), GridAxis::parallel(MAX_DIMENSION_EXTENT)]).unwrap();
         let mut points = grid.points(&[0, MAX_DIMENSION_EXTENT]).unwrap();
         assert_eq!(points.next(), None);
         assert_eq!(points.next(), None);
@@ -890,17 +883,17 @@ mod tests {
     fn test_grid_specialize() {
         let variable = DimensionVariable::new("count", DimensionBounds::non_negative(Some(4)).unwrap());
         let grid = Grid::new(vec![
-            GridDimension::sequential(variable.clone()).with_name("rows").unwrap(),
-            GridDimension::parallel(variable.clone()),
+            GridAxis::sequential(variable.clone()).with_name("rows").unwrap(),
+            GridAxis::parallel(variable.clone()),
         ])
         .unwrap();
         let specialized = grid.specialize(&[2, 2]).unwrap();
-        assert_eq!(specialized.dimensions()[0].extent(), &Dimension::Static(2));
-        assert_eq!(specialized.dimensions()[0].execution(), GridExecution::Sequential);
-        assert_eq!(specialized.dimensions()[0].name(), Some("rows"));
-        assert_eq!(specialized.dimensions()[1].extent(), &Dimension::Static(2));
-        assert_eq!(specialized.dimensions()[1].execution(), GridExecution::Parallel);
-        assert_eq!(grid.dimensions()[0].extent(), &Dimension::Dynamic(variable));
+        assert_eq!(specialized.axes()[0].extent(), &Dimension::Static(2));
+        assert_eq!(specialized.axes()[0].execution(), GridExecution::Sequential);
+        assert_eq!(specialized.axes()[0].name(), Some("rows"));
+        assert_eq!(specialized.axes()[1].extent(), &Dimension::Static(2));
+        assert_eq!(specialized.axes()[1].execution(), GridExecution::Parallel);
+        assert_eq!(grid.axes()[0].extent(), &Dimension::Dynamic(variable));
         assert_eq!(grid.specialize(&[0, 0]).unwrap().points(&[0, 0]).unwrap().count(), 0);
         assert_eq!(Grid::empty().specialize(&[]), Ok(Grid::empty()));
     }
@@ -908,9 +901,7 @@ mod tests {
     #[test]
     fn test_grid_specialize_checks_bounds_and_identity() {
         let variable = DimensionVariable::new("count", DimensionBounds::non_negative(Some(4)).unwrap());
-        let grid =
-            Grid::new(vec![GridDimension::parallel(variable.clone()), GridDimension::parallel(variable.clone())])
-                .unwrap();
+        let grid = Grid::new(vec![GridAxis::parallel(variable.clone()), GridAxis::parallel(variable.clone())]).unwrap();
         assert_eq!(grid.specialize(&[2]), Err(GridError::RankMismatch { expected: 2, actual: 1 }));
         assert_eq!(
             grid.specialize(&[2, 3]),
@@ -936,13 +927,13 @@ mod tests {
     fn test_grid_rename_type_identities() {
         let source = DimensionVariable::new("source", DimensionBounds::non_negative(Some(4)).unwrap());
         let target = DimensionVariable::new("target", DimensionBounds::non_negative(Some(3)).unwrap());
-        let grid = Grid::new(vec![GridDimension::parallel(source.clone()).with_name("row").unwrap()]).unwrap();
+        let grid = Grid::new(vec![GridAxis::parallel(source.clone()).with_name("row").unwrap()]).unwrap();
         let mut renaming = TypeIdentityRenaming::new();
         renaming.insert(source.clone(), target.clone()).unwrap();
         let renamed = grid.rename_type_identities(&renaming).unwrap();
-        assert_eq!(renamed.dimensions()[0].extent(), &Dimension::Dynamic(target));
-        assert_eq!(renamed.dimensions()[0].name(), Some("row"));
-        assert_eq!(grid.dimensions()[0].extent(), &Dimension::Dynamic(source.clone()));
+        assert_eq!(renamed.axes()[0].extent(), &Dimension::Dynamic(target));
+        assert_eq!(renamed.axes()[0].name(), Some("row"));
+        assert_eq!(grid.axes()[0].extent(), &Dimension::Dynamic(source.clone()));
         let mut invalid = TypeIdentityRenaming::new();
         invalid
             .insert(source.clone(), DimensionVariable::new("unbounded", DimensionBounds::unbounded()))
@@ -967,12 +958,12 @@ mod tests {
 
     #[test]
     fn test_grid_points_are_ordered() {
-        let sequential = Grid::new(vec![GridDimension::sequential(2), GridDimension::sequential(2)]).unwrap();
+        let sequential = Grid::new(vec![GridAxis::sequential(2), GridAxis::sequential(2)]).unwrap();
         assert!(sequential.points_are_ordered(&[0, 0], &[1, 1]));
         assert!(sequential.points_are_ordered(&[1, 1], &[0, 0]));
         assert!(sequential.points_are_ordered(&[0, 1], &[0, 1]));
         assert!(!sequential.points_are_ordered(&[0, 1], &[1, 0]));
-        let mixed = Grid::new(vec![GridDimension::parallel(2), GridDimension::sequential(2)]).unwrap();
+        let mixed = Grid::new(vec![GridAxis::parallel(2), GridAxis::sequential(2)]).unwrap();
         assert!(mixed.points_are_ordered(&[0, 0], &[0, 1]));
         assert!(!mixed.points_are_ordered(&[0, 0], &[1, 1]));
     }
@@ -980,14 +971,14 @@ mod tests {
     #[test]
     #[should_panic(expected = "grid coordinate rank must match grid rank")]
     fn test_grid_points_are_ordered_panics_on_rank_mismatch() {
-        let grid = Grid::new(vec![GridDimension::sequential(2)]).unwrap();
+        let grid = Grid::new(vec![GridAxis::sequential(2)]).unwrap();
         let _ = grid.points_are_ordered(&[0], &[0, 1]);
     }
 
     #[test]
     fn test_grid_index() {
-        let first = GridDimension::parallel(2).with_name("row").unwrap();
-        let second = GridDimension::sequential(3);
+        let first = GridAxis::parallel(2).with_name("row").unwrap();
+        let second = GridAxis::sequential(3);
         let grid = Grid::new(vec![first.clone(), second.clone()]).unwrap();
         assert_eq!(grid[0], first);
         assert_eq!(grid[1], second);
@@ -995,39 +986,44 @@ mod tests {
 
     #[test]
     fn test_grid_into_iterator() {
-        let dimensions = vec![GridDimension::parallel(2).with_name("row").unwrap(), GridDimension::sequential(3)];
-        let grid = Grid::new(dimensions.clone()).unwrap();
-        assert_eq!((&grid).into_iter().cloned().collect::<Vec<_>>(), dimensions);
-        assert_eq!(grid.into_iter().collect::<Vec<_>>(), dimensions);
+        let axes = vec![GridAxis::parallel(2).with_name("row").unwrap(), GridAxis::sequential(3)];
+        let grid = Grid::new(axes.clone()).unwrap();
+        assert_eq!((&grid).into_iter().cloned().collect::<Vec<_>>(), axes);
+        assert_eq!(grid.into_iter().collect::<Vec<_>>(), axes);
     }
 
     #[test]
-    fn test_grid_encode_and_decode() {
-        let variable = DimensionVariable::new("rows", DimensionBounds::non_negative(Some(4)).unwrap());
-        let grid =
-            Grid::new(vec![GridDimension::parallel(variable).with_name("row").unwrap(), GridDimension::sequential(3)])
-                .unwrap();
+    fn test_grid_encode_and_decode() -> Result<(), Box<dyn std::error::Error>> {
+        let variable = DimensionVariable::new("rows", DimensionBounds::non_negative(Some(4))?);
+        let grid = Grid::new(vec![GridAxis::parallel(variable).with_name("row")?, GridAxis::sequential(3)])?;
 
         // The wire form preserves axis names and reconstructs the grid with a fresh dynamic variable.
         let mut encoder = SerializationEncoder::new();
-        let wire = grid.encode(&mut encoder).unwrap();
-        let decoder = SerializationDecoder::from_variables(encoder.into_variables()).unwrap();
-        let decoded = Grid::decode(wire, &decoder).unwrap();
-        assert_eq!(decoded.dimensions()[0].name(), Some("row"));
-        assert_eq!(decoded.dimensions()[0].execution(), GridExecution::Parallel);
-        assert_eq!(decoded.dimensions()[1], GridDimension::sequential(3));
+        let wire = grid.encode(&mut encoder)?;
+        assert_eq!(
+            serde_json::to_value(&wire)?,
+            serde_json::json!([
+                { "extent": { "Dynamic": 0 }, "name": "row", "execution": "Parallel" },
+                { "extent": { "Static": 3 }, "name": null, "execution": "Sequential" },
+            ]),
+        );
+        let decoder = SerializationDecoder::from_variables(encoder.into_variables())?;
+        let decoded = Grid::decode(wire, &decoder)?;
+        assert_eq!(decoded.axes()[0].name(), Some("row"));
+        assert_eq!(decoded.axes()[0].execution(), GridExecution::Parallel);
+        assert_eq!(decoded.axes()[1], GridAxis::sequential(3));
 
         // Semantic keys project out axis names and keep everything else.
-        let key = grid.encode_key(&mut SemanticKeyEncoder::new()).unwrap();
+        let key = grid.encode_key(&mut SemanticKeyEncoder::new())?;
         assert_eq!(
             key,
             vec![
-                SerializedGridDimension {
+                SerializedGridAxis {
                     extent: SerializedDimension::Dynamic(0),
                     name: None,
                     execution: GridExecution::Parallel,
                 },
-                SerializedGridDimension {
+                SerializedGridAxis {
                     extent: SerializedDimension::Static(3),
                     name: None,
                     execution: GridExecution::Sequential,
@@ -1037,7 +1033,7 @@ mod tests {
 
         // The wire form validates axis name byte lengths, whereas semantic keys have no budget.
         let oversized = "x".repeat(MAXIMUM_SERIALIZED_STRING_BYTES + 1);
-        let oversized_grid = Grid::new(vec![GridDimension::parallel(2).with_name(oversized.clone()).unwrap()]).unwrap();
+        let oversized_grid = Grid::new(vec![GridAxis::parallel(2).with_name(oversized.clone())?])?;
         assert_eq!(
             oversized_grid.encode(&mut SerializationEncoder::new()),
             Err(SerializationError::unsupported(format!(
@@ -1045,10 +1041,10 @@ mod tests {
                 oversized.len(),
             ))),
         );
-        assert_eq!(oversized_grid.encode_key(&mut SemanticKeyEncoder::new()).unwrap()[0].name, None);
+        assert_eq!(oversized_grid.encode_key(&mut SemanticKeyEncoder::new())?[0].name, None);
 
-        // Decoding rejects empty axis names through `GridDimension::with_name`.
-        let malformed = vec![SerializedGridDimension {
+        // Decoding rejects empty axis names through `GridAxis::with_name`.
+        let malformed = vec![SerializedGridAxis {
             extent: SerializedDimension::Static(2),
             name: Some(String::new()),
             execution: GridExecution::Parallel,
@@ -1057,5 +1053,6 @@ mod tests {
             Grid::decode(malformed, &SerializationDecoder::new(Vec::new())),
             Err(KernelSerializationError::Kernel(KernelError::Grid(GridError::Axis(AxisError::EmptyAxisName)))),
         );
+        Ok(())
     }
 }

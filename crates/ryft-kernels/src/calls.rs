@@ -73,7 +73,7 @@ use ryft_core::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::grids::{Grid, GridError, SerializedGridDimension};
+use crate::grids::{Grid, GridError, SerializedGridAxis};
 use crate::mappings::{BlockMapping, BlockMappingError, BoundaryPolicy};
 use crate::operations::{KernelExtension, KernelOperation, NoKernelExtension};
 use crate::serialization::{KernelSerializationError, encode_semantic_key};
@@ -111,7 +111,7 @@ pub enum KernelError {
     MappingInputCount {
         parameter: usize,
 
-        /// Number of grid dimensions plus the number of scalar prefetched arrays.
+        /// Number of grid axes plus the number of scalar prefetched arrays.
         expected: usize,
 
         /// Number of inputs of the mapping program.
@@ -119,24 +119,24 @@ pub enum KernelError {
     },
 
     #[error(
-        "kernel parameter {parameter} mapping axes {first_axis} and {second_axis} share a dimension identity but may \
-         differ"
+        "kernel parameter {parameter} mapping inputs {first_input} and {second_input} share a dimension identity but \
+         may differ"
     )]
     MappingInputIdentity {
         parameter: usize,
 
-        /// First logical axis using the identity.
-        first_axis: usize,
+        /// Index of the first mapping input, which supplies a grid coordinate.
+        first_input: usize,
 
-        /// Later mapping input using the same identity, which is a logical axis or a scalar prefetched dimension
-        /// following the grid coordinates.
-        second_axis: usize,
+        /// Index of the later mapping input with the same identity. This input supplies another grid coordinate or a
+        /// prefetched value.
+        second_input: usize,
     },
 
-    #[error("kernel parameter {parameter} mapping axis {axis} admits {actual}, but the grid requires {expected}")]
+    #[error("kernel parameter {parameter} mapping input {input} admits {actual}, but the grid requires {expected}")]
     MappingInputBounds {
         parameter: usize,
-        axis: usize,
+        input: usize,
 
         /// Coordinate interval required by the declared grid envelope.
         expected: DimensionBounds,
@@ -474,7 +474,7 @@ pub struct KernelCallOperation {
 }
 
 impl KernelCallOperation {
-    /// Creates a call with one mapping coordinate per logical grid dimension. Full body validation belongs to
+    /// Creates a call with one mapping coordinate per logical grid axis. Full body validation belongs to
     /// [`KernelDefinition::new`], and constructing metadata alone does not make an executable kernel.
     ///
     /// # Errors
@@ -493,9 +493,9 @@ impl KernelCallOperation {
     /// # Errors
     ///
     /// Returns [`KernelError::Type`] when a prefetched type is not a rank-0 integer array type or has a sharding,
-    /// [`KernelError::MappingInputCount`] when a mapping does not take one input per grid dimension and prefetched
-    /// array, [`KernelError::MappingInputIdentity`] when a mapping shares one dimension identity between coordinates
-    /// that may differ, and [`KernelError::MappingInputBounds`] when a mapping input excludes a grid coordinate.
+    /// [`KernelError::MappingInputCount`] when a mapping does not take one input per grid axis and prefetched
+    /// array, [`KernelError::MappingInputIdentity`] when two mapping inputs that may differ share a dimension
+    /// identity, and [`KernelError::MappingInputBounds`] when a mapping input excludes a grid coordinate.
     pub fn new_with_prefetch(
         grid: Grid,
         parameters: Vec<KernelParameter>,
@@ -513,41 +513,45 @@ impl KernelCallOperation {
             }
         }
         let maximum_extents = grid
-            .dimensions()
+            .axes()
             .iter()
-            .map(|dimension| match dimension.extent() {
+            .map(|axis| match axis.extent() {
                 Dimension::Static(extent) => *extent,
                 Dimension::Dynamic(variable) => variable.bounds().upper().unwrap() - 1,
             })
             .collect::<Vec<_>>();
         for (parameter, metadata) in parameters.iter().enumerate() {
             let actual = metadata.mapping.program().input_types().len();
-            let expected = grid.dimensions().len() + prefetch_types.len();
+            let expected = grid.rank() + prefetch_types.len();
             if actual != expected {
                 return Err(KernelError::MappingInputCount { parameter, expected, actual });
             }
             // A permanently empty grid has no coordinate bindings to validate. Otherwise every mapping must admit
-            // the full coordinate envelope, including zero for dimensions whose runtime extent can also be zero.
+            // the full coordinate envelope, including zero for axes whose runtime extent can also be zero.
             if !maximum_extents.contains(&0) {
-                for (axis, (r#type, &maximum)) in
+                for (input, (r#type, &maximum)) in
                     metadata.mapping.program().input_types().iter().zip(&maximum_extents).enumerate()
                 {
                     let ArrayIrType::Dimension(r#type) = r#type else { unreachable!() };
-                    for (first_axis, first_type) in
-                        metadata.mapping.program().input_types().iter().take(axis).enumerate()
+                    for (first_input, first_type) in
+                        metadata.mapping.program().input_types().iter().take(input).enumerate()
                     {
                         let ArrayIrType::Dimension(first_type) = first_type else { unreachable!() };
                         if first_type.variable().is_some()
                             && first_type.variable() == r#type.variable()
-                            && (maximum > 1 || maximum_extents[first_axis] > 1)
+                            && (maximum > 1 || maximum_extents[first_input] > 1)
                         {
-                            return Err(KernelError::MappingInputIdentity { parameter, first_axis, second_axis: axis });
+                            return Err(KernelError::MappingInputIdentity {
+                                parameter,
+                                first_input,
+                                second_input: input,
+                            });
                         }
                     }
                     let expected = DimensionBounds::non_negative(Some(maximum)).unwrap();
                     let actual = r#type.bounds();
                     if !actual.contains_bounds(expected) {
-                        return Err(KernelError::MappingInputBounds { parameter, axis, expected, actual });
+                        return Err(KernelError::MappingInputBounds { parameter, input, expected, actual });
                     }
                 }
             }
@@ -555,16 +559,16 @@ impl KernelCallOperation {
             // with a remaining grid coordinate, so `BlockMapping::specialize` rejects such a shared identity for every
             // prefetched value, even on an empty grid.
             let input_types = metadata.mapping.program().input_types();
-            let (coordinate_types, prefetch_input_types) = input_types.split_at(grid.dimensions().len());
+            let (coordinate_types, prefetch_input_types) = input_types.split_at(grid.rank());
             for (offset, prefetch_type) in prefetch_input_types.iter().enumerate() {
                 let ArrayIrType::Dimension(prefetch_type) = prefetch_type else { unreachable!() };
-                for (first_axis, r#type) in coordinate_types.iter().enumerate() {
+                for (first_input, r#type) in coordinate_types.iter().enumerate() {
                     let ArrayIrType::Dimension(r#type) = r#type else { unreachable!() };
                     if prefetch_type.variable().is_some() && r#type.variable() == prefetch_type.variable() {
                         return Err(KernelError::MappingInputIdentity {
                             parameter,
-                            first_axis,
-                            second_axis: grid.dimensions().len() + offset,
+                            first_input,
+                            second_input: grid.rank() + offset,
                         });
                     }
                 }
@@ -611,16 +615,16 @@ impl KernelCallOperation {
             }
             if operation
                 .grid
-                .dimensions()
+                .axes()
                 .iter()
-                .any(|dimension| matches!(dimension.extent(), Dimension::Dynamic(extent) if extent == variable))
+                .any(|axis| matches!(axis.extent(), Dimension::Dynamic(extent) if extent == variable))
             {
                 return Err(
                     TypeError::invalid(format!("coordinate {axis} repeats a dynamic grid extent identity")).into()
                 );
             }
             if operation.parameters.iter().any(|parameter| {
-                parameter.mapping.program().input_types()[operation.grid.dimensions().len()..].iter().any(
+                parameter.mapping.program().input_types()[operation.grid.rank()..].iter().any(
                     |r#type| matches!(r#type, ArrayIrType::Dimension(r#type) if r#type.variable() == Some(variable)),
                 )
             }) {
@@ -941,7 +945,7 @@ impl KernelCallOperation {
                     .program()
                     .input_types()
                     .iter()
-                    .skip(self.grid.dimensions().len())
+                    .skip(self.grid.rank())
                     .zip(values)
                     .map(|(r#type, value)| {
                         let ArrayIrType::Dimension(r#type) = r#type else { unreachable!() };
@@ -1011,7 +1015,7 @@ impl KernelCallOperation {
         };
         self.parameters.iter().fold(initial, |classes, parameter| {
             let program = parameter.mapping.program();
-            program.input_types().iter().skip(self.grid.dimensions().len()).fold(
+            program.input_types().iter().skip(self.grid.rank()).fold(
                 classes.union(program.effects().classes()),
                 |classes, r#type| {
                     let ArrayIrType::Dimension(r#type) = r#type else { unreachable!() };
@@ -1068,8 +1072,8 @@ impl KernelCallOperation {
     /// extents, coordinate types, and mapping values without exposing allocation addresses.
     fn identity_occurrences(&self) -> Vec<DimensionVariable> {
         let mut identities = Vec::new();
-        for dimension in self.grid.dimensions() {
-            if let Dimension::Dynamic(variable) = dimension.extent() {
+        for axis in self.grid.axes() {
+            if let Dimension::Dynamic(variable) = axis.extent() {
                 identities.push(variable.clone());
             }
         }
@@ -1173,8 +1177,7 @@ impl Operation for KernelCallOperation {
         // region, and a mapping has no references, so the reference state of the body stays the only state of the
         // call.
         let mut classes = self.mapping_program_effects();
-        let grid_extents =
-            self.grid.dimensions().iter().map(|dimension| dimension.extent().clone()).collect::<Vec<_>>();
+        let grid_extents = self.grid.axes().iter().map(|axis| axis.extent().clone()).collect::<Vec<_>>();
         let has_dynamic_grid = grid_extents.iter().any(|extent| matches!(extent, Dimension::Dynamic(_)));
         let has_uncovered_empty_launch = grid_extents.contains(&Dimension::Static(0))
             && self.parameters.iter().any(|parameter| {
@@ -1579,9 +1582,9 @@ pub struct KernelParameterKey {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SerializedKernelCallOperation {
-    /// Grid dimensions in logical order.
+    /// Grid axes in logical order.
     #[serde(deserialize_with = "deserialize_bounded_records")]
-    grid: Vec<SerializedGridDimension>,
+    grid: Vec<SerializedGridAxis>,
 
     /// Kernel parameters in body input order.
     #[serde(deserialize_with = "deserialize_bounded_records")]
@@ -1596,12 +1599,12 @@ pub struct SerializedKernelCallOperation {
     prefetch: Vec<SerializedArrayType>,
 }
 
-/// Semantic key record of [`KernelCallOperation`]. It parallels [`SerializedKernelCallOperation`] with grid dimensions
+/// Semantic key record of [`KernelCallOperation`]. It parallels [`SerializedKernelCallOperation`] with grid axes
 /// that have no names and with parameters as [`KernelParameterKey`]s.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct KernelCallOperationKey {
-    /// Grid dimensions in logical order, without their diagnostic names.
-    grid: Vec<SerializedGridDimension>,
+    /// Grid axes in logical order, without their diagnostic names.
+    grid: Vec<SerializedGridAxis>,
 
     /// Kernel parameters in body input order.
     parameters: Vec<KernelParameterKey>,
@@ -1635,7 +1638,7 @@ mod tests {
     };
 
     use crate::authoring::{MappingExpression, ParameterWindow, mapped_call, whole_array_parameter};
-    use crate::grids::{GridDimension, GridExecution};
+    use crate::grids::{GridAxis, GridExecution};
     use crate::initialization::KernelInitializationError;
     use crate::memory::{MaskedStoreOperation, WindowMaskOperation};
     use crate::operations::tests::TestExtension;
@@ -1675,8 +1678,8 @@ mod tests {
         let variable = DimensionVariable::new(name, DimensionBounds::non_negative(Some(upper)).unwrap());
         let second = if shared { variable.clone() } else { DimensionVariable::new(name, variable.bounds()) };
         let grid = Grid::new(vec![
-            GridDimension::new(Dimension::Dynamic(variable), GridExecution::Parallel),
-            GridDimension::new(Dimension::Dynamic(second), GridExecution::Parallel),
+            GridAxis::new(Dimension::Dynamic(variable), GridExecution::Parallel),
+            GridAxis::new(Dimension::Dynamic(second), GridExecution::Parallel),
         ])
         .unwrap();
         let mut mapping = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
@@ -1725,7 +1728,7 @@ mod tests {
         )
         .unwrap();
         let operation = KernelCallOperation::new_with_prefetch(
-            Grid::new(vec![GridDimension::new(Dimension::Static(1), GridExecution::Parallel)]).unwrap(),
+            Grid::new(vec![GridAxis::new(Dimension::Static(1), GridExecution::Parallel)]).unwrap(),
             vec![
                 KernelParameter::new(
                     ArrayType::new_static(DataType::I32, vec![8]),
@@ -1898,14 +1901,14 @@ mod tests {
             "kernel parameter 0 mapping takes 0 inputs but the call requires 1",
         );
         assert_eq!(
-            KernelError::MappingInputIdentity { parameter: 0, first_axis: 0, second_axis: 1 }.to_string(),
-            "kernel parameter 0 mapping axes 0 and 1 share a dimension identity but may differ",
+            KernelError::MappingInputIdentity { parameter: 0, first_input: 0, second_input: 1 }.to_string(),
+            "kernel parameter 0 mapping inputs 0 and 1 share a dimension identity but may differ",
         );
         let expected = DimensionBounds::non_negative(Some(2)).unwrap();
         let actual = DimensionBounds::non_negative(Some(1)).unwrap();
         assert_eq!(
-            KernelError::MappingInputBounds { parameter: 0, axis: 1, expected, actual }.to_string(),
-            "kernel parameter 0 mapping axis 1 admits [0, 1), but the grid requires [0, 2)",
+            KernelError::MappingInputBounds { parameter: 0, input: 1, expected, actual }.to_string(),
+            "kernel parameter 0 mapping input 1 admits [0, 1), but the grid requires [0, 2)",
         );
     }
 
@@ -2297,7 +2300,7 @@ mod tests {
                     },
                 ]"},
         );
-        let grid = Grid::new(vec![GridDimension::new(Dimension::Static(2), GridExecution::Parallel)]).unwrap();
+        let grid = Grid::new(vec![GridAxis::new(Dimension::Static(2), GridExecution::Parallel)]).unwrap();
         let error = KernelCallOperation::new(grid, vec![parameter(KernelParameterAccess::ReadOnly)]).unwrap_err();
         assert_eq!(error, KernelError::MappingInputCount { parameter: 0, expected: 1, actual: 0 });
         assert_eq!(error.to_string(), "kernel parameter 0 mapping takes 0 inputs but the call requires 1");
@@ -2315,7 +2318,7 @@ mod tests {
                 BoundaryPolicy::InBounds,
             )
             .unwrap();
-            let grid = Grid::new(vec![GridDimension::new(Dimension::Static(extent), GridExecution::Parallel)]).unwrap();
+            let grid = Grid::new(vec![GridAxis::new(Dimension::Static(extent), GridExecution::Parallel)]).unwrap();
             KernelCallOperation::new(
                 grid,
                 vec![
@@ -2338,12 +2341,12 @@ mod tests {
         let narrow_bounds = DimensionBounds::non_negative(Some(1)).unwrap();
         assert_eq!(
             call(2, narrow_bounds).unwrap_err(),
-            KernelError::MappingInputBounds { parameter: 0, axis: 0, expected: grid_bounds, actual: narrow_bounds },
+            KernelError::MappingInputBounds { parameter: 0, input: 0, expected: grid_bounds, actual: narrow_bounds },
         );
         let positive_bounds = DimensionBounds::positive(Some(3)).unwrap();
         assert_eq!(
             call(2, positive_bounds).unwrap_err(),
-            KernelError::MappingInputBounds { parameter: 0, axis: 0, expected: grid_bounds, actual: positive_bounds },
+            KernelError::MappingInputBounds { parameter: 0, input: 0, expected: grid_bounds, actual: positive_bounds },
         );
     }
 
@@ -2365,7 +2368,7 @@ mod tests {
                 Grid::new(
                     extents
                         .into_iter()
-                        .map(|extent| GridDimension::new(Dimension::Static(extent), GridExecution::Parallel))
+                        .map(|extent| GridAxis::new(Dimension::Static(extent), GridExecution::Parallel))
                         .collect(),
                 )
                 .unwrap(),
@@ -2381,14 +2384,14 @@ mod tests {
 
         // A shared identity is rejected when the two coordinates may differ.
         let error = call([2, 2]).unwrap_err();
-        assert_eq!(error, KernelError::MappingInputIdentity { parameter: 0, first_axis: 0, second_axis: 1 });
+        assert_eq!(error, KernelError::MappingInputIdentity { parameter: 0, first_input: 0, second_input: 1 });
         assert_eq!(
             error.to_string(),
-            "kernel parameter 0 mapping axes 0 and 1 share a dimension identity but may differ",
+            "kernel parameter 0 mapping inputs 0 and 1 share a dimension identity but may differ",
         );
         assert_eq!(
             call([1, 2]).unwrap_err(),
-            KernelError::MappingInputIdentity { parameter: 0, first_axis: 0, second_axis: 1 },
+            KernelError::MappingInputIdentity { parameter: 0, first_input: 0, second_input: 1 },
         );
 
         // A shared identity is accepted when both coordinates are always zero or when the grid is empty.
@@ -2456,7 +2459,7 @@ mod tests {
         )
         .unwrap();
         let error = KernelCallOperation::new_with_prefetch(
-            Grid::new(vec![GridDimension::new(Dimension::Static(1), GridExecution::Parallel)]).unwrap(),
+            Grid::new(vec![GridAxis::new(Dimension::Static(1), GridExecution::Parallel)]).unwrap(),
             vec![
                 KernelParameter::new(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadOnly, mapping)
                     .unwrap(),
@@ -2464,10 +2467,10 @@ mod tests {
             vec![ArrayType::scalar(DataType::I32)],
         )
         .unwrap_err();
-        assert_eq!(error, KernelError::MappingInputIdentity { parameter: 0, first_axis: 0, second_axis: 1 });
+        assert_eq!(error, KernelError::MappingInputIdentity { parameter: 0, first_input: 0, second_input: 1 });
         assert_eq!(
             error.to_string(),
-            "kernel parameter 0 mapping axes 0 and 1 share a dimension identity but may differ",
+            "kernel parameter 0 mapping inputs 0 and 1 share a dimension identity but may differ",
         );
     }
 
@@ -2482,7 +2485,7 @@ mod tests {
         );
 
         // Static dimension types without nominal identities are rejected.
-        let grid = Grid::new(vec![GridDimension::new(Dimension::Static(1), GridExecution::Parallel)]).unwrap();
+        let grid = Grid::new(vec![GridAxis::new(Dimension::Static(1), GridExecution::Parallel)]).unwrap();
         let static_coordinate = DimensionValue::constant(0).unwrap().r#type().into_owned();
         assert_eq!(
             KernelCallOperation::from_parts(grid, vec![], vec![], vec![static_coordinate.clone()]),
@@ -2494,8 +2497,7 @@ mod tests {
         // Coordinate identities cannot repeat an earlier coordinate, a dynamic grid extent, or a scalar prefetch
         // mapping input.
         let shared = DimensionType::new("shared", DimensionBounds::non_negative(Some(4)).unwrap());
-        let two_axis_grid =
-            Grid::new(vec![GridDimension::new(Dimension::Static(2), GridExecution::Parallel); 2]).unwrap();
+        let two_axis_grid = Grid::new(vec![GridAxis::new(Dimension::Static(2), GridExecution::Parallel); 2]).unwrap();
         assert_eq!(
             KernelCallOperation::from_parts(two_axis_grid, vec![], vec![], vec![shared.clone(), shared]),
             Err(KernelError::Type(TypeError::invalid("coordinate 1 repeats an earlier coordinate identity"))),
@@ -2503,7 +2505,7 @@ mod tests {
 
         let extent = DimensionVariable::new("extent", DimensionBounds::non_negative(Some(4)).unwrap());
         let dynamic_grid =
-            Grid::new(vec![GridDimension::new(Dimension::Dynamic(extent.clone()), GridExecution::Parallel)]).unwrap();
+            Grid::new(vec![GridAxis::new(Dimension::Dynamic(extent.clone()), GridExecution::Parallel)]).unwrap();
         assert_eq!(
             KernelCallOperation::from_parts(dynamic_grid, vec![], vec![], vec![extent.into()]),
             Err(KernelError::Type(TypeError::invalid("coordinate 0 repeats a dynamic grid extent identity"))),
@@ -2545,8 +2547,8 @@ mod tests {
     fn test_kernel_call_operation_coordinate_types() {
         let operation = KernelCallOperation::new(
             Grid::new(vec![
-                GridDimension::new(Dimension::Static(4), GridExecution::Parallel),
-                GridDimension::new(Dimension::Static(0), GridExecution::Parallel),
+                GridAxis::new(Dimension::Static(4), GridExecution::Parallel),
+                GridAxis::new(Dimension::Static(0), GridExecution::Parallel),
             ])
             .unwrap(),
             vec![],
@@ -2773,8 +2775,8 @@ mod tests {
         let specialized = operation.specialize_grid(&[2, 2]).unwrap();
         assert_eq!(specialized.body_input_types(), operation.body_input_types());
         assert_eq!(specialized.coordinate_types(), operation.coordinate_types());
-        assert_eq!(specialized.grid().dimensions()[0].extent(), &Dimension::Static(2));
-        assert!(matches!(operation.grid().dimensions()[0].extent(), Dimension::Dynamic(_)));
+        assert_eq!(specialized.grid().axes()[0].extent(), &Dimension::Static(2));
+        assert!(matches!(operation.grid().axes()[0].extent(), Dimension::Dynamic(_)));
         assert_eq!(
             operation.specialize_grid(&[2, 3]).unwrap_err(),
             KernelError::Grid(GridError::Dimension(DimensionError::InputDimensionMismatch {
@@ -2954,12 +2956,12 @@ mod tests {
     #[test]
     fn test_kernel_call_operation_allows_reference_access_through_region_input() {
         let parallel = KernelCallOperation::new(
-            Grid::new(vec![GridDimension::new(Dimension::Static(2), GridExecution::Parallel)]).unwrap(),
+            Grid::new(vec![GridAxis::new(Dimension::Static(2), GridExecution::Parallel)]).unwrap(),
             vec![],
         )
         .unwrap();
         let sequential = KernelCallOperation::new(
-            Grid::new(vec![GridDimension::new(Dimension::Static(2), GridExecution::Sequential)]).unwrap(),
+            Grid::new(vec![GridAxis::new(Dimension::Static(2), GridExecution::Sequential)]).unwrap(),
             vec![],
         )
         .unwrap();
@@ -2997,7 +2999,7 @@ mod tests {
         let offset = prefetch_mapping_definition(MappingExpression::Prefetch(0));
         assert_eq!(offset.operation().effects().as_ref(), &assertion);
         let coordinate = mapped_call(
-            Grid::new(vec![GridDimension::new(Dimension::Static(2), GridExecution::Parallel)]).unwrap(),
+            Grid::new(vec![GridAxis::new(Dimension::Static(2), GridExecution::Parallel)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::I32, vec![4]),
                 KernelParameterAccess::ReadOnly,
@@ -3193,7 +3195,7 @@ mod tests {
         // of two elements exceed an `i32[4]` unless they are masked.
         let tiled = |extent: usize, boundary: BoundaryPolicy| {
             mapped_call(
-                Grid::new(vec![GridDimension::new(Dimension::Static(extent), GridExecution::Parallel)]).unwrap(),
+                Grid::new(vec![GridAxis::new(Dimension::Static(extent), GridExecution::Parallel)]).unwrap(),
                 vec![(
                     ArrayType::new_static(DataType::I32, vec![4]),
                     KernelParameterAccess::ReadOnly,
@@ -3242,7 +3244,7 @@ mod tests {
 
         let tiles = DimensionVariable::new("tiles", DimensionBounds::non_negative(Some(8)).unwrap());
         let dynamic_tiled = mapped_call(
-            Grid::new(vec![GridDimension::new(Dimension::Dynamic(tiles), GridExecution::Parallel)]).unwrap(),
+            Grid::new(vec![GridAxis::new(Dimension::Dynamic(tiles), GridExecution::Parallel)]).unwrap(),
             vec![(
                 ArrayType::new_static(DataType::I32, vec![4]),
                 KernelParameterAccess::ReadOnly,
@@ -3261,7 +3263,7 @@ mod tests {
 
         // An empty grid with a non-empty write-only output always fails launch qualification, so simplification must
         // retain the call, whereas an empty write-only output or a read-only input needs no assertion.
-        let empty_grid = Grid::new(vec![GridDimension::new(Dimension::Static(0), GridExecution::Parallel)]).unwrap();
+        let empty_grid = Grid::new(vec![GridAxis::new(Dimension::Static(0), GridExecution::Parallel)]).unwrap();
         let uncovered = mapped_call(
             empty_grid.clone(),
             vec![(
@@ -3331,8 +3333,7 @@ mod tests {
         )
         .unwrap();
         let operation = KernelCallOperation::new_with_prefetch(
-            Grid::new(vec![GridDimension::new(Dimension::Dynamic(grid_extent.clone()), GridExecution::Parallel)])
-                .unwrap(),
+            Grid::new(vec![GridAxis::new(Dimension::Dynamic(grid_extent.clone()), GridExecution::Parallel)]).unwrap(),
             vec![
                 KernelParameter::new(
                     ArrayType::new_static(DataType::I32, vec![8]),
@@ -3359,7 +3360,7 @@ mod tests {
 
         let renamed = operation.rename_type_identities(&renaming).unwrap();
         assert_ne!(renamed, operation);
-        assert_eq!(renamed.grid().dimensions()[0].extent(), &Dimension::Dynamic(renamed_grid_extent));
+        assert_eq!(renamed.grid().axes()[0].extent(), &Dimension::Dynamic(renamed_grid_extent));
         assert_eq!(renamed.coordinate_types()[0].variable(), Some(&renamed_coordinate));
         assert_eq!(renamed.prefetch_types(), &[ArrayType::scalar(DataType::I32)]);
         assert_eq!(renamed.input_types(), operation.input_types());
@@ -3395,8 +3396,8 @@ mod tests {
 
         let extent = DimensionVariable::new("extent", DimensionBounds::non_negative(Some(4)).unwrap());
         let grid = Grid::new(vec![
-            GridDimension::new(Dimension::Dynamic(extent.clone()), GridExecution::Parallel),
-            GridDimension::new(Dimension::Dynamic(extent), GridExecution::Sequential),
+            GridAxis::new(Dimension::Dynamic(extent.clone()), GridExecution::Parallel),
+            GridAxis::new(Dimension::Dynamic(extent), GridExecution::Sequential),
         ])
         .unwrap();
         let i = DimensionType::new("i", DimensionBounds::non_negative(Some(3)).unwrap());
@@ -3892,7 +3893,7 @@ mod tests {
         // The table window starts at the prefetched block index times the block extent, which may overflow for an
         // unbounded index and so requires a runtime assertion before specialization.
         let operation = mapped_call(
-            Grid::new(vec![GridDimension::new(Dimension::Static(1), GridExecution::Parallel)]).unwrap(),
+            Grid::new(vec![GridAxis::new(Dimension::Static(1), GridExecution::Parallel)]).unwrap(),
             vec![
                 (
                     ArrayType::new_static(DataType::I32, vec![8]),
@@ -4348,7 +4349,7 @@ mod tests {
             let grid = Grid::new(
                 extents
                     .iter()
-                    .map(|extent| GridDimension::new(Dimension::Dynamic(extent.clone()), GridExecution::Parallel))
+                    .map(|extent| GridAxis::new(Dimension::Dynamic(extent.clone()), GridExecution::Parallel))
                     .collect(),
             )
             .unwrap();
@@ -4578,9 +4579,9 @@ mod tests {
     }
 
     #[test]
-    fn test_kernel_definition_semantic_key_ignores_grid_names() {
-        let key = |dimension: GridDimension| {
-            let operation = KernelCallOperation::new(Grid::new(vec![dimension]).unwrap(), vec![]).unwrap();
+    fn test_kernel_definition_semantic_key_ignores_grid_axis_names() {
+        let key = |axis: GridAxis| {
+            let operation = KernelCallOperation::new(Grid::new(vec![axis]).unwrap(), vec![]).unwrap();
             let mut body = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
             for r#type in operation.body_input_types() {
                 body.add_input(r#type);
@@ -4589,12 +4590,12 @@ mod tests {
                 KernelDefinition::new(operation, body.build(vec![], vec![Placeholder], vec![]).unwrap()).unwrap();
             definition.semantic_key().unwrap()
         };
-        let unnamed = GridDimension::new(Dimension::Static(2), GridExecution::Parallel);
+        let unnamed = GridAxis::new(Dimension::Static(2), GridExecution::Parallel);
         let named = key(unnamed.clone().with_name("rows").unwrap());
         assert_eq!(named, key(unnamed.clone()));
         assert_eq!(named, key(unnamed.with_name("columns").unwrap()));
-        assert_ne!(named, key(GridDimension::new(Dimension::Static(2), GridExecution::Sequential)));
-        assert_ne!(named, key(GridDimension::new(Dimension::Static(3), GridExecution::Parallel)));
+        assert_ne!(named, key(GridAxis::new(Dimension::Static(2), GridExecution::Sequential)));
+        assert_ne!(named, key(GridAxis::new(Dimension::Static(3), GridExecution::Parallel)));
     }
 
     #[test]
@@ -4619,7 +4620,7 @@ mod tests {
             .unwrap();
             let r#type = ArrayType::new_static(DataType::F32, [2]);
             let parameter = KernelParameter::new(r#type, KernelParameterAccess::WriteOnly, mapping).unwrap();
-            let grid = Grid::new(vec![GridDimension::new(Dimension::Static(2), GridExecution::Parallel)]).unwrap();
+            let grid = Grid::new(vec![GridAxis::new(Dimension::Static(2), GridExecution::Parallel)]).unwrap();
             let operation = KernelCallOperation::new(grid, vec![parameter]).unwrap();
             let mut body = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
             let reference = body.add_input(operation.body_input_types()[0].clone());
@@ -4717,7 +4718,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let grid = Grid::new(vec![GridDimension::new(Dimension::Static(2), GridExecution::Parallel)]).unwrap();
+        let grid = Grid::new(vec![GridAxis::new(Dimension::Static(2), GridExecution::Parallel)]).unwrap();
         let operation = KernelCallOperation::new(grid, vec![parameter]).unwrap();
         let mut body = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
         let reference = body.add_input(operation.body_input_types()[0].clone());
@@ -4856,7 +4857,7 @@ mod tests {
             let second = if shared { first.clone() } else { DimensionType::new(names[1], bounds) };
             let declared_types = vec![ArrayIrType::Dimension(first), ArrayIrType::Dimension(second)];
             let guard = GuardOperation::new("coordinates", declared_types);
-            let grid = Grid::new(vec![GridDimension::new(Dimension::Static(2), GridExecution::Parallel); 2]).unwrap();
+            let grid = Grid::new(vec![GridAxis::new(Dimension::Static(2), GridExecution::Parallel); 2]).unwrap();
             let call = KernelCallOperation::new(grid, vec![]).unwrap();
             let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
             let inputs = call.body_input_types().into_iter().map(|r#type| builder.add_input(r#type)).collect();
@@ -4912,7 +4913,7 @@ mod tests {
         // identity with the same name and bounds otherwise. Each guard retains the identity of the coordinate that
         // `retained` selects.
         let key = |reused: bool, retained: [usize; 2]| {
-            let grid = Grid::new(vec![GridDimension::new(Dimension::Static(2), GridExecution::Parallel); 2]).unwrap();
+            let grid = Grid::new(vec![GridAxis::new(Dimension::Static(2), GridExecution::Parallel); 2]).unwrap();
             let call = KernelCallOperation::new(grid, vec![]).unwrap();
             let coordinates = call
                 .coordinate_types()

@@ -144,7 +144,7 @@ pub(super) fn lower(
         remaining: options.maximum_instructions(),
     };
     lowering.charge(call.parameters().len())?;
-    lowering.charge(call.grid().dimensions().len())?;
+    lowering.charge(call.grid().rank())?;
     let mut parameters = Vec::new();
     for parameter in call.parameters() {
         let r#type = parameter.r#type();
@@ -159,8 +159,8 @@ pub(super) fn lower(
     lowering.indentation += 1;
     let mut extents = Vec::new();
     let grid = launch_grid(kernel)?;
-    for dimension in call.grid().dimensions() {
-        let Dimension::Static(extent) = dimension.extent() else {
+    for axis in call.grid().axes() {
+        let Dimension::Static(extent) = axis.extent() else {
             return Err(unsupported("kernel_call", "grid extents must be static"));
         };
         if *extent > i32::MAX as usize {
@@ -175,13 +175,13 @@ pub(super) fn lower(
     let mut coordinates = vec![String::new(); extents.len()];
     let mut remaining = "ct.astype(ct.bid(0), ct.int64)".to_owned();
     for axis in (0..extents.len()).rev() {
-        if call.grid().dimensions()[axis].execution() == GridExecution::Parallel {
+        if call.grid().axes()[axis].execution() == GridExecution::Parallel {
             coordinates[axis] = lowering.assign(format!("({remaining} % {})", extents[axis].max(1)));
             remaining = lowering.assign(format!("({remaining} // {})", extents[axis].max(1)));
         }
     }
     for axis in 0..extents.len() {
-        if call.grid().dimensions()[axis].execution() == GridExecution::Sequential {
+        if call.grid().axes()[axis].execution() == GridExecution::Sequential {
             coordinates[axis] = lowering.name();
             lowering.line(format!("for {} in range({}):", coordinates[axis], extents[axis]));
             lowering.indentation += 1;
@@ -887,15 +887,15 @@ fn literal_expression(data_type: DataType, bits: u64) -> Result<String, Error> {
     })
 }
 
-/// Spells the coordinates of a tile with the logical `shape` along `dimension`, converted to the cuTile element type
+/// Spells the coordinates of a tile with the logical `shape` along `axis`, converted to the cuTile element type
 /// named `data_type`. Coordinates in the physical padding exceed the logical extent, which is harmless because padding
 /// never reaches global memory.
-fn iota_expression(shape: &[usize], dimension: usize, data_type: &str) -> String {
+fn iota_expression(shape: &[usize], axis: usize, data_type: &str) -> String {
     let mut expanded = vec![1; shape.len()];
-    expanded[dimension] = shape[dimension].max(1).next_power_of_two();
+    expanded[axis] = shape[axis].max(1).next_power_of_two();
     format!(
         "ct.astype(ct.broadcast_to(ct.reshape(ct.arange({}, dtype=ct.int64), {}), {}), ct.{data_type})",
-        expanded[dimension],
+        expanded[axis],
         tuple(&expanded),
         physical_shape(shape),
     )
@@ -1038,7 +1038,7 @@ mod tests {
         ReferenceRead, ReferenceReadOperation, ReferenceWrite, ReferenceWriteOperation, TypeError,
     };
     use ryft_kernels::{
-        Grid, GridDimension, KernelCallOperation, KernelDefinition, KernelParameterAccess, MappingExpression,
+        Grid, GridAxis, KernelCallOperation, KernelDefinition, KernelParameterAccess, MappingExpression,
         ParameterWindow, accumulate, mapped_call, masked_load_or, masked_store, masked_swap, whole_array_parameter,
         window_mask,
     };
@@ -1050,7 +1050,7 @@ mod tests {
     /// physical tile has four elements.
     fn tiled_call(parameters: Vec<(ArrayType, KernelParameterAccess, BoundaryPolicy)>) -> KernelCallOperation {
         mapped_call(
-            Grid::new(vec![GridDimension::parallel(2usize)]).unwrap(),
+            Grid::new(vec![GridAxis::parallel(2usize)]).unwrap(),
             parameters
                 .into_iter()
                 .map(|(r#type, access, boundary)| {
@@ -1137,7 +1137,7 @@ mod tests {
     fn unreachable_tile_load_definitions() -> Vec<KernelDefinition> {
         let source = ArrayType::new_static(DataType::F32, [4]);
         let empty_grid = mapped_call(
-            Grid::new(vec![GridDimension::parallel(0usize)]).unwrap(),
+            Grid::new(vec![GridAxis::parallel(0usize)]).unwrap(),
             vec![
                 (source.clone(), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray),
                 (

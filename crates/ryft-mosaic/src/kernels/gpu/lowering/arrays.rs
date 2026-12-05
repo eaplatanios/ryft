@@ -399,7 +399,7 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok(index)
     }
 
-    /// Converts the output coordinate along the varying dimension of an iota to the output element type.
+    /// Converts the output coordinate along the varying axis of an iota to the output element type.
     fn iota(
         &self,
         block: &mut DetachedBlock<'c, 't>,

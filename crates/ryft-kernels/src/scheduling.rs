@@ -13,10 +13,9 @@
 //!
 //! An interleaving is one complete order of instruction steps across all grid points of a launch. Every grid point
 //! executes the instructions of the kernel body in program order, and an interleaving merges the sequences of each
-//! point into one. Parallel grid dimensions permit every merge. Sequential grid dimensions impose completion
-//! dependencies, so a grid point whose coordinate along a sequential axis is nonzero starts only after its immediate
-//! predecessor along that axis has completed every instruction. These immediate predecessors suffice to enforce the
-//! complete partial order of the grid. The specialized definition is qualified once, and each interleaving is then
+//! point into one. Parallel grid axes permit every merge. Along a sequential grid axis, each point with a nonzero
+//! coordinate starts only after its immediate predecessor has completed every instruction. These dependencies enforce
+//! the complete partial order of the grid. The specialized definition is qualified once, and each interleaving is then
 //! replayed with the canonical resumable interpreter, fresh private storage and runtime state, and the same qualified
 //! context as [`KernelDefinition::interpret_with_trace`].
 //!
@@ -205,7 +204,7 @@ where
     /// without enumerating the complete schedule space. At every instruction step of a sample, the sampler chooses
     /// uniformly among the grid points that have remaining body instructions and whose immediate sequential
     /// predecessors have completed all of their instructions, preserving both per-point program order and the partial
-    /// order of [`GridExecution::Sequential`] dimensions.
+    /// order of [`GridExecution::Sequential`] axes.
     ///
     /// This function enforces the same admission, qualification, and replay step preconditions as
     /// [`Self::interpret_interleavings`] (i.e., a flat body region, [`BoundaryPolicy::InBounds`] windows, scalar
@@ -342,17 +341,9 @@ where
                 }
             }
         }
-        let extents = self
-            .operation()
-            .grid()
-            .dimensions()
-            .iter()
-            .map(|dimension| {
-                dimension.extent().value().ok_or_else(|| {
-                    ProgramError::custom(KernelInitializationError::UnsupportedLaunch { boundary: "grid extents" })
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let extents = self.operation().grid().static_extents().ok_or_else(|| {
+            ProgramError::custom(KernelInitializationError::UnsupportedLaunch { boundary: "grid extents" })
+        })?;
         let points = self.operation().grid().points(&extents).map_err(ProgramError::custom)?;
         if points.len() > options.maximum_programs() {
             return Err(ProgramError::custom(KernelInitializationError::QualificationLimit {
@@ -531,15 +522,15 @@ impl Grid {
     fn predecessors(&self, extents: &[usize], points: &[Vec<usize>]) -> Vec<Vec<usize>> {
         let mut predecessors = vec![Vec::new(); points.len()];
         let mut stride = 1;
-        for (axis, dimension) in self.dimensions().iter().enumerate().rev() {
-            if dimension.execution() == GridExecution::Sequential {
+        for (axis_index, axis) in self.axes().iter().enumerate().rev() {
+            if axis.execution() == GridExecution::Sequential {
                 for (program, point) in points.iter().enumerate() {
-                    if point[axis] != 0 {
+                    if point[axis_index] != 0 {
                         predecessors[program].push(program - stride);
                     }
                 }
             }
-            stride *= extents[axis];
+            stride *= extents[axis_index];
         }
         predecessors
     }
@@ -607,7 +598,7 @@ mod tests {
 
     use crate::authoring::whole_array_parameter;
     use crate::calls::{KernelCallOperation, KernelParameter};
-    use crate::grids::GridDimension;
+    use crate::grids::GridAxis;
     use crate::interpretation::KernelInterpretationError;
     use crate::mappings::BlockMapping;
     use crate::operations::KernelExtensionMemory;
@@ -630,7 +621,7 @@ mod tests {
         )
         .unwrap();
         let call = KernelCallOperation::new(
-            Grid::new(vec![GridDimension::new(Dimension::Static(2), execution)]).unwrap(),
+            Grid::new(vec![GridAxis::new(Dimension::Static(2), execution)]).unwrap(),
             vec![
                 KernelParameter::new(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadWrite, mapping)
                     .unwrap(),
@@ -683,8 +674,8 @@ mod tests {
         .unwrap();
         let call = KernelCallOperation::new(
             Grid::new(vec![
-                GridDimension::new(Dimension::Static(2), row_execution),
-                GridDimension::new(Dimension::Static(2), column_execution),
+                GridAxis::new(Dimension::Static(2), row_execution),
+                GridAxis::new(Dimension::Static(2), column_execution),
             ])
             .unwrap(),
             vec![
@@ -1126,8 +1117,8 @@ mod tests {
         }
 
         // An extension declaring a zero replay cost is also rejected before exploration, including on an empty grid.
-        for dimensions in [vec![], vec![GridDimension::new(Dimension::Static(0), GridExecution::Parallel)]] {
-            let call = KernelCallOperation::new(Grid::new(dimensions).unwrap(), vec![]).unwrap();
+        for axes in [vec![], vec![GridAxis::new(Dimension::Static(0), GridExecution::Parallel)]] {
+            let call = KernelCallOperation::new(Grid::new(axes).unwrap(), vec![]).unwrap();
             let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation<ZeroCostExtension>>::new();
             let inputs = call
                 .coordinate_types()
@@ -1401,7 +1392,7 @@ mod tests {
         }
 
         let call = KernelCallOperation::new(
-            Grid::new(vec![GridDimension::new(Dimension::Static(0), GridExecution::Parallel)]).unwrap(),
+            Grid::new(vec![GridAxis::new(Dimension::Static(0), GridExecution::Parallel)]).unwrap(),
             vec![],
         )
         .unwrap();
@@ -1482,7 +1473,7 @@ mod tests {
         .unwrap();
         let input = Array::vector(vec![0f32, 0f32]).unwrap();
         let call = KernelCallOperation::new(
-            Grid::new(vec![GridDimension::new(Dimension::Static(2), GridExecution::Parallel)]).unwrap(),
+            Grid::new(vec![GridAxis::new(Dimension::Static(2), GridExecution::Parallel)]).unwrap(),
             vec![KernelParameter::new(input.r#type().into_owned(), KernelParameterAccess::ReadWrite, mapping).unwrap()],
         )
         .unwrap();
@@ -1669,7 +1660,7 @@ mod tests {
 
     #[test]
     fn test_grid_interleavings() {
-        let grid = Grid::new(vec![GridDimension::new(Dimension::Static(2), GridExecution::Parallel)]).unwrap();
+        let grid = Grid::new(vec![GridAxis::new(Dimension::Static(2), GridExecution::Parallel)]).unwrap();
         let points = grid.points(&[2]).unwrap().collect::<Vec<_>>();
         assert_eq!(
             grid.interleavings(&[2], &points, 2, 6),
@@ -1692,15 +1683,15 @@ mod tests {
         );
         assert_eq!(grid.interleavings(&[2], &points, usize::MAX, 1), Err(KernelSchedulingError::StepCountOverflow));
         assert_eq!(grid.interleavings(&[2], &points, usize::MAX, 0), Err(KernelSchedulingError::StepCountOverflow));
-        let grid = Grid::new(vec![GridDimension::new(Dimension::Static(2), GridExecution::Sequential)]).unwrap();
+        let grid = Grid::new(vec![GridAxis::new(Dimension::Static(2), GridExecution::Sequential)]).unwrap();
         assert_eq!(grid.interleavings(&[2], &points, 2, 1), Ok(vec![vec![0, 0, 1, 1]]));
     }
 
     #[test]
     fn test_grid_interleavings_partial_order() {
         let grid = Grid::new(vec![
-            GridDimension::new(Dimension::Static(2), GridExecution::Sequential),
-            GridDimension::new(Dimension::Static(2), GridExecution::Sequential),
+            GridAxis::new(Dimension::Static(2), GridExecution::Sequential),
+            GridAxis::new(Dimension::Static(2), GridExecution::Sequential),
         ])
         .unwrap();
         let points = grid.points(&[2, 2]).unwrap().collect::<Vec<_>>();
@@ -1710,7 +1701,7 @@ mod tests {
             grid.interleavings(&[2, 2], &points, 0, 0),
             Err(KernelSchedulingError::InterleavingLimit { maximum: 0 }),
         );
-        let grid = Grid::new(vec![GridDimension::new(Dimension::Static(0), GridExecution::Parallel)]).unwrap();
+        let grid = Grid::new(vec![GridAxis::new(Dimension::Static(0), GridExecution::Parallel)]).unwrap();
         assert_eq!(grid.interleavings(&[0], &[], 3, 1), Ok(vec![vec![]]));
         assert_eq!(grid.interleavings(&[0], &[], usize::MAX, 1), Ok(vec![vec![]]));
         assert_eq!(grid.interleavings(&[0], &[], 3, 0), Err(KernelSchedulingError::InterleavingLimit { maximum: 0 }));
@@ -1719,8 +1710,8 @@ mod tests {
     #[test]
     fn test_grid_random_interleavings() {
         let grid = Grid::new(vec![
-            GridDimension::new(Dimension::Static(2), GridExecution::Sequential),
-            GridDimension::new(Dimension::Static(2), GridExecution::Sequential),
+            GridAxis::new(Dimension::Static(2), GridExecution::Sequential),
+            GridAxis::new(Dimension::Static(2), GridExecution::Sequential),
         ])
         .unwrap();
         let points = grid.points(&[2, 2]).unwrap().collect::<Vec<_>>();
@@ -1738,7 +1729,7 @@ mod tests {
             grid.random_interleavings(&[2, 2], &points, usize::MAX, 0, 0),
             Err(KernelSchedulingError::StepCountOverflow),
         );
-        let empty = Grid::new(vec![GridDimension::new(Dimension::Static(0), GridExecution::Parallel)]).unwrap();
+        let empty = Grid::new(vec![GridAxis::new(Dimension::Static(0), GridExecution::Parallel)]).unwrap();
         assert_eq!(empty.random_interleavings(&[0], &[], usize::MAX, 2, 0), Ok(vec![vec![], vec![]]));
         assert_eq!(empty.random_interleavings(&[0], &[], usize::MAX, 0, 0), Ok(vec![]));
     }

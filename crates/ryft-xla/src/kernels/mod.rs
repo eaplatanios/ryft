@@ -505,7 +505,7 @@ pub(crate) mod tests {
         ReferenceWrite, Sharding, ShardingError, TiledLayout, Tracer, TracingContext,
     };
     use ryft_kernels::{
-        BlockMapping, BoundaryPolicy, Grid, GridDimension, GridExecution, KernelCallOperation, KernelCompilationError,
+        BlockMapping, BoundaryPolicy, Grid, GridAxis, GridExecution, KernelCallOperation, KernelCompilationError,
         KernelOperation as PortableKernelOperation, KernelParameter, KernelParameterAccess,
     };
 
@@ -657,7 +657,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         let operation = KernelCallOperation::new(
-            Grid::new(vec![GridDimension::new(Dimension::Static(2), GridExecution::Parallel)]).unwrap(),
+            Grid::new(vec![GridAxis::new(Dimension::Static(2), GridExecution::Parallel)]).unwrap(),
             vec![
                 KernelParameter::new(
                     ArrayType::new_static(DataType::I32, vec![2]),

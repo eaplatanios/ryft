@@ -264,7 +264,7 @@ mod tests {
 
     use crate::authoring::{MappingExpression, ParameterWindow, mapped_call, whole_array_parameter};
     use crate::calls::KernelParameter;
-    use crate::grids::{Grid, GridDimension, GridExecution};
+    use crate::grids::{Grid, GridAxis, GridExecution};
     use crate::indexing::{TileLoadOperation, TileStoreOperation};
     use crate::interpretation::DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS;
     use crate::mappings::BoundaryPolicy;
@@ -612,7 +612,7 @@ mod tests {
             return;
         };
         let definition = |extent: usize, dynamic: bool| {
-            let grid = Grid::new(vec![GridDimension::new(Dimension::Static(2), GridExecution::Parallel)]).unwrap();
+            let grid = Grid::new(vec![GridAxis::new(Dimension::Static(2), GridExecution::Parallel)]).unwrap();
             let call = KernelCallOperation::new(grid, vec![]).unwrap();
             let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
             let coordinate = builder.add_input(call.body_input_types().remove(0));
@@ -706,7 +706,7 @@ mod tests {
     #[test]
     fn test_kernel_definition_from_source_invalid_coordinate_identity() {
         let variable = DimensionVariable::new("programs", DimensionBounds::non_negative(Some(2)).unwrap());
-        let grid = Grid::new(vec![GridDimension::new(Dimension::Dynamic(variable), GridExecution::Parallel)]).unwrap();
+        let grid = Grid::new(vec![GridAxis::new(Dimension::Dynamic(variable), GridExecution::Parallel)]).unwrap();
         let definition: KernelDefinition =
             KernelDefinition::trace(KernelCallOperation::new(grid, vec![]).unwrap(), |_| Ok(())).unwrap();
         let mut wire = serde_json::to_value(definition).unwrap();
@@ -1071,7 +1071,7 @@ mod tests {
 
     #[test]
     fn test_kernel_definition_serialize_prefetch() {
-        let grid = Grid::new(vec![GridDimension::parallel(1)]).unwrap();
+        let grid = Grid::new(vec![GridAxis::parallel(1)]).unwrap();
         let call = mapped_call(
             grid,
             vec![
@@ -1217,7 +1217,7 @@ mod tests {
 
         // Singleton dynamic bounds survive roundtripping intact.
         let extent = DimensionVariable::new("programs", DimensionBounds::new(2, Some(3)).unwrap());
-        let grid = Grid::new(vec![GridDimension::new(Dimension::Dynamic(extent), GridExecution::Sequential)]).unwrap();
+        let grid = Grid::new(vec![GridAxis::new(Dimension::Dynamic(extent), GridExecution::Sequential)]).unwrap();
         let dynamic_definition =
             KernelDefinition::trace(KernelCallOperation::new(grid, vec![]).unwrap(), |(_, coordinates)| {
                 let context = coordinates[0].context();
@@ -1231,8 +1231,8 @@ mod tests {
             })
             .unwrap();
         let decoded_dynamic = roundtrip(&dynamic_definition);
-        assert_eq!(decoded_dynamic.operation().grid().dimensions()[0].execution(), GridExecution::Sequential);
-        let Dimension::Dynamic(variable) = decoded_dynamic.operation().grid().dimensions()[0].extent() else {
+        assert_eq!(decoded_dynamic.operation().grid().axes()[0].execution(), GridExecution::Sequential);
+        let Dimension::Dynamic(variable) = decoded_dynamic.operation().grid().axes()[0].extent() else {
             panic!("expected a dynamic grid extent");
         };
         assert_eq!(variable.name(), "programs");

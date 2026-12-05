@@ -183,8 +183,9 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///     are block indices (i.e., the window of each axis starts at the index times the block extent), or
 ///     `start = [...]`, whose entries are element offsets. Both have one entry per block axis, and each entry is
 ///     dimension arithmetic over grid axis names, prefetch parameter names, integer literals, and shape metadata, with
-///     `+`, `-`, `*`, `/`, `%`, `min`, `max`, and `saturating_sub`. Block indices that are grid axes let the kernel
-///     verifier prove the coverage of the windows without enumerating the grid.
+///     `+`, `-`, `*`, `/`, `%`, `min`, `max`, and `saturating_sub`. Each grid axis name evaluates to the current
+///     program's coordinate along that axis. When each block index uses a distinct grid coordinate, the kernel
+///     verifier can check window coverage without enumerating the grid.
 ///   - `boundary = masked` lets blocks extend past their array, in which case only their in-bounds elements are valid,
 ///     and `boundary = in_bounds`, the default, requires every block to lie within its array.
 ///
@@ -235,7 +236,7 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///   | `left.dot(right)`                            | matrix multiplication of rank-2 values                |
 ///   | `+`, `-`, `*`, `/`, `%`, and unary `-`       | elementwise arithmetic                                |
 ///   | `&`, `\|`, `^`, and `!`                      | elementwise logic (`&&` and `\|\|` are rejected)      |
-///   | `==`, `!=`, `<`, `<=`, `>`, and `>=`         | comparison, of dimensions for a grid axis and literal |
+///   | `==`, `!=`, `<`, `<=`, `>`, and `>=`         | comparison, including grid coordinates with literals  |
 ///   | `value as T`                                 | element type conversion to the Rust scalar type `T`   |
 ///   | `select(mask, on_true, on_false)`            | elementwise selection                                 |
 ///   | `value.exp()` and other math functions       | elementwise math                                      |
@@ -243,6 +244,7 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///   | `zeros::<T>(shape)`, `ones::<T>(shape)`      | constants                                             |
 ///   | `full(shape, literal)`                       | constant whose elements all equal `literal`           |
 ///   | `iota::<T>(extent)`                          | vector that counts up from zero                       |
+///   | `iota_nd::<T>(shape, axis)`                  | tile that counts up from zero along `axis`            |
 ///
 /// The unary math functions are `abs`, `ceil`, `cos`, `erf`, `exp`, `exp_m1`, `floor`, `ln_1p`, `log`, `logistic`,
 /// `round`, `rsqrt`, `sign`, `sin`, `sqrt`, `tan`, and `tanh`, and the binary math functions are `atan2`,

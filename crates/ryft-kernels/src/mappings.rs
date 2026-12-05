@@ -42,14 +42,13 @@
 //! describes indexing only, so callers still check concrete bounds, repeated or unused grid axes, coverage, and access
 //! policy.
 //!
-//! Recognition therefore does not mean that the windows of distinct grid points are disjoint or that consumers can
-//! avoid evaluating the mapping at every grid point. Several outputs may name the same grid axis. The diagonal element
-//! starts `(i, i)` with blocks of one element are recognized as `Some(vec![Some(0), Some(0)])`, although the windows
-//! follow the diagonal instead of tiling the array. Kernel qualification (i.e.,
-//! [`validate_kernel_initialization`](crate::initialization::validate_kernel_initialization)) qualifies a parameter
-//! without enumerating the grid only when its recognized axes are distinct. It evaluates every other mapping at every
-//! grid point, including a recognized mapping that repeats an axis, and that enumeration is what the
-//! `maximum_programs` bound of qualification limits.
+//! Each recognized output identifies a mapping input or a constant zero start. Before prefetch specialization, that
+//! input can supply either a grid coordinate or a prefetched value. After specialization, only grid coordinates
+//! remain as inputs. Several block axes may use the same input. For example, diagonal element starts `(i, i)` with
+//! blocks of one element give `Some(vec![Some(0), Some(0)])`, although the windows cover only the diagonal.
+//! [`validate_kernel_initialization`](crate::initialization::validate_kernel_initialization) qualifies a parameter
+//! without enumerating the grid only when its mapping is recognized and each selected grid coordinate occurs once.
+//! Otherwise it evaluates the mapping at every grid point, subject to the `maximum_programs` bound.
 //!
 //! # Specialization and Identity
 //!
@@ -121,7 +120,7 @@ pub enum BlockMappingError {
         axis: usize,
     },
 
-    #[error("block mapping axis {axis} selects `{start}..{limit}` outside array extent {extent}")]
+    #[error("block mapping selects `{start}..{limit}` outside extent {extent} on array axis {axis}")]
     OutOfBounds {
         axis: usize,
 
@@ -275,16 +274,18 @@ impl BlockMapping {
         self.boundary_policy
     }
 
-    /// Recognizes separable tiling directly from canonical mapping instructions. Each result is either the input axis
-    /// whose coordinate is multiplied by the corresponding positive block extent, or `None` for a constant zero start.
-    /// A unit block also admits the coordinate directly, and constants may be stored either as constant atoms or as
-    /// dimension constant instructions. Unknown expressions return `None` for the complete mapping.
+    /// Recognizes separable tiling and returns one entry per block axis. `Some(i)` means that the element start is
+    /// the value of mapping input `i` multiplied by the block extent along that axis. The inputs are ordered grid
+    /// coordinates followed by any prefetched values. An entry of `None` means that the start is a constant zero.
+    /// A positive block extent is required for a varying start, and a unit extent admits the input directly. Constants
+    /// may be stored as constant atoms or dimension constant instructions. An unrecognized expression returns `None`
+    /// for the complete mapping.
     ///
     /// This describes indexing only, so callers still check concrete bounds, repeated or unused grid axes, coverage,
-    /// and access policy. A result may name the same input axis more than once (e.g., `Some(vec![Some(0), Some(0)])`
-    /// for the diagonal element starts `(i, i)` with blocks of one element), and kernel qualification enumerates the
-    /// grid for such a mapping. Every instruction must contribute to a recognized output, so this proof never skips a
-    /// dead arithmetic instruction or a runtime dimension requirement that ordinary mapping evaluation would execute.
+    /// and access policy. Several block axes can use the same mapping input (e.g., `Some(vec![Some(0), Some(0)])` for
+    /// the diagonal element starts `(i, i)` with blocks of one element), and kernel qualification enumerates the grid
+    /// for such a mapping. Every instruction must contribute to a recognized output, so this proof never skips a dead
+    /// arithmetic instruction or a runtime dimension requirement that ordinary mapping evaluation would execute.
     pub fn tiling_axes(&self) -> Option<Vec<Option<usize>>> {
         if self.program.instructions().iter().any(|instruction| {
             instruction.outputs().len() != 1
@@ -312,7 +313,7 @@ impl BlockMapping {
             None
         };
         let mut used_instructions = vec![false; self.program.instructions().len()];
-        let axes = self
+        let input_indices = self
             .program
             .output_ids()
             .iter()
@@ -322,9 +323,9 @@ impl BlockMapping {
                     return Some(None);
                 }
                 if extent == 1
-                    && let Some(axis) = self.program.input_ids().iter().position(|&input| input == output)
+                    && let Some(input) = self.program.input_ids().iter().position(|&input| input == output)
                 {
-                    return Some(Some(axis));
+                    return Some(Some(input));
                 }
                 if extent == 0 {
                     return None;
@@ -339,18 +340,18 @@ impl BlockMapping {
                     return None;
                 }
                 let inputs = instruction.inputs();
-                for (coordinate, factor) in [(inputs[0], inputs[1]), (inputs[1], inputs[0])] {
-                    if let Some(axis) = self.program.input_ids().iter().position(|&input| input == coordinate)
+                for (value, factor) in [(inputs[0], inputs[1]), (inputs[1], inputs[0])] {
+                    if let Some(input) = self.program.input_ids().iter().position(|&input| input == value)
                         && constant_extent(factor, &mut used_instructions) == Some(extent)
                     {
                         used_instructions[index] = true;
-                        return Some(Some(axis));
+                        return Some(Some(input));
                     }
                 }
                 None
             })
             .collect::<Option<Vec<_>>>()?;
-        used_instructions.iter().all(|&used| used).then_some(axes)
+        used_instructions.iter().all(|&used| used).then_some(input_indices)
     }
 
     /// Returns whether the window checks of [`Self::evaluate`] pass for every binding that the mapping input types
@@ -635,7 +636,7 @@ impl BlockMapping {
     /// observes the wider unspecialized input bounds. When that check does not suffice, this function tightens the
     /// leading `grid_extents.len()` inputs with the coordinate bounds implied by `grid_extents` and propagates
     /// inclusive extent ranges forward through total dimension instructions (i.e., instructions whose operations have
-    /// no runtime assertion effects). An empty grid dimension evaluates no windows and therefore passes whenever
+    /// no runtime assertion effects). A grid with a zero extent evaluates no windows and therefore passes whenever
     /// `grid_extents` does not exceed the mapping input count and `array_shape` has matching rank and finite extents
     /// within [`MAX_DIMENSION_EXTENT`].
     pub(crate) fn has_total_windows_for_grid(&self, grid_extents: &[Dimension], array_shape: &Shape) -> bool {
@@ -1016,7 +1017,7 @@ mod tests {
         );
         assert_eq!(
             BlockMappingError::OutOfBounds { axis: 0, start: 8, limit: 12, extent: 10 }.to_string(),
-            "block mapping axis 0 selects `8..12` outside array extent 10",
+            "block mapping selects `8..12` outside extent 10 on array axis 0",
         );
     }
 

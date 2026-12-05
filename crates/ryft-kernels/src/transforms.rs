@@ -2,14 +2,13 @@
 //!
 //! Kernel transforms preserve canonical regions, array metadata, and confined reference effects. Batching turns a
 //! [`KernelDefinition`] that processes one item into one that processes a batch of independent items in a single
-//! launch. It adds a grid coordinate and disjoint array windows rather than vectorizing mutable instructions.
+//! launch. It adds a grid axis and assigns disjoint array windows to its coordinates.
 //!
 //! # Batching Model
 //!
-//! [`KernelDefinition::batched`] appends a parallel grid dimension whose extent is the batch size, together with a
-//! matching `batch` coordinate, so every batch item runs as its own programs. Every mapped parameter gains a batch
-//! dimension in its full array type and in its block shape, and its block mapping selects a window of extent 1 at the
-//! batch coordinate along that dimension. Every reference access and
+//! [`KernelDefinition::batched`] appends a parallel grid axis whose extent is the batch size, so each item has its
+//! own `batch` coordinate. Every mapped parameter gains a batch axis in its full array type and block shape. Its
+//! mapping selects a window of extent 1 at the batch coordinate along that axis. Every reference access and
 //! [`WindowMaskOperation`](crate::memory::WindowMaskOperation) validity query of a mapped parameter receives a leading
 //! static index into its window of extent 1, so the body reaches the original referents and window validity masks
 //! through folded access paths, while attached [`ConditionOperation`](ryft_core::ConditionOperation) and
@@ -33,7 +32,7 @@
 //!     output is rejected.
 //!   - Mapped parameters must not have explicit layouts, and scalar prefetched inputs must be specialized first.
 //!   - [`KernelDefinition::batched_inputs`], which derives the batch axes from packed batched inputs, rejects dynamic
-//!     batch extents, because the batch becomes a static grid dimension.
+//!     batch extents, because the new grid axis requires a static extent.
 //!
 //! The batched call and body are rebuilt through their canonical constructors, and the result is requalified by a new
 //! executable proof (i.e., [`VerifiedKernel`]) that checks all transformed accesses.
@@ -63,7 +62,7 @@ use thiserror::Error;
 
 use crate::calls::{KernelCallOperation, KernelDefinition, KernelError, KernelParameter};
 use crate::compilation::VerifiedKernel;
-use crate::grids::{Grid, GridDimension, GridExecution};
+use crate::grids::{Grid, GridAxis};
 use crate::initialization::KernelInitializationError;
 use crate::interpretation::DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS;
 use crate::mappings::{BlockMapping, BoundaryPolicy};
@@ -95,7 +94,7 @@ type RewrittenRegionCache<Extension> = BTreeMap<
 >;
 
 impl<Extension: KernelExtension> KernelDefinition<Extension> {
-    /// Adds an independent parallel batch coordinate and canonical windows of extent 1 for mapped parameters. The body
+    /// Adds a parallel batch axis to the grid and canonical windows of extent 1 for mapped parameters. The body
     /// selects the original referents and window validity masks through folded access paths, widens carried mapped
     /// references across [`ConditionOperation`](ryft_core::ConditionOperation) and
     /// [`WhileOperation`](ryft_core::WhileOperation) regions, and executes once per batch item. Unmapped read-only
@@ -115,7 +114,7 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
     /// # Parameters
     ///
     ///   - `batch_size`: Static number of independent items. Zero produces an empty launch.
-    ///   - `axes`: Inserted array dimension for each mapped parameter, or `None` for a shared parameter.
+    ///   - `axes`: Position of the new batch axis in each mapped array, or `None` for a shared parameter.
     ///   - `maximum_programs`: Enumeration budget for executable qualification when affine proofs do not apply.
     ///
     /// # Errors
@@ -139,9 +138,9 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
         if !call.prefetch_types().is_empty() {
             return Err(unsupported("scalar prefetched inputs must be specialized before batching"));
         }
-        let mut dimensions = call.grid().dimensions().to_vec();
-        dimensions.push(GridDimension::new(Dimension::Static(batch_size), GridExecution::Parallel));
-        let grid = Grid::new(dimensions).map_err(KernelError::from)?;
+        let mut grid_axes = call.grid().axes().to_vec();
+        grid_axes.push(GridAxis::parallel(batch_size));
+        let grid = Grid::new(grid_axes).map_err(KernelError::from)?;
         let coordinate = DimensionType::new("batch", DimensionBounds::non_negative(Some(batch_size.max(1))).unwrap());
         let mut parameters = Vec::with_capacity(axes.len());
         for (index, (parameter, axis)) in call.parameters().iter().zip(axes).enumerate() {
@@ -206,10 +205,9 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
     ///
     /// Write-only results acquire a leading batch axis, and read-write results retain the axis of their input. With
     /// entirely replicated inputs, the definition is qualified with [`VerifiedKernel`] and returned unchanged together
-    /// with replicated result axes. Kernel batching adds a grid dimension rather than a sealed program boundary, so it
-    /// does not use the shared boundary transport of structurally batched programs. A dynamic batch extent is therefore
-    /// rejected, because the batch becomes a static grid dimension. Every batch item uses the same statically shaped
-    /// block windows.
+    /// with replicated result axes. Kernel batching adds a grid axis whose extent is the batch size. This axis requires
+    /// a static extent because the launch has no sealed program boundary to transport a dynamic one. Every batch item
+    /// uses the same statically shaped block windows.
     ///
     /// The packed inputs may be placed. Their unbatched types must match the declared input types up to their
     /// shardings, and the batched call accepts the packed inputs as they are, because the parameter types of a kernel
@@ -258,9 +256,7 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
                     return Err(unsupported("kernel batching accepts only ordinary array inputs"));
                 };
                 let Dimension::Static(extent) = r#type.shape().dimensions()[axis] else {
-                    return Err(unsupported(
-                        "kernel batching requires a static batch extent, which becomes a static grid dimension",
-                    ));
+                    return Err(unsupported("kernel batching requires a static extent for the batch grid axis"));
                 };
                 if batch_size.is_some_and(|previous| previous != extent) {
                     return Err(unsupported("kernel inputs have different batch extents"));
@@ -549,8 +545,7 @@ where
         };
         let Some(batch_size) = extent_type.extent() else {
             return Err(BatchingError::UnsupportedOperation {
-                message: "kernel batching requires a static batch extent, which becomes a static grid dimension"
-                    .to_owned(),
+                message: "kernel batching requires a static extent for the batch grid axis".to_owned(),
             });
         };
         let definition =
@@ -832,7 +827,7 @@ mod tests {
         })
         .unwrap();
         let batched = definition.batched(3, &[Some(0), Some(0)], 10).unwrap();
-        assert_eq!(batched.operation().grid().dimensions().len(), 1);
+        assert_eq!(batched.operation().grid().rank(), 1);
         assert_eq!(
             batched.body().to_string(),
             formatdoc! {"
@@ -945,7 +940,7 @@ mod tests {
             indices: vec![MappingExpression::GridCoordinate(0)],
         };
         let tiled_call = mapped_call(
-            Grid::new(vec![GridDimension::new(Dimension::Static(2), GridExecution::Parallel)]).unwrap(),
+            Grid::new(vec![GridAxis::parallel(2)]).unwrap(),
             vec![
                 (ArrayType::new_static(DataType::I32, [3]), KernelParameterAccess::ReadOnly, tiled_window.clone()),
                 (ArrayType::new_static(DataType::I32, [3]), KernelParameterAccess::WriteOnly, tiled_window),
@@ -986,9 +981,9 @@ mod tests {
         type BranchTracer = Tracer<NestedTracingContext<TracingContext<ArrayIrValue<Array>, KernelOperation>>>;
 
         let grid = Grid::new(vec![
-            GridDimension::new(Dimension::Static(1), GridExecution::Parallel).with_name("i").unwrap(),
-            GridDimension::new(Dimension::Static(1), GridExecution::Parallel).with_name("j").unwrap(),
-            GridDimension::new(Dimension::Static(2), GridExecution::Sequential).with_name("k").unwrap(),
+            GridAxis::parallel(1).with_name("i").unwrap(),
+            GridAxis::parallel(1).with_name("j").unwrap(),
+            GridAxis::sequential(2).with_name("k").unwrap(),
         ])
         .unwrap();
         let window = |axes: [usize; 2]| ParameterWindow::BlockIndices {
@@ -1456,7 +1451,7 @@ mod tests {
 
     #[test]
     fn test_kernel_definition_batched_inputs_rejects_dynamic_batch_extents() {
-        // The batch becomes a static grid dimension of the batched kernel, so a dynamic batch extent is rejected.
+        // The batch grid axis requires a static extent.
         type TestContext = TracingContext<ArrayIrValue<Array>, ArrayIrOperation<Array>>;
         let vector = ArrayType::new_static(DataType::I32, [4]);
         let call = KernelCallOperation::new(
@@ -1475,8 +1470,7 @@ mod tests {
                 assert!(matches!(
                     definition.batched_inputs(&[ArrayIrBatch::new(values.clone(), Some(0)).unwrap()], 1),
                     Err(KernelTransformError::Unsupported { message })
-                        if message == "kernel batching requires a static batch extent, which becomes a static grid \
-                                       dimension",
+                        if message == "kernel batching requires a static extent for the batch grid axis",
                 ));
                 Ok(values)
             },
@@ -1645,8 +1639,7 @@ mod tests {
                 assert!(matches!(
                     KernelOperation::Call(definition.operation().clone()).batch(&dynamic_context, &driver, &[]),
                     Err(BatchingError::UnsupportedOperation { message })
-                        if message == "kernel batching requires a static batch extent, which becomes a static grid \
-                                       dimension",
+                        if message == "kernel batching requires a static extent for the batch grid axis",
                 ));
                 Ok(Vec::<Tracer<TracingContext<ArrayIrValue<Array>, KernelOperation>>>::new())
             },
@@ -1801,7 +1794,7 @@ mod tests {
             vec![ArrayIrBatch::new(ArrayIrValue::Array(expected_empty.clone()), BatchAxis::from_position(0)).unwrap()],
         );
 
-        // Replicated read-only input on an empty batch appends a zero-extent grid dimension rather than running once.
+        // An empty batch with a replicated read-only input appends a grid axis of extent 0 and executes no programs.
         let replicated_call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
             vec![

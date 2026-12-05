@@ -300,7 +300,7 @@ pub(super) fn lower<'c, 't>(
         barriers_before,
         windows: Vec::new(),
     };
-    lowering.charge(call.parameters().len() + call.grid().dimensions().len())?;
+    lowering.charge(call.parameters().len() + call.grid().rank())?;
     let mut parameter_types = Vec::new();
     for parameter in call.parameters() {
         let r#type = parameter.r#type().into_owned();
@@ -321,11 +321,11 @@ pub(super) fn lower<'c, 't>(
     let arguments = vec![(pointer, location); parameter_types.len()];
     let mut block = context.block(&arguments);
     let mut count = 1usize;
-    for dimension in call.grid().dimensions() {
-        let Dimension::Static(extent) = dimension.extent() else {
+    for axis in call.grid().axes() {
+        let Dimension::Static(extent) = axis.extent() else {
             return Err(unsupported("kernel_call", "grid extents must be static"));
         };
-        if dimension.execution() == GridExecution::Parallel {
+        if axis.execution() == GridExecution::Parallel {
             count = count
                 .checked_mul(*extent)
                 .filter(|count| *count <= i32::MAX as usize)
@@ -340,12 +340,12 @@ pub(super) fn lower<'c, 't>(
     )?;
     coordinate = append(&mut block, arith::extsi(coordinate, context.signless_integer_type(64), location)?)?;
     // Sequential coordinates are placeholders until `Lowering::grid` binds them to loop induction variables.
-    let mut coordinates = vec![coordinate; call.grid().dimensions().len()];
-    for (axis, dimension) in call.grid().dimensions().iter().enumerate().rev() {
-        let Dimension::Static(extent) = dimension.extent() else { unreachable!() };
-        if dimension.execution() == GridExecution::Parallel {
+    let mut coordinates = vec![coordinate; call.grid().rank()];
+    for (index, axis) in call.grid().axes().iter().enumerate().rev() {
+        let Dimension::Static(extent) = axis.extent() else { unreachable!() };
+        if axis.execution() == GridExecution::Parallel {
             let extent = lowering.integer(&mut block, (*extent).max(1) as i64)?;
-            coordinates[axis] = append(&mut block, arith::remsi(coordinate, extent, location)?)?;
+            coordinates[index] = append(&mut block, arith::remsi(coordinate, extent, location)?)?;
             coordinate = append(&mut block, arith::divsi(coordinate, extent, location)?)?;
         }
     }
@@ -601,17 +601,17 @@ impl<'c, 't> Lowering<'c, 't> {
         Ok((indices, mask))
     }
 
-    /// Emits the coordinates of a tile of type `output` along `dimension`. Coordinates in the physical padding exceed
+    /// Emits the coordinates of a tile of type `output` along `axis`. Coordinates in the physical padding exceed
     /// the logical extent, which is harmless because padding never reaches global memory.
     fn iota(
         &self,
         block: &mut DetachedBlock<'c, 't>,
         operation: &ArrayOperation<Array>,
-        dimension: usize,
+        axis: usize,
         output: &ArrayType,
     ) -> Result<Native<'c, 't>, Error> {
         let output_shape = shape(output)?;
-        let coordinates = self.indices(block, &output_shape)?.0[dimension];
+        let coordinates = self.indices(block, &output_shape)?.0[axis];
         match output.data_type() {
             DataType::I64 => Ok(coordinates),
             DataType::F32 => {
@@ -877,11 +877,11 @@ impl<'c, 't> Lowering<'c, 't> {
     ) -> Result<(), Error> {
         let call = kernel.definition().operation();
         let opened = self.open_windows(block, call, pointers, coordinates, active, axis)?;
-        if let Some(dimension) = call.grid().dimensions().get(axis) {
-            if dimension.execution() == GridExecution::Parallel {
+        if let Some(grid_axis) = call.grid().axes().get(axis) {
+            if grid_axis.execution() == GridExecution::Parallel {
                 self.grid(block, kernel, pointers, coordinates, active, axis + 1)?;
             } else {
-                let Dimension::Static(extent) = dimension.extent() else { unreachable!() };
+                let Dimension::Static(extent) = grid_axis.extent() else { unreachable!() };
                 let lower = self.integer(block, 0)?;
                 let upper = self.integer(block, *extent as i64)?;
                 let step = self.integer(block, 1)?;
@@ -953,8 +953,8 @@ impl<'c, 't> Lowering<'c, 't> {
         }
         let mut coordinates = coordinates.to_vec();
         let zero = self.integer(block, 0)?;
-        for (position, dimension) in call.grid().dimensions().iter().enumerate().skip(axis) {
-            if dimension.execution() != GridExecution::Parallel {
+        for (position, grid_axis) in call.grid().axes().iter().enumerate().skip(axis) {
+            if grid_axis.execution() != GridExecution::Parallel {
                 coordinates[position] = zero;
             }
         }
@@ -1673,7 +1673,7 @@ fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<MemoryOrderin
 
     // A grid with a zero extent runs the body at no grid point, and the single program that its launch still runs
     // masks every memory access by its inactive grid point, so no access needs ordering and nothing is promoted.
-    if call.grid().dimensions().iter().any(|dimension| matches!(dimension.extent(), Dimension::Static(0))) {
+    if call.grid().axes().iter().any(|axis| matches!(axis.extent(), Dimension::Static(0))) {
         return Ok(MemoryOrdering::default());
     }
 
@@ -1701,7 +1701,7 @@ fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<MemoryOrderin
     let mut ordering = MemoryOrdering::default();
     let straight_line_parallel =
         !kernel.definition().body().effects().classes().contains(EffectClass::OrderedAssertion)
-            && call.grid().dimensions().iter().all(|dimension| dimension.execution() == GridExecution::Parallel)
+            && call.grid().axes().iter().all(|axis| axis.execution() == GridExecution::Parallel)
             && body.instructions().iter().all(|instruction| instruction.regions().is_empty());
     let mut read_write = HashSet::new();
     for (index, (parameter, summary)) in call.parameters().iter().zip(references.parameters()).enumerate() {
@@ -1779,10 +1779,10 @@ fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<MemoryOrderin
         } else if !read_write_parameter && parameter.mapping().block_shape().is_empty() {
             // Only the first thread of a program stores a scalar, in program order.
             continue;
-        } else if call.grid().dimensions().iter().enumerate().any(|(axis, dimension)| {
-            dimension.execution() != GridExecution::Parallel
-                && !matches!(dimension.extent(), Dimension::Static(1))
-                && !parameter.mapping().tiling_axes().is_some_and(|axes| axes.contains(&Some(axis)))
+        } else if call.grid().axes().iter().enumerate().any(|(index, axis)| {
+            axis.execution() != GridExecution::Parallel
+                && !matches!(axis.extent(), Dimension::Static(1))
+                && !parameter.mapping().tiling_axes().is_some_and(|axes| axes.contains(&Some(index)))
         }) {
             Some(unordered("kernel_call", "windows that repeat along a sequential grid axis"))
         } else if let Some(instruction) = body.instructions().iter().enumerate().find_map(|(index, instruction)| {
@@ -1822,9 +1822,9 @@ fn validate_memory_ordering(kernel: &VerifiedKernel<'_>) -> Result<MemoryOrderin
                 let Some(tiling) = parameter.mapping().tiling_axes() else { return Err(reason) };
                 let mut axis = 0;
                 let mut repeats = false;
-                for (position, dimension) in call.grid().dimensions().iter().enumerate() {
-                    if dimension.execution() == GridExecution::Parallel
-                        || matches!(dimension.extent(), Dimension::Static(1))
+                for (position, grid_axis) in call.grid().axes().iter().enumerate() {
+                    if grid_axis.execution() == GridExecution::Parallel
+                        || matches!(grid_axis.extent(), Dimension::Static(1))
                     {
                         continue;
                     }
@@ -2097,7 +2097,7 @@ mod tests {
         ReferenceReadOperation, ReferenceWrite, ReferenceWriteOperation, TypeError,
     };
     use ryft_kernels::{
-        Grid, GridDimension, KernelCallOperation, KernelCompiler, KernelDefinition, KernelParameterAccess,
+        Grid, GridAxis, KernelCallOperation, KernelCompiler, KernelDefinition, KernelParameterAccess,
         MappingExpression, ParameterWindow, compare, kernel, mapped_call, masked_load, masked_load_or, masked_store,
         masked_swap, whole_array_parameter, window_mask,
     };
@@ -2112,7 +2112,7 @@ mod tests {
     /// tile has four elements.
     fn tiled_call(parameters: Vec<(ArrayType, KernelParameterAccess, BoundaryPolicy)>) -> KernelCallOperation {
         mapped_call(
-            Grid::new(vec![GridDimension::parallel(1usize)]).unwrap(),
+            Grid::new(vec![GridAxis::parallel(1usize)]).unwrap(),
             parameters
                 .into_iter()
                 .map(|(r#type, access, boundary)| {
@@ -2535,7 +2535,7 @@ mod tests {
     fn unreachable_tile_load_definitions() -> Vec<KernelDefinition> {
         let source = ArrayType::new_static(DataType::F32, [4]);
         let empty_grid = mapped_call(
-            Grid::new(vec![GridDimension::parallel(0usize)]).unwrap(),
+            Grid::new(vec![GridAxis::parallel(0usize)]).unwrap(),
             vec![
                 (source.clone(), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray),
                 (

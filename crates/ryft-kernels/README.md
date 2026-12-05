@@ -44,7 +44,7 @@ assert_eq!(tiled_add(&left, &right), Ok(Array::vector(vec![11.0f32, 22.0, 33.0, 
 
 let vector = ArrayType::new_static(DataType::F32, [5]);
 let definition = tiled_add::definition(&vector, &vector).unwrap();
-assert_eq!(definition.operation().grid().dimensions()[0].extent(), &Dimension::Static(3));
+assert_eq!(definition.operation().grid().axes()[0].extent(), &Dimension::Static(3));
 ```
 
 A `grid(...)` argument declares the grid explicitly, with sequential axes and one block mapping per parameter, which
@@ -55,10 +55,10 @@ documentation contains that example and a description of the supported subset of
 
 Host interpretation (i.e., the generated callable for host `Array`s and `KernelDefinition::interpret`) first verifies
 that the kernel initializes every result, accesses only valid windows, and has no conflicting writes, and it then
-replays the body once per grid point. Verification evaluates a parameter mapping at every grid point unless
-`BlockMapping::tiling_axes` recognizes it and that recognition names every grid axis at most once, and its
-`maximum_programs` argument bounds only that enumeration. A recognized mapping that repeats a grid axis (e.g., the
-diagonal element starts `(i, i)`) is still enumerated. `KernelDefinition::interpret_with_limits` and
+replays the body once per grid point. After prefetch specialization, verification evaluates a parameter mapping at every
+grid point unless `BlockMapping::tiling_axes` recognizes it and each grid coordinate supplies at most one block axis.
+For example, the diagonal element starts `(i, i)` use the same coordinate twice, so verification enumerates the grid.
+The `maximum_programs` argument bounds only that enumeration. `KernelDefinition::interpret_with_limits` and
 `KernelDefinition::interpret_with_trace` also cap grid points and replay steps, and
 `KernelDefinition::interpret_interleavings` explores the instruction orders of small kernels within explicit bounds.
 

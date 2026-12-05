@@ -133,7 +133,7 @@
 //!
 //! let vector = ArrayType::new_static(DataType::F32, [5]);
 //! let definition = tiled_add::definition(&vector, &vector).unwrap();
-//! assert_eq!(definition.operation().grid().dimensions()[0].extent(), &Dimension::Static(3));
+//! assert_eq!(definition.operation().grid().axes()[0].extent(), &Dimension::Static(3));
 //! ```
 //!
 //! A `grid(...)` argument declares the grid explicitly instead, with one named axis per entry, each of which is
@@ -188,7 +188,7 @@
 //!     &ArrayType::new_static(DataType::F32, [3, 2]),
 //! )
 //! .unwrap();
-//! let executions = definition.operation().grid().dimensions().iter().map(|axis| axis.execution()).collect::<Vec<_>>();
+//! let executions = definition.operation().grid().axes().iter().map(|axis| axis.execution()).collect::<Vec<_>>();
 //! assert_eq!(executions, [GridExecution::Parallel, GridExecution::Parallel, GridExecution::Sequential]);
 //! ```
 //!
@@ -210,14 +210,13 @@
 //!
 //! Verification (i.e., [`VerifiedKernel::new`], [`validate_kernel_initialization`], and the qualification that every
 //! host interpretation performs first) takes a `maximum_programs` argument, which bounds the work of enumerating grid
-//! points and is not part of the identity of a kernel. A parameter is qualified without enumerating the grid only when
-//! [`BlockMapping::tiling_axes`] recognizes its mapping and that recognition names every grid axis at most once. Every
-//! other parameter is qualified by evaluating its mapping at every grid point, which fails with
-//! [`KernelInitializationError::QualificationLimit`] when the grid has more than `maximum_programs` points. A
-//! recognized mapping is therefore not always qualified without enumeration. The diagonal windows of a mapping
-//! whose element starts are `(i, i)` with blocks of one element are recognized, so `tiling_axes` returns
-//! `Some(vec![Some(0), Some(0)])`, but they repeat the grid axis `i`, so that parameter is enumerated. When no
-//! parameter is enumerated, `maximum_programs` limits nothing, and a grid of any size is qualified.
+//! points and is not part of the identity of a kernel. After prefetch specialization, a parameter is qualified without
+//! enumeration only when [`BlockMapping::tiling_axes`] recognizes its mapping and each grid coordinate supplies at
+//! most one block axis. For example, diagonal element starts `(i, i)` with blocks of one element yield
+//! `Some(vec![Some(0), Some(0)])`. Both block axes use coordinate `i`, so verification evaluates the
+//! mapping at every grid point. When any parameter requires enumeration, exceeding `maximum_programs` raises
+//! [`KernelInitializationError::QualificationLimit`]. When every parameter qualifies without enumeration, the grid
+//! may exceed `maximum_programs`.
 //!
 //! Execution has separate bounds. [`KernelDefinition::interpret`], which the [`kernel`] callable uses for host arrays
 //! and which ordinary [`Program::interpret`](ryft_core::Program::interpret) of a [`KernelCallOperation`] uses with
@@ -233,7 +232,7 @@
 //!
 //! # Transforms, Identity, and Debugging
 //!
-//!   - [`KernelDefinition::batched`] adds a parallel grid dimension for a batch and maps each batched parameter along
+//!   - [`KernelDefinition::batched`] adds a parallel grid axis for a batch and maps each batched parameter along
 //!     it, supporting conditional and loop regions, window masks, shared read-only inputs, and shared read-write
 //!     parameters whose mutations are exclusively atomic updates.
 //!   - [`KernelDefinition::specialize_grid`] replaces dynamic grid extents with static ones, and
@@ -280,7 +279,7 @@ pub use calls::{
     SerializedKernelCallOperation, SerializedKernelParameter,
 };
 pub use compilation::{KernelCompilationError, KernelCompiler, KernelSchedule, VerifiedKernel};
-pub use grids::{Grid, GridDimension, GridError, GridExecution, GridPoints, SerializedGridDimension};
+pub use grids::{Grid, GridAxis, GridError, GridExecution, GridPoints, SerializedGridAxis};
 pub use indexing::{TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, TileLoadOperation, TileStoreOperation};
 pub use initialization::{KernelInitializationError, validate_kernel_initialization};
 pub use interpretation::{

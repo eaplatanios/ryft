@@ -108,8 +108,8 @@ where
                 To<Constant> = ProgramConstants<Output>,
             >,
     {
-        let inputs = lift_values::<Input, Value>(inputs)?;
-        Ok(project_values::<Output, Value>(self.function.execute(static_parameters, inputs)?)?)
+        let inputs = lift::<Input, Value>(inputs)?;
+        Ok(project::<Output, Value>(self.function.execute(static_parameters, inputs)?)?)
     }
 
     /// Calls the staged specialization of this dispatcher for `static_parameters` and the abstract types of `inputs` as
@@ -183,9 +183,9 @@ where
             ParameterizedFamily<C::Value> + ParameterizedFamily<<C::Value as ValueProjection<ArrayType>>::Projected>,
     {
         // The dispatcher traces with its input shardings and the call applies them on the callee devices.
-        let inputs = lift_values::<Input, C::Value>(inputs)?;
+        let inputs = lift::<Input, C::Value>(inputs)?;
         let outputs = self.function.call_in_context(context, static_parameters, inputs)?;
-        Ok(project_values::<Output, C::Value>(outputs)?)
+        Ok(project::<Output, C::Value>(outputs)?)
     }
 }
 
@@ -253,8 +253,8 @@ where
     // Executable and staged specializations both trace this closure, so both stage the output sharding overrides.
     let output_shardings = options.output_shardings().map(<[Sharding]>::to_vec);
     let function = move |static_parameters, inputs| {
-        let outputs = function(static_parameters, project_values::<Input, CompilationTracer<Session>>(inputs)?)?;
-        place_outputs(lift_values::<Output, CompilationTracer<Session>>(outputs)?, output_shardings.as_deref())
+        let outputs = function(static_parameters, project::<Input, CompilationTracer<Session>>(inputs)?)?;
+        place_outputs(lift::<Output, CompilationTracer<Session>>(outputs)?, output_shardings.as_deref())
     };
     CompiledFunctionDispatcher { function: session.jit_with_options(function, options) }
 }
@@ -633,12 +633,9 @@ where
                 .map(ValueProjection::<ArrayType>::into_projected)
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(ProgramError::from)?;
-            let inputs = project_values::<Input, CompilationTracer<Session>>(inputs)?;
-            let outputs = lift_values::<Output, CompilationTracer<Session>>(function(
-                capture_references,
-                capture_tracers,
-                inputs,
-            )?)?;
+            let inputs = project::<Input, CompilationTracer<Session>>(inputs)?;
+            let outputs =
+                lift::<Output, CompilationTracer<Session>>(function(capture_references, capture_tracers, inputs)?)?;
             place_outputs(outputs, output_shardings.as_deref())
         };
         let input_types = with_input_shardings(input_types, options.input_shardings())?;
@@ -754,7 +751,9 @@ where
         Output::Family:
             ParameterizedFamily<C::Value> + ParameterizedFamily<<C::Value as ValueProjection<ArrayType>>::Projected>,
     {
-        call_staged_in_context::<Input, Output, C, Path>(&self.function, context, inputs)
+        let inputs = lift::<Input, C::Value>(inputs)?;
+        // Pass the original placements so the call can validate commitment before applying sharding overrides.
+        project::<Output, C::Value>(self.function.call_in_context(context, inputs)?)
     }
 }
 
@@ -859,8 +858,8 @@ where
         Output::To<Array>:
             Parameterized<Array, Family = Output::Family, ParameterStructure = Output::ParameterStructure>,
     {
-        let inputs = lift_values::<Input, Value>(inputs)?;
-        Ok(project_values::<Output, Value>(self.function.execute(session, inputs)?)?)
+        let inputs = lift::<Input, Value>(inputs)?;
+        Ok(project::<Output, Value>(self.function.execute(session, inputs)?)?)
     }
 
     /// Submits this function through `session` and returns its structured outputs together with the completion of the
@@ -901,7 +900,7 @@ where
         if self.function.compiled_program().requires_stateful_call() {
             return Err(ExecutionError::StatefulInvocationRequired.into());
         }
-        let flat_inputs = lift_values::<Input, Value>(inputs)?.into_parameters().collect::<Vec<_>>();
+        let flat_inputs = lift::<Input, Value>(inputs)?.into_parameters().collect::<Vec<_>>();
         self.function.validate_input_count(flat_inputs.len())?;
         for (expected, actual) in self.function.input_types().iter().zip(flat_inputs.iter().map(Typed::r#type)) {
             validate_input_type(
@@ -925,7 +924,7 @@ where
             flat_outputs.into_iter().map(Value::Array),
         )
         .map_err(ProgramError::from)?;
-        Ok(Execution::new(project_values::<Output, Value>(outputs)?, fence))
+        Ok(Execution::new(project::<Output, Value>(outputs)?, fence))
     }
 }
 
@@ -1197,8 +1196,8 @@ where
         Output::Family:
             ParameterizedFamily<C::Value> + ParameterizedFamily<<C::Value as ValueProjection<ArrayType>>::Projected>,
     {
-        let inputs = lift_values::<Input, C::Value>(inputs)?;
-        project_values::<Output, C::Value>(self.function.call_in_context(context, inputs)?)
+        let inputs = lift::<Input, C::Value>(inputs)?;
+        project::<Output, C::Value>(self.function.call_in_context(context, inputs)?)
     }
 
     /// Consumes this transformable handle and returns its executable, which retains only runtime state.
@@ -1897,7 +1896,7 @@ type CompileBatchTracer = BatchingTracer<DomainTracingContext<Session, Value>, A
 
 /// Projects one tree of array IR values of any context (e.g., runtime [`Value`]s or [`CompilationTracer`]s) to the
 /// tree of their `ArrayType` projections.
-fn project_values<P, V>(
+fn project<P, V>(
     values: ProgramParameterValues<P, V>,
 ) -> Result<P::To<<V as ValueProjection<ArrayType>>::Projected>, ProgramError>
 where
@@ -1917,7 +1916,7 @@ where
 
 /// Lifts one tree of `ArrayType` projections (e.g., public [`Array`]s or [`ArrayCompilationTracer`]s) back into the
 /// tree of the array IR values that they project.
-fn lift_values<P, V>(
+fn lift<P, V>(
     values: P::To<<V as ValueProjection<ArrayType>>::Projected>,
 ) -> Result<ProgramParameterValues<P, V>, ProgramError>
 where
@@ -1932,48 +1931,9 @@ where
     Ok(ProgramParameterValues::<P, V>::from_parameters(structure, parameters)?)
 }
 
-/// Stages the transition of `value` to the placement `sharding` that a sharding override of a compiled function
-/// boundary requests. A `reshard` brings the placement that types record (i.e., the placement over explicit mesh axes)
-/// to that of `sharding`, and a `constrain_sharding` then constrains the placement over the auto mesh axes that
-/// `sharding` names, which types never record. The resulting type follows [`ArrayType::with_sharding`], including
-/// when the override names the anonymous mesh of one device.
-fn place<V>(value: V, sharding: &Sharding) -> Result<V, ProgramError>
-where
-    V: CoreValue<Type = Type> + Reshard + ConstrainSharding,
-{
-    let tracked = sharding.without_auto_axes();
-    let already_tracked = {
-        let current = value.r#type();
-        let current = <&ArrayType>::try_from(current.as_ref())?;
-        current.clone().with_sharding(tracked.clone()).map_err(TypeError::from)? == *current
-    };
-    let value = if already_tracked { value } else { value.reshard(&tracked)? };
-    if !sharding.references_auto_axis() {
-        return Ok(value);
-    }
-
-    // The constraint names only the auto mesh axes of `sharding`, because lowering merges it with the explicit
-    // placement that the type now tracks (refer to `ConstrainShardingOperation::lowered_sharding`).
-    let is_auto = |axis: &&String| sharding.mesh().axis_type(axis) == Some(MeshAxisType::Auto);
-    let dimensions = sharding
-        .dimensions()
-        .iter()
-        .map(|dimension| match dimension {
-            ShardingDimension::Sharded(axes) => {
-                let axes = axes.iter().filter(is_auto).cloned().collect::<Vec<_>>();
-                if axes.is_empty() { ShardingDimension::Replicated } else { ShardingDimension::Sharded(axes) }
-            }
-            dimension => dimension.clone(),
-        })
-        .collect();
-    let constraint = Sharding::new(sharding.mesh().clone(), dimensions)
-        .map_err(|error| ProgramError::InvalidArgument { message: error.to_string() })?;
-    value.constrain_sharding(&constraint)
-}
-
 /// Stages the output sharding overrides `shardings` (i.e., [`CompilationOptions::output_shardings`]) on the outputs of
-/// a traced function (refer to `place`), so that the staged function, and every call of it, has the output types that
-/// its executions return. Outputs that are not arrays are left for lowering to reject.
+/// a traced function, so that the staged function and every call of it have the output types that its executions
+/// return. Lowering rejects sharding overrides on dimensions and references.
 fn place_outputs<V, P>(outputs: P, shardings: Option<&[Sharding]>) -> Result<P, Error>
 where
     V: CoreValue<Type = Type> + Reshard + ConstrainSharding,
@@ -1995,36 +1955,43 @@ where
         .into_iter()
         .zip(shardings)
         .map(|(output, sharding)| match output.r#type().as_ref() {
-            Type::Array(_) => place(output, sharding),
+            Type::Array(current) => {
+                // Use `ArrayType::with_sharding` to compare the explicit placement, including normalization of an
+                // anonymous single-device mesh.
+                let tracked = sharding.without_auto_axes();
+                let already_tracked =
+                    current.clone().with_sharding(tracked.clone()).map_err(TypeError::from)? == *current;
+                let output = if already_tracked { output } else { output.reshard(&tracked)? };
+                if !sharding.references_auto_axis() {
+                    return Ok(output);
+                }
+
+                // The constraint names only the auto mesh axes of `sharding`, because lowering merges it with the
+                // explicit placement that the type now tracks (refer to `ConstrainShardingOperation::lowered_sharding`).
+                let is_auto = |axis: &&String| sharding.mesh().axis_type(axis) == Some(MeshAxisType::Auto);
+                let dimensions = sharding
+                    .dimensions()
+                    .iter()
+                    .map(|dimension| match dimension {
+                        ShardingDimension::Sharded(axes) => {
+                            let axes = axes.iter().filter(is_auto).cloned().collect::<Vec<_>>();
+                            if axes.is_empty() {
+                                ShardingDimension::Replicated
+                            } else {
+                                ShardingDimension::Sharded(axes)
+                            }
+                        }
+                        dimension => dimension.clone(),
+                    })
+                    .collect();
+                let constraint = Sharding::new(sharding.mesh().clone(), dimensions)
+                    .map_err(|error| ProgramError::InvalidArgument { message: error.to_string() })?;
+                output.constrain_sharding(&constraint)
+            }
             Type::Dimension(_) | Type::Reference(_) => Ok(output),
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(P::from_parameters(structure, outputs).map_err(ProgramError::from)?)
-}
-
-/// Binds the retained callee with its original public inputs. The call owns input placement so it can validate
-/// commitment before any sharding override or implicit transfer is applied.
-fn call_staged_in_context<Input, Output, C, Path>(
-    function: &CoreStagedFunction<Session, ProgramParameters<Input>, ProgramParameters<Output>>,
-    context: &C,
-    inputs: Input::To<<C::Value as ValueProjection<ArrayType>>::Projected>,
-) -> Result<Output::To<<C::Value as ValueProjection<ArrayType>>::Projected>, ProgramError>
-where
-    Input: Parameterized<ArrayType>,
-    Input::Family: ParameterizedFamily<Type>
-        + ParameterizedFamily<Constant>
-        + ParameterizedFamily<C::Value>
-        + ParameterizedFamily<<C::Value as ValueProjection<ArrayType>>::Projected>,
-    Output: Parameterized<ArrayType>,
-    Output::Family: ParameterizedFamily<Type>
-        + ParameterizedFamily<Constant>
-        + ParameterizedFamily<C::Value>
-        + ParameterizedFamily<<C::Value as ValueProjection<ArrayType>>::Projected>,
-    C: Context<Type = Type, Constant = Constant, Operation = Operation> + ImportingContext<Session, Path>,
-    C::Value: ValueProjection<ArrayType, Projected: Parameter> + Reshard + ConstrainSharding,
-{
-    let inputs = lift_values::<Input, C::Value>(inputs)?;
-    project_values::<Output, C::Value>(function.call_in_context(context, inputs)?)
 }
 
 #[cfg(test)]
