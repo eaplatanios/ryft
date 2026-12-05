@@ -30,7 +30,7 @@
 //!
 //! # Compilation Lifecycle, Placement, Caching, and Diagnostics
 //!
-//!   - **Domain lifecycle ([`domains`] and [`programs`]).** [`domains`] implements
+//!   - **Domain Lifecycle (i.e., [`domains`] and [`programs`]):** [`domains`] implements
 //!     [`CompilationDomain`](ryft_core::CompilationDomain) and
 //!     [`CompilationCacheDomain`](ryft_core::CompilationCacheDomain) for [`Session`](crate::Session). Lowering
 //!     validates the target mesh, prunes dead instructions, selects embedded kernels, discharges references, checks
@@ -38,43 +38,45 @@
 //!     and output boundaries, and lowers to StableHLO and Shardy MLIR as a [`LoweredProgram`]. Compilation builds a
 //!     [`CompiledProgram`] through PJRT, retaining the shared [`ProgramInvocationMetadata`] contract, and integrates
 //!     compilation keys, executable reuse validation, persistent caching, and multi-process artifact exchange.
-//!   - **Boundary placement rules and options ([`domains`] and [`options`]).** [`options`] configures compilation via
-//!     [`CompilationOptions`], [`SessionCompilationOptions`], [`InputExtentBucketing`], and
+//!   - **Boundary Placement Rules and Options (i.e., [`domains`] and [`options`]):** [`options`] configures compilation
+//!     via [`CompilationOptions`], [`SessionCompilationOptions`], [`InputExtentBucketing`], and
 //!     [`FeedbackDirectedProfile`]. [`domains`] also defines where inputs, captures, session constants, and outputs of
 //!     an executable live and when executions commit their outputs. [`with_input_shardings`] applies input sharding
 //!     overrides to input types before staging, lowering places captured arrays and validates placement requests
 //!     against the compilation mesh, and compilation recovers compiler-chosen placements for outputs that lowering left
 //!     open over auto mesh axes.
-//!   - **Dispatch and cache keys ([`keys`]).** Three keys identify work at different levels. A [`DispatchKey`] selects
-//!     a retained specialization of a dispatcher from the types and placements of its inputs. A [`CompilationKey`] is
-//!     the complete canonical compilation contract of a [`LoweredProgram`], so equal keys mean that compiled artifacts
-//!     are interchangeable in both in-memory and persistent caches. Eager dispatch keys map one eager operation
-//!     application directly to its compiled program.
-//!   - **Persistent executable serialization ([`persistence`]).** Serialization writes a versioned envelope consisting
-//!     of a fixed magic header, the little-endian length of a JSON metadata record, that record, and the serialized
-//!     PJRT executable bytes. The metadata records everything that executions need besides the native executable (i.e.,
-//!     the logical signature with its shared dynamic dimension variables, the mapping between logical values and
-//!     executable slots, external reference states, effects, runtime requirements, shardings, the device mesh and
-//!     assignment, and the identity of the target and the compiler) in stable explicit encodings rather than Rust enum
-//!     discriminants. Restoration validates that metadata against the loading session and requesting lowered program
-//!     before loading native bytes, rebinding the executable to the requesting program's devices when the platform
-//!     identifies devices by position. Envelopes from other schemas, targets, compilers, meshes, or device assignments
-//!     load as [`None`] so callers can recompile, while malformed metadata of a supported schema is an error.
-//!     Persistent cache directories must be trusted sources of executable code. Canonical array signatures from
+//!   - **Dispatch and Cache Keys (i.e., [`keys`]):** Three keys identify work at different levels. A [`DispatchKey`]
+//!     selects a retained specialization of a dispatcher from the types and placements of its inputs. A
+//!     [`CompilationKey`] is the complete canonical compilation contract of a [`LoweredProgram`], so equal keys mean
+//!     that compiled artifacts are interchangeable in both in-memory and persistent caches. Eager dispatch keys map one
+//!     eager operation application directly to its compiled program.
+//!   - **Persistent Executable Serialization (i.e., [`persistence`]):** Serialization writes a versioned envelope
+//!     consisting of a fixed magic header, the little-endian length of a JSON metadata record, that record, and the
+//!     serialized PJRT executable bytes. The metadata records everything that executions need besides the native
+//!     executable (i.e., the logical signature with its shared dynamic dimension variables, the mapping between logical
+//!     values and executable slots, external reference states, effects, runtime requirements, shardings, the device
+//!     mesh and assignment, and the identity of the target and the compiler) in stable explicit encodings rather than
+//!     Rust enum discriminants. Restoration validates that metadata against the loading session and requesting lowered
+//!     program before loading native bytes, rebinding the executable to the requesting program's devices when the
+//!     platform identifies devices by position. Envelopes from other schemas, targets, compilers, meshes, or device
+//!     assignments load as [`None`] so callers can recompile, while malformed metadata of a supported schema is an
+//!     error. Persistent cache directories must be trusted sources of executable code. Canonical array signatures from
 //!     persistence also feed compilation keys without diagnostic dimension variable names.
-//!   - **Compiler diagnostics ([`analysis`]).** [`CompilationAnalysis`] normalizes the cost and memory properties
+//!   - **Compiler Diagnostics (i.e., [`analysis`]):** [`CompilationAnalysis`] normalizes the cost and memory properties
 //!     reported by PJRT for a [`CompiledProgram`] into typed fields while retaining every raw property as an
 //!     [`AnalysisValue`], and [`MemoryAnalysis`] holds executable and allocator memory statistics. The
 //!     [`AnalyzableCompilationDomain`](ryft_core::AnalyzableCompilationDomain) implementation of
 //!     [`Session`](crate::Session) caches each analysis on its program, and [`OptimizedProgram`] exposes the backend's
 //!     optimized program on explicit inspection.
-//!   - **Adaptive profile-guided recompilation ([`profiling`]).** [`AdaptiveProfileGuidedFunction`] mirrors
-//!     JAX's automatic Profile-Guided Latency Estimator flow while keeping policy and lifecycle explicit. One caller at
-//!     a time profiles the baseline executable while other callers continue dispatching without waiting, compilation
-//!     runs outside adaptive state and dispatch locks, a compatible optimized executable is published only after
-//!     compilation succeeds, and failure paths are bounded and observable. Distributed sessions that share compiled
-//!     artifacts through an artifact exchange also share the aggregated profile from the baseline program's exchange
-//!     leader so every process recompiles the same program and can share its optimized executable.
+//!   - **Profile-Guided Recompilation (i.e., [`profiling`]):** [`ProfileGuidedFunction`], which
+//!     [`CompiledFunction::profile_guided`] creates, mirrors JAX's automatic Profile-Guided Latency Estimator flow
+//!     while keeping its policy (i.e., [`ProfileGuidedOptions`]) and its [`ProfileGuidedPhase`] explicit. One caller
+//!     at a time profiles the baseline executable while other callers keep executing without waiting, compilation runs
+//!     without holding the lifecycle lock, a compatible optimized executable is installed only after compilation
+//!     succeeds, and failure paths are bounded and observable through [`ProfileGuidedStatistics`]. Distributed sessions
+//!     that share compiled artifacts through an artifact exchange also share the aggregated profile of the exchange
+//!     leader of the baseline program, so every process recompiles the same program and can share its optimized
+//!     executable.
 //!
 //! # Where Compiled Functions Run
 //!
@@ -258,7 +260,7 @@
 //! ```text
 //! compile_statefully(|(state, update)| {
 //!     old = state.swap(update)
-//!     return old                       // public output
+//!     return old
 //! })
 //!
 //! execute_statefully_and_wait((reference, update))
@@ -321,10 +323,7 @@ pub use keys::{CompilationKey, DispatchKey};
 pub use options::{
     CompilationOptions, ExtentBucketing, FeedbackDirectedProfile, InputExtentBucketing, SessionCompilationOptions,
 };
-pub use profiling::{
-    AdaptiveProfileGuidedFunction, AdaptiveProfileGuidedOptions, AdaptiveProfileGuidedState,
-    AdaptiveProfileGuidedStatistics,
-};
+pub use profiling::{ProfileGuidedFunction, ProfileGuidedOptions, ProfileGuidedPhase, ProfileGuidedStatistics};
 pub use programs::{
     CompiledProgram, LoweredProgram, OptimizedProgram, OptimizedProgramFormat, ProgramInvocationMetadata,
 };

@@ -40,13 +40,13 @@ pub use arrays::{
     block_until_ready, ready,
 };
 pub use compilation::{
-    AdaptiveProfileGuidedFunction, AdaptiveProfileGuidedOptions, AdaptiveProfileGuidedState,
-    AdaptiveProfileGuidedStatistics, AnalysisValue, ArrayCompilationTracer, CompilationAnalysis, CompilationError,
-    CompilationKey, CompilationOptions, CompiledFunction, CompiledFunctionDispatcher, CompiledProgram, DispatchKey,
-    ExecutableFunction, ExtentBucketing, FeedbackDirectedProfile, InputExtentBucketing, LoweredProgram, MemoryAnalysis,
-    OptimizedProgram, OptimizedProgramFormat, ProgramBoundaryPosition, ProgramBoundarySide, ProgramInvocationMetadata,
-    SessionCompilationOptions, StagedFunction, StatefulCompiledFunction, StatefulCompiledFunctionDispatcher, compile,
-    compile_statefully, infer_output_types, jit, jit_statefully, stage, with_input_shardings,
+    AnalysisValue, ArrayCompilationTracer, CompilationAnalysis, CompilationError, CompilationKey, CompilationOptions,
+    CompiledFunction, CompiledFunctionDispatcher, CompiledProgram, DispatchKey, ExecutableFunction, ExtentBucketing,
+    FeedbackDirectedProfile, InputExtentBucketing, LoweredProgram, MemoryAnalysis, OptimizedProgram,
+    OptimizedProgramFormat, ProfileGuidedFunction, ProfileGuidedOptions, ProfileGuidedPhase, ProfileGuidedStatistics,
+    ProgramBoundaryPosition, ProgramBoundarySide, ProgramInvocationMetadata, SessionCompilationOptions, StagedFunction,
+    StatefulCompiledFunction, StatefulCompiledFunctionDispatcher, compile, compile_statefully, infer_output_types, jit,
+    jit_statefully, stage, with_input_shardings,
 };
 pub use distributed::DistributedRuntime;
 pub use errors::Error;

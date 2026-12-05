@@ -2090,7 +2090,7 @@ mod tests {
         };
         let lowered = lower_with_options(CompilationOptions::new(mesh.clone()));
 
-        // Disk entries and profile sidecars use this canonical record byte for byte.
+        // Disk entries and persistent profile keys use this canonical record byte for byte.
         let invocation = lowered.invocation();
         let identity = lowered.required_identity().unwrap();
         let positional_devices = identity.identifies_devices_by_position();
