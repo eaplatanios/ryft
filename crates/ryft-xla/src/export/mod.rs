@@ -15,7 +15,7 @@
 //!  StagedFunction ──export_staged_function──▶ ExportedFunction ──serialize──▶ bytes
 //!                                                     ▲                         │
 //!                                                     └───────deserialize───────┘
-//!  ExportedFunction + DeviceMesh + structures ──load_exported_function──▶ ExecutableFunction<In, Out>
+//!  ExportedFunction + DeviceMesh + structures ──load_exported_function──▶ ExecutableFunction<Input, Output>
 //! ```
 //!
 //! # Artifact

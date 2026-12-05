@@ -1085,7 +1085,7 @@ mod tests {
         );
 
         // The serialized optimized HLO module names the opcode of every instruction, so it names no collective opcode.
-        let optimized = lowered.compile(&session).unwrap().compiled_program().optimized_program().unwrap();
+        let optimized = lowered.compile(&session).unwrap().program().optimized().unwrap();
         let names_opcode =
             |opcode: &str| optimized.bytes().windows(opcode.len()).any(|window| window == opcode.as_bytes());
         assert!(names_opcode("parameter"));
@@ -1155,7 +1155,7 @@ mod tests {
                 .into_inner()
                 .lower(&session)
                 .unwrap();
-            let optimized = lowered.compile(&session).unwrap().compiled_program().optimized_program().unwrap();
+            let optimized = lowered.compile(&session).unwrap().program().optimized().unwrap();
             let function: CompiledFunction<(ArrayType, ArrayType), ArrayType> =
                 compile(body, input_types, &session, options).unwrap();
             let names_opcode =
@@ -1210,7 +1210,7 @@ mod tests {
                 .into_inner()
                 .lower(&session)
                 .unwrap();
-            let optimized = lowered.compile(&session).unwrap().compiled_program().optimized_program().unwrap();
+            let optimized = lowered.compile(&session).unwrap().program().optimized().unwrap();
             let collectives = ["all-gather", "all-reduce", "all-to-all", "collective-permute", "reduce-scatter"]
                 .into_iter()
                 .filter(|opcode| optimized.bytes().windows(opcode.len()).any(|window| window == opcode.as_bytes()))
@@ -1460,7 +1460,7 @@ mod tests {
                     .and_then(|staged| staged.into_inner().lower(&session).map_err(|error| error.to_string()))
                     .and_then(|lowered| lowered.compile(&session).map_err(|error| error.to_string()));
                     let outcome = compiled.and_then(|compiled| {
-                        let optimized = compiled.compiled_program().optimized_program().unwrap();
+                        let optimized = compiled.program().optimized().unwrap();
                         let collectives =
                             ["all-gather", "all-reduce", "all-to-all", "collective-permute", "reduce-scatter"]
                                 .into_iter()

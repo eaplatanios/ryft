@@ -239,7 +239,7 @@ fn test_runtime_extensions_compose_execute_and_reload() {
     assert_eq!(left.initialized.load(Ordering::SeqCst), 0);
     assert_eq!(right.initialized.load(Ordering::SeqCst), 0);
     let compiled = lowered.compile(&first).unwrap();
-    assert_eq!(compiled.compiled_program().invocation().runtime_requirements(), requirements());
+    assert_eq!(compiled.program().invocation().runtime_requirements(), requirements());
     assert_eq!(left.initialized.load(Ordering::SeqCst), 1);
     assert_eq!(right.initialized.load(Ordering::SeqCst), 1);
 
@@ -256,7 +256,7 @@ fn test_runtime_extensions_compose_execute_and_reload() {
     assert_eq!(left.called.load(Ordering::SeqCst), 2);
     assert_eq!(right.called.load(Ordering::SeqCst), 2);
 
-    let bytes = first.serialize_program(compiled.compiled_program()).unwrap().unwrap();
+    let bytes = first.serialize_program(compiled.program()).unwrap().unwrap();
     let second = Session::builder().client(client).runtime_extensions(configuration).build().unwrap();
     assert_eq!(left.initialized.load(Ordering::SeqCst), 1);
     assert_eq!(right.initialized.load(Ordering::SeqCst), 1);
@@ -296,7 +296,7 @@ fn test_runtime_extensions_reject_missing_provider_before_compilation_and_cached
     let compiled = lowered.compile(&first).unwrap();
     let input =
         Array::from_host_buffer(&missing, ArrayType::scalar(DataType::I32), None, None, 7i32.to_ne_bytes()).unwrap();
-    assert!(matches!(missing.execute(compiled.compiled_program(), vec![Value::Array(input)]),
+    assert!(matches!(missing.execute(compiled.program(), vec![Value::Array(input)]),
         Err(Error::Runtime(RuntimeError::MissingProvider { identifier })) if identifier == LEFT));
     assert_eq!(left.called.load(Ordering::SeqCst), 0);
     assert_eq!(right.called.load(Ordering::SeqCst), 0);

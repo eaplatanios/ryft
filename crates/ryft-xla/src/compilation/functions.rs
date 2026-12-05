@@ -18,7 +18,7 @@ use ryft_pjrt::Execution;
 
 use crate::compilation::domains::with_input_shardings;
 use crate::compilation::options::CompilationOptions;
-use crate::compilation::profile_guided::{AdaptiveProfileGuidedFunction, AdaptiveProfileGuidedOptions};
+use crate::compilation::profiling::{AdaptiveProfileGuidedFunction, AdaptiveProfileGuidedOptions};
 use crate::compilation::programs::CompiledProgram;
 use crate::compilation::{CompilationError, ProgramBoundarySide};
 use crate::execution::{validate_input_type, validate_runtime_outputs};
@@ -1104,7 +1104,7 @@ where
     /// Returns the flat output [`ArrayType`]s in the order the executor produces them.
     #[inline]
     pub fn output_types(&self) -> &[ArrayType] {
-        self.function.compiled_program().output_types()
+        self.function.program().output_types()
     }
 
     /// Returns a handle that retains only runtime state and omits staged and lowered transform metadata.
@@ -1131,21 +1131,21 @@ where
     /// Returns the device mesh recorded in the compiled program's [invocation metadata](CompiledProgram::invocation).
     #[inline]
     pub fn mesh(&self) -> &DeviceMesh {
-        self.function.compiled_program().invocation().mesh()
+        self.function.program().invocation().mesh()
     }
 
     /// Returns the sharding with which the executable receives each flat public input, or [`None`] for an input that
     /// it never reads. Delegates to [`CompiledProgram::input_shardings`].
     #[inline]
     pub fn input_shardings(&self) -> Vec<Option<Sharding>> {
-        self.function.compiled_program().input_shardings()
+        self.function.program().input_shardings()
     }
 
     /// Returns the placement of each flat public output over all mesh axes. Delegates to
     /// [`CompiledProgram::output_shardings`].
     #[inline]
     pub fn output_shardings(&self) -> &[Sharding] {
-        self.function.compiled_program().output_shardings()
+        self.function.program().output_shardings()
     }
 
     /// Returns, for each flat public input, whether lowering ignored its requested donation, or an empty slice when no
@@ -2061,7 +2061,7 @@ mod tests {
     use ryft_pjrt::{BufferSpecification, BufferType};
 
     use crate::compilation::options::CompilationOptions;
-    use crate::compilation::profile_guided::AdaptiveProfileGuidedOptions;
+    use crate::compilation::profiling::AdaptiveProfileGuidedOptions;
     use crate::compilation::tests::OutputAssignmentFixture;
     use crate::compilation::{CompilationError, ProgramBoundarySide};
     use crate::lowering::programs::{
@@ -9243,7 +9243,7 @@ mod tests {
         let second = compiled.gradient(&engine).unwrap();
 
         // The warm call reuses the retained executable and never reaches the shared compilation cache.
-        assert!(std::ptr::eq(first.function.compiled_program(), second.function.compiled_program()));
+        assert!(std::ptr::eq(first.function.program(), second.function.program()));
         assert_eq!(engine.compilation_cache().statistics(), statistics);
 
         // The retained derived function keeps residuals as runtime values. Different primals through the shared
@@ -9264,10 +9264,10 @@ mod tests {
         // A different session identity misses, produces a fresh derivative, and replaces the retained slot.
         let other_engine = Session::builder().client(client).build().unwrap();
         let third = compiled.gradient(&other_engine).unwrap();
-        assert!(!std::ptr::eq(first.function.compiled_program(), third.function.compiled_program()));
+        assert!(!std::ptr::eq(first.function.program(), third.function.program()));
         let other_statistics = other_engine.compilation_cache().statistics();
         let fourth = compiled.gradient(&other_engine).unwrap();
-        assert!(std::ptr::eq(third.function.compiled_program(), fourth.function.compiled_program()));
+        assert!(std::ptr::eq(third.function.program(), fourth.function.program()));
         assert_eq!(other_engine.compilation_cache().statistics(), other_statistics);
     }
 
@@ -9586,7 +9586,7 @@ mod tests {
         let statistics = engine.compilation_cache().statistics();
         let second = compiled.jvp(&engine).unwrap();
 
-        assert!(std::ptr::eq(first.function.compiled_program(), second.function.compiled_program()));
+        assert!(std::ptr::eq(first.function.program(), second.function.program()));
         assert_eq!(engine.compilation_cache().statistics(), statistics);
 
         // The retained JVP computes `(x * x, 2 * x * t)` for runtime `(x, t)` supplied per call.
@@ -11291,7 +11291,7 @@ mod tests {
             .unwrap();
             let lowered = compiled.function.lowered().lowered_program();
             assert_eq!(lowered.invocation().boundary_mapping().input_mapping(), slots);
-            let native = compiled.function.compiled_program().executable().executable().unwrap();
+            let native = compiled.function.program().executable().executable().unwrap();
             assert_eq!(native.input_layouts().unwrap().len(), slots.iter().flatten().count());
 
             let input =
@@ -11710,7 +11710,7 @@ mod tests {
         for ((declared, function), values, expected) in
             [(first, &[3.0f32][..], &[6.0][..]), (rebound, &[1.0, -2.0, 3.0][..], &[2.0, -4.0, 6.0][..])]
         {
-            let native = function.function.compiled_program().executable().executable().unwrap();
+            let native = function.function.program().executable().executable().unwrap();
             let selected = native.output_layouts().unwrap()[0].proto().unwrap();
             let layout = Layout::from_pjrt(ryft_pjrt::Layout::from_proto(selected).unwrap()).unwrap();
             assert_eq!(function.output_types(), &[declared.with_layout(layout.clone())]);

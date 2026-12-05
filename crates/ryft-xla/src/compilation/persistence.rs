@@ -1736,12 +1736,11 @@ mod tests {
                 if reason == "bounded-dynamic reference-state input 0 requires a fully addressable single-process mesh",
         ));
 
-        let auto_mesh = DeviceMesh::new(
-            LogicalMesh::new(vec![MeshAxis::new("a", 1, MeshAxisType::Auto).unwrap()]).unwrap(),
-            vec![local_device],
-        )
-        .unwrap();
-        let auto_identity = TargetIdentity::new(target, &auto_mesh).unwrap();
+        let two_device_client = cpu_client(2);
+        let two_device_session = Session::builder().client(two_device_client).build().unwrap();
+        let two_device_target = two_device_session.target().unwrap();
+        let auto_mesh = domain_mesh(two_device_client, "a", 2);
+        let auto_identity = TargetIdentity::new(two_device_target, &auto_mesh).unwrap();
         let auto_split =
             Sharding::new(auto_mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["a"])]).unwrap();
         let auto_replicated = Sharding::replicated(auto_mesh.logical_mesh().clone(), 1);
@@ -1752,34 +1751,39 @@ mod tests {
             [ArrayType::new_static(DataType::F32, [2])].into(),
             [auto_replicated].into(),
             None,
-            [false].into(),
+            [true].into(),
             0,
             1,
             [ExternalReferenceBinding::new(ReferenceSource::Input { index: 0 }, None)].into(),
             MlirProgramBoundaryMapping::new(&[dynamic_unsharded.clone()], &[ArrayType::new_static(DataType::F32, [2])]),
-            [RuntimeRequirement::builtin("ryft.assert")].into(),
+            [].into(),
             [false].into(),
             [auto_split].into(),
             OutputDeviceAssignment::Fixed,
             None,
         );
-        assert!(matches!(
-            PersistentProgramInvocationMetadata::encode(&dynamic_auto_invocation, false).unwrap().decode(
-                None,
-                PersistentArraySignature::encode(
-                    &[dynamic_unsharded],
-                    &[ArrayType::new_static(DataType::F32, [2])],
-                    false,
+        assert_eq!(
+            PersistentProgramInvocationMetadata::encode(&dynamic_auto_invocation, false)
+                .unwrap()
+                .decode(
+                    None,
+                    PersistentArraySignature::encode(
+                        &[dynamic_unsharded],
+                        &[ArrayType::new_static(DataType::F32, [2])],
+                        false,
+                    )
+                    .unwrap(),
+                    PjrtCompilationOptions::default(),
+                    OutputDeviceAssignment::Fixed,
+                    &auto_identity,
+                    two_device_target,
                 )
-                .unwrap(),
-                PjrtCompilationOptions::default(),
-                OutputDeviceAssignment::Fixed,
-                &auto_identity,
-                target,
-            ),
-            Err(Error::Compilation(CompilationError::InvalidPersistentExecutable { reason }))
-                if reason == "bounded-dynamic reference-state input 0 executable input sharding is not replicated",
-        ));
+                .err(),
+            Some(Error::Compilation(CompilationError::InvalidPersistentExecutable {
+                reason: "bounded-dynamic reference-state input 0 executable input sharding is not replicated"
+                    .to_string(),
+            })),
+        );
 
         // Effect flags, unread inputs, slot mappings, sharding topologies, commitments, and reference ABI invariants
         // are all verified before loading native executable bytes.
@@ -1931,14 +1935,14 @@ mod tests {
         .unwrap();
         let lowered = staged.lower(&session).unwrap();
         let compiled = lowered.compile(&session).unwrap();
-        assert!(compiled.compiled_program().compilation_duration().is_some());
+        assert!(compiled.program().compilation_duration().is_some());
 
-        let bytes = session.serialize_program(compiled.compiled_program()).unwrap().unwrap();
+        let bytes = session.serialize_program(compiled.program()).unwrap().unwrap();
         let lowered = lowered.lowered_program();
         let restored = session.deserialize_program(lowered, bytes.as_slice()).unwrap().unwrap();
         assert!(restored.compilation_duration().is_some());
         let stored = restored.invocation();
-        let original = compiled.compiled_program().invocation();
+        let original = compiled.program().invocation();
         assert_eq!(stored.logical_input_types(), original.logical_input_types());
         assert_eq!(stored.logical_output_types(), original.logical_output_types());
         assert_eq!(stored.boundary_mapping(), original.boundary_mapping());
@@ -2073,7 +2077,7 @@ mod tests {
             .unwrap();
             let lowered = staged.lower(&session).unwrap();
             let compiled = lowered.compile(&session).unwrap();
-            let bytes = session.serialize_program(compiled.compiled_program()).unwrap().unwrap();
+            let bytes = session.serialize_program(compiled.program()).unwrap().unwrap();
             (compiled, session.deserialize_program(lowered.lowered_program(), &bytes).unwrap().unwrap())
         };
 
@@ -2081,7 +2085,7 @@ mod tests {
         // (i.e., every output of a function with an explicit output sharding), even for an uncommitted input.
         let (compiled, restored) =
             restore(CompilationOptions::new(mesh.clone()).with_output_shardings(vec![sharding]), &input_type);
-        assert_eq!(compiled.compiled_program().invocation().logical_committed_outputs(), &[true]);
+        assert_eq!(compiled.program().invocation().logical_committed_outputs(), &[true]);
         assert_eq!(restored.invocation().logical_committed_outputs(), &[true]);
         let output = session.execute(&restored, vec![Value::Array(input.clone())]).unwrap().pop().unwrap();
         let output = program_array(&output);
@@ -2092,7 +2096,7 @@ mod tests {
         // Without an explicit placement, a function compiled for a named mesh of one device commits its outputs too,
         // as JAX does under `set_mesh`, and so does the program that is deserialized.
         let (compiled, restored) = restore(CompilationOptions::new(mesh.clone()), &input_type);
-        assert_eq!(compiled.compiled_program().invocation().logical_committed_outputs(), &[true]);
+        assert_eq!(compiled.program().invocation().logical_committed_outputs(), &[true]);
         assert_eq!(restored.invocation().logical_committed_outputs(), &[true]);
         let output = session.execute(&restored, vec![Value::Array(input)]).unwrap().pop().unwrap();
         assert!(program_array(&output).is_committed());
@@ -2101,7 +2105,7 @@ mod tests {
         let anonymous = DeviceMesh::new(LogicalMesh::single_device(), mesh.devices().to_vec()).unwrap();
         let input_type = ArrayType::new_static(DataType::F32, [3]);
         let (compiled, restored) = restore(CompilationOptions::new(anonymous), &input_type);
-        assert_eq!(compiled.compiled_program().invocation().logical_committed_outputs(), &[false]);
+        assert_eq!(compiled.program().invocation().logical_committed_outputs(), &[false]);
         assert_eq!(restored.invocation().logical_committed_outputs(), &[false]);
         let input =
             Array::from_host_buffer(&session, input_type, None, None, values_to_bytes(&[1.0f32, 2.0, 3.0])).unwrap();
@@ -2161,7 +2165,7 @@ mod tests {
         .into_inner();
         let lowered = staged.lower(&session).unwrap();
         let compiled = lowered.compile(&session).unwrap();
-        let bytes = session.serialize_program(compiled.compiled_program()).unwrap().unwrap();
+        let bytes = session.serialize_program(compiled.program()).unwrap().unwrap();
         let restored = session.deserialize_program(lowered.lowered_program(), &bytes).unwrap().unwrap();
         assert_eq!(restored.invocation().logical_committed_outputs(), &[true]);
         let input =
@@ -2413,7 +2417,7 @@ mod tests {
 
         // Envelope framing and JSON record errors fail, while foreign formats, future schemas, and target or option
         // mismatches return `None`.
-        let bytes = session.serialize_program(restored_function.compiled_program()).unwrap().unwrap();
+        let bytes = session.serialize_program(restored_function.program()).unwrap().unwrap();
         assert!(matches!(
             session.restore_compiled_program(lowered, b"truncated"),
             Err(Error::Compilation(CompilationError::InvalidPersistentExecutable { reason }))

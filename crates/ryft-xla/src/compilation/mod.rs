@@ -68,7 +68,7 @@
 //!     [`AnalyzableCompilationDomain`](ryft_core::AnalyzableCompilationDomain) implementation of
 //!     [`Session`](crate::Session) caches each analysis on its program, and [`OptimizedProgram`] exposes the backend's
 //!     optimized program on explicit inspection.
-//!   - **Adaptive profile-guided recompilation ([`profile_guided`]).** [`AdaptiveProfileGuidedFunction`] mirrors
+//!   - **Adaptive profile-guided recompilation ([`profiling`]).** [`AdaptiveProfileGuidedFunction`] mirrors
 //!     JAX's automatic Profile-Guided Latency Estimator flow while keeping policy and lifecycle explicit. One caller at
 //!     a time profiles the baseline executable while other callers continue dispatching without waiting, compilation
 //!     runs outside adaptive state and dispatch locks, a compatible optimized executable is published only after
@@ -307,10 +307,10 @@ pub mod functions;
 pub mod keys;
 pub mod options;
 pub mod persistence;
-pub mod profile_guided;
+pub mod profiling;
 pub mod programs;
 
-pub use analysis::{AnalysisValue, CompilationAnalysis, MemoryAnalysis, OptimizedProgram};
+pub use analysis::{AnalysisValue, CompilationAnalysis, MemoryAnalysis};
 pub use domains::with_input_shardings;
 pub use functions::{
     ArrayCompilationTracer, CompiledFunction, CompiledFunctionDispatcher, ExecutableFunction, StagedFunction,
@@ -321,11 +321,11 @@ pub use keys::{CompilationKey, DispatchKey};
 pub use options::{
     CompilationOptions, ExtentBucketing, FeedbackDirectedProfile, InputExtentBucketing, SessionCompilationOptions,
 };
-pub use profile_guided::{
+pub use profiling::{
     AdaptiveProfileGuidedFunction, AdaptiveProfileGuidedOptions, AdaptiveProfileGuidedState,
     AdaptiveProfileGuidedStatistics,
 };
-pub use programs::{CompiledProgram, LoweredProgram, ProgramInvocationMetadata};
+pub use programs::{CompiledProgram, LoweredProgram, OptimizedProgram, ProgramInvocationMetadata};
 
 /// Errors from validating compilation [`CompilationOptions`] and program boundaries, checking executable compatibility,
 /// encoding or restoring compilation artifacts, and interpreting [`CompilationAnalysis`].

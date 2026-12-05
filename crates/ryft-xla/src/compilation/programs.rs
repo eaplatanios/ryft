@@ -13,7 +13,7 @@ use ryft_pjrt::{ExecutionFence, LoadedExecutable};
 use crate::arrays::metadata::OutputArrayMetadata;
 use crate::arrays::retained::SessionConstant;
 use crate::compilation::CompilationError;
-use crate::compilation::analysis::{CompilationAnalysis, OptimizedProgram};
+use crate::compilation::analysis::CompilationAnalysis;
 use crate::compilation::keys::canonical_boundary_types;
 use crate::compilation::options::FeedbackDirectedProfile;
 use crate::execution::{ProgramExecutionMetadata, validate_input_reduction};
@@ -417,7 +417,7 @@ impl CompiledProgram {
 
     /// Returns the backend's optimized program.
     #[inline]
-    pub fn optimized_program(&self) -> Result<OptimizedProgram, Error> {
+    pub fn optimized(&self) -> Result<OptimizedProgram, Error> {
         Ok(OptimizedProgram::new(self.executable.executable()?.optimized_program()?))
     }
 
@@ -461,6 +461,39 @@ impl TypedProgram for CompiledProgram {
 
     fn output_types(&self) -> Cow<'_, [Type]> {
         Cow::Owned(self.output_types().iter().cloned().map(Into::into).collect())
+    }
+}
+
+/// Optimized compiler program returned on explicit inspection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OptimizedProgram {
+    /// PJRT program format (i.e., `mlir`, `hlo`, or `hlo_with_config`).
+    format: &'static str,
+
+    /// Optimized program bytes owned by the backend.
+    bytes: Vec<u8>,
+}
+
+impl OptimizedProgram {
+    /// Creates an [`OptimizedProgram`] from the program that a PJRT executable reports as its optimized form.
+    pub(crate) fn new(program: ryft_pjrt::Program) -> Self {
+        match program {
+            ryft_pjrt::Program::Mlir { bytecode } => Self { format: "mlir", bytes: bytecode },
+            ryft_pjrt::Program::Hlo { proto } => Self { format: "hlo", bytes: proto },
+            ryft_pjrt::Program::HloWithConfig { proto } => Self { format: "hlo_with_config", bytes: proto },
+        }
+    }
+
+    /// Returns the PJRT program format (i.e., `mlir`, `hlo`, or `hlo_with_config`).
+    #[inline]
+    pub fn format(&self) -> &'static str {
+        self.format
+    }
+
+    /// Returns the optimized program bytes owned by the backend.
+    #[inline]
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
     }
 }
 
@@ -1311,7 +1344,7 @@ mod tests {
 
         // The compiled program reports the input placements of its lowering.
         assert_eq!(
-            compiled.compiled_program().input_shardings(),
+            compiled.program().input_shardings(),
             vec![Some(split), Some(Sharding::replicated(mesh.logical_mesh().clone(), 0)), None],
         );
     }
@@ -1327,7 +1360,7 @@ mod tests {
 
         // The compiled program reports the placement that the compiler chose for the output that lowering left open.
         assert_eq!(
-            compiled.compiled_program().output_shardings(),
+            compiled.program().output_shardings(),
             &[split.clone(), split, Sharding::replicated(mesh.logical_mesh().clone(), 0)],
         );
 
@@ -1377,7 +1410,7 @@ mod tests {
         // second compilation reuses the executable of the first and keeps its own boundary types.
         let (first, second, other) = (compile(8), compile(8), compile(9));
         assert_eq!(session.cached_program_count(), 2);
-        let (first, second, other) = (first.compiled_program(), second.compiled_program(), other.compiled_program());
+        let (first, second, other) = (first.program(), second.program(), other.program());
         assert_ne!(first.invocation().logical_input_types(), second.invocation().logical_input_types());
         assert!(first.matches_stateless_signature(first.invocation().logical_input_types(), first.output_types()));
         assert!(first.matches_stateless_signature(second.invocation().logical_input_types(), second.output_types()));
@@ -1401,6 +1434,19 @@ mod tests {
         assert!(
             !stateful.matches_stateless_signature(stateful.invocation().logical_input_types(), stateful.output_types())
         );
+    }
+
+    #[test]
+    fn test_optimized_program() {
+        let program = OptimizedProgram::new(ryft_pjrt::Program::Mlir { bytecode: vec![1, 2] });
+        assert_eq!(program.format(), "mlir");
+        assert_eq!(program.bytes(), &[1, 2]);
+        let program = OptimizedProgram::new(ryft_pjrt::Program::Hlo { proto: vec![3] });
+        assert_eq!(program.format(), "hlo");
+        assert_eq!(program.bytes(), &[3]);
+        let program = OptimizedProgram::new(ryft_pjrt::Program::HloWithConfig { proto: vec![4] });
+        assert_eq!(program.format(), "hlo_with_config");
+        assert_eq!(program.bytes(), &[4]);
     }
 
     #[test]

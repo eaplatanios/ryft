@@ -66,18 +66,6 @@ pub enum GridError {
     #[error(transparent)]
     Axis(#[from] AxisError),
 
-    #[error(transparent)]
-    Type(#[from] TypeError),
-
-    #[error("kernel grid dimension {axis} must have a finite upper bound")]
-    UnboundedDimension { axis: usize },
-
-    #[error("kernel grid axis name `{name}` is repeated")]
-    DuplicateName { name: String },
-
-    #[error("kernel grid axis name cannot be empty")]
-    EmptyName,
-
     #[error("kernel grid expects {expected} extents but received {actual}")]
     RankMismatch { expected: usize, actual: usize },
 
@@ -155,12 +143,12 @@ impl GridDimension {
     ///
     /// # Errors
     ///
-    /// Returns [`GridError::EmptyName`] when `name` is empty.
+    /// Returns [`GridError::Axis`] wrapping [`AxisError::EmptyAxisName`] when `name` is empty.
     #[inline]
     pub fn with_name(mut self, name: impl Into<String>) -> Result<Self, GridError> {
         let name = name.into();
         if name.is_empty() {
-            return Err(GridError::EmptyName);
+            return Err(AxisError::EmptyAxisName.into());
         }
         self.name = Some(name);
         Ok(self)
@@ -221,17 +209,21 @@ impl Grid {
     ///
     /// # Errors
     ///
-    /// Returns [`GridError::UnboundedDimension`] when a dynamic extent has no finite upper bound,
-    /// [`GridError::Dimension`] when a static extent or the largest value of a dynamic extent exceeds
-    /// [`MAX_DIMENSION_EXTENT`], [`GridError::DuplicateName`] when two dimensions have the same name, and
-    /// [`GridError::ProgramCountOverflow`] when the product of the nonzero static extents overflows `usize`.
+    /// Returns [`GridError::Dimension`] when a dynamic extent has no finite upper bound or when a static extent or the
+    /// largest value of a dynamic extent exceeds [`MAX_DIMENSION_EXTENT`], [`GridError::Axis`] when two dimensions have
+    /// the same name, and [`GridError::ProgramCountOverflow`] when the product of the nonzero static extents overflows
+    /// `usize`.
     pub fn new(dimensions: Vec<GridDimension>) -> Result<Self, GridError> {
         let mut names = HashSet::new();
-        for (axis, dimension) in dimensions.iter().enumerate() {
+        for dimension in &dimensions {
             let maximum = match dimension.extent() {
                 Dimension::Static(extent) => *extent,
                 Dimension::Dynamic(variable) => {
-                    variable.bounds().upper().ok_or(GridError::UnboundedDimension { axis })? - 1
+                    variable
+                        .bounds()
+                        .upper()
+                        .ok_or_else(|| DimensionError::Unbounded { dimension: variable.name().to_owned() })?
+                        - 1
                 }
             };
             if maximum > MAX_DIMENSION_EXTENT {
@@ -244,7 +236,7 @@ impl Grid {
             if let Some(name) = dimension.name()
                 && !names.insert(name)
             {
-                return Err(GridError::DuplicateName { name: name.to_owned() });
+                return Err(AxisError::DuplicateAxisName { name: name.to_owned() }.into());
             }
         }
         dimensions
@@ -396,13 +388,12 @@ impl Grid {
     ///
     /// # Errors
     ///
-    /// Returns [`GridError::Type`] when `renaming` rejects a dimension variable replacement (e.g., when the target
-    /// variable has wider bounds), and otherwise the errors of [`Self::new`] when a renamed extent is unbounded or
-    /// exceeds [`MAX_DIMENSION_EXTENT`].
+    /// Returns a [`TypeError`] when `renaming` rejects a dimension variable replacement (e.g., when the target
+    /// variable has wider bounds) or when a renamed extent violates [`Self::new`].
     pub fn rename_type_identities(
         &self,
         renaming: &TypeIdentityRenaming<DimensionVariable>,
-    ) -> Result<Self, GridError> {
+    ) -> Result<Self, TypeError> {
         Self::new(
             self.dimensions
                 .iter()
@@ -415,6 +406,10 @@ impl Grid {
                 })
                 .collect::<Result<Vec<_>, TypeError>>()?,
         )
+        .map_err(|error| match error {
+            GridError::Dimension(error) => TypeError::from(error),
+            error => TypeError::custom(error),
+        })
     }
 
     /// Returns whether two validated coordinates are ordered by the sequential axes. Parallel coordinates must
@@ -590,19 +585,18 @@ mod tests {
             "dimension extent 5 exceeds backend maximum 4",
         );
         assert_eq!(
+            GridError::Dimension(DimensionError::Unbounded { dimension: "count".to_owned() }).to_string(),
+            "dimension `count` must have a finite upper bound",
+        );
+        assert_eq!(
             GridError::Axis(AxisError::OutOfBounds { axis: Axis::from(1), rank: 1 }).to_string(),
             "axis 1 is out of bounds for rank 1",
         );
-        assert_eq!(GridError::Type(TypeError::invalid("invalid renaming")).to_string(), "invalid renaming");
+        assert_eq!(GridError::Axis(AxisError::EmptyAxisName).to_string(), "axis name cannot be empty");
         assert_eq!(
-            GridError::UnboundedDimension { axis: 1 }.to_string(),
-            "kernel grid dimension 1 must have a finite upper bound",
+            GridError::Axis(AxisError::DuplicateAxisName { name: "row".to_owned() }).to_string(),
+            "axes contain duplicate axis name `row`",
         );
-        assert_eq!(
-            GridError::DuplicateName { name: "row".to_owned() }.to_string(),
-            "kernel grid axis name `row` is repeated",
-        );
-        assert_eq!(GridError::EmptyName.to_string(), "kernel grid axis name cannot be empty");
         assert_eq!(
             GridError::RankMismatch { expected: 2, actual: 1 }.to_string(),
             "kernel grid expects 2 extents but received 1",
@@ -683,7 +677,7 @@ mod tests {
         assert_eq!(dimension.name(), Some("row"));
         assert_eq!(dimension.to_string(), "\"row\"=3:parallel");
         assert_eq!(dimension.clone().with_name("row\nnext").unwrap().to_string(), "\"row\\nnext\"=3:parallel");
-        assert_eq!(dimension.with_name(""), Err(GridError::EmptyName));
+        assert_eq!(dimension.with_name(""), Err(GridError::Axis(AxisError::EmptyAxisName)));
     }
 
     #[test]
@@ -720,10 +714,16 @@ mod tests {
         );
         assert_eq!(HashMap::from([(grid.clone(), 7)])[&grid], 7);
         assert_ne!(grid, Grid::empty());
-        assert_eq!(Grid::new(vec![dimension.clone(), dimension]), Err(GridError::DuplicateName { name: "row".into() }));
+        assert_eq!(
+            Grid::new(vec![dimension.clone(), dimension]),
+            Err(GridError::Axis(AxisError::DuplicateAxisName { name: "row".into() })),
+        );
 
         let unbounded = DimensionVariable::new("count", DimensionBounds::unbounded());
-        assert_eq!(Grid::new(vec![GridDimension::parallel(unbounded)]), Err(GridError::UnboundedDimension { axis: 0 }),);
+        assert_eq!(
+            Grid::new(vec![GridDimension::parallel(unbounded)]),
+            Err(GridError::Dimension(DimensionError::Unbounded { dimension: "count".into() })),
+        );
         assert_eq!(
             Grid::new(vec![GridDimension::parallel(MAX_DIMENSION_EXTENT + 1)]),
             Err(GridError::Dimension(DimensionError::ExtentExceedsBackendWidth {
@@ -943,9 +943,9 @@ mod tests {
             .unwrap();
         assert_eq!(
             grid.rename_type_identities(&invalid),
-            Err(GridError::Type(TypeError::invalid(
+            Err(TypeError::invalid(
                 "cannot rename dimension variable source with bounds [0, 4) to unbounded with bounds [0, ∞)",
-            ))),
+            )),
         );
         let mut wider = TypeIdentityRenaming::new();
         wider
@@ -953,9 +953,9 @@ mod tests {
             .unwrap();
         assert_eq!(
             grid.rename_type_identities(&wider),
-            Err(GridError::Type(TypeError::invalid(
+            Err(TypeError::invalid(
                 "cannot rename dimension variable source with bounds [0, 4) to wider with bounds [0, 5)",
-            ))),
+            )),
         );
     }
 
@@ -1049,7 +1049,7 @@ mod tests {
         }];
         assert_eq!(
             Grid::decode(malformed, &SerializationDecoder::new(Vec::new())),
-            Err(KernelSerializationError::Kernel(KernelError::Grid(GridError::EmptyName))),
+            Err(KernelSerializationError::Kernel(KernelError::Grid(GridError::Axis(AxisError::EmptyAxisName)))),
         );
     }
 }

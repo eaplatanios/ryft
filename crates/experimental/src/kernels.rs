@@ -1770,7 +1770,7 @@ mod cutile {
         .unwrap();
         let lowered = staged.lower(&producer).unwrap();
         let compiled = lowered.compile(&producer).unwrap();
-        let executable_bytes = producer.serialize_program(compiled.compiled_program()).unwrap().unwrap();
+        let executable_bytes = producer.serialize_program(compiled.program()).unwrap().unwrap();
         cancellation.store(true, Ordering::Release);
         let restored_output =
             CompiledKernel::from_manifest(&verified, output.manifest(), output.artifact().bytes().to_vec()).unwrap();
@@ -2727,7 +2727,7 @@ mod triton {
         .unwrap();
         let lowered = staged.lower(&producer).unwrap();
         let compiled = lowered.compile(&producer).unwrap();
-        let bytes = producer.serialize_program(compiled.compiled_program()).unwrap().unwrap();
+        let bytes = producer.serialize_program(compiled.program()).unwrap().unwrap();
         cancellation.store(true, Ordering::Release);
         let session = kernel_session(client).unwrap();
         let runtime = session.clone();

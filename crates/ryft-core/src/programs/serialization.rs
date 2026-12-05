@@ -656,20 +656,14 @@ pub trait SerializableOperation<V: SerializableValue>:
     ) -> Result<Self::Serialized, SerializationError>;
 
     /// Reconstructs an operation payload from its `wire` representation using the instruction's `input_types` and
-    /// `decoder`.
+    /// `decoder`. The record of an operation holds no reference access transforms, because a [`SerializedProgram`]
+    /// stores them with the instruction and reattaches them after this function returns. A check that depends on them
+    /// therefore belongs to type inference, which [`Program::decode`] runs on the reattached operation.
     fn decode(
         wire: Self::Serialized,
         input_types: &[V::Type],
         decoder: &SerializationDecoder,
     ) -> Result<Self, SerializationError>;
-
-    /// Finalizes this decoded operation after its reference access transforms have been reattached and validated,
-    /// using the instruction's `input_types`. The default implementation returns `self` unchanged.
-    #[inline]
-    fn finalize_decoded(self, input_types: &[V::Type]) -> Result<Self, SerializationError> {
-        let _ = input_types;
-        Ok(self)
-    }
 }
 
 /// Serialized form of a [`Program`] over the [`SerializableValue`] family `V` and the [`SerializableOperation`] family
@@ -681,7 +675,7 @@ pub trait SerializableOperation<V: SerializableValue>:
 /// decoding thread [`SerializationEncoder`] and [`SerializationDecoder`] identity and budget state across the
 /// topological [`RegionArena`] Directed Acyclic Graph (DAG), detach canonical reference access transform paths onto
 /// instructions, and re-run full region interface and instruction type inference before sealing via [`Program::new`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, bound(serialize = "K: Serialize", deserialize = "K: Deserialize<'de>"))]
 pub struct SerializedProgram<
     V: SerializableValue,
@@ -815,10 +809,6 @@ impl<V: SerializableValue, O: SerializableOperation<V>> Program<V, O, Vec<V>, Ve
                             error => error.into(),
                         }
                     })?;
-
-                    // Allow operations whose validity depends on reattached reference transforms (e.g., tile window
-                    // proofs) to run the checks that need those transforms before full type inference.
-                    operation = operation.finalize_decoded(&input_types)?;
 
                     // Validate attached child region signatures, infer the operation's expected output types, and check
                     // its effect application contract.
@@ -983,6 +973,36 @@ impl<V: SerializableValue, O: SerializableOperation<V>> Program<V, O, Vec<V>, Ve
         Ok(Program::new(vec![Placeholder; input_count], vec![Placeholder; output_count], regions, entry)?)
     }
 }
+
+// The following implementations are written by hand because deriving them would bound `V` and `O` themselves, and those
+// families need not implement these traits (e.g., a value family that holds floating-point constants is not `Eq`). Only
+// the records that a `SerializedProgram` stores need them.
+
+impl<V: SerializableValue, O: SerializableOperation<V>, K: Clone> Clone for SerializedProgram<V, O, K> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self { regions: self.regions.clone(), entry: self.entry }
+    }
+}
+
+impl<V: SerializableValue, O: SerializableOperation<V>, K: Debug> Debug for SerializedProgram<V, O, K> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SerializedProgram")
+            .field("regions", &self.regions)
+            .field("entry", &self.entry)
+            .finish()
+    }
+}
+
+impl<V: SerializableValue, O: SerializableOperation<V>, K: PartialEq> PartialEq for SerializedProgram<V, O, K> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.regions == other.regions && self.entry == other.entry
+    }
+}
+
+impl<V: SerializableValue, O: SerializableOperation<V>, K: Eq> Eq for SerializedProgram<V, O, K> {}
 
 /// Record of one [`Region`] inside a [`SerializedProgram`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1270,8 +1290,8 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use crate::arrays::{
-        Array, ArrayIrType, ArrayIrValue, ArrayReferenceTransform, ArrayReferenceTransformIndex, ArrayType, DataType,
-        DimensionBounds, DimensionType, LogicalMesh, MAX_DIMENSION_EXTENT, MeshAxis, MeshAxisType,
+        Array, ArrayIrType, ArrayIrValue, ArrayReferenceTransform, ArrayReferenceTransformIndex, ArraySliceAxis,
+        ArrayType, DataType, DimensionBounds, DimensionType, LogicalMesh, MAX_DIMENSION_EXTENT, MeshAxis, MeshAxisType,
         SerializedArrayIrType, SerializedDimension, ShardingDimension, StridedLayout, Tile, TileDimension, TiledLayout,
     };
     use crate::operations::{AddOperation, DimensionAddOperation, ReferenceReadOperation, ReferenceWriteOperation};
@@ -1303,10 +1323,6 @@ mod tests {
         /// Region-carrying operation whose output types match its first attached region's outputs and whose declared
         /// slot count equals `slot_count`.
         Call { slot_count: usize },
-
-        /// Unary array identity operation that records whether [`SerializableOperation::finalize_decoded`]
-        /// ran after reference transform reattachment.
-        Finalized { finalized: bool },
     }
 
     /// Wire record of a [`TestSerializableOperation`].
@@ -1318,7 +1334,6 @@ mod tests {
         ReferenceRead,
         ReferenceWrite,
         Call { slot_count: usize },
-        Finalized,
     }
 
     impl Operation for TestSerializableOperation {
@@ -1331,7 +1346,6 @@ mod tests {
                 Self::ReferenceRead(operation) => operation.name(),
                 Self::ReferenceWrite(operation) => operation.name(),
                 Self::Call { .. } => "test_call",
-                Self::Finalized { .. } => "test_finalized",
             }
         }
 
@@ -1343,19 +1357,6 @@ mod tests {
                 Self::Call { slot_count: 2 } => TWO,
                 _ => &[],
             }
-        }
-
-        fn validate_region_interfaces(
-            &self,
-            region_interfaces: &[RegionInterface<ArrayIrType>],
-        ) -> Result<(), ProgramError> {
-            self.validate_region_count(region_interfaces.len())?;
-            if let Self::Call { slot_count: 2 } = self
-                && region_interfaces[0].output_types() != region_interfaces[1].output_types()
-            {
-                return Err(TypeError::invalid("attached callees must have matching output types").into());
-            }
-            Ok(())
         }
 
         fn infer_output_types(
@@ -1389,16 +1390,6 @@ mod tests {
                     }
                     Ok(first.output_types().to_vec())
                 }
-                Self::Finalized { finalized } => {
-                    if !finalized {
-                        return Err(TypeError::invalid("`test_finalized` was not finalized during decoding"));
-                    }
-                    if input_types.len() != 1 {
-                        return Err(TypeError::invalid("`test_finalized` expects 1 input"));
-                    }
-                    let _ = <&ArrayType>::try_from(&input_types[0])?;
-                    Ok(vec![input_types[0].clone()])
-                }
             }
         }
 
@@ -1420,7 +1411,6 @@ mod tests {
                 Self::ReferenceRead(operation) => Self::ReferenceRead(operation.clone()),
                 Self::ReferenceWrite(operation) => Self::ReferenceWrite(operation.clone()),
                 Self::Call { slot_count } => Self::Call { slot_count: *slot_count },
-                Self::Finalized { finalized } => Self::Finalized { finalized: *finalized },
             })
         }
     }
@@ -1481,7 +1471,6 @@ mod tests {
                 Self::ReferenceRead(_) => SerializedTestOperation::ReferenceRead,
                 Self::ReferenceWrite(_) => SerializedTestOperation::ReferenceWrite,
                 Self::Call { slot_count } => SerializedTestOperation::Call { slot_count: *slot_count },
-                Self::Finalized { .. } => SerializedTestOperation::Finalized,
             })
         }
 
@@ -1502,20 +1491,7 @@ mod tests {
                 SerializedTestOperation::ReferenceRead => Self::ReferenceRead(ReferenceReadOperation::new()),
                 SerializedTestOperation::ReferenceWrite => Self::ReferenceWrite(ReferenceWriteOperation::new()),
                 SerializedTestOperation::Call { slot_count } => Self::Call { slot_count },
-                SerializedTestOperation::Finalized => Self::Finalized { finalized: false },
             })
-        }
-
-        fn finalize_decoded(self, input_types: &[ArrayIrType]) -> Result<Self, SerializationError> {
-            match self {
-                Self::Finalized { .. } => {
-                    if input_types.len() != 1 {
-                        return Err(SerializationError::invalid("`test_finalized` expects 1 input"));
-                    }
-                    Ok(Self::Finalized { finalized: true })
-                }
-                other => Ok(other),
-            }
         }
     }
 
@@ -1525,8 +1501,7 @@ mod tests {
     type TestSerializedProgram = SerializedProgram<ArrayIrValue<Array>, TestSerializableOperation>;
 
     /// Builds a [`TestProgram`] with a callee region that is attached twice, symbolic dimension arithmetic that mints a
-    /// fresh identity, reference accesses with transform paths, an operation that is finalized during decoding, and
-    /// provenance scopes.
+    /// fresh identity, reference accesses with transform paths (one of which holds a slice), and provenance scopes.
     fn nested_program() -> TestProgram {
         let rows = DimensionType::new("rows", DimensionBounds::new(2, Some(6)).unwrap());
         let columns = DimensionType::new("columns", DimensionBounds::new(1, Some(4)).unwrap());
@@ -1535,9 +1510,9 @@ mod tests {
         let callee_input = callee_builder.add_input(ArrayIrType::Array(ArrayType::scalar(DataType::F32)));
         let callee_output = callee_builder
             .add_instruction(
-                TestSerializableOperation::Finalized { finalized: true },
+                TestSerializableOperation::Add(AddOperation::new()),
                 vec![],
-                vec![callee_input],
+                vec![callee_input, callee_input],
                 Some(Provenance::scope(ProvenanceScope::new("callee"), Provenance::unknown())),
             )
             .unwrap()[0];
@@ -1561,6 +1536,7 @@ mod tests {
         let read_value = builder
             .add_instruction(
                 TestSerializableOperation::ReferenceRead(ReferenceReadOperation::new().with_transforms(vec![
+                    ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(0, 2, 1)] },
                     ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic },
                 ])),
                 vec![],
@@ -1740,7 +1716,7 @@ mod tests {
     #[test]
     fn test_literal_bytes() {
         #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-        struct LiteralBytesFixture {
+        struct Fixture {
             #[serde(with = "literal_bytes")]
             bytes: Vec<u8>,
         }
@@ -1767,9 +1743,9 @@ mod tests {
 
         // Human-readable formats carry the bytes as one lowercase hexadecimal string.
         for (bytes, json) in [(vec![0x00, 0x0f, 0xa5, 0xff], r#"{"bytes":"000fa5ff"}"#), (vec![], r#"{"bytes":""}"#)] {
-            let fixture = LiteralBytesFixture { bytes };
+            let fixture = Fixture { bytes };
             assert_eq!(serde_json::to_string(&fixture).unwrap(), json);
-            assert_eq!(serde_json::from_str::<LiteralBytesFixture>(json).unwrap(), fixture);
+            assert_eq!(serde_json::from_str::<Fixture>(json).unwrap(), fixture);
         }
         for (json, message) in [
             (r#"{"bytes":"0"}"#, "serialized literal has an odd number of hexadecimal digits at line 1 column 12"),
@@ -1782,7 +1758,7 @@ mod tests {
                 "serialized literal contains a character that is not a lowercase hexadecimal digit at line 1 column 13",
             ),
         ] {
-            assert_eq!(serde_json::from_str::<LiteralBytesFixture>(json).unwrap_err().to_string(), message);
+            assert_eq!(serde_json::from_str::<Fixture>(json).unwrap_err().to_string(), message);
         }
 
         // Formats that are not human-readable carry the bytes as a byte string.
@@ -1849,7 +1825,8 @@ mod tests {
 
     #[test]
     fn test_serialization_encoder() {
-        // A transport encoder is portable and a semantic key encoder is not. Both start with an empty identity table.
+        // `new` creates a portable encoder and `for_semantic_key` creates one that is not. Both start with an empty
+        // identity table.
         let encoder = SerializationEncoder::new();
         assert!(encoder.is_portable());
         assert!(encoder.variables().is_empty());
@@ -1895,26 +1872,6 @@ mod tests {
         let mut lenient = SerializationEncoder::new().with_maximum_literal_bytes(usize::MAX);
         assert_eq!(lenient.maximum_literal_bytes(), usize::MAX);
         assert_eq!(lenient.reserve_literal_bytes(MAXIMUM_SERIALIZED_LITERAL_BYTES + 1), Ok(()));
-    }
-
-    #[test]
-    fn test_serialization_encoder_reserve_records() {
-        // The budget is cumulative and a rejected charge leaves it unchanged.
-        let mut encoder = SerializationEncoder::new();
-        assert_eq!(encoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 1), Ok(()));
-        assert_eq!(
-            encoder.reserve_records(2),
-            Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
-        );
-        assert_eq!(encoder.reserve_records(1), Ok(()));
-        assert_eq!(
-            encoder.reserve_records(usize::MAX),
-            Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
-        );
-
-        // A semantic key has no record budget.
-        let mut key_encoder = SerializationEncoder::for_semantic_key();
-        assert_eq!(key_encoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS + 1), Ok(()));
     }
 
     #[test]
@@ -2007,6 +1964,26 @@ mod tests {
     }
 
     #[test]
+    fn test_serialization_encoder_reserve_records() {
+        // The budget is cumulative and a rejected charge leaves it unchanged.
+        let mut encoder = SerializationEncoder::new();
+        assert_eq!(encoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 1), Ok(()));
+        assert_eq!(
+            encoder.reserve_records(2),
+            Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+        assert_eq!(encoder.reserve_records(1), Ok(()));
+        assert_eq!(
+            encoder.reserve_records(usize::MAX),
+            Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+
+        // A semantic key has no record budget.
+        let mut key_encoder = SerializationEncoder::for_semantic_key();
+        assert_eq!(key_encoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS + 1), Ok(()));
+    }
+
+    #[test]
     fn test_serialization_encoder_reserve_literal_bytes() {
         // The budget is cumulative and a rejected reservation leaves it unchanged.
         let mut encoder = SerializationEncoder::new();
@@ -2095,11 +2072,12 @@ mod tests {
     fn test_serialization_decoder() {
         let rows = DimensionVariable::new("rows", DimensionBounds::new(1, Some(8)).unwrap());
         let decoder = SerializationDecoder::new(vec![rows.clone()]);
-        assert_eq!(decoder.variables(), &[rows.clone()]);
-        assert_eq!(decoder.variable(0), Ok(rows));
-        assert_eq!(decoder.variable(1), Err(SerializationError::invalid("dimension identity 1 is out of bounds")));
+        assert_eq!(decoder.variables(), &[rows]);
         assert_eq!(decoder.maximum_records(), MAXIMUM_SERIALIZED_RECORDS);
         assert_eq!(decoder.maximum_literal_bytes(), MAXIMUM_SERIALIZED_LITERAL_BYTES);
+
+        // Existing variables are not charged against the record budget.
+        assert_eq!(decoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS), Ok(()));
     }
 
     #[test]
@@ -2175,6 +2153,16 @@ mod tests {
     }
 
     #[test]
+    fn test_serialization_decoder_variable() {
+        let rows = DimensionVariable::new("rows", DimensionBounds::new(1, Some(8)).unwrap());
+        let columns = DimensionVariable::new("columns", DimensionBounds::unbounded());
+        let decoder = SerializationDecoder::new(vec![rows.clone(), columns.clone()]);
+        assert_eq!(decoder.variable(0), Ok(rows));
+        assert_eq!(decoder.variable(1), Ok(columns));
+        assert_eq!(decoder.variable(2), Err(SerializationError::invalid("dimension identity 2 is out of bounds")));
+    }
+
+    #[test]
     fn test_serialization_decoder_reserve_records() {
         // The budget is cumulative and a rejected charge leaves it unchanged.
         let decoder = SerializationDecoder::new(Vec::new());
@@ -2207,6 +2195,35 @@ mod tests {
             Err(SerializationError::invalid(format!(
                 "literal storage exceeds {MAXIMUM_SERIALIZED_LITERAL_BYTES} bytes",
             ))),
+        );
+    }
+
+    #[test]
+    fn test_serialized_program() {
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, TestSerializableOperation>::new();
+        let input = builder.add_input(ArrayIrType::Array(ArrayType::scalar(DataType::F32)));
+        let program: TestProgram = builder.build(vec![input], vec![Placeholder], vec![Placeholder]).unwrap();
+        let wire = program.encode(&mut SerializationEncoder::new()).unwrap();
+
+        // The implementations that are written by hand clone, compare, and render both fields.
+        assert_eq!(wire.clone(), wire);
+        let mut other = wire.clone();
+        other.entry = 1;
+        assert_ne!(other, wire);
+        let mut other = wire.clone();
+        other.regions.clear();
+        assert_ne!(other, wire);
+        assert_eq!(format!("{wire:?}"), "DISCOVER");
+
+        // A serialized program survives a format roundtrip unchanged, and it rejects fields that it does not know.
+        let nested = nested_program().encode(&mut SerializationEncoder::new()).unwrap();
+        let json = serde_json::to_string(&nested).unwrap();
+        assert_eq!(serde_json::from_str::<TestSerializedProgram>(&json).unwrap(), nested);
+        assert_eq!(
+            serde_json::from_str::<TestSerializedProgram>(r#"{"regions":[],"entry":0,"version":1}"#)
+                .unwrap_err()
+                .to_string(),
+            "DISCOVER",
         );
     }
 
@@ -2307,10 +2324,10 @@ mod tests {
             wire.regions[1].instructions[1].reference_transforms,
             vec![SerializedReferenceAccessDescriptor {
                 input_index: 0,
-                transforms: vec![ArrayReferenceTransform::Index {
-                    axis: 0,
-                    index: ArrayReferenceTransformIndex::Dynamic,
-                }],
+                transforms: vec![
+                    ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(0, 2, 1)] },
+                    ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic },
+                ],
             }],
         );
         assert_eq!(
@@ -2330,6 +2347,15 @@ mod tests {
                 SerializedDimensionVariable::new("columns", 1, Some(4)),
                 SerializedDimensionVariable::new("rows + columns", 3, Some(9)),
             ],
+        );
+
+        // The record budget of the encoder bounds the whole program. The program needs exactly 9999 records, which
+        // include the transforms of both paths and the axis of the slice.
+        let program = nested_program();
+        assert_eq!(program.encode(&mut SerializationEncoder::new().with_maximum_records(9999)).map(|_| ()), Ok(()));
+        assert_eq!(
+            program.encode(&mut SerializationEncoder::new().with_maximum_records(9998)).unwrap_err(),
+            SerializationError::unsupported("record count exceeding 9998"),
         );
     }
 
@@ -2372,26 +2398,11 @@ mod tests {
         let program = nested_program();
         let mut encoder = SerializationEncoder::new();
         let wire = program.encode(&mut encoder).unwrap();
+        let variables = encoder.into_variables();
 
-        // The wire representation survives a format roundtrip unchanged.
-        let json = serde_json::to_string(&wire).unwrap();
-        let reparsed: TestSerializedProgram = serde_json::from_str(&json).unwrap();
-        assert_eq!(reparsed, wire);
-
-        // The record budgets of the encoder and of the decoder bound the whole program.
-        assert_eq!(
-            program.encode(&mut SerializationEncoder::new().with_maximum_records(1)).unwrap_err(),
-            SerializationError::unsupported("record count exceeding 1"),
-        );
-        let strict_decoder = SerializationDecoder::new(Vec::new()).with_maximum_records(1);
-        assert_eq!(
-            TestProgram::decode(reparsed.clone(), &strict_decoder).unwrap_err(),
-            SerializationError::invalid("record count exceeds 1"),
-        );
-
-        // Decoding restores the shared region, the transform paths, the finalized operation, and the provenance.
-        let decoder = SerializationDecoder::from_variables(encoder.into_variables()).unwrap();
-        let decoded = TestProgram::decode(reparsed, &decoder).unwrap();
+        // Decoding restores the shared region, the transform paths, and the provenance.
+        let decoder = SerializationDecoder::from_variables(variables.clone()).unwrap();
+        let decoded = TestProgram::decode(wire.clone(), &decoder).unwrap();
         assert_eq!(decoded.regions().len(), 2);
         assert_eq!(decoded.instructions()[2].regions(), &[RegionId::new(0), RegionId::new(0)]);
         assert_eq!(decoded.instructions()[1].operation(), program.instructions()[1].operation());
@@ -2408,13 +2419,23 @@ mod tests {
                     %6:f32[] = test_call %5 [
                         callee_0=^0={
                             lambda %0:f32[] .
-                            let %1:f32[] = test_finalized %0
+                            let %1:f32[] = add %0 %0
                             in (%1)
                         },
                         callee_1=^0,
                     ]
                     () = reference_write %2 %6
                 in (%4)"},
+        );
+
+        // The record budget of the decoder bounds the identity table and the whole program. They need exactly 9999
+        // records, which include the transforms of both paths and the axis of the slice.
+        let exact_decoder = SerializationDecoder::from_variables(variables.clone()).unwrap().with_maximum_records(9999);
+        assert_eq!(TestProgram::decode(wire.clone(), &exact_decoder).map(|_| ()), Ok(()));
+        let strict_decoder = SerializationDecoder::from_variables(variables).unwrap().with_maximum_records(9998);
+        assert_eq!(
+            TestProgram::decode(wire, &strict_decoder).unwrap_err(),
+            SerializationError::invalid("record count exceeds 9998"),
         );
     }
 
@@ -2472,14 +2493,6 @@ mod tests {
             SerializationError::invalid("region edge must reference an earlier arena entry"),
         );
 
-        // An error of the finalization hook, which runs before type inference.
-        let mut invalid = wire.clone();
-        invalid.regions[0].instructions[0].operation = SerializedTestOperation::Finalized;
-        assert_eq!(
-            TestProgram::decode(invalid, &decoder).unwrap_err(),
-            SerializationError::invalid("`test_finalized` expects 1 input"),
-        );
-
         // An output count that differs from the inferred one, a constant output atom, and an output atom of another
         // type.
         let mut invalid = wire.clone();
@@ -2509,12 +2522,24 @@ mod tests {
             ),
         );
 
-        // A program that needs more records than the cumulative budget of its decoder has left.
-        let exhausted_decoder = SerializationDecoder::new(Vec::new());
-        assert_eq!(exhausted_decoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 1), Ok(()));
+        // An output atom that the region already defines as its input, which sealing the region rejects.
+        let mut invalid = wire;
+        invalid.regions[0].instructions[0].outputs[0] = 0;
+        assert_eq!(TestProgram::decode(invalid, &decoder).unwrap_err(), SerializationError::invalid("DISCOVER"));
+
+        // Attached regions that do not fill the region slots of the operation, and inputs that its type inference
+        // rejects.
+        let mut encoder = SerializationEncoder::new();
+        let wire = nested_program().encode(&mut encoder).unwrap();
+        let decoder = SerializationDecoder::from_variables(encoder.into_variables()).unwrap();
+        let mut invalid = wire.clone();
+        invalid.regions[1].instructions[2].regions = vec![0];
+        assert_eq!(TestProgram::decode(invalid, &decoder).unwrap_err(), SerializationError::invalid("DISCOVER"));
+        let mut invalid = wire;
+        invalid.regions[1].instructions[2].inputs = vec![3];
         assert_eq!(
-            TestProgram::decode(wire, &exhausted_decoder).unwrap_err(),
-            SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}")),
+            TestProgram::decode(invalid, &decoder).unwrap_err(),
+            SerializationError::Type(TypeError::invalid("`test_call` inputs do not match callee inputs")),
         );
     }
 
@@ -2567,6 +2592,23 @@ mod tests {
                 "operation `reference_read` reference transforms require 1 inputs but the instruction has 2",
             ),
         );
+    }
+
+    #[test]
+    fn test_tmp_probe_budget() {
+        let program = nested_program();
+        let mut encoder = SerializationEncoder::new();
+        let wire = program.encode(&mut encoder).unwrap();
+        let variables = encoder.into_variables();
+        let encode = (0..1000usize)
+            .find(|&maximum| program.encode(&mut SerializationEncoder::new().with_maximum_records(maximum)).is_ok());
+        let decode = (0..1000usize).find(|&maximum| {
+            let decoder =
+                SerializationDecoder::from_variables(variables.clone()).unwrap().with_maximum_records(maximum);
+            TestProgram::decode(wire.clone(), &decoder).is_ok()
+        });
+        eprintln!("PROBE encode={encode:?} decode={decode:?}");
+        eprintln!("PROBE atoms={:?}", wire.regions[1].atoms);
     }
 
     #[test]

@@ -9354,7 +9354,7 @@ mod tests {
                 let lowered = compiled.staged().into_inner().lower(&session).unwrap();
                 let optimized = session.compilation_cache().compile(&session, lowered.lowered_program()).unwrap();
                 assert_eq!(session.cached_program_count(), count, "{axis_type:?} {name}");
-                let optimized = optimized.optimized_program().unwrap();
+                let optimized = optimized.optimized().unwrap();
                 let present = collectives
                     .iter()
                     .filter(|opcode| optimized.bytes().windows(opcode.len()).any(|window| window == opcode.as_bytes()))

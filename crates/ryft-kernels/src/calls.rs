@@ -1213,10 +1213,7 @@ impl Operation for KernelCallOperation {
             })
             .collect::<Result<Vec<_>, TypeError>>()?;
         Ok(Self {
-            grid: self.grid.rename_type_identities(renaming).map_err(|error| match error {
-                GridError::Type(error) => error,
-                error => TypeError::custom(error),
-            })?,
+            grid: self.grid.rename_type_identities(renaming)?,
             parameters,
             prefetch_types: self
                 .prefetch_types
@@ -1623,7 +1620,7 @@ mod tests {
     use indoc::{formatdoc, indoc};
     use pretty_assertions::assert_eq;
     use ryft_core::{
-        ArrayOperation, ArrayReferenceTransformIndex, AtomId, COMPOSITE_OPERATION_NAME,
+        ArrayOperation, ArrayReferenceTransformIndex, AtomId, AxisError, COMPOSITE_OPERATION_NAME,
         COMPOSITE_TRANSPOSE_OPERATION_NAME, CompositeAttribute, CompositeJvpRule, CompositeKey, CompositeOperation,
         CompositeTransposeOperation, ConditionOperation, ConstantOperation, Context, CustomCallAttribute,
         CustomCallOperation, CustomRuleDefinition, CustomRuleRegistration, DIMENSION_DIV_OPERATION_NAME,
@@ -1877,7 +1874,7 @@ mod tests {
         assert_eq!(KernelError::Program(program.clone()).to_string(), program.to_string());
         let r#type = TypeError::invalid("invalid body type");
         assert_eq!(KernelError::Type(r#type.clone()).to_string(), r#type.to_string());
-        let grid = GridError::EmptyName;
+        let grid = GridError::Axis(AxisError::EmptyAxisName);
         assert_eq!(KernelError::Grid(grid.clone()).to_string(), grid.to_string());
         let mapping = BlockMappingError::UnsupportedOperation { operation: REFERENCE_READ_OPERATION_NAME };
         assert_eq!(KernelError::Mapping(mapping.clone()).to_string(), mapping.to_string());

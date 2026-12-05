@@ -2712,7 +2712,7 @@ mod tests {
         let compiled: CompiledFunction<Session, Type, Type> =
             staged.lower(&session).unwrap().compile(&session).unwrap();
         assert_eq!(
-            compiled.compiled_program().execution_metadata().logical_output_metadata.as_ref().map(Vec::len),
+            compiled.program().execution_metadata().logical_output_metadata.as_ref().map(Vec::len),
             Some(1)
         );
 
@@ -2785,7 +2785,7 @@ mod tests {
             let compiled: CompiledFunction<Session, Type, Type> =
                 staged.lower(&session).unwrap().compile(&session).unwrap();
             assert_eq!(
-                compiled.compiled_program().execution_metadata().logical_output_metadata.as_ref().map(Vec::len),
+                compiled.program().execution_metadata().logical_output_metadata.as_ref().map(Vec::len),
                 None
             );
 
@@ -3603,7 +3603,7 @@ mod tests {
                 .into_inner();
         let compiled: CompiledFunction<Session, Type, Type> =
             staged.lower(&session).unwrap().compile(&session).unwrap();
-        assert_eq!(compiled.compiled_program().output_types(), std::slice::from_ref(&input_type));
+        assert_eq!(compiled.program().output_types(), std::slice::from_ref(&input_type));
 
         let donated_staged: StagedFunction<Session, Type, Type> = stage::<ArrayType, ArrayType, _>(
             |input| input,
@@ -3729,7 +3729,7 @@ mod tests {
         let compiled: CompiledFunction<Session, Type, Type> =
             staged.lower(&session).unwrap().compile(&session).unwrap();
         let executable_options = compiled
-            .compiled_program()
+            .program()
             .invocation()
             .pjrt_compilation_options()
             .executable_build_options
@@ -3740,7 +3740,7 @@ mod tests {
         assert!(!executable_options.use_spmd_partitioning);
         assert!(!executable_options.use_shardy_partitioner);
         assert_eq!(
-            compiled.compiled_program().execution_metadata().logical_output_metadata.as_ref().map(Vec::len),
+            compiled.program().execution_metadata().logical_output_metadata.as_ref().map(Vec::len),
             None
         );
 

@@ -993,7 +993,7 @@ where
 
     /// Returns the shared backend executable.
     #[inline]
-    pub fn compiled_program(&self) -> &C::CompiledProgram {
+    pub fn program(&self) -> &C::CompiledProgram {
         self.executable.compiled_program()
     }
 

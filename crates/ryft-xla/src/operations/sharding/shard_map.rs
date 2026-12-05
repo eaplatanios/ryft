@@ -3116,7 +3116,7 @@ mod tests {
 
         // The serialized optimized HLO module names the opcode of every instruction (e.g., of its `parameter`), so it
         // names no collective opcode.
-        let optimized = compiled.optimized_program()?;
+        let optimized = compiled.optimized()?;
         let names_opcode =
             |opcode: &str| optimized.bytes().windows(opcode.len()).any(|window| window == opcode.as_bytes());
         assert!(names_opcode("parameter"));

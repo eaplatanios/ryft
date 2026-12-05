@@ -193,7 +193,7 @@ impl MemoryAnalysis {
 ///
 /// [`AnalyzableCompilationDomain::analyze`] on a [`Session`] caches both successful analyses and failures on the
 /// corresponding [`CompiledProgram`], so repeated inspection does not issue new backend queries. Optimized compiler
-/// representations are inspected separately through [`CompiledProgram::optimized_program`].
+/// representations are inspected separately through [`CompiledProgram::optimized`].
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct CompilationAnalysis {
     /// Estimated floating-point operation count from the plugin cost analysis, when available.
@@ -338,39 +338,6 @@ impl Display for CompilationAnalysis {
 
 // TODO(eaplatanios): Review from here onwards.
 
-/// Optimized compiler program returned on explicit inspection.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OptimizedProgram {
-    /// PJRT program format (i.e., `mlir`, `hlo`, or `hlo_with_config`).
-    format: &'static str,
-
-    /// Optimized program bytes owned by the backend.
-    bytes: Vec<u8>,
-}
-
-impl OptimizedProgram {
-    /// Creates an [`OptimizedProgram`] from the program that a PJRT executable reports as its optimized form.
-    pub(crate) fn new(program: ryft_pjrt::Program) -> Self {
-        match program {
-            ryft_pjrt::Program::Mlir { bytecode } => Self { format: "mlir", bytes: bytecode },
-            ryft_pjrt::Program::Hlo { proto } => Self { format: "hlo", bytes: proto },
-            ryft_pjrt::Program::HloWithConfig { proto } => Self { format: "hlo_with_config", bytes: proto },
-        }
-    }
-
-    /// Returns the PJRT program format (i.e., `mlir`, `hlo`, or `hlo_with_config`).
-    #[inline]
-    pub fn format(&self) -> &'static str {
-        self.format
-    }
-
-    /// Returns the optimized program bytes owned by the backend.
-    #[inline]
-    pub fn bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-}
-
 impl AnalyzableCompilationDomain for Session {
     type Analysis = CompilationAnalysis;
 
@@ -513,16 +480,20 @@ mod tests {
     }
 
     #[test]
-    fn test_optimized_program_new() {
-        let program = OptimizedProgram::new(ryft_pjrt::Program::Mlir { bytecode: vec![1, 2] });
-        assert_eq!(program.format(), "mlir");
-        assert_eq!(program.bytes(), &[1, 2]);
-        let program = OptimizedProgram::new(ryft_pjrt::Program::Hlo { proto: vec![3] });
-        assert_eq!(program.format(), "hlo");
-        assert_eq!(program.bytes(), &[3]);
-        let program = OptimizedProgram::new(ryft_pjrt::Program::HloWithConfig { proto: vec![4] });
-        assert_eq!(program.format(), "hlo_with_config");
-        assert_eq!(program.bytes(), &[4]);
+    fn test_zz_probe() {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
+        let staged = StagedFunction::<Session, Type, Type>::stage(
+            |_, _, input| Ok(input.clone() + input),
+            Vec::new(),
+            ArrayType::vector(DataType::F32, 4).into(),
+            CompilationOptions::new(mesh),
+        )
+        .unwrap();
+        let compiled = staged.lower(&session).unwrap().compile(&session).unwrap();
+        println!("{:#?}", compiled.program().analyze());
+        println!("{:#?}", compiled.program().analyze());
     }
 
     #[test]
@@ -539,7 +510,7 @@ mod tests {
         .unwrap();
         let compiled = staged.lower(&session).unwrap().compile(&session).unwrap();
         compiled
-            .compiled_program()
+            .program()
             .compilation_analysis()
             .set(Err(ryft_pjrt::Error::invalid_argument("analysis query failed").into()))
             .unwrap();

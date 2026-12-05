@@ -196,7 +196,7 @@ impl KernelAotBundle {
         let compiled = lowered.compile(session)?;
         let compilation_duration = start.elapsed();
         let executable = session
-            .serialize_program(compiled.compiled_program())?
+            .serialize_program(compiled.program())?
             .ok_or_else(|| Self::invalid("the plugin does not support executable serialization"))?;
         let semantic_digest = Self::semantic_digest(definition)?;
         let report = KernelCompilationReport {
@@ -528,7 +528,7 @@ pub(crate) mod tests {
         let compiled = staged.lower(session).unwrap().compile(session).unwrap();
         let mut bundle = bundle();
         bundle.manifest.configuration = compiler.configuration().to_vec();
-        bundle.executable = session.serialize_program(compiled.compiled_program()).unwrap().unwrap();
+        bundle.executable = session.serialize_program(compiled.program()).unwrap().unwrap();
         bundle.manifest.execution = KernelExecutionFacts::from_target(session.target().unwrap(), mesh)
             .unwrap()
             .configuration_key()

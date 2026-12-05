@@ -40,6 +40,12 @@ pub enum DimensionError {
         upper: usize,
     },
 
+    #[error("dimension `{dimension}` must have a finite upper bound")]
+    Unbounded {
+        /// Diagnostic name of the unbounded dynamic dimension variable.
+        dimension: String,
+    },
+
     #[error("dimension extent {value} exceeds backend maximum {maximum}")]
     ExtentExceedsBackendWidth {
         /// Concrete extent that exceeded the portable backend representation.
@@ -2142,6 +2148,10 @@ mod tests {
 
         let error = DimensionError::InvalidBounds { lower: 7, upper: 7 };
         assert_eq!(error.to_string(), "invalid dimension bounds [7, 7)");
+        assert_eq!(
+            DimensionError::Unbounded { dimension: "count".to_string() }.to_string(),
+            "dimension `count` must have a finite upper bound",
+        );
         let type_error = TypeError::from(error.clone());
         assert_eq!(type_error.downcast_custom::<DimensionError>(), Some(&error));
     }

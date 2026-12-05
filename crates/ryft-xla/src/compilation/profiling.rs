@@ -1,5 +1,3 @@
-// TODO(eaplatanios): Review this module.
-
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -42,7 +40,7 @@ pub struct AdaptiveProfileGuidedOptions {
 
 impl AdaptiveProfileGuidedOptions {
     /// Creates a policy that collects `sample_count` successful profiles in at most `maximum_profile_attempts`
-    /// selected executions, with an aggregation percentile of 90 and a profile version of 0.
+    /// selected executions, with an aggregation percentile of `90` and a profile version of `0`.
     ///
     /// # Errors
     ///
@@ -53,11 +51,13 @@ impl AdaptiveProfileGuidedOptions {
                 reason: "adaptive profile `sample_count` must be greater than zero".to_string(),
             }));
         }
+
         if maximum_profile_attempts < sample_count {
             return Err(Error::Compilation(CompilationError::InvalidOptions {
                 reason: "adaptive `maximum_profile_attempts` must be at least `sample_count`".to_string(),
             }));
         }
+
         Ok(Self { sample_count, maximum_profile_attempts, aggregation_percentile: 90, profile_version: 0 })
     }
 
@@ -65,7 +65,7 @@ impl AdaptiveProfileGuidedOptions {
     ///
     /// # Errors
     ///
-    /// Returns an error when `percentile` is greater than 100.
+    /// Returns an error when `percentile` is greater than `100`.
     pub fn with_aggregation_percentile(mut self, percentile: u8) -> Result<Self, Error> {
         if percentile > 100 {
             return Err(Error::Compilation(CompilationError::InvalidOptions {
@@ -109,6 +109,7 @@ impl AdaptiveProfileGuidedOptions {
 }
 
 impl Default for AdaptiveProfileGuidedOptions {
+    #[inline]
     fn default() -> Self {
         Self::new(3, 5).unwrap()
     }
@@ -285,6 +286,74 @@ impl AdaptiveProfileGuidedStatistics {
         self.profile_persistence_failures
     }
 }
+
+/// Counters behind [`AdaptiveProfileGuidedStatistics`], updated with relaxed atomic operations so that dispatch never
+/// takes a lock to record activity.
+#[derive(Default)]
+struct AtomicAdaptiveProfileGuidedStatistics {
+    /// Counter of [`AdaptiveProfileGuidedStatistics::executions`].
+    executions: AtomicUsize,
+
+    /// Counter of [`AdaptiveProfileGuidedStatistics::baseline_executions`].
+    baseline_executions: AtomicUsize,
+
+    /// Counter of [`AdaptiveProfileGuidedStatistics::profiled_executions`].
+    profiled_executions: AtomicUsize,
+
+    /// Counter of [`AdaptiveProfileGuidedStatistics::optimized_executions`].
+    optimized_executions: AtomicUsize,
+
+    /// Counter of [`AdaptiveProfileGuidedStatistics::profile_failures`].
+    profile_failures: AtomicUsize,
+
+    /// Counter of [`AdaptiveProfileGuidedStatistics::recompilations`].
+    recompilations: AtomicUsize,
+
+    /// Counter of [`AdaptiveProfileGuidedStatistics::recompilation_failures`].
+    recompilation_failures: AtomicUsize,
+
+    /// Counter of [`AdaptiveProfileGuidedStatistics::executable_replacements`].
+    executable_replacements: AtomicUsize,
+
+    /// Counter of [`AdaptiveProfileGuidedStatistics::profile_restore_hits`].
+    profile_restore_hits: AtomicUsize,
+
+    /// Counter of [`AdaptiveProfileGuidedStatistics::profile_restore_misses`].
+    profile_restore_misses: AtomicUsize,
+
+    /// Counter of [`AdaptiveProfileGuidedStatistics::profile_restore_failures`].
+    profile_restore_failures: AtomicUsize,
+
+    /// Counter of [`AdaptiveProfileGuidedStatistics::profile_persistences`].
+    profile_persistences: AtomicUsize,
+
+    /// Counter of [`AdaptiveProfileGuidedStatistics::profile_persistence_failures`].
+    profile_persistence_failures: AtomicUsize,
+}
+
+impl AtomicAdaptiveProfileGuidedStatistics {
+    /// Returns a snapshot of all counters. Counters are read independently, so the snapshot need not be consistent
+    /// across counters that concurrent calls update.
+    fn snapshot(&self) -> AdaptiveProfileGuidedStatistics {
+        AdaptiveProfileGuidedStatistics {
+            executions: self.executions.load(Ordering::Relaxed),
+            baseline_executions: self.baseline_executions.load(Ordering::Relaxed),
+            profiled_executions: self.profiled_executions.load(Ordering::Relaxed),
+            optimized_executions: self.optimized_executions.load(Ordering::Relaxed),
+            profile_failures: self.profile_failures.load(Ordering::Relaxed),
+            recompilations: self.recompilations.load(Ordering::Relaxed),
+            recompilation_failures: self.recompilation_failures.load(Ordering::Relaxed),
+            executable_replacements: self.executable_replacements.load(Ordering::Relaxed),
+            profile_restore_hits: self.profile_restore_hits.load(Ordering::Relaxed),
+            profile_restore_misses: self.profile_restore_misses.load(Ordering::Relaxed),
+            profile_restore_failures: self.profile_restore_failures.load(Ordering::Relaxed),
+            profile_persistences: self.profile_persistences.load(Ordering::Relaxed),
+            profile_persistence_failures: self.profile_persistence_failures.load(Ordering::Relaxed),
+        }
+    }
+}
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Executable that performs one bounded adaptive profile-guided recompilation lifecycle at runtime.
 ///
@@ -652,72 +721,6 @@ where
         let cache = session.compilation_cache();
         let leader = session.artifact_exchange_leader(&self.inner.lowered_program);
         AdaptiveProfileExchange::new(cache.artifact_exchange(), cache.artifact_exchange_policy(), key, leader)
-    }
-}
-
-/// Counters behind [`AdaptiveProfileGuidedStatistics`], updated with relaxed atomic operations so that dispatch never
-/// takes a lock to record activity.
-#[derive(Default)]
-struct AtomicAdaptiveProfileGuidedStatistics {
-    /// Counter of [`AdaptiveProfileGuidedStatistics::executions`].
-    executions: AtomicUsize,
-
-    /// Counter of [`AdaptiveProfileGuidedStatistics::baseline_executions`].
-    baseline_executions: AtomicUsize,
-
-    /// Counter of [`AdaptiveProfileGuidedStatistics::profiled_executions`].
-    profiled_executions: AtomicUsize,
-
-    /// Counter of [`AdaptiveProfileGuidedStatistics::optimized_executions`].
-    optimized_executions: AtomicUsize,
-
-    /// Counter of [`AdaptiveProfileGuidedStatistics::profile_failures`].
-    profile_failures: AtomicUsize,
-
-    /// Counter of [`AdaptiveProfileGuidedStatistics::recompilations`].
-    recompilations: AtomicUsize,
-
-    /// Counter of [`AdaptiveProfileGuidedStatistics::recompilation_failures`].
-    recompilation_failures: AtomicUsize,
-
-    /// Counter of [`AdaptiveProfileGuidedStatistics::executable_replacements`].
-    executable_replacements: AtomicUsize,
-
-    /// Counter of [`AdaptiveProfileGuidedStatistics::profile_restore_hits`].
-    profile_restore_hits: AtomicUsize,
-
-    /// Counter of [`AdaptiveProfileGuidedStatistics::profile_restore_misses`].
-    profile_restore_misses: AtomicUsize,
-
-    /// Counter of [`AdaptiveProfileGuidedStatistics::profile_restore_failures`].
-    profile_restore_failures: AtomicUsize,
-
-    /// Counter of [`AdaptiveProfileGuidedStatistics::profile_persistences`].
-    profile_persistences: AtomicUsize,
-
-    /// Counter of [`AdaptiveProfileGuidedStatistics::profile_persistence_failures`].
-    profile_persistence_failures: AtomicUsize,
-}
-
-impl AtomicAdaptiveProfileGuidedStatistics {
-    /// Returns a snapshot of all counters. Counters are read independently, so the snapshot need not be consistent
-    /// across counters that concurrent calls update.
-    fn snapshot(&self) -> AdaptiveProfileGuidedStatistics {
-        AdaptiveProfileGuidedStatistics {
-            executions: self.executions.load(Ordering::Relaxed),
-            baseline_executions: self.baseline_executions.load(Ordering::Relaxed),
-            profiled_executions: self.profiled_executions.load(Ordering::Relaxed),
-            optimized_executions: self.optimized_executions.load(Ordering::Relaxed),
-            profile_failures: self.profile_failures.load(Ordering::Relaxed),
-            recompilations: self.recompilations.load(Ordering::Relaxed),
-            recompilation_failures: self.recompilation_failures.load(Ordering::Relaxed),
-            executable_replacements: self.executable_replacements.load(Ordering::Relaxed),
-            profile_restore_hits: self.profile_restore_hits.load(Ordering::Relaxed),
-            profile_restore_misses: self.profile_restore_misses.load(Ordering::Relaxed),
-            profile_restore_failures: self.profile_restore_failures.load(Ordering::Relaxed),
-            profile_persistences: self.profile_persistences.load(Ordering::Relaxed),
-            profile_persistence_failures: self.profile_persistence_failures.load(Ordering::Relaxed),
-        }
     }
 }
 
@@ -1431,10 +1434,7 @@ mod tests {
 
     #[test]
     fn test_adaptive_profile_exchange_share_between_two_cpu_processes() {
-        run_cpu_processes(
-            "compilation::profile_guided::tests::test_adaptive_profile_exchange_share_cpu_process_helper",
-            2,
-        );
+        run_cpu_processes("compilation::profiling::tests::test_adaptive_profile_exchange_share_cpu_process_helper", 2);
     }
 
     #[test]

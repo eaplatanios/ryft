@@ -2821,7 +2821,7 @@ mod tests {
             let (function, input) = compiled(capture, length)?;
             let lowered = function.staged().into_inner().lower(&session)?;
             let compiled = lowered.compile(&session)?;
-            let bytes = session.serialize_program(compiled.compiled_program()).unwrap().unwrap();
+            let bytes = session.serialize_program(compiled.program()).unwrap().unwrap();
             let restored = session.deserialize_program(lowered.lowered_program(), &bytes).unwrap().unwrap();
             let mut inputs = function.source_program().captures().to_vec();
             inputs.push(Value::Array(input));
@@ -2995,7 +2995,7 @@ mod tests {
             let persisted = compiled().and_then(|(function, _, (first, second))| {
                 let lowered = function.staged().into_inner().lower(&session)?;
                 let compiled = lowered.compile(&session)?;
-                let bytes = session.serialize_program(compiled.compiled_program()).unwrap().unwrap();
+                let bytes = session.serialize_program(compiled.program()).unwrap().unwrap();
                 let restored = session.deserialize_program(lowered.lowered_program(), &bytes).unwrap().unwrap();
                 let mut inputs = function.source_program().captures().to_vec();
                 inputs.extend([Value::Array(first), Value::Array(second)]);
@@ -7212,7 +7212,7 @@ mod tests {
         .into_inner();
         let foreign: CoreCompiledFunction<Session, Type, Type> =
             staged.lower(&producer).unwrap().compile(&producer).unwrap();
-        let artifact = producer.serialize_program(foreign.compiled_program()).unwrap().unwrap();
+        let artifact = producer.serialize_program(foreign.program()).unwrap().unwrap();
 
         let consumer = |policy| {
             let exchange: Arc<dyn CompilationArtifactExchange> =
@@ -7234,7 +7234,7 @@ mod tests {
             consumer(CompilationArtifactExchangePolicy::PreferSharing { timeout: Duration::from_secs(5) });
         let lowered = staged.lower(&fallback_consumer).unwrap();
         let compiled = lowered.compile(&fallback_consumer).unwrap();
-        let compiled_program = Arc::new(compiled.compiled_program().clone());
+        let compiled_program = Arc::new(compiled.program().clone());
         let reused = fallback_consumer
             .reuse_cached_program(lowered.lowered_program(), Arc::clone(&compiled_program))
             .unwrap();

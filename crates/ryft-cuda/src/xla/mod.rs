@@ -1367,7 +1367,7 @@ mod tests {
             Array::from_host_buffer(&producer, ArrayType::scalar(DataType::I32), None, None, 42i32.to_ne_bytes())
                 .unwrap();
         let outputs = compiled.executable().execute(&producer, vec![Value::Array(input.clone())]).unwrap();
-        let bytes = producer.serialize_program(compiled.compiled_program()).unwrap().unwrap();
+        let bytes = producer.serialize_program(compiled.program()).unwrap().unwrap();
         let restored_session = session();
         let restored = restored_session.deserialize_program(lowered.lowered_program(), &bytes).unwrap().unwrap();
         assert!(

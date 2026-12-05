@@ -797,14 +797,14 @@ impl ExportedFunction {
     /// the input sharding overrides of `staged` followed by its output sharding overrides as the input sharding
     /// overrides, when `staged` has both, and with the input sharding overrides of `staged` as the output sharding
     /// overrides. Its derivative has its own executable boundary and uses the default physical layout requests.
-    fn stage_vjp<In, Out>(
-        staged: &StagedFunction<In, Out>,
+    fn stage_vjp<Input, Output>(
+        staged: &StagedFunction<Input, Output>,
     ) -> Result<StagedFunction<Vec<ArrayType>, Vec<ArrayType>>, Error>
     where
-        In: Parameterized<ArrayType>,
-        In::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-        Out: Parameterized<ArrayType>,
-        Out::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+        Input: Parameterized<ArrayType>,
+        Input::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+        Output: Parameterized<ArrayType>,
+        Output::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
     {
         let program = staged.staged_program();
         let as_array_types = |types: &[Type]| {
@@ -1018,16 +1018,16 @@ impl Session {
     /// cannot be exported in this version, the errors of reading the hidden inputs back to the host (e.g., for an
     /// array that this process does not hold whole), and the errors of lowering the function and of serializing its
     /// module.
-    pub fn export_staged_function<In, Out>(
+    pub fn export_staged_function<Input, Output>(
         &self,
-        staged: &StagedFunction<In, Out>,
+        staged: &StagedFunction<Input, Output>,
         options: &ExportOptions,
     ) -> Result<ExportedFunction, Error>
     where
-        In: Parameterized<ArrayType>,
-        In::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-        Out: Parameterized<ArrayType>,
-        Out::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+        Input: Parameterized<ArrayType>,
+        Input::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+        Output: Parameterized<ArrayType>,
+        Output::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
     {
         let platforms = match options.platforms() {
             [] => vec![self.target()?.platform_name().to_string()],
@@ -1186,18 +1186,18 @@ impl Session {
     /// [`ExportError::MalformedArtifact`] when its module cannot be deserialized or does not match its contract, the
     /// errors of validating the devices of `mesh`, the errors of resolving its runtime requirements and compiling its
     /// module, and the errors of uploading its hidden inputs.
-    pub fn load_exported_function<In, Out>(
+    pub fn load_exported_function<Input, Output>(
         &self,
         exported: &ExportedFunction,
         mesh: &DeviceMesh,
-        input_structure: &In::ParameterStructure,
-        output_structure: Out::ParameterStructure,
-    ) -> Result<ExecutableFunction<In, Out>, Error>
+        input_structure: &Input::ParameterStructure,
+        output_structure: Output::ParameterStructure,
+    ) -> Result<ExecutableFunction<Input, Output>, Error>
     where
-        In: Parameterized<ArrayType>,
-        In::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-        Out: Parameterized<ArrayType>,
-        Out::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+        Input: Parameterized<ArrayType>,
+        Input::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+        Output: Parameterized<ArrayType>,
+        Output::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
     {
         exported.input_structure().validate_structure("input", input_structure)?;
         exported.output_structure().validate_structure("output", &output_structure)?;

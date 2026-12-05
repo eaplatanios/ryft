@@ -37,10 +37,11 @@
 //!
 //! # Errors and Extension Points
 //!
-//! [`AxisError`] distinguishes an out-of-range positional axis, a duplicate normalized position, and an unbound name.
-//! New context wrappers that introduce a named axis should resolve their local binding first and delegate every other
-//! name to the parent. Transparent wrappers should delegate all names unchanged. New named-axis operations should use
-//! [`NamedAxes`] for scope validation and leave per-value dimension handling to the transform that owns that metadata.
+//! [`AxisError`] distinguishes out-of-range and duplicate positional axes, empty and duplicate axis names, and unbound
+//! axis names. New context wrappers that introduce a named axis should resolve their local binding first and delegate
+//! every other name to the parent. Transparent wrappers should delegate all names unchanged. New named-axis operations
+//! should use [`NamedAxes`] for scope validation and leave per-value dimension handling to the transform that owns that
+//! metadata.
 
 use std::cell::RefCell;
 use std::fmt::Display;
@@ -70,6 +71,12 @@ pub enum AxisError {
 
     #[error("axes contain duplicate axis {axis}")]
     DuplicateAxis { axis: usize },
+
+    #[error("axes contain duplicate axis name `{name}`")]
+    DuplicateAxisName { name: String },
+
+    #[error("axis name cannot be empty")]
+    EmptyAxisName,
 
     #[error("axis name `{name}` is not bound by any enclosing transform")]
     UnboundAxisName { name: String },
@@ -832,6 +839,11 @@ mod tests {
 
     #[test]
     fn test_axis_error_renders_unbound_axis_name() {
+        assert_eq!(AxisError::EmptyAxisName.to_string(), "axis name cannot be empty");
+        assert_eq!(
+            AxisError::DuplicateAxisName { name: "batch".to_string() }.to_string(),
+            "axes contain duplicate axis name `batch`",
+        );
         let error = AxisError::UnboundAxisName { name: "batch".to_string() };
         assert_eq!(error.to_string(), "axis name `batch` is not bound by any enclosing transform");
         assert_eq!(format!("{error:?}"), "UnboundAxisName { name: \"batch\" }");

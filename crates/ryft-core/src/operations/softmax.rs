@@ -951,6 +951,10 @@ fn validate_normalization(
         AxisError::DuplicateAxis { axis } => {
             TypeError::invalid(format!("`{function}` axes contain duplicate axis {axis}"))
         }
+        AxisError::DuplicateAxisName { name } => {
+            TypeError::invalid(format!("`{function}` axes contain duplicate axis name `{name}`"))
+        }
+        AxisError::EmptyAxisName => TypeError::invalid(format!("`{function}` axis name cannot be empty")),
         AxisError::UnboundAxisName { name } => {
             TypeError::invalid(format!("`{function}` axis name `{name}` is not bound by any enclosing transform"))
         }
