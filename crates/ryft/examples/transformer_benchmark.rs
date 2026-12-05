@@ -951,8 +951,9 @@ mod benchmark {
                     let attention = dot_product_attention
                         .as_ref()
                         .map(|attention| move |inputs: AttentionInputs<ArrayCompilationTracer>| attention.call(inputs));
-                    let softmax =
-                        softmax_composite.as_ref().map(|softmax| move |scores: ArrayCompilationTracer| softmax.call(scores));
+                    let softmax = softmax_composite
+                        .as_ref()
+                        .map(|softmax| move |scores: ArrayCompilationTracer| softmax.call(scores));
                     let attention: Functions<'_, ArrayCompilationTracer> = Functions {
                         attention: attention.as_ref().map(|attention| attention as &dyn Fn(_) -> _),
                         softmax: softmax.as_ref().map(|softmax| softmax as &dyn Fn(_) -> _),

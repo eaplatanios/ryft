@@ -4129,8 +4129,12 @@ mod tests {
                 buffers,
             )
         };
-        let plain: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x: ArrayCompilationTracer| x, scalar_type.clone(), &session, CompilationOptions::new(mesh.clone()))?;
+        let plain: CompiledFunction<ArrayType, ArrayType> = compile(
+            |x: ArrayCompilationTracer| x,
+            scalar_type.clone(),
+            &session,
+            CompilationOptions::new(mesh.clone()),
+        )?;
         let overridden: CompiledFunction<ArrayType, ArrayType> = compile(
             |x: ArrayCompilationTracer| x,
             scalar_type.clone(),
@@ -4236,8 +4240,12 @@ mod tests {
                 let target = mesh("q", declared_axis_type)?;
                 let replicated = Sharding::replicated(target.logical_mesh().clone(), 1);
                 let declared = vector_type.clone().with_sharding(replicated)?;
-                let identity: CompiledFunction<ArrayType, ArrayType> =
-                    compile(|x: ArrayCompilationTracer| x, declared.clone(), &session, CompilationOptions::new(target))?;
+                let identity: CompiledFunction<ArrayType, ArrayType> = compile(
+                    |x: ArrayCompilationTracer| x,
+                    declared.clone(),
+                    &session,
+                    CompilationOptions::new(target),
+                )?;
                 let sources = [
                     ("q", declared_axis_type),
                     ("p", declared_axis_type),
@@ -4405,7 +4413,9 @@ mod tests {
         // A nontrivial split has separate calls for its known and residual outputs. The known call runs on the
         // function's named mesh even though the unknown input will only enter the residual call.
         let split = compile::<_, (ArrayType, ArrayType), (ArrayType, ArrayType)>(
-            |(left, right): (ArrayCompilationTracer, ArrayCompilationTracer)| (left.clone() + left, right.clone() + right),
+            |(left, right): (ArrayCompilationTracer, ArrayCompilationTracer)| {
+                (left.clone() + left, right.clone() + right)
+            },
             (scalar_type.clone(), scalar_type.clone()),
             &session,
             CompilationOptions::new(mesh.clone()),
@@ -4460,7 +4470,9 @@ mod tests {
         // input returns both on that device, committed, when the call is interpreted, as an execution of the callee
         // returns them, rather than filling the value on the default device of the session.
         let function: CompiledFunction<ArrayType, (ArrayType, ArrayType)> = compile(
-            |x: ArrayCompilationTracer| (x.place(&second_device, None).unwrap(), x.domain().fill(&vector_type, 17f32).unwrap()),
+            |x: ArrayCompilationTracer| {
+                (x.place(&second_device, None).unwrap(), x.domain().fill(&vector_type, 17f32).unwrap())
+            },
             vector_type.clone(),
             &session,
             CompilationOptions::new(second_mesh.clone()),
@@ -4484,7 +4496,9 @@ mod tests {
         let first_device = Device::from_pjrt(&client.addressable_devices()?[0])?;
         let first_mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![first_device])?;
         let memory: CompiledFunction<ArrayType, (ArrayType, ArrayType)> = compile(
-            |x: ArrayCompilationTracer| (x.place(&Memory::Device, None).unwrap(), x.domain().fill(&vector_type, 17f32).unwrap()),
+            |x: ArrayCompilationTracer| {
+                (x.place(&Memory::Device, None).unwrap(), x.domain().fill(&vector_type, 17f32).unwrap())
+            },
             vector_type.clone(),
             &session,
             CompilationOptions::new(first_mesh.clone()),
@@ -5700,16 +5714,17 @@ mod tests {
         let client = cpu_client(1);
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
-        let effects = |function: fn(ArrayCompilationTracer) -> Result<ArrayCompilationTracer, Error>| -> Result<Effects, Error> {
-            let staged = StagedFunction::<ArrayType, ArrayType>::stage(
-                |_, _, input| function(input),
-                Vec::new(),
-                ArrayType::scalar(DataType::F32),
-                CompilationOptions::new(mesh.clone()),
-            )?;
-            let exported = session.export_staged_function(&staged, &ExportOptions::new())?;
-            Ok(ExportedCallOperation::new(Arc::new(exported))?.effects().into_owned())
-        };
+        let effects =
+            |function: fn(ArrayCompilationTracer) -> Result<ArrayCompilationTracer, Error>| -> Result<Effects, Error> {
+                let staged = StagedFunction::<ArrayType, ArrayType>::stage(
+                    |_, _, input| function(input),
+                    Vec::new(),
+                    ArrayType::scalar(DataType::F32),
+                    CompilationOptions::new(mesh.clone()),
+                )?;
+                let exported = session.export_staged_function(&staged, &ExportOptions::new())?;
+                Ok(ExportedCallOperation::new(Arc::new(exported))?.effects().into_owned())
+            };
         assert_eq!(effects(|input| Ok(input.sin()?))?, Effects::explicit(EffectClasses::NONE));
         assert_eq!(
             effects(|input| Ok(input.print("input")?))?,

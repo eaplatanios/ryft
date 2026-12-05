@@ -4923,9 +4923,12 @@ mod tests {
         .unwrap();
         assert_eq!(traced.instructions().len(), 2);
 
-        // `ArrayCompilationTracer` (`DomainTracingContext<Session, Value>`) stages and compiles `kernel_call` end to end.
+        // `ArrayCompilationTracer` (`DomainTracingContext<Session, Value>`) stages and compiles `kernel_call` end to
+        // end.
         let compiled = compile::<_, ArrayType, ArrayType>(
-            |tracer: ArrayCompilationTracer| ArrayCompilationTracer::call_kernel(&add_one_definition, &[tracer]).unwrap().remove(0),
+            |tracer: ArrayCompilationTracer| {
+                ArrayCompilationTracer::call_kernel(&add_one_definition, &[tracer]).unwrap().remove(0)
+            },
             vector.clone(),
             &session,
             CompilationOptions::new(mesh),

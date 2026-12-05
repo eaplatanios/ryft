@@ -1899,8 +1899,8 @@ where
     Ok(P::To::<<V as ValueProjection<ArrayType>>::Projected>::from_parameters(structure, parameters)?)
 }
 
-/// Lifts one tree of `ArrayType` projections (e.g., public [`Array`]s or [`ArrayCompilationTracer`]s) back into the tree of the
-/// array IR values that they project.
+/// Lifts one tree of `ArrayType` projections (e.g., public [`Array`]s or [`ArrayCompilationTracer`]s) back into the
+/// tree of the array IR values that they project.
 fn lift_values<P, V>(
     values: P::To<<V as ValueProjection<ArrayType>>::Projected>,
 ) -> Result<ProgramParameterValues<P, V>, ProgramError>

@@ -3348,7 +3348,8 @@ mod tests {
         // Staged types record no placement over auto mesh axes, so overrides and runtime placements over them leave
         // the same staged input type.
         let staged_type = vector_type.with_sharding(sharded.without_auto_axes()).unwrap();
-        let lower = |function: fn(ArrayCompilationTracer, &Placement) -> ArrayCompilationTracer, options: CompilationOptions| {
+        let lower = |function: fn(ArrayCompilationTracer, &Placement) -> ArrayCompilationTracer,
+                     options: CompilationOptions| {
             let target = Placement::new(mesh.clone(), sharded.clone()).unwrap();
             stage::<_, ArrayType, ArrayType>(move |input| function(input, &target), staged_type.clone(), options)
                 .unwrap()
@@ -4394,7 +4395,9 @@ mod tests {
             let pending = replicated.clone().with_unreduced_axes(["x"]).unwrap().with_unreduced_kind(kind).unwrap();
             for function_mesh in [mesh.clone(), single_device_mesh.clone()] {
                 let compiled = crate::CompiledFunction::<ArrayType, ArrayType>::compile(
-                    |_, captures: Vec<ArrayCompilationTracer>, x: ArrayCompilationTracer| Ok(x.add(&captures[0]).unwrap()),
+                    |_, captures: Vec<ArrayCompilationTracer>, x: ArrayCompilationTracer| {
+                        Ok(x.add(&captures[0]).unwrap())
+                    },
                     vec![input(&pending)],
                     scalar_type.clone(),
                     &session,

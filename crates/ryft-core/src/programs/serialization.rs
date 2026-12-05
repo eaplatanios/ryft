@@ -1143,8 +1143,6 @@ impl<'de> Deserialize<'de> for BoundedString {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Encodes `program` into a [`SerializedProgram`] whose operation records are produced by `encode_operation`,
 /// preserving region sharing and arena order. The walk is shared by wire representations and semantic keys, which
 /// differ only in the operation record and in the encoder `E` that produces it, so `wire_encoder` returns the
@@ -1193,8 +1191,8 @@ where
             }
             depths.push(depth);
 
-            // Encode each atom as either a literal constant or a typed variable before encoding instructions so
-            // nominal identities appear in deterministic arena order.
+            // Encode each atom as either a literal constant or a typed variable before encoding instructions so nominal
+            // identities appear in deterministic arena order.
             let atoms = region
                 .atoms()
                 .iter()
@@ -1206,8 +1204,8 @@ where
                 })
                 .collect::<Result<Vec<_>, SerializationError>>()?;
 
-            // Encode each instruction along with its canonical reference transform paths, atom and region edges,
-            // and diagnostic provenance.
+            // Encode each instruction along with its canonical reference transform paths, atom and region edges, and
+            // diagnostic provenance.
             let instructions = region
                 .instructions()
                 .iter()
@@ -1216,8 +1214,8 @@ where
                     wire_encoder(encoder).reserve_records(instruction.outputs().len())?;
                     wire_encoder(encoder).reserve_records(instruction.regions().len())?;
 
-                    // Extract the reference transform path of every accessed reference input and charge it
-                    // against the record budget.
+                    // Extract the reference transform path of every accessed reference input and charge it against the
+                    // record budget.
                     let descriptors =
                         validated_reference_access_descriptors(instruction.operation(), instruction.inputs().len())?;
                     let mut reference_transforms = Vec::new();
@@ -1233,8 +1231,8 @@ where
                         });
                     }
 
-                    // Supply the resolved input types to the operation codec so that operations whose payload
-                    // repeats facts of their inputs can omit that metadata on the wire.
+                    // Supply the resolved input types to the operation codec so that operations whose payload repeats
+                    // facts of their inputs can omit that metadata on the wire.
                     let input_types = instruction
                         .inputs()
                         .iter()

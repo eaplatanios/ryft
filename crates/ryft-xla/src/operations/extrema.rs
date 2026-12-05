@@ -888,7 +888,9 @@ mod tests {
             // The closures that `compile` traces return their output values, so their failures can only panic.
             let types = (r#type.clone(), r#type.clone());
             let top_level: CompiledFunction<(ArrayType, ArrayType), ArrayType> = compile(
-                |(left, right): (ArrayCompilationTracer, ArrayCompilationTracer)| extremum(kind, &left, &right).unwrap(),
+                |(left, right): (ArrayCompilationTracer, ArrayCompilationTracer)| {
+                    extremum(kind, &left, &right).unwrap()
+                },
                 types.clone(),
                 &session,
                 CompilationOptions::new(mesh.clone()),

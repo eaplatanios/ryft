@@ -1047,19 +1047,19 @@ fn default_upload_device(session: &Session, addressable_devices: &[PjrtDevice<'s
     Ok(Device::from_pjrt(device)?)
 }
 
-/// Input leaf of [`Session::place`] that holds a host value, a runtime [`Array`], or a [`ArrayCompilationTracer`].
-/// A [`Parameterized`] tree has one leaf type, so use [`PlaceInput`] to mix these values in one call. When `V` is
+/// Input leaf of [`Session::place`] that holds a host value, a runtime [`Array`], or an [`ArrayCompilationTracer`]. A
+/// [`Parameterized`] tree has one leaf type, so use [`PlaceInput`] to mix these values in one call. When `V` is
 /// [`Array`], host arrays of the reference backend and scalars of every [`ArrayElement`](ryft_core::ArrayElement) type
 /// convert to [`Self::Host`] with [`From`]. Runtime arrays convert to [`Self::Runtime`] with [`From`] and are placed
-/// the same way as [`Self::Concrete`]. When `V` is [`ArrayCompilationTracer`], [`Self::Runtime`] holds a tracer that identifies
-/// the compilation trace. The trace receives host values as uploads on the default device and concrete arrays as
-/// runtime captures. The imported leaves receive the target, source, and aliasing options of their positions in the
-/// tree. Donation and process value comparison do not apply. A tree that spans different compilation traces, or has
-/// host or concrete leaves but no tracer to import them, returns a [`ryft_pjrt::Error::InvalidArgument`]. Place host
-/// or concrete leaves separately when batching or differentiating a function. A tree of tracers alone can use
-/// [`Session::place`] directly without [`PlaceInput`]. A tree whose leaves are all constructed as [`Self::Host`]
-/// or [`Self::Concrete`] names no `V`, so it is written `PlaceInput::<Array>::Host(value)`, or its leaves are
-/// converted with [`From`] instead.
+/// the same way as [`Self::Concrete`]. When `V` is [`ArrayCompilationTracer`], [`Self::Runtime`] holds a tracer that
+/// identifies the compilation trace. The trace receives host values as uploads on the default device and concrete
+/// arrays as runtime captures. The imported leaves receive the target, source, and aliasing options of their positions
+/// in the tree. Donation and process value comparison do not apply. A tree that spans different compilation traces, or
+/// has host or concrete leaves but no tracer to import them, returns a [`ryft_pjrt::Error::InvalidArgument`]. Place
+/// host or concrete leaves separately when batching or differentiating a function. A tree of tracers alone can use
+/// [`Session::place`] directly without [`PlaceInput`]. A tree whose leaves are all constructed as [`Self::Host`] or
+/// [`Self::Concrete`] names no `V`, so it is written `PlaceInput::<Array>::Host(value)`, or its leaves are converted
+/// with [`From`] instead.
 ///
 /// # Example
 ///
@@ -8997,7 +8997,9 @@ mod tests {
         // records a type without it, `exp` applies to that value, and the compiled function places its output as a
         // direct placement of the input array on the device does.
         let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
-            |input: ArrayCompilationTracer| session.place(input, PlacementOptions::to(devices[1])).unwrap().exp().unwrap(),
+            |input: ArrayCompilationTracer| {
+                session.place(input, PlacementOptions::to(devices[1])).unwrap().exp().unwrap()
+            },
             input_type.clone(),
             &session,
             CompilationOptions::new(mesh.clone()),
@@ -9507,7 +9509,9 @@ mod tests {
         // stays a device, which only transposition uses, and the placement without a target compiles and leaves the
         // value where it is.
         let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
-            |input: ArrayCompilationTracer| session.place(input, PlacementOptions::default().with_source(device)).unwrap(),
+            |input: ArrayCompilationTracer| {
+                session.place(input, PlacementOptions::default().with_source(device)).unwrap()
+            },
             input_type.clone(),
             &session,
             CompilationOptions::new(mesh.clone()),

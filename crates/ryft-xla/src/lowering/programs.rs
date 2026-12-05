@@ -8926,9 +8926,12 @@ mod tests {
                 let mut function: StagedFunction<ArrayType, ArrayType> =
                     stage(placing, scalar_type.clone(), options.clone()).unwrap();
                 for _ in 0..depth {
-                    function =
-                        stage(|x: ArrayCompilationTracer| function.call(x).unwrap(), scalar_type.clone(), options.clone())
-                            .unwrap();
+                    function = stage(
+                        |x: ArrayCompilationTracer| function.call(x).unwrap(),
+                        scalar_type.clone(),
+                        options.clone(),
+                    )
+                    .unwrap();
                 }
                 let program = function.source_program().program();
                 let requested =

@@ -752,8 +752,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         synchronized_samples.push(duration_nanoseconds(start));
     }
 
-    let dispatcher: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> =
-        jit(|(), input: ArrayCompilationTracer| Ok((input.clone() * input.clone() + input).sin()?), &session, mesh.clone());
+    let dispatcher: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> = jit(
+        |(), input: ArrayCompilationTracer| Ok((input.clone() * input.clone() + input).sin()?),
+        &session,
+        mesh.clone(),
+    );
     dispatcher.execute((), input.clone())?.block_until_ready()?;
     let cold_dispatch_statistics = dispatcher.statistics();
     let mut warm_dispatch_samples = Vec::with_capacity(arguments.iterations);

@@ -4363,9 +4363,13 @@ pub(crate) mod tests {
         };
         let (c0, c1) = (committed(devices[0]), committed(devices[1]));
         let host = || CoreArray::vector(vec![1f32, 2.]).unwrap();
-        let function: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x: ArrayCompilationTracer| x.clone() + x, r#type.clone(), &default, CompilationOptions::new(mesh.clone()))
-                .unwrap();
+        let function: CompiledFunction<ArrayType, ArrayType> = compile(
+            |x: ArrayCompilationTracer| x.clone() + x,
+            r#type.clone(),
+            &default,
+            CompilationOptions::new(mesh.clone()),
+        )
+        .unwrap();
         let outcomes = vec![
             // `jax.device_put(np.array(..))` and `jnp.array(..)`: `[2] False`.
             session_mesh_facts::<Error>(Ok(upload_f32_vector(&default, &[1.0, 2.0]))),
@@ -4532,9 +4536,13 @@ pub(crate) mod tests {
             let default = Session::builder().client(client).build().unwrap().with_default_device(own).unwrap();
             let mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![own]).unwrap();
             let upload = upload_f32_vector(&default, &[1.0, 2.0]);
-            let function: CompiledFunction<ArrayType, ArrayType> =
-                compile(|x: ArrayCompilationTracer| x.clone() + x, r#type.clone(), &default, CompilationOptions::new(mesh))
-                    .unwrap();
+            let function: CompiledFunction<ArrayType, ArrayType> = compile(
+                |x: ArrayCompilationTracer| x.clone() + x,
+                r#type.clone(),
+                &default,
+                CompilationOptions::new(mesh),
+            )
+            .unwrap();
             let called = function.call(upload.clone()).unwrap();
             let executed = function.executable().execute(&default, upload.clone()).unwrap();
             let added = upload.add(&upload).unwrap();
@@ -8634,8 +8642,11 @@ pub(crate) mod tests {
         measure("eager add (end to end)", &mut || {
             input.add(&input).unwrap();
         });
-        let function: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> =
-            jit(|_, value: ArrayCompilationTracer| Ok(value.add(&value)?), &session, CompilationOptions::new(mesh.clone()));
+        let function: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> = jit(
+            |_, value: ArrayCompilationTracer| Ok(value.add(&value)?),
+            &session,
+            CompilationOptions::new(mesh.clone()),
+        );
         measure("JIT add (warm dispatch)", &mut || {
             function.execute((), input.clone()).unwrap();
         });
@@ -9151,8 +9162,11 @@ pub(crate) mod tests {
             let input = f32_vector(&session, &mesh, &[1.0, -2.0, 3.0]);
             assert_eq!(read_addressable_f32s(&input.neg().unwrap()), vec![expected.clone()]);
 
-            let function: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> =
-                jit(|_, value: ArrayCompilationTracer| Ok(value.neg()?), &session, CompilationOptions::new(mesh.clone()));
+            let function: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> = jit(
+                |_, value: ArrayCompilationTracer| Ok(value.neg()?),
+                &session,
+                CompilationOptions::new(mesh.clone()),
+            );
             assert_eq!(read_addressable_f32s(&function.execute((), input).unwrap()), vec![expected]);
         }
     }
