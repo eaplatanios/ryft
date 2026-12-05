@@ -247,6 +247,74 @@ impl<C: CompilationDomain> StagedProgram<C> {
         let program = Arc::new(self.source_program.to_program_with_lifted_captures()?);
         Ok(self.lifted_program.get_or_init(|| program).clone())
     }
+
+    /// Calls this program in `context` with its flat public `inputs` and returns its flat outputs. The call imports
+    /// captures through [`ImportingContext`] and passes them ahead of `inputs`. An explicit context supports empty
+    /// `inputs`, including nullary and capture-only calls. The [`CompilationDomain::call_operation`] hook records
+    /// boundary information from this program and its options on the operation bound in `context`.
+    ///
+    /// # Errors
+    /// Returns an error if importing a capture, preparing the callee, or binding the call fails. A reference that
+    /// the callee allocates cannot escape as a call output.
+    pub fn call_in_context<V, CallerContext, Path>(
+        &self,
+        context: &CallerContext,
+        inputs: Vec<V>,
+    ) -> Result<Vec<V>, ProgramError>
+    where
+        C::Operation: From<CallOperation<C::Type>>,
+        V: Value<Type = C::Type>,
+        CallerContext: Context<Type = C::Type, Value = V, Constant = C::Constant, Operation = C::Operation>
+            + ImportingContext<C, Path>,
+    {
+        let mut flat_inputs = self
+            .source_program()
+            .captures()
+            .iter()
+            .cloned()
+            .map(|capture| context.import(capture))
+            .collect::<Result<Vec<_>, _>>()?;
+        let capture_count = flat_inputs.len();
+        flat_inputs.extend(inputs);
+        let callee = self.lifted_program()?;
+
+        // Reference discharge needs an allocation in the caller to receive each reference output. A callee can
+        // forward a reference received as an input or capture. Returning a reference it allocates itself is an error.
+        if self.output_types().iter().any(Type::is_reference) {
+            let analysis = callee.reference_analysis(capture_count)?;
+            for (index, root) in analysis.output_roots().iter().enumerate() {
+                if let Some(root) = root
+                    && analysis.external_source(*root).is_none()
+                {
+                    return Err(ProgramError::UnsupportedOperation {
+                        message: format!(
+                            "output {index} of the called function is a reference that the function allocates itself, \
+                             which a nested call cannot return; allocate the reference in the caller and pass it to \
+                             the function instead",
+                        ),
+                    });
+                }
+            }
+        }
+
+        // The backend derives the call of this program once (refer to `CompilationDomain::call_operation`), and each
+        // call instantiates the result identities of its own call site, which a callee without identities lacks.
+        let operation = self
+            .call_operation
+            .get_or_init(|| {
+                let operation = CallOperation::new(capture_count);
+                C::call_operation(operation, &callee, self.options(), self.dispatched)
+            })
+            .clone();
+
+        let operation = if callee.entry_region_ref().type_identity_signature().identities().is_empty() {
+            operation
+        } else {
+            operation.with_callee_type_signature(&callee.input_types(), &callee.output_types())?
+        };
+
+        context.bind(C::Operation::from(operation), AttachedRegions::Callees(&[callee]), flat_inputs.as_slice())
+    }
 }
 
 /// Staged, unlowered form of one compiled function. A staged function is the first callable package in the lifecycle.
@@ -465,85 +533,8 @@ where
         Output: Parameterized<C::Type, Family: ParameterizedFamily<V>>,
         Output::To<V>: Parameterized<V, Family = Output::Family, ParameterStructure = Output::ParameterStructure>,
     {
-        let outputs = self.call_flat_in_context(context, inputs.into_parameters().collect())?;
+        let outputs = self.staged_program().call_in_context(context, inputs.into_parameters().collect())?;
         Output::To::<V>::from_parameters(self.state.output_structure.clone(), outputs).map_err(Into::into)
-    }
-
-    /// Calls this function in the provided `context` with flat `inputs` and returns its flat outputs, binding one
-    /// staged-call operation exactly as [`Self::call_in_context`] does. Use it when the caller holds the flat leaves
-    /// of the input structure rather than the structured inputs. Explicit context selection supports empty `inputs`,
-    /// including nullary and capture-only calls. Every call of a staged function is bound here, and the operation that
-    /// it binds is the one that [`CompilationDomain::call_operation`] returns for this function, so that the call
-    /// records the facts about the boundary of this function that only its options or its whole program hold.
-    pub fn call_flat_in_context<V, CallerContext, Path>(
-        &self,
-        context: &CallerContext,
-        inputs: Vec<V>,
-    ) -> Result<Vec<V>, ProgramError>
-    where
-        C::Operation: From<CallOperation<C::Type>>,
-        V: Value<Type = C::Type>,
-        CallerContext: Context<Type = C::Type, Value = V, Constant = C::Constant, Operation = C::Operation>
-            + ImportingContext<C, Path>,
-    {
-        let mut flat_inputs = self
-            .state
-            .program
-            .source_program()
-            .captures()
-            .iter()
-            .cloned()
-            .map(|capture| context.import(capture))
-            .collect::<Result<Vec<_>, _>>()?;
-        let capture_count = flat_inputs.len();
-        flat_inputs.extend(inputs);
-        let callee = self.callee_program()?;
-
-        // The backend derives the call of this function once (refer to `CompilationDomain::call_operation`), and each
-        // call instantiates the result identities of its own call site, which a callee without identities lacks.
-        let operation = self
-            .state
-            .program
-            .call_operation
-            .get_or_init(|| {
-                let operation = CallOperation::new(capture_count);
-                C::call_operation(operation, &callee, self.options(), self.state.program.dispatched)
-            })
-            .clone();
-
-        let operation = if callee.entry_region_ref().type_identity_signature().identities().is_empty() {
-            operation
-        } else {
-            operation.with_callee_type_signature(&callee.input_types(), &callee.output_types())?
-        };
-
-        context.bind(C::Operation::from(operation), AttachedRegions::Callees(&[callee]), flat_inputs.as_slice())
-    }
-
-    /// Returns the lifted program of this function (i.e., [`Self::lifted_program`]) for embedding as the callee of a
-    /// nested call. Reference discharge cannot publish a reference that a callee allocates itself, because the caller
-    /// has no allocation that could receive it, so this function rejects such outputs here with a diagnostic that
-    /// names the offending output. Outputs that forward a reference received as an input or capture remain allowed.
-    fn callee_program(&self) -> Result<Arc<FlatProgram<C>>, ProgramError> {
-        let callee = self.lifted_program()?;
-        if self.output_types().iter().any(Type::is_reference) {
-            let capture_count = self.source_program().captures().len();
-            let analysis = callee.reference_analysis(capture_count)?;
-            for (index, root) in analysis.output_roots().iter().enumerate() {
-                if let Some(root) = root
-                    && analysis.external_source(*root).is_none()
-                {
-                    return Err(ProgramError::UnsupportedOperation {
-                        message: format!(
-                            "output {index} of the called function is a reference that the function allocates itself, \
-                             which a nested call cannot return; allocate the reference in the caller and pass it to \
-                             the function instead",
-                        ),
-                    });
-                }
-            }
-        }
-        Ok(callee)
     }
 
     /// Returns this function marked as a staged specialization of a [`CompiledFunctionDispatcher`], which its calls
@@ -2870,6 +2861,80 @@ mod tests {
     }
 
     #[test]
+    fn test_staged_program_call_in_context() {
+        // The captures of the callee enter the caller through its context, so the caller captures them and passes them
+        // to the call ahead of the flat inputs.
+        let callee = StagedProgram::<TestCallDomain>::stage(
+            |_, captures, _| Ok(captures),
+            vec![Array::scalar(7.0).unwrap()],
+            vec![ArrayType::scalar(DataType::F64)],
+            (),
+        )
+        .unwrap();
+        let caller = StagedProgram::<TestCallDomain>::stage(
+            |_, _, inputs| {
+                let context = inputs[0].context().clone();
+                callee.call_in_context(&context, inputs)
+            },
+            Vec::new(),
+            vec![ArrayType::scalar(DataType::F64)],
+            (),
+        )
+        .unwrap();
+        assert_eq!(caller.source_program().captures(), &[Array::scalar(7.0).unwrap()]);
+        assert_eq!(
+            caller.source_program().program().to_string(),
+            indoc! {"
+                lambda %0:f64[] .
+                let %1:f64[] = const capture#0:f64[]
+                    %2:f64[] = call [capture_count=1] %1 %0 [
+                        callee={
+                            lambda %0:f64[], %1:f64[] .
+                            in (%0)
+                        },
+                    ]
+                in (%2)"},
+        );
+    }
+
+    #[test]
+    fn test_staged_program_call_in_context_records_options() {
+        // The flat call binds the operation that `CompilationDomain::call_operation` returns for the options of the
+        // callee, and that operation receives the captures of the callee ahead of the flat inputs.
+        let callee = StagedProgram::<TestMarkedCallDomain>::stage(
+            |_, captures, _| Ok(captures),
+            vec![Array::scalar(7.0).unwrap()],
+            vec![ArrayType::scalar(DataType::F64)],
+            CarriedOptions { marker: 3 },
+        )
+        .unwrap();
+        let caller = StagedProgram::<TestMarkedCallDomain>::stage(
+            |_, _, inputs| {
+                let context = inputs[0].context().clone();
+                callee.call_in_context(&context, inputs)
+            },
+            Vec::new(),
+            vec![ArrayType::scalar(DataType::F64)],
+            CarriedOptions { marker: 5 },
+        )
+        .unwrap();
+        assert_eq!(caller.source_program().captures(), &[Array::scalar(7.0).unwrap()]);
+        assert_eq!(
+            caller.source_program().program().to_string(),
+            indoc! {"
+                lambda %0:f64[] .
+                let %1:f64[] = const capture#0:f64[]
+                    %2:f64[] = call [capture_count=1, devices=[3]] %1 %0 [
+                        callee={
+                            lambda %0:f64[], %1:f64[] .
+                            in (%0)
+                        },
+                    ]
+                in (%2)"},
+        );
+    }
+
+    #[test]
     fn test_staged_function_stage() {
         let domain = TestDomain::new();
         let input_types = (vec![Vec::new(), Vec::new()], ArrayType::scalar(DataType::F64));
@@ -3003,80 +3068,6 @@ mod tests {
             CarriedOptions { marker: 5 },
         )
         .unwrap();
-        assert_eq!(
-            caller.source_program().program().to_string(),
-            indoc! {"
-                lambda %0:f64[] .
-                let %1:f64[] = const capture#0:f64[]
-                    %2:f64[] = call [capture_count=1, devices=[3]] %1 %0 [
-                        callee={
-                            lambda %0:f64[], %1:f64[] .
-                            in (%0)
-                        },
-                    ]
-                in (%2)"},
-        );
-    }
-
-    #[test]
-    fn test_staged_function_call_flat_in_context() {
-        // The captures of the callee enter the caller through its context, so the caller captures them and passes them
-        // to the call ahead of the flat inputs.
-        let callee: StagedFunction<TestCallDomain, ArrayType, ArrayType> = StagedFunction::stage(
-            |_, mut captures: Vec<CompilationTracer<TestCallDomain>>, _input| Ok(captures.remove(0)),
-            vec![Array::scalar(7.0).unwrap()],
-            ArrayType::scalar(DataType::F64),
-            (),
-        )
-        .unwrap();
-        let caller = StagedProgram::<TestCallDomain>::stage(
-            |_, _, inputs| {
-                let context = inputs[0].context().clone();
-                callee.call_flat_in_context(&context, inputs)
-            },
-            Vec::new(),
-            vec![ArrayType::scalar(DataType::F64)],
-            (),
-        )
-        .unwrap();
-        assert_eq!(caller.source_program().captures(), &[Array::scalar(7.0).unwrap()]);
-        assert_eq!(
-            caller.source_program().program().to_string(),
-            indoc! {"
-                lambda %0:f64[] .
-                let %1:f64[] = const capture#0:f64[]
-                    %2:f64[] = call [capture_count=1] %1 %0 [
-                        callee={
-                            lambda %0:f64[], %1:f64[] .
-                            in (%0)
-                        },
-                    ]
-                in (%2)"},
-        );
-    }
-
-    #[test]
-    fn test_staged_function_call_flat_in_context_records_options() {
-        // The flat call binds the operation that `CompilationDomain::call_operation` returns for the options of the
-        // callee, and that operation receives the captures of the callee ahead of the flat inputs.
-        let callee: StagedFunction<TestMarkedCallDomain, ArrayType, ArrayType> = StagedFunction::stage(
-            |_, mut captures: Vec<CompilationTracer<TestMarkedCallDomain>>, _input| Ok(captures.remove(0)),
-            vec![Array::scalar(7.0).unwrap()],
-            ArrayType::scalar(DataType::F64),
-            CarriedOptions { marker: 3 },
-        )
-        .unwrap();
-        let caller = StagedProgram::<TestMarkedCallDomain>::stage(
-            |_, _, inputs| {
-                let context = inputs[0].context().clone();
-                callee.call_flat_in_context(&context, inputs)
-            },
-            Vec::new(),
-            vec![ArrayType::scalar(DataType::F64)],
-            CarriedOptions { marker: 5 },
-        )
-        .unwrap();
-        assert_eq!(caller.source_program().captures(), &[Array::scalar(7.0).unwrap()]);
         assert_eq!(
             caller.source_program().program().to_string(),
             indoc! {"

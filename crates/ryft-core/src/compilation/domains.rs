@@ -202,12 +202,10 @@ pub trait CompilationDomain: Domain<Constant: CaptureConstant> + Clone {
     /// a backend whose specializations depend on such values can make the calls of a dispatcher agree with its
     /// executions.
     ///
-    /// Core calls this function once for each staged function, the first time that
-    /// [`StagedFunction::call_flat_in_context`] (which every staged call goes through) turns that function into a
-    /// call, and reuses the returned operation for every later call, after it instantiates the result identities of
-    /// each call (refer to [`CallOperation::with_callee_type_signature`]). Work that this function does therefore costs
-    /// nothing per call. The default returns `operation` unchanged, which suits backends whose callee programs show
-    /// their whole boundary.
+    /// Core calls this function the first time [`StagedProgram::call_in_context`] binds a call of the program.
+    /// Later calls reuse the returned operation, instantiating result identities for each call site (i.e., using
+    /// [`CallOperation::with_callee_type_signature`]). The default returns `operation` unchanged, which suits
+    /// backends whose callee programs show their whole boundary.
     ///
     /// The returned operation must be a call of the same callee with the same capture prefix, inputs, outputs, and
     /// types as `operation`, because core binds it with the callee program and the inputs of the staged function. Like

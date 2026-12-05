@@ -622,21 +622,6 @@ where
         let inputs = lift::<Input, C::Value>(inputs)?;
         project::<Output, C::Value>(self.function.call_in_context(context, inputs)?)
     }
-
-    /// Calls this function with the flat leaves of its inputs in `context` and returns the flat leaves of its outputs,
-    /// binding one `call` operation, which the export of the derivatives of staged functions uses (refer to
-    /// [`export`](crate::export)).
-    #[inline]
-    pub(crate) fn call_flat_in_context<C, Path>(
-        &self,
-        context: &C,
-        inputs: Vec<C::Value>,
-    ) -> Result<Vec<C::Value>, ProgramError>
-    where
-        C: Context<Type = Type, Constant = Constant, Operation = Operation> + ImportingContext<Session, Path>,
-    {
-        self.function.call_flat_in_context(context, inputs)
-    }
 }
 
 impl<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>> Clone for StagedFunction<Input, Output>
@@ -689,7 +674,15 @@ where
         self.function.compiled_program().invocation().mesh()
     }
 
-    /// Returns the flat output [`ArrayType`]s in executor order.
+    /// Returns the effective types of the flat public inputs, in argument order. Delegates to
+    /// [`CompiledProgram::input_types`].
+    #[inline]
+    pub fn input_types(&self) -> &[ArrayType] {
+        self.function.compiled_program().input_types()
+    }
+
+    /// Returns the effective types of the flat public outputs, in result order. Delegates to
+    /// [`CompiledProgram::output_types`].
     #[inline]
     pub fn output_types(&self) -> &[ArrayType] {
         self.function.compiled_program().output_types()
@@ -838,10 +831,9 @@ where
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 impl Session {
     /// Lowers and compiles a staged XLA function using the options that it retained when it was staged.
+    #[inline]
     pub fn compile_staged_function<Input, Output>(
         &self,
         staged: StagedFunction<Input, Output>,
@@ -857,7 +849,7 @@ impl Session {
     }
 
     /// Replaces an executable program while preserving and validating its ownership and complete invocation contract.
-    pub(crate) fn replace_executable_program<Input, Output>(
+    pub(super) fn replace_executable_program<Input, Output>(
         &self,
         executable: &ExecutableFunction<Input, Output>,
         program: Arc<CompiledProgram>,
@@ -869,9 +861,11 @@ impl Session {
         Output::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
     {
         let current = executable.function.compiled_program();
+
         self.validate_program_owner(current)?;
         self.validate_program_owner(&program)?;
         current.invocation().validate_replacement(program.invocation())?;
+
         if current
             .output_types()
             .iter()
@@ -883,14 +877,17 @@ impl Session {
             }
             .into());
         }
+
         Ok(ExecutableFunction { function: executable.function.with_compiled_program(program) })
     }
 
+    // TODO(eaplatanios): Should this function be moved to `profiling.rs` and potentially renamed?
     /// Wraps a compiled function in an adaptive profile-guided dispatcher.
     ///
     /// The returned handle retains only runtime state. It samples a bounded number of baseline executions, recompiles
     /// the already lowered StableHLO through this session's ordinary compilation cache with the aggregated XLA profile,
     /// and then atomically directs subsequent calls to the compatible optimized executable.
+    #[inline]
     pub fn adaptive_profile_guided_recompilation<Input, Output>(
         &self,
         function: &CompiledFunction<Input, Output>,
@@ -911,6 +908,8 @@ impl Session {
         )
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Compiled XLA function for one explicit abstract signature. Returned by [`compile`], [`Self::compile`], and
 /// [`Session::compile_staged_function`].
@@ -1158,9 +1157,9 @@ where
 }
 
 // Reverse mode differentiation packaged as a function. Mirrors `jax.grad(jax.jit(f))`. The original closure is never
-// traced again. The derived trace calls the retained staged function through `call_flat_in_context`, which binds a
-// `call` boundary that carries the sharding overrides of the function (refer to `Session::call_operation`) and that
-// reverse mode differentiation rewrites through its ordinary JVP and transpose rules.
+// traced again. The derived trace calls the retained staged program, which binds a `call` boundary that carries
+// the sharding overrides of the function (refer to `Session::call_operation`). Reverse mode differentiation rewrites
+// the boundary through the ordinary JVP and transpose rules for `call`.
 impl<Input: Parameterized<ArrayType, To<ArrayType> = Input>> CompiledFunction<Input, ArrayType>
 where
     Input::Family: ParameterizedFamily<ArrayType, To = Input>
@@ -1240,7 +1239,7 @@ where
                             .ok_or(ProgramError::InvalidInputCount { expected: 1, actual: 0 })?
                             .context()
                             .clone();
-                        let mut outputs = staged.call_flat_in_context(&context, inputs)?;
+                        let mut outputs = staged.staged_program().call_in_context(&context, inputs)?;
                         if outputs.len() != 1 {
                             return Err(ProgramError::InvalidOutputCount { expected: 1, actual: outputs.len() });
                         }
@@ -1272,9 +1271,9 @@ where
 }
 
 // Forward mode differentiation packaged as a function. Mirrors `jax.jvp(jax.jit(f))`. The derived trace calls the
-// retained staged function through `call_flat_in_context`, which binds a `call` boundary that carries the sharding
-// overrides of the function (refer to `Session::call_operation`) and that forward mode differentiation rewrites through
-// its ordinary JVP rule.
+// retained staged program, which binds a `call` boundary that carries the sharding overrides of the function (refer
+// to `Session::call_operation`). Forward mode differentiation rewrites the boundary through the ordinary JVP rule
+// for `call`.
 impl<Input: Clone + Parameterized<ArrayType, To<ArrayType> = Input>, Output: Parameterized<ArrayType>>
     CompiledFunction<Input, Output>
 where
@@ -1363,7 +1362,7 @@ where
                             .ok_or(ProgramError::InvalidInputCount { expected: 1, actual: 0 })?
                             .context()
                             .clone();
-                        staged.call_flat_in_context(&context, inputs)
+                        staged.staged_program().call_in_context(&context, inputs)
                     },
                     primals,
                     tangents,
@@ -3424,7 +3423,7 @@ mod tests {
                 ));
                 let context = input.context();
                 let typed = inner.call_in_context(context, ())?;
-                let mut flat = inner.call_flat_in_context(context, Vec::new())?;
+                let mut flat = inner.staged_program().call_in_context(context, Vec::new())?;
                 Ok((typed, flat.remove(0)))
             },
             Vec::new(),
@@ -3452,6 +3451,25 @@ mod tests {
         let compiled: CompiledFunction<ArrayType, ArrayType> =
             compile(|input| input.sin().unwrap(), input_type, &session, CompilationOptions::new(mesh.clone())).unwrap();
         assert_eq!(compiled.executable().mesh(), &mesh);
+    }
+
+    #[test]
+    fn test_executable_function_input_types() {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let input_type = replicated_scalar_type(&mesh, DataType::F32);
+        let unused_type = replicated_scalar_type(&mesh, DataType::I32);
+        let executable: ExecutableFunction<(ArrayType, ArrayType), ArrayType> = compile(
+            |(input, _)| input,
+            (input_type.clone(), unused_type.clone()),
+            &session,
+            CompilationOptions::new(mesh),
+        )
+        .unwrap()
+        .into_executable();
+
+        assert_eq!(executable.input_types(), &[input_type, unused_type]);
     }
 
     #[test]

@@ -357,6 +357,12 @@ impl CompiledProgram {
         &self.invocation_metadata
     }
 
+    /// Returns the effective types of the flattened public inputs, including unread and bufferless inputs.
+    #[inline]
+    pub fn input_types(&self) -> &[ArrayType] {
+        &self.invocation_metadata.logical_input_types()[self.invocation_metadata.capture_count()..]
+    }
+
     /// Returns the types of the flattened public outputs, including erased zero-space leaves. Each output that
     /// requested an automatic layout and has an executable buffer records the layout selected for that buffer.
     #[inline]
@@ -1187,7 +1193,7 @@ mod tests {
     use crate::lowering::programs::MlirProgramBoundaryMapping;
     use crate::sessions::tests::{domain_mesh, two_device_mesh};
     use crate::tests::{cpu_client, device_mesh_2x2, execution_client};
-    use crate::{CompilationOptions, Error, Session};
+    use crate::{Array, CompilationOptions, Error, Session, StagedFunction};
 
     use super::*;
 
@@ -1346,6 +1352,29 @@ mod tests {
                     .to_string(),
             })),
         );
+    }
+
+    #[test]
+    fn test_compiled_program_input_types() {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let input_type = ArrayType::scalar(DataType::F32);
+        let zero_type = ArrayType::scalar(DataType::Zero);
+        let unread_type = ArrayType::scalar(DataType::I32);
+        let capture =
+            Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), None, 7f32.to_ne_bytes()).unwrap();
+        let staged = StagedFunction::<_, (ArrayType, ArrayType)>::stage(
+            |_, captures, (input, zero, _)| Ok((input + captures[0].clone(), zero)),
+            vec![capture],
+            (input_type.clone(), zero_type.clone(), unread_type.clone()),
+            CompilationOptions::new(mesh),
+        )
+        .unwrap();
+        let compiled = staged.into_inner().lower(&session).unwrap().compile(&session).unwrap();
+
+        assert_eq!(compiled.program().invocation().capture_count(), 1);
+        assert_eq!(compiled.program().input_types(), &[input_type, zero_type, unread_type]);
     }
 
     #[test]

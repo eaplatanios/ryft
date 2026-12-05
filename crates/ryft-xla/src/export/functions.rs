@@ -834,7 +834,6 @@ impl ExportedFunction {
             None => vjp_options,
         };
 
-        let staged = staged.clone();
         StagedFunction::stage(
             move |_, _, inputs: Vec<ArrayCompilationTracer>| {
                 let mut primals = inputs.into_iter().map(ProjectedValue::into_value).collect::<Vec<_>>();
@@ -853,7 +852,7 @@ impl ExportedFunction {
                             .ok_or(ProgramError::InvalidInputCount { expected: 1, actual: 0 })?
                             .context()
                             .clone();
-                        staged.call_flat_in_context(&context, inputs)
+                        program.call_in_context(&context, inputs)
                     },
                     primals,
                     (),
