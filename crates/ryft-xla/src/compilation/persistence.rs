@@ -3,7 +3,7 @@ use std::time::Duration;
 use prost::Message;
 use serde::{Deserialize, Serialize};
 
-use ryft_core::programs::serialization::{SerializationDecoder, SerializationEncoder, SerializationError};
+use ryft_core::programs::serialization::{SerializationDecoder, SerializationEncoder};
 use ryft_core::{
     ArrayType, Device, DeviceMesh, ExternalReferenceBinding, LogicalMesh, ReferenceSource, SemanticKeyEncoder,
     SerializedArrayType, SerializedDimensionVariable, Sharding,
@@ -30,8 +30,6 @@ const PERSISTENT_EXECUTABLE_MAGIC: &[u8; 8] = b"RYFTXL01";
 /// Metadata schema version emitted by executable serialization.
 const PERSISTENT_EXECUTABLE_SCHEMA_VERSION: u32 = 1;
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Program input and output types with a shared table of dimension variables. Decoding recreates each variable once
 /// and preserves its diagnostic name.
 #[derive(Serialize, Deserialize)]
@@ -47,10 +45,10 @@ pub(crate) struct PersistentArraySignature {
 }
 
 impl PersistentArraySignature {
-    /// Encodes logical input and output types with shared dynamic dimension variables numbered by first occurrence.
-    /// A `canonical` signature is the stable representation that compilation keys use. It omits the names of the
-    /// variables, which only serve diagnostics, and it is not subject to the limits of transport documents, so
-    /// encoding it does not fail.
+    /// Encodes logical input and output types with shared dynamic dimension variables numbered by first occurrence. A
+    /// `canonical` signature is the stable representation that compilation keys use. It omits the names of the
+    /// variables, which only serve diagnostics, and it is not subject to the limits of a portable encoder, so encoding
+    /// it does not fail.
     pub(crate) fn encode(
         logical_input_types: &[ArrayType],
         logical_output_types: &[ArrayType],
@@ -59,6 +57,7 @@ impl PersistentArraySignature {
         let mut key_encoder = SemanticKeyEncoder::new();
         let mut transport_encoder = SerializationEncoder::new();
         let encoder = if canonical { key_encoder.encoder() } else { &mut transport_encoder };
+
         let mut encode_types = |types: &[ArrayType]| {
             types.iter().map(|r#type| r#type.encode(encoder)).collect::<Result<Vec<_>, _>>().map_err(|error| {
                 Error::Compilation(CompilationError::EncodingFailed {
@@ -66,6 +65,7 @@ impl PersistentArraySignature {
                 })
             })
         };
+
         let logical_input_types = encode_types(logical_input_types)?;
         let logical_output_types = encode_types(logical_output_types)?;
         let variables = if canonical { key_encoder.into_variables() } else { transport_encoder.into_variables() };
@@ -74,17 +74,20 @@ impl PersistentArraySignature {
 
     /// Decodes input and output types while recreating each shared dynamic dimension variable exactly once.
     pub(crate) fn decode(self) -> Result<(Vec<ArrayType>, Vec<ArrayType>), Error> {
-        let invalid = |error: SerializationError| {
+        let decoder = SerializationDecoder::from_variables(self.variables).map_err(|error| {
             Error::Compilation(CompilationError::InvalidPersistentExecutable { reason: error.to_string() })
-        };
-        let decoder = SerializationDecoder::from_variables(self.variables).map_err(invalid)?;
+        })?;
+
         let decode_types = |types: Vec<SerializedArrayType>| {
             types
                 .into_iter()
                 .map(|r#type| ArrayType::decode(r#type, &decoder))
                 .collect::<Result<Vec<_>, _>>()
-                .map_err(invalid)
+                .map_err(|error| {
+                    Error::Compilation(CompilationError::InvalidPersistentExecutable { reason: error.to_string() })
+                })
         };
+
         Ok((decode_types(self.logical_input_types)?, decode_types(self.logical_output_types)?))
     }
 }
@@ -105,8 +108,7 @@ impl PersistentDeviceMesh {
     /// first occurrence. The positional encoding keeps the logical mesh, the device count, and which positions share a
     /// process (e.g., one process with eight devices and two processes with four devices each differ), but not which
     /// devices and processes those are. Persistent compilation keys use it on the platforms whose executables do not
-    /// depend on which devices of the same kinds they run on (refer to
-    /// [`TargetIdentity::identifies_devices_by_position`]), and the loading of persisted executables compares meshes
+    /// depend on which devices of the same kinds they run on, and the loading of persisted executables compares meshes
     /// through it.
     fn new(mesh: &DeviceMesh, positional_devices: bool) -> Self {
         let mut processes = Vec::<usize>::new();
@@ -161,16 +163,26 @@ impl TryFrom<PersistentDeviceMesh> for DeviceMesh {
     }
 }
 
+// TODO(eaplatanios): Review from here onwards.
+
 /// Persisted form of the [`ProgramInvocationMetadata`] fields shared by compilation keys and stored executables.
 /// The logical signature and PJRT compilation options are encoded beside it, because a key encodes them canonically
 /// (i.e., without the names of dimension variables and with sorted protobuf maps), while a stored executable encodes
 /// them so that they decode to what they were. The logical signature and `unread_inputs` determine the hidden extent
 /// slots for bounded dynamic dimensions.
 #[derive(Serialize, Deserialize)]
-pub(super) struct PersistentInvocation {
+pub(super) struct PersistentProgramInvocationMetadata {
     /// Compilation and execution mesh, which is concrete in stored executables and positional in the persistent
     /// compilation keys of the platforms that identify devices by position.
     mesh: PersistentDeviceMesh,
+
+    /// Runtime placements of all logical outputs, including the auto mesh axes that output types never record.
+    logical_output_shardings: Vec<Sharding>,
+
+    /// Whether executions commit each program output whatever the commitment of their inputs. Lowerings of the same
+    /// module can differ here. For example, placing an array in memory it already occupies lowers to the same module
+    /// as the identity but commits the output.
+    logical_committed_outputs: Vec<bool>,
 
     /// Number of leading program inputs supplied by captures.
     capture_count: u64,
@@ -178,27 +190,27 @@ pub(super) struct PersistentInvocation {
     /// Number of leading program outputs exposed in the public result.
     output_count: u64,
 
-    /// Maps caller-owned references to the program inputs that supply their current values and the outputs that
-    /// supply any updates.
+    /// Maps caller-owned references to the program inputs that supply their current values and the outputs that supply
+    /// any updates.
     reference_states: Vec<ExternalReferenceBinding>,
 
     /// Executable input slot for each logical input, or `None` for erased arrays.
     input_mapping: Vec<Option<u64>>,
 
-    /// Whether each logical input is erased because the executable never reads it, or empty when every input is read.
-    unread_inputs: Vec<bool>,
-
     /// Executable output slot for each logical output, or `None` for erased arrays.
     output_mapping: Vec<Option<u64>>,
+
+    /// Whether each logical input is erased because the executable never reads it, or empty when every input is read.
+    unread_inputs: Vec<bool>,
 
     /// Whether a native ordered I/O slot is present after the array and extent slots.
     ordered_io: bool,
 
-    /// Whether completion includes unordered I/O without a boundary slot.
-    unordered_io: bool,
-
     /// Whether every ordered I/O occurrence is `DeviceOrderedIo`, permitting per-device execution.
     device_ordered_io: bool,
+
+    /// Whether completion includes unordered I/O without a boundary slot.
+    unordered_io: bool,
 
     /// Whether the executable requires the host runtime assertion handler.
     requires_assertion_handler: bool,
@@ -217,65 +229,56 @@ pub(super) struct PersistentInvocation {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     automatic_input_layouts: Vec<bool>,
 
-    /// Array input shardings in executable order.
-    executable_input_shardings: Vec<Sharding>,
-
     /// Public outputs whose physical layout the compiler chooses, or empty when none is requested.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     automatic_output_layouts: Vec<bool>,
 
-    /// Runtime placements of all logical outputs, including the auto mesh axes that output types never record.
-    logical_output_shardings: Vec<Sharding>,
-
-    /// Whether executions commit each program output whatever the commitment of their inputs. Lowerings of the same
-    /// module can differ here. For example, placing an array in memory it already occupies lowers to the same module
-    /// as the identity but commits the output.
-    logical_committed_outputs: Vec<bool>,
+    /// Array input shardings in executable order.
+    executable_input_shardings: Vec<Sharding>,
 
     /// Exact execution facts for selected kernels, absent for ordinary executables.
     kernel_execution_facts: Option<Vec<u8>>,
 }
 
-impl PersistentInvocation {
+impl PersistentProgramInvocationMetadata {
     /// Encodes the contract of `invocation` in its stable format, with the positional encoding of its mesh when
     /// `positional_devices` is set (refer to [`PersistentDeviceMesh::new`]).
     pub(super) fn encode(invocation: &ProgramInvocationMetadata, positional_devices: bool) -> Result<Self, Error> {
         let boundary_mapping = invocation.boundary_mapping();
         Ok(Self {
             mesh: PersistentDeviceMesh::new(invocation.mesh(), positional_devices),
+            logical_output_shardings: invocation.logical_output_shardings().to_vec(),
+            logical_committed_outputs: invocation.logical_committed_outputs().to_vec(),
             capture_count: invocation.capture_count() as u64,
             output_count: invocation.output_count() as u64,
             reference_states: invocation.reference_states().to_vec(),
             input_mapping: persistent_mapping(boundary_mapping.input_mapping())?,
-            unread_inputs: boundary_mapping.unread_inputs().to_vec(),
             output_mapping: persistent_mapping(boundary_mapping.output_mapping())?,
+            unread_inputs: boundary_mapping.unread_inputs().to_vec(),
             ordered_io: boundary_mapping.has_ordered_io(),
-            unordered_io: boundary_mapping.has_unordered_io(),
             device_ordered_io: boundary_mapping.has_device_ordered_io(),
+            unordered_io: boundary_mapping.has_unordered_io(),
             requires_assertion_handler: boundary_mapping.requires_assertion_handler(),
             platform_index: boundary_mapping.platform_index_input_index().is_some(),
             runtime_requirements: invocation.runtime_requirements().to_vec(),
             donation_flags: invocation.donation_flags().to_vec(),
             automatic_input_layouts: invocation.automatic_input_layouts().to_vec(),
-            executable_input_shardings: invocation.executable_input_shardings().to_vec(),
             automatic_output_layouts: invocation.automatic_output_layouts().to_vec(),
-            logical_output_shardings: invocation.logical_output_shardings().to_vec(),
-            logical_committed_outputs: invocation.logical_committed_outputs().to_vec(),
+            executable_input_shardings: invocation.executable_input_shardings().to_vec(),
             kernel_execution_facts: invocation.kernel_execution_facts().map(<[u8]>::to_vec),
         })
     }
 
-    /// Decodes this contract and validates it against the logical signature that was stored beside it and against
-    /// the loading `target`, without trusting any of it, because executions trust the result. Returns `None` when
-    /// the contract is valid for another target configuration than this one (i.e., other kernel execution facts,
-    /// device kinds, or devices) or for another mesh than `requester_mesh`, so that the caller compiles the program
-    /// instead.
+    /// Decodes this contract and validates it against the logical signature that was stored beside it and against the
+    /// loading `target`, without trusting any of it, because executions trust the result. Returns `None` when the
+    /// contract is valid for another target configuration than this one (i.e., other kernel execution facts, device
+    /// kinds, or devices) or for another mesh than `requester_mesh`, so that the caller compiles the program instead.
     ///
     /// # Parameters
     ///
     ///   - `requester_mesh`: Mesh of the program that requests the executable, which replaces the stored mesh when the
-    ///     two have the same encoding in persistent compilation keys (refer to [`PersistentDeviceMesh::new`]), or
-    ///     [`None`] to keep the stored mesh. Every check below that involves the mesh uses the resulting mesh.
+    ///     two have the same encoding in persistent compilation keys, or [`None`] to keep the stored mesh. Every check
+    ///     below that involves the mesh uses the resulting mesh.
     ///   - `signature`: Logical input and output types of the executable.
     ///   - `compilation_options`: Options that the executable is loaded with and that the result records.
     ///   - `output_device_assignment`: How an invocation of the executable assigns its output devices.
@@ -593,7 +596,7 @@ impl CompiledProgram {
                 invocation.logical_output_types(),
                 false,
             )?,
-            invocation: PersistentInvocation::encode(invocation, false)?,
+            invocation: PersistentProgramInvocationMetadata::encode(invocation, false)?,
             output_device_assignment: invocation.output_device_assignment(),
             identity: self.target_identity().clone(),
             replica_count: device_assignment.replica_count() as u64,
@@ -825,7 +828,7 @@ struct PersistentExecutableMetadata {
     signature: PersistentArraySignature,
 
     /// Invocation contract of the executable.
-    invocation: PersistentInvocation,
+    invocation: PersistentProgramInvocationMetadata,
 
     /// How a detached invocation assigns output devices. It belongs to each request for the executable, so it is not
     /// part of the compilation key.
@@ -1140,7 +1143,7 @@ mod tests {
         let canonical = PersistentArraySignature::encode(&input_types, &output_types, true).unwrap();
         assert_eq!(serde_json::to_value(&canonical).unwrap(), expected);
 
-        // A stored signature is subject to the limits of transport documents, unlike a canonical one.
+        // A stored signature is subject to the limits of a portable encoder, unlike a canonical one.
         let oversized = [ArrayType::new(
             DataType::F32,
             Shape::new(vec![Dimension::Dynamic(DimensionVariable::new(
@@ -1280,7 +1283,7 @@ mod tests {
                 OutputDeviceAssignment::Fixed,
                 None,
             );
-            let persistent = PersistentInvocation::encode(&invocation, false).unwrap();
+            let persistent = PersistentProgramInvocationMetadata::encode(&invocation, false).unwrap();
             assert_eq!(persistent.platform_index, boundary_mapping.platform_index_input_index().is_some());
             let restored = persistent
                 .decode(

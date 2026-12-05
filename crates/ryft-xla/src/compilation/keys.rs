@@ -11,7 +11,7 @@ use ryft_core::{
 
 use crate::compilation::domains::apply_shardings;
 use crate::compilation::options::{CompilationOptions, InputExtentBucketing, PjrtCompilationOptionsExtension};
-use crate::compilation::persistence::{PersistentArraySignature, PersistentInvocation};
+use crate::compilation::persistence::{PersistentArraySignature, PersistentProgramInvocationMetadata};
 use crate::compilation::programs::LoweredProgram;
 use crate::compilation::{CompilationError, ProgramBoundarySide};
 use crate::sessions::targets::TargetIdentity;
@@ -368,7 +368,7 @@ impl LoweredProgram {
                 invocation.logical_output_types(),
                 true,
             )?,
-            invocation: PersistentInvocation::encode(invocation, positional_devices)?,
+            invocation: PersistentProgramInvocationMetadata::encode(invocation, positional_devices)?,
             identity,
         };
         serde_json::to_vec(&key).map_err(|error| {
@@ -656,7 +656,7 @@ struct PersistentKey<'o> {
     signature: PersistentArraySignature,
 
     /// Invocation contract of the executable.
-    invocation: PersistentInvocation,
+    invocation: PersistentProgramInvocationMetadata,
 
     /// Identity of the target and of the compiler that the executable is compiled for.
     identity: &'o TargetIdentity,
@@ -2102,7 +2102,7 @@ mod tests {
                 true,
             )
             .unwrap(),
-            invocation: PersistentInvocation::encode(invocation, positional_devices).unwrap(),
+            invocation: PersistentProgramInvocationMetadata::encode(invocation, positional_devices).unwrap(),
             identity,
         })
         .unwrap();
