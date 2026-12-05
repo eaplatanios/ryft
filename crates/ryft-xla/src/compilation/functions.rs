@@ -1156,12 +1156,6 @@ where
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
-// Reverse mode differentiation packaged as a function. Mirrors `jax.grad(jax.jit(f))`. The original closure is never
-// traced again. The derived trace calls the retained staged program, which binds a `call` boundary that carries
-// the sharding overrides of the function (refer to `Session::call_operation`). Reverse mode differentiation rewrites
-// the boundary through the ordinary JVP and transpose rules for `call`.
 impl<Input: Parameterized<ArrayType, To<ArrayType> = Input>> CompiledFunction<Input, ArrayType>
 where
     Input::Family: ParameterizedFamily<ArrayType, To = Input>
@@ -1171,7 +1165,7 @@ where
     Input::ParameterStructure: Debug + Hash + PartialEq,
 {
     /// Returns a new compiled function that computes the reverse mode gradient of `self` with respect to its inputs.
-    /// Mirrors `jax.grad(jax.jit(f))`.
+    /// This function mirrors JAX's `jax.grad(jax.jit(f))`.
     ///
     /// `self` must produce a single rank-0 output. The `Output = ArrayType` bound of this function requires a single
     /// output, and seeding the pullback rejects outputs of any other rank. The returned compiled function has the input
@@ -1179,15 +1173,15 @@ where
     /// corresponding input leaf.
     ///
     /// This function is a thin adapter over the [`ryft_core`] differentiation builder. It stages a compilation that
-    /// applies [`vjp`](ryft_core::ReverseModeDifferentiate::vjp) to a call of this function, seeds and applies the
-    /// resulting pullback, and compiles the result through the ordinary lifecycle. The original closure is therefore
-    /// never traced again, the `call` boundary is differentiated by its ordinary rules, and the captures of `self`
-    /// enter the new trace through [`ImportingContext`] and become captures of the derived function.
+    /// applies [`vjp`](ReverseModeDifferentiate::vjp) to a call of this function, seeds and applies the resulting
+    /// pullback, and compiles the result through the ordinary lifecycle. The original closure is therefore never traced
+    /// again, the `call` boundary is differentiated by its ordinary rules, and the captures of `self` enter the new
+    /// trace through [`ImportingContext`] and become captures of the derived function.
     ///
     /// Every call derives, stages, and lowers the gradient again, so keep the returned function to reuse it. Its
     /// residuals are runtime values, so one returned function serves calls with different inputs. Repeated calls share
     /// the transformed programs that the source program caches and the backend compilation that the shared
-    /// [`CompilationCache`](ryft_core::compilation::CompilationCache) deduplicates.
+    /// [`CompilationCache`](ryft_core::CompilationCache) deduplicates.
     #[track_caller]
     pub fn gradient(&self, session: &Session) -> Result<CompiledFunction<Input, Input>, Error>
     where
@@ -1205,6 +1199,10 @@ where
                 To<Constant> = ProgramConstants<Input>,
             >,
     {
+        // Reverse mode differentiation packaged as a function. This mirrors JAX's `jax.grad(jax.jit(f))`. The original
+        // closure is never traced again. The derived trace calls the retained staged program, which binds a `call`
+        // boundary that carries the sharding overrides of the function. Reverse mode differentiation rewrites the
+        // boundary through the ordinary JVP and transpose rules for `call`.
         let staged = self.function.staged();
         let input_structure = staged.input_structure().clone();
         let input_signature = self.input_signature()?;
@@ -1252,6 +1250,8 @@ where
         )
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 // Forward mode differentiation packaged as a function. Mirrors `jax.jvp(jax.jit(f))`. The derived trace calls the
 // retained staged program, which binds a `call` boundary that carries the sharding overrides of the function (refer
