@@ -1757,7 +1757,7 @@ mod tests {
             1,
             [ExternalReferenceBinding::new(ReferenceSource::Input { index: 0 }, None)].into(),
             MlirProgramBoundaryMapping::new(&[dynamic_unsharded.clone()], &[ArrayType::new_static(DataType::F32, [2])]),
-            [].into(),
+            [RuntimeRequirement::builtin("ryft.assert")].into(),
             [false].into(),
             [auto_split].into(),
             OutputDeviceAssignment::Fixed,

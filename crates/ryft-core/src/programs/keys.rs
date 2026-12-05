@@ -21,7 +21,6 @@ use serde::Serialize;
 use crate::arrays::SerializedDimensionVariable;
 use crate::parameters::Parameterized;
 use crate::programs::programs::Program;
-use crate::programs::references::ReferenceAccessOperation;
 use crate::programs::serialization::{
     SerializableOperation, SerializableValue, SerializationEncoder, SerializationError, SerializedProgram,
     encode_program,

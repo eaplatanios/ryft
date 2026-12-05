@@ -54,7 +54,7 @@ use crate::programs::references::{
     ReferenceAccessOperation, ReferenceTransform, validated_reference_access_descriptors,
 };
 use crate::programs::regions::{Region, RegionArena, RegionId, RegionInterface, RegionRef};
-use crate::programs::types::{Type, TypeError};
+use crate::programs::types::{Type, TypeError, Typed};
 use crate::programs::values::Value;
 
 /// Errors produced while encoding or decoding serialized programs, types, values, and operations.
@@ -633,8 +633,6 @@ pub trait SerializableValue: Value<Type: SerializableType> {
     fn decode(wire: Self::Serialized, decoder: &SerializationDecoder) -> Result<Self, SerializationError>;
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// [`ReferenceTransform`] that is its own wire record.
 pub trait SerializableReferenceTransform: ReferenceTransform + Serialize + DeserializeOwned {
     /// Returns the number of records nested in this transform (e.g., the axes of a slice). They are charged against
@@ -676,11 +674,9 @@ pub trait SerializableOperation<V: SerializableValue>:
 
 /// Serialized form of a [`Program`] over the [`SerializableValue`] family `V` and the [`SerializableOperation`] family
 /// `O`, which holds its shared [`Region`] arena and entry region index. `K` is the record of an operation payload. By
-/// default it is the wire record of the family, and this type is then the wire representation of the program, which
+/// default, it is the wire record of the family, and this type is then the wire representation of the program, which
 /// [`Program::encode`] produces and [`Program::decode`] consumes. A semantic key is the
-/// [`ProgramKey`](crate::ProgramKey) instance, which holds key records in the operation
-/// position and is never decoded.
-///
+/// [`ProgramKey`](crate::ProgramKey) instance, which holds key records in the operation position and is never decoded.
 /// [`Program`] uses this type rather than deriving [`Serialize`] and [`Deserialize`] directly so that encoding and
 /// decoding thread [`SerializationEncoder`] and [`SerializationDecoder`] identity and budget state across the
 /// topological [`RegionArena`] Directed Acyclic Graph (DAG), detach canonical reference access transform paths onto
@@ -705,6 +701,7 @@ impl<V: SerializableValue, O: SerializableOperation<V>, Input: Parameterized<V>,
 {
     /// Encodes this [`Program`] into its [`SerializedProgram`] using `encoder`, preserving region sharing and arena
     /// order.
+    #[inline]
     pub fn encode(&self, encoder: &mut SerializationEncoder) -> Result<SerializedProgram<V, O>, SerializationError> {
         encode_program(
             self,
@@ -823,8 +820,8 @@ impl<V: SerializableValue, O: SerializableOperation<V>> Program<V, O, Vec<V>, Ve
                     // proofs) to run the checks that need those transforms before full type inference.
                     operation = operation.finalize_decoded(&input_types)?;
 
-                    // Validate attached child region signatures, infer the operation's expected output types, and
-                    // check its effect application contract.
+                    // Validate attached child region signatures, infer the operation's expected output types, and check
+                    // its effect application contract.
                     let region_interfaces = RegionInterface::collect(
                         instruction
                             .regions
@@ -859,8 +856,8 @@ impl<V: SerializableValue, O: SerializableOperation<V>> Program<V, O, Vec<V>, Ve
                         actual_outputs.push(actual_type);
                     }
 
-                    // Most operations produce outputs whose identities come directly from their inputs or payload, so
-                    // `actual_outputs` equals `expected_outputs` directly. Operations such as symbolic dimension
+                    // Most operations produce outputs whose identities come directly from their inputs or payload,
+                    // so `actual_outputs` equals `expected_outputs` directly. Operations such as symbolic dimension
                     // arithmetic instead mint fresh identities in definition position inside `infer_output_types` that
                     // differ nominally from the identities decoded from the region's atom table. Reconcile those two
                     // signatures by checking that a bijection exists exclusively on freshly minted identities in
@@ -870,7 +867,7 @@ impl<V: SerializableValue, O: SerializableOperation<V>> Program<V, O, Vec<V>, Ve
                         // its attached region interfaces so neither side of a renaming can forge or alias an existing
                         // identity.
                         let declared_identities = operation.defined_type_identities();
-                        let is_preexisting =
+                        let is_pre_existing =
                             |identity: &<V::Type as Type>::Identity| {
                                 declared_identities.contains(identity)
                                     || input_types
@@ -911,8 +908,9 @@ impl<V: SerializableValue, O: SerializableOperation<V>> Program<V, O, Vec<V>, Ve
                                     position == TypeIdentityPosition::Definition && candidate == source
                                 })
                             });
+
                             if source != target
-                                && (!defined_in_expected || is_preexisting(source) || is_preexisting(target))
+                                && (!defined_in_expected || is_pre_existing(source) || is_pre_existing(target))
                             {
                                 return Err(SerializationError::invalid(format!(
                                     "operation `{}` output type identity `{}` does not match instruction output atom \
@@ -922,6 +920,7 @@ impl<V: SerializableValue, O: SerializableOperation<V>> Program<V, O, Vec<V>, Ve
                                     target,
                                 )));
                             }
+
                             if inverse.insert(target.clone(), source.clone()).is_err() {
                                 return Err(SerializationError::invalid(format!(
                                     "operation `{}` output type identities collide at `{}`",
@@ -980,127 +979,12 @@ impl<V: SerializableValue, O: SerializableOperation<V>> Program<V, O, Vec<V>, Ve
         let entry_region = &regions[entry.index()];
         let input_count = entry_region.input_ids().len();
         let output_count = entry_region.output_ids().len();
+
         Ok(Program::new(vec![Placeholder; input_count], vec![Placeholder; output_count], regions, entry)?)
     }
 }
 
-/// Encodes `program` into a [`SerializedProgram`] whose operation records are produced by `encode_operation`,
-/// preserving region sharing and arena order. The walk is shared by wire representations and semantic keys, which
-/// differ only in the operation record and in the encoder `E` that produces it, so `wire_encoder` returns the
-/// [`SerializationEncoder`] that encodes every other record.
-pub(crate) fn encode_program<V, O, Input, Output, E, K>(
-    program: &Program<V, O, Input, Output>,
-    encoder: &mut E,
-    wire_encoder: fn(&mut E) -> &mut SerializationEncoder,
-    encode_operation: impl Fn(&O, &[V::Type], &mut E) -> Result<K, SerializationError>,
-) -> Result<SerializedProgram<V, O, K>, SerializationError>
-where
-    V: SerializableValue,
-    O: SerializableOperation<V>,
-    Input: Parameterized<V>,
-    Output: Parameterized<V>,
-{
-    wire_encoder(encoder).reserve_records(program.regions().len())?;
-    let mut depths = Vec::with_capacity(program.regions().len());
-    let regions = program
-        .regions()
-        .iter()
-        .enumerate()
-        .map(|(region_index, region)| {
-            // Account for the region's atom, boundary, and instruction sequences against the record budget.
-            wire_encoder(encoder).reserve_records(region.atoms().len())?;
-            wire_encoder(encoder).reserve_records(region.input_ids().len())?;
-            wire_encoder(encoder).reserve_records(region.output_ids().len())?;
-            wire_encoder(encoder).reserve_records(region.instructions().len())?;
-
-            // Verify that every attached region precedes this one in the arena and enforce the maximum region DAG depth
-            // that a portable encoder accepts.
-            let mut max_child_depth = 0usize;
-            for instruction in region.instructions() {
-                for attached in instruction.regions() {
-                    if attached.index() >= region_index {
-                        return Err(SerializationError::invalid("region edge must reference an earlier arena entry"));
-                    }
-                    max_child_depth = max_child_depth.max(depths[attached.index()]);
-                }
-            }
-            let depth = max_child_depth + 1;
-            if wire_encoder(encoder).is_portable() && depth > MAXIMUM_SERIALIZED_REGION_DEPTH {
-                return Err(SerializationError::unsupported(format!(
-                    "region nesting deeper than {MAXIMUM_SERIALIZED_REGION_DEPTH}",
-                )));
-            }
-            depths.push(depth);
-
-            // Encode each atom as either a literal constant or a typed variable before encoding instructions so
-            // nominal identities appear in deterministic arena order.
-            let atoms = region
-                .atoms()
-                .iter()
-                .map(|atom| {
-                    Ok(match atom {
-                        Atom::Constant(value) => SerializedAtom::Constant(value.encode(wire_encoder(encoder))?),
-                        Atom::Variable(r#type) => SerializedAtom::Variable(r#type.encode(wire_encoder(encoder))?),
-                    })
-                })
-                .collect::<Result<Vec<_>, SerializationError>>()?;
-
-            // Encode each instruction along with its canonical reference transform paths, atom and region edges,
-            // and diagnostic provenance.
-            let instructions = region
-                .instructions()
-                .iter()
-                .map(|instruction| {
-                    wire_encoder(encoder).reserve_records(instruction.inputs().len())?;
-                    wire_encoder(encoder).reserve_records(instruction.outputs().len())?;
-                    wire_encoder(encoder).reserve_records(instruction.regions().len())?;
-
-                    // Extract the reference transform path of every accessed reference input and charge it
-                    // against the record budget.
-                    let descriptors =
-                        validated_reference_access_descriptors(instruction.operation(), instruction.inputs().len())?;
-                    let mut reference_transforms = Vec::new();
-                    for (input_index, descriptor) in descriptors.iter().enumerate() {
-                        let Some(descriptor) = descriptor else { continue };
-                        wire_encoder(encoder).reserve_records(descriptor.transforms().len())?;
-                        for transform in descriptor.transforms() {
-                            wire_encoder(encoder).reserve_records(transform.record_count())?;
-                        }
-                        reference_transforms.push(SerializedReferenceAccessDescriptor {
-                            input_index,
-                            transforms: descriptor.transforms().to_vec(),
-                        });
-                    }
-
-                    // Supply the resolved input types to the operation codec so that operations whose payload
-                    // repeats facts of their inputs can omit that metadata on the wire.
-                    let input_types = instruction
-                        .inputs()
-                        .iter()
-                        .map(|id| region.atoms()[id.index()].r#type().into_owned())
-                        .collect::<Vec<_>>();
-                    Ok(SerializedInstruction {
-                        operation: encode_operation(instruction.operation(), &input_types, encoder)?,
-                        reference_transforms,
-                        inputs: instruction.inputs().iter().map(|id| id.index()).collect(),
-                        outputs: instruction.outputs().iter().map(|id| id.index()).collect(),
-                        regions: instruction.regions().iter().map(|id| id.index()).collect(),
-                        provenance: instruction.provenance().encode(wire_encoder(encoder))?,
-                    })
-                })
-                .collect::<Result<Vec<_>, SerializationError>>()?;
-
-            Ok(SerializedRegion {
-                atoms,
-                inputs: region.input_ids().iter().map(|id| id.index()).collect(),
-                outputs: region.output_ids().iter().map(|id| id.index()).collect(),
-                instructions,
-            })
-        })
-        .collect::<Result<Vec<_>, SerializationError>>()?;
-
-    Ok(SerializedProgram { regions, entry: program.entry().index() })
-}
+// TODO(eaplatanios): Review from here onwards.
 
 /// Record of one [`Region`] inside a [`SerializedProgram`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1257,6 +1141,124 @@ impl<'de> Deserialize<'de> for BoundedString {
 
         deserializer.deserialize_string(Visitor)
     }
+}
+
+/// Encodes `program` into a [`SerializedProgram`] whose operation records are produced by `encode_operation`,
+/// preserving region sharing and arena order. The walk is shared by wire representations and semantic keys, which
+/// differ only in the operation record and in the encoder `E` that produces it, so `wire_encoder` returns the
+/// [`SerializationEncoder`] that encodes every other record.
+pub(super) fn encode_program<V, O, Input, Output, E, K>(
+    program: &Program<V, O, Input, Output>,
+    encoder: &mut E,
+    wire_encoder: fn(&mut E) -> &mut SerializationEncoder,
+    encode_operation: impl Fn(&O, &[V::Type], &mut E) -> Result<K, SerializationError>,
+) -> Result<SerializedProgram<V, O, K>, SerializationError>
+where
+    V: SerializableValue,
+    O: SerializableOperation<V>,
+    Input: Parameterized<V>,
+    Output: Parameterized<V>,
+{
+    wire_encoder(encoder).reserve_records(program.regions().len())?;
+    let mut depths = Vec::with_capacity(program.regions().len());
+    let regions = program
+        .regions()
+        .iter()
+        .enumerate()
+        .map(|(region_index, region)| {
+            // Account for the region's atom, boundary, and instruction sequences against the record budget.
+            wire_encoder(encoder).reserve_records(region.atoms().len())?;
+            wire_encoder(encoder).reserve_records(region.input_ids().len())?;
+            wire_encoder(encoder).reserve_records(region.output_ids().len())?;
+            wire_encoder(encoder).reserve_records(region.instructions().len())?;
+
+            // Verify that every attached region precedes this one in the arena and enforce the maximum region DAG depth
+            // that a portable encoder accepts.
+            let mut max_child_depth = 0usize;
+            for instruction in region.instructions() {
+                for attached in instruction.regions() {
+                    if attached.index() >= region_index {
+                        return Err(SerializationError::invalid("region edge must reference an earlier arena entry"));
+                    }
+                    max_child_depth = max_child_depth.max(depths[attached.index()]);
+                }
+            }
+            let depth = max_child_depth + 1;
+            if wire_encoder(encoder).is_portable() && depth > MAXIMUM_SERIALIZED_REGION_DEPTH {
+                return Err(SerializationError::unsupported(format!(
+                    "region nesting deeper than {MAXIMUM_SERIALIZED_REGION_DEPTH}",
+                )));
+            }
+            depths.push(depth);
+
+            // Encode each atom as either a literal constant or a typed variable before encoding instructions so
+            // nominal identities appear in deterministic arena order.
+            let atoms = region
+                .atoms()
+                .iter()
+                .map(|atom| {
+                    Ok(match atom {
+                        Atom::Constant(value) => SerializedAtom::Constant(value.encode(wire_encoder(encoder))?),
+                        Atom::Variable(r#type) => SerializedAtom::Variable(r#type.encode(wire_encoder(encoder))?),
+                    })
+                })
+                .collect::<Result<Vec<_>, SerializationError>>()?;
+
+            // Encode each instruction along with its canonical reference transform paths, atom and region edges,
+            // and diagnostic provenance.
+            let instructions = region
+                .instructions()
+                .iter()
+                .map(|instruction| {
+                    wire_encoder(encoder).reserve_records(instruction.inputs().len())?;
+                    wire_encoder(encoder).reserve_records(instruction.outputs().len())?;
+                    wire_encoder(encoder).reserve_records(instruction.regions().len())?;
+
+                    // Extract the reference transform path of every accessed reference input and charge it
+                    // against the record budget.
+                    let descriptors =
+                        validated_reference_access_descriptors(instruction.operation(), instruction.inputs().len())?;
+                    let mut reference_transforms = Vec::new();
+                    for (input_index, descriptor) in descriptors.iter().enumerate() {
+                        let Some(descriptor) = descriptor else { continue };
+                        wire_encoder(encoder).reserve_records(descriptor.transforms().len())?;
+                        for transform in descriptor.transforms() {
+                            wire_encoder(encoder).reserve_records(transform.record_count())?;
+                        }
+                        reference_transforms.push(SerializedReferenceAccessDescriptor {
+                            input_index,
+                            transforms: descriptor.transforms().to_vec(),
+                        });
+                    }
+
+                    // Supply the resolved input types to the operation codec so that operations whose payload
+                    // repeats facts of their inputs can omit that metadata on the wire.
+                    let input_types = instruction
+                        .inputs()
+                        .iter()
+                        .map(|id| region.atoms()[id.index()].r#type().into_owned())
+                        .collect::<Vec<_>>();
+                    Ok(SerializedInstruction {
+                        operation: encode_operation(instruction.operation(), &input_types, encoder)?,
+                        reference_transforms,
+                        inputs: instruction.inputs().iter().map(|id| id.index()).collect(),
+                        outputs: instruction.outputs().iter().map(|id| id.index()).collect(),
+                        regions: instruction.regions().iter().map(|id| id.index()).collect(),
+                        provenance: instruction.provenance().encode(wire_encoder(encoder))?,
+                    })
+                })
+                .collect::<Result<Vec<_>, SerializationError>>()?;
+
+            Ok(SerializedRegion {
+                atoms,
+                inputs: region.input_ids().iter().map(|id| id.index()).collect(),
+                outputs: region.output_ids().iter().map(|id| id.index()).collect(),
+                instructions,
+            })
+        })
+        .collect::<Result<Vec<_>, SerializationError>>()?;
+
+    Ok(SerializedProgram { regions, entry: program.entry().index() })
 }
 
 #[cfg(test)]
