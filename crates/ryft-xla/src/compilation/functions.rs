@@ -563,37 +563,17 @@ where
         self.function.output_structure()
     }
 
-    // TODO(eaplatanios): Review from here onwards.
-
-    /// Calls this function with the flat leaves of its inputs in `context` and returns the flat leaves of its outputs,
-    /// binding one `call` operation, which the export of the derivatives of staged functions uses (refer to
-    /// [`export`](crate::export)).
-    #[inline]
-    pub(crate) fn call_flat_in_context<C, Path>(
-        &self,
-        context: &C,
-        inputs: Vec<C::Value>,
-    ) -> Result<Vec<C::Value>, ProgramError>
-    where
-        C: Context<Type = Type, Constant = Constant, Operation = Operation> + ImportingContext<Session, Path>,
-    {
-        self.function.call_flat_in_context(context, inputs)
-    }
-
-    /// Calls this function as a `call` operation in the array IR context `C` recovered from `inputs`.
-    ///
-    /// The call binds a boundary that carries this function's retained source program, so enclosing transforms
-    /// rewrite it through the ordinary rules of the `call` operation. Inputs and outputs are `ArrayType` values of
-    /// a [`ProjectedContext`] over `C`, which the call recovers from the first input. Under a [`Session`], they
-    /// are [`Array`]s and the call executes immediately through eager dispatch. Under a trace or a transform (e.g.,
-    /// forward mode differentiation), they are [`ProjectedValue`]s of its tracers and the call is recorded or
-    /// rewritten there. The captured runtime arrays of this function enter `C` through [`ImportingContext`], which
-    /// treats them as values that do not vary across a batch, have structurally zero tangents, and are known to partial
-    /// evaluation. Traces over constants alone (e.g., the bodies of [`rematerialize`](ryft_core::rematerialize) and
-    /// [`composite`](ryft_core::composite)) import them as session constants instead (refer to
-    /// [`ThroughSession`](crate::ThroughSession)). The call applies its input sharding requirements at the boundary
-    /// after checking the devices of its committed public inputs (refer to the
-    /// [module documentation](crate::compilation)). Use [`Self::call_in_context`] for nullary functions,
+    /// Calls this function as a `call` operation in the array IR context `C` recovered from `inputs`. The call binds
+    /// a boundary that carries this function's retained source program, so enclosing transforms rewrite it through the
+    /// ordinary rules of the `call` operation. Inputs and outputs are `ArrayType` values of a [`ProjectedContext`] over
+    /// `C`, which the call recovers from the first input. Under a [`Session`], they are [`Array`]s and the call
+    /// executes immediately through eager dispatch. Under a trace or a transform (e.g., forward mode differentiation),
+    /// they are [`ProjectedValue`]s of its tracers and the call is recorded or rewritten there. The captured runtime
+    /// arrays of this function enter `C` through [`ImportingContext`], which treats them as values that do not vary
+    /// across a batch, have structurally zero tangents, and are known to partial evaluation. Traces over constants
+    /// alone (e.g., the bodies of [`rematerialize`](ryft_core::rematerialize) and [`composite`](ryft_core::composite))
+    /// import them as session constants instead. The call applies its input sharding requirements at the boundary after
+    /// checking the devices of its committed public inputs. Use [`Self::call_in_context`] for nullary functions,
     /// because no input exists from which to recover the context.
     ///
     /// # Errors
@@ -625,6 +605,7 @@ where
     /// # Errors
     ///
     /// Returns an error when importing a capture, binding the call, or reassembling the structured outputs fails.
+    #[inline]
     pub fn call_in_context<C, Path>(
         &self,
         context: &C,
@@ -639,8 +620,33 @@ where
             ParameterizedFamily<C::Value> + ParameterizedFamily<<C::Value as ValueProjection<ArrayType>>::Projected>,
     {
         let inputs = lift::<Input, C::Value>(inputs)?;
-        // Pass the original placements so the call can validate commitment before applying sharding overrides.
         project::<Output, C::Value>(self.function.call_in_context(context, inputs)?)
+    }
+
+    /// Calls this function with the flat leaves of its inputs in `context` and returns the flat leaves of its outputs,
+    /// binding one `call` operation, which the export of the derivatives of staged functions uses (refer to
+    /// [`export`](crate::export)).
+    #[inline]
+    pub(crate) fn call_flat_in_context<C, Path>(
+        &self,
+        context: &C,
+        inputs: Vec<C::Value>,
+    ) -> Result<Vec<C::Value>, ProgramError>
+    where
+        C: Context<Type = Type, Constant = Constant, Operation = Operation> + ImportingContext<Session, Path>,
+    {
+        self.function.call_flat_in_context(context, inputs)
+    }
+}
+
+impl<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>> Clone for StagedFunction<Input, Output>
+where
+    Input::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Output::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+{
+    #[inline]
+    fn clone(&self) -> Self {
+        Self { function: self.function.clone() }
     }
 }
 
@@ -657,22 +663,11 @@ where
     }
 }
 
-impl<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>> Clone for StagedFunction<Input, Output>
-where
-    Input::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-    Output::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-{
-    fn clone(&self) -> Self {
-        Self { function: self.function.clone() }
-    }
-}
-
-/// XLA executable handle that retains only runtime state.
-///
-/// Unlike [`CompiledFunction`], this type does not retain the shared staged program or the lowering metadata that
-/// transforms use. It can only execute and inspect its runtime signature, so it cannot be called inside traces or
-/// transforms, which require [`CompiledFunction::call`] and the source program that it carries. Its thread safety is
-/// derived from its backend state, and no unsafe blanket implementation is used.
+/// XLA executable handle that retains only runtime state. Unlike [`CompiledFunction`], this type does not retain the
+/// shared staged program or the lowering metadata that transforms use. It can only execute and inspect its runtime
+/// signature, so it cannot be called inside traces or transforms, which require [`CompiledFunction::call`] and the
+/// source program that it carries. Its thread safety is derived from its backend state, and no unsafe blanket
+/// implementation is used.
 pub struct ExecutableFunction<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>>
 where
     Input::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
@@ -683,32 +678,21 @@ where
     function: CoreExecutableFunction<Session, ProgramParameters<Input>, ProgramParameters<Output>>,
 }
 
-impl<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>> Clone for ExecutableFunction<Input, Output>
-where
-    Input::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-    Output::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-{
-    #[inline]
-    fn clone(&self) -> Self {
-        Self { function: self.function.clone() }
-    }
-}
-
 impl<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>> ExecutableFunction<Input, Output>
 where
     Input::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
     Output::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
 {
-    /// Returns the flat output [`ArrayType`]s in executor order.
-    #[inline]
-    pub fn output_types(&self) -> &[ArrayType] {
-        self.function.compiled_program().output_types()
-    }
-
     /// Returns the device mesh this executable runs against.
     #[inline]
     pub fn mesh(&self) -> &DeviceMesh {
         self.function.compiled_program().invocation().mesh()
+    }
+
+    /// Returns the flat output [`ArrayType`]s in executor order.
+    #[inline]
+    pub fn output_types(&self) -> &[ArrayType] {
+        self.function.compiled_program().output_types()
     }
 
     /// Returns the sharding with which the executable receives each flat public input, or [`None`] for an input that
@@ -726,10 +710,10 @@ where
     }
 
     /// Executes this function through `session` on concrete [`Array`] inputs and reconstructs its structured outputs.
-    /// A committed public input must already be on the executable's ordered physical devices. Its logical mesh
-    /// name and sharding may differ. Captures and uncommitted inputs are placed on the executable's mesh.
-    /// Returned arrays can still have pending device work. Use [`Self::execute_async`] when a completion handle for
-    /// the whole invocation is needed, including for a function with no array outputs.
+    /// A committed public input must already be on the executable's ordered physical devices. Its logical mesh name and
+    /// sharding may differ. Captures and uncommitted inputs are placed on the executable's mesh. Returned arrays can
+    /// still have pending device work. Use [`Self::execute_async`] when a completion handle for the whole invocation
+    /// is needed, including for a function with no array outputs.
     ///
     /// # Errors
     ///
@@ -797,7 +781,9 @@ where
         if self.function.compiled_program().requires_stateful_call() {
             return Err(ExecutionError::StatefulInvocationRequired.into());
         }
+
         let flat_inputs = lift::<Input, Value>(inputs)?.into_parameters().collect::<Vec<_>>();
+
         self.function.validate_input_count(flat_inputs.len())?;
         for (expected, actual) in self.function.input_types().iter().zip(flat_inputs.iter().map(Typed::r#type)) {
             validate_input_type(
@@ -815,13 +801,27 @@ where
             .map_err(ProgramError::from)?;
         let execution = session.execute_compiled_async(self.function.compiled_program(), inputs)?;
         let (flat_outputs, fence) = execution.into_parts();
+
         validate_runtime_outputs(self.function.compiled_program().output_types(), flat_outputs.as_slice())?;
+
         let outputs = ProgramParameterValues::<Output, Value>::from_parameters(
             self.function.output_structure().clone(),
             flat_outputs.into_iter().map(Value::Array),
         )
         .map_err(ProgramError::from)?;
+
         Ok(Execution::new(project::<Output, Value>(outputs)?, fence))
+    }
+}
+
+impl<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>> Clone for ExecutableFunction<Input, Output>
+where
+    Input::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Output::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+{
+    #[inline]
+    fn clone(&self) -> Self {
+        Self { function: self.function.clone() }
     }
 }
 
@@ -837,6 +837,8 @@ where
         Self { function }
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 impl Session {
     /// Lowers and compiles a staged XLA function using the options that it retained when it was staged.
