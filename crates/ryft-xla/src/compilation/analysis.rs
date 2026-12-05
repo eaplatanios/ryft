@@ -374,6 +374,7 @@ impl OptimizedProgram {
 impl AnalyzableCompilationDomain for Session {
     type Analysis = CompilationAnalysis;
 
+    #[inline]
     fn analyze<Input: Parameterized<Type>, Output: Parameterized<Type>>(
         &self,
         executable: &ExecutableFunction<Self, Input, Output>,
@@ -395,6 +396,7 @@ impl CompiledProgram {
             Err(ryft_pjrt::Error::Unimplemented { .. } | ryft_pjrt::Error::Unavailable { .. }) => BTreeMap::new(),
             Err(error) => return Err(error.into()),
         };
+
         let memory = match executable.memory_statistics() {
             Ok(statistics) => Some(MemoryAnalysis {
                 device_generated_code_size_in_bytes: statistics.device_generated_code_size_in_bytes,
@@ -416,6 +418,7 @@ impl CompiledProgram {
             Err(ryft_pjrt::Error::Unimplemented { .. } | ryft_pjrt::Error::Unavailable { .. }) => None,
             Err(error) => return Err(error.into()),
         };
+
         Ok(CompilationAnalysis {
             floating_point_operations: numeric_analysis_property(&properties, &["flops", "floating_point_operations"])?,
             transcendental_operations: numeric_analysis_property(
@@ -466,6 +469,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use pretty_assertions::assert_eq;
+
     use ryft_core::{ArrayType, DataType, StagedFunction};
 
     use crate::compilation::options::CompilationOptions;
