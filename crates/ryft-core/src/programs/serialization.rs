@@ -474,27 +474,6 @@ impl SerializationEncoder {
         Ok(index)
     }
 
-    /// Runs `encode` against a fresh local identity table while keeping this encoder's cumulative budgets, and
-    /// restores the outer identity table before returning. Operations with locally scoped declared identities (e.g.,
-    /// [`GuardOperation`](crate::operations::GuardOperation)) use this helper so that their local identities are
-    /// numbered independently of the enclosing identity table.
-    pub fn with_local_identities<T, F>(
-        &mut self,
-        encode: F,
-    ) -> Result<(Vec<SerializedDimensionVariable>, T), SerializationError>
-    where
-        F: FnOnce(&mut Self) -> Result<T, SerializationError>,
-    {
-        // Swap out the outer identity tables while keeping `total_records` and `literal_bytes` active so local
-        // encodings still count toward the budgets of this encoder, then restore the outer tables unconditionally.
-        let identities = std::mem::take(&mut self.identities);
-        let variables = std::mem::take(&mut self.variables);
-        let result = encode(self);
-        let local_variables = std::mem::replace(&mut self.variables, variables);
-        self.identities = identities;
-        Ok((local_variables, result?))
-    }
-
     /// Consumes this encoder and returns its serialized nominal dimension variable table in registration order.
     #[inline]
     pub fn into_variables(self) -> Vec<SerializedDimensionVariable> {
@@ -508,8 +487,6 @@ impl Default for SerializationEncoder {
         Self::new()
     }
 }
-
-// TODO(eaplatanios): Review from here onwards.
 
 /// Stateful decoder that resolves nominal [`DimensionVariable`] table indices and enforces cumulative record and
 /// literal budgets across everything that it decodes.
@@ -551,7 +528,6 @@ impl SerializationDecoder {
         // Charge the variable table itself against the record budget before reconstructing entries.
         let mut decoder = Self::new(Vec::new());
         decoder.reserve_records(variables.len())?;
-
         decoder.variables = variables.into_iter().map(DimensionVariable::decode).collect::<Result<Vec<_>, _>>()?;
         Ok(decoder)
     }
@@ -628,6 +604,8 @@ impl SerializationDecoder {
         Ok(())
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// [`Value`] family whose [`Type`]s and stored constants have checked wire representations.
 pub trait SerializableValue: Value {
@@ -2128,45 +2106,6 @@ mod tests {
         assert_eq!(
             key_encoder.into_variables(),
             vec![SerializedDimensionVariable::new("", 1, Some(8)), SerializedDimensionVariable::new("", 0, None)],
-        );
-    }
-
-    #[test]
-    fn test_serialization_encoder_with_local_identities() {
-        let rows = DimensionVariable::new("rows", DimensionBounds::new(1, Some(8)).unwrap());
-        let local = DimensionVariable::new("local", DimensionBounds::positive(Some(4)).unwrap());
-        let mut encoder = SerializationEncoder::new();
-        assert_eq!(encoder.identity(&rows), Ok(0));
-
-        // Local identities are numbered from zero in their own table, including the outer ones that they repeat.
-        assert_eq!(
-            encoder.with_local_identities(|encoder| Ok((encoder.identity(&local)?, encoder.identity(&rows)?))),
-            Ok((
-                vec![
-                    SerializedDimensionVariable::new("local", 1, Some(4)),
-                    SerializedDimensionVariable::new("rows", 1, Some(8)),
-                ],
-                (0, 1),
-            )),
-        );
-
-        // The outer table is restored afterward and never holds the local identities.
-        assert_eq!(encoder.variables(), &[SerializedDimensionVariable::new("rows", 1, Some(8))]);
-        assert_eq!(encoder.identity(&local), Ok(1));
-
-        // Local encodings are charged against the budgets of the encoder, and the outer table is restored even when the
-        // local encoding fails.
-        assert_eq!(encoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 4), Ok(()));
-        assert_eq!(
-            encoder.with_local_identities(|encoder| encoder.identity(&rows)),
-            Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
-        );
-        assert_eq!(
-            encoder.variables(),
-            &[
-                SerializedDimensionVariable::new("rows", 1, Some(8)),
-                SerializedDimensionVariable::new("local", 1, Some(4))
-            ],
         );
     }
 
