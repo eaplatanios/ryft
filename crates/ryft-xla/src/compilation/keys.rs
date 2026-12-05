@@ -559,10 +559,8 @@ impl<'o> EagerDispatchInputRef<'o> {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
-/// Borrowed [`EagerDispatchKey`] over the inputs of one eager application, used to look up cache hits without
-/// building an owned key.
+/// Borrowed [`EagerDispatchKey`] over the inputs of one eager application, used to look up cache hits without building
+/// an owned key.
 pub(crate) struct EagerDispatchQuery<'o> {
     /// Applied operation.
     operation: &'o Operation,
@@ -619,17 +617,6 @@ impl EagerDispatchKeyView for EagerDispatchQuery<'_> {
     }
 }
 
-/// Encodes one boundary's input and output types using the canonical numbering of dimension variables of the
-/// persistent signature.
-///
-/// [`ArrayType`] equality compares dimension variable identities, and neither two structurally identical lowerings
-/// nor one lowering and the executable restored for it from a cache share variable identities. Boundary compatibility
-/// must therefore be compared through the same canonical form without identities that the compilation cache key uses.
-pub(super) fn canonical_boundary_types(input_types: &[ArrayType], output_types: &[ArrayType]) -> Vec<u8> {
-    // Serializing the plain persistent data model cannot fail.
-    serde_json::to_vec(&PersistentArraySignature::encode(input_types, output_types).into_canonical()).unwrap()
-}
-
 /// One bucketed input array type split into a carrier without a shape and a shape pattern of canonical variable
 /// indices.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -651,15 +638,16 @@ enum BucketedDimensionKey {
     Variable(usize),
 }
 
-/// Stable cache key payload covering the complete executable and the ABI of external references. How an invocation
-/// assigns its output devices belongs to each request for the executable, so it is not part of the key.
+/// Stable cache key payload covering the complete executable and the Application Binary Interface (ABI) of external
+/// references. How an invocation assigns its output devices belongs to each request for the executable, so it is not
+/// part of the key.
 #[derive(Serialize)]
 struct PersistentKey<'o> {
     /// Version of this persistent record schema.
     schema_version: u32,
 
-    /// Textual StableHLO and Shardy module submitted to PJRT, or the hexadecimal SHA-256 digest of that module
-    /// without debug locations for a persistent key.
+    /// Textual StableHLO and Shardy module submitted to PJRT, or the hexadecimal SHA-256 digest of that module without
+    /// debug locations for a persistent key.
     module: &'o str,
 
     /// Canonical encoding of the complete PJRT compilation options, or of those that affect generated code for a
@@ -676,6 +664,16 @@ struct PersistentKey<'o> {
     identity: &'o TargetIdentity,
 }
 
+/// Encodes one boundary's input and output types using the canonical numbering of dimension variables of the persistent
+/// signature. [`ArrayType`] equality compares dimension variable identities, and neither two structurally identical
+/// lowerings nor one lowering and the executable restored for it from a cache share variable identities. Boundary
+/// compatibility must therefore be compared through the same canonical form without identities that the compilation
+/// cache key uses.
+pub(super) fn canonical_boundary_types(input_types: &[ArrayType], output_types: &[ArrayType]) -> Vec<u8> {
+    // Serializing the plain persistent data model cannot fail.
+    serde_json::to_vec(&PersistentArraySignature::encode(input_types, output_types).into_canonical()).unwrap()
+}
+
 /// Applies input sharding declarations, automatic layout requests, and optional executable bucketing.
 fn normalize_dispatch_signature<T>(
     mut inputs: Vec<(Type, T)>,
@@ -687,8 +685,9 @@ fn normalize_dispatch_signature<T>(
         options.input_shardings(),
         ProgramBoundarySide::Input,
     )?;
-    // A dispatcher's input types can come from concrete arrays. Their storage order is incidental when the
-    // executable chooses its own input layout and converts each call's buffers to match.
+
+    // A dispatcher's input types can come from concrete arrays. Their storage order is incidental when the executable
+    // chooses its own input layout and converts each call's buffers to match.
     for ((r#type, _), automatic) in inputs.iter_mut().zip(options.automatic_input_layouts()) {
         if *automatic {
             match r#type {
@@ -700,6 +699,7 @@ fn normalize_dispatch_signature<T>(
             }
         }
     }
+
     // Bucket the effective input types in place and number dimension variables by first occurrence.
     let bucketed = if let Some(bucketing) = bucketing {
         if options.mesh().devices().len() > 1 {
@@ -709,6 +709,7 @@ fn normalize_dispatch_signature<T>(
                     .to_string(),
             }));
         }
+
         // Each axis that the policy names must be an axis of an input, and of only one bucketed dimension.
         let dimensions = bucketing.dimensions();
         for (dimension_index, (axes, _)) in dimensions.iter().enumerate() {
@@ -766,6 +767,7 @@ fn normalize_dispatch_signature<T>(
                     }));
                 }
             };
+
             let mut bucketed_dimensions = Vec::with_capacity(array_type.rank());
             for (axis, dimension) in array_type.shape().dimensions().iter().enumerate() {
                 let dimension_index = dimensions.iter().position(|(axes, _)| axes.contains(&(input_index, axis)));
@@ -797,11 +799,13 @@ fn normalize_dispatch_signature<T>(
                     bucketed_dimensions.push(Dimension::Dynamic(variable.clone()));
                     continue;
                 }
+
                 let rule = dimension_index.map(|index| &dimensions[index].1).or(bucketing.default_bucketing());
                 let Some(rule) = rule else {
                     bucketed_dimensions.push(Dimension::Static(*extent));
                     continue;
                 };
+
                 let bound = rule.bound(*extent).and_then(|bound| bound.checked_add(1)).ok_or_else(|| {
                     ProgramError::InvalidArgument {
                         message: format!(
@@ -810,16 +814,21 @@ fn normalize_dispatch_signature<T>(
                         ),
                     }
                 })?;
+
                 let variable = DimensionVariable::new(
                     format!("input_{input_index}_axis_{axis}"),
                     DimensionBounds::new(0, Some(bound))?,
                 );
+
                 if let Some(dimension_index) = dimension_index {
                     dimension_variables[dimension_index] = Some((input_index, axis, *extent, variable.clone()));
                 }
+
                 bucketed_dimensions.push(Dimension::Dynamic(variable));
             }
+
             *array_type = array_type.clone().with_shape(Shape::new(bucketed_dimensions));
+
             bucketed_input_types.push(BucketedArrayTypeKey {
                 carrier: array_type.clone().with_shape(Shape::new(Vec::new())),
                 dimensions: array_type
@@ -840,17 +849,22 @@ fn normalize_dispatch_signature<T>(
                     .collect(),
             });
         }
+
         let variables =
             variables.iter().map(|variable| (variable.bounds().lower(), variable.bounds().upper())).collect();
+
         Some(BucketedDispatchSignature { variables, input_types: bucketed_input_types })
     } else {
         None
     };
+
     // The projection retains the exact length, so collecting allocates the shared type slice directly.
     let input_types: Arc<[_]> = inputs.into_iter().map(|(r#type, _)| r#type).collect();
     let kind = bucketed.map_or_else(|| DispatchKeyKind::Exact(input_types.clone()), DispatchKeyKind::Bucketed);
     Ok((DispatchKey::new(kind), input_types))
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 #[cfg(test)]
 mod tests {
