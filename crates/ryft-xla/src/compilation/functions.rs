@@ -213,62 +213,16 @@ where
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
-/// Constructs a retained dispatcher for `function` with the provided `options`. Execute it on concrete arrays through
-/// [`CompiledFunctionDispatcher::execute`], and call it from traces and transforms through
-/// [`CompiledFunctionDispatcher::call`]. Every entry point of the dispatcher runs, and commits its outputs, as the same
-/// entry point of a function compiled for the mesh of `options` does (refer to
-/// [Where Compiled Functions Run](self#where-compiled-functions-run)).
-///
-/// `function` is fallible so that it can reject its inputs while it is traced, and an infallible function returns its
-/// outputs wrapped in [`Ok`].
-pub fn jit<Static, Input, Output, F>(
-    function: F,
-    session: &Session,
-    options: CompilationOptions,
-) -> CompiledFunctionDispatcher<
-    Static,
-    Input,
-    Output,
-    impl Fn(
-        Static,
-        ProgramParameterValues<Input, CompilationTracer<Session>>,
-    ) -> Result<ProgramParameterValues<Output, CompilationTracer<Session>>, Error>,
->
-where
-    Static: Clone + Debug + Eq + Hash,
-    Input: Parameterized<ArrayType>,
-    Input::ParameterStructure: Eq + Hash,
-    Input::Family: ParameterizedFamily<Type>
-        + ParameterizedFamily<Constant>
-        + ParameterizedFamily<CompilationTracer<Session>>
-        + ParameterizedFamily<ArrayCompilationTracer>,
-    Output: Parameterized<ArrayType>,
-    Output::Family: ParameterizedFamily<Type>
-        + ParameterizedFamily<Constant>
-        + ParameterizedFamily<CompilationTracer<Session>>
-        + ParameterizedFamily<ArrayCompilationTracer>,
-    F: Fn(Static, Input::To<ArrayCompilationTracer>) -> Result<Output::To<ArrayCompilationTracer>, Error>,
-{
-    // Executable and staged specializations both trace this closure, so both stage the output sharding overrides.
-    let output_shardings = options.output_shardings().map(<[Sharding]>::to_vec);
-    let function = move |static_parameters, inputs| {
-        let outputs = function(static_parameters, project::<Input, CompilationTracer<Session>>(inputs)?)?;
-        place(lift::<Output, CompilationTracer<Session>>(outputs)?, output_shardings.as_deref())
-    };
-    CompiledFunctionDispatcher { function: session.jit_with_options(function, options) }
-}
-
-/// Retained heterogeneous XLA JIT dispatcher whose calls may bind external references.
+/// Retained heterogeneous XLA Just-In-Time (JIT) dispatcher whose calls may bind external references.
 ///
 /// The dispatcher retains one compiled specialization per combination of static parameters and input types, exactly
 /// like [`CompiledFunctionDispatcher`], but its boundary is the heterogeneous [`Value`] family, whose leaves of
-/// reference type bind live [`ryft_core::ArrayReference`] values at call time instead of immutable arrays. Every
-/// reference leaf must be an unrenamed root handle whose type refines the effective compiled boundary, including its
-/// declared sharding and memory. A read-only bounded dynamic reference may refine its finite replicated declaration.
-/// The runtime snapshots every reference, releases its state locks at the backend submission handoff, and publishes
-/// read leases that carry the completion of the call, or hidden final states, before public outputs are exposed.
+/// reference type bind live [`ArrayReference`](ryft_core::ArrayReference) values at call time instead of immutable
+/// arrays. Every reference leaf must be an un-renamed root handle whose type refines the effective compiled boundary,
+/// including its declared sharding and memory. A read-only bounded dynamic reference may refine its finite replicated
+/// declaration. The runtime snapshots every reference, releases its state locks at the backend submission handoff, and
+/// publishes read leases that carry the completion of the call, or hidden final states, before public outputs are
+/// exposed.
 pub struct StatefulCompiledFunctionDispatcher<
     Static: Clone + Debug + Eq + Hash,
     Input: Parameterized<Type>,
@@ -283,7 +237,7 @@ pub struct StatefulCompiledFunctionDispatcher<
     function: CoreCompiledFunctionDispatcher<Session, Static, Input, Output, F>,
 }
 
-impl<Static, Input, Output, F> Clone for StatefulCompiledFunctionDispatcher<Static, Input, Output, F>
+impl<Static, Input, Output, F> StatefulCompiledFunctionDispatcher<Static, Input, Output, F>
 where
     Static: Clone + Debug + Eq + Hash,
     Input: Parameterized<Type>,
@@ -291,11 +245,19 @@ where
     Input::Family: ParameterizedFamily<Constant>,
     Output: Parameterized<Type>,
     Output::Family: ParameterizedFamily<Constant>,
-    CoreCompiledFunctionDispatcher<Session, Static, Input, Output, F>: Clone,
 {
+    /// Returns this handle with `reporter` installed as the hook that explains its specialization misses before
+    /// tracing. Refer to [`CompiledFunctionDispatcher::with_miss_reporter`] for more information.
     #[inline]
-    fn clone(&self) -> Self {
-        Self { function: self.function.clone() }
+    pub fn with_miss_reporter(self, reporter: Arc<dyn Fn(&DispatchMissExplanation) + Send + Sync>) -> Self {
+        Self { function: self.function.with_miss_reporter(reporter) }
+    }
+
+    /// Returns a snapshot of this dispatcher's frontend activity. Refer to [`DispatcherStatistics`]
+    /// for more information.
+    #[inline]
+    pub fn statistics(&self) -> DispatcherStatistics {
+        self.function.statistics()
     }
 }
 
@@ -315,13 +277,12 @@ where
     Output::To<CompilationTracer<Session>>:
         Parameterized<CompilationTracer<Session>, To<Type> = Output, To<Constant> = Output::To<Constant>>,
 {
-    /// Executes one specialization statefully, compiling it on the first call and reusing it on warm calls.
-    ///
-    /// The call snapshots every bound reference in ascending identity order, completes fallible preparation without
-    /// retaining reference state locks, and revalidates reference generations before submission. It waits for the
-    /// completion returned by [`Self::execute_statefully`], so completion errors are reported and read-only leases
-    /// have completed before it returns. Mutated references reconcile their ready or poisoned state lazily on their
-    /// next access.
+    /// Executes one specialization statefully, compiling it on the first call and reusing it on warm calls. The call
+    /// snapshots every bound reference in ascending identity order, completes fallible preparation without retaining
+    /// reference state locks, and revalidates reference generations before submission. It waits for the completion
+    /// returned by [`Self::execute_statefully`], so completion errors are reported and read-only leases have completed
+    /// before it returns. Mutated references reconcile their ready or poisoned state lazily on their next access.
+    #[inline]
     pub fn execute_statefully_and_wait(
         &self,
         static_parameters: Static,
@@ -334,12 +295,11 @@ where
     }
 
     /// Executes one retained specialization statefully and returns its [`StatefulExecution`], which carries the
-    /// completion of the call.
-    ///
-    /// The returned [`StatefulExecution`] may already carry reconstructed public outputs backed by pending device
-    /// values. Awaiting it observes the completion of the whole invocation, including asynchronous execution errors
-    /// that would otherwise surface only when the affected reference is next accessed. Dropping the result never
-    /// cancels submitted work.
+    /// completion of the call. The returned [`StatefulExecution`] may already carry reconstructed public outputs backed
+    /// by pending device values. Awaiting it observes the completion of the whole invocation, including asynchronous
+    /// execution errors that would otherwise surface only when the affected reference is next accessed. Dropping the
+    /// result never cancels submitted work.
+    #[inline]
     pub fn execute_statefully(
         &self,
         static_parameters: Static,
@@ -352,7 +312,7 @@ where
     }
 }
 
-impl<Static, Input, Output, F> StatefulCompiledFunctionDispatcher<Static, Input, Output, F>
+impl<Static, Input, Output, F> Clone for StatefulCompiledFunctionDispatcher<Static, Input, Output, F>
 where
     Static: Clone + Debug + Eq + Hash,
     Input: Parameterized<Type>,
@@ -360,56 +320,20 @@ where
     Input::Family: ParameterizedFamily<Constant>,
     Output: Parameterized<Type>,
     Output::Family: ParameterizedFamily<Constant>,
+    CoreCompiledFunctionDispatcher<Session, Static, Input, Output, F>: Clone,
 {
-    /// Returns this handle with `reporter` installed as the hook that explains its specialization misses before
-    /// tracing (refer to [`CompiledFunctionDispatcher::with_miss_reporter`]).
     #[inline]
-    pub fn with_miss_reporter(self, reporter: Arc<dyn Fn(&DispatchMissExplanation) + Send + Sync>) -> Self {
-        Self { function: self.function.with_miss_reporter(reporter) }
-    }
-
-    /// Returns a snapshot of this dispatcher's frontend activity (refer to [`DispatcherStatistics`]).
-    #[inline]
-    pub fn statistics(&self) -> DispatcherStatistics {
-        self.function.statistics()
+    fn clone(&self) -> Self {
+        Self { function: self.function.clone() }
     }
 }
 
-/// Constructs a retained stateful dispatcher for a heterogeneous XLA `function` with the provided `options`.
-///
-/// `function` is fallible so that it can reject its inputs while it is traced, and an infallible function returns its
-/// outputs wrapped in [`Ok`].
-pub fn jit_statefully<Static, Input, Output, F>(
-    function: F,
-    session: &Session,
-    options: CompilationOptions,
-) -> StatefulCompiledFunctionDispatcher<
-    Static,
-    Input,
-    Output,
-    impl Fn(Static, Input::To<CompilationTracer<Session>>) -> Result<Output::To<CompilationTracer<Session>>, Error>,
->
-where
-    Static: Clone + Debug + Eq + Hash,
-    Input: Parameterized<Type, Family: ParameterizedFamily<Constant> + ParameterizedFamily<CompilationTracer<Session>>>,
-    Input::ParameterStructure: Eq + Hash,
-    Output:
-        Parameterized<Type, Family: ParameterizedFamily<Constant> + ParameterizedFamily<CompilationTracer<Session>>>,
-    F: Fn(Static, Input::To<CompilationTracer<Session>>) -> Result<Output::To<CompilationTracer<Session>>, Error>,
-{
-    let output_shardings = options.output_shardings().map(<[Sharding]>::to_vec);
-    let function =
-        move |static_parameters, inputs| place(function(static_parameters, inputs)?, output_shardings.as_deref());
-    StatefulCompiledFunctionDispatcher { function: session.jit_with_options(function, options) }
-}
-
-/// Compiled heterogeneous XLA function whose invocation may bind external references.
-///
-/// This is the counterpart of [`StatefulCompiledFunctionDispatcher`] for a fixed signature. Its input leaves of
-/// reference type bind unrenamed root [`ryft_core::ArrayReference`] handles whose types refine the effective compiled
-/// boundary, including its declared sharding and memory. Read-only bounded dynamic references may refine finite
-/// replicated declarations. Each invocation uses the same snapshot, generation revalidation, asynchronous publication,
-/// and completion protocol as the retained dispatcher.
+/// Compiled heterogeneous XLA function whose invocation may bind external references. This is the counterpart of
+/// [`StatefulCompiledFunctionDispatcher`] for a fixed signature. Its input leaves of reference type bind un-renamed
+/// root [`ryft_core::ArrayReference`] handles whose types refine the effective compiled boundary, including its
+/// declared sharding and memory. Read-only bounded dynamic references may refine finite replicated declarations.
+/// Each invocation uses the same snapshot, generation revalidation, asynchronous publication, and completion
+/// protocol as the retained dispatcher.
 pub struct StatefulCompiledFunction<Input: Parameterized<Type>, Output: Parameterized<Type>>
 where
     Input::Family: ParameterizedFamily<Constant>,
@@ -417,6 +341,54 @@ where
 {
     /// Backend-neutral compiled function retaining the array IR runtime boundary.
     function: CoreCompiledFunction<Session, Input, Output>,
+}
+
+impl<Input, Output> StatefulCompiledFunction<Input, Output>
+where
+    Input: Parameterized<Type>,
+    Output: Parameterized<Type>,
+    Input::Family: ParameterizedFamily<Constant> + ParameterizedFamily<Value>,
+    Output::Family: ParameterizedFamily<Constant> + ParameterizedFamily<Value>,
+    Input::To<Value>: Parameterized<Value>,
+    Output::To<Value>: Parameterized<Value, Family = Output::Family, ParameterStructure = Output::ParameterStructure>,
+{
+    /// Returns the executable handle, which retains only the runtime state of this function.
+    #[inline]
+    pub fn executable(&self) -> &CoreExecutableFunction<Session, Input, Output> {
+        self.function.executable()
+    }
+
+    /// Returns the public flat output types, excluding the hidden final state output suffix that reference
+    /// discharge appends for mutated external references.
+    #[inline]
+    pub fn output_types(&self) -> Cow<'_, [Type]> {
+        self.function.executable().output_types()
+    }
+
+    /// Executes synchronously and returns public outputs after the reference transaction completes. The call waits for
+    /// the completion of the call after pending reference state and read leases are published. A failed completion
+    /// therefore cannot leave silently stale reference state behind. Refer to the documentation of
+    /// [`StatefulCompiledFunctionDispatcher::execute_statefully_and_wait`] for the complete transaction contract.
+    #[inline]
+    pub fn execute_statefully_and_wait(
+        &self,
+        session: &Session,
+        inputs: Input::To<Value>,
+    ) -> Result<Output::To<Value>, Error> {
+        self.function.executable().execute_statefully_and_wait(session, inputs)
+    }
+
+    /// Submits a stateful call and returns its result, which carries the completion of the call and never cancels it.
+    /// Refer to the documentation of [`StatefulCompiledFunctionDispatcher::execute_statefully`] for the contract that
+    /// governs completion and the observation of errors.
+    #[inline]
+    pub fn execute_statefully(
+        &self,
+        session: &Session,
+        inputs: Input::To<Value>,
+    ) -> StatefulExecution<Output::To<Value>, Error> {
+        self.function.executable().execute_statefully(session, inputs)
+    }
 }
 
 impl<Input: Parameterized<Type>, Output: Parameterized<Type>> StatefulCompiledFunction<Input, Output>
@@ -435,8 +407,8 @@ where
     ///
     ///   - `function`: Fallible closure to trace.
     ///   - `captures`: Runtime arrays and references to register in the capture table of the source program.
-    ///   - `input_types`: Structured abstract input signature, to which the input sharding overrides of `options`
-    ///     apply.
+    ///   - `input_types`: Structured abstract input signature, to which the input sharding overrides of
+    ///     `options` apply.
     ///   - `session`: Session that lowers and compiles the staged program.
     ///   - `options`: Options retained for lowering and compilation.
     pub fn compile<F>(
@@ -473,85 +445,13 @@ where
     }
 }
 
-impl<Input, Output> StatefulCompiledFunction<Input, Output>
-where
-    Input: Parameterized<Type>,
-    Output: Parameterized<Type>,
-    Input::Family: ParameterizedFamily<Constant> + ParameterizedFamily<Value>,
-    Output::Family: ParameterizedFamily<Constant> + ParameterizedFamily<Value>,
-    Input::To<Value>: Parameterized<Value>,
-    Output::To<Value>: Parameterized<Value, Family = Output::Family, ParameterStructure = Output::ParameterStructure>,
-{
-    /// Returns the executable handle, which retains only the runtime state of this function.
-    #[inline]
-    pub fn executable(&self) -> &CoreExecutableFunction<Session, Input, Output> {
-        self.function.executable()
-    }
-
-    /// Returns the public flat output types, excluding the hidden final state output suffix that reference
-    /// discharge appends for mutated external references.
-    #[inline]
-    pub fn output_types(&self) -> Cow<'_, [Type]> {
-        self.function.executable().output_types()
-    }
-
-    /// Executes synchronously and returns public outputs after the reference transaction completes.
-    ///
-    /// The call waits for the completion of the call after pending reference state and read leases are published.
-    /// A failed completion therefore cannot leave silently stale reference state behind. Refer to the documentation of
-    /// [`StatefulCompiledFunctionDispatcher::execute_statefully_and_wait`] for the complete transaction contract.
-    pub fn execute_statefully_and_wait(
-        &self,
-        session: &Session,
-        inputs: Input::To<Value>,
-    ) -> Result<Output::To<Value>, Error> {
-        self.function.executable().execute_statefully_and_wait(session, inputs)
-    }
-
-    /// Submits a stateful call and returns its result, which carries the completion of the call and never cancels it.
-    ///
-    /// Refer to the documentation of [`StatefulCompiledFunctionDispatcher::execute_statefully`] for the contract that
-    /// governs completion and the observation of errors.
-    pub fn execute_statefully(
-        &self,
-        session: &Session,
-        inputs: Input::To<Value>,
-    ) -> StatefulExecution<Output::To<Value>, Error> {
-        self.function.executable().execute_statefully(session, inputs)
-    }
-}
-
-/// Compiles one heterogeneous signature of `function` for stateful invocation. Use
-/// [`StatefulCompiledFunction::compile`] when the function has explicit captures.
-pub fn compile_statefully<Input, Output, F>(
-    function: F,
-    input_types: Input,
-    session: &Session,
-    options: CompilationOptions,
-) -> Result<StatefulCompiledFunction<Input, Output>, Error>
-where
-    Input: Parameterized<Type>,
-    Input::Family: ParameterizedFamily<Constant> + ParameterizedFamily<CompilationTracer<Session>>,
-    Input::ParameterStructure: Hash,
-    Output: Parameterized<Type>,
-    Output::Family: ParameterizedFamily<Constant> + ParameterizedFamily<CompilationTracer<Session>>,
-    Output::To<CompilationTracer<Session>>:
-        Parameterized<CompilationTracer<Session>, To<Type> = Output, To<Constant> = Output::To<Constant>>,
-    F: FnOnce(Input::To<CompilationTracer<Session>>) -> Result<Output::To<CompilationTracer<Session>>, Error>,
-{
-    StatefulCompiledFunction::compile(move |_, _, inputs| function(inputs), Vec::new(), input_types, session, options)
-}
-
-/// Staged XLA function that has not been compiled. Returned by [`stage`] and [`Self::stage`].
-///
-/// Holds the traced source [`Program`](ryft_core::programs::Program) of one closure together with its captured
-/// runtime [`Array`]s and input and output type metadata, without compiling a PJRT executable. This is the right
-/// handle for functions that are only composed into larger programs. [`Self::call`] calls it in any context as a
-/// `call` boundary that carries its source program (refer to the
-/// [module documentation](crate::compilation)), and [`Session::compile_staged_function`] produces a
-/// [`CompiledFunction`] when an executable is needed. Executable cache identity is derived from the complete lowered
-/// computation and the backend state that affects compilation, so equivalent lowerings can share an executable even
-/// when they were produced at different Rust call sites.
+/// Staged XLA function that has not been compiled. Returned by [`stage`] and [`Self::stage`]. Holds the traced source
+/// [`Program`](ryft_core::Program) of one closure together with its captured runtime [`Array`]s and input and output
+/// type metadata, without compiling a PJRT executable. This is the right handle for functions that are only composed
+/// into larger programs. [`Self::call`] calls it in any context as a `call` boundary that carries its source program,
+/// and [`Session::compile_staged_function`] produces a [`CompiledFunction`] when an executable is needed. Executable
+/// cache identity is derived from the complete lowered computation and the backend state that affects compilation,
+/// so equivalent lowerings can share an executable even when they were produced at different Rust call sites.
 pub struct StagedFunction<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>>
 where
     Input::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
@@ -561,16 +461,6 @@ where
     function: CoreStagedFunction<Session, ProgramParameters<Input>, ProgramParameters<Output>>,
 }
 
-impl<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>> Clone for StagedFunction<Input, Output>
-where
-    Input::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-    Output::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-{
-    fn clone(&self) -> Self {
-        Self { function: self.function.clone() }
-    }
-}
-
 impl<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>> StagedFunction<Input, Output>
 where
     Input::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
@@ -578,19 +468,17 @@ where
 {
     /// Traces `function` into a staged program, without compiling a PJRT executable. This is the general constructor,
     /// whose `function` is fallible and receives the symbolic capture constants, the capture tracers, and the
-    /// structured input tracers, in that order. Use [`stage`] for an infallible function without captures.
-    ///
-    /// Captures are runtime arrays that the staged program reads without embedding them in the IR. They are retained
-    /// on the staged handle, and every [`Self::call`] imports them into the calling context as leading inputs of its
-    /// `call` boundary. The outputs of `function` receive the output sharding overrides of `options` (refer to
-    /// `place`).
+    /// structured input tracers, in that order. Use [`stage`] for an infallible function without captures. Captures are
+    /// runtime arrays that the staged program reads without embedding them in the IR. They are retained on the staged
+    /// handle, and every [`Self::call`] imports them into the calling context as leading inputs of its `call` boundary.
+    /// The outputs of `function` receive the output sharding overrides of `options`.
     ///
     /// # Parameters
     ///
     ///   - `function`: Fallible closure to trace.
     ///   - `captures`: Runtime arrays to register in the capture table of the source program.
-    ///   - `input_types`: Structured abstract input signature, to which the input sharding overrides of `options`
-    ///     apply.
+    ///   - `input_types`: Structured abstract input signature, to which the input sharding overrides
+    ///     of `options` apply.
     ///   - `options`: Options retained for lowering and compilation.
     #[track_caller]
     pub fn stage<F>(
@@ -616,36 +504,40 @@ where
                 To<Constant> = ProgramConstants<Output>,
             >,
     {
-        // A capture over a logical mesh of another topology than the mesh of the function is staged with the type with
-        // which the function receives it and placed only if the function uses it (refer to
-        // `Session::capture_constant`).
+        // A capture over a logical mesh of another topology than the mesh of the function is staged
+        // with the type with which the function receives it and placed only if the function uses it.
         let captures = captures.into_iter().map(Value::Array).collect::<Vec<_>>();
         let input_structure = input_types.parameter_structure();
         let input_types =
             ProgramParameters::<Input>::from_parameters(input_structure, input_types.into_parameters().map(Type::from))
                 .map_err(ProgramError::from)?;
         let output_shardings = options.output_shardings().map(<[Sharding]>::to_vec);
-        let function = move |capture_references,
-                             capture_tracers: Vec<CompilationTracer<Session>>,
-                             inputs: ProgramParameterValues<Input, CompilationTracer<Session>>| {
-            let capture_tracers = capture_tracers
-                .into_iter()
-                .map(ValueProjection::<ArrayType>::into_projected)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(ProgramError::from)?;
-            let inputs = project::<Input, CompilationTracer<Session>>(inputs)?;
-            let outputs =
-                lift::<Output, CompilationTracer<Session>>(function(capture_references, capture_tracers, inputs)?)?;
-            place(outputs, output_shardings.as_deref())
-        };
         let input_types = with_input_shardings(input_types, options.input_shardings())?;
         let function = CoreStagedFunction::<Session, ProgramParameters<Input>, ProgramParameters<Output>>::stage(
-            function,
+            move |capture_references,
+                  capture_tracers: Vec<CompilationTracer<Session>>,
+                  inputs: ProgramParameterValues<Input, CompilationTracer<Session>>| {
+                let capture_tracers = capture_tracers
+                    .into_iter()
+                    .map(ValueProjection::<ArrayType>::into_projected)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(ProgramError::from)?;
+                let inputs = project::<Input, CompilationTracer<Session>>(inputs)?;
+                let outputs =
+                    lift::<Output, CompilationTracer<Session>>(function(capture_references, capture_tracers, inputs)?)?;
+                place(outputs, output_shardings.as_deref())
+            },
             captures,
             input_types,
             options,
         )?;
         Ok(Self { function })
+    }
+
+    /// Returns the flat staging artifact of this function, which the export of staged functions lowers.
+    #[inline]
+    pub(crate) fn staged_program(&self) -> &StagedProgram<Session> {
+        self.function.staged_program()
     }
 
     /// Returns the flat staged source [`Program`](ryft_core::Program) together with its captured runtime values.
@@ -657,26 +549,21 @@ where
         self.function.source_program()
     }
 
-    /// Returns the flat staging artifact of this function, which the export of staged functions lowers (refer to
-    /// [`export`](crate::export)).
-    #[inline]
-    pub(crate) fn staged_program(&self) -> &StagedProgram<Session> {
-        self.function.staged_program()
-    }
-
     /// Returns the parameter structure of the inputs of this function, whose paths the export of staged functions
-    /// records (refer to [`export`](crate::export)).
+    /// records.
     #[inline]
-    pub(crate) fn input_structure(&self) -> &Input::ParameterStructure {
+    pub fn input_structure(&self) -> &Input::ParameterStructure {
         self.function.input_structure()
     }
 
     /// Returns the parameter structure of the outputs of this function, whose paths the export of staged functions
-    /// records (refer to [`export`](crate::export)).
+    /// records.
     #[inline]
-    pub(crate) fn output_structure(&self) -> &Output::ParameterStructure {
+    pub fn output_structure(&self) -> &Output::ParameterStructure {
         self.function.output_structure()
     }
+
+    // TODO(eaplatanios): Review from here onwards.
 
     /// Calls this function with the flat leaves of its inputs in `context` and returns the flat leaves of its outputs,
     /// binding one `call` operation, which the export of the derivatives of staged functions uses (refer to
@@ -714,15 +601,15 @@ where
     /// Returns [`ProgramError::InvalidInputCount`] when `inputs` has no leaves, and an error when importing a capture,
     /// binding the call, or reassembling the structured outputs fails.
     #[inline]
-    pub fn call<L, C, Path>(&self, inputs: Input::To<L>) -> Result<Output::To<L>, ProgramError>
+    pub fn call<V, C, Path>(&self, inputs: Input::To<V>) -> Result<Output::To<V>, ProgramError>
     where
-        L: CoreValue<Type = ArrayType, Domain = ProjectedContext<C, ArrayType>>,
+        V: CoreValue<Type = ArrayType, Domain = ProjectedContext<C, ArrayType>>,
         C: Context<Type = Type, Constant = Constant, Operation = Operation>
             + ContextProjection<ArrayType>
             + ImportingContext<Session, Path>,
-        C::Value: ValueProjection<ArrayType, Projected = L> + Reshard + ConstrainSharding,
-        Input::Family: ParameterizedFamily<C::Value> + ParameterizedFamily<L>,
-        Output::Family: ParameterizedFamily<C::Value> + ParameterizedFamily<L>,
+        C::Value: ValueProjection<ArrayType, Projected = V> + Reshard + ConstrainSharding,
+        Input::Family: ParameterizedFamily<C::Value> + ParameterizedFamily<V>,
+        Output::Family: ParameterizedFamily<C::Value> + ParameterizedFamily<V>,
     {
         let context = inputs
             .parameters()
@@ -767,6 +654,16 @@ where
     #[inline]
     fn from(function: CoreStagedFunction<Session, ProgramParameters<Input>, ProgramParameters<Output>>) -> Self {
         Self { function }
+    }
+}
+
+impl<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>> Clone for StagedFunction<Input, Output>
+where
+    Input::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Output::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+{
+    fn clone(&self) -> Self {
+        Self { function: self.function.clone() }
     }
 }
 
@@ -1695,87 +1592,6 @@ where
     }
 }
 
-/// Compiles one explicit abstract signature of `function` and returns a [`CompiledFunction`] that executes that
-/// specialization on subsequent calls. Use [`jit`] when runtime calls should select and retain specializations in
-/// the style of `jax.jit`.
-///
-/// Where each entry point of the result runs, and whether it commits its outputs, is stated in
-/// [Where Compiled Functions Run](self#where-compiled-functions-run). Use [`CompiledFunction::compile`] when the
-/// function is fallible or has explicit captures.
-///
-/// The function is traced into a fresh XLA program, in which compiled functions that it calls register their runtime
-/// captures as captures of the new program (refer to [`StagedFunction::call`]). The resulting program is then
-/// compiled and executed against `session`. Its [`CompilationCache`](ryft_core::compilation::CompilationCache)
-/// structurally shares equivalent lowerings even when they originate at different Rust call sites.
-#[track_caller]
-pub fn compile<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>, F>(
-    function: F,
-    input_types: Input,
-    session: &Session,
-    options: CompilationOptions,
-) -> Result<CompiledFunction<Input, Output>, Error>
-where
-    Input::Family: ParameterizedFamily<ArrayType>
-        + ParameterizedFamily<Type>
-        + ParameterizedFamily<Constant>
-        + ParameterizedFamily<ArrayCompilationTracer>
-        + ParameterizedFamily<CompilationTracer<Session>>,
-    Input::ParameterStructure: Hash,
-    Output::Family: ParameterizedFamily<ArrayType>
-        + ParameterizedFamily<Type>
-        + ParameterizedFamily<Constant>
-        + ParameterizedFamily<ArrayCompilationTracer>
-        + ParameterizedFamily<CompilationTracer<Session>>,
-    Output::To<ArrayCompilationTracer>:
-        Parameterized<ArrayCompilationTracer, To<ArrayType> = Output, To<Constant> = Output::To<Constant>>,
-    ProgramParameterValues<Output, CompilationTracer<Session>>: Parameterized<
-            CompilationTracer<Session>,
-            To<Type> = ProgramParameters<Output>,
-            To<Constant> = ProgramConstants<Output>,
-        >,
-    F: FnOnce(Input::To<ArrayCompilationTracer>) -> Output::To<ArrayCompilationTracer>,
-{
-    CompiledFunction::compile(|_, _, inputs| Ok(function(inputs)), Vec::new(), input_types, session, options)
-}
-
-/// Traces `function` into a staged program and returns a [`StagedFunction`] handle, without compiling a PJRT
-/// executable.
-///
-/// This is the counterpart of [`compile`] that only stages. Use it for functions that are composed into larger programs
-/// or transforms through [`StagedFunction::call`] rather than executed directly, so that no executable is built for
-/// them. Compile the staged handle later with [`Session::compile_staged_function`] when direct execution is needed.
-/// `options` are applied to the abstract input signature before tracing and retained for subsequent lowering and
-/// compilation. Use [`StagedFunction::stage`] when the function is fallible or has explicit captures.
-#[track_caller]
-pub fn stage<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>, F>(
-    function: F,
-    input_types: Input,
-    options: CompilationOptions,
-) -> Result<StagedFunction<Input, Output>, Error>
-where
-    Input::Family: ParameterizedFamily<ArrayType>
-        + ParameterizedFamily<Type>
-        + ParameterizedFamily<Constant>
-        + ParameterizedFamily<ArrayCompilationTracer>
-        + ParameterizedFamily<CompilationTracer<Session>>,
-    Input::ParameterStructure: Hash,
-    Output::Family: ParameterizedFamily<ArrayType>
-        + ParameterizedFamily<Type>
-        + ParameterizedFamily<Constant>
-        + ParameterizedFamily<ArrayCompilationTracer>
-        + ParameterizedFamily<CompilationTracer<Session>>,
-    Output::To<ArrayCompilationTracer>:
-        Parameterized<ArrayCompilationTracer, To<ArrayType> = Output, To<Constant> = Output::To<Constant>>,
-    ProgramParameterValues<Output, CompilationTracer<Session>>: Parameterized<
-            CompilationTracer<Session>,
-            To<Type> = ProgramParameters<Output>,
-            To<Constant> = ProgramConstants<Output>,
-        >,
-    F: FnOnce(Input::To<ArrayCompilationTracer>) -> Output::To<ArrayCompilationTracer>,
-{
-    StagedFunction::stage(|_, _, inputs| Ok(function(inputs)), Vec::new(), input_types, options)
-}
-
 /// Traces `function` against `input_types` and returns the abstract output type tree, without lowering or compiling.
 /// Mirrors `jax.eval_shape`.
 #[track_caller]
@@ -1824,6 +1640,181 @@ where
         .map(|r#type| <&ArrayType>::try_from(&r#type).cloned().map_err(ProgramError::from))
         .collect::<Result<Vec<_>, _>>()?;
     Output::from_parameters(output_structure, output_parameters).map_err(Error::from)
+}
+
+/// Traces `function` into a staged program and returns a [`StagedFunction`] handle, without compiling a PJRT
+/// executable.
+///
+/// This is the counterpart of [`compile`] that only stages. Use it for functions that are composed into larger programs
+/// or transforms through [`StagedFunction::call`] rather than executed directly, so that no executable is built for
+/// them. Compile the staged handle later with [`Session::compile_staged_function`] when direct execution is needed.
+/// `options` are applied to the abstract input signature before tracing and retained for subsequent lowering and
+/// compilation. Use [`StagedFunction::stage`] when the function is fallible or has explicit captures.
+#[track_caller]
+pub fn stage<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>, F>(
+    function: F,
+    input_types: Input,
+    options: CompilationOptions,
+) -> Result<StagedFunction<Input, Output>, Error>
+where
+    Input::Family: ParameterizedFamily<ArrayType>
+        + ParameterizedFamily<Type>
+        + ParameterizedFamily<Constant>
+        + ParameterizedFamily<ArrayCompilationTracer>
+        + ParameterizedFamily<CompilationTracer<Session>>,
+    Input::ParameterStructure: Hash,
+    Output::Family: ParameterizedFamily<ArrayType>
+        + ParameterizedFamily<Type>
+        + ParameterizedFamily<Constant>
+        + ParameterizedFamily<ArrayCompilationTracer>
+        + ParameterizedFamily<CompilationTracer<Session>>,
+    Output::To<ArrayCompilationTracer>:
+        Parameterized<ArrayCompilationTracer, To<ArrayType> = Output, To<Constant> = Output::To<Constant>>,
+    ProgramParameterValues<Output, CompilationTracer<Session>>: Parameterized<
+            CompilationTracer<Session>,
+            To<Type> = ProgramParameters<Output>,
+            To<Constant> = ProgramConstants<Output>,
+        >,
+    F: FnOnce(Input::To<ArrayCompilationTracer>) -> Output::To<ArrayCompilationTracer>,
+{
+    StagedFunction::stage(|_, _, inputs| Ok(function(inputs)), Vec::new(), input_types, options)
+}
+
+/// Compiles one explicit abstract signature of `function` and returns a [`CompiledFunction`] that executes that
+/// specialization on subsequent calls. Use [`jit`] when runtime calls should select and retain specializations in
+/// the style of `jax.jit`.
+///
+/// Where each entry point of the result runs, and whether it commits its outputs, is stated in
+/// [Where Compiled Functions Run](self#where-compiled-functions-run). Use [`CompiledFunction::compile`] when the
+/// function is fallible or has explicit captures.
+///
+/// The function is traced into a fresh XLA program, in which compiled functions that it calls register their runtime
+/// captures as captures of the new program (refer to [`StagedFunction::call`]). The resulting program is then
+/// compiled and executed against `session`. Its [`CompilationCache`](ryft_core::compilation::CompilationCache)
+/// structurally shares equivalent lowerings even when they originate at different Rust call sites.
+#[track_caller]
+pub fn compile<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>, F>(
+    function: F,
+    input_types: Input,
+    session: &Session,
+    options: CompilationOptions,
+) -> Result<CompiledFunction<Input, Output>, Error>
+where
+    Input::Family: ParameterizedFamily<ArrayType>
+        + ParameterizedFamily<Type>
+        + ParameterizedFamily<Constant>
+        + ParameterizedFamily<ArrayCompilationTracer>
+        + ParameterizedFamily<CompilationTracer<Session>>,
+    Input::ParameterStructure: Hash,
+    Output::Family: ParameterizedFamily<ArrayType>
+        + ParameterizedFamily<Type>
+        + ParameterizedFamily<Constant>
+        + ParameterizedFamily<ArrayCompilationTracer>
+        + ParameterizedFamily<CompilationTracer<Session>>,
+    Output::To<ArrayCompilationTracer>:
+        Parameterized<ArrayCompilationTracer, To<ArrayType> = Output, To<Constant> = Output::To<Constant>>,
+    ProgramParameterValues<Output, CompilationTracer<Session>>: Parameterized<
+            CompilationTracer<Session>,
+            To<Type> = ProgramParameters<Output>,
+            To<Constant> = ProgramConstants<Output>,
+        >,
+    F: FnOnce(Input::To<ArrayCompilationTracer>) -> Output::To<ArrayCompilationTracer>,
+{
+    CompiledFunction::compile(|_, _, inputs| Ok(function(inputs)), Vec::new(), input_types, session, options)
+}
+
+/// Compiles one heterogeneous signature of `function` for stateful invocation. Use
+/// [`StatefulCompiledFunction::compile`] when the function has explicit captures.
+pub fn compile_statefully<Input, Output, F>(
+    function: F,
+    input_types: Input,
+    session: &Session,
+    options: CompilationOptions,
+) -> Result<StatefulCompiledFunction<Input, Output>, Error>
+where
+    Input: Parameterized<Type>,
+    Input::Family: ParameterizedFamily<Constant> + ParameterizedFamily<CompilationTracer<Session>>,
+    Input::ParameterStructure: Hash,
+    Output: Parameterized<Type>,
+    Output::Family: ParameterizedFamily<Constant> + ParameterizedFamily<CompilationTracer<Session>>,
+    Output::To<CompilationTracer<Session>>:
+        Parameterized<CompilationTracer<Session>, To<Type> = Output, To<Constant> = Output::To<Constant>>,
+    F: FnOnce(Input::To<CompilationTracer<Session>>) -> Result<Output::To<CompilationTracer<Session>>, Error>,
+{
+    StatefulCompiledFunction::compile(move |_, _, inputs| function(inputs), Vec::new(), input_types, session, options)
+}
+
+/// Constructs a retained dispatcher for `function` with the provided `options`. Execute it on concrete arrays through
+/// [`CompiledFunctionDispatcher::execute`], and call it from traces and transforms through
+/// [`CompiledFunctionDispatcher::call`]. Every entry point of the dispatcher runs, and commits its outputs, as the same
+/// entry point of a function compiled for the mesh of `options` does (refer to
+/// [Where Compiled Functions Run](self#where-compiled-functions-run)).
+///
+/// `function` is fallible so that it can reject its inputs while it is traced, and an infallible function returns its
+/// outputs wrapped in [`Ok`].
+pub fn jit<Static, Input, Output, F>(
+    function: F,
+    session: &Session,
+    options: CompilationOptions,
+) -> CompiledFunctionDispatcher<
+    Static,
+    Input,
+    Output,
+    impl Fn(
+        Static,
+        ProgramParameterValues<Input, CompilationTracer<Session>>,
+    ) -> Result<ProgramParameterValues<Output, CompilationTracer<Session>>, Error>,
+>
+where
+    Static: Clone + Debug + Eq + Hash,
+    Input: Parameterized<ArrayType>,
+    Input::ParameterStructure: Eq + Hash,
+    Input::Family: ParameterizedFamily<Type>
+        + ParameterizedFamily<Constant>
+        + ParameterizedFamily<CompilationTracer<Session>>
+        + ParameterizedFamily<ArrayCompilationTracer>,
+    Output: Parameterized<ArrayType>,
+    Output::Family: ParameterizedFamily<Type>
+        + ParameterizedFamily<Constant>
+        + ParameterizedFamily<CompilationTracer<Session>>
+        + ParameterizedFamily<ArrayCompilationTracer>,
+    F: Fn(Static, Input::To<ArrayCompilationTracer>) -> Result<Output::To<ArrayCompilationTracer>, Error>,
+{
+    // Executable and staged specializations both trace this closure, so both stage the output sharding overrides.
+    let output_shardings = options.output_shardings().map(<[Sharding]>::to_vec);
+    let function = move |static_parameters, inputs| {
+        let outputs = function(static_parameters, project::<Input, CompilationTracer<Session>>(inputs)?)?;
+        place(lift::<Output, CompilationTracer<Session>>(outputs)?, output_shardings.as_deref())
+    };
+    CompiledFunctionDispatcher { function: session.jit_with_options(function, options) }
+}
+
+/// Constructs a retained stateful dispatcher for a heterogeneous XLA `function` with the provided `options`.
+///
+/// `function` is fallible so that it can reject its inputs while it is traced, and an infallible function returns its
+/// outputs wrapped in [`Ok`].
+pub fn jit_statefully<Static, Input, Output, F>(
+    function: F,
+    session: &Session,
+    options: CompilationOptions,
+) -> StatefulCompiledFunctionDispatcher<
+    Static,
+    Input,
+    Output,
+    impl Fn(Static, Input::To<CompilationTracer<Session>>) -> Result<Output::To<CompilationTracer<Session>>, Error>,
+>
+where
+    Static: Clone + Debug + Eq + Hash,
+    Input: Parameterized<Type, Family: ParameterizedFamily<Constant> + ParameterizedFamily<CompilationTracer<Session>>>,
+    Input::ParameterStructure: Eq + Hash,
+    Output:
+        Parameterized<Type, Family: ParameterizedFamily<Constant> + ParameterizedFamily<CompilationTracer<Session>>>,
+    F: Fn(Static, Input::To<CompilationTracer<Session>>) -> Result<Output::To<CompilationTracer<Session>>, Error>,
+{
+    let output_shardings = options.output_shardings().map(<[Sharding]>::to_vec);
+    let function =
+        move |static_parameters, inputs| place(function(static_parameters, inputs)?, output_shardings.as_deref());
+    StatefulCompiledFunctionDispatcher { function: session.jit_with_options(function, options) }
 }
 
 /// Internal reparameterization of one public array parameter tree into the production array IR type family.
