@@ -1,34 +1,34 @@
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use ryft_core::{
-    ArrayType, CompilationArtifactExchange, CompilationArtifactExchangePolicy, CompilationCacheDomain, Parameterized,
-    ParameterizedFamily, ProgramError,
+    ArrayType, CompilationArtifactExchange, CompilationArtifactExchangeError, CompilationArtifactExchangePolicy,
+    CompilationCacheDomain, Parameterized, ParameterizedFamily, ProgramError,
 };
 use ryft_pjrt::extensions::profiler::FeedbackDirectedProfile as PjrtFeedbackDirectedProfile;
 use ryft_pjrt::protos::{ProfileDeviceType, ProfileOptions};
 
 use crate::compilation::CompilationError;
 use crate::compilation::functions::ExecutableFunction;
-use crate::compilation::options::{CompilationOptions, FeedbackDirectedProfile};
+use crate::compilation::options::FeedbackDirectedProfile;
 use crate::compilation::programs::{CompiledProgram, LoweredProgram};
 use crate::{Array, Constant, Error, Session, Type, Value};
 
-/// Namespace of the auxiliary disk cache entries that persist aggregated adaptive profiles.
-const ADAPTIVE_PROFILE_CACHE_NAMESPACE: &str = "xla-adaptive-profile-v1";
+/// Namespace of the auxiliary disk cache entries that persist aggregated profiles.
+const PROFILE_CACHE_NAMESPACE: &str = "xla-aggregated-profile-v1";
 
-/// Prefix of the artifact exchange keys under which exchange leaders publish aggregated adaptive profiles, which the
-/// sidecar keys of the profiles follow.
-const ADAPTIVE_PROFILE_EXCHANGE_KEY_PREFIX: &[u8] = b"RYFT-ADAPTIVE-PROFILE-EXCHANGE\0";
+/// Prefix of the artifact exchange keys under which exchange leaders publish aggregated profiles, which the persistent
+/// keys of the profiles follow.
+const PROFILE_EXCHANGE_KEY_PREFIX: &[u8] = b"RYFT-AGGREGATED-PROFILE-EXCHANGE\0";
 
-/// Policy for one adaptive profile-guided recompilation lifecycle.
+/// Policy of the profiling and recompilation lifecycle of one [`ProfileGuidedFunction`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct AdaptiveProfileGuidedOptions {
+pub struct ProfileGuidedOptions {
     /// Number of successful profiles to collect before recompiling.
-    sample_count: usize,
+    profile_count: usize,
 
-    /// Maximum number of executions selected for profiling, including failed attempts.
+    /// Maximum number of profiling attempts, including failed ones.
     maximum_profile_attempts: usize,
 
     /// Percentile in `0..=100` at which OpenXLA aggregates the instruction costs of the collected profiles.
@@ -38,30 +38,31 @@ pub struct AdaptiveProfileGuidedOptions {
     profile_version: i64,
 }
 
-impl AdaptiveProfileGuidedOptions {
-    /// Creates a policy that collects `sample_count` successful profiles in at most `maximum_profile_attempts`
-    /// selected executions, with an aggregation percentile of `90` and a profile version of `0`.
+impl ProfileGuidedOptions {
+    /// Creates a policy that collects `profile_count` successful profiles in at most `maximum_profile_attempts`
+    /// profiling attempts, with an aggregation percentile of `90` and a profile version of `0`.
     ///
     /// # Errors
     ///
-    /// Returns an error when `sample_count` is zero or when `maximum_profile_attempts` is smaller than `sample_count`.
-    pub fn new(sample_count: usize, maximum_profile_attempts: usize) -> Result<Self, Error> {
-        if sample_count == 0 {
+    /// Returns an error when `profile_count` is zero or when `maximum_profile_attempts` is smaller than
+    /// `profile_count`.
+    pub fn new(profile_count: usize, maximum_profile_attempts: usize) -> Result<Self, Error> {
+        if profile_count == 0 {
             return Err(Error::Compilation(CompilationError::InvalidOptions {
-                reason: "adaptive profile `sample_count` must be greater than zero".to_string(),
+                reason: "`profile_count` must be greater than zero".to_string(),
             }));
         }
 
-        if maximum_profile_attempts < sample_count {
+        if maximum_profile_attempts < profile_count {
             return Err(Error::Compilation(CompilationError::InvalidOptions {
-                reason: "adaptive `maximum_profile_attempts` must be at least `sample_count`".to_string(),
+                reason: "`maximum_profile_attempts` must be at least `profile_count`".to_string(),
             }));
         }
 
-        Ok(Self { sample_count, maximum_profile_attempts, aggregation_percentile: 90, profile_version: 0 })
+        Ok(Self { profile_count, maximum_profile_attempts, aggregation_percentile: 90, profile_version: 0 })
     }
 
-    /// Sets the percentile at which OpenXLA aggregates instruction costs.
+    /// Sets the `percentile` at which OpenXLA aggregates instruction costs.
     ///
     /// # Errors
     ///
@@ -69,7 +70,7 @@ impl AdaptiveProfileGuidedOptions {
     pub fn with_aggregation_percentile(mut self, percentile: u8) -> Result<Self, Error> {
         if percentile > 100 {
             return Err(Error::Compilation(CompilationError::InvalidOptions {
-                reason: "adaptive aggregation percentile must be in `0..=100`".to_string(),
+                reason: "`percentile` must be in `0..=100`".to_string(),
             }));
         }
         self.aggregation_percentile = percentile;
@@ -85,11 +86,11 @@ impl AdaptiveProfileGuidedOptions {
 
     /// Returns the required number of successful profiles.
     #[inline]
-    pub fn sample_count(&self) -> usize {
-        self.sample_count
+    pub fn profile_count(&self) -> usize {
+        self.profile_count
     }
 
-    /// Returns the maximum number of selected profiling executions.
+    /// Returns the maximum number of profiling attempts, including failed ones.
     #[inline]
     pub fn maximum_profile_attempts(&self) -> usize {
         self.maximum_profile_attempts
@@ -108,37 +109,37 @@ impl AdaptiveProfileGuidedOptions {
     }
 }
 
-impl Default for AdaptiveProfileGuidedOptions {
+impl Default for ProfileGuidedOptions {
     #[inline]
     fn default() -> Self {
         Self::new(3, 5).unwrap()
     }
 }
 
-/// Observable phase of an adaptive profile-guided executable.
+/// Observable phase of a [`ProfileGuidedFunction`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum AdaptiveProfileGuidedState {
+pub enum ProfileGuidedPhase {
     /// The baseline remains active while successful profiles are collected.
     Profiling {
         /// Number of successful profiles collected so far.
         profiles_collected: usize,
 
-        /// Number of executions selected for profiling so far, including failed attempts.
+        /// Number of profiling attempts resolved so far, including failed ones.
         profile_attempts: usize,
 
-        /// Whether a selected execution is currently being profiled.
+        /// Whether a call currently owns a profiling attempt.
         profile_in_flight: bool,
 
-        /// Reason of the most recent failed profiling attempt or persistent profile restoration, if any.
+        /// Reason of the most recent failed profiling attempt or persisted profile restoration, if any.
         last_failure: Option<String>,
     },
 
-    /// The required samples were collected and one caller is compiling an optimized executable.
+    /// The required profiles were collected and one caller is compiling an optimized executable.
     Compiling {
         /// Number of successful profiles collected.
         profiles_collected: usize,
 
-        /// Number of executions selected for profiling.
+        /// Number of profiling attempts resolved.
         profile_attempts: usize,
     },
 
@@ -147,341 +148,287 @@ pub enum AdaptiveProfileGuidedState {
         /// Number of successful profiles collected, which is zero when a persisted profile was restored.
         profiles_collected: usize,
 
-        /// Number of executions selected for profiling, which is zero when a persisted profile was restored.
+        /// Number of profiling attempts resolved, which is zero when a persisted profile was restored.
         profile_attempts: usize,
     },
 
-    /// Adaptation stopped permanently, and the baseline executable remains active.
+    /// Profiling or recompilation stopped permanently, and the baseline executable remains active.
     Failed {
         /// Number of successful profiles collected.
         profiles_collected: usize,
 
-        /// Number of executions selected for profiling.
+        /// Number of profiling attempts resolved.
         profile_attempts: usize,
 
-        /// Reason why adaptation stopped.
+        /// Reason why profiling or recompilation stopped.
         reason: String,
     },
 }
 
-/// Lock-free activity snapshot for an [`AdaptiveProfileGuidedFunction`].
+/// Snapshot of the activity counters of a [`ProfileGuidedFunction`], which are read without taking a lock.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct AdaptiveProfileGuidedStatistics {
-    /// Total calls dispatched through this wrapper.
-    executions: usize,
+pub struct ProfileGuidedStatistics {
+    /// Total calls of [`ProfileGuidedFunction::execute`].
+    executions: u64,
 
-    /// Calls dispatched to the baseline, including selected profiling calls.
-    baseline_executions: usize,
+    /// Calls dispatched to the baseline, including calls that owned a profiling attempt.
+    baseline_executions: u64,
 
-    /// Baseline calls selected to own a profiling attempt.
-    profiled_executions: usize,
+    /// Profiling attempts that resolved, successfully or not. An attempt whose execution failed is released without
+    /// resolving.
+    profile_attempts: u64,
 
     /// Calls dispatched after an optimized executable was installed.
-    optimized_executions: usize,
+    optimized_executions: u64,
 
-    /// Profiling attempts that failed before yielding an OpenXLA profile.
-    profile_failures: usize,
+    /// Profiling attempts that failed to yield a usable OpenXLA profile.
+    profiling_failures: u64,
 
     /// Profile aggregation and recompilation attempts. This is at most one.
-    recompilations: usize,
+    recompilations: u64,
 
-    /// Terminal aggregation or recompilation failures.
-    recompilation_failures: usize,
+    /// Terminal aggregation, exchange, or recompilation failures.
+    recompilation_failures: u64,
 
     /// Compatible optimized executable installations. This is at most one.
-    executable_replacements: usize,
+    executable_replacements: u64,
 
-    /// Persisted aggregated profiles restored and installed without new sampling.
-    profile_restoration_hits: usize,
+    /// Persisted aggregated profiles restored and installed without new profiling.
+    profile_restoration_hits: u64,
 
-    /// Configured persistent profile lookups that found no sidecar.
-    profile_restoration_misses: usize,
+    /// Persisted profile lookups that found no profile.
+    profile_restoration_misses: u64,
 
-    /// Persistent profile read, validation, or recompilation failures that fell back to bounded sampling.
-    profile_restoration_failures: usize,
+    /// Persisted profile read, compilation, or publication failures that fell back to profiling.
+    profile_restoration_failures: u64,
 
     /// Aggregated profiles persisted after a successful replacement.
-    profile_persistences: usize,
+    persisted_profiles: u64,
 
-    /// Writes of profile sidecars that failed after a successful replacement.
-    profile_persistence_failures: usize,
+    /// Aggregated profile writes that failed after a successful replacement.
+    profile_persistence_failures: u64,
 }
 
-impl AdaptiveProfileGuidedStatistics {
-    /// Returns the total calls dispatched through this wrapper.
+impl ProfileGuidedStatistics {
+    /// Returns the total calls of [`ProfileGuidedFunction::execute`].
     #[inline]
-    pub fn executions(&self) -> usize {
+    pub fn executions(&self) -> u64 {
         self.executions
     }
 
-    /// Returns the calls dispatched to the baseline, including selected profiling calls.
+    /// Returns the calls dispatched to the baseline, including calls that owned a profiling attempt.
     #[inline]
-    pub fn baseline_executions(&self) -> usize {
+    pub fn baseline_executions(&self) -> u64 {
         self.baseline_executions
     }
 
-    /// Returns the baseline calls selected to own a profiling attempt.
+    /// Returns the profiling attempts that resolved, successfully or not.
     #[inline]
-    pub fn profiled_executions(&self) -> usize {
-        self.profiled_executions
+    pub fn profile_attempts(&self) -> u64 {
+        self.profile_attempts
     }
 
     /// Returns the calls dispatched after an optimized executable was installed.
     #[inline]
-    pub fn optimized_executions(&self) -> usize {
+    pub fn optimized_executions(&self) -> u64 {
         self.optimized_executions
     }
 
-    /// Returns the profiling attempts that failed before yielding an OpenXLA profile.
+    /// Returns the profiling attempts that failed to yield a usable OpenXLA profile.
     #[inline]
-    pub fn profile_failures(&self) -> usize {
-        self.profile_failures
+    pub fn profiling_failures(&self) -> u64 {
+        self.profiling_failures
     }
 
     /// Returns the profile aggregation and recompilation attempts. This is at most one.
     #[inline]
-    pub fn recompilations(&self) -> usize {
+    pub fn recompilations(&self) -> u64 {
         self.recompilations
     }
 
-    /// Returns the terminal aggregation or recompilation failures.
+    /// Returns the terminal aggregation, exchange, or recompilation failures.
     #[inline]
-    pub fn recompilation_failures(&self) -> usize {
+    pub fn recompilation_failures(&self) -> u64 {
         self.recompilation_failures
     }
 
     /// Returns the compatible optimized executable installations. This is at most one.
     #[inline]
-    pub fn executable_replacements(&self) -> usize {
+    pub fn executable_replacements(&self) -> u64 {
         self.executable_replacements
     }
 
-    /// Returns the persisted aggregated profiles restored and installed without new sampling.
+    /// Returns the persisted aggregated profiles restored and installed without new profiling.
     #[inline]
-    pub fn profile_restoration_hits(&self) -> usize {
+    pub fn profile_restoration_hits(&self) -> u64 {
         self.profile_restoration_hits
     }
 
-    /// Returns the configured persistent profile lookups that found no sidecar.
+    /// Returns the persisted profile lookups that found no profile.
     #[inline]
-    pub fn profile_restoration_misses(&self) -> usize {
+    pub fn profile_restoration_misses(&self) -> u64 {
         self.profile_restoration_misses
     }
 
-    /// Returns the persistent profile read, validation, or recompilation failures that fell back to bounded sampling.
+    /// Returns the persisted profile read, compilation, or publication failures that fell back to profiling.
     #[inline]
-    pub fn profile_restoration_failures(&self) -> usize {
+    pub fn profile_restoration_failures(&self) -> u64 {
         self.profile_restoration_failures
     }
 
     /// Returns the aggregated profiles persisted after a successful replacement.
     #[inline]
-    pub fn profile_persistences(&self) -> usize {
-        self.profile_persistences
+    pub fn persisted_profiles(&self) -> u64 {
+        self.persisted_profiles
     }
 
-    /// Returns the writes of profile sidecars that failed after a successful replacement.
+    /// Returns the aggregated profile writes that failed after a successful replacement.
     #[inline]
-    pub fn profile_persistence_failures(&self) -> usize {
+    pub fn profile_persistence_failures(&self) -> u64 {
         self.profile_persistence_failures
-    }
-}
-
-/// Counters behind [`AdaptiveProfileGuidedStatistics`], updated with relaxed atomic operations so that dispatch never
-/// takes a lock to record activity.
-#[derive(Default)]
-struct AtomicAdaptiveProfileGuidedStatistics {
-    /// Counter of [`AdaptiveProfileGuidedStatistics::executions`].
-    executions: AtomicUsize,
-
-    /// Counter of [`AdaptiveProfileGuidedStatistics::baseline_executions`].
-    baseline_executions: AtomicUsize,
-
-    /// Counter of [`AdaptiveProfileGuidedStatistics::profiled_executions`].
-    profiled_executions: AtomicUsize,
-
-    /// Counter of [`AdaptiveProfileGuidedStatistics::optimized_executions`].
-    optimized_executions: AtomicUsize,
-
-    /// Counter of [`AdaptiveProfileGuidedStatistics::profile_failures`].
-    profile_failures: AtomicUsize,
-
-    /// Counter of [`AdaptiveProfileGuidedStatistics::recompilations`].
-    recompilations: AtomicUsize,
-
-    /// Counter of [`AdaptiveProfileGuidedStatistics::recompilation_failures`].
-    recompilation_failures: AtomicUsize,
-
-    /// Counter of [`AdaptiveProfileGuidedStatistics::executable_replacements`].
-    executable_replacements: AtomicUsize,
-
-    /// Counter of [`AdaptiveProfileGuidedStatistics::profile_restoration_hits`].
-    profile_restoration_hits: AtomicUsize,
-
-    /// Counter of [`AdaptiveProfileGuidedStatistics::profile_restoration_misses`].
-    profile_restoration_misses: AtomicUsize,
-
-    /// Counter of [`AdaptiveProfileGuidedStatistics::profile_restoration_failures`].
-    profile_restoration_failures: AtomicUsize,
-
-    /// Counter of [`AdaptiveProfileGuidedStatistics::profile_persistences`].
-    profile_persistences: AtomicUsize,
-
-    /// Counter of [`AdaptiveProfileGuidedStatistics::profile_persistence_failures`].
-    profile_persistence_failures: AtomicUsize,
-}
-
-impl AtomicAdaptiveProfileGuidedStatistics {
-    /// Returns a snapshot of all counters. Counters are read independently, so the snapshot need not be consistent
-    /// across counters that concurrent calls update.
-    fn snapshot(&self) -> AdaptiveProfileGuidedStatistics {
-        AdaptiveProfileGuidedStatistics {
-            executions: self.executions.load(Ordering::Relaxed),
-            baseline_executions: self.baseline_executions.load(Ordering::Relaxed),
-            profiled_executions: self.profiled_executions.load(Ordering::Relaxed),
-            optimized_executions: self.optimized_executions.load(Ordering::Relaxed),
-            profile_failures: self.profile_failures.load(Ordering::Relaxed),
-            recompilations: self.recompilations.load(Ordering::Relaxed),
-            recompilation_failures: self.recompilation_failures.load(Ordering::Relaxed),
-            executable_replacements: self.executable_replacements.load(Ordering::Relaxed),
-            profile_restoration_hits: self.profile_restoration_hits.load(Ordering::Relaxed),
-            profile_restoration_misses: self.profile_restoration_misses.load(Ordering::Relaxed),
-            profile_restoration_failures: self.profile_restoration_failures.load(Ordering::Relaxed),
-            profile_persistences: self.profile_persistences.load(Ordering::Relaxed),
-            profile_persistence_failures: self.profile_persistence_failures.load(Ordering::Relaxed),
-        }
     }
 }
 
 // TODO(eaplatanios): Review from here onwards.
 
-/// Executable that performs one bounded adaptive profile-guided recompilation lifecycle at runtime. Clones share
-/// dispatch state. Only a selected profiling call synchronizes its own baseline execution so the XProf trace is
-/// complete. Concurrent calls copy the currently active executable handle and execute without holding the state or
-/// dispatch locks. Recompilation happens at most once and is terminal. It either installs one compatible executable
-/// or records a permanent failure while continuing to serve the baseline.
-pub struct AdaptiveProfileGuidedFunction<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>>
+/// Executable that profiles a bounded number of executions of its baseline at runtime and then recompiles once with
+/// the aggregated profile, which mirrors JAX's automatic Profile-Guided Latency Estimator flow. Created by
+/// [`CompiledFunction::profile_guided`](crate::compilation::CompiledFunction::profile_guided). Clones share their
+/// state.
+///
+/// At most one call at a time owns a profiling attempt, and only that call synchronizes its own baseline execution so
+/// that the XProf trace is complete. Concurrent calls clone the currently active executable handle and execute without
+/// holding any lock. The call that collects the last required profile recompiles inline before it returns, and in a
+/// distributed session whose compilation cache exchanges artifacts it first waits for the profile of the exchange
+/// leader, for as long as it would wait for a compiled artifact. Recompilation happens at most once and is terminal.
+/// It either installs one compatible executable or records a permanent failure while continuing to serve the baseline.
+///
+/// Each process of a distributed session profiles and recompiles on its own, so processes can switch from the baseline
+/// to the optimized executable at different calls, and one process can execute the baseline while another executes
+/// the optimized executable for the same call.
+pub struct ProfileGuidedFunction<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>>
 where
     Input::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
     Output::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
 {
     /// State shared by all clones of this function.
-    inner: Arc<AdaptiveProfileGuidedFunctionInner<Input, Output>>,
+    state: Arc<ProfileGuidedFunctionState<Input, Output>>,
 }
 
-impl<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>> AdaptiveProfileGuidedFunction<Input, Output>
+impl<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>> ProfileGuidedFunction<Input, Output>
 where
     Input::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
     Output::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
 {
-    /// Creates an adaptive function over `baseline`, the executable compiled from `lowered_program`, and installs an
-    /// executable compiled with a persisted profile right away when the disk cache holds one.
+    /// Creates a function over `baseline`, the executable compiled from `lowered_program`, and installs an executable
+    /// compiled with a persisted profile right away when the disk cache holds one.
     ///
     /// # Errors
     ///
-    /// Returns an error when `compilation_options` already carry a feedback-directed profile, when the platform of
+    /// Returns an error when `lowered_program` already carries a feedback-directed profile, when the platform of
     /// `session` is neither CUDA nor ROCm, when the client has no profiler extension, or when the persistent key of the
     /// profile cannot be computed.
     pub(crate) fn new(
         session: Session,
         baseline: ExecutableFunction<Input, Output>,
         lowered_program: LoweredProgram,
-        compilation_options: CompilationOptions,
-        options: AdaptiveProfileGuidedOptions,
+        options: ProfileGuidedOptions,
     ) -> Result<Self, Error> {
-        if compilation_options.feedback_directed_profile().is_some() {
+        let profiled = lowered_program
+            .invocation()
+            .pjrt_compilation_options()
+            .executable_build_options
+            .as_ref()
+            .is_some_and(|build_options| !build_options.fdo_profile.is_empty());
+        if profiled {
             return Err(Error::Compilation(CompilationError::InvalidOptions {
-                reason: "adaptive profile-guided recompilation requires an unprofiled baseline".to_string(),
+                reason: "profile-guided recompilation requires an unprofiled baseline".to_string(),
             }));
         }
         let client = session.client();
-        validate_adaptive_profile_guided_platform(client.platform_name()?.as_ref())?;
+        validate_profile_guided_platform(client.platform_name()?.as_ref())?;
         client.profiler_extension()?;
-        let profile_sidecar_key = adaptive_profile_sidecar_key(&session, &lowered_program, options)?;
+        let profile_key = persistent_profile_key(&session, &lowered_program, options)?;
         let function = Self {
-            inner: Arc::new(AdaptiveProfileGuidedFunctionInner {
+            state: Arc::new(ProfileGuidedFunctionState {
                 session,
-                active: RwLock::new(baseline.clone()),
+                lifecycle: Mutex::new(ProfileGuidedLifecycle::new(baseline.clone())),
                 baseline,
                 program: lowered_program,
                 options,
-                profile_sidecar_key,
-                state: Mutex::new(AdaptiveProfileGuidedStateMachine::new()),
-                statistics: AtomicAdaptiveProfileGuidedStatistics::default(),
+                profile_key,
+                statistics: ProfileGuidedStatisticsAccumulator::default(),
             }),
         };
         function.restore_persisted_profile();
         Ok(function)
     }
 
-    /// Returns this dispatcher's immutable sampling and aggregation policy.
+    /// Returns the immutable profiling and aggregation policy of this function.
     #[inline]
-    pub fn options(&self) -> AdaptiveProfileGuidedOptions {
-        self.inner.options
+    pub fn options(&self) -> ProfileGuidedOptions {
+        self.state.options
     }
 
-    /// Returns a point-in-time lifecycle state snapshot.
-    pub fn state(&self) -> AdaptiveProfileGuidedState {
-        self.inner
-            .state
-            .lock()
-            .expect("adaptive profile-guided state mutex should not be poisoned")
-            .state
-            .clone()
+    /// Returns a snapshot of the current [`ProfileGuidedPhase`].
+    pub fn phase(&self) -> ProfileGuidedPhase {
+        self.lifecycle().phase.clone()
     }
 
-    /// Returns a lock-free activity snapshot.
+    /// Returns a snapshot of the [`ProfileGuidedStatistics`], which takes no lock.
     #[inline]
-    pub fn statistics(&self) -> AdaptiveProfileGuidedStatistics {
-        self.inner.statistics.snapshot()
+    pub fn statistics(&self) -> ProfileGuidedStatistics {
+        self.state.statistics.snapshot()
     }
 
-    /// Returns the flat output types of the currently active compatible executable.
+    /// Returns the flat output types of the currently active executable. A replacement may place an output that the
+    /// lowering left open differently from the baseline, so these types can change when the optimized executable is
+    /// installed.
     pub fn output_types(&self) -> Vec<ArrayType> {
-        self.inner
-            .active
-            .read()
-            .expect("adaptive executable lock should not be poisoned")
-            .output_types()
-            .to_vec()
+        self.lifecycle().active.output_types().to_vec()
     }
 
-    /// Executes with the active executable and advances adaptive profiling when this call wins ownership.
-    pub fn interpret(&self, inputs: Input::To<Array>) -> Result<Output::To<Array>, Error>
+    /// Executes the active executable on `inputs`. When this call claims a profiling attempt, it executes the baseline
+    /// under the profiler and, if it collects the last required profile, recompiles before returning.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the execution. Profiling, aggregation, exchange, and recompilation failures are recorded
+    /// in [`Self::phase`] and [`Self::statistics`] instead.
+    pub fn execute(&self, inputs: Input::To<Array>) -> Result<Output::To<Array>, Error>
     where
         Input::Family: ParameterizedFamily<Array> + ParameterizedFamily<Value>,
         Output::Family: ParameterizedFamily<Array> + ParameterizedFamily<Value>,
         Output::To<Array>:
             Parameterized<Array, Family = Output::Family, ParameterStructure = Output::ParameterStructure>,
     {
-        self.inner.statistics.executions.fetch_add(1, Ordering::Relaxed);
-        let (dispatch, executable) = {
-            let mut state =
-                self.inner.state.lock().expect("adaptive profile-guided state mutex should not be poisoned");
-            let dispatch = state.claim_dispatch(self.inner.options);
-            let executable = self.inner.active.read().expect("adaptive executable lock should not be poisoned").clone();
-            (dispatch, executable)
-        };
+        self.state.statistics.executions.fetch_add(1, Ordering::Relaxed);
+        let (dispatch, executable) = self.lifecycle().claim_dispatch(self.state.options);
         match dispatch {
-            AdaptiveDispatch::Profile => {
-                self.inner.statistics.baseline_executions.fetch_add(1, Ordering::Relaxed);
-                self.inner.statistics.profiled_executions.fetch_add(1, Ordering::Relaxed);
+            ProfileGuidedDispatch::ProfiledBaseline => {
+                self.state.statistics.baseline_executions.fetch_add(1, Ordering::Relaxed);
                 self.profile_baseline(executable, inputs)
             }
-            AdaptiveDispatch::Baseline => {
-                self.inner.statistics.baseline_executions.fetch_add(1, Ordering::Relaxed);
-                executable.execute(&self.inner.session, inputs)
+            ProfileGuidedDispatch::Baseline => {
+                self.state.statistics.baseline_executions.fetch_add(1, Ordering::Relaxed);
+                executable.execute(&self.state.session, inputs)
             }
-            AdaptiveDispatch::Optimized => {
-                self.inner.statistics.optimized_executions.fetch_add(1, Ordering::Relaxed);
-                executable.execute(&self.inner.session, inputs)
+            ProfileGuidedDispatch::Optimized => {
+                self.state.statistics.optimized_executions.fetch_add(1, Ordering::Relaxed);
+                executable.execute(&self.state.session, inputs)
             }
         }
     }
 
+    /// Locks and returns the [`ProfileGuidedLifecycle`] of this function.
+    fn lifecycle(&self) -> MutexGuard<'_, ProfileGuidedLifecycle<ExecutableFunction<Input, Output>>> {
+        self.state.lifecycle.lock().expect("profile-guided lifecycle mutex should not be poisoned")
+    }
+
     /// Executes `executable`, which is the baseline, under the profiler and records the resulting profile, recompiling
-    /// once enough profiles were collected. Profiler failures are recorded as failed attempts while the outputs of the
-    /// execution are still returned.
+    /// once enough profiles were collected. A profiler that cannot be created or started fails the attempt, and the
+    /// call then executes without it. A failed execution releases the attempt without counting it, unless stopping the
+    /// profiler fails as well.
     fn profile_baseline(
         &self,
         executable: ExecutableFunction<Input, Output>,
@@ -493,6 +440,7 @@ where
         Output::To<Array>:
             Parameterized<Array, Family = Output::Family, ParameterStructure = Output::ParameterStructure>,
     {
+        let session = &self.state.session;
         let profiler_options = ProfileOptions {
             version: 1,
             device_type: ProfileDeviceType::Gpu as i32,
@@ -503,78 +451,71 @@ where
             raise_error_on_start_failure: true,
             ..ProfileOptions::default()
         };
-        let profiler = match self.inner.session.client().profiler(&profiler_options) {
+        let profiler = match session.client().profiler(&profiler_options) {
             Ok(profiler) => profiler,
             Err(error) => {
-                let outputs = executable.execute(&self.inner.session, inputs)?;
-                self.record_profile_failure(error.to_string());
-                return Ok(outputs);
+                self.record_profiling_failure(error.to_string());
+                return executable.execute(session, inputs);
             }
         };
         if let Err(error) = profiler.start() {
-            let outputs = executable.execute(&self.inner.session, inputs)?;
-            self.record_profile_failure(error.to_string());
-            return Ok(outputs);
+            self.record_profiling_failure(error.to_string());
+            return executable.execute(session, inputs);
         }
-        let execution = match executable.execute_async(&self.inner.session, inputs) {
-            Ok(execution) => execution,
-            Err(error) => {
-                let reason = match profiler.stop() {
-                    Ok(()) => error.to_string(),
-                    Err(stop_error) => format!("{error}; profiler stop also failed: {stop_error}"),
-                };
-                self.record_profile_failure(reason);
-                return Err(error);
-            }
-        };
-        let outputs = match execution.block_until_ready() {
+        let outputs =
+            executable.execute_async(session, inputs).and_then(|execution| Ok(execution.block_until_ready()?));
+        let outputs = match outputs {
             Ok(outputs) => outputs,
             Err(error) => {
-                let reason = match profiler.stop() {
-                    Ok(()) => error.to_string(),
-                    Err(stop_error) => format!("{error}; profiler stop also failed: {stop_error}"),
-                };
-                self.record_profile_failure(reason);
-                return Err(error.into());
+                match profiler.stop() {
+                    Ok(()) => self.lifecycle().release_profiling_attempt(),
+                    Err(stop_error) => {
+                        self.record_profiling_failure(format!("{error}; profiler stop also failed: {stop_error}"));
+                    }
+                }
+                return Err(error);
             }
         };
         let profile = profiler
             .stop()
             .and_then(|()| profiler.results())
-            .and_then(|results| PjrtFeedbackDirectedProfile::from_x_space(&results));
+            .and_then(|results| PjrtFeedbackDirectedProfile::from_x_space(&results))
+            .map_err(|error| error.to_string())
+            .and_then(|profile| {
+                if profile.bytes().is_empty() {
+                    Err("profiler trace contains no instruction costs".to_string())
+                } else {
+                    Ok(profile)
+                }
+            });
         match profile {
             Ok(profile) => {
-                let profiles = self
-                    .inner
-                    .state
-                    .lock()
-                    .expect("adaptive profile-guided state mutex should not be poisoned")
-                    .profile_succeeded(profile, self.inner.options);
-                if let Some(profiles) = profiles {
-                    self.recompile(profiles);
+                self.state.statistics.profile_attempts.fetch_add(1, Ordering::Relaxed);
+                let profiles = self.lifecycle().profile_succeeded(profile, self.state.options);
+                match profiles {
+                    Some(profiles) => self.recompile(profiles),
+                    None => self.publish_failure(),
                 }
             }
-            Err(error) => self.record_profile_failure(error.to_string()),
+            Err(reason) => self.record_profiling_failure(reason),
         }
         Ok(outputs)
     }
 
     /// Records one failed profiling attempt.
-    fn record_profile_failure(&self, reason: String) {
-        self.inner.statistics.profile_failures.fetch_add(1, Ordering::Relaxed);
-        self.inner
-            .state
-            .lock()
-            .expect("adaptive profile-guided state mutex should not be poisoned")
-            .profile_failed(reason, self.inner.options);
+    fn record_profiling_failure(&self, reason: String) {
+        self.state.statistics.profile_attempts.fetch_add(1, Ordering::Relaxed);
+        self.state.statistics.profiling_failures.fetch_add(1, Ordering::Relaxed);
+        self.lifecycle().profiling_failed(reason, self.state.options);
+        self.publish_failure();
     }
 
     /// Compiles the baseline lowering with the aggregated `profile` attached and validates the result as a replacement
     /// of the baseline executable.
-    fn compile_profile(&self, profile: Vec<u8>) -> Result<ExecutableFunction<Input, Output>, Error> {
-        let profile = FeedbackDirectedProfile::new(profile).with_version(self.inner.options.profile_version);
-        let lowered_program = self.inner.program.clone().with_feedback_directed_profile(profile);
-        let session = &self.inner.session;
+    fn compile_with_profile(&self, profile: &[u8]) -> Result<ExecutableFunction<Input, Output>, Error> {
+        let profile = FeedbackDirectedProfile::new(profile).with_version(self.state.options.profile_version);
+        let lowered_program = self.state.program.clone().with_feedback_directed_profile(profile);
+        let session = &self.state.session;
         let program = session.compilation_cache().compile(session, &lowered_program)?;
 
         // A program from the cache may have been compiled, or persisted and restored, for another lowering with the
@@ -582,58 +523,46 @@ where
         // from those that this lowering requests, and its boundary types have the dimension variable identities of
         // that lowering, so it takes both from this lowering, as `CompilationDomain::compile` does for every request.
         let program = CompiledProgram::rebound_to(program, &lowered_program);
-        session.replace_executable_program(&self.inner.baseline, program)
+        session.replace_executable_program(&self.state.baseline, program)
     }
 
     /// Installs an executable compiled with the persisted aggregated profile, if the disk cache holds one. Failures
     /// are recorded and leave the function profiling.
     fn restore_persisted_profile(&self) {
-        let Some(key) = self.inner.profile_sidecar_key.as_deref() else {
+        let Some(key) = self.state.profile_key.as_deref() else {
             return;
         };
-        let Some(disk_cache) = self.inner.session.compilation_cache().disk_cache() else {
+        let Some(disk_cache) = self.state.session.compilation_cache().disk_cache() else {
             return;
         };
-        let profile = match disk_cache.get_auxiliary(ADAPTIVE_PROFILE_CACHE_NAMESPACE, key) {
-            Ok(Some(profile)) => profile,
+        let restored = match disk_cache.get_auxiliary(PROFILE_CACHE_NAMESPACE, key) {
+            Ok(Some(profile)) => self
+                .compile_with_profile(&profile)
+                .and_then(|optimized| {
+                    // An exchange leader publishes the restored profile only once it compiled, because the other
+                    // processes of a distributed session wait for it when they recompile after collecting profiles of
+                    // their own, and a profile that fails to compile would fail their recompilations as well.
+                    if let Some(exchange) = self.profile_exchange().filter(ProfileExchange::is_leader) {
+                        exchange.publish(&profile)?;
+                    }
+                    Ok(optimized)
+                })
+                .map_err(|error| error.to_string()),
             Ok(None) => {
-                self.inner.statistics.profile_restoration_misses.fetch_add(1, Ordering::Relaxed);
+                self.state.statistics.profile_restoration_misses.fetch_add(1, Ordering::Relaxed);
                 return;
             }
-            Err(error) => {
-                self.inner.statistics.profile_restoration_failures.fetch_add(1, Ordering::Relaxed);
-                self.inner
-                    .state
-                    .lock()
-                    .expect("adaptive profile-guided state mutex should not be poisoned")
-                    .profile_restore_failed(error.to_string());
-                return;
-            }
+            Err(error) => Err(error.to_string()),
         };
-
-        // An exchange leader publishes the restored profile, because the other processes of a distributed session wait
-        // for it when they recompile after sampling profiles of their own.
-        let published = match self.profile_exchange() {
-            Some(exchange) if exchange.is_leader() => exchange.publish(&profile),
-            _ => Ok(()),
-        };
-        match published.and_then(|()| self.compile_profile(profile)) {
-            Ok(candidate) => {
-                let mut state =
-                    self.inner.state.lock().expect("adaptive profile-guided state mutex should not be poisoned");
-                *self.inner.active.write().expect("adaptive executable lock should not be poisoned") = candidate;
-                state.profile_restored();
-                drop(state);
-                self.inner.statistics.profile_restoration_hits.fetch_add(1, Ordering::Relaxed);
-                self.inner.statistics.executable_replacements.fetch_add(1, Ordering::Relaxed);
+        match restored {
+            Ok(optimized) => {
+                self.lifecycle().profile_restored(optimized);
+                self.state.statistics.profile_restoration_hits.fetch_add(1, Ordering::Relaxed);
+                self.state.statistics.executable_replacements.fetch_add(1, Ordering::Relaxed);
             }
-            Err(error) => {
-                self.inner.statistics.profile_restoration_failures.fetch_add(1, Ordering::Relaxed);
-                self.inner
-                    .state
-                    .lock()
-                    .expect("adaptive profile-guided state mutex should not be poisoned")
-                    .profile_restore_failed(error.to_string());
+            Err(reason) => {
+                self.state.statistics.profile_restoration_failures.fetch_add(1, Ordering::Relaxed);
+                self.lifecycle().profile_restoration_failed(reason);
             }
         }
     }
@@ -641,94 +570,168 @@ where
     /// Persists the aggregated `profile` in the disk cache, counting rather than propagating failures. Among the
     /// processes of a distributed session that share their profile, only the exchange leader persists it.
     fn persist_profile(&self, profile: &[u8]) {
-        let Some(key) = self.inner.profile_sidecar_key.as_deref() else {
+        let Some(key) = self.state.profile_key.as_deref() else {
             return;
         };
-        let Some(disk_cache) = self.inner.session.compilation_cache().disk_cache() else {
+        let Some(disk_cache) = self.state.session.compilation_cache().disk_cache() else {
             return;
         };
         if self.profile_exchange().is_some_and(|exchange| !exchange.is_leader()) {
             return;
         }
-        match disk_cache.put_auxiliary(ADAPTIVE_PROFILE_CACHE_NAMESPACE, key, profile) {
+        match disk_cache.put_auxiliary(PROFILE_CACHE_NAMESPACE, key, profile) {
             Ok(()) => {
-                self.inner.statistics.profile_persistences.fetch_add(1, Ordering::Relaxed);
+                self.state.statistics.persisted_profiles.fetch_add(1, Ordering::Relaxed);
             }
             Err(_) => {
-                self.inner.statistics.profile_persistence_failures.fetch_add(1, Ordering::Relaxed);
+                self.state.statistics.profile_persistence_failures.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
 
     /// Aggregates `profiles`, converges on one profile with the other processes of a distributed session (refer to
-    /// [`AdaptiveProfileExchange::share`]), compiles the optimized executable, and installs it, or stops adaptation
-    /// permanently when aggregation, sharing, or compilation fails.
+    /// [`ProfileExchange::resolve`]), compiles the optimized executable, and installs it, or stops permanently when
+    /// aggregation, the exchange, or compilation fails.
     fn recompile(&self, profiles: Vec<PjrtFeedbackDirectedProfile>) {
-        self.inner.statistics.recompilations.fetch_add(1, Ordering::Relaxed);
-        let profile =
-            PjrtFeedbackDirectedProfile::aggregated(profiles.as_slice(), self.inner.options.aggregation_percentile)
+        self.state.statistics.recompilations.fetch_add(1, Ordering::Relaxed);
+        let compiled =
+            PjrtFeedbackDirectedProfile::aggregated(profiles.as_slice(), self.state.options.aggregation_percentile)
                 .map_err(Error::from)
+                .map(|profile| profile.bytes().to_vec())
                 .and_then(|profile| match self.profile_exchange() {
-                    Some(exchange) => exchange.share(profile.bytes().to_vec()),
-                    None => Ok(profile.bytes().to_vec()),
-                });
-        let (profile, candidate) = match profile {
-            Ok(profile) => {
-                let candidate = self.compile_profile(profile.clone());
-                (Some(profile), candidate)
-            }
-            Err(error) => (None, Err(error)),
-        };
-        match candidate {
-            Ok(candidate) => {
-                let mut state =
-                    self.inner.state.lock().expect("adaptive profile-guided state mutex should not be poisoned");
-                *self.inner.active.write().expect("adaptive executable lock should not be poisoned") = candidate;
-                state.compilation_succeeded();
-                drop(state);
-                self.inner.statistics.executable_replacements.fetch_add(1, Ordering::Relaxed);
-                self.persist_profile(&profile.unwrap());
+                    Some(exchange) => exchange.resolve(profile),
+                    None => Ok(profile),
+                })
+                .and_then(|profile| Ok((self.compile_with_profile(&profile)?, profile)));
+        match compiled {
+            Ok((optimized, profile)) => {
+                self.lifecycle().compilation_succeeded(optimized);
+                self.state.statistics.executable_replacements.fetch_add(1, Ordering::Relaxed);
+                self.persist_profile(&profile);
             }
             Err(error) => {
-                self.inner.statistics.recompilation_failures.fetch_add(1, Ordering::Relaxed);
-                self.inner
-                    .state
-                    .lock()
-                    .expect("adaptive profile-guided state mutex should not be poisoned")
-                    .compilation_failed(error.to_string());
+                self.state.statistics.recompilation_failures.fetch_add(1, Ordering::Relaxed);
+                self.lifecycle().compilation_failed(error.to_string());
+                self.publish_failure();
             }
+        }
+    }
+
+    /// Publishes the reason of a [`ProfileGuidedPhase::Failed`] phase through the profile exchange when this process
+    /// leads it, so that the other processes of a distributed session stop waiting for a profile that will never be
+    /// published. The lifecycle mutex is not held while publishing. A failed publication is appended to the reason.
+    /// Publishing after a profile was already published is harmless, because the first record for a key stays
+    /// authoritative.
+    fn publish_failure(&self) {
+        let Some(exchange) = self.profile_exchange().filter(ProfileExchange::is_leader) else {
+            return;
+        };
+        let reason = match &self.lifecycle().phase {
+            ProfileGuidedPhase::Failed { reason, .. } => reason.clone(),
+            _ => return,
+        };
+        if let Err(error) = exchange.publish_failure(&reason)
+            && let ProfileGuidedPhase::Failed { reason, .. } = &mut self.lifecycle().phase
+        {
+            reason.push_str(&format!("; notifying the other processes also failed: {error}"));
         }
     }
 
     /// Returns the exchange through which the processes of a distributed session share the aggregated profile, or
     /// [`None`] when the compilation cache of the session has no active artifact exchange.
-    fn profile_exchange(&self) -> Option<AdaptiveProfileExchange<'_>> {
-        let key = self.inner.profile_sidecar_key.as_deref()?;
-        let session = &self.inner.session;
+    fn profile_exchange(&self) -> Option<ProfileExchange<'_>> {
+        let key = self.state.profile_key.as_deref()?;
+        let session = &self.state.session;
         let cache = session.compilation_cache();
-        let leader = session.artifact_exchange_leader(&self.inner.program);
-        AdaptiveProfileExchange::new(cache.artifact_exchange(), cache.artifact_exchange_policy(), key, leader)
+        let leader = session.artifact_exchange_leader(&self.state.program);
+        ProfileExchange::new(cache.artifact_exchange(), cache.artifact_exchange_policy(), key, leader)
     }
 }
 
-impl<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>> Clone
-    for AdaptiveProfileGuidedFunction<Input, Output>
+impl<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>> Clone for ProfileGuidedFunction<Input, Output>
 where
     Input::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
     Output::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
 {
     #[inline]
     fn clone(&self) -> Self {
-        Self { inner: Arc::clone(&self.inner) }
+        Self { state: Arc::clone(&self.state) }
     }
 }
 
-/// State shared by the clones of an [`AdaptiveProfileGuidedFunction`]. The `active` lock is only ever taken while the
-/// `state` mutex is held, and neither is held while an executable executes or compiles. A call claims its dispatch and
-/// clones the active executable handle under one hold of the `state` mutex, and the single caller that owns
-/// recompilation or restoration replaces the executable and advances the state under one hold as well.
-/// A call therefore always executes the executable that its dispatch names.
-struct AdaptiveProfileGuidedFunctionInner<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>>
+/// Counters behind [`ProfileGuidedStatistics`], updated with relaxed atomic operations so that recording activity
+/// never takes a lock.
+#[derive(Default)]
+struct ProfileGuidedStatisticsAccumulator {
+    /// Counter of [`ProfileGuidedStatistics::executions`].
+    executions: AtomicU64,
+
+    /// Counter of [`ProfileGuidedStatistics::baseline_executions`].
+    baseline_executions: AtomicU64,
+
+    /// Counter of [`ProfileGuidedStatistics::profile_attempts`].
+    profile_attempts: AtomicU64,
+
+    /// Counter of [`ProfileGuidedStatistics::optimized_executions`].
+    optimized_executions: AtomicU64,
+
+    /// Counter of [`ProfileGuidedStatistics::profiling_failures`].
+    profiling_failures: AtomicU64,
+
+    /// Counter of [`ProfileGuidedStatistics::recompilations`].
+    recompilations: AtomicU64,
+
+    /// Counter of [`ProfileGuidedStatistics::recompilation_failures`].
+    recompilation_failures: AtomicU64,
+
+    /// Counter of [`ProfileGuidedStatistics::executable_replacements`].
+    executable_replacements: AtomicU64,
+
+    /// Counter of [`ProfileGuidedStatistics::profile_restoration_hits`].
+    profile_restoration_hits: AtomicU64,
+
+    /// Counter of [`ProfileGuidedStatistics::profile_restoration_misses`].
+    profile_restoration_misses: AtomicU64,
+
+    /// Counter of [`ProfileGuidedStatistics::profile_restoration_failures`].
+    profile_restoration_failures: AtomicU64,
+
+    /// Counter of [`ProfileGuidedStatistics::persisted_profiles`].
+    persisted_profiles: AtomicU64,
+
+    /// Counter of [`ProfileGuidedStatistics::profile_persistence_failures`].
+    profile_persistence_failures: AtomicU64,
+}
+
+impl ProfileGuidedStatisticsAccumulator {
+    /// Returns a snapshot of all counters. Counters are read independently, so the snapshot need not be consistent
+    /// across counters that concurrent calls update.
+    fn snapshot(&self) -> ProfileGuidedStatistics {
+        ProfileGuidedStatistics {
+            executions: self.executions.load(Ordering::Relaxed),
+            baseline_executions: self.baseline_executions.load(Ordering::Relaxed),
+            profile_attempts: self.profile_attempts.load(Ordering::Relaxed),
+            optimized_executions: self.optimized_executions.load(Ordering::Relaxed),
+            profiling_failures: self.profiling_failures.load(Ordering::Relaxed),
+            recompilations: self.recompilations.load(Ordering::Relaxed),
+            recompilation_failures: self.recompilation_failures.load(Ordering::Relaxed),
+            executable_replacements: self.executable_replacements.load(Ordering::Relaxed),
+            profile_restoration_hits: self.profile_restoration_hits.load(Ordering::Relaxed),
+            profile_restoration_misses: self.profile_restoration_misses.load(Ordering::Relaxed),
+            profile_restoration_failures: self.profile_restoration_failures.load(Ordering::Relaxed),
+            persisted_profiles: self.persisted_profiles.load(Ordering::Relaxed),
+            profile_persistence_failures: self.profile_persistence_failures.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// State shared by the clones of a [`ProfileGuidedFunction`]. Its single `lifecycle` mutex guards the phase, the
+/// collected profiles, and the active executable together, and it is never held while an executable executes or
+/// compiles or while the profile exchange is used. A call claims its dispatch and clones the active executable handle
+/// under one hold of the mutex, and the single caller that owns recompilation or restoration installs the optimized
+/// executable and advances the phase under one hold as well. A call therefore always executes the executable that its
+/// dispatch names.
+struct ProfileGuidedFunctionState<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>>
 where
     Input::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
     Output::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
@@ -739,32 +742,28 @@ where
     /// Unprofiled baseline executable, which also defines the invocation contract of every replacement.
     baseline: ExecutableFunction<Input, Output>,
 
-    /// Executable that calls currently dispatch to, which is the baseline until an optimized executable is installed.
-    active: RwLock<ExecutableFunction<Input, Output>>,
-
     /// Lowering of the baseline, which recompilation reuses with a feedback-directed profile attached.
     program: LoweredProgram,
 
-    /// Sampling and aggregation policy.
-    options: AdaptiveProfileGuidedOptions,
+    /// Profiling and aggregation policy.
+    options: ProfileGuidedOptions,
 
-    // TODO(eaplatanios): What is "sidecar" here? Is this new terminology that we can (and should?) avoid?
     /// Key of the persisted aggregated profile, which also addresses it in the artifact exchange, or [`None`] when
     /// profiles are neither persisted nor exchanged.
-    profile_sidecar_key: Option<Vec<u8>>,
+    profile_key: Option<Vec<u8>>,
 
-    /// Lifecycle state and collected profiles.
-    state: Mutex<AdaptiveProfileGuidedStateMachine>,
+    /// Phase, collected profiles, and active executable.
+    lifecycle: Mutex<ProfileGuidedLifecycle<ExecutableFunction<Input, Output>>>,
 
-    /// Current [`AtomicAdaptiveProfileGuidedStatistics`].
-    statistics: AtomicAdaptiveProfileGuidedStatistics,
+    /// Activity counters behind [`ProfileGuidedFunction::statistics`].
+    statistics: ProfileGuidedStatisticsAccumulator,
 }
 
-/// Executable that one call of an [`AdaptiveProfileGuidedFunction`] is dispatched to.
+/// Executable that one call of a [`ProfileGuidedFunction`] is dispatched to.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum AdaptiveDispatch {
+enum ProfileGuidedDispatch {
     /// The baseline executable, executed under the profiler because this call owns a profiling attempt.
-    Profile,
+    ProfiledBaseline,
 
     /// The baseline executable, executed without profiling.
     Baseline,
@@ -773,101 +772,116 @@ enum AdaptiveDispatch {
     Optimized,
 }
 
-/// Lifecycle state of an [`AdaptiveProfileGuidedFunction`] together with the profiles collected so far.
-struct AdaptiveProfileGuidedStateMachine {
-    /// Observable lifecycle phase.
-    state: AdaptiveProfileGuidedState,
+/// Lifecycle of a [`ProfileGuidedFunction`], which is its phase together with the profiles collected so far and the
+/// executable that calls are dispatched to. `Executable` is an [`ExecutableFunction`] in production, and the parameter
+/// keeps the lifecycle testable without a compiled function.
+struct ProfileGuidedLifecycle<Executable> {
+    /// Observable phase.
+    phase: ProfileGuidedPhase,
 
-    /// Successful profiles collected while profiling, cleared once compilation succeeds or fails.
+    /// Successful profiles collected while profiling, which are handed to recompilation or cleared once profiling
+    /// stops.
     profiles: Vec<PjrtFeedbackDirectedProfile>,
+
+    /// Executable that calls are dispatched to, which is the baseline until an optimized executable is installed.
+    active: Executable,
 }
 
-impl AdaptiveProfileGuidedStateMachine {
-    /// Creates a state machine that is profiling and has collected no profiles.
-    fn new() -> Self {
+impl<Executable: Clone> ProfileGuidedLifecycle<Executable> {
+    /// Creates a lifecycle that is profiling `baseline` and has collected no profiles.
+    fn new(baseline: Executable) -> Self {
         Self {
-            state: AdaptiveProfileGuidedState::Profiling {
+            phase: ProfileGuidedPhase::Profiling {
                 profiles_collected: 0,
                 profile_attempts: 0,
                 profile_in_flight: false,
                 last_failure: None,
             },
             profiles: Vec::new(),
+            active: baseline,
         }
     }
 
-    /// Selects the executable for one call. A call claims a profiling attempt, which it then owns, only while no other
-    /// attempt is in flight and the attempt budget of `options` is not exhausted.
-    fn claim_dispatch(&mut self, options: AdaptiveProfileGuidedOptions) -> AdaptiveDispatch {
-        match &mut self.state {
-            AdaptiveProfileGuidedState::Profiling { profile_attempts, profile_in_flight, .. }
+    /// Selects the dispatch of one call and returns it together with the active executable. A call claims a profiling
+    /// attempt, which it then owns, only while no other attempt is in flight and the attempt budget of `options` is not
+    /// exhausted. Attempts are counted when they resolve, and at most one is in flight, so the budget check is exact.
+    fn claim_dispatch(&mut self, options: ProfileGuidedOptions) -> (ProfileGuidedDispatch, Executable) {
+        let dispatch = match &mut self.phase {
+            ProfileGuidedPhase::Profiling { profile_attempts, profile_in_flight, .. }
                 if !*profile_in_flight && *profile_attempts < options.maximum_profile_attempts =>
             {
-                *profile_attempts += 1;
                 *profile_in_flight = true;
-                AdaptiveDispatch::Profile
+                ProfileGuidedDispatch::ProfiledBaseline
             }
-            AdaptiveProfileGuidedState::Optimized { .. } => AdaptiveDispatch::Optimized,
-            AdaptiveProfileGuidedState::Profiling { .. }
-            | AdaptiveProfileGuidedState::Compiling { .. }
-            | AdaptiveProfileGuidedState::Failed { .. } => AdaptiveDispatch::Baseline,
+            ProfileGuidedPhase::Optimized { .. } => ProfileGuidedDispatch::Optimized,
+            ProfileGuidedPhase::Profiling { .. }
+            | ProfileGuidedPhase::Compiling { .. }
+            | ProfileGuidedPhase::Failed { .. } => ProfileGuidedDispatch::Baseline,
+        };
+        (dispatch, self.active.clone())
+    }
+
+    /// Releases the in-flight profiling attempt without counting it, because its execution failed for a reason that
+    /// says nothing about profiling.
+    fn release_profiling_attempt(&mut self) {
+        if let ProfileGuidedPhase::Profiling { profile_in_flight, .. } = &mut self.phase {
+            *profile_in_flight = false;
         }
     }
 
     /// Records a successful profile of the in-flight attempt. Returns all collected profiles, and enters the compiling
-    /// phase, once `options` require no more samples. Fails permanently when the attempt budget is exhausted before
+    /// phase, once `options` require no more profiles. Fails permanently when the attempt budget is exhausted before
     /// enough profiles were collected.
     fn profile_succeeded(
         &mut self,
         profile: PjrtFeedbackDirectedProfile,
-        options: AdaptiveProfileGuidedOptions,
+        options: ProfileGuidedOptions,
     ) -> Option<Vec<PjrtFeedbackDirectedProfile>> {
-        let AdaptiveProfileGuidedState::Profiling { profile_attempts, profile_in_flight, .. } = &mut self.state else {
+        let ProfileGuidedPhase::Profiling { profile_attempts, .. } = self.phase else {
             return None;
         };
-        *profile_in_flight = false;
+        let profile_attempts = profile_attempts + 1;
         self.profiles.push(profile);
         let profiles_collected = self.profiles.len();
-        if profiles_collected < options.sample_count {
-            let profile_attempts = *profile_attempts;
-            if profile_attempts >= options.maximum_profile_attempts {
-                self.state = AdaptiveProfileGuidedState::Failed {
-                    profiles_collected,
-                    profile_attempts,
-                    reason: format!(
-                        "collected {profiles_collected} successful profile(s), fewer than the required {} after \
-                         exhausting {profile_attempts} attempt(s)",
-                        options.sample_count,
-                    ),
-                };
-                return None;
-            }
-            self.state = AdaptiveProfileGuidedState::Profiling {
+        if profiles_collected >= options.profile_count {
+            self.phase = ProfileGuidedPhase::Compiling { profiles_collected, profile_attempts };
+            return Some(std::mem::take(&mut self.profiles));
+        }
+        if profile_attempts >= options.maximum_profile_attempts {
+            self.phase = ProfileGuidedPhase::Failed {
                 profiles_collected,
                 profile_attempts,
-                profile_in_flight: false,
-                last_failure: None,
+                reason: format!(
+                    "collected {profiles_collected} successful profile(s), fewer than the required {} after \
+                     exhausting {profile_attempts} attempt(s)",
+                    options.profile_count,
+                ),
             };
+            self.profiles.clear();
             return None;
         }
-        let profile_attempts = *profile_attempts;
-        self.state = AdaptiveProfileGuidedState::Compiling { profiles_collected, profile_attempts };
-        Some(self.profiles.clone())
+        self.phase = ProfileGuidedPhase::Profiling {
+            profiles_collected,
+            profile_attempts,
+            profile_in_flight: false,
+            last_failure: None,
+        };
+        None
     }
 
-    /// Records a failed profiling attempt, which fails adaptation permanently once the attempt budget of `options` is
+    /// Records a failed profiling attempt, which stops profiling permanently once the attempt budget of `options` is
     /// exhausted.
-    fn profile_failed(&mut self, reason: String, options: AdaptiveProfileGuidedOptions) {
-        let AdaptiveProfileGuidedState::Profiling { profile_attempts, profile_in_flight, .. } = &mut self.state else {
+    fn profiling_failed(&mut self, reason: String, options: ProfileGuidedOptions) {
+        let ProfileGuidedPhase::Profiling { profile_attempts, .. } = self.phase else {
             return;
         };
-        *profile_in_flight = false;
+        let profile_attempts = profile_attempts + 1;
         let profiles_collected = self.profiles.len();
-        let profile_attempts = *profile_attempts;
         if profile_attempts >= options.maximum_profile_attempts {
-            self.state = AdaptiveProfileGuidedState::Failed { profiles_collected, profile_attempts, reason };
+            self.phase = ProfileGuidedPhase::Failed { profiles_collected, profile_attempts, reason };
+            self.profiles.clear();
         } else {
-            self.state = AdaptiveProfileGuidedState::Profiling {
+            self.phase = ProfileGuidedPhase::Profiling {
                 profiles_collected,
                 profile_attempts,
                 profile_in_flight: false,
@@ -876,52 +890,52 @@ impl AdaptiveProfileGuidedStateMachine {
         }
     }
 
-    /// Records that the optimized executable was installed.
-    fn compilation_succeeded(&mut self) {
-        let AdaptiveProfileGuidedState::Compiling { profiles_collected, profile_attempts } = self.state.clone() else {
+    /// Installs the `optimized` executable that recompilation produced.
+    fn compilation_succeeded(&mut self, optimized: Executable) {
+        let ProfileGuidedPhase::Compiling { profiles_collected, profile_attempts } = self.phase else {
             return;
         };
-        self.state = AdaptiveProfileGuidedState::Optimized { profiles_collected, profile_attempts };
-        self.profiles.clear();
+        self.phase = ProfileGuidedPhase::Optimized { profiles_collected, profile_attempts };
+        self.active = optimized;
     }
 
-    /// Records that aggregation or recompilation failed, which stops adaptation permanently.
+    /// Records that aggregation, the exchange, or recompilation failed, which stops recompilation permanently.
     fn compilation_failed(&mut self, reason: String) {
-        let AdaptiveProfileGuidedState::Compiling { profiles_collected, profile_attempts } = self.state.clone() else {
+        let ProfileGuidedPhase::Compiling { profiles_collected, profile_attempts } = self.phase else {
             return;
         };
-        self.state = AdaptiveProfileGuidedState::Failed { profiles_collected, profile_attempts, reason };
-        self.profiles.clear();
+        self.phase = ProfileGuidedPhase::Failed { profiles_collected, profile_attempts, reason };
     }
 
-    /// Records that an executable compiled with a persisted profile was installed without sampling.
-    fn profile_restored(&mut self) {
-        self.state = AdaptiveProfileGuidedState::Optimized { profiles_collected: 0, profile_attempts: 0 };
+    /// Installs the `optimized` executable compiled with a persisted profile, without profiling.
+    fn profile_restored(&mut self, optimized: Executable) {
+        self.phase = ProfileGuidedPhase::Optimized { profiles_collected: 0, profile_attempts: 0 };
         self.profiles.clear();
+        self.active = optimized;
     }
 
     /// Records that restoring a persisted profile failed while profiling continues as a fallback.
-    fn profile_restore_failed(&mut self, reason: String) {
-        if let AdaptiveProfileGuidedState::Profiling { last_failure, .. } = &mut self.state {
-            *last_failure = Some(format!("persistent adaptive profile restore failed: {reason}"));
+    fn profile_restoration_failed(&mut self, reason: String) {
+        if let ProfileGuidedPhase::Profiling { last_failure, .. } = &mut self.phase {
+            *last_failure = Some(format!("persisted profile restoration failed: {reason}"));
         }
     }
 }
 
-/// Artifact exchange through which the processes of one distributed session converge on one aggregated adaptive
-/// profile. Each process aggregates the profiles that it collected itself, so the profiles of different processes
-/// differ, and so would the compilation keys of the executables that they recompile, which the exchange of compiled
-/// artifacts could then never share, because followers would wait for keys that the leader never publishes. Instead,
-/// the exchange leader of the baseline program (refer to [`CompilationCacheDomain::artifact_exchange_leader`])
-/// publishes its own profile and every other process recompiles with the profile that it receives, waiting for it as
-/// long as for compiled artifacts. This is how JAX shares its profiles, which the process that owns the lowest device
-/// publishes under a key derived from the cache key of the program without a profile (refer to `jax/_src/compiler.py`).
-struct AdaptiveProfileExchange<'o> {
+/// Artifact exchange through which the processes of one distributed session converge on one aggregated profile. Each
+/// process aggregates the profiles that it collected itself, so the profiles of different processes differ, and so
+/// would the compilation keys of the executables that they recompile, which the exchange of compiled artifacts could
+/// then never share, because followers would wait for keys that the leader never publishes. Instead, the exchange
+/// leader of the baseline program (refer to [`CompilationCacheDomain::artifact_exchange_leader`]) publishes its own
+/// profile and every other process recompiles with the profile that it receives, waiting for it as long as for
+/// compiled artifacts. This is how JAX shares its profiles, which the process that owns the lowest device publishes
+/// under a key derived from the cache key of the program without a profile (refer to `jax/_src/compiler.py`).
+struct ProfileExchange<'o> {
     /// Artifact exchange of the compilation cache of the session.
     exchange: &'o dyn CompilationArtifactExchange,
 
-    /// Key of the profile in the exchange, which is [`ADAPTIVE_PROFILE_EXCHANGE_KEY_PREFIX`] followed by the sidecar
-    /// key of the profile.
+    /// Key of the profile in the exchange, which is [`PROFILE_EXCHANGE_KEY_PREFIX`] followed by the persistent key of
+    /// the profile.
     key: Vec<u8>,
 
     /// Index of the process that leads the exchange and publishes its profile.
@@ -935,15 +949,17 @@ struct AdaptiveProfileExchange<'o> {
     permits_local_fallback: bool,
 }
 
-impl<'o> AdaptiveProfileExchange<'o> {
-    /// Returns the exchange of the profile whose sidecar key is `profile_key`, or [`None`] when there is no `exchange`,
-    /// when `policy` disables it, or when it has a single process, in which cases every process keeps its own profile.
+impl<'o> ProfileExchange<'o> {
+    /// Returns the exchange of the profile whose persistent key is `profile_key`, or [`None`] when there is no
+    /// `exchange`, when `policy` disables it, or when it has a single process, in which cases every process keeps its
+    /// own profile.
     ///
     /// # Parameters
     ///
     ///   - `exchange`: Artifact exchange of the compilation cache of the session, if any.
     ///   - `policy`: Artifact exchange policy of the compilation cache of the session.
-    ///   - `profile_key`: Sidecar key of the profile, which identifies the baseline program and the sampling policy.
+    ///   - `profile_key`: Persistent key of the profile, which identifies the baseline program and the profiling
+    ///     policy.
     ///   - `leader`: Index of the exchange leader of the baseline program.
     fn new(
         exchange: Option<&'o dyn CompilationArtifactExchange>,
@@ -953,7 +969,8 @@ impl<'o> AdaptiveProfileExchange<'o> {
     ) -> Option<Self> {
         let exchange = exchange.filter(|exchange| exchange.process_count() != 1)?;
         let timeout = policy.timeout()?;
-        let mut key = ADAPTIVE_PROFILE_EXCHANGE_KEY_PREFIX.to_vec();
+        let mut key = Vec::with_capacity(PROFILE_EXCHANGE_KEY_PREFIX.len() + profile_key.len());
+        key.extend_from_slice(PROFILE_EXCHANGE_KEY_PREFIX);
         key.extend_from_slice(profile_key);
         Some(Self { exchange, key, leader, timeout, permits_local_fallback: policy.permits_local_fallback() })
     }
@@ -974,11 +991,17 @@ impl<'o> AdaptiveProfileExchange<'o> {
         }
     }
 
+    /// Publishes a terminal failure of the leader with `reason`, so that followers stop waiting for its profile (refer
+    /// to [`CompilationArtifactExchange::publish_failure`]).
+    fn publish_failure(&self, reason: &str) -> Result<(), CompilationArtifactExchangeError> {
+        self.exchange.publish_failure(&self.key, reason)
+    }
+
     /// Returns the profile that this process recompiles with, given its own aggregated `profile`. The leader publishes
     /// `profile` and returns it, and a follower returns the profile that it receives from the leader. A follower that
     /// receives nothing within the timeout, or whose exchange fails, returns its own `profile` unless the policy
     /// requires sharing, in which case this function returns an error, which fails the recompilation.
-    fn share(&self, profile: Vec<u8>) -> Result<Vec<u8>, Error> {
+    fn resolve(&self, profile: Vec<u8>) -> Result<Vec<u8>, Error> {
         if self.is_leader() {
             self.publish(&profile)?;
             return Ok(profile);
@@ -993,35 +1016,33 @@ impl<'o> AdaptiveProfileExchange<'o> {
 
     /// Returns the error of a profile exchange that the policy requires but that failed for `reason`.
     fn unsatisfied(reason: String) -> Error {
-        ProgramError::InvalidArgument {
-            message: format!("adaptive profile exchange requirement was not satisfied: {reason}"),
-        }
-        .into()
+        ProgramError::InvalidArgument { message: format!("profile exchange requirement was not satisfied: {reason}") }
+            .into()
     }
 }
 
 /// Validates that `platform_name` names a CUDA or ROCm platform, which are the platforms whose profiles OpenXLA can
 /// use for profile-guided recompilation.
-fn validate_adaptive_profile_guided_platform(platform_name: &str) -> Result<(), Error> {
-    if matches!(platform_name.to_ascii_lowercase().as_str(), "cuda" | "rocm") {
+fn validate_profile_guided_platform(platform_name: &str) -> Result<(), Error> {
+    if platform_name.eq_ignore_ascii_case("cuda") || platform_name.eq_ignore_ascii_case("rocm") {
         Ok(())
     } else {
         Err(Error::Compilation(CompilationError::InvalidOptions {
             reason: format!(
-                "adaptive profile-guided recompilation requires a CUDA or ROCm PJRT platform, but found \
-                 `{platform_name}`",
+                "profile-guided recompilation requires a CUDA or ROCm PJRT platform, but found `{platform_name}`",
             ),
         }))
     }
 }
 
-/// Returns the key under which the aggregated profile of `lowered_program` is persisted and exchanged, or `None` when
-/// the compilation cache of `session` has neither a disk cache nor an active artifact exchange. The key combines the
-/// persistent key of the baseline program with the sampling and aggregation policy of `options`.
-fn adaptive_profile_sidecar_key(
+/// Returns the key under which the aggregated profile of `lowered_program` is persisted and exchanged, or [`None`]
+/// when the compilation cache of `session` has neither a disk cache nor an active artifact exchange. The key combines
+/// the persistent key of the baseline program with the parts of `options` that determine the aggregated profile,
+/// which are the number of profiles, the aggregation percentile, and the profile version.
+fn persistent_profile_key(
     session: &Session,
     lowered_program: &LoweredProgram,
-    options: AdaptiveProfileGuidedOptions,
+    options: ProfileGuidedOptions,
 ) -> Result<Option<Vec<u8>>, Error> {
     let cache = session.compilation_cache();
     let exchange_active = cache.artifact_exchange_policy().timeout().is_some()
@@ -1029,26 +1050,13 @@ fn adaptive_profile_sidecar_key(
     if cache.disk_cache().is_none() && !exchange_active {
         return Ok(None);
     }
+    let prefix = b"RYFT-AGGREGATED-PROFILE\0";
     let baseline_key = lowered_program.persistent_compilation_key()?;
-    let baseline_key_length = u64::try_from(baseline_key.len()).map_err(|_| Error::SizeLimitExceeded {
-        message: "baseline persistent key length does not fit in `u64`".to_string(),
-    })?;
-    let sample_count = u64::try_from(options.sample_count).map_err(|_| {
-        Error::Compilation(CompilationError::InvalidOptions {
-            reason: "adaptive sample count does not fit in `u64`".to_string(),
-        })
-    })?;
-    let maximum_profile_attempts = u64::try_from(options.maximum_profile_attempts).map_err(|_| {
-        Error::Compilation(CompilationError::InvalidOptions {
-            reason: "adaptive maximum profile attempts does not fit in `u64`".to_string(),
-        })
-    })?;
-    let mut key = Vec::with_capacity(baseline_key.len() + 48);
-    key.extend_from_slice(b"RYFT-ADAPTIVE-PROFILE\0");
-    key.extend_from_slice(&baseline_key_length.to_le_bytes());
+    let mut key = Vec::with_capacity(prefix.len() + 2 * size_of::<u64>() + baseline_key.len() + 1 + size_of::<i64>());
+    key.extend_from_slice(prefix);
+    key.extend_from_slice(&(baseline_key.len() as u64).to_le_bytes());
     key.extend_from_slice(baseline_key.as_slice());
-    key.extend_from_slice(&sample_count.to_le_bytes());
-    key.extend_from_slice(&maximum_profile_attempts.to_le_bytes());
+    key.extend_from_slice(&(options.profile_count as u64).to_le_bytes());
     key.push(options.aggregation_percentile);
     key.extend_from_slice(&options.profile_version.to_le_bytes());
     Ok(Some(key))
@@ -1059,28 +1067,59 @@ mod tests {
     use std::collections::HashMap;
 
     use pretty_assertions::assert_eq;
-    use ryft_core::CompilationArtifactExchangeError;
+    use ryft_core::{DiskCache, Sin};
     use ryft_pjrt::{KeyValueStore, load_cpu_plugin};
 
     use crate::DistributedRuntime;
+    use crate::compilation::functions::stage;
+    #[cfg(feature = "cuda-13")]
+    use crate::compilation::functions::{CompiledFunction, compile};
+    use crate::compilation::options::CompilationOptions;
     use crate::distributed::tests::{run_cpu_processes, test_process};
+    #[cfg(feature = "cuda-13")]
+    use crate::sessions::tests::read_first_shard;
+    use crate::sessions::tests::{domain_mesh, replicated_vector_type};
+    use crate::tests::cpu_client;
+    #[cfg(feature = "cuda-13")]
+    use crate::tests::{cuda_client, values_to_bytes};
 
     use super::*;
 
-    /// Artifact exchange handle of one simulated process, whose artifacts the handles of all simulated processes share.
-    /// Receiving an artifact that was not published times out right away, and publishing fails when `publish_fails` is
-    /// set.
+    /// Artifact exchange handle of one simulated process, whose records the handles of all simulated processes share.
+    /// Receiving a key for which nothing was published times out right away.
     struct TestExchange {
+        /// Index of the simulated process that this handle belongs to.
         process_index: usize,
+
+        /// Number of simulated processes.
         process_count: usize,
-        artifacts: Arc<Mutex<HashMap<Vec<u8>, Vec<u8>>>>,
+
+        /// First record published for each key, which is either an artifact or the message of a terminal failure.
+        records: Arc<Mutex<HashMap<Vec<u8>, Result<Vec<u8>, String>>>>,
+
+        /// Whether publishing an artifact or a failure through this handle fails.
         publish_fails: bool,
     }
 
     impl TestExchange {
-        /// Creates the handle of process `process_index` among `process_count` processes that share `artifacts`.
-        fn new(process_index: usize, process_count: usize, artifacts: Arc<Mutex<HashMap<Vec<u8>, Vec<u8>>>>) -> Self {
-            Self { process_index, process_count, artifacts, publish_fails: false }
+        /// Creates the handle of process `process_index` among `process_count` processes that share `records`.
+        fn new(
+            process_index: usize,
+            process_count: usize,
+            records: Arc<Mutex<HashMap<Vec<u8>, Result<Vec<u8>, String>>>>,
+        ) -> Self {
+            Self { process_index, process_count, records, publish_fails: false }
+        }
+
+        /// Stores `record` under `key` unless a record for `key` already exists, or fails when `publish_fails` is set.
+        fn record(&self, key: &[u8], record: Result<Vec<u8>, String>) -> Result<(), CompilationArtifactExchangeError> {
+            if self.publish_fails {
+                return Err(CompilationArtifactExchangeError::Failed {
+                    message: "expected publish failure".to_string(),
+                });
+            }
+            self.records.lock().unwrap().entry(key.to_vec()).or_insert(record);
+            Ok(())
         }
     }
 
@@ -1094,97 +1133,153 @@ mod tests {
         }
 
         fn publish(&self, key: &[u8], artifact: &[u8]) -> Result<(), CompilationArtifactExchangeError> {
-            if self.publish_fails {
-                return Err(CompilationArtifactExchangeError::Failed {
-                    message: "expected publish failure".to_string(),
-                });
-            }
-            self.artifacts.lock().unwrap().insert(key.to_vec(), artifact.to_vec());
-            Ok(())
+            self.record(key, Ok(artifact.to_vec()))
+        }
+
+        fn publish_failure(&self, key: &[u8], message: &str) -> Result<(), CompilationArtifactExchangeError> {
+            self.record(key, Err(message.to_string()))
         }
 
         fn receive(&self, key: &[u8], timeout: Duration) -> Result<Option<Vec<u8>>, CompilationArtifactExchangeError> {
             let _ = timeout;
-            Ok(self.artifacts.lock().unwrap().get(key).cloned())
+            match self.records.lock().unwrap().get(key) {
+                None => Ok(None),
+                Some(Ok(artifact)) => Ok(Some(artifact.clone())),
+                Some(Err(message)) => Err(CompilationArtifactExchangeError::Failed { message: message.clone() }),
+            }
         }
     }
 
-    fn options(sample_count: usize, maximum_profile_attempts: usize) -> AdaptiveProfileGuidedOptions {
-        AdaptiveProfileGuidedOptions::new(sample_count, maximum_profile_attempts).unwrap()
-    }
-
     #[test]
-    fn test_adaptive_profile_guided_options_new() {
-        let options = AdaptiveProfileGuidedOptions::new(2, 3).unwrap();
-        assert_eq!(options.sample_count(), 2);
+    fn test_profile_guided_options_new() {
+        let options = ProfileGuidedOptions::new(2, 3).unwrap();
+        assert_eq!(options.profile_count(), 2);
         assert_eq!(options.maximum_profile_attempts(), 3);
         assert_eq!(options.aggregation_percentile(), 90);
         assert_eq!(options.profile_version(), 0);
-        assert_eq!(AdaptiveProfileGuidedOptions::default(), AdaptiveProfileGuidedOptions::new(3, 5).unwrap());
+        assert_eq!(ProfileGuidedOptions::default(), ProfileGuidedOptions::new(3, 5).unwrap());
     }
 
     #[test]
-    fn test_adaptive_profile_guided_options_new_rejects_unreachable_sampling_policies() {
+    fn test_profile_guided_options_new_rejects_unreachable_profiling_policies() {
         assert!(matches!(
-            AdaptiveProfileGuidedOptions::new(0, 1),
+            ProfileGuidedOptions::new(0, 1),
             Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
-                if reason == "adaptive profile `sample_count` must be greater than zero",
+                if reason == "`profile_count` must be greater than zero",
         ));
         assert!(matches!(
-            AdaptiveProfileGuidedOptions::new(2, 1),
+            ProfileGuidedOptions::new(2, 1),
             Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
-                if reason == "adaptive `maximum_profile_attempts` must be at least `sample_count`",
-        ));
-    }
-
-    #[test]
-    fn test_adaptive_profile_guided_options_with_aggregation_percentile() {
-        assert_eq!(options(1, 1).with_aggregation_percentile(100).unwrap().aggregation_percentile(), 100);
-        assert!(matches!(
-            options(1, 1).with_aggregation_percentile(101),
-            Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
-                if reason == "adaptive aggregation percentile must be in `0..=100`",
+                if reason == "`maximum_profile_attempts` must be at least `profile_count`",
         ));
     }
 
     #[test]
-    fn test_adaptive_profile_guided_options_with_profile_version() {
-        assert_eq!(options(1, 1).with_profile_version(7).profile_version(), 7);
+    fn test_profile_guided_options_with_aggregation_percentile() {
+        let options = ProfileGuidedOptions::new(1, 1).unwrap();
+        assert_eq!(options.with_aggregation_percentile(100).unwrap().aggregation_percentile(), 100);
+        assert!(matches!(
+            options.with_aggregation_percentile(101),
+            Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
+                if reason == "`percentile` must be in `0..=100`",
+        ));
     }
 
     #[test]
-    fn test_atomic_adaptive_profile_guided_statistics_snapshot() {
-        let statistics = AtomicAdaptiveProfileGuidedStatistics::default();
+    fn test_profile_guided_options_with_profile_version() {
+        assert_eq!(ProfileGuidedOptions::new(1, 1).unwrap().with_profile_version(7).profile_version(), 7);
+    }
+
+    #[cfg(feature = "cuda-13")]
+    #[test]
+    fn test_profile_guided_function_execute() {
+        let client = cuda_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let input_type = replicated_vector_type(&mesh, 4);
+        let compiled: CompiledFunction<ArrayType, ArrayType> =
+            compile(|input| input.sin().unwrap(), input_type.clone(), &session, CompilationOptions::new(mesh.clone()))
+                .unwrap();
+        let function = compiled.profile_guided(&session, ProfileGuidedOptions::new(2, 4).unwrap()).unwrap();
+        assert_eq!(
+            function.phase(),
+            ProfileGuidedPhase::Profiling {
+                profiles_collected: 0,
+                profile_attempts: 0,
+                profile_in_flight: false,
+                last_failure: None,
+            },
+        );
+
+        // The first two calls profile the baseline, the second one recompiles before it returns, and the remaining
+        // calls execute the optimized executable. Every call returns the same outputs.
+        let values = [0.0f32, 0.5, 1.0, 1.5];
+        for _ in 0..4 {
+            let input = Array::from_host_buffer(
+                &session,
+                input_type.clone(),
+                mesh.clone(),
+                None,
+                values_to_bytes::<f32>(&values).as_slice(),
+            )
+            .unwrap();
+            let output = read_first_shard::<f32>(client, &function.execute(input).unwrap());
+            assert_eq!(output.len(), values.len());
+            for (actual, value) in output.iter().zip(values) {
+                assert!((actual - value.sin()).abs() < 1e-5, "got {actual}, expected ~{}", value.sin());
+            }
+        }
+        assert_eq!(function.phase(), ProfileGuidedPhase::Optimized { profiles_collected: 2, profile_attempts: 2 });
+        assert_eq!(
+            function.statistics(),
+            ProfileGuidedStatistics {
+                executions: 4,
+                baseline_executions: 2,
+                profile_attempts: 2,
+                optimized_executions: 2,
+                recompilations: 1,
+                executable_replacements: 1,
+                ..ProfileGuidedStatistics::default()
+            },
+        );
+        assert_eq!(function.output_types(), vec![input_type]);
+    }
+
+    #[test]
+    fn test_profile_guided_statistics_accumulator_snapshot() {
+        let statistics = ProfileGuidedStatisticsAccumulator::default();
         statistics.executions.fetch_add(3, Ordering::Relaxed);
         statistics.baseline_executions.fetch_add(2, Ordering::Relaxed);
-        statistics.profile_failures.fetch_add(1, Ordering::Relaxed);
+        statistics.profiling_failures.fetch_add(1, Ordering::Relaxed);
         let snapshot = statistics.snapshot();
         assert_eq!(
             snapshot,
-            AdaptiveProfileGuidedStatistics {
+            ProfileGuidedStatistics {
                 executions: 3,
                 baseline_executions: 2,
-                profile_failures: 1,
-                ..AdaptiveProfileGuidedStatistics::default()
+                profiling_failures: 1,
+                ..ProfileGuidedStatistics::default()
             },
         );
         assert_eq!(snapshot.executions(), 3);
         assert_eq!(snapshot.baseline_executions(), 2);
-        assert_eq!(snapshot.profile_failures(), 1);
+        assert_eq!(snapshot.profiling_failures(), 1);
         assert_eq!(snapshot.optimized_executions(), 0);
     }
 
     #[test]
-    fn test_adaptive_profile_guided_state_machine_claim_dispatch_allows_one_profile_in_flight() {
-        let mut machine = AdaptiveProfileGuidedStateMachine::new();
-        let options = options(2, 3);
-        assert_eq!(machine.claim_dispatch(options), AdaptiveDispatch::Profile);
-        assert_eq!(machine.claim_dispatch(options), AdaptiveDispatch::Baseline);
+    fn test_profile_guided_lifecycle_claim_dispatch() {
+        let mut lifecycle = ProfileGuidedLifecycle::new("baseline");
+        let options = ProfileGuidedOptions::new(2, 3).unwrap();
+
+        // Only one call at a time owns a profiling attempt, which is counted only once it resolves.
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedDispatch::ProfiledBaseline, "baseline"));
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedDispatch::Baseline, "baseline"));
         assert_eq!(
-            machine.state,
-            AdaptiveProfileGuidedState::Profiling {
+            lifecycle.phase,
+            ProfileGuidedPhase::Profiling {
                 profiles_collected: 0,
-                profile_attempts: 1,
+                profile_attempts: 0,
                 profile_in_flight: true,
                 last_failure: None,
             },
@@ -1192,140 +1287,196 @@ mod tests {
     }
 
     #[test]
-    fn test_adaptive_profile_guided_state_machine_profile_succeeded_triggers_one_compilation() {
-        let mut machine = AdaptiveProfileGuidedStateMachine::new();
-        let options = options(2, 3);
-        assert_eq!(machine.claim_dispatch(options), AdaptiveDispatch::Profile);
-        assert_eq!(machine.profile_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![1]), options), None);
-        assert_eq!(machine.claim_dispatch(options), AdaptiveDispatch::Profile);
+    fn test_profile_guided_lifecycle_release_profiling_attempt() {
+        let mut lifecycle = ProfileGuidedLifecycle::new("baseline");
+        let options = ProfileGuidedOptions::new(1, 1).unwrap();
+
+        // A released attempt does not consume the budget, so the next call claims a new attempt.
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedDispatch::ProfiledBaseline, "baseline"));
+        lifecycle.release_profiling_attempt();
         assert_eq!(
-            machine.profile_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![2]), options),
-            Some(vec![
-                PjrtFeedbackDirectedProfile::from_bytes(vec![1]),
-                PjrtFeedbackDirectedProfile::from_bytes(vec![2])
-            ]),
+            lifecycle.phase,
+            ProfileGuidedPhase::Profiling {
+                profiles_collected: 0,
+                profile_attempts: 0,
+                profile_in_flight: false,
+                last_failure: None,
+            },
         );
-        assert_eq!(machine.claim_dispatch(options), AdaptiveDispatch::Baseline);
-        machine.compilation_succeeded();
-        assert_eq!(machine.claim_dispatch(options), AdaptiveDispatch::Optimized);
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedDispatch::ProfiledBaseline, "baseline"));
     }
 
     #[test]
-    fn test_adaptive_profile_guided_state_machine_profile_succeeded_fails_when_attempts_are_exhausted() {
-        let mut machine = AdaptiveProfileGuidedStateMachine::new();
-        let options = options(2, 2);
-        assert_eq!(machine.claim_dispatch(options), AdaptiveDispatch::Profile);
-        machine.profile_failed("first attempt failed".to_string(), options);
-        assert_eq!(machine.claim_dispatch(options), AdaptiveDispatch::Profile);
-        assert_eq!(machine.profile_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![1]), options), None);
+    fn test_profile_guided_lifecycle_profile_succeeded() {
+        let mut lifecycle = ProfileGuidedLifecycle::new("baseline");
+        let options = ProfileGuidedOptions::new(2, 3).unwrap();
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedDispatch::ProfiledBaseline, "baseline"));
+        assert_eq!(lifecycle.profile_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![1]), options), None);
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedDispatch::ProfiledBaseline, "baseline"));
         assert_eq!(
-            machine.state,
-            AdaptiveProfileGuidedState::Failed {
+            lifecycle.profile_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![2]), options),
+            Some(vec![
+                PjrtFeedbackDirectedProfile::from_bytes(vec![1]),
+                PjrtFeedbackDirectedProfile::from_bytes(vec![2]),
+            ]),
+        );
+        assert_eq!(lifecycle.phase, ProfileGuidedPhase::Compiling { profiles_collected: 2, profile_attempts: 2 });
+        assert_eq!(lifecycle.profiles, Vec::new());
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedDispatch::Baseline, "baseline"));
+    }
+
+    #[test]
+    fn test_profile_guided_lifecycle_profile_succeeded_fails_when_attempts_are_exhausted() {
+        let mut lifecycle = ProfileGuidedLifecycle::new("baseline");
+        let options = ProfileGuidedOptions::new(2, 2).unwrap();
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedDispatch::ProfiledBaseline, "baseline"));
+        lifecycle.profiling_failed("first attempt failed".to_string(), options);
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedDispatch::ProfiledBaseline, "baseline"));
+        assert_eq!(lifecycle.profile_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![1]), options), None);
+        assert_eq!(
+            lifecycle.phase,
+            ProfileGuidedPhase::Failed {
                 profiles_collected: 1,
                 profile_attempts: 2,
                 reason: "collected 1 successful profile(s), fewer than the required 2 after exhausting 2 attempt(s)"
                     .to_string(),
             },
         );
-        assert_eq!(machine.claim_dispatch(options), AdaptiveDispatch::Baseline);
+        assert_eq!(lifecycle.profiles, Vec::new());
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedDispatch::Baseline, "baseline"));
     }
 
     #[test]
-    fn test_adaptive_profile_guided_state_machine_profile_failed_bounds_retries() {
-        let mut machine = AdaptiveProfileGuidedStateMachine::new();
-        let options = options(2, 2);
-        assert_eq!(machine.claim_dispatch(options), AdaptiveDispatch::Profile);
-        machine.profile_failed("first failure".to_string(), options);
-        assert_eq!(machine.claim_dispatch(options), AdaptiveDispatch::Profile);
-        machine.profile_failed("second failure".to_string(), options);
+    fn test_profile_guided_lifecycle_profiling_failed() {
+        let mut lifecycle = ProfileGuidedLifecycle::new("baseline");
+        let options = ProfileGuidedOptions::new(2, 3).unwrap();
+
+        // A failed attempt is counted and recorded while the budget lasts.
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedDispatch::ProfiledBaseline, "baseline"));
+        assert_eq!(lifecycle.profile_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![1]), options), None);
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedDispatch::ProfiledBaseline, "baseline"));
+        lifecycle.profiling_failed("first failure".to_string(), options);
         assert_eq!(
-            machine.state,
-            AdaptiveProfileGuidedState::Failed {
-                profiles_collected: 0,
+            lifecycle.phase,
+            ProfileGuidedPhase::Profiling {
+                profiles_collected: 1,
                 profile_attempts: 2,
+                profile_in_flight: false,
+                last_failure: Some("first failure".to_string()),
+            },
+        );
+
+        // The failure that exhausts the budget stops profiling and clears the collected profiles.
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedDispatch::ProfiledBaseline, "baseline"));
+        lifecycle.profiling_failed("second failure".to_string(), options);
+        assert_eq!(
+            lifecycle.phase,
+            ProfileGuidedPhase::Failed {
+                profiles_collected: 1,
+                profile_attempts: 3,
                 reason: "second failure".to_string(),
             },
         );
-        assert_eq!(machine.claim_dispatch(options), AdaptiveDispatch::Baseline);
+        assert_eq!(lifecycle.profiles, Vec::new());
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedDispatch::Baseline, "baseline"));
     }
 
     #[test]
-    fn test_adaptive_profile_guided_state_machine_compilation_failed_is_terminal() {
-        let mut machine = AdaptiveProfileGuidedStateMachine::new();
-        let options = options(1, 2);
-        assert_eq!(machine.claim_dispatch(options), AdaptiveDispatch::Profile);
+    fn test_profile_guided_lifecycle_compilation_succeeded() {
+        let mut lifecycle = ProfileGuidedLifecycle::new("baseline");
+        let options = ProfileGuidedOptions::new(1, 1).unwrap();
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedDispatch::ProfiledBaseline, "baseline"));
         assert_eq!(
-            machine.profile_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![1]), options),
+            lifecycle.profile_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![1]), options),
             Some(vec![PjrtFeedbackDirectedProfile::from_bytes(vec![1])]),
         );
-        machine.compilation_failed("compile failed".to_string());
+        lifecycle.compilation_succeeded("optimized");
+        assert_eq!(lifecycle.phase, ProfileGuidedPhase::Optimized { profiles_collected: 1, profile_attempts: 1 });
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedDispatch::Optimized, "optimized"));
+    }
+
+    #[test]
+    fn test_profile_guided_lifecycle_compilation_failed() {
+        let mut lifecycle = ProfileGuidedLifecycle::new("baseline");
+        let options = ProfileGuidedOptions::new(1, 2).unwrap();
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedDispatch::ProfiledBaseline, "baseline"));
         assert_eq!(
-            machine.state,
-            AdaptiveProfileGuidedState::Failed {
+            lifecycle.profile_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![1]), options),
+            Some(vec![PjrtFeedbackDirectedProfile::from_bytes(vec![1])]),
+        );
+        lifecycle.compilation_failed("compile failed".to_string());
+        assert_eq!(
+            lifecycle.phase,
+            ProfileGuidedPhase::Failed {
                 profiles_collected: 1,
                 profile_attempts: 1,
                 reason: "compile failed".to_string(),
             },
         );
-        assert_eq!(machine.claim_dispatch(options), AdaptiveDispatch::Baseline);
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedDispatch::Baseline, "baseline"));
     }
 
     #[test]
-    fn test_adaptive_profile_guided_state_machine_profile_restored() {
-        let mut machine = AdaptiveProfileGuidedStateMachine::new();
-        machine.profile_restored();
-        assert_eq!(machine.state, AdaptiveProfileGuidedState::Optimized { profiles_collected: 0, profile_attempts: 0 });
-        assert_eq!(machine.claim_dispatch(options(1, 1)), AdaptiveDispatch::Optimized);
-    }
-
-    #[test]
-    fn test_adaptive_profile_guided_state_machine_profile_restore_failed_falls_back_to_profiling() {
-        let mut machine = AdaptiveProfileGuidedStateMachine::new();
-        machine.profile_restore_failed("checksum mismatch".to_string());
-
+    fn test_profile_guided_lifecycle_profile_restored() {
+        let mut lifecycle = ProfileGuidedLifecycle::new("baseline");
+        lifecycle.profile_restored("optimized");
+        assert_eq!(lifecycle.phase, ProfileGuidedPhase::Optimized { profiles_collected: 0, profile_attempts: 0 });
         assert_eq!(
-            machine.state,
-            AdaptiveProfileGuidedState::Profiling {
+            lifecycle.claim_dispatch(ProfileGuidedOptions::new(1, 1).unwrap()),
+            (ProfileGuidedDispatch::Optimized, "optimized"),
+        );
+    }
+
+    #[test]
+    fn test_profile_guided_lifecycle_profile_restoration_failed() {
+        let mut lifecycle = ProfileGuidedLifecycle::new("baseline");
+        lifecycle.profile_restoration_failed("checksum mismatch".to_string());
+        assert_eq!(
+            lifecycle.phase,
+            ProfileGuidedPhase::Profiling {
                 profiles_collected: 0,
                 profile_attempts: 0,
                 profile_in_flight: false,
-                last_failure: Some("persistent adaptive profile restore failed: checksum mismatch".to_string()),
+                last_failure: Some("persisted profile restoration failed: checksum mismatch".to_string()),
             },
         );
-        assert_eq!(machine.claim_dispatch(options(1, 1)), AdaptiveDispatch::Profile);
+        assert_eq!(
+            lifecycle.claim_dispatch(ProfileGuidedOptions::new(1, 1).unwrap()),
+            (ProfileGuidedDispatch::ProfiledBaseline, "baseline"),
+        );
     }
 
     #[test]
-    fn test_adaptive_profile_exchange_new() {
-        let artifacts = Arc::default();
-        let follower = TestExchange::new(1, 2, Arc::clone(&artifacts));
-        let single = TestExchange::new(0, 1, artifacts);
+    fn test_profile_exchange_new() {
+        let records = Arc::default();
+        let follower = TestExchange::new(1, 2, Arc::clone(&records));
+        let single = TestExchange::new(0, 1, records);
         let timeout = Duration::from_secs(1);
         let prefer = CompilationArtifactExchangePolicy::PreferSharing { timeout };
         let require = CompilationArtifactExchangePolicy::RequireSharing { timeout };
 
         // Without an exchange, under a disabled policy, and with a single process, every process keeps its own profile.
-        assert!(AdaptiveProfileExchange::new(None, prefer, b"profile", 0).is_none());
+        assert!(ProfileExchange::new(None, prefer, b"profile", 0).is_none());
         let disabled = CompilationArtifactExchangePolicy::Disabled;
-        assert!(AdaptiveProfileExchange::new(Some(&follower), disabled, b"profile", 0).is_none());
-        assert!(AdaptiveProfileExchange::new(Some(&single), prefer, b"profile", 0).is_none());
+        assert!(ProfileExchange::new(Some(&follower), disabled, b"profile", 0).is_none());
+        assert!(ProfileExchange::new(Some(&single), prefer, b"profile", 0).is_none());
 
-        // An active exchange addresses the profile by its sidecar key after a prefix and follows the policy.
-        let exchange = AdaptiveProfileExchange::new(Some(&follower), prefer, b"profile", 0).unwrap();
-        assert_eq!(exchange.key, b"RYFT-ADAPTIVE-PROFILE-EXCHANGE\0profile".to_vec());
+        // An active exchange addresses the profile by its persistent key after a prefix and follows the policy.
+        let exchange = ProfileExchange::new(Some(&follower), prefer, b"profile", 0).unwrap();
+        assert_eq!(exchange.key, b"RYFT-AGGREGATED-PROFILE-EXCHANGE\0profile".to_vec());
         assert_eq!((exchange.leader, exchange.timeout, exchange.permits_local_fallback), (0, timeout, true));
-        let exchange = AdaptiveProfileExchange::new(Some(&follower), require, b"profile", 0).unwrap();
+        let exchange = ProfileExchange::new(Some(&follower), require, b"profile", 0).unwrap();
         assert!(!exchange.permits_local_fallback);
     }
 
     #[test]
-    fn test_adaptive_profile_exchange_is_leader() {
-        let artifacts = Arc::default();
-        let first = TestExchange::new(0, 2, Arc::clone(&artifacts));
-        let second = TestExchange::new(1, 2, artifacts);
+    fn test_profile_exchange_is_leader() {
+        let records = Arc::default();
+        let first = TestExchange::new(0, 2, Arc::clone(&records));
+        let second = TestExchange::new(1, 2, records);
         let policy = CompilationArtifactExchangePolicy::PreferSharing { timeout: Duration::from_secs(1) };
         let is_leader = |handle: &TestExchange, leader: usize| {
-            AdaptiveProfileExchange::new(Some(handle), policy, b"profile", leader).unwrap().is_leader()
+            ProfileExchange::new(Some(handle), policy, b"profile", leader).unwrap().is_leader()
         };
         assert!(is_leader(&first, 0));
         assert!(!is_leader(&second, 0));
@@ -1334,22 +1485,22 @@ mod tests {
     }
 
     #[test]
-    fn test_adaptive_profile_exchange_publish() {
-        let artifacts = Arc::new(Mutex::new(HashMap::new()));
-        let leader = TestExchange::new(0, 2, Arc::clone(&artifacts));
-        let failing = TestExchange { publish_fails: true, ..TestExchange::new(0, 2, Arc::clone(&artifacts)) };
+    fn test_profile_exchange_publish() {
+        let records = Arc::new(Mutex::new(HashMap::new()));
+        let leader = TestExchange::new(0, 2, Arc::clone(&records));
+        let failing = TestExchange { publish_fails: true, ..TestExchange::new(0, 2, Arc::clone(&records)) };
         let timeout = Duration::from_secs(1);
         let prefer = CompilationArtifactExchangePolicy::PreferSharing { timeout };
         let require = CompilationArtifactExchangePolicy::RequireSharing { timeout };
         let publish = |handle: &TestExchange, policy, profile: &[u8]| {
-            AdaptiveProfileExchange::new(Some(handle), policy, b"p", 0).unwrap().publish(profile)
+            ProfileExchange::new(Some(handle), policy, b"p", 0).unwrap().publish(profile)
         };
 
         // A published profile is stored under the exchange key of the profile.
         assert_eq!(publish(&leader, require, &[1, 2]), Ok(()));
         assert_eq!(
-            artifacts.lock().unwrap().clone(),
-            HashMap::from([(b"RYFT-ADAPTIVE-PROFILE-EXCHANGE\0p".to_vec(), vec![1, 2])]),
+            records.lock().unwrap().clone(),
+            HashMap::from([(b"RYFT-AGGREGATED-PROFILE-EXCHANGE\0p".to_vec(), Ok(vec![1, 2]))]),
         );
 
         // A failed publication is ignored when the followers may fall back to their own profiles.
@@ -1357,7 +1508,7 @@ mod tests {
         assert_eq!(
             publish(&failing, require, &[3]),
             Err(Error::from(ProgramError::InvalidArgument {
-                message: "adaptive profile exchange requirement was not satisfied: publishing the profile failed: \
+                message: "profile exchange requirement was not satisfied: publishing the profile failed: \
                           compilation artifact exchange failed: expected publish failure"
                     .to_string(),
             })),
@@ -1365,65 +1516,103 @@ mod tests {
     }
 
     #[test]
-    fn test_adaptive_profile_exchange_share() {
-        let artifacts = Arc::default();
-        let leader = TestExchange::new(0, 2, Arc::clone(&artifacts));
-        let follower = TestExchange::new(1, 2, Arc::clone(&artifacts));
+    fn test_profile_exchange_publish_failure() {
+        let records = Arc::new(Mutex::new(HashMap::new()));
+        let leader = TestExchange::new(0, 2, Arc::clone(&records));
+        let follower = TestExchange::new(1, 2, Arc::clone(&records));
+        let failing = TestExchange { publish_fails: true, ..TestExchange::new(0, 2, Arc::clone(&records)) };
         let timeout = Duration::from_secs(1);
         let prefer = CompilationArtifactExchangePolicy::PreferSharing { timeout };
         let require = CompilationArtifactExchangePolicy::RequireSharing { timeout };
-        let share = |handle: &TestExchange, policy, profile: Vec<u8>| {
-            AdaptiveProfileExchange::new(Some(handle), policy, b"p", 0).unwrap().share(profile)
+        let leader = ProfileExchange::new(Some(&leader), require, b"p", 0).unwrap();
+        let failing = ProfileExchange::new(Some(&failing), require, b"p", 0).unwrap();
+
+        // A published failure stops a follower from waiting, which then falls back to its own profile unless the
+        // policy requires sharing.
+        assert_eq!(leader.publish_failure("recompilation failed"), Ok(()));
+        assert_eq!(ProfileExchange::new(Some(&follower), prefer, b"p", 0).unwrap().resolve(vec![2]), Ok(vec![2]));
+        assert_eq!(
+            ProfileExchange::new(Some(&follower), require, b"p", 0).unwrap().resolve(vec![2]),
+            Err(Error::from(ProgramError::InvalidArgument {
+                message: "profile exchange requirement was not satisfied: compilation artifact exchange failed: \
+                          recompilation failed"
+                    .to_string(),
+            })),
+        );
+
+        // The first record for a key stays authoritative, so a later profile does not replace the failure.
+        assert_eq!(leader.publish(&[1]), Ok(()));
+        assert_eq!(
+            records.lock().unwrap().clone(),
+            HashMap::from([(b"RYFT-AGGREGATED-PROFILE-EXCHANGE\0p".to_vec(), Err("recompilation failed".to_string()))]),
+        );
+
+        // A failed publication is returned to the caller.
+        assert_eq!(
+            failing.publish_failure("recompilation failed"),
+            Err(CompilationArtifactExchangeError::Failed { message: "expected publish failure".to_string() }),
+        );
+    }
+
+    #[test]
+    fn test_profile_exchange_resolve() {
+        let records = Arc::default();
+        let leader = TestExchange::new(0, 2, Arc::clone(&records));
+        let follower = TestExchange::new(1, 2, Arc::clone(&records));
+        let timeout = Duration::from_secs(1);
+        let prefer = CompilationArtifactExchangePolicy::PreferSharing { timeout };
+        let require = CompilationArtifactExchangePolicy::RequireSharing { timeout };
+        let resolve = |handle: &TestExchange, policy, profile: Vec<u8>| {
+            ProfileExchange::new(Some(handle), policy, b"p", 0).unwrap().resolve(profile)
         };
 
         // A follower that receives no profile in time recompiles with its own profile when the policy prefers sharing,
         // and fails when it requires sharing.
-        assert_eq!(share(&follower, prefer, vec![2]), Ok(vec![2]));
+        assert_eq!(resolve(&follower, prefer, vec![2]), Ok(vec![2]));
         assert_eq!(
-            share(&follower, require, vec![2]),
+            resolve(&follower, require, vec![2]),
             Err(Error::from(ProgramError::InvalidArgument {
-                message: "adaptive profile exchange requirement was not satisfied: process 0 published no profile \
-                          within 1s"
+                message: "profile exchange requirement was not satisfied: process 0 published no profile within 1s"
                     .to_string(),
             })),
         );
 
         // The leader recompiles with its own profile and publishes it, and followers then recompile with it as well.
-        assert_eq!(share(&leader, require, vec![1]), Ok(vec![1]));
-        assert_eq!(share(&follower, prefer, vec![2]), Ok(vec![1]));
-        assert_eq!(share(&follower, require, vec![2]), Ok(vec![1]));
+        assert_eq!(resolve(&leader, require, vec![1]), Ok(vec![1]));
+        assert_eq!(resolve(&follower, prefer, vec![2]), Ok(vec![1]));
+        assert_eq!(resolve(&follower, require, vec![2]), Ok(vec![1]));
 
         // A leader whose publication fails still recompiles with its own profile unless the policy requires sharing.
-        let failing = TestExchange { publish_fails: true, ..TestExchange::new(0, 2, artifacts) };
-        assert_eq!(share(&failing, prefer, vec![3]), Ok(vec![3]));
+        let failing = TestExchange { publish_fails: true, ..TestExchange::new(0, 2, records) };
+        assert_eq!(resolve(&failing, prefer, vec![3]), Ok(vec![3]));
         assert_eq!(
-            share(&failing, require, vec![3]),
+            resolve(&failing, require, vec![3]),
             Err(Error::from(ProgramError::InvalidArgument {
-                message: "adaptive profile exchange requirement was not satisfied: publishing the profile failed: \
+                message: "profile exchange requirement was not satisfied: publishing the profile failed: \
                           compilation artifact exchange failed: expected publish failure"
                     .to_string(),
             })),
         );
     }
 
-    // Worker of `test_adaptive_profile_exchange_share_between_two_cpu_processes`, which returns immediately unless that
-    // test launched it as one of its two processes.
+    // Worker of `test_profile_exchange_resolve_between_two_cpu_processes`, which returns immediately unless that test
+    // launched it as one of its two processes.
     #[test]
     #[ignore = "entry point of a process of a multi-process test"]
-    fn test_adaptive_profile_exchange_share_cpu_process_helper() {
+    fn test_profile_exchange_resolve_cpu_process_helper() {
         let Some((process_index, address)) = test_process() else {
             return;
         };
         let runtime = DistributedRuntime::initialize(&load_cpu_plugin().unwrap(), &address, 2, process_index).unwrap();
         let exchange = runtime.new_compilation_artifact_exchange();
         let policy = CompilationArtifactExchangePolicy::RequireSharing { timeout: Duration::from_secs(10) };
-        let profile_exchange = AdaptiveProfileExchange::new(Some(exchange.as_ref()), policy, b"profile", 0).unwrap();
+        let profile_exchange = ProfileExchange::new(Some(exchange.as_ref()), policy, b"profile", 0).unwrap();
 
         // Each process aggregated a different profile, and both recompile with the profile of process zero.
-        assert_eq!(profile_exchange.share(vec![process_index as u8; 4]), Ok(vec![0; 4]));
+        assert_eq!(profile_exchange.resolve(vec![process_index as u8; 4]), Ok(vec![0; 4]));
 
         // The leader keeps the coordination service alive until the follower has received the profile.
-        let acknowledgement = b"ryft/test/adaptive-profile-received";
+        let acknowledgement = b"ryft/test/aggregated-profile-received";
         if process_index == 0 {
             runtime.key_value_store().get(acknowledgement, Duration::from_secs(10)).unwrap();
         } else {
@@ -1432,19 +1621,63 @@ mod tests {
     }
 
     #[test]
-    fn test_adaptive_profile_exchange_share_between_two_cpu_processes() {
-        run_cpu_processes("compilation::profiling::tests::test_adaptive_profile_exchange_share_cpu_process_helper", 2);
+    fn test_profile_exchange_resolve_between_two_cpu_processes() {
+        run_cpu_processes("compilation::profiling::tests::test_profile_exchange_resolve_cpu_process_helper", 2);
     }
 
     #[test]
-    fn test_validate_adaptive_profile_guided_platform() {
-        assert!(matches!(validate_adaptive_profile_guided_platform("cuda"), Ok(())));
-        assert!(matches!(validate_adaptive_profile_guided_platform("ROCm"), Ok(())));
+    fn test_validate_profile_guided_platform() {
+        assert!(matches!(validate_profile_guided_platform("cuda"), Ok(())));
+        assert!(matches!(validate_profile_guided_platform("ROCm"), Ok(())));
         assert!(matches!(
-            validate_adaptive_profile_guided_platform("cpu"),
+            validate_profile_guided_platform("cpu"),
             Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
-                if reason == "adaptive profile-guided recompilation requires a CUDA or ROCm PJRT platform, but \
-                              found `cpu`",
+                if reason == "profile-guided recompilation requires a CUDA or ROCm PJRT platform, but found `cpu`",
         ));
+    }
+
+    #[test]
+    fn test_persistent_profile_key() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let directory = tempfile::tempdir().unwrap();
+        let session = Session::builder().client(client).build().unwrap();
+        let cached_session = Session::builder()
+            .client(client)
+            .disk_cache(DiskCache::open(directory.path()).unwrap())
+            .build()
+            .unwrap();
+        let lowered_program = stage::<ArrayType, ArrayType, _>(
+            |input| input.sin().unwrap(),
+            replicated_vector_type(&mesh, 4),
+            CompilationOptions::new(mesh.clone()),
+        )
+        .unwrap()
+        .into_inner()
+        .lower(&session)
+        .unwrap()
+        .lowered_program()
+        .clone();
+        let options = ProfileGuidedOptions::new(2, 3).unwrap();
+        let key = |options| persistent_profile_key(&cached_session, &lowered_program, options).unwrap().unwrap();
+
+        // Profiles are neither persisted nor exchanged without a disk cache or an active artifact exchange.
+        assert_eq!(persistent_profile_key(&session, &lowered_program, options).unwrap(), None);
+
+        // The key follows the persistent key of the baseline program with the options that determine the profile.
+        let baseline_key = lowered_program.persistent_compilation_key().unwrap();
+        let mut expected = b"RYFT-AGGREGATED-PROFILE\0".to_vec();
+        expected.extend_from_slice(&(baseline_key.len() as u64).to_le_bytes());
+        expected.extend_from_slice(baseline_key.as_slice());
+        expected.extend_from_slice(&2u64.to_le_bytes());
+        expected.push(90);
+        expected.extend_from_slice(&0i64.to_le_bytes());
+        assert_eq!(key(options), expected);
+
+        // The attempt budget does not change the aggregated profile, so it does not change the key either.
+        assert_eq!(key(ProfileGuidedOptions::new(2, 5).unwrap()), expected);
+        assert_ne!(key(ProfileGuidedOptions::new(3, 5).unwrap()), expected);
+        assert_ne!(key(options.with_aggregation_percentile(50).unwrap()), expected);
+        assert_ne!(key(options.with_profile_version(1)), expected);
     }
 }
