@@ -1741,8 +1741,8 @@ impl<T: Type> GuardOperation<T> {
 
 impl<T: Type<Identity = DimensionVariable>> GuardOperation<T> {
     /// Encodes this [`GuardOperation`] into its [`GuardOperationKey`] using `encoder`, numbering its declared
-    /// identities in a local table via [`SerializationEncoder::with_local_identities`] and its retained identities in
-    /// the enclosing table, while rejecting guards with discharged reference anchors.
+    /// identities in a local table and its retained identities in the enclosing table, while rejecting guards with
+    /// discharged reference anchors.
     pub(crate) fn encode_key(
         &self,
         encode_declared_type: fn(&T, &mut SerializationEncoder) -> Result<SerializedArrayIrType, SerializationError>,
@@ -1757,11 +1757,17 @@ impl<T: Type<Identity = DimensionVariable>> GuardOperation<T> {
             .into());
         }
 
-        let encoder = encoder.encoder();
-        let (variables, declared_types) = encoder.with_local_identities(|local_encoder| {
-            self.declared_types().iter().map(|r#type| encode_declared_type(r#type, local_encoder)).collect()
-        })?;
+        // The declared identities are local names, so they are numbered in a table of their own. The retained
+        // identities belong to the surrounding program and are numbered in the table of `encoder`.
+        let mut local_encoder = SerializationEncoder::for_semantic_key();
+        let declared_types = self
+            .declared_types()
+            .iter()
+            .map(|r#type| encode_declared_type(r#type, &mut local_encoder))
+            .collect::<Result<Vec<_>, _>>()?;
+        let variables = local_encoder.into_variables();
 
+        let encoder = encoder.encoder();
         let retained_identities = self
             .retained_identities()
             .iter()
@@ -2249,8 +2255,7 @@ impl<T: Type, O: Operation<Type = T> + From<GuardOperation<T>>> OperationProvide
 
 /// Semantic key record of a [`GuardOperation`], which has no wire record. [`GuardOperation`] uses [`GuardOperationKey`]
 /// rather than deriving [`Serialize`] directly because its declared identities are locally scoped and must be numbered
-/// independently via [`SerializationEncoder::with_local_identities`], whereas its retained identities reference the
-/// enclosing identity table.
+/// in a table of their own, whereas its retained identities reference the enclosing identity table.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct GuardOperationKey {
     /// Diagnostic name of the guarded boundary.
