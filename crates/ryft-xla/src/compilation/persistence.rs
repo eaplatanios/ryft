@@ -756,8 +756,6 @@ impl Session {
         Ok(Some((metadata, executable_bytes)))
     }
 
-    // TODO(eaplatanios): Review from here onwards.
-
     /// Validates the contract of `metadata` and loads its executable from `executable_bytes` with
     /// `compilation_options`, on the devices of `mesh` when one is provided and on the stored devices otherwise. The
     /// target, the runtime contracts, and the mapping from logical values to executable slots are validated before the
@@ -772,6 +770,7 @@ impl Session {
     ) -> Result<Option<CompiledProgram>, Error> {
         let target = self.target()?;
         let identity = metadata.identity;
+
         let Some(invocation) = metadata.invocation.decode(
             mesh,
             metadata.signature,
@@ -783,6 +782,7 @@ impl Session {
         else {
             return Ok(None);
         };
+
         let replica_count =
             usize::try_from(metadata.replica_count).map_err(|_| CompilationError::InvalidPersistentExecutable {
                 reason: format!("value {} does not fit in `usize`", metadata.replica_count),
@@ -809,6 +809,7 @@ impl Session {
             Some(invocation.pjrt_compilation_options()),
             &LoadOptions::default(),
         )?;
+
         let boundary_mapping = invocation.boundary_mapping();
         let output_element_types = executable.executable()?.output_element_types()?;
         if output_element_types.len() != boundary_mapping.executable_output_count()
@@ -821,6 +822,7 @@ impl Session {
             }
             .into());
         }
+
         // PJRT assigns the devices of the options that it loads with. Options without an assignment (i.e., those of
         // portable executables) leave the assignment to PJRT, which assigns the devices that the writer recorded.
         let expected_device_assignment = match invocation
@@ -835,6 +837,7 @@ impl Session {
                 else {
                     return Ok(None);
                 };
+
                 if assignment.computation_devices.len() != computation_count {
                     return Ok(None);
                 }
@@ -851,10 +854,12 @@ impl Session {
                 else {
                     return Ok(None);
                 };
+
                 devices
             }
             None => metadata.device_assignment,
         };
+
         let device_assignment = executable.device_assignment()?;
         if device_assignment.replica_count() != replica_count
             || device_assignment.computation_count() != partition_count
@@ -862,7 +867,9 @@ impl Session {
         {
             return Ok(None);
         }
+
         let compilation_duration = metadata.compilation_duration_nanoseconds.map(Duration::from_nanos);
+
         Ok(Some(CompiledProgram::from_loaded_executable(
             executable,
             invocation,
@@ -925,12 +932,15 @@ impl PersistentExecutableMetadata {
         else {
             return Ok(None);
         };
+
         let metadata: Self = serde_json::from_slice(envelope.record()).map_err(|error| {
             CompilationError::InvalidPersistentExecutable { reason: format!("failed to decode metadata: {error}") }
         })?;
+
         if metadata.schema_version != PERSISTENT_EXECUTABLE_SCHEMA_VERSION {
             return Ok(None);
         }
+
         Ok(Some((metadata, envelope.payload())))
     }
 
@@ -974,9 +984,11 @@ impl<'b> PersistentEnvelope<'b> {
         if bytes.len() < header_size {
             return Err(PersistentEnvelopeError::MissingHeader);
         }
+
         if &bytes[..magic.len()] != magic {
             return Ok(None);
         }
+
         let length = u64::from_le_bytes(bytes[magic.len()..header_size].try_into().unwrap());
         let record_size =
             usize::try_from(length).map_err(|_| PersistentEnvelopeError::UnrepresentableRecordLength { length })?;
@@ -984,6 +996,7 @@ impl<'b> PersistentEnvelope<'b> {
             .checked_add(record_size)
             .filter(|record_end| *record_end <= bytes.len())
             .ok_or(PersistentEnvelopeError::TruncatedRecord)?;
+
         Ok(Some(Self { record: &bytes[header_size..record_end], payload: &bytes[record_end..] }))
     }
 
@@ -1022,8 +1035,8 @@ pub(crate) enum PersistentEnvelopeError {
     TruncatedRecord,
 }
 
-/// Device identity used to reconstruct a concrete mesh without retaining live PJRT handles, or the positional
-/// identity of a device in a mesh (refer to [`PersistentDeviceMesh::new`]).
+/// Device identity used to reconstruct a concrete mesh without retaining live PJRT handles, or the positional identity
+/// of a device in a mesh.
 #[derive(PartialEq, Serialize, Deserialize)]
 struct PersistentDevice {
     /// Global PJRT device identifier, or the position of the device in its mesh.
@@ -1080,6 +1093,8 @@ pub(crate) fn decode_automatic_layouts(
 
     Ok(if flags.contains(&true) { flags } else { Vec::new() })
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 #[cfg(test)]
 mod tests {
