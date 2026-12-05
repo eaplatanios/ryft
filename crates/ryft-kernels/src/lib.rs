@@ -270,12 +270,15 @@ pub use authoring::{
     reference_slice, scratch, select, tile_load, tile_store, wait, whole_array_parameter, window_mask, zeros,
 };
 pub use calls::{
-    KERNEL_CALL_OPERATION_NAME, KERNEL_KEY_VERSION, KernelCallOperation, KernelDefinition, KernelError,
-    KernelParameter, KernelParameterAlias, KernelTracer,
+    KERNEL_CALL_OPERATION_NAME, KERNEL_KEY_VERSION, KernelCallOperation, KernelCallOperationKey, KernelDefinition,
+    KernelError, KernelParameter, KernelParameterAlias, KernelParameterKey, KernelTracer,
+    SerializedKernelCallOperation, SerializedKernelParameter,
 };
 pub use compilation::{KernelCompilationError, KernelCompiler, KernelSchedule, VerifiedKernel};
-pub use grids::{Grid, GridDimension, GridError, GridExecution, GridPoints};
-pub use indexing::{TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, TileLoadOperation, TileStoreOperation};
+pub use grids::{Grid, GridDimension, GridError, GridExecution, GridPoints, SerializedGridDimension};
+pub use indexing::{
+    SerializedTileOperation, TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, TileLoadOperation, TileStoreOperation,
+};
 pub use initialization::{KernelInitializationError, validate_kernel_initialization};
 pub use interpretation::{
     DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS, DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_STEPS, KernelDebugOptions,
@@ -286,12 +289,12 @@ pub use memory::{
     ASYNC_COPY_OPERATION_NAME, AsyncCopyOperation, KernelMemoryError, MASKED_ATOMIC_ADD_UPDATE_OPERATION_NAME,
     MASKED_LOAD_OPERATION_NAME, MASKED_STORE_OPERATION_NAME, MASKED_SWAP_OPERATION_NAME,
     MaskedAtomicAddUpdateOperation, MaskedLoadOperation, MaskedStoreOperation, MaskedSwapOperation,
-    SCRATCH_OPERATION_NAME, ScratchOperation, WAIT_OPERATION_NAME, WINDOW_MASK_OPERATION_NAME, WaitOperation,
-    WindowMaskOperation,
+    SCRATCH_OPERATION_NAME, ScratchOperation, SerializedScratchOperation, WAIT_OPERATION_NAME,
+    WINDOW_MASK_OPERATION_NAME, WaitOperation, WindowMaskOperation,
 };
 pub use operations::{
-    KernelCompletionProtocol, KernelExtension, KernelExtensionMemory, KernelOperation, NoKernelExtension,
-    SerializedKernelOperation,
+    KernelCompletionProtocol, KernelExtension, KernelExtensionMemory, KernelOperation, KernelOperationKey,
+    NoKernelExtension, SerializedKernelOperation,
 };
 pub use ryft_macros::kernel;
 pub use scheduling::{KernelInterleaving, KernelSchedulingError};

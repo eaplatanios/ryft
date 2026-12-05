@@ -74,9 +74,9 @@ use ryft_core::{
     Dimension, DimensionAddOperation, DimensionDivOperation, DimensionMaxOperation, DimensionMinOperation,
     DimensionMulOperation, DimensionOperation, DimensionPowOperation, DimensionRefinements, DimensionRemOperation,
     DimensionSubOperation, DimensionValue, EagerContext, FlatProgram, MAX_DIMENSION_EXTENT, Operation,
-    OperationFoldReplacement, Parameter, Placeholder, ProgramBuilder, ProgramError, ReferenceViewOverlap,
-    SerializationDecoder, SerializationEncoder, SerializationError, SerializedProgram, Shape, TypeError, Typed,
-    TypedProgram,
+    OperationFoldReplacement, Parameter, Placeholder, Program, ProgramBuilder, ProgramError, ProgramKey,
+    ReferenceViewOverlap, SemanticKeyEncoder, SerializationDecoder, SerializationEncoder, SerializationError,
+    SerializedProgram, Shape, TypeError, Typed, TypedProgram,
 };
 use ryft_macros::Parameter;
 use serde::{Deserialize, Serialize};
@@ -227,7 +227,7 @@ impl BlockMapping {
         decoder: &SerializationDecoder,
     ) -> Result<Self, KernelSerializationError> {
         decoder.validate_records(block_shape.len())?;
-        let program = program.decode(decoder)?;
+        let program = Program::<ArrayIrValue<Array>, ArrayIrOperation<Array>, _, _>::decode(program, decoder)?;
         Ok(Self::new(program, block_shape, boundary_policy).map_err(KernelError::from)?)
     }
 
@@ -806,9 +806,21 @@ impl BlockMapping {
         (SerializedProgram<ArrayIrValue<Array>, ArrayIrOperation<Array>>, Vec<usize>, BoundaryPolicy),
         SerializationError,
     > {
-        let program = SerializedProgram::encode(&self.program, encoder)?;
+        let program = self.program.encode(encoder)?;
         encoder.validate_records(self.block_shape.len())?;
         Ok((program, self.block_shape.clone(), self.boundary_policy))
+    }
+
+    /// Encodes the semantic key of the program of this [`BlockMapping`] using `encoder`, together with its block shape
+    /// and boundary policy.
+    pub(crate) fn encode_key(
+        &self,
+        encoder: &mut SemanticKeyEncoder,
+    ) -> Result<
+        (ProgramKey<ArrayIrValue<Array>, ArrayIrOperation<Array>>, Vec<usize>, BoundaryPolicy),
+        SerializationError,
+    > {
+        Ok((self.program.encode_semantic_key(encoder)?, self.block_shape.clone(), self.boundary_policy))
     }
 }
 
@@ -932,8 +944,8 @@ mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::{
         ArrayType, ConstantOperation, DataType, DimensionBounds, DimensionError, DimensionType, DimensionVariable,
-        EffectClass, EffectClasses, ParameterError, ReferenceType, SaturatingSubOperation, SerializationMode,
-        ZERO_OPERATION_NAME, ZeroOperation,
+        EffectClass, EffectClasses, ParameterError, ReferenceType, SaturatingSubOperation, ZERO_OPERATION_NAME,
+        ZeroOperation,
     };
 
     use super::*;
@@ -2119,7 +2131,7 @@ mod tests {
     #[test]
     fn test_block_mapping_encode_and_decode() {
         let mapping = BlockMapping::new(identity_program(2), vec![4, 8], BoundaryPolicy::Masked).unwrap();
-        let mut encoder = SerializationEncoder::new(SerializationMode::Transport);
+        let mut encoder = SerializationEncoder::new();
         let (program, block_shape, boundary_policy) = mapping.encode(&mut encoder).unwrap();
         let decoder = SerializationDecoder::from_variables(encoder.into_variables()).unwrap();
         let decoded = BlockMapping::decode(program.clone(), block_shape, boundary_policy, &decoder).unwrap();

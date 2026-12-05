@@ -999,7 +999,7 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
 /// Wire representation shared by [`TileLoadOperation`] and [`TileStoreOperation`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct SerializedTileOperation {
+pub struct SerializedTileOperation {
     /// Static shape of the accessed tile.
     #[serde(deserialize_with = "deserialize_bounded_records")]
     block_shape: Vec<usize>,
@@ -1008,7 +1008,6 @@ pub(crate) struct SerializedTileOperation {
     boundary_policy: BoundaryPolicy,
 
     /// Whether execution retains its runtime window check.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     requires_runtime_assertion: bool,
 }
 
@@ -1022,7 +1021,7 @@ mod tests {
         DotOperation, GatherDimensionNumbers, GatherMode, GatherOperation, InstructionId, Layout, LogicalMesh, Memory,
         MeshAxis, Placeholder, ProgramBuilder, ReferenceReadOperation, ReferenceRoot, ReferenceType,
         ReferenceWriteOperation, ScatterDimensionNumbers, ScatterMode, ScatterOperation, ScatterReductionKind,
-        SelectOperation, SerializationMode, StridedLayout, check_operation_type_inference,
+        SelectOperation, StridedLayout, check_operation_type_inference,
     };
 
     use crate::authoring::{tiled_call, whole_array_parameter};
@@ -2210,7 +2209,7 @@ mod tests {
             .unwrap()
             .with_input_types(&[reference.clone(), valid_start.clone(), pad.clone()])
             .unwrap();
-        let wire = load.encode(&mut SerializationEncoder::new(SerializationMode::Transport)).unwrap();
+        let wire = load.encode(&mut SerializationEncoder::new()).unwrap();
         assert_eq!(serde_json::to_string(&wire).unwrap(), r#"{"block_shape":[2],"boundary_policy":"InBounds"}"#);
         let decoded = TileLoadOperation::decode(wire.clone(), &SerializationDecoder::new(Vec::new()))
             .unwrap()
@@ -2233,7 +2232,7 @@ mod tests {
             .unwrap()
             .with_input_types(&[reference.clone(), valid_start.clone(), tile.clone()])
             .unwrap();
-        let wire = store.encode(&mut SerializationEncoder::new(SerializationMode::Transport)).unwrap();
+        let wire = store.encode(&mut SerializationEncoder::new()).unwrap();
         let decoded = TileStoreOperation::decode(wire.clone(), &SerializationDecoder::new(Vec::new()))
             .unwrap()
             .finalize_decoded(&[reference.clone(), valid_start, tile.clone()])

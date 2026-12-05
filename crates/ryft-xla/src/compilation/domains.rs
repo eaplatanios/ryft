@@ -2098,7 +2098,7 @@ mod tests {
         CompileTracer, CompiledFunction, CompiledFunctionDispatcher, StagedFunction, StatefulCompiledFunction, compile,
         jit, stage,
     };
-    use crate::compilation::options::SessionCompilationOptions;
+    use crate::compilation::options::{ExtentBucketing, InputExtentBucketing, SessionCompilationOptions};
     use crate::compilation::tests::external_reference_read_program;
     use crate::lowering::rules::tests::test_lowering_rules;
     use crate::sessions::tests::{
@@ -5577,6 +5577,17 @@ mod tests {
                 CoreError::Sharding(ShardingError::MeshMismatch { expected, actual })
                     if expected == mesh.logical_mesh() && actual == &foreign_logical_mesh,
             ),
+        ));
+
+        assert!(matches!(
+            session.lower_program(
+                &external_reference_read_program(ArrayType::scalar(DataType::F32)),
+                1,
+                &CompilationOptions::new(mesh)
+                    .with_input_extent_bucketing(InputExtentBucketing::every_axis(ExtentBucketing::PowerOfTwo)),
+            ),
+            Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi { reason }))
+                if reason == "external reference inputs do not support input-extent bucketing",
         ));
     }
 

@@ -41,8 +41,8 @@ use std::iter::FusedIterator;
 use std::ops::Index;
 
 use ryft_core::{
-    Axis, AxisError, Dimension, DimensionError, DimensionVariable, MAX_DIMENSION_EXTENT, Parameter,
-    SerializationDecoder, SerializationEncoder, SerializationError, SerializationMode, SerializedDimension, TypeError,
+    Axis, AxisError, Dimension, DimensionError, DimensionVariable, MAX_DIMENSION_EXTENT, Parameter, SemanticKeyEncoder,
+    SerializationDecoder, SerializationEncoder, SerializationError, SerializedDimension, TypeError,
     TypeIdentityRenaming, deserialize_bounded_optional_string,
 };
 use ryft_macros::Parameter;
@@ -432,8 +432,8 @@ impl Grid {
         !increasing || !decreasing
     }
 
-    /// Encodes this [`Grid`] into [`SerializedGridDimension`] wire records using `encoder`, stripping axis names in
-    /// [`SerializationMode::Key`] and validating axis name byte lengths in [`SerializationMode::Transport`].
+    /// Encodes this [`Grid`] into [`SerializedGridDimension`] wire records using `encoder`, validating the byte
+    /// lengths of axis names.
     pub(crate) fn encode(
         &self,
         encoder: &mut SerializationEncoder,
@@ -443,14 +443,23 @@ impl Grid {
             .iter()
             .map(|dimension| {
                 let extent = dimension.extent().encode(encoder)?;
-                let name = match (encoder.mode(), dimension.name()) {
-                    (SerializationMode::Transport, Some(name)) => {
-                        encoder.validate_string(name)?;
-                        Some(name.to_owned())
-                    }
-                    (SerializationMode::Transport, None) | (SerializationMode::Key, _) => None,
-                };
-                Ok(SerializedGridDimension { extent, name, execution: dimension.execution() })
+                let name = dimension.name().map(|name| encoder.validate_string(name).map(|()| name.to_owned()));
+                Ok(SerializedGridDimension { extent, name: name.transpose()?, execution: dimension.execution() })
+            })
+            .collect()
+    }
+
+    /// Encodes the semantic key records of this [`Grid`] using `encoder`. They are its [`SerializedGridDimension`]
+    /// records without the axis names, which are diagnostic.
+    pub(crate) fn encode_key(
+        &self,
+        encoder: &mut SemanticKeyEncoder,
+    ) -> Result<Vec<SerializedGridDimension>, SerializationError> {
+        self.dimensions
+            .iter()
+            .map(|dimension| {
+                let extent = dimension.extent().encode(encoder.encoder())?;
+                Ok(SerializedGridDimension { extent, name: None, execution: dimension.execution() })
             })
             .collect()
     }
@@ -549,11 +558,11 @@ impl FusedIterator for GridPoints {}
 /// Wire representation of one [`GridDimension`] in a serialized [`Grid`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct SerializedGridDimension {
+pub struct SerializedGridDimension {
     /// Extent of the dimension.
     extent: SerializedDimension,
 
-    /// Optional diagnostic name of the dimension, which is [`None`] in [`SerializationMode::Key`].
+    /// Optional diagnostic name of the dimension, which is [`None`] in semantic keys.
     #[serde(deserialize_with = "deserialize_bounded_optional_string")]
     name: Option<String>,
 
@@ -989,30 +998,44 @@ mod tests {
             Grid::new(vec![GridDimension::parallel(variable).with_name("row").unwrap(), GridDimension::sequential(3)])
                 .unwrap();
 
-        // Transport mode preserves axis names and reconstructs the grid with a fresh dynamic variable.
-        let mut transport_encoder = SerializationEncoder::new(SerializationMode::Transport);
-        let wire = grid.encode(&mut transport_encoder).unwrap();
-        let decoder = SerializationDecoder::from_variables(transport_encoder.into_variables()).unwrap();
+        // The wire form preserves axis names and reconstructs the grid with a fresh dynamic variable.
+        let mut encoder = SerializationEncoder::new();
+        let wire = grid.encode(&mut encoder).unwrap();
+        let decoder = SerializationDecoder::from_variables(encoder.into_variables()).unwrap();
         let decoded = Grid::decode(wire, &decoder).unwrap();
         assert_eq!(decoded.dimensions()[0].name(), Some("row"));
         assert_eq!(decoded.dimensions()[0].execution(), GridExecution::Parallel);
         assert_eq!(decoded.dimensions()[1], GridDimension::sequential(3));
 
-        // Key mode projects out axis names.
-        let mut key_encoder = SerializationEncoder::new(SerializationMode::Key);
-        let key_wire = grid.encode(&mut key_encoder).unwrap();
-        assert_eq!(key_wire[0].name, None);
+        // Semantic keys project out axis names and keep everything else.
+        let key = grid.encode_key(&mut SemanticKeyEncoder::new()).unwrap();
+        assert_eq!(
+            key,
+            vec![
+                SerializedGridDimension {
+                    extent: SerializedDimension::Dynamic(0),
+                    name: None,
+                    execution: GridExecution::Parallel,
+                },
+                SerializedGridDimension {
+                    extent: SerializedDimension::Static(3),
+                    name: None,
+                    execution: GridExecution::Sequential,
+                },
+            ],
+        );
 
-        // Transport mode validates axis name byte lengths.
+        // The wire form validates axis name byte lengths, whereas semantic keys have no budget.
         let oversized = "x".repeat(MAXIMUM_SERIALIZED_STRING_BYTES + 1);
         let oversized_grid = Grid::new(vec![GridDimension::parallel(2).with_name(oversized.clone()).unwrap()]).unwrap();
         assert_eq!(
-            oversized_grid.encode(&mut SerializationEncoder::new(SerializationMode::Transport)),
+            oversized_grid.encode(&mut SerializationEncoder::new()),
             Err(SerializationError::unsupported(format!(
                 "string byte length {} exceeding {MAXIMUM_SERIALIZED_STRING_BYTES}",
                 oversized.len(),
             ))),
         );
+        assert_eq!(oversized_grid.encode_key(&mut SemanticKeyEncoder::new()).unwrap()[0].name, None);
 
         // Decoding rejects empty axis names through `GridDimension::with_name`.
         let malformed = vec![SerializedGridDimension {

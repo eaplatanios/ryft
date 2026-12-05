@@ -863,7 +863,7 @@ pub const WINDOW_MASK_OPERATION_NAME: &str = "window_mask";
 #[serde(deny_unknown_fields)]
 pub struct WindowMaskOperation {
     /// Ordered selections applied to the reference input before computing window validity.
-    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "deserialize_bounded_records")]
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     transforms: Vec<ArrayReferenceTransform>,
 }
 
@@ -1308,7 +1308,7 @@ impl<C: Domain<Type = ArrayIrType>> InterpretableOperation<C> for WaitOperation 
 /// Wire representation of [`ScratchOperation`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct SerializedScratchOperation {
+pub struct SerializedScratchOperation {
     /// Serialized type of the allocated scratch referent.
     referent: SerializedArrayType,
 
@@ -1481,8 +1481,8 @@ mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::{
         ArrayReferenceTransformIndex, ArraySliceAxis, Context, Dimension, DimensionBounds, Layout, LogicalMesh,
-        MAXIMUM_SERIALIZED_RECORDS, Memory, MeshAxis, MeshAxisType, ReferenceError, SerializationMode, Shape, Sharding,
-        StridedLayout, UnreducedKind, check_operation_type_inference,
+        MAXIMUM_SERIALIZED_RECORDS, Memory, MeshAxis, MeshAxisType, ReferenceError, Shape, Sharding, StridedLayout,
+        UnreducedKind, check_operation_type_inference,
     };
 
     use crate::operations::KernelOperation;
@@ -3101,13 +3101,12 @@ mod tests {
     #[test]
     fn test_memory_operations_encode_and_decode() -> Result<(), Box<dyn std::error::Error>> {
         let scratch = ScratchOperation::new(ArrayType::new_static(DataType::F32, [2, 4]), 16)?;
-        let wire = scratch.encode(&mut SerializationEncoder::new(SerializationMode::Transport))?;
+        let wire = scratch.encode(&mut SerializationEncoder::new())?;
         assert_eq!(ScratchOperation::decode(wire, &SerializationDecoder::new(Vec::new())), Ok(scratch));
 
         // Invalid alignment is rejected on decode through `ScratchOperation::new`.
         let invalid_scratch = SerializedScratchOperation {
-            referent: ArrayType::scalar(DataType::F32)
-                .encode(&mut SerializationEncoder::new(SerializationMode::Transport))?,
+            referent: ArrayType::scalar(DataType::F32).encode(&mut SerializationEncoder::new())?,
             alignment: 3,
         };
         assert_eq!(
@@ -3126,7 +3125,7 @@ mod tests {
             ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(1, 2, 1)] },
         ]);
         // The two transforms and one slice axis bring the record count to the limit.
-        let mut encoder = SerializationEncoder::new(SerializationMode::Transport);
+        let mut encoder = SerializationEncoder::new();
         encoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 3)?;
         viewed.validate_encoded(&mut encoder)?;
         assert_eq!(

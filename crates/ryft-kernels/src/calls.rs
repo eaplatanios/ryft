@@ -62,10 +62,11 @@ use ryft_core::{
     ArrayTypeRefinements, DataType, Dimension, DimensionBounds, DimensionFromScalar, DimensionFromScalarOperation,
     DimensionType, DimensionVariable, EagerContext, EffectClass, EffectClasses, Effects, EffectsSummary, FlatProgram,
     InputRegionProvenance, InstructionId, LogicalMesh, Operation, OperationFormatter, PadOperation, Placeholder,
-    ProgramBuilder, ProgramError, ReferenceAccessDescriptor, ReferenceAccessMode, ReferenceAccessOperation,
-    ReferenceType, RegionInterface, RegionRef, RegionSlot, SerializationDecoder, SerializationEncoder,
-    SerializationError, SerializedArrayType, SerializedDimension, SerializedProgram, Sharding, Tracer, TracingContext,
-    Type, TypeError, TypeIdentityRenaming, TypeRefinements, Typed, TypedProgram, deserialize_bounded_records,
+    ProgramBuilder, ProgramError, ProgramKey, ReferenceAccessDescriptor, ReferenceAccessMode, ReferenceAccessOperation,
+    ReferenceType, RegionInterface, RegionRef, RegionSlot, SemanticKeyEncoder, SerializationDecoder,
+    SerializationEncoder, SerializationError, SerializedArrayType, SerializedDimension, SerializedProgram, Sharding,
+    Tracer, TracingContext, Type, TypeError, TypeIdentityRenaming, TypeRefinements, Typed, TypedProgram,
+    deserialize_bounded_records,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -358,6 +359,16 @@ impl KernelParameter {
         let r#type = self.r#type.encode(encoder)?;
         let (mapping, block_shape, boundary_policy) = self.mapping.encode(encoder)?;
         Ok(SerializedKernelParameter { r#type, access: self.access, mapping, block_shape, boundary_policy })
+    }
+
+    /// Encodes this [`KernelParameter`] into its [`KernelParameterKey`] semantic key record using `encoder`.
+    pub(crate) fn encode_key(
+        &self,
+        encoder: &mut SemanticKeyEncoder,
+    ) -> Result<KernelParameterKey, SerializationError> {
+        let r#type = self.r#type.encode(encoder.encoder())?;
+        let (mapping, block_shape, boundary_policy) = self.mapping.encode_key(encoder)?;
+        Ok(KernelParameterKey { r#type, access: self.access, mapping, block_shape, boundary_policy })
     }
 }
 
@@ -1027,6 +1038,30 @@ impl KernelCallOperation {
         Ok(SerializedKernelCallOperation { grid, parameters, coordinates, prefetch })
     }
 
+    /// Encodes this [`KernelCallOperation`] into its [`KernelCallOperationKey`] semantic key record using `encoder`.
+    pub(crate) fn encode_key(
+        &self,
+        encoder: &mut SemanticKeyEncoder,
+    ) -> Result<KernelCallOperationKey, SerializationError> {
+        let grid = self.grid.encode_key(encoder)?;
+        let parameters = self
+            .parameters
+            .iter()
+            .map(|parameter| parameter.encode_key(encoder))
+            .collect::<Result<Vec<_>, _>>()?;
+        let coordinates = self
+            .coordinate_types
+            .iter()
+            .map(|r#type| r#type.encode(encoder.encoder()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let prefetch = self
+            .prefetch_types
+            .iter()
+            .map(|r#type| r#type.encode(encoder.encoder()))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(KernelCallOperationKey { grid, parameters, coordinates, prefetch })
+    }
+
     /// Collects nominal identity occurrences in metadata order so rendering preserves relationships between grid
     /// extents, coordinate types, and mapping values without exposing allocation addresses.
     fn identity_occurrences(&self) -> Vec<DimensionVariable> {
@@ -1472,9 +1507,9 @@ where
 impl<Extension: KernelExtension> KernelDefinition<Extension> {
     /// Returns a versioned structural key of this definition, which identifies its semantics for caching.
     ///
-    /// The key is derived from the same wire records as [`KernelDefinition::to_source`], encoded in the key mode of
-    /// the serializer and written as compact JSON (refer to [`serialization`](crate::serialization) for the format).
-    /// Key mode projects out what is not semantic. Nominal dimension names are dropped, and identities are numbered
+    /// The key reuses the wire records of [`KernelDefinition::to_source`] for everything that has one, and it is
+    /// written as compact JSON (refer to [`serialization`](crate::serialization) for the format). It is a one-way
+    /// record that projects out what is not semantic. Nominal dimension names are dropped, and identities are numbered
     /// in order of occurrence, while bounds and repeated identity relationships remain significant. Grid axis names
     /// and instruction provenance are excluded. Typed literal arrays retain their exact logical bytes in both atom and
     /// operation payloads, including mapping programs, and floating-point metadata retains its IEEE bits. Adapter
@@ -1503,9 +1538,8 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
 /// Wire representation of one [`KernelParameter`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct SerializedKernelParameter {
+pub struct SerializedKernelParameter {
     /// Serialized type of the full parameter array.
-    #[serde(rename = "type")]
     r#type: SerializedArrayType,
 
     /// Declared access of the body window.
@@ -1522,10 +1556,30 @@ pub(crate) struct SerializedKernelParameter {
     boundary_policy: BoundaryPolicy,
 }
 
+/// Semantic key record of one [`KernelParameter`]. It parallels [`SerializedKernelParameter`] and holds the semantic
+/// key of the mapping program in place of its wire form.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct KernelParameterKey {
+    /// Serialized type of the full parameter array.
+    r#type: SerializedArrayType,
+
+    /// Declared access of the body window.
+    access: KernelParameterAccess,
+
+    /// Semantic key of the block mapping program from grid coordinates and scalar prefetches to element starts.
+    mapping: ProgramKey<ArrayIrValue<Array>, ArrayIrOperation<Array>>,
+
+    /// Static shape of the block that each program accesses.
+    block_shape: Vec<usize>,
+
+    /// Required handling of a block that crosses the array boundary.
+    boundary_policy: BoundaryPolicy,
+}
+
 /// Wire representation of [`KernelCallOperation`], including coordinate identities retained by specialization.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct SerializedKernelCallOperation {
+pub struct SerializedKernelCallOperation {
     /// Grid dimensions in logical order.
     #[serde(deserialize_with = "deserialize_bounded_records")]
     grid: Vec<SerializedGridDimension>,
@@ -1540,6 +1594,23 @@ pub(crate) struct SerializedKernelCallOperation {
 
     /// Types of the scalar prefetched inputs.
     #[serde(deserialize_with = "deserialize_bounded_records")]
+    prefetch: Vec<SerializedArrayType>,
+}
+
+/// Semantic key record of [`KernelCallOperation`]. It parallels [`SerializedKernelCallOperation`] with grid dimensions
+/// that have no names and with parameters as [`KernelParameterKey`]s.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct KernelCallOperationKey {
+    /// Grid dimensions in logical order, without their diagnostic names.
+    grid: Vec<SerializedGridDimension>,
+
+    /// Kernel parameters in body input order.
+    parameters: Vec<KernelParameterKey>,
+
+    /// Dimension types of the grid coordinates.
+    coordinates: Vec<SerializedDimension>,
+
+    /// Types of the scalar prefetched inputs.
     prefetch: Vec<SerializedArrayType>,
 }
 
@@ -4671,8 +4742,8 @@ mod tests {
                 r#""layout":null,"memory":"Device"},"access":"WriteOnly","#,
                 r#""mapping":{"regions":[{"atoms":[{"Variable":{"Dimension":{"Dynamic":0}}},"#,
                 r#"{"Constant":{"Dimension":{"extent":1}}},{"Variable":{"Dimension":{"Dynamic":1}}}],"inputs":[0],"#,
-                r#""outputs":[2],"instructions":[{"operation":{"DimensionMul":{"left":{"Dynamic":0},"#,
-                r#""right":{"Static":1}}},"reference_transforms":[],"inputs":[0,1],"outputs":[2],"regions":[],"#,
+                r#""outputs":[2],"instructions":[{"operation":{"Dimension":{"Mul":{"left":{"Dynamic":0},"#,
+                r#""right":{"Static":1}}}},"reference_transforms":[],"inputs":[0,1],"outputs":[2],"regions":[],"#,
                 r#""provenance":{"nodes":["Unknown"],"root":0}}]}],"entry":0},"block_shape":[1],"#,
                 r#""boundary_policy":"InBounds"}],"coordinates":[{"Dynamic":2}],"prefetch":[]},"#,
                 r#""body":{"regions":[{"atoms":[{"Variable":{"Reference":{"data_type":"F32","shape":[{"Static":1}],"#,

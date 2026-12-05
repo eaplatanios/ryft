@@ -30,25 +30,27 @@
 //!
 //! # Semantic Keys and Schema Version
 //!
-//! [`KernelDefinition::semantic_key`] encodes the same envelope in [`SerializationMode::Key`], which projects out
-//! diagnostic provenance, nominal variable names, and grid axis names, ignores transport size budgets, and admits
-//! key-only structural records for nested kernel calls, kernel extensions, custom calls, composites, and guards that
-//! [`KernelDefinition::from_source`] never accepts.
+//! [`KernelDefinition::semantic_key`] encodes a separate, one-way family of records with the same envelope. A key
+//! reuses the wire record of every construct that has one, projects out diagnostic provenance, nominal variable
+//! names, and grid axis names, ignores transport size budgets, and holds structural key records for nested kernel
+//! calls, kernel extensions, custom calls, composites, and guards, which have no wire record. A key is serialized and
+//! compared, and it is never decoded.
 //!
 //! Every [`KernelSource`] records its schema version, which is independent of [`KERNEL_KEY_VERSION`]. Deserializing a
 //! [`KernelSource`] performs bounded structural decoding only, and [`KernelDefinition::from_source`] rejects any
 //! schema version other than the current one with [`KernelSerializationError::Schema`].
 
 use ryft_core::{
-    Array, ArrayIrValue, ArrayReferenceTransform, ProgramError, SerializationDecoder, SerializationEncoder,
-    SerializationError, SerializationMode, SerializedDimensionVariable, SerializedProgram, TypeError,
-    deserialize_bounded_records,
+    Array, ArrayIrValue, ArrayReferenceTransform, Program, ProgramError, ProgramKey, SemanticKeyEncoder,
+    SerializationDecoder, SerializationEncoder, SerializationError, SerializedDimensionVariable, SerializedProgram,
+    TypeError, deserialize_bounded_records,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
 use crate::calls::{
-    KERNEL_KEY_VERSION, KernelCallOperation, KernelDefinition, KernelError, SerializedKernelCallOperation,
+    KERNEL_KEY_VERSION, KernelCallOperation, KernelCallOperationKey, KernelDefinition, KernelError,
+    SerializedKernelCallOperation,
 };
 use crate::operations::{KernelExtension, KernelOperation, NoKernelExtension};
 
@@ -96,28 +98,60 @@ pub(crate) fn reference_transform_nested_record_count(transform: &ArrayReference
     }
 }
 
-/// Versioned transport document of one [`KernelDefinition`].
+/// Version of the encoding of [`KernelSource`] documents, which is independent of [`KERNEL_KEY_VERSION`]. The version
+/// stays at 1 until the first release of `ryft-kernels`, and after that release every incompatible change to the
+/// produced records increments it.
+const KERNEL_SOURCE_VERSION: u32 = 1;
+
+/// Versioned transport and semantic-key document of one [`KernelDefinition`].
 ///
-/// A source is produced by [`KernelDefinition::to_source`] and consumed by [`KernelDefinition::from_source`]. Its
-/// [`Serialize`] and [`Deserialize`] implementations delegate to the complete private wire document, so serializing a
-/// source produces the exact same data as serializing the corresponding definition in any `serde` format.
+/// A source is produced by [`KernelDefinition::to_source`] and consumed by [`KernelDefinition::from_source`].
 /// Deserializing a source performs only bounded structural decoding (i.e., checking record shapes and collection size
 /// budgets), while [`KernelDefinition::from_source`] validates the schema version, resolves indices, reconstructs
 /// programs, and reports a typed [`KernelSerializationError`] for every rejected document.
 #[derive(Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct KernelSource {
-    /// Complete transport document.
-    document: SerializedKernelDefinition,
+#[serde(deny_unknown_fields, bound(serialize = "", deserialize = ""))]
+pub struct KernelSource<Extension: KernelExtension = NoKernelExtension> {
+    /// Schema version that the document was written with.
+    version: u32,
+
+    /// Canonical identity table of every nominal [`DimensionVariable`](ryft_core::DimensionVariable) in the document.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    variables: Vec<SerializedDimensionVariable>,
+
+    /// Serialized kernel call metadata.
+    call: SerializedKernelCallOperation,
+
+    /// Serialized kernel body program.
+    body: SerializedProgram<ArrayIrValue<Array>, KernelOperation<Extension>>,
 }
 
-impl std::fmt::Debug for KernelSource {
+impl<Extension: KernelExtension> KernelSource<Extension> {
+    /// Encodes `definition` using a single shared [`SerializationEncoder`].
+    fn encode(definition: &KernelDefinition<Extension>) -> Result<Self, SerializationError> {
+        let mut encoder = SerializationEncoder::new();
+        let call = definition.operation().encode(&mut encoder)?;
+        let body = definition.body().encode(&mut encoder)?;
+        Ok(Self { version: KERNEL_SOURCE_VERSION, variables: encoder.into_variables(), call, body })
+    }
+}
+
+impl KernelSource {
+    /// Validates the schema version and reconstructs and validates a [`KernelDefinition`].
+    fn decode(self) -> Result<KernelDefinition, KernelSerializationError> {
+        if self.version != KERNEL_SOURCE_VERSION {
+            return Err(KernelSerializationError::Schema { version: self.version });
+        }
+        let decoder = SerializationDecoder::from_variables(self.variables)?;
+        let call = KernelCallOperation::decode(self.call, &decoder)?;
+        let body = Program::<ArrayIrValue<Array>, KernelOperation, _, _>::decode(self.body, &decoder)?;
+        Ok(KernelDefinition::new(call, body)?)
+    }
+}
+
+impl<Extension: KernelExtension> std::fmt::Debug for KernelSource<Extension> {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // The wire records are private, so the debug rendering exposes only the schema version.
-        formatter
-            .debug_struct("KernelSource")
-            .field("version", &self.document.version)
-            .finish_non_exhaustive()
+        formatter.debug_struct("KernelSource").field("version", &self.version).finish_non_exhaustive()
     }
 }
 
@@ -136,7 +170,7 @@ impl KernelDefinition {
     /// admits), and [`KernelSerializationError::Program`] when canonical metadata such as literal addressing or
     /// reference access descriptors cannot be computed.
     pub fn to_source(&self) -> Result<KernelSource, KernelSerializationError> {
-        Ok(KernelSource { document: SerializedKernelDefinition::encode(self, SerializationMode::Transport)? })
+        Ok(KernelSource::encode(self)?)
     }
 
     /// Reconstructs and validates the definition described by a [`KernelSource`] document.
@@ -155,7 +189,7 @@ impl KernelDefinition {
     /// [`KernelSerializationError::Program`] or [`KernelSerializationError::Kernel`] when canonical reconstruction or
     /// kernel boundary validation fails.
     pub fn from_source(source: KernelSource) -> Result<Self, KernelSerializationError> {
-        source.document.decode()
+        source.decode()
     }
 }
 
@@ -171,8 +205,37 @@ impl<'de> Deserialize<'de> for KernelDefinition {
     }
 }
 
+/// Semantic key document of one [`KernelDefinition`]. It has the envelope of a [`KernelSource`] with key records in
+/// place of wire records, so that one identity table spans the call record, every mapping program, and the body.
+#[derive(Serialize)]
+#[serde(bound(serialize = ""))]
+struct KernelKey<Extension: KernelExtension> {
+    /// Schema version of the envelope, which is that of [`KernelSource`] documents.
+    version: u32,
+
+    /// Canonical identity table of every nominal [`DimensionVariable`](ryft_core::DimensionVariable) in the key, which
+    /// records bounds only.
+    variables: Vec<SerializedDimensionVariable>,
+
+    /// Semantic key record of the kernel call metadata.
+    call: KernelCallOperationKey,
+
+    /// Semantic key of the kernel body program.
+    body: ProgramKey<ArrayIrValue<Array>, KernelOperation<Extension>>,
+}
+
+impl<Extension: KernelExtension> KernelKey<Extension> {
+    /// Encodes the semantic key document of `definition` using a single shared [`SemanticKeyEncoder`].
+    fn encode(definition: &KernelDefinition<Extension>) -> Result<Self, SerializationError> {
+        let mut encoder = SemanticKeyEncoder::new();
+        let call = definition.operation().encode_key(&mut encoder)?;
+        let body = definition.body().encode_semantic_key(&mut encoder)?;
+        Ok(Self { version: KERNEL_SOURCE_VERSION, variables: encoder.into_variables(), call, body })
+    }
+}
+
 /// Encodes the [`KernelDefinition::semantic_key`] of `definition`, which consists of the header
-/// `kernel key {KERNEL_KEY_VERSION}` and a line break followed by the compact JSON serialization of the key mode wire
+/// `kernel key {KERNEL_KEY_VERSION}` and a line break followed by the compact JSON serialization of the [`KernelKey`]
 /// document of `definition`.
 ///
 /// # Errors
@@ -183,59 +246,12 @@ impl<'de> Deserialize<'de> for KernelDefinition {
 pub(crate) fn encode_semantic_key<Extension: KernelExtension>(
     definition: &KernelDefinition<Extension>,
 ) -> Result<String, TypeError> {
-    let document =
-        SerializedKernelDefinition::encode(definition, SerializationMode::Key).map_err(|error| match error {
-            SerializationError::Type(error) | SerializationError::Program(ProgramError::Type(error)) => error,
-            error => TypeError::invalid(error.to_string()),
-        })?;
+    let document = KernelKey::encode(definition).map_err(|error| match error {
+        SerializationError::Type(error) | SerializationError::Program(ProgramError::Type(error)) => error,
+        error => TypeError::invalid(error.to_string()),
+    })?;
     let document = serde_json::to_string(&document).map_err(|error| TypeError::invalid(error.to_string()))?;
     Ok(format!("kernel key {KERNEL_KEY_VERSION}\n{document}"))
-}
-
-/// Version of the encoding of [`KernelSource`] documents, which is independent of [`KERNEL_KEY_VERSION`]. The version
-/// stays at 1 until the first release of `ryft-kernels`, and after that release every incompatible change to the
-/// produced records increments it.
-const KERNEL_SOURCE_VERSION: u32 = 1;
-
-/// Versioned wire envelope for [`KernelSource`] and [`encode_semantic_key`].
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields, bound(serialize = "", deserialize = ""))]
-struct SerializedKernelDefinition<Extension: KernelExtension = NoKernelExtension> {
-    /// Schema version that the document was written with.
-    version: u32,
-
-    /// Canonical identity table of every nominal [`DimensionVariable`](ryft_core::DimensionVariable) in the document.
-    #[serde(deserialize_with = "deserialize_bounded_records")]
-    variables: Vec<SerializedDimensionVariable>,
-
-    /// Serialized kernel call metadata.
-    call: SerializedKernelCallOperation,
-
-    /// Serialized kernel body program.
-    body: SerializedProgram<ArrayIrValue<Array>, KernelOperation<Extension>>,
-}
-
-impl<Extension: KernelExtension> SerializedKernelDefinition<Extension> {
-    /// Encodes `definition` in `mode` using a single shared [`SerializationEncoder`].
-    fn encode(definition: &KernelDefinition<Extension>, mode: SerializationMode) -> Result<Self, SerializationError> {
-        let mut encoder = SerializationEncoder::new(mode);
-        let call = definition.operation().encode(&mut encoder)?;
-        let body = SerializedProgram::encode(definition.body(), &mut encoder)?;
-        Ok(Self { version: KERNEL_SOURCE_VERSION, variables: encoder.into_variables(), call, body })
-    }
-}
-
-impl SerializedKernelDefinition {
-    /// Validates the schema version and reconstructs and validates a [`KernelDefinition`].
-    fn decode(self) -> Result<KernelDefinition, KernelSerializationError> {
-        if self.version != KERNEL_SOURCE_VERSION {
-            return Err(KernelSerializationError::Schema { version: self.version });
-        }
-        let decoder = SerializationDecoder::from_variables(self.variables)?;
-        let call = KernelCallOperation::decode(self.call, &decoder)?;
-        let body = self.body.decode(&decoder)?;
-        Ok(KernelDefinition::new(call, body)?)
-    }
 }
 
 #[cfg(test)]
@@ -454,19 +470,21 @@ mod tests {
                       {
                         "operation": {
                           "Portable": {
-                            "ArrayConstant": {
-                              "type": {
-                                "data_type": "F32",
-                                "shape": [],
-                                "layout": null,
-                                "memory": "Device"
-                              },
-                              "bytes": [
-                                0,
-                                0,
-                                0,
-                                128
-                              ]
+                            "Array": {
+                              "Constant": {
+                                "type": {
+                                  "data_type": "F32",
+                                  "shape": [],
+                                  "layout": null,
+                                  "memory": "Device"
+                                },
+                                "bytes": [
+                                  0,
+                                  0,
+                                  0,
+                                  128
+                                ]
+                              }
                             }
                           }
                         },
@@ -625,7 +643,7 @@ mod tests {
         assert_eq!(definition(wide, true).to_source().map(|_| ()), Err(error));
 
         let mut document = serde_json::to_value(definition(1, false)).unwrap();
-        document["body"]["regions"][0]["instructions"][0]["operation"]["Portable"]["Zero"]["shape"][0] =
+        document["body"]["regions"][0]["instructions"][0]["operation"]["Portable"]["Array"]["Zero"]["shape"][0] =
             serde_json::json!({ "Static": wide });
         assert_eq!(
             KernelDefinition::from_source(serde_json::from_value(document).unwrap()).map(|_| ()),
@@ -833,8 +851,8 @@ mod tests {
     #[test]
     fn test_kernel_definition_from_source_key_only_records_and_sharded_roundtrip() {
         // `GatherOperation` and sharded body values roundtrip through `to_source`, forged sharded parameter types are
-        // rejected by `KernelParameter::new`, and key-only operation records (`Print` and `Extension`) are rejected by
-        // `KernelSource` deserialization.
+        // rejected by `KernelParameter::new`, and semantic key documents, whose operation records are key records, are
+        // rejected by `KernelSource` deserialization.
         let gather = GatherOperation::new(GatherDimensionNumbers::new(vec![], vec![0], vec![0]), vec![1]);
         let gather_call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
@@ -902,9 +920,10 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        let key_document = SerializedKernelDefinition::encode(&print_definition, SerializationMode::Key).unwrap();
-        let error = serde_json::from_value::<KernelSource>(serde_json::to_value(&key_document).unwrap()).unwrap_err();
-        assert!(error.to_string().contains("unknown variant `KeyOnly`"));
+        let key_document = serde_json::to_string(&KernelKey::encode(&print_definition).unwrap()).unwrap();
+        assert!(key_document.contains(r#"{"Portable":{"Array":{"Debug":"#));
+        let error = serde_json::from_str::<KernelSource>(&key_document).unwrap_err();
+        assert!(error.to_string().contains("unknown variant `Wire`"));
 
         let mut ext_builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation<TestExtension>>::new();
         ext_builder
@@ -920,8 +939,8 @@ mod tests {
             ext_builder.build(vec![], vec![], vec![]).unwrap(),
         )
         .unwrap();
-        let ext_document = SerializedKernelDefinition::encode(&ext_definition, SerializationMode::Key).unwrap();
-        let error = serde_json::from_value::<KernelSource>(serde_json::to_value(&ext_document).unwrap()).unwrap_err();
+        let ext_document = serde_json::to_string(&KernelKey::encode(&ext_definition).unwrap()).unwrap();
+        let error = serde_json::from_str::<KernelSource<TestExtension>>(&ext_document).unwrap_err();
         assert!(error.to_string().contains("unknown variant `Extension`"));
     }
 

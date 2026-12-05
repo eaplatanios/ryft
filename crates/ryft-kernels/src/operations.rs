@@ -26,9 +26,9 @@
 use std::fmt::{Display, Formatter};
 
 use ryft_core::{
-    AddOperation, Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayReferenceTransform,
-    ArrayType, AssertOperation, CastOperation, CompareOperation, ConcatenateOperation, ConditionOperation,
-    ConstantOperation, Context, CustomCallOperation, DimensionAddOperation, DimensionDivOperation,
+    AddOperation, Array, ArrayIrOperation, ArrayIrOperationKey, ArrayIrType, ArrayIrValue, ArrayOperation,
+    ArrayReferenceTransform, ArrayType, AssertOperation, CastOperation, CompareOperation, ConcatenateOperation,
+    ConditionOperation, ConstantOperation, Context, CustomCallOperation, DimensionAddOperation, DimensionDivOperation,
     DimensionFromScalarOperation, DimensionMaxOperation, DimensionMinOperation, DimensionMulOperation,
     DimensionOperation, DimensionPowOperation, DimensionRemOperation, DimensionSizeOperation, DimensionSubOperation,
     DimensionToScalarOperation, DimensionType, DimensionValue, DimensionVariable, Domain, DynamicBroadcastOperation,
@@ -40,14 +40,14 @@ use ryft_core::{
     ReferenceDischargeDriver, ReferenceDischargePolicy, ReferenceDischargeValue, ReferenceDischargeableOperation,
     ReferenceFreezeOperation, ReferenceNewOperation, ReferenceReadOperation, ReferenceSwapOperation,
     ReferenceWriteOperation, RegionInterface, ResidualDemandSplit, RngBitGeneratorOperation, SaturatingSubOperation,
-    ScanOperation, SelectOperation, SerializableOperation, SerializationDecoder, SerializationEncoder,
-    SerializationError, SerializationMode, SerializedArrayIrOperation, TracingContext, TypeError, Typed,
-    WhileOperation, ZeroLikeOperation, ZeroOperation,
+    ScanOperation, SelectOperation, SemanticKeyEncoder, SemanticKeyOperation, SerializableOperation,
+    SerializationDecoder, SerializationEncoder, SerializationError, SerializedArrayIrOperation, TracingContext,
+    TypeError, Typed, WhileOperation, ZeroLikeOperation, ZeroOperation,
 };
 use ryft_macros::Operation;
 use serde::{Deserialize, Serialize};
 
-use crate::calls::{KernelCallOperation, KernelDefinition, SerializedKernelCallOperation};
+use crate::calls::{KernelCallOperation, KernelCallOperationKey, KernelDefinition};
 use crate::indexing::{SerializedTileOperation, TileLoadOperation, TileStoreOperation};
 use crate::memory::{
     AsyncCopyOperation, MaskedAtomicAddUpdateOperation, MaskedLoadOperation, MaskedStoreOperation, MaskedSwapOperation,
@@ -797,147 +797,13 @@ kernel_operation_from!(CastOperation<ArrayIrType>);
 kernel_operation_from!(CustomCallOperation);
 
 /// Checked wire representation of [`KernelOperation`] payloads.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct SerializedKernelOperation(SerializedKernelOperationPayload);
-
-impl<Extension: KernelExtension> SerializableOperation<ArrayIrValue<Array>> for KernelOperation<Extension> {
-    type Wire = SerializedKernelOperation;
-
-    #[inline]
-    fn validate_encoded_transform(
-        transform: &ArrayReferenceTransform,
-        encoder: &mut SerializationEncoder,
-    ) -> Result<(), SerializationError> {
-        encoder.validate_records(reference_transform_nested_record_count(transform))
-    }
-
-    #[inline]
-    fn validate_decoded_transform(
-        transform: &ArrayReferenceTransform,
-        decoder: &SerializationDecoder,
-    ) -> Result<(), SerializationError> {
-        decoder.validate_records(reference_transform_nested_record_count(transform))
-    }
-
-    fn encode_operation(
-        &self,
-        input_types: &[ArrayIrType],
-        encoder: &mut SerializationEncoder,
-    ) -> Result<SerializedKernelOperation, SerializationError> {
-        let payload = match self {
-            Self::Portable(operation) => {
-                SerializedKernelOperationPayload::Portable(operation.encode_operation(input_types, encoder)?)
-            }
-            Self::Call(operation) => match encoder.mode() {
-                SerializationMode::Transport => {
-                    return Err(SerializationError::unsupported(format!("nested `{}`", operation.name())));
-                }
-                SerializationMode::Key => SerializedKernelOperationPayload::Call(Box::new(operation.encode(encoder)?)),
-            },
-            Self::Scratch(operation) => SerializedKernelOperationPayload::Scratch(operation.encode(encoder)?),
-            Self::TileLoad(operation) => SerializedKernelOperationPayload::TileLoad(operation.encode(encoder)?),
-            Self::TileStore(operation) => SerializedKernelOperationPayload::TileStore(operation.encode(encoder)?),
-            Self::AsyncCopy(_) => SerializedKernelOperationPayload::AsyncCopy,
-            Self::Wait(_) => SerializedKernelOperationPayload::Wait,
-            Self::MaskedLoad(_) => SerializedKernelOperationPayload::MaskedLoad,
-            Self::MaskedStore(_) => SerializedKernelOperationPayload::MaskedStore,
-            Self::MaskedSwap(_) => SerializedKernelOperationPayload::MaskedSwap,
-            Self::MaskedAtomicAddUpdate(_) => SerializedKernelOperationPayload::MaskedAtomicAddUpdate,
-            Self::WindowMask(operation) => {
-                operation.validate_encoded(encoder)?;
-                SerializedKernelOperationPayload::WindowMask(operation.clone())
-            }
-            Self::Extension(operation) => match encoder.mode() {
-                SerializationMode::Transport => {
-                    return Err(SerializationError::unsupported(format!("kernel extension `{}`", operation.name())));
-                }
-                SerializationMode::Key => {
-                    let mut identity_error = None;
-                    let key = operation.semantic_key(&mut |variable| match encoder.identity(variable) {
-                        Ok(index) => index,
-                        Err(error) => {
-                            if identity_error.is_none() {
-                                identity_error = Some(error);
-                            }
-                            0
-                        }
-                    })?;
-                    if let Some(error) = identity_error {
-                        return Err(error);
-                    }
-                    SerializedKernelOperationPayload::Extension(key)
-                }
-            },
-        };
-        Ok(SerializedKernelOperation(payload))
-    }
-
-    fn decode_operation(
-        wire: SerializedKernelOperation,
-        input_types: &[ArrayIrType],
-        decoder: &SerializationDecoder,
-    ) -> Result<Self, SerializationError> {
-        Ok(match wire.0 {
-            SerializedKernelOperationPayload::Portable(wire) => {
-                Self::Portable(ArrayIrOperation::decode_operation(wire, input_types, decoder)?)
-            }
-            SerializedKernelOperationPayload::Call(_) | SerializedKernelOperationPayload::Extension(_) => {
-                return Err(SerializationError::invalid("key mode records cannot be decoded"));
-            }
-            SerializedKernelOperationPayload::Scratch(wire) => Self::Scratch(ScratchOperation::decode(wire, decoder)?),
-            SerializedKernelOperationPayload::TileLoad(wire) => {
-                Self::TileLoad(TileLoadOperation::decode(wire, decoder)?)
-            }
-            SerializedKernelOperationPayload::TileStore(wire) => {
-                Self::TileStore(TileStoreOperation::decode(wire, decoder)?)
-            }
-            SerializedKernelOperationPayload::AsyncCopy => Self::AsyncCopy(AsyncCopyOperation::new()),
-            SerializedKernelOperationPayload::Wait => Self::Wait(WaitOperation::new()),
-            SerializedKernelOperationPayload::MaskedLoad => Self::MaskedLoad(MaskedLoadOperation::new()),
-            SerializedKernelOperationPayload::MaskedStore => Self::MaskedStore(MaskedStoreOperation::new()),
-            SerializedKernelOperationPayload::MaskedSwap => Self::MaskedSwap(MaskedSwapOperation::new()),
-            SerializedKernelOperationPayload::MaskedAtomicAddUpdate => {
-                Self::MaskedAtomicAddUpdate(MaskedAtomicAddUpdateOperation::new())
-            }
-            SerializedKernelOperationPayload::WindowMask(operation) => {
-                operation.validate_decoded(decoder)?;
-                Self::WindowMask(operation)
-            }
-        })
-    }
-
-    fn finalize_decoded_operation(self, input_types: &[ArrayIrType]) -> Result<Self, SerializationError> {
-        Ok(match self {
-            Self::Portable(operation) => Self::Portable(operation.finalize_decoded_operation(input_types)?),
-            Self::TileLoad(operation) => Self::TileLoad(operation.finalize_decoded(input_types)?),
-            Self::TileStore(operation) => Self::TileStore(operation.finalize_decoded(input_types)?),
-            Self::Call(_)
-            | Self::Scratch(_)
-            | Self::AsyncCopy(_)
-            | Self::Wait(_)
-            | Self::MaskedLoad(_)
-            | Self::MaskedStore(_)
-            | Self::MaskedSwap(_)
-            | Self::MaskedAtomicAddUpdate(_)
-            | Self::WindowMask(_)
-            | Self::Extension(_) => self,
-        })
-    }
-}
-
-/// Tagged wire variants backing [`SerializedKernelOperation`].
 // Keep `Portable` inline to mirror `KernelOperation` and avoid per-instruction heap allocation on decode.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-enum SerializedKernelOperationPayload {
+pub enum SerializedKernelOperation {
     /// [`KernelOperation::Portable`], holding its [`SerializedArrayIrOperation`] payload.
     Portable(SerializedArrayIrOperation),
-
-    /// Key-only [`KernelOperation::Call`] record emitted exclusively in [`SerializationMode::Key`].
-    #[serde(skip_deserializing)]
-    Call(Box<SerializedKernelCallOperation>),
 
     /// [`ScratchOperation`].
     Scratch(SerializedScratchOperation),
@@ -968,11 +834,156 @@ enum SerializedKernelOperationPayload {
 
     /// [`WindowMaskOperation`].
     WindowMask(WindowMaskOperation),
+}
 
-    /// Key-only [`KernelOperation::Extension`] record emitted exclusively in [`SerializationMode::Key`], holding its
-    /// versioned [`KernelExtension::semantic_key`] payload.
-    #[serde(skip_deserializing)]
+impl<Extension: KernelExtension> SerializableOperation<ArrayIrValue<Array>> for KernelOperation<Extension> {
+    type Wire = SerializedKernelOperation;
+
+    #[inline]
+    fn validate_encoded_transform(
+        transform: &ArrayReferenceTransform,
+        encoder: &mut SerializationEncoder,
+    ) -> Result<(), SerializationError> {
+        encoder.validate_records(reference_transform_nested_record_count(transform))
+    }
+
+    #[inline]
+    fn validate_decoded_transform(
+        transform: &ArrayReferenceTransform,
+        decoder: &SerializationDecoder,
+    ) -> Result<(), SerializationError> {
+        decoder.validate_records(reference_transform_nested_record_count(transform))
+    }
+
+    fn encode_operation(
+        &self,
+        input_types: &[ArrayIrType],
+        encoder: &mut SerializationEncoder,
+    ) -> Result<SerializedKernelOperation, SerializationError> {
+        Ok(match self {
+            Self::Portable(operation) => {
+                SerializedKernelOperation::Portable(operation.encode_operation(input_types, encoder)?)
+            }
+            Self::Call(operation) => {
+                return Err(SerializationError::unsupported(format!("nested `{}`", operation.name())));
+            }
+            Self::Scratch(operation) => SerializedKernelOperation::Scratch(operation.encode(encoder)?),
+            Self::TileLoad(operation) => SerializedKernelOperation::TileLoad(operation.encode(encoder)?),
+            Self::TileStore(operation) => SerializedKernelOperation::TileStore(operation.encode(encoder)?),
+            Self::AsyncCopy(_) => SerializedKernelOperation::AsyncCopy,
+            Self::Wait(_) => SerializedKernelOperation::Wait,
+            Self::MaskedLoad(_) => SerializedKernelOperation::MaskedLoad,
+            Self::MaskedStore(_) => SerializedKernelOperation::MaskedStore,
+            Self::MaskedSwap(_) => SerializedKernelOperation::MaskedSwap,
+            Self::MaskedAtomicAddUpdate(_) => SerializedKernelOperation::MaskedAtomicAddUpdate,
+            Self::WindowMask(operation) => {
+                operation.validate_encoded(encoder)?;
+                SerializedKernelOperation::WindowMask(operation.clone())
+            }
+            Self::Extension(operation) => {
+                return Err(SerializationError::unsupported(format!("kernel extension `{}`", operation.name())));
+            }
+        })
+    }
+
+    fn decode_operation(
+        wire: SerializedKernelOperation,
+        input_types: &[ArrayIrType],
+        decoder: &SerializationDecoder,
+    ) -> Result<Self, SerializationError> {
+        Ok(match wire {
+            SerializedKernelOperation::Portable(wire) => {
+                Self::Portable(ArrayIrOperation::decode_operation(wire, input_types, decoder)?)
+            }
+            SerializedKernelOperation::Scratch(wire) => Self::Scratch(ScratchOperation::decode(wire, decoder)?),
+            SerializedKernelOperation::TileLoad(wire) => Self::TileLoad(TileLoadOperation::decode(wire, decoder)?),
+            SerializedKernelOperation::TileStore(wire) => Self::TileStore(TileStoreOperation::decode(wire, decoder)?),
+            SerializedKernelOperation::AsyncCopy => Self::AsyncCopy(AsyncCopyOperation::new()),
+            SerializedKernelOperation::Wait => Self::Wait(WaitOperation::new()),
+            SerializedKernelOperation::MaskedLoad => Self::MaskedLoad(MaskedLoadOperation::new()),
+            SerializedKernelOperation::MaskedStore => Self::MaskedStore(MaskedStoreOperation::new()),
+            SerializedKernelOperation::MaskedSwap => Self::MaskedSwap(MaskedSwapOperation::new()),
+            SerializedKernelOperation::MaskedAtomicAddUpdate => {
+                Self::MaskedAtomicAddUpdate(MaskedAtomicAddUpdateOperation::new())
+            }
+            SerializedKernelOperation::WindowMask(operation) => {
+                operation.validate_decoded(decoder)?;
+                Self::WindowMask(operation)
+            }
+        })
+    }
+
+    fn finalize_decoded_operation(self, input_types: &[ArrayIrType]) -> Result<Self, SerializationError> {
+        Ok(match self {
+            Self::Portable(operation) => Self::Portable(operation.finalize_decoded_operation(input_types)?),
+            Self::TileLoad(operation) => Self::TileLoad(operation.finalize_decoded(input_types)?),
+            Self::TileStore(operation) => Self::TileStore(operation.finalize_decoded(input_types)?),
+            Self::Call(_)
+            | Self::Scratch(_)
+            | Self::AsyncCopy(_)
+            | Self::Wait(_)
+            | Self::MaskedLoad(_)
+            | Self::MaskedStore(_)
+            | Self::MaskedSwap(_)
+            | Self::MaskedAtomicAddUpdate(_)
+            | Self::WindowMask(_)
+            | Self::Extension(_) => self,
+        })
+    }
+}
+
+/// Semantic key record of [`KernelOperation`] payloads. A payload that has a wire record uses it as its key record,
+/// portable operations use the key record of their own family, and the remaining variants cover the payloads that
+/// have no wire record.
+// Keep `Portable` inline to mirror `KernelOperation`.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub enum KernelOperationKey {
+    /// Wire record of a [`KernelOperation`] that has one and that is not portable.
+    Wire(SerializedKernelOperation),
+
+    /// [`KernelOperation::Portable`], holding its [`ArrayIrOperationKey`].
+    Portable(ArrayIrOperationKey),
+
+    /// [`KernelOperation::Call`], holding the [`KernelCallOperationKey`] of the nested call.
+    Call(Box<KernelCallOperationKey>),
+
+    /// [`KernelOperation::Extension`], holding its versioned [`KernelExtension::semantic_key`] payload.
     Extension(Vec<u8>),
+}
+
+impl<Extension: KernelExtension> SemanticKeyOperation<ArrayIrValue<Array>> for KernelOperation<Extension> {
+    type Key = KernelOperationKey;
+
+    fn encode_operation_key(
+        &self,
+        input_types: &[ArrayIrType],
+        encoder: &mut SemanticKeyEncoder,
+    ) -> Result<KernelOperationKey, SerializationError> {
+        Ok(match self {
+            Self::Portable(operation) => {
+                KernelOperationKey::Portable(operation.encode_operation_key(input_types, encoder)?)
+            }
+            Self::Call(operation) => KernelOperationKey::Call(Box::new(operation.encode_key(encoder)?)),
+            Self::Extension(operation) => {
+                let mut identity_error = None;
+                let key = operation.semantic_key(&mut |variable| match encoder.encoder().identity(variable) {
+                    Ok(index) => index,
+                    Err(error) => {
+                        if identity_error.is_none() {
+                            identity_error = Some(error);
+                        }
+                        0
+                    }
+                })?;
+                if let Some(error) = identity_error {
+                    return Err(error);
+                }
+                KernelOperationKey::Extension(key)
+            }
+            _ => KernelOperationKey::Wire(self.encode_operation(input_types, encoder.encoder())?),
+        })
+    }
 }
 
 /// Returns whether a commit, when `commit` is `true`, or a wait, when `commit` is `false`, that follows the
@@ -2974,31 +2985,32 @@ pub(crate) mod tests {
         let call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), vec![]).unwrap();
         let nested_call = KernelOperation::<TestExtension>::Call(call);
         assert_eq!(
-            nested_call.encode_operation(&[], &mut SerializationEncoder::new(SerializationMode::Transport)),
+            nested_call.encode_operation(&[], &mut SerializationEncoder::new()),
             Err(SerializationError::unsupported("nested `kernel_call`")),
         );
-        let call_key =
-            nested_call.encode_operation(&[], &mut SerializationEncoder::new(SerializationMode::Key)).unwrap();
-        let call_json = serde_json::to_string(&call_key).unwrap();
-        assert!(call_json.starts_with(r#"{"Call":"#));
-        assert!(serde_json::from_str::<SerializedKernelOperation>(&call_json).is_err());
+        let call_key = nested_call.encode_operation_key(&[], &mut SemanticKeyEncoder::new()).unwrap();
+        assert_eq!(
+            serde_json::to_string(&call_key).unwrap(),
+            r#"{"Call":{"grid":[],"parameters":[],"coordinates":[],"prefetch":[]}}"#,
+        );
 
         let extension = KernelOperation::Extension(TestExtension::HiddenKey { key: 42, exact: true });
         assert_eq!(
-            extension.encode_operation(&[], &mut SerializationEncoder::new(SerializationMode::Transport)),
+            extension.encode_operation(&[], &mut SerializationEncoder::new()),
             Err(SerializationError::unsupported("kernel extension `hidden_key_extension`")),
         );
-        let extension_key =
-            extension.encode_operation(&[], &mut SerializationEncoder::new(SerializationMode::Key)).unwrap();
-        let extension_json = serde_json::to_string(&extension_key).unwrap();
-        assert!(extension_json.starts_with(r#"{"Extension":"#));
-        assert!(serde_json::from_str::<SerializedKernelOperation>(&extension_json).is_err());
+        let extension_key = extension.encode_operation_key(&[], &mut SemanticKeyEncoder::new()).unwrap();
+        assert!(
+            matches!(&extension_key, KernelOperationKey::Extension(key) if key.starts_with(b"test.hidden_key_extension"))
+        );
 
         let atomic_add = KernelOperation::<NoKernelExtension>::from(MaskedAtomicAddUpdateOperation::new());
-        let wire = atomic_add
-            .encode_operation(&[], &mut SerializationEncoder::new(SerializationMode::Transport))
-            .unwrap();
+        let wire = atomic_add.encode_operation(&[], &mut SerializationEncoder::new()).unwrap();
         assert_eq!(serde_json::to_string(&wire).unwrap(), r#""MaskedAtomicAddUpdate""#);
+        assert_eq!(
+            atomic_add.encode_operation_key(&[], &mut SemanticKeyEncoder::new()),
+            Ok(KernelOperationKey::Wire(wire.clone())),
+        );
         assert_eq!(
             KernelOperation::<NoKernelExtension>::decode_operation(wire, &[], &SerializationDecoder::new(Vec::new())),
             Ok(atomic_add)
@@ -3011,7 +3023,7 @@ pub(crate) mod tests {
         let slice = ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(0, 1, 1)] };
 
         // The transform list already counts each transform. The index adds zero records and the slice adds one.
-        let mut encoder = SerializationEncoder::new(SerializationMode::Transport);
+        let mut encoder = SerializationEncoder::new();
         encoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 1)?;
         KernelOperation::<NoKernelExtension>::validate_encoded_transform(&index, &mut encoder)?;
         KernelOperation::<NoKernelExtension>::validate_encoded_transform(&slice, &mut encoder)?;
@@ -3031,8 +3043,8 @@ pub(crate) mod tests {
 
         let large_slice =
             ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(0, 1, 1); MAXIMUM_SERIALIZED_RECORDS + 1] };
-        let mut key_encoder = SerializationEncoder::new(SerializationMode::Key);
-        KernelOperation::<NoKernelExtension>::validate_encoded_transform(&large_slice, &mut key_encoder)?;
+        let mut key_encoder = SemanticKeyEncoder::new();
+        KernelOperation::<NoKernelExtension>::validate_encoded_transform(&large_slice, key_encoder.encoder())?;
         Ok(())
     }
 }

@@ -24,105 +24,13 @@ use crate::{
     Error, ORDERED_IO_RUNTIME_IDENTIFIER, RuntimeRequirement, Session, Target, normalize_runtime_requirements,
 };
 
-// TODO(eaplatanios): Review this module.
+// TODO(eaplatanios): Review from here onwards.
 
-/// Fixed header identifying the executable envelope (refer to [`PersistentEnvelope`]).
+/// Fixed header identifying the executable envelope. Refer to [`PersistentEnvelope`] for more information.
 const PERSISTENT_EXECUTABLE_MAGIC: &[u8; 8] = b"RYFTXL01";
 
-/// Metadata schema emitted by executable serialization.
+/// Metadata schema version emitted by executable serialization.
 const PERSISTENT_EXECUTABLE_SCHEMA_VERSION: u32 = 1;
-
-/// Persisted binding recipe for one program reference state.
-#[derive(Copy, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-struct PersistentReferenceState {
-    /// Source of the external reference among the captures or the public inputs.
-    source: PersistentReferenceSource,
-
-    /// Hidden program output containing the final state, or `None` for a read-only reference.
-    logical_output_index: Option<u64>,
-}
-
-impl PersistentReferenceState {
-    /// Encodes program reference state bindings in their stable format without runtime reference handles.
-    fn encode(states: &[ExternalReferenceBinding]) -> Vec<Self> {
-        states
-            .iter()
-            .map(|state| Self {
-                source: match state.source() {
-                    ReferenceSource::Capture { index } => PersistentReferenceSource::Capture { index: index as u64 },
-                    ReferenceSource::Input { index } => PersistentReferenceSource::PublicInput { index: index as u64 },
-                },
-                logical_output_index: state.output_index().map(|index| index as u64),
-            })
-            .collect()
-    }
-
-    /// Decodes program reference state bindings without runtime reference handles.
-    fn decode(states: Vec<Self>) -> Result<Vec<ExternalReferenceBinding>, Error> {
-        let to_usize = |value: u64| {
-            usize::try_from(value).map_err(|_| {
-                Error::Compilation(CompilationError::InvalidPersistentExecutable {
-                    reason: format!("value {value} does not fit in `usize`"),
-                })
-            })
-        };
-        states
-            .into_iter()
-            .map(|state| {
-                let source = match state.source {
-                    PersistentReferenceSource::Capture { index } => {
-                        ReferenceSource::Capture { index: to_usize(index)? }
-                    }
-                    PersistentReferenceSource::PublicInput { index } => {
-                        ReferenceSource::Input { index: to_usize(index)? }
-                    }
-                };
-                Ok(ExternalReferenceBinding::new(source, state.logical_output_index.map(to_usize).transpose()?))
-            })
-            .collect()
-    }
-}
-
-/// Persisted mapping from a logical axis to a hidden executable slot for one bounded dynamic dimension.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub(crate) struct PersistentBoundaryDimension {
-    /// Logical flattened input or output index containing the dynamic axis.
-    logical_index: u64,
-
-    /// Axis within the logical array.
-    axis: u64,
-
-    /// Executable index of the hidden input or output carrying the runtime extent.
-    executable_index: u64,
-}
-
-impl PersistentBoundaryDimension {
-    /// Encodes the hidden extent slots of the bounded dynamic inputs in the boundary mapping.
-    pub(crate) fn from_input_dimensions(boundary_mapping: &MlirProgramBoundaryMapping) -> Vec<Self> {
-        boundary_mapping
-            .input_dimensions()
-            .iter()
-            .map(|dimension| Self {
-                logical_index: dimension.logical_input_index() as u64,
-                axis: dimension.axis() as u64,
-                executable_index: dimension.executable_input_index() as u64,
-            })
-            .collect()
-    }
-
-    /// Encodes the hidden extent slots of the bounded dynamic outputs in the boundary mapping.
-    pub(crate) fn from_output_dimensions(boundary_mapping: &MlirProgramBoundaryMapping) -> Vec<Self> {
-        boundary_mapping
-            .output_dimensions()
-            .iter()
-            .map(|dimension| Self {
-                logical_index: dimension.logical_output_index() as u64,
-                axis: dimension.axis() as u64,
-                executable_index: dimension.executable_output_index() as u64,
-            })
-            .collect()
-    }
-}
 
 /// Program input and output types with a shared table of dimension variables. Decoding recreates each variable once
 /// and preserves its diagnostic name.
@@ -431,7 +339,8 @@ impl TryFrom<PersistentDeviceMesh> for DeviceMesh {
 /// Persisted form of the [`ProgramInvocationMetadata`] fields shared by compilation keys and stored executables.
 /// The logical signature and PJRT compilation options are encoded beside it, because a key encodes them canonically
 /// (i.e., without the names of dimension variables and with sorted protobuf maps), while a stored executable encodes
-/// them so that they decode to what they were.
+/// them so that they decode to what they were. The logical signature and `unread_inputs` determine the hidden extent
+/// slots for bounded dynamic dimensions.
 #[derive(Serialize, Deserialize)]
 pub(super) struct PersistentInvocation {
     /// Compilation and execution mesh, which is concrete in stored executables and positional in the persistent
@@ -444,8 +353,9 @@ pub(super) struct PersistentInvocation {
     /// Number of leading program outputs exposed in the public result.
     output_count: u64,
 
-    /// External reference binding recipes without live reference handles.
-    reference_states: Vec<PersistentReferenceState>,
+    /// Maps caller-owned references to the program inputs that supply their current values and the outputs that
+    /// supply any updates.
+    reference_states: Vec<ExternalReferenceBinding>,
 
     /// Executable input slot for each logical input, or `None` for erased arrays.
     input_mapping: Vec<Option<u64>>,
@@ -455,12 +365,6 @@ pub(super) struct PersistentInvocation {
 
     /// Executable output slot for each logical output, or `None` for erased arrays.
     output_mapping: Vec<Option<u64>>,
-
-    /// Hidden extent inputs for bounded dynamic input dimensions.
-    input_dimensions: Vec<PersistentBoundaryDimension>,
-
-    /// Hidden extent outputs for bounded dynamic output dimensions.
-    output_dimensions: Vec<PersistentBoundaryDimension>,
 
     /// Whether a native ordered I/O slot is present after the array and extent slots.
     ordered_io: bool,
@@ -516,12 +420,10 @@ impl PersistentInvocation {
             mesh: PersistentDeviceMesh::new(invocation.mesh(), positional_devices),
             capture_count: invocation.capture_count() as u64,
             output_count: invocation.output_count() as u64,
-            reference_states: PersistentReferenceState::encode(invocation.reference_states()),
+            reference_states: invocation.reference_states().to_vec(),
             input_mapping: persistent_mapping(boundary_mapping.input_mapping())?,
             unread_inputs: boundary_mapping.unread_inputs().to_vec(),
             output_mapping: persistent_mapping(boundary_mapping.output_mapping())?,
-            input_dimensions: PersistentBoundaryDimension::from_input_dimensions(boundary_mapping),
-            output_dimensions: PersistentBoundaryDimension::from_output_dimensions(boundary_mapping),
             ordered_io: boundary_mapping.has_ordered_io(),
             unordered_io: boundary_mapping.has_unordered_io(),
             device_ordered_io: boundary_mapping.has_device_ordered_io(),
@@ -601,7 +503,7 @@ impl PersistentInvocation {
         }
         let capture_count = to_usize(self.capture_count)?;
         let output_count = to_usize(self.output_count)?;
-        let reference_states = PersistentReferenceState::decode(self.reference_states)?;
+        let reference_states = self.reference_states;
         if !reference_states.is_empty() && !target.is_participating_mesh(&mesh) {
             return Err(invalid("reference-state mesh does not include an addressable device of this process".into()));
         }
@@ -676,7 +578,7 @@ impl PersistentInvocation {
         // Lowering records which inputs the executable never reads (refer to
         // `MlirProgramBoundaryMapping::with_unread_inputs`). An erased slot can also represent a read input without
         // a buffer. Each unread input must have a static shape and back no reference state. After checking these
-        // conditions, rebuild the boundary mapping and compare its slots with the persisted ones.
+        // conditions, rebuild the boundary mapping including the hidden extent slots and check the saved array slots.
         let unread_inputs = self.unread_inputs;
         if !unread_inputs.is_empty()
             && (unread_inputs.len() != logical_input_types.len()
@@ -699,8 +601,6 @@ impl PersistentInvocation {
             if self.platform_index { boundary_mapping.with_platform_index() } else { boundary_mapping };
         if persistent_mapping(boundary_mapping.input_mapping())? != self.input_mapping
             || persistent_mapping(boundary_mapping.output_mapping())? != self.output_mapping
-            || PersistentBoundaryDimension::from_input_dimensions(&boundary_mapping) != self.input_dimensions
-            || PersistentBoundaryDimension::from_output_dimensions(&boundary_mapping) != self.output_dimensions
         {
             return Err(invalid("executable signature does not match logical input and output types".into()));
         }
@@ -1223,17 +1123,6 @@ pub(crate) enum PersistentEnvelopeError {
 
     /// The record extends past the end of the bytes.
     TruncatedRecord,
-}
-
-/// Persisted source descriptor for one external reference state of a program. It contains no runtime reference handle.
-#[derive(Copy, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum PersistentReferenceSource {
-    /// Runtime capture position.
-    Capture { index: u64 },
-
-    /// Runtime position among the public inputs.
-    PublicInput { index: u64 },
 }
 
 /// Named dynamic dimension in the executable signature, together with its inclusive lower and exclusive upper bound.
@@ -2404,6 +2293,15 @@ mod tests {
         let lowered = session.lower_program(&program, 1, &CompilationOptions::new(mesh.clone())).unwrap();
         let compiled = session.compile_program(&lowered).unwrap();
         let bytes = compiled.serialize().unwrap().unwrap();
+        let (metadata_bytes, _) = envelope_sections(&bytes);
+        let metadata: serde_json::Value = serde_json::from_slice(metadata_bytes).unwrap();
+        assert_eq!(
+            metadata["invocation"]["reference_states"],
+            serde_json::json!([
+                {"source": {"capture": {"index": 0}}, "output_index": 1},
+                {"source": {"input": {"index": 0}}, "output_index": null},
+            ]),
+        );
         let restored = session.restore_compiled_program(&lowered, bytes.as_slice()).unwrap().unwrap();
         assert_eq!(compiled.invocation().output_count(), 1);
         assert_eq!(compiled.invocation().reference_states().len(), 2);
@@ -2441,8 +2339,10 @@ mod tests {
         let (_, executable) = decode_envelope(&bytes);
         let corrupt = |metadata: PersistentExecutableMetadata| encode_envelope(&metadata, executable);
         let mut mutated_public_input = decode_envelope(&bytes).0;
-        mutated_public_input.invocation.reference_states[0].logical_output_index = None;
-        mutated_public_input.invocation.reference_states[1].logical_output_index = Some(1);
+        mutated_public_input.invocation.reference_states = vec![
+            ExternalReferenceBinding::new(ReferenceSource::Capture { index: 0 }, None),
+            ExternalReferenceBinding::new(ReferenceSource::Input { index: 0 }, Some(1)),
+        ];
         mutated_public_input.invocation.automatic_input_layouts = vec![true];
         assert!(matches!(
             session.load_compiled_program(&corrupt(mutated_public_input)),
@@ -2450,9 +2350,8 @@ mod tests {
                 if reason == "mutated reference-state input 1 requests an automatic layout",
         ));
         let mut metadata = decode_envelope(&bytes).0;
-        assert_eq!(metadata.invocation.reference_states[0].source, PersistentReferenceSource::Capture { index: 0 });
-        assert_eq!(metadata.invocation.reference_states[1].source, PersistentReferenceSource::PublicInput { index: 0 });
-        metadata.invocation.reference_states[0].source = PersistentReferenceSource::PublicInput { index: 1 };
+        metadata.invocation.reference_states[0] =
+            ExternalReferenceBinding::new(ReferenceSource::Input { index: 1 }, Some(1));
         let corrupted = corrupt(metadata);
         assert!(matches!(
             session.restore_compiled_program(&lowered, corrupted.as_slice()),
@@ -2657,8 +2556,13 @@ mod tests {
             .unwrap();
         let compiled = session.compile_program(&lowered).unwrap();
         let bytes = compiled.serialize().unwrap().unwrap();
+        let (metadata_bytes, _) = envelope_sections(&bytes);
+        let metadata: serde_json::Value = serde_json::from_slice(metadata_bytes).unwrap();
+        assert_eq!(metadata["invocation"].get("input_dimensions"), None);
+        assert_eq!(metadata["invocation"].get("output_dimensions"), None);
         let restored = session.restore_compiled_program(&lowered, bytes.as_slice()).unwrap().unwrap();
 
+        assert_eq!(restored.invocation().boundary_mapping(), compiled.invocation().boundary_mapping());
         assert_eq!(restored.invocation().logical_input_types()[0].data_type(), state_type.data_type());
         assert_eq!(restored.invocation().logical_input_types()[0].shape().to_string(), state_type.shape().to_string());
         assert_eq!(restored.invocation().logical_input_types()[0].sharding(), state_type.sharding());

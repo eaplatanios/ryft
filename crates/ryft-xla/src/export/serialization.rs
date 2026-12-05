@@ -19,8 +19,8 @@ use ryft_core::{Array as CoreArray, ArrayType, DifferentiableType, LogicalMesh, 
 use ryft_mlir::dialects::stable_hlo::{stable_hlo_current_version, stable_hlo_minimum_version};
 
 use crate::compilation::persistence::{
-    PersistentArraySignature, PersistentBoundaryDimension, PersistentEnvelope, PersistentEnvelopeError,
-    PersistentLogicalMesh, PersistentSharding, decode_automatic_layouts, persistent_mapping,
+    PersistentArraySignature, PersistentEnvelope, PersistentEnvelopeError, PersistentLogicalMesh, PersistentSharding,
+    decode_automatic_layouts, persistent_mapping,
 };
 use crate::compilation::programs::OutputDeviceAssignment;
 use crate::compilation::{CompilationError, ProgramBoundarySide};
@@ -191,12 +191,6 @@ struct ExportedFunctionRecord {
     /// Executable output slot of each logical output, or `None` for erased arrays.
     output_mapping: Vec<Option<u64>>,
 
-    /// Hidden extent inputs of the bounded dynamic input dimensions.
-    input_dimensions: Vec<PersistentBoundaryDimension>,
-
-    /// Hidden extent outputs of the bounded dynamic output dimensions.
-    output_dimensions: Vec<PersistentBoundaryDimension>,
-
     /// Whether the module takes and returns an ordered I/O token after its array and extent slots.
     ordered_io: bool,
 
@@ -301,8 +295,6 @@ impl ExportedFunctionRecord {
             input_mapping: persistent_mapping(boundary_mapping.input_mapping()).map_err(rewrap)?,
             unread_inputs: boundary_mapping.unread_inputs().to_vec(),
             output_mapping: persistent_mapping(boundary_mapping.output_mapping()).map_err(rewrap)?,
-            input_dimensions: PersistentBoundaryDimension::from_input_dimensions(boundary_mapping),
-            output_dimensions: PersistentBoundaryDimension::from_output_dimensions(boundary_mapping),
             ordered_io: boundary_mapping.has_ordered_io(),
             device_ordered_io: boundary_mapping.has_device_ordered_io(),
             unordered_io: boundary_mapping.has_unordered_io(),
@@ -524,8 +516,6 @@ impl ExportedFunctionRecord {
             if self.platform_index { boundary_mapping.with_platform_index() } else { boundary_mapping };
         if persistent_mapping(boundary_mapping.input_mapping()).map_err(rewrap)? != self.input_mapping
             || persistent_mapping(boundary_mapping.output_mapping()).map_err(rewrap)? != self.output_mapping
-            || PersistentBoundaryDimension::from_input_dimensions(&boundary_mapping) != self.input_dimensions
-            || PersistentBoundaryDimension::from_output_dimensions(&boundary_mapping) != self.output_dimensions
         {
             return Err(malformed("the slot mapping does not match the logical input and output types".to_string()));
         }
@@ -1113,8 +1103,14 @@ mod tests {
             .unwrap();
             session.export_staged_function(&staged, &ExportOptions::new().with_vjp_order(1)).unwrap()
         };
-        let bytes = export(8).serialize().unwrap();
+        let function = export(8);
+        let bytes = function.serialize().unwrap();
+        let envelope = PersistentEnvelope::read(EXPORT_MAGIC, &bytes).unwrap().unwrap();
+        let record: JsonValue = serde_json::from_slice(envelope.record()).unwrap();
+        assert_eq!(record.get("input_dimensions"), None);
+        assert_eq!(record.get("output_dimensions"), None);
         let restored = ExportedFunction::deserialize(&bytes).unwrap();
+        assert_eq!(restored.boundary_mapping(), function.boundary_mapping());
         let vjp = restored.vjp().unwrap();
         assert_eq!(vjp.input_types().len(), 2);
         assert_eq!(vjp.output_types().len(), 1);
