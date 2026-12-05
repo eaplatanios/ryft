@@ -868,38 +868,39 @@ fn normalize_dispatch_signature<T>(
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Borrow;
+    use std::collections::HashMap;
     use std::num::NonZeroUsize;
-    use std::sync::Arc;
 
     use pretty_assertions::assert_eq;
-    use ryft_core::{
-        AddOperation, ArrayType, BatchAxis, BatchAxisSpecification, CompilationCacheDomain, CompilationDomain,
-        CompilationTracer, Compile, CompiledFunction, CompiledFunctionDispatcher, Context, CustomCallOperation,
-        DataType, Device, Dimension as CoreDimension, DimensionBounds, DimensionFromScalar, DimensionType,
-        DimensionValue, DimensionVariable, DynamicBroadcastOperation, Layout, LogicalMesh, Memory, MeshAxis,
-        MeshAxisType, PartialEvaluationContext, PartialEvaluationValue, PartialTracer, Place, Placeholder,
-        ProgramBuilder, Provenance, ProvenanceScope, ReduceOperation, ReductionKind, ReferenceType, Shape, Sharding,
-        ShardingDimension, Sin, StaticShape, TiledLayout, ValueProjection, batch_in_parent, differentiate_in_parent_at,
-    };
     use sha2::{Digest, Sha256};
 
-    #[cfg(feature = "cuda-13")]
-    use ryft_pjrt::{ClientOptions, GpuClientOptions, GpuMemoryAllocator, GpuPlatform};
+    use ryft_core::{
+        AddOperation, BatchAxis, BatchAxisSpecification, CompilationCacheDomain, CompilationDomain, CompilationTracer,
+        Compile, CompiledFunctionDispatcher as CoreCompiledFunctionDispatcher, Context, CustomCallOperation, DataType,
+        Device, Dimension as CoreDimension, DimensionFromScalar, DimensionType, DynamicBroadcastOperation, Layout,
+        LogicalMesh, Memory, MeshAxis, MeshAxisType, MulOperation, PartialEvaluationContext, PartialEvaluationValue,
+        PartialTracer, Place, Placeholder, ProgramBuilder, Provenance, ProvenanceScope, ReduceOperation, ReductionKind,
+        ShardingDimension, Sin, StaticShape, TiledLayout, ValueProjection, batch_in_parent, differentiate_in_parent_at,
+    };
+    use ryft_pjrt::protos::OptionValue;
 
     #[cfg(feature = "cuda-13")]
-    use crate::Platform;
-    use crate::compilation::CompilationError;
-    use crate::compilation::functions::stage;
-    use crate::compilation::options::{CompilationOptions, ExtentBucketing};
-    use crate::compilation::tests::external_reference_read_program;
-    #[cfg(feature = "cuda-13")]
-    use crate::sessions::tests::replicated_vector_type;
+    use ryft_core::CompiledFunction as CoreCompiledFunction;
+
+    use crate::compilation::functions::{CompileTracer, CompiledFunction, compile, jit, stage};
+    use crate::compilation::options::ExtentBucketing;
     use crate::sessions::tests::{domain_mesh, f32_vector, program_array, read_first_shard, replicated_scalar_type};
     use crate::tests::{cpu_client, execution_client, hash_of, values_to_bytes};
     use crate::{
-        Array, CompileTracer, Constant, CustomCallOperationExtension, Dimension, Error, FromPjrt, Operation,
-        RuntimeRequirement, Session, Type, Value, compile, jit,
+        Array, CustomCallOperationExtension, Dimension, FromPjrt, ProgramLoweringExtension, ProgramLoweringOptions,
+        RuntimeRequirement, Session,
     };
+
+    #[cfg(feature = "cuda-13")]
+    use crate::sessions::tests::replicated_vector_type;
+    #[cfg(feature = "cuda-13")]
+    use crate::tests::cuda_client;
 
     use super::*;
 
@@ -924,81 +925,357 @@ mod tests {
     }
 
     #[test]
-    fn test_dispatch_key_differences() {
-        let exact = |input_types: Vec<ArrayType>| {
-            DispatchKey::new(DispatchKeyKind::Exact(input_types.into_iter().map(Type::Array).collect()))
-        };
-        let bucketed = |upper: usize| {
-            DispatchKey::new(DispatchKeyKind::Bucketed(BucketedDispatchSignature {
-                variables: vec![(0, Some(upper))],
-                input_types: vec![BucketedArrayTypeKey {
-                    carrier: ArrayType::scalar(DataType::F32),
-                    dimensions: vec![BucketedDimensionKey::Variable(0)],
-                }],
-            }))
-        };
-
-        // Equal keys have no differences, and exact keys report each input whose type differs.
-        let vector = exact(vec![ArrayType::new_static(DataType::F32, [2]), ArrayType::new_static(DataType::F32, [4])]);
-        assert_eq!(vector.differences(&vector), Vec::new());
-        assert_eq!(
-            vector.differences(&exact(vec![
+    fn test_dispatch_key_signature() {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let input = Value::Array(
+            Array::from_host_buffer(
+                &session,
                 ArrayType::new_static(DataType::F32, [3]),
-                ArrayType::new_static(DataType::F32, [4]),
-            ])),
-            vec![DispatchKeyDifference::new(Some(0), "the type is `f32[2]` now and `f32[3]` before")],
+                mesh.clone(),
+                None,
+                values_to_bytes(&[1.0f32, 2.0, 3.0]),
+            )
+            .unwrap(),
+        );
+        let input_types = vec![input.r#type().into_owned()];
+        let options = CompilationOptions::new(mesh.clone())
+            .with_input_extent_bucketing(InputExtentBucketing::every_axis(ExtentBucketing::PowerOfTwo));
+
+        // Calls preserve exact declared types without executable bucketing, and `Session::dispatch_signature`
+        // delegates to `DispatchKey::signature`.
+        let (key, staged_types, specialized_options) =
+            DispatchKey::signature(DispatchInputs::Call(vec![(input_types[0].clone(), None)]), &options).unwrap();
+        assert_eq!(key, DispatchKey::new(DispatchKeyKind::Exact(input_types.clone().into())));
+        assert_eq!(staged_types.as_ref(), input_types.as_slice());
+        assert_eq!(specialized_options, None);
+        assert_eq!(
+            Session::dispatch_signature(DispatchInputs::Call(vec![(input_types[0].clone(), Some(&input))]), &options),
+            Ok((key.clone(), staged_types, specialized_options)),
         );
 
-        // Types that render identically can still differ in the identities of their dimension variables.
-        let bounds = DimensionBounds::non_negative(Some(4)).unwrap();
-        let dynamic = || {
-            ArrayType::new(DataType::F32, Shape::new(vec![CoreDimension::Dynamic(DimensionVariable::new("n", bounds))]))
+        // Equal dispatch keys hash alike and match in map lookups, while distinct signatures do not.
+        let scalar_key =
+            DispatchKey::new(DispatchKeyKind::Exact(vec![Type::Array(ArrayType::scalar(DataType::F32))].into()));
+        assert_eq!(key, key.clone());
+        assert_eq!(hash_of(&key), hash_of(&key.clone()));
+        assert_ne!(key, scalar_key);
+        let entries = HashMap::from([(key.clone(), "vector")]);
+        assert_eq!(entries.get(&key), Some(&"vector"));
+        assert_eq!(entries.get(&scalar_key), None);
+        assert!(!format!("{key:?}").is_empty());
+
+        // A missing value leaves the first input's declaration in place, while an uncommitted value relocates.
+        let array = program_array(&input);
+        let declared = array.r#type().into_owned();
+        let normalized = declared.clone().with_sharding(None).unwrap();
+        assert_ne!(normalized, declared);
+        let relocated = Value::Array(array.clone().with_committed(false));
+        let (_, staged_types, _) = DispatchKey::signature(
+            DispatchInputs::Call(vec![
+                (Type::Array(declared.clone()), None),
+                (Type::Array(declared.clone()), Some(&relocated)),
+            ]),
+            &options,
+        )
+        .unwrap();
+        assert_eq!(staged_types.as_ref(), &[Type::Array(declared), Type::Array(normalized)]);
+
+        // First-class dimension inputs carry no runtime placement under exact dispatch.
+        let dimension = Value::Dimension(Dimension::new(DimensionValue::constant(3).unwrap(), session));
+        let dimension_type = dimension.r#type().into_owned();
+        let (dimension_key, dimension_types, dimension_options) = DispatchKey::signature(
+            DispatchInputs::Values(vec![(dimension_type.clone(), &dimension)]),
+            &CompilationOptions::new(mesh),
+        )
+        .unwrap();
+        assert_eq!(dimension_key, DispatchKey::new(DispatchKeyKind::Exact(vec![dimension_type.clone()].into())));
+        assert_eq!(dimension_types.as_ref(), &[dimension_type]);
+        assert_eq!(dimension_options, None);
+
+        // Concrete runtime array inputs select executable input extent bucketing when configured.
+        let (bucketed_key, executable_types, specialized_options) =
+            DispatchKey::signature(DispatchInputs::Values(vec![(input_types[0].clone(), &input)]), &options).unwrap();
+        assert_eq!(
+            bucketed_key,
+            normalize_dispatch_signature(
+                vec![(input_types[0].clone(), ())],
+                &options,
+                options.input_extent_bucketing(),
+            )
+            .unwrap()
+            .0,
+        );
+        let [Type::Array(array_type)] = executable_types.as_ref() else {
+            panic!("the executable signature must contain one array");
         };
-        let dynamic_type = dynamic();
-        assert_eq!(
-            exact(vec![dynamic_type.clone()]).differences(&exact(vec![dynamic()])),
-            vec![DispatchKeyDifference::new(
-                Some(0),
-                format!(
-                    "the type is `{dynamic_type}` now and before, but with different dimension variable identities"
-                ),
-            )],
-        );
+        let [CoreDimension::Dynamic(extent)] = array_type.shape().dimensions() else {
+            panic!("runtime values must select input extent bucketing");
+        };
+        assert_eq!(extent.name(), "input_0_axis_0");
+        assert_eq!(extent.bounds(), DimensionBounds::new(0, Some(5)).unwrap());
+        assert_eq!(specialized_options, None);
+    }
 
-        // Bucketed keys report the bucket bounds of each axis, and keys under different policies report only that.
-        assert_eq!(
-            bucketed(3).differences(&bucketed(5)),
-            vec![DispatchKeyDifference::new(Some(0), "axis 0 is bucketed to `[0, 3)` now and `[0, 5)` before")],
+    #[test]
+    fn test_dispatch_key_signature_runtime_placements() {
+        let client = cpu_client(2);
+        let mesh = domain_mesh(client, "x", 2);
+        let session = Session::builder().client(client).build().unwrap();
+        let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
+        let tiled = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let replicated_input = Value::Array(
+            Array::from_host_buffer(
+                &session,
+                ArrayType::new_static(DataType::F32, [4]),
+                mesh.clone(),
+                Some(replicated.clone()),
+                values_to_bytes(&[1.0f32, 2.0, 3.0, 4.0]),
+            )
+            .unwrap(),
         );
-        assert_eq!(
-            vector.differences(&bucketed(3)),
-            vec![DispatchKeyDifference::new(None, "the dispatch policy is exact now and bucketed before")],
+        let tiled_input = Value::Array(
+            Array::from_host_buffer(
+                &session,
+                ArrayType::new_static(DataType::F32, [4]),
+                mesh.clone(),
+                Some(tiled.clone()),
+                values_to_bytes(&[1.0f32, 2.0, 3.0, 4.0]),
+            )
+            .unwrap(),
         );
+        assert_eq!(replicated_input.r#type(), tiled_input.r#type());
+        let input_type = replicated_input.r#type().into_owned();
+        let options = CompilationOptions::new(mesh);
+        let (replicated_key, replicated_types, replicated_options) =
+            DispatchKey::signature(DispatchInputs::Values(vec![(input_type.clone(), &replicated_input)]), &options)
+                .unwrap();
+        let (tiled_key, tiled_types, tiled_options) =
+            DispatchKey::signature(DispatchInputs::Values(vec![(input_type.clone(), &tiled_input)]), &options).unwrap();
+        assert_ne!(replicated_key, tiled_key);
+        assert_eq!(replicated_types, tiled_types);
+        assert_eq!(replicated_options, None);
+        assert_eq!(tiled_options, Some(options.clone().with_input_placements(vec![Some(tiled.clone())].into())));
 
-        // Runtime placements over auto mesh axes are reported per input.
-        let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Auto).unwrap()]).unwrap();
-        let sharding = Sharding::new(logical_mesh, vec![ShardingDimension::sharded(["x"])]).unwrap();
-        let placed = DispatchKey { placements: Some(vec![None, Some(sharding.clone())].into()), ..vector.clone() };
+        let (_, _, mixed_options) = DispatchKey::signature(
+            DispatchInputs::Values(vec![
+                (input_type.clone(), &replicated_input),
+                (input_type.clone(), &tiled_input),
+                (input_type.clone(), &replicated_input),
+            ]),
+            &options,
+        )
+        .unwrap();
+        assert_eq!(mixed_options, Some(options.clone().with_input_placements(vec![None, Some(tiled), None].into())));
+
+        // An uncommitted split along an auto axis relocates instead of recording its incidental auto-axis placement.
+        let one_device_mesh = domain_mesh(cpu_client(1), "x", 1);
+        let one_device_session = Session::builder().client(cpu_client(1)).build().unwrap();
+        let one_device_split =
+            Sharding::new(one_device_mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let uncommitted_split = Array::from_host_buffer(
+            &one_device_session,
+            ArrayType::new_static(DataType::F32, [4]),
+            one_device_mesh.clone(),
+            Some(one_device_split),
+            values_to_bytes(&[1.0f32, 2.0, 3.0, 4.0]),
+        )
+        .unwrap()
+        .with_committed(false);
+        let uncommitted_type = uncommitted_split.r#type().into_owned();
+        let uncommitted_value = Value::Array(uncommitted_split);
+        let (_, relocated_types, relocated_options) = DispatchKey::signature(
+            DispatchInputs::Values(vec![(Type::Array(uncommitted_type.clone()), &uncommitted_value)]),
+            &CompilationOptions::new(one_device_mesh),
+        )
+        .unwrap();
+        assert_eq!(relocated_types.as_ref(), &[Type::Array(uncommitted_type.with_sharding(None).unwrap())]);
+        assert_eq!(relocated_options, None);
+
+        let call_signature =
+            DispatchKey::signature(DispatchInputs::Call(vec![(input_type.clone(), Some(&tiled_input))]), &options)
+                .unwrap();
+        assert_eq!(call_signature, (replicated_key.clone(), replicated_types, None));
+
+        // A declared sharding override determines placement instead of the actual placement of either input.
+        let options = options.with_input_shardings(vec![replicated]);
+        let replicated_signature =
+            DispatchKey::signature(DispatchInputs::Values(vec![(input_type.clone(), &replicated_input)]), &options)
+                .unwrap();
+        let tiled_signature =
+            DispatchKey::signature(DispatchInputs::Values(vec![(input_type, &tiled_input)]), &options).unwrap();
+        assert_eq!(replicated_signature, tiled_signature);
+        assert_eq!(replicated_signature.0, replicated_key);
+        assert_eq!(replicated_signature.2, None);
+
+        let unsharded = program_array(&tiled_input).r#type().into_owned().with_sharding(None).unwrap();
+        let call_signature =
+            DispatchKey::signature(DispatchInputs::Call(vec![(Type::Array(unsharded), Some(&tiled_input))]), &options)
+                .unwrap();
+        assert_eq!(call_signature, tiled_signature);
+    }
+
+    #[test]
+    fn test_dispatch_key_signature_relocation_preserves_declared_dimensions() {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let array = f32_vector(&session, &mesh, &[1.0, 2.0]).with_committed(false);
+        let extent = DimensionVariable::new("n", DimensionBounds::new(1, Some(5)).unwrap());
+        let declared = array.r#type().into_owned().with_shape(Shape::new(vec![extent.into()]));
+        let expected = Type::Array(declared.clone().with_sharding(None).unwrap());
+        let input = Value::Array(array);
+        let options = CompilationOptions::new(mesh);
+
+        // Both paths strip the incidental sharding from the declaration and keep its symbolic extent.
+        for inputs in [
+            DispatchInputs::Call(vec![(Type::Array(declared.clone()), Some(&input))]),
+            DispatchInputs::Values(vec![(Type::Array(declared), &input)]),
+        ] {
+            let (_, input_types, _) = DispatchKey::signature(inputs, &options).unwrap();
+            assert_eq!(input_types.as_ref(), std::slice::from_ref(&expected));
+        }
+    }
+
+    #[test]
+    fn test_dispatch_key_signature_keeps_mixed_call_inputs_aligned() {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let uncommitted = f32_vector(&session, &mesh, &[1.0, 2.0]).with_committed(false);
+        let declared = uncommitted.r#type().into_owned();
+        let normalized = declared.clone().with_sharding(None).unwrap();
+        assert_ne!(declared, normalized);
+
+        // Only the inputs with concrete values lose their incidental placement.
+        let expected = [declared.clone(), normalized.clone(), declared.clone(), normalized, declared.clone()];
+        let dispatcher = jit::<_, (), Vec<ArrayType>, ArrayType>(
+            move |(), inputs: Vec<CompileTracer>| {
+                assert_eq!(inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>(), expected);
+                Ok(inputs[1].clone())
+            },
+            &session,
+            CompilationOptions::new(mesh),
+        );
+        let context = PartialEvaluationContext::new(session.clone());
+        let unknown = |index| context.unknown_input(Type::Array(declared.clone()), index);
+        let known = || PartialEvaluationValue::known(Value::Array(uncommitted.clone()));
+        let inputs = [unknown(0), known(), unknown(1), known(), unknown(2)]
+            .into_iter()
+            .map(|value| {
+                ValueProjection::<ArrayType>::into_projected(PartialTracer::new(context.clone(), value)).unwrap()
+            })
+            .collect::<Vec<_>>();
+        dispatcher.call_in_context(&context, (), inputs).unwrap();
+    }
+
+    #[test]
+    fn test_dispatch_key_signature_validates_declared_sharding_before_call_normalization() {
+        let client = cpu_client(1);
+        let device = Device::from_pjrt(&client.addressable_devices().unwrap()[0]).unwrap();
+        let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let mesh = DeviceMesh::new(logical_mesh, vec![device]).unwrap();
+        let session = Session::builder().client(client).build().unwrap();
+        let values = [1.0f32, 2.0];
+
+        // The declaration names a sharding that the concrete input satisfies. A relocatable input loses that sharding
+        // when staged, so validating the normalized type would reject this valid input.
+        let array = f32_vector(&session, &mesh, &values).with_committed(false);
+        let declared = array.r#type().into_owned();
+        assert_eq!(declared.sharding(), Some(array.sharding()));
+        let normalized = Type::Array(declared.clone().with_sharding(None).unwrap());
+        let dispatcher: CoreCompiledFunctionDispatcher<Session, (), Type, Type, _> = session.jit_with_options(
+            move |(), input: CompilationTracer<Session>| {
+                assert_eq!(input.r#type().as_ref(), &normalized);
+                Ok(input)
+            },
+            CompilationOptions::new(mesh),
+        );
+        let declared_type = declared.clone();
+        let dispatcher = dispatcher.with_staged_input_types(Some(Type::Array(declared))).unwrap();
+        let input = Value::Array(array);
+        let called = dispatcher.call((), input.clone()).unwrap();
+        let executed = dispatcher.execute((), input).unwrap();
+        let called = program_array(&called);
+        let executed = program_array(&executed);
+        assert_eq!(called.mesh(), executed.mesh());
+        assert_eq!(called.sharding(), executed.sharding());
+        assert_eq!(called.is_committed(), executed.is_committed());
+        assert_eq!(called.copy_to_host().unwrap().elements::<f32>().unwrap(), values);
+        assert_eq!(executed.copy_to_host().unwrap().elements::<f32>().unwrap(), values);
+
+        let other_mesh = domain_mesh(client, "other", 1);
+        let incompatible = f32_vector(&session, &other_mesh, &values).with_committed(false);
+        let message = format!(
+            "compilation input `$` has type `{}`, which does not refine its declared staged type `{}`",
+            Type::Array(incompatible.r#type().into_owned()),
+            Type::Array(declared_type),
+        );
+        let incompatible = Value::Array(incompatible);
         assert_eq!(
-            placed.differences(&vector),
-            vec![DispatchKeyDifference::new(
-                Some(1),
-                format!("the runtime placement over auto mesh axes is `{sharding}` now and none before"),
-            )],
+            dispatcher.call((), incompatible.clone()).unwrap_err(),
+            ProgramError::InvalidArgument { message: message.clone() },
+        );
+        assert_eq!(
+            dispatcher.execute((), incompatible).unwrap_err(),
+            Error::from(ProgramError::InvalidArgument { message }),
         );
     }
 
     #[test]
-    fn test_dispatch_signature_relocates_uncommitted_inputs() {
+    fn test_dispatch_key_signature_reuses_automatic_layout_across_input_storage_orders() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let options = CompilationOptions::new(mesh.clone())
+            .with_automatic_input_layouts(vec![true])
+            .with_automatic_output_layouts(vec![true]);
+        let dispatcher = jit::<_, (), ArrayType, ArrayType>(|(), x| Ok(x), &session, options.clone());
+        let row_major = Layout::Tiled(TiledLayout::new(vec![1, 0], vec![]));
+        let declared = ArrayType::new_static(DataType::F32, [2, 3]).with_layout(row_major.clone());
+        let restricted: CoreCompiledFunctionDispatcher<Session, (), Type, Type, _> =
+            session.jit_with_options(|(), x| Ok(x), options);
+        let restricted = restricted.with_staged_input_types(Some(Type::Array(declared.clone()))).unwrap();
+        let elements = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+        for order in [[1, 0], [0, 1]] {
+            let layout = Layout::Tiled(TiledLayout::new(order.to_vec(), vec![]));
+            let r#type = ArrayType::new_static(DataType::F32, [2, 3]).with_layout(layout);
+            let input =
+                Array::from_host_buffer(&session, r#type, mesh.clone(), None, values_to_bytes(&elements)).unwrap();
+
+            // A separately declared staged type still checks the incoming array before layout normalization.
+            let admitted = restricted.execute((), Value::Array(input.clone()));
+            if input.layout() == Some(&row_major) {
+                assert!(program_array(&admitted.unwrap()).layout().is_some());
+            } else {
+                let message = format!(
+                    "compilation input `$` has type `{}`, which does not refine its declared staged type `{}`",
+                    Type::Array(input.r#type().into_owned()),
+                    Type::Array(declared.clone()),
+                );
+                assert_eq!(admitted.unwrap_err(), Error::from(ProgramError::InvalidArgument { message }));
+            }
+
+            let output = dispatcher.execute((), input).unwrap();
+            assert!(output.layout().is_some());
+            assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), elements);
+        }
+        assert_eq!(dispatcher.statistics().dispatch_misses, 1);
+        assert_eq!(dispatcher.statistics().dispatch_hits, 1);
+    }
+
+    #[test]
+    fn test_dispatch_key_signature_relocates_uncommitted_inputs() {
         // A `jit` dispatcher and a function compiled ahead of time for the type that the dispatcher specializes for
-        // agree, at a direct execution and at an eager call, for every input and every mesh of the function, which
-        // is named, so an eager call runs on it as an execution does. An uncommitted input that records nothing
-        // beyond replication moves there (the function compiled ahead of time is compiled for its type without a
-        // sharding). A committed anonymous input is admitted on the same device. The mesh of the function still
-        // rejects incompatible devices and a split over another logical mesh. Each observation includes the runtime
-        // sharding of the output, because eager calls and executions of one dispatcher must view an uncommitted input
-        // alike (refer to `Array::relocatable_input_type`). An eager call that specializes on the canonical mesh of
-        // the input device would reject a placement onto a bare device that the other entry points accept.
+        // agree, at a direct execution and at an eager call, for every input and every mesh of the function, which is
+        // named, so an eager call runs on it as an execution does. An uncommitted input whose type records nothing
+        // beyond replication moves there, and the function compiled ahead of time is compiled for its type without a
+        // sharding. A committed anonymous input is admitted on the same device. The mesh of the function still rejects
+        // incompatible devices and a split over another logical mesh. Each observation includes the runtime sharding of
+        // the output, because eager calls and executions of one dispatcher must view an uncommitted input alike. An
+        // eager call that specialized on the canonical mesh of the input device would reject a placement onto a bare
+        // device that the other entry points accept.
         let client = cpu_client(2);
         let session = Session::builder().client(client).build().unwrap();
         let devices = client
@@ -1008,7 +1285,7 @@ mod tests {
             .map(|device| Device::from_pjrt(device).unwrap())
             .collect::<Vec<_>>();
         let vector_type = ArrayType::new_static(DataType::F32, [2]);
-        let bytes = values_to_bytes(&[1f32, 2f32]);
+        let bytes = values_to_bytes(&[1.0f32, 2.0]);
         let mesh = |name: &str, axis_type: MeshAxisType, devices: Vec<Device>| {
             let logical_mesh = LogicalMesh::new(vec![MeshAxis::new(name, devices.len(), axis_type).unwrap()]).unwrap();
             DeviceMesh::new(logical_mesh, devices).unwrap()
@@ -1057,35 +1334,35 @@ mod tests {
             let dispatcher =
                 jit::<_, (), ArrayType, ArrayType>(|(), x| Ok(x), &session, CompilationOptions::new(mesh.clone()));
             for (input_name, input) in &inputs {
-                let aot_type = if input.is_committed() { input.r#type().into_owned() } else { vector_type.clone() };
+                let compiled_type =
+                    if input.is_committed() { input.r#type().into_owned() } else { vector_type.clone() };
                 let execution = observe(dispatcher.execute((), input.clone()));
-                let call = observe(dispatcher.call((), input.clone()).map_err(Error::from));
+                let call = observe(dispatcher.call((), input.clone()));
                 match compile::<_, ArrayType, ArrayType>(
                     |x| x,
-                    aot_type,
+                    compiled_type,
                     &session,
                     CompilationOptions::new(mesh.clone()),
                 ) {
                     Ok(compiled) => {
-                        let aot_execution = observe(compiled.executable().execute(&session, input.clone()));
-                        let aot_call = observe(compiled.call(input.clone()).map_err(Error::from));
-                        // A dispatcher keeps the placement of a committed split along an auto axis, which a function
-                        // compiled for its type replicates (refer to the register entry "A call of a `jit` dispatcher
-                        // keeps its inputs where they are"), so the runtime shardings are compared below instead.
+                        let compiled_execution = observe(compiled.executable().execute(&session, input.clone()));
+                        let compiled_call = observe(compiled.call(input.clone()).map_err(Error::from));
+
+                        // A dispatcher without input overrides keeps the placement of a committed split along an auto
+                        // axis because it specializes on runtime input placements, whereas a function compiled for the
+                        // input's declared type replicates it, so the runtime shardings are compared below instead.
                         let placed = |observation: &Result<_, String>| {
                             observation.clone().map(|(devices, committed, values, _)| (devices, committed, values))
                         };
                         assert_eq!(
                             (placed(&execution), placed(&call)),
-                            (placed(&aot_execution), placed(&aot_call)),
+                            (placed(&compiled_execution), placed(&compiled_call)),
                             "{mesh_name}, {input_name}",
                         );
                     }
                     // The mesh of the function rejects the type of a committed input or of a split over another
                     // logical mesh, ahead of time and at a direct execution of the dispatcher alike, and an eager call
-                    // of the dispatcher rejects it too, because it runs on that mesh, with the error of its devices or
-                    // of its sharding, which the dispatcher keeps (refer to the register entry "A call of a `jit`
-                    // dispatcher keeps its inputs where they are").
+                    // of the dispatcher rejects it too because it runs on that mesh and keeps the input's sharding.
                     Err(error) => {
                         assert_eq!(execution, Err(error.to_string()), "{mesh_name}, {input_name}");
                     }
@@ -1103,8 +1380,8 @@ mod tests {
             }
         }
 
-        // A placement of an uncommitted input onto the bare device of a mesh of one device commits the output there,
-        // at every entry point alike.
+        // Placing an uncommitted input onto the bare device of a one-device mesh commits the output there at every
+        // entry point alike.
         let mut placement_rows = Vec::new();
         for (mesh_name, mesh) in &meshes[..2] {
             let device = mesh.devices()[0];
@@ -1123,8 +1400,8 @@ mod tests {
             .unwrap();
             let observations = [
                 observe(dispatcher.execute((), uncommitted.clone())),
-                observe(dispatcher.call((), uncommitted.clone()).map_err(Error::from)),
-                observe(dispatcher.call_in_context(&context, (), uncommitted.clone()).map_err(Error::from)),
+                observe(dispatcher.call((), uncommitted.clone())),
+                observe(dispatcher.call_in_context(&context, (), uncommitted.clone())),
                 observe(compiled.executable().execute(&session, uncommitted.clone())),
                 observe(compiled.call(uncommitted.clone()).map_err(Error::from)),
             ];
@@ -1134,7 +1411,7 @@ mod tests {
             );
             placement_rows.push((*mesh_name, observations[0].clone()));
         }
-        let values = vec![1f32, 2f32];
+        let values = vec![1.0f32, 2.0];
         let placed = |device: usize| Ok((vec![device], true, values.clone(), "{mesh<['q'=1:explicit]>, [{}]}".into()));
         assert_eq!(placement_rows, vec![("named here", placed(0)), ("named elsewhere", placed(1))]);
 
@@ -1173,15 +1450,15 @@ mod tests {
         assert_eq!(split_rows.last(), Some(&("one device", kept_split.clone(), kept_split)));
         let committed_to = |actual: &str, required: &str| {
             Err::<(Vec<usize>, bool, Vec<f32>, String), _>(format!(
-                "public input #0 is committed to devices {actual}, but the executable requires {required}"
+                "public input #0 is committed to devices {actual}, but the executable requires {required}",
             ))
         };
         let sharded_as = |actual: &str, required: &str| {
             Err::<(Vec<usize>, bool, Vec<f32>, String), _>(format!(
-                "array type sharding `{actual}` does not match the placement `{required}` over the non-auto mesh axes"
+                "array type sharding `{actual}` does not match the placement `{required}` over the non-auto mesh axes",
             ))
         };
-        let (q, x) = ("{mesh<['q'=1:explicit]>, [{}]}", "{mesh<['x'=1:auto]>, [{}]}");
+        let (explicit_sharding, auto_sharding) = ("{mesh<['q'=1:explicit]>, [{}]}", "{mesh<['x'=1:auto]>, [{}]}");
         let (auto_split, explicit_split, committed_split) =
             ("split along an auto axis", "split along an explicit axis", "split along an auto axis of one device");
         assert_eq!(
@@ -1190,7 +1467,7 @@ mod tests {
                 ("named here", "committed elsewhere", committed_to("[1]", "[0]")),
                 ("named here", auto_split, committed_to("[0, 1]", "[0]")),
                 ("named here", explicit_split, committed_to("[0, 1]", "[0]")),
-                ("named here", committed_split, sharded_as(x, q)),
+                ("named here", committed_split, sharded_as(auto_sharding, explicit_sharding)),
                 ("named elsewhere", "committed here", committed_to("[0]", "[1]")),
                 ("named elsewhere", auto_split, committed_to("[0, 1]", "[1]")),
                 ("named elsewhere", explicit_split, committed_to("[0, 1]", "[1]")),
@@ -1206,16 +1483,15 @@ mod tests {
     }
 
     #[test]
-    fn test_dispatch_signature_relocates_uncommitted_inputs_under_transforms() {
+    fn test_dispatch_key_signature_relocates_uncommitted_inputs_under_transforms() {
         // A call of a `jit` dispatcher under JVP, batching, or partial evaluation with a known input sees the runtime
-        // value that the transform wraps (i.e., the primal of a dual, the packed value of a batch, or a known value,
-        // refer to `ImportingContext::as_source_value`), so it specializes an uncommitted input for its type without
-        // a sharding and places it on the named mesh of one device, as `.call` does. Before, each of these specialized
-        // for the canonical upload mesh and rejected the input with a mesh mismatch, both on the device where the
-        // input lives and on another one.
+        // value that the transform wraps (i.e., the primal of a dual, the packed value of a batch, or a known partial
+        // evaluation value), so it specializes an uncommitted input for its type without a sharding and places it on
+        // the named mesh of one device, as `.call` does. Specializing for the canonical upload mesh instead would
+        // reject the input with a mesh mismatch both on the device where the input lives and on another one.
         let client = cpu_client(2);
         let session = Session::builder().client(client).build().unwrap();
-        let values = vec![1f32, 2f32];
+        let values = vec![1.0f32, 2.0];
         let vector_type = ArrayType::new_static(DataType::F32, [2]);
         let uncommitted = Array::from_host_buffer(&session, vector_type, None, None, values_to_bytes(&values)).unwrap();
         let observe = |result: Result<Array, String>| {
@@ -1269,140 +1545,402 @@ mod tests {
     }
 
     #[test]
-    fn test_dispatch_signature_keeps_mixed_call_inputs_aligned() {
+    fn test_dispatch_key_signature_reuses_power_of_two_specializations() {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap();
-        let uncommitted = f32_vector(&session, &mesh, &[1.0, 2.0]).with_committed(false);
-        let declared = uncommitted.r#type().into_owned();
-        let normalized = declared.clone().with_sharding(None).unwrap();
-        assert_ne!(declared, normalized);
-
-        // Only the inputs with concrete values lose their incidental placement.
-        let expected = [declared.clone(), normalized.clone(), declared.clone(), normalized, declared.clone()];
-        let dispatcher = jit::<_, (), Vec<ArrayType>, ArrayType>(
-            move |(), inputs: Vec<CompileTracer>| {
-                assert_eq!(inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>(), expected);
-                Ok(inputs[1].clone())
-            },
-            &session,
-            CompilationOptions::new(mesh),
+        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
+        let function: CoreCompiledFunctionDispatcher<Session, (), Type, Type, _> = session.jit_with_options(
+            |(), input| Ok(input.context().bind(AddOperation::new(), Vec::new(), &[input.clone(), input])?.remove(0)),
+            CompilationOptions::new(mesh.clone())
+                .with_input_extent_bucketing(InputExtentBucketing::every_axis(ExtentBucketing::PowerOfTwo)),
         );
-        let context = PartialEvaluationContext::new(session.clone());
-        let unknown = |index| context.unknown_input(Type::Array(declared.clone()), index);
-        let known = || PartialEvaluationValue::known(Value::Array(uncommitted.clone()));
-        let inputs = [unknown(0), known(), unknown(1), known(), unknown(2)]
-            .into_iter()
-            .map(|value| {
-                ValueProjection::<ArrayType>::into_projected(PartialTracer::new(context.clone(), value)).unwrap()
-            })
-            .collect::<Vec<_>>();
-        dispatcher.call_in_context(&context, (), inputs).unwrap();
+        let call = |values: &[f32]| {
+            let input = f32_vector(&session, &mesh, values);
+            function.execute((), Value::Array(input)).unwrap()
+        };
+
+        let three = call(&[1.0, 2.0, 3.0]);
+        assert_eq!(program_array(&three).shape(), StaticShape::new(vec![3]));
+        assert_eq!(read_first_shard::<f32>(client, program_array(&three)), vec![2.0, 4.0, 6.0]);
+        let four = call(&[1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(program_array(&four).shape(), StaticShape::new(vec![4]));
+        assert_eq!(read_first_shard::<f32>(client, program_array(&four)), vec![2.0, 4.0, 6.0, 8.0]);
+        let five = call(&[1.0, 2.0, 3.0, 4.0, 5.0]);
+        assert_eq!(program_array(&five).shape(), StaticShape::new(vec![5]));
+        assert_eq!(read_first_shard::<f32>(client, program_array(&five)), vec![2.0, 4.0, 6.0, 8.0, 10.0]);
+
+        let statistics = function.statistics();
+        assert_eq!(statistics.dispatch_hits, 1);
+        assert_eq!(statistics.dispatch_misses, 2);
+        assert_eq!(statistics.traces, 2);
+        assert_eq!(statistics.lowerings, 2);
+        assert_eq!(statistics.compilation_requests, 2);
+        assert_eq!(function.executable_specialization_count(), 2);
+
+        // The session caches the two specializations alone. The inputs that are below their bounds, which here are
+        // those with the shapes `[3]` and `[5]`, are padded on the host, which compiles nothing.
+        assert_eq!(session.cached_program_count(), 2);
     }
 
     #[test]
-    fn test_dispatch_signature_relocation_preserves_declared_dimensions() {
+    fn test_dispatch_key_signature_reuses_specializations_of_selected_axes() {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap();
-        let array = f32_vector(&session, &mesh, &[1.0, 2.0]).with_committed(false);
-        let extent = DimensionVariable::new("n", DimensionBounds::new(1, Some(5)).unwrap());
-        let declared = array.r#type().into_owned().with_shape(Shape::new(vec![extent.into()]));
-        let expected = Type::Array(declared.clone().with_sharding(None).unwrap());
-        let input = Value::Array(array);
-        let options = CompilationOptions::new(mesh);
+        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
+        let bucketing =
+            InputExtentBucketing::new().with_axes([(0, 0), (1, 0)], ExtentBucketing::Boundaries([4, 16].into()));
+        let function: CoreCompiledFunctionDispatcher<Session, (), (Type, Type), Type, _> = session.jit_with_options(
+            |(), (left, right)| Ok(left.context().bind(AddOperation::new(), Vec::new(), &[left, right])?.remove(0)),
+            CompilationOptions::new(mesh.clone()).with_input_extent_bucketing(bucketing),
+        );
+        let matrix = |rows: usize, value: f32| {
+            let r#type = ArrayType::new_static(DataType::F32, [rows, 2])
+                .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 2))
+                .unwrap();
+            let bytes = values_to_bytes(&vec![value; rows * 2]);
+            Value::Array(Array::from_host_buffer(&session, r#type, mesh.clone(), None, bytes.as_slice()).unwrap())
+        };
 
-        // Both paths strip the incidental sharding from the declaration and keep its symbolic extent.
-        for inputs in [
-            DispatchInputs::Call(vec![(Type::Array(declared.clone()), Some(&input))]),
-            DispatchInputs::Values(vec![(Type::Array(declared), &input)]),
-        ] {
-            let (_, input_types, _) = Session::dispatch_signature(inputs, &options).unwrap();
-            assert_eq!(input_types.as_ref(), std::slice::from_ref(&expected));
-        }
+        // The function adds its inputs, which requires their row counts to be equal, so their row axes are bucketed
+        // together. Calls with 3 and with 4 rows share the specialization of the first bucket.
+        let three = function.execute((), (matrix(3, 1.0), matrix(3, 10.0))).unwrap();
+        assert_eq!(program_array(&three).shape(), StaticShape::new(vec![3, 2]));
+        assert_eq!(read_first_shard::<f32>(client, program_array(&three)), vec![11.0; 6]);
+        let four = function.execute((), (matrix(4, 1.0), matrix(4, 10.0))).unwrap();
+        assert_eq!(program_array(&four).shape(), StaticShape::new(vec![4, 2]));
+        assert_eq!(read_first_shard::<f32>(client, program_array(&four)), vec![11.0; 8]);
+        let five = function.execute((), (matrix(5, 1.0), matrix(5, 10.0))).unwrap();
+        assert_eq!(program_array(&five).shape(), StaticShape::new(vec![5, 2]));
+        assert_eq!(read_first_shard::<f32>(client, program_array(&five)), vec![11.0; 10]);
+
+        let statistics = function.statistics();
+        assert_eq!(statistics.dispatch_hits, 1);
+        assert_eq!(statistics.dispatch_misses, 2);
+        assert_eq!(function.executable_specialization_count(), 2);
+
+        // The session caches the two specializations alone. The inputs that are below their bounds, which here are
+        // those with the shapes `[3, 2]` and `[5, 2]`, are padded on the host along the row axis, which compiles
+        // nothing.
+        assert_eq!(session.cached_program_count(), 2);
+
+        // Axes that are bucketed together must have the same extent, and an extent above every boundary has no bucket.
+        assert_eq!(
+            function.execute((), (matrix(3, 1.0), matrix(2, 10.0))).unwrap_err(),
+            Error::from(ProgramError::InvalidArgument {
+                message: "input 1 axis 0 has extent 2, but it is bucketed together with input 0 axis 0, which has \
+                          extent 3"
+                    .to_string(),
+            }),
+        );
+        assert_eq!(
+            function.execute((), (matrix(17, 1.0), matrix(17, 10.0))).unwrap_err(),
+            Error::from(ProgramError::InvalidArgument {
+                message: "cannot select a finite input-extent bucket for input 0 axis 0 with extent 17".to_string(),
+            }),
+        );
     }
 
     #[test]
-    fn test_dispatch_signature_reuses_automatic_layout_across_input_storage_orders() {
-        let client = cpu_client(1);
+    fn test_dispatch_key_signature_reuses_one_specialization_for_data_derived_extents() {
+        let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap();
-        let options = CompilationOptions::new(mesh.clone())
-            .with_automatic_input_layouts(vec![true])
-            .with_automatic_output_layouts(vec![true]);
-        let dispatcher = jit::<_, (), ArrayType, ArrayType>(|(), x| Ok(x), &session, options.clone());
-        let row_major = Layout::Tiled(TiledLayout::new(vec![1, 0], vec![]));
-        let declared = ArrayType::new_static(DataType::F32, [2, 3]).with_layout(row_major.clone());
-        let restricted: CompiledFunctionDispatcher<Session, (), Type, Type, _> =
-            session.jit_with_options(|(), x| Ok(x), options);
-        let restricted = restricted.with_staged_input_types(Some(Type::Array(declared))).unwrap();
-        let elements = [1f32, 2., 3., 4., 5., 6.];
-        for order in [[1, 0], [0, 1]] {
-            let layout = Layout::Tiled(TiledLayout::new(order.to_vec(), vec![]));
-            let r#type = ArrayType::new_static(DataType::F32, [2, 3]).with_layout(layout);
-            let input =
-                Array::from_host_buffer(&session, r#type, mesh.clone(), None, values_to_bytes(&elements)).unwrap();
-            // A separately declared staged type still checks the incoming array before layout normalization.
-            let admitted = restricted.execute((), Value::Array(input.clone()));
-            if input.layout() == Some(&row_major) {
-                assert!(program_array(&admitted.unwrap()).layout().is_some());
-            } else {
-                assert!(admitted.unwrap_err().to_string().contains("does not refine its declared staged type"));
-            }
-            let output = dispatcher.execute((), input).unwrap();
-            assert!(output.layout().is_some());
-            assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), elements);
-        }
-        assert_eq!(dispatcher.statistics().dispatch_misses, 1);
-        assert_eq!(dispatcher.statistics().dispatch_hits, 1);
-    }
-
-    #[test]
-    fn test_dispatch_signature_validates_declared_sharding_before_call_normalization() {
-        let client = cpu_client(1);
-        let device = Device::from_pjrt(&client.addressable_devices().unwrap()[0]).unwrap();
-        let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
-        let mesh = DeviceMesh::new(logical_mesh, vec![device]).unwrap();
-        let session = Session::builder().client(client).build().unwrap();
-        let values = [1.0f32, 2.0];
-        // The declaration names a sharding that the concrete input satisfies. A relocatable input loses that
-        // sharding when staged, so validating the normalized type would reject this valid input.
-        let array = f32_vector(&session, &mesh, &values).with_committed(false);
-        let declared = array.r#type().into_owned();
-        assert_eq!(declared.sharding(), Some(array.sharding()));
-        let normalized = Type::Array(declared.clone().with_sharding(None).unwrap());
-        let dispatcher: CompiledFunctionDispatcher<Session, (), Type, Type, _> = session.jit_with_options(
-            move |(), input: CompilationTracer<Session>| {
-                assert_eq!(input.r#type().as_ref(), &normalized);
-                Ok(input)
-            },
+        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
+        let scalar_i64 = replicated_scalar_type(&mesh, DataType::I64);
+        let scalar_f32 = replicated_scalar_type(&mesh, DataType::F32);
+        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(5)).unwrap());
+        let function: CoreCompiledFunctionDispatcher<Session, (), Vec<Type>, Type, _> = session.jit_with_options(
+            move |(), inputs| trace_data_derived(extent.clone(), inputs),
             CompilationOptions::new(mesh.clone()),
         );
-        let declared_type = declared.clone();
-        let dispatcher = dispatcher.with_staged_input_types(Some(Type::Array(declared))).unwrap();
-        let input = Value::Array(array);
-        let called = dispatcher.call((), input.clone()).unwrap();
-        let executed = dispatcher.execute((), input).unwrap();
-        let called = program_array(&called);
-        let executed = program_array(&executed);
-        assert_eq!(called.mesh(), executed.mesh());
-        assert_eq!(called.sharding(), executed.sharding());
-        assert_eq!(called.is_committed(), executed.is_committed());
-        assert_eq!(called.copy_to_host().unwrap().elements::<f32>().unwrap(), values);
-        assert_eq!(executed.copy_to_host().unwrap().elements::<f32>().unwrap(), values);
 
-        let other_mesh = domain_mesh(client, "other", 1);
-        let incompatible = f32_vector(&session, &other_mesh, &values).with_committed(false);
-        let message = format!(
-            "compilation input `$` has type `{}`, which does not refine its declared staged type `{}`",
-            Type::Array(incompatible.r#type().into_owned()),
-            Type::Array(declared_type),
+        let call = |size: i64| {
+            let size = Array::from_host_buffer(
+                &session,
+                scalar_i64.clone(),
+                mesh.clone(),
+                None,
+                size.to_ne_bytes().as_slice(),
+            )
+            .unwrap();
+            let value = Array::from_host_buffer(
+                &session,
+                scalar_f32.clone(),
+                mesh.clone(),
+                None,
+                2.0f32.to_ne_bytes().as_slice(),
+            )
+            .unwrap();
+            function.execute((), vec![Value::Array(size), Value::Array(value)]).unwrap()
+        };
+
+        assert_eq!(read_first_shard::<f32>(client, program_array(&call(2))), vec![4.0]);
+        assert_eq!(read_first_shard::<f32>(client, program_array(&call(4))), vec![8.0]);
+        let statistics = function.statistics();
+        assert_eq!(statistics.dispatch_misses, 1);
+        assert_eq!(statistics.dispatch_hits, 1);
+        assert_eq!(statistics.traces, 1);
+        assert_eq!(statistics.lowerings, 1);
+        assert_eq!(statistics.compilation_requests, 1);
+        assert_eq!(function.executable_specialization_count(), 1);
+        assert_eq!(session.cached_program_count(), 1);
+    }
+
+    #[cfg(feature = "cuda-13")]
+    #[test]
+    fn test_dispatch_key_signature_reuses_one_specialization_for_bounded_dynamic_programs_on_cuda() {
+        let client = cuda_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
+        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(8)).unwrap());
+        let dynamic_type = ArrayType::new(DataType::F32, Shape::new(vec![extent.into()]))
+            .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
+            .unwrap();
+        let staged = stage::<_, ArrayType, ArrayType>(
+            |input| input.clone() + input,
+            dynamic_type,
+            CompilationOptions::new(mesh.clone()),
+        )
+        .unwrap()
+        .into_inner();
+        let compiled: CoreCompiledFunction<Session, Type, Type> =
+            staged.lower(&session).unwrap().compile(&session).unwrap();
+        assert_eq!(session.cached_program_count(), 1);
+
+        for size in [4usize, 7] {
+            let input_type = replicated_vector_type(&mesh, size);
+            let values = (0..size).map(|value| value as f32).collect::<Vec<_>>();
+            let input = Array::from_host_buffer(
+                &session,
+                input_type,
+                mesh.clone(),
+                None,
+                values_to_bytes(values.as_slice()).as_slice(),
+            )
+            .unwrap();
+            for _ in 0..2 {
+                let output = compiled.executable().execute(&session, Value::Array(input.clone())).unwrap();
+                let Value::Array(output) = output else {
+                    panic!("array-only compiled function returned a first-class dimension");
+                };
+                output.block_until_ready().unwrap();
+                assert_eq!(output.shape().as_slice(), &[size]);
+                assert_eq!(
+                    read_first_shard::<f32>(client, &output),
+                    values.iter().map(|value| value * 2.0).collect::<Vec<_>>(),
+                );
+                // The input is padded on the host, which compiles nothing, so every launch reuses the loaded bounded
+                // executable alone.
+                assert_eq!(session.cached_program_count(), 1);
+            }
+        }
+
+        // The same plugin route also accepts an extent born from device data inside the program. The gateway's
+        // ordered bounds assertion and the reduction's dynamic masking both survive compilation, and the scalar input
+        // values select different logical extents without producing another retained specialization.
+        let scalar_i64 = replicated_scalar_type(&mesh, DataType::I64);
+        let scalar_f32 = replicated_scalar_type(&mesh, DataType::F32);
+        let extent = DimensionVariable::new("data_extent", DimensionBounds::new(1, Some(8)).unwrap());
+        let function: CoreCompiledFunctionDispatcher<Session, (), Vec<Type>, Type, _> = session.jit_with_options(
+            move |(), inputs| trace_data_derived(extent.clone(), inputs),
+            CompilationOptions::new(mesh.clone()),
         );
-        let incompatible = Value::Array(incompatible);
-        let call_error = dispatcher.call((), incompatible.clone()).unwrap_err();
-        let execute_error = dispatcher.execute((), incompatible).unwrap_err();
-        assert_eq!(call_error.to_string(), message);
-        assert_eq!(execute_error.to_string(), message);
+        let call = |size: i64| {
+            let size = Array::from_host_buffer(
+                &session,
+                scalar_i64.clone(),
+                mesh.clone(),
+                None,
+                size.to_ne_bytes().as_slice(),
+            )
+            .unwrap();
+            let value = Array::from_host_buffer(
+                &session,
+                scalar_f32.clone(),
+                mesh.clone(),
+                None,
+                2.0f32.to_ne_bytes().as_slice(),
+            )
+            .unwrap();
+            function.execute((), vec![Value::Array(size), Value::Array(value)])
+        };
+        assert_eq!(read_first_shard::<f32>(client, program_array(&call(4).unwrap())), vec![8.0]);
+        assert_eq!(read_first_shard::<f32>(client, program_array(&call(7).unwrap())), vec![14.0]);
+        let invalid = call(8).unwrap();
+        let error = program_array(&invalid).block_until_ready().unwrap_err();
+        assert!(
+            error.to_string().contains(
+                "`dimension_from_scalar` failed: input dimension `data_extent` = 8 is outside its declared bounds \
+                 [1, 8)",
+            ),
+            "{error}",
+        );
+        assert_eq!(function.executable_specialization_count(), 1);
+        assert_eq!(function.statistics().dispatch_misses, 1);
+        assert_eq!(function.statistics().dispatch_hits, 2);
+    }
+
+    #[test]
+    fn test_dispatch_key_differences() {
+        let exact = |input_types: Vec<ArrayType>| {
+            DispatchKey::new(DispatchKeyKind::Exact(input_types.into_iter().map(Type::Array).collect()))
+        };
+        let bucketed = |variables: Vec<(usize, Option<usize>)>,
+                        input_types: Vec<(DataType, Vec<BucketedDimensionKey>)>| {
+            DispatchKey::new(DispatchKeyKind::Bucketed(BucketedDispatchSignature {
+                variables,
+                input_types: input_types
+                    .into_iter()
+                    .map(|(data_type, dimensions)| BucketedArrayTypeKey {
+                        carrier: ArrayType::scalar(data_type),
+                        dimensions,
+                    })
+                    .collect(),
+            }))
+        };
+
+        // Equal exact keys have no differences, and exact keys report each differing input and any arity mismatch.
+        let vector = exact(vec![ArrayType::new_static(DataType::F32, [2]), ArrayType::new_static(DataType::F32, [4])]);
+        assert_eq!(vector.differences(&vector), Vec::new());
+        assert_eq!(
+            vector.differences(&exact(vec![
+                ArrayType::new_static(DataType::F32, [3]),
+                ArrayType::new_static(DataType::F32, [4]),
+            ])),
+            vec![DispatchKeyDifference::new(Some(0), "the type is `f32[2]` now and `f32[3]` before")],
+        );
+        assert_eq!(
+            exact(vec![ArrayType::new_static(DataType::F32, [2])]).differences(&vector),
+            vec![DispatchKeyDifference::new(None, "there are 1 inputs now and 2 before")],
+        );
+
+        // Types that render identically can still differ in the identities of their dimension variables.
+        let bounds = DimensionBounds::non_negative(Some(4)).unwrap();
+        let dynamic = || {
+            ArrayType::new(DataType::F32, Shape::new(vec![CoreDimension::Dynamic(DimensionVariable::new("n", bounds))]))
+        };
+        let dynamic_type = dynamic();
+        assert_eq!(
+            exact(vec![dynamic_type.clone()]).differences(&exact(vec![dynamic()])),
+            vec![DispatchKeyDifference::new(
+                Some(0),
+                format!(
+                    "the type is `{dynamic_type}` now and before, but with different dimension variable identities",
+                ),
+            )],
+        );
+
+        // Bucketed keys report carrier, rank, static and variable axis bounds, arity, and variable-sharing changes.
+        let single_bucketed = bucketed(
+            vec![(0, Some(3))],
+            vec![(DataType::F32, vec![BucketedDimensionKey::Variable(0), BucketedDimensionKey::Static(4)])],
+        );
+        assert_eq!(single_bucketed.differences(&single_bucketed), Vec::new());
+        assert_eq!(
+            single_bucketed.differences(&bucketed(
+                vec![(0, Some(5))],
+                vec![(DataType::F64, vec![BucketedDimensionKey::Variable(0), BucketedDimensionKey::Static(8)])],
+            )),
+            vec![
+                DispatchKeyDifference::new(Some(0), "the type without its shape is `f32[]` now and `f64[]` before"),
+                DispatchKeyDifference::new(Some(0), "axis 0 is bucketed to `[0, 3)` now and `[0, 5)` before"),
+                DispatchKeyDifference::new(Some(0), "axis 1 is bucketed to `4` now and `8` before"),
+            ],
+        );
+        assert_eq!(
+            single_bucketed.differences(&bucketed(
+                vec![(0, Some(5))],
+                vec![(DataType::F32, vec![BucketedDimensionKey::Variable(0)])],
+            )),
+            vec![DispatchKeyDifference::new(Some(0), "the rank is 2 now and 1 before")],
+        );
+        assert_eq!(
+            bucketed(
+                vec![(0, Some(3))],
+                vec![
+                    (DataType::F32, vec![BucketedDimensionKey::Variable(0)]),
+                    (DataType::F32, vec![BucketedDimensionKey::Variable(0)]),
+                ],
+            )
+            .differences(&bucketed(vec![(0, Some(3))], vec![(DataType::F32, vec![BucketedDimensionKey::Variable(0)])])),
+            vec![DispatchKeyDifference::new(None, "there are 2 inputs now and 1 before")],
+        );
+        assert_eq!(
+            bucketed(
+                vec![(0, Some(3))],
+                vec![(DataType::F32, vec![BucketedDimensionKey::Variable(0), BucketedDimensionKey::Variable(0)])],
+            )
+            .differences(&bucketed(
+                vec![(0, Some(3)), (0, Some(3))],
+                vec![(DataType::F32, vec![BucketedDimensionKey::Variable(0), BucketedDimensionKey::Variable(1)])],
+            )),
+            vec![DispatchKeyDifference::new(
+                None,
+                "the inputs share dimension variables across their axes differently now than before",
+            )],
+        );
+
+        // Keys under different dispatch policies report only the policy change in either direction.
+        assert_eq!(
+            vector.differences(&single_bucketed),
+            vec![DispatchKeyDifference::new(None, "the dispatch policy is exact now and bucketed before")],
+        );
+        assert_eq!(
+            single_bucketed.differences(&vector),
+            vec![DispatchKeyDifference::new(None, "the dispatch policy is bucketed now and exact before")],
+        );
+
+        // Runtime placements over auto mesh axes are reported per input, and `Session::dispatch_key_differences`
+        // delegates to `DispatchKey::differences`.
+        let logical_mesh = LogicalMesh::new(vec![
+            MeshAxis::new("x", 2, MeshAxisType::Auto).unwrap(),
+            MeshAxis::new("y", 2, MeshAxisType::Auto).unwrap(),
+        ])
+        .unwrap();
+        let sharding_x = Sharding::new(logical_mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let sharding_y = Sharding::new(logical_mesh, vec![ShardingDimension::sharded(["y"])]).unwrap();
+        let placed_now = DispatchKey {
+            placements: Some(vec![Some(sharding_x.clone()), Some(sharding_y.clone())].into()),
+            ..vector.clone()
+        };
+        let placed_before = DispatchKey {
+            placements: Some(vec![None, Some(sharding_x.clone()), Some(sharding_y.clone())].into()),
+            ..vector
+        };
+        let expected_placement_differences = vec![
+            DispatchKeyDifference::new(
+                Some(0),
+                format!("the runtime placement over auto mesh axes is `{sharding_x}` now and none before"),
+            ),
+            DispatchKeyDifference::new(
+                Some(1),
+                format!("the runtime placement over auto mesh axes is `{sharding_y}` now and `{sharding_x}` before"),
+            ),
+            DispatchKeyDifference::new(
+                Some(2),
+                format!("the runtime placement over auto mesh axes is none now and `{sharding_y}` before"),
+            ),
+        ];
+        assert_eq!(placed_now.differences(&placed_before), expected_placement_differences);
+        assert_eq!(Session::dispatch_key_differences(&placed_now, &placed_before), expected_placement_differences);
+    }
+
+    #[test]
+    fn test_compilation_key_bytes() {
+        let first = CompilationKey(b"first-key".as_slice().into());
+        let same = CompilationKey(b"first-key".as_slice().into());
+        let second = CompilationKey(b"second-key".as_slice().into());
+
+        assert_eq!(first.bytes(), b"first-key");
+        assert_eq!(first, first.clone());
+        assert_eq!(first, same);
+        assert_eq!(hash_of(&first), hash_of(&same));
+        assert_ne!(first, second);
+        assert_ne!(hash_of(&first), hash_of(&second));
+        assert!(!format!("{first:?}").is_empty());
+
+        let entries = HashMap::from([(first, "cached")]);
+        assert_eq!(entries.get(&same), Some(&"cached"));
+        assert_eq!(entries.get(&second), None);
     }
 
     #[test]
@@ -1416,14 +1954,12 @@ mod tests {
         let staged = stage::<_, ArrayType, ArrayType>(|x| x.sin().unwrap(), input_type, CompilationOptions::new(mesh))
             .unwrap()
             .into_inner();
-        let compiled: CompiledFunction<Session, Type, Type> =
-            staged.lower(&session).unwrap().compile(&session).unwrap();
-        let lowered = compiled.lowered().lowered_program();
-        let key = session.compilation_key(lowered).unwrap();
+        let lowered_function = staged.lower(&session).unwrap();
+        let lowered = lowered_function.lowered_program();
+        let key = lowered.compilation_key().unwrap();
         let independent_session = Session::builder().client(client).build().unwrap();
-        let repeated = independent_session.compilation_key(lowered).unwrap();
-
-        assert_eq!(key, repeated);
+        assert_eq!(session.compilation_key(lowered), Ok(key.clone()));
+        assert_eq!(independent_session.compilation_key(lowered), Ok(key.clone()));
 
         let module = lowered.stable_hlo();
         let decoded: serde_json::Value = serde_json::from_slice(key.bytes()).unwrap();
@@ -1438,13 +1974,128 @@ mod tests {
         assert_eq!(decoded["module"], module);
         assert!(module.contains("stablehlo.sine"));
 
-        // Existing disk entries and profile sidecars use the original version-one record, byte for byte.
+        // A program lowered for a remote device has no target identity and cannot produce a compilation key.
+        let mlir_program = staged.lifted_program().unwrap().to_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        let remote = LoweredProgram::new(mlir_program, lowered.invocation().clone(), Arc::new([]));
+        assert_eq!(
+            remote.compilation_key(),
+            Err(Error::from(ProgramError::UnsupportedOperation {
+                message: "a program lowered for a device of another process has no target identity, so this process \
+                          cannot compile it"
+                    .to_string(),
+            })),
+        );
+    }
+
+    #[test]
+    fn test_lowered_program_compilation_key_includes_runtime_requirements() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
+        let array_type = ArrayType::new_static(DataType::F32, [4])
+            .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
+            .unwrap();
+        let lower = |requirements| {
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            let input = builder.add_input(array_type.clone().into());
+            let operation = CustomCallOperation::new("ryft.test.runtime", vec![array_type.clone()])
+                .with_runtime_requirements(requirements)
+                .unwrap();
+            let output = builder.add_instruction(operation, Vec::new(), vec![input], None).unwrap()[0];
+            let program = builder
+                .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
+                .unwrap();
+            session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap()
+        };
+        let requirement = RuntimeRequirement::new("test.runtime", 1).unwrap();
+        let first = lower(vec![requirement.clone()]);
+        let duplicate = lower(vec![requirement.clone(), requirement]);
+        let changed_abi = lower(vec![RuntimeRequirement::new("test.runtime", 2).unwrap()]);
+        let changed_identifier = lower(vec![RuntimeRequirement::new("test.other", 1).unwrap()]);
+
+        assert_eq!(first.stable_hlo(), changed_abi.stable_hlo());
+        assert_eq!(first.stable_hlo(), changed_identifier.stable_hlo());
+        assert_eq!(first.compilation_key().unwrap(), duplicate.compilation_key().unwrap());
+        assert_ne!(first.compilation_key().unwrap(), changed_abi.compilation_key().unwrap());
+        assert_ne!(first.compilation_key().unwrap(), changed_identifier.compilation_key().unwrap());
+    }
+
+    #[test]
+    fn test_lowered_program_compilation_key_includes_committed_outputs() {
+        let client = cpu_client(2);
+        let device = Device::from_pjrt(&client.addressable_devices().unwrap()[0]).unwrap();
+        let mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![device]).unwrap();
+        let vector_type = ArrayType::new_static(DataType::F32, [4]);
+        let memory_placement = |x: CompileTracer| x.place(&Memory::Device, None).unwrap();
+
+        // A placement that only names the memory where a device array already is lowers to nothing, so the function
+        // that requests it lowers to the module of the identity, while committing every output of that function.
+        let session = Session::builder().client(client).build().unwrap();
+        let lower = |function: fn(CompileTracer) -> CompileTracer| {
+            let staged =
+                stage::<_, ArrayType, ArrayType>(function, vector_type.clone(), CompilationOptions::new(mesh.clone()))
+                    .unwrap()
+                    .into_inner();
+            staged.lower(&session).unwrap().lowered_program().clone()
+        };
+        let placed = lower(memory_placement);
+        let identity = lower(|x| x);
+        assert_eq!(placed.stable_hlo(), identity.stable_hlo());
+        assert_eq!(
+            (placed.invocation().logical_committed_outputs(), identity.invocation().logical_committed_outputs()),
+            (&[true][..], &[false][..]),
+        );
+        assert_ne!(placed.compilation_key().unwrap(), identity.compilation_key().unwrap());
+
+        // An eager call therefore commits the outputs of each function as its direct execution does, whichever of the
+        // two functions the compilation cache of the session sees first.
+        for placed_first in [false, true] {
+            let session = Session::builder().client(client).build().unwrap();
+            let compile_function =
+                |function: fn(CompileTracer) -> CompileTracer| -> CompiledFunction<ArrayType, ArrayType> {
+                    compile(function, vector_type.clone(), &session, CompilationOptions::new(mesh.clone())).unwrap()
+                };
+            let input =
+                Array::from_host_buffer(&session, vector_type.clone(), None, None, values_to_bytes(&[1.0f32; 4]))
+                    .unwrap();
+            let functions = if placed_first {
+                [(true, compile_function(memory_placement)), (false, compile_function(|x| x))]
+            } else {
+                [(false, compile_function(|x| x)), (true, compile_function(memory_placement))]
+            };
+            for (committed, function) in functions {
+                assert_eq!(function.executable().execute(&session, input.clone()).unwrap().is_committed(), committed);
+                assert_eq!(function.call(input.clone()).unwrap().is_committed(), committed);
+            }
+        }
+    }
+
+    #[test]
+    fn test_lowered_program_persistent_compilation_key() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
+        let input_type = ArrayType::new(DataType::F32, Shape::new(vec![CoreDimension::Static(4)]))
+            .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
+            .unwrap();
+        let lower_with_options = |options: CompilationOptions| {
+            stage::<_, ArrayType, ArrayType>(|x| x.sin().unwrap(), input_type.clone(), options)
+                .unwrap()
+                .into_inner()
+                .lower(&session)
+                .unwrap()
+                .lowered_program()
+                .clone()
+        };
+        let lowered = lower_with_options(CompilationOptions::new(mesh.clone()));
+
+        // Disk entries and profile sidecars use this canonical record byte for byte.
         let invocation = lowered.invocation();
         let identity = lowered.required_identity().unwrap();
         let positional_devices = identity.identifies_devices_by_position();
         let expected = serde_json::to_vec(&PersistentKey {
             schema_version: 1,
-            module: &hex::encode(Sha256::digest(module)),
+            module: &hex::encode(Sha256::digest(lowered.stable_hlo())),
             compilation_options: &invocation.pjrt_compilation_options().encode_persistent(positional_devices),
             signature: PersistentArraySignature::encode(
                 invocation.logical_input_types(),
@@ -1456,7 +2107,42 @@ mod tests {
         })
         .unwrap();
         assert_eq!(lowered.persistent_compilation_key().unwrap(), expected);
-        assert_eq!(session.persistent_cache_key(lowered).unwrap(), Some(expected));
+        assert_eq!(session.persistent_cache_key(&lowered), Ok(Some(expected.clone())));
+        let record: serde_json::Value = serde_json::from_slice(&expected).unwrap();
+        assert_eq!(record["invocation"].get("input_dimensions"), None);
+        assert_eq!(record["invocation"].get("output_dimensions"), None);
+
+        // Diagnostic-only compiler option overrides stay in the exact key while being excluded from the persistent
+        // key, whereas options that affect generated code change both.
+        let diagnostic = lower_with_options(
+            CompilationOptions::new(mesh.clone())
+                .with_pjrt_compilation_option_override("xla_dump_to", OptionValue::StringField("/tmp/hlo".to_string())),
+        );
+        let code_affecting = lower_with_options(
+            CompilationOptions::new(mesh)
+                .with_pjrt_compilation_option_override("xla_cpu_enable_fast_math", OptionValue::BoolField(false)),
+        );
+        assert_ne!(diagnostic.compilation_key().unwrap(), lowered.compilation_key().unwrap());
+        assert_eq!(diagnostic.persistent_compilation_key().unwrap(), expected);
+        assert_ne!(code_affecting.compilation_key().unwrap(), lowered.compilation_key().unwrap());
+        assert_ne!(code_affecting.persistent_compilation_key().unwrap(), expected);
+
+        // A program lowered for a remote device has no target identity and cannot produce a persistent key.
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let input = builder.add_input(input_type.into());
+        let program = builder
+            .build::<Vec<Constant>, Vec<Constant>>(vec![input], vec![Placeholder], vec![Placeholder])
+            .unwrap();
+        let mlir_program = program.to_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        let remote = LoweredProgram::new(mlir_program, lowered.invocation().clone(), Arc::new([]));
+        assert_eq!(
+            remote.persistent_compilation_key(),
+            Err(Error::from(ProgramError::UnsupportedOperation {
+                message: "a program lowered for a device of another process has no target identity, so this process \
+                          cannot compile it"
+                    .to_string(),
+            })),
+        );
     }
 
     #[test]
@@ -1492,9 +2178,9 @@ mod tests {
 
         // The exact keys differ, so the in-memory cache keeps the locations of each lowering, while the persistent
         // keys agree, so the disk cache and the artifact exchange share one executable.
-        let unscoped_key = session.compilation_key(&unscoped).unwrap();
-        let first_key = session.compilation_key(&first).unwrap();
-        let second_key = session.compilation_key(&second).unwrap();
+        let unscoped_key = unscoped.compilation_key().unwrap();
+        let first_key = first.compilation_key().unwrap();
+        let second_key = second.compilation_key().unwrap();
         assert_ne!(first_key, second_key);
         assert_ne!(first_key, unscoped_key);
         let persistent = first.persistent_compilation_key().unwrap();
@@ -1541,510 +2227,357 @@ mod tests {
     }
 
     #[test]
-    fn test_lowered_program_compilation_key_includes_runtime_requirements() {
-        let client = cpu_client(1);
-        let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
-        let array_type = ArrayType::new_static(DataType::F32, [4])
-            .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
-            .unwrap();
-        let lower = |requirements| {
+    fn test_eager_dispatch_key_new() {
+        let client = cpu_client(2);
+        let mesh = domain_mesh(client, "x", 2);
+        let session = Session::builder().client(client).build().unwrap();
+        let add_operation = Operation::Array(AddOperation::new().into());
+        let mul_operation = Operation::Array(MulOperation::new().into());
+        let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
+        let sharded = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let replicated_array = Value::Array(
+            Array::from_host_buffer(
+                &session,
+                ArrayType::new_static(DataType::F32, [4]),
+                mesh.clone(),
+                Some(replicated),
+                values_to_bytes(&[1.0f32, 2.0, 3.0, 4.0]),
+            )
+            .unwrap(),
+        );
+        let sharded_array = Value::Array(
+            Array::from_host_buffer(
+                &session,
+                ArrayType::new_static(DataType::F32, [4]),
+                mesh.clone(),
+                Some(sharded),
+                values_to_bytes(&[1.0f32, 2.0, 3.0, 4.0]),
+            )
+            .unwrap(),
+        );
+        assert_eq!(replicated_array.r#type(), sharded_array.r#type());
+
+        let region_key = |operation: Operation, provenance: Option<Provenance>| {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
-            let input = builder.add_input(array_type.clone().into());
-            let operation = CustomCallOperation::new("ryft.test.runtime", vec![array_type.clone()])
-                .with_runtime_requirements(requirements)
-                .unwrap();
-            let output = builder.add_instruction(operation, Vec::new(), vec![input], None).unwrap()[0];
+            let input = builder.add_input(ArrayType::scalar(DataType::F32).into());
+            let output = builder.add_instruction(operation, Vec::new(), vec![input, input], provenance).unwrap()[0];
             let program = builder
                 .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
                 .unwrap();
-            session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap()
+            program.entry_region_ref().key()
         };
-        let requirement = RuntimeRequirement::new("test.runtime", 1).unwrap();
-        let first = lower(vec![requirement.clone()]);
-        let duplicate = lower(vec![requirement.clone(), requirement]);
-        let changed_abi = lower(vec![RuntimeRequirement::new("test.runtime", 2).unwrap()]);
-        let changed_identifier = lower(vec![RuntimeRequirement::new("test.other", 1).unwrap()]);
-
-        assert_eq!(first.stable_hlo(), changed_abi.stable_hlo());
-        assert_eq!(first.stable_hlo(), changed_identifier.stable_hlo());
-        assert_eq!(session.compilation_key(&first).unwrap(), session.compilation_key(&duplicate).unwrap());
-        assert_ne!(session.compilation_key(&first).unwrap(), session.compilation_key(&changed_abi).unwrap());
-        assert_ne!(session.compilation_key(&first).unwrap(), session.compilation_key(&changed_identifier).unwrap());
-    }
-
-    #[test]
-    fn test_lowered_program_compilation_key_includes_committed_outputs() {
-        let client = cpu_client(2);
-        let device = Device::from_pjrt(&client.addressable_devices().unwrap()[0]).unwrap();
-        let mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![device]).unwrap();
-        let vector_type = ArrayType::new_static(DataType::F32, [4]);
-        let memory_placement = |x: CompileTracer| x.place(&Memory::Device, None).unwrap();
-
-        // A placement that only names the memory where a device array already is lowers to nothing, so the function
-        // that requests it lowers to the module of the identity, but it commits every output of that function.
-        let session = Session::builder().client(client).build().unwrap();
-        let lower = |function: fn(CompileTracer) -> CompileTracer| {
-            let staged =
-                stage::<_, ArrayType, ArrayType>(function, vector_type.clone(), CompilationOptions::new(mesh.clone()))
-                    .unwrap()
-                    .into_inner();
-            staged.lower(&session).unwrap().lowered_program().clone()
-        };
-        let placed = lower(memory_placement);
-        let identity = lower(|x| x);
-        assert_eq!(placed.stable_hlo(), identity.stable_hlo());
-        assert_eq!(
-            (placed.invocation().logical_committed_outputs(), identity.invocation().logical_committed_outputs()),
-            (&[true][..], &[false][..])
+        let add_region = region_key(
+            add_operation.clone(),
+            Some(Provenance::scope(ProvenanceScope::new("first"), Provenance::unknown())),
         );
-        assert!(session.compilation_key(&placed).unwrap() != session.compilation_key(&identity).unwrap());
+        let add_region_renamed = region_key(
+            add_operation.clone(),
+            Some(Provenance::scope(ProvenanceScope::new("second"), Provenance::unknown())),
+        );
+        let mul_region = region_key(mul_operation.clone(), None);
 
-        // An eager call therefore commits the outputs of each function as its direct execution does, whichever of the
-        // two functions the compilation cache of the session sees first.
-        for placed_first in [false, true] {
-            let session = Session::builder().client(client).build().unwrap();
-            let compile =
-                |function: fn(CompileTracer) -> CompileTracer| -> crate::CompiledFunction<ArrayType, ArrayType> {
-                    crate::compile(function, vector_type.clone(), &session, CompilationOptions::new(mesh.clone()))
-                        .unwrap()
-                };
-            let input = Array::from_host_buffer(&session, vector_type.clone(), None, None, values_to_bytes(&[1f32; 4]))
-                .unwrap();
-            let functions = if placed_first {
-                [(true, compile(memory_placement)), (false, compile(|x| x))]
-            } else {
-                [(false, compile(|x| x)), (true, compile(memory_placement))]
-            };
-            for (committed, function) in functions {
-                assert_eq!(function.executable().execute(&session, input.clone()).unwrap().is_committed(), committed);
-                assert_eq!(function.call(input.clone()).unwrap().is_committed(), committed);
-            }
+        let inputs = [
+            replicated_array.clone(),
+            Value::Dimension(Dimension::new(DimensionValue::constant(2).unwrap(), session.clone())),
+        ];
+        let key = EagerDispatchKey::new(add_operation.clone(), Arc::from([add_region]), &inputs, Some(mesh.clone()));
+        let same_key =
+            EagerDispatchKey::new(add_operation.clone(), Arc::from([add_region_renamed]), &inputs, Some(mesh.clone()));
+
+        // Equal keys, including regions that differ only in provenance, compare and hash alike.
+        assert!(key == key.clone());
+        assert!(key == same_key);
+        assert_eq!(hash_of(&key), hash_of(&same_key));
+        let borrowed_view: &dyn EagerDispatchKeyView = key.borrow();
+        assert_eq!(hash_of(borrowed_view), hash_of(&key));
+
+        // Operation, attached regions, input arity, runtime placement over auto axes, dimension extent, and mesh all
+        // participate in key identity.
+        let different_operation =
+            EagerDispatchKey::new(mul_operation, same_key.regions.clone(), &inputs, Some(mesh.clone()));
+        let different_region =
+            EagerDispatchKey::new(add_operation.clone(), Arc::from([mul_region]), &inputs, Some(mesh.clone()));
+        let different_input_count =
+            EagerDispatchKey::new(add_operation.clone(), same_key.regions.clone(), &inputs[..1], Some(mesh.clone()));
+        let different_auto_sharding = EagerDispatchKey::new(
+            add_operation.clone(),
+            same_key.regions.clone(),
+            &[sharded_array, inputs[1].clone()],
+            Some(mesh.clone()),
+        );
+        let different_dimension = EagerDispatchKey::new(
+            add_operation.clone(),
+            same_key.regions.clone(),
+            &[replicated_array, Value::Dimension(Dimension::new(DimensionValue::constant(3).unwrap(), session))],
+            Some(mesh),
+        );
+        let without_mesh = EagerDispatchKey::new(add_operation, same_key.regions.clone(), &inputs, None);
+        for other in [
+            different_operation,
+            different_region,
+            different_input_count,
+            different_auto_sharding,
+            different_dimension,
+            without_mesh,
+        ] {
+            assert!(key != other);
+            assert_ne!(hash_of(&key), hash_of(&other));
         }
     }
 
     #[test]
-    fn test_eager_dispatch_query_compares_and_hashes_like_its_key() {
-        let client = cpu_client(1);
-        let mesh = domain_mesh(client, "x", 1);
+    fn test_eager_dispatch_query_lookup() {
+        let client = cpu_client(2);
+        let mesh = domain_mesh(client, "x", 2);
         let session = Session::builder().client(client).build().unwrap();
         let operation = Operation::Array(AddOperation::new().into());
+        let other_operation = Operation::Array(MulOperation::new().into());
+        let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
+        let sharded = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let replicated_array = Value::Array(
+            Array::from_host_buffer(
+                &session,
+                ArrayType::new_static(DataType::F32, [4]),
+                mesh.clone(),
+                Some(replicated),
+                values_to_bytes(&[1.0f32, 2.0, 3.0, 4.0]),
+            )
+            .unwrap(),
+        );
+        let sharded_array = Value::Array(
+            Array::from_host_buffer(
+                &session,
+                ArrayType::new_static(DataType::F32, [4]),
+                mesh.clone(),
+                Some(sharded),
+                values_to_bytes(&[1.0f32, 2.0, 3.0, 4.0]),
+            )
+            .unwrap(),
+        );
         let inputs = [
-            Value::Array(f32_vector(&session, &mesh, &[1.0, 2.0])),
+            replicated_array.clone(),
             Value::Dimension(Dimension::new(DimensionValue::constant(2).unwrap(), session.clone())),
         ];
-        let query = EagerDispatchQuery::new(&operation, &[], &inputs, Some(&mesh));
-        let key = EagerDispatchKey::new(operation.clone(), Arc::new([]), &inputs, Some(mesh.clone()));
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let region_input = builder.add_input(ArrayType::scalar(DataType::F32).into());
+        let region = builder
+            .build::<Vec<Constant>, Vec<Constant>>(vec![region_input], vec![Placeholder], vec![Placeholder])
+            .unwrap()
+            .entry_region_ref()
+            .key();
+        let regions = [region.clone()];
+        let query = EagerDispatchQuery::new(&operation, &regions, &inputs, Some(&mesh));
+        let key = EagerDispatchKey::new(operation.clone(), Arc::from([region]), &inputs, Some(mesh.clone()));
         let query_hash = hash_of(&query as &dyn EagerDispatchKeyView);
 
         // Owned keys borrow as views that equal, and hash like, the queries that they were built from.
-        let borrowed_key: &dyn EagerDispatchKeyView = std::borrow::Borrow::borrow(&key);
+        let borrowed_key: &dyn EagerDispatchKeyView = key.borrow();
         assert!(borrowed_key == &query as &dyn EagerDispatchKeyView);
         assert_eq!(hash_of(borrowed_key), query_hash);
         assert_eq!(hash_of(&key), query_hash);
 
-        // Every component is compared by value, with dimensions compared by extent.
-        let other_inputs = [
-            inputs[0].clone(),
-            Value::Dimension(Dimension::new(DimensionValue::constant(3).unwrap(), session.clone())),
-        ];
-        let other_inputs_query = EagerDispatchQuery { inputs: &other_inputs, ..query };
-        assert!(borrowed_key != &other_inputs_query as &dyn EagerDispatchKeyView);
-        let meshless_query = EagerDispatchQuery { mesh: None, ..query };
-        assert!(borrowed_key != &meshless_query as &dyn EagerDispatchKeyView);
-
         let cache = SpecializationCache::new(1);
         assert_eq!(query.lookup(&cache), None);
-        cache.get_or_try_insert_with(key, || Ok::<_, Error>(1)).unwrap();
-        assert_eq!(query.lookup(&cache), Some(1));
-        assert_eq!(other_inputs_query.lookup(&cache), None);
-        assert_eq!(meshless_query.lookup(&cache), None);
-    }
+        cache.get_or_try_insert_with(key.clone(), || Ok::<_, Error>(7usize)).unwrap();
+        assert_eq!(query.lookup(&cache), Some(7));
 
-    #[test]
-    fn test_session_dispatch_signature() {
-        let client = execution_client();
-        let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap();
-        let input = Value::Array(
-            Array::from_host_buffer(
-                &session,
-                ArrayType::new_static(DataType::F32, [3]),
-                mesh.clone(),
-                None,
-                values_to_bytes(&[1f32, 2.0, 3.0]),
-            )
-            .unwrap(),
-        );
-        let input_types = vec![input.r#type().into_owned()];
-        let options = CompilationOptions::new(mesh)
-            .with_input_extent_bucketing(InputExtentBucketing::every_axis(ExtentBucketing::PowerOfTwo));
-
-        let (key, staged_types, specialized_options) =
-            Session::dispatch_signature(DispatchInputs::Call(vec![(input_types[0].clone(), None)]), &options).unwrap();
-        assert_eq!(key, DispatchKey::new(DispatchKeyKind::Exact(input_types.clone().into())));
-        assert_eq!(staged_types.as_ref(), input_types.as_slice());
-        assert_eq!(specialized_options, None);
-
-        let call_signature =
-            Session::dispatch_signature(DispatchInputs::Call(vec![(input_types[0].clone(), Some(&input))]), &options)
-                .unwrap();
-        assert_eq!(call_signature, (key, staged_types, specialized_options));
-
-        // A missing value leaves the first input's declaration in place. Only the second input is relocatable.
-        let array = program_array(&input);
-        let declared = array.r#type().into_owned();
-        let normalized = declared.clone().with_sharding(None).unwrap();
-        assert_ne!(normalized, declared);
-        let relocated = Value::Array(array.clone().with_committed(false));
-        let (_, staged_types, _) = Session::dispatch_signature(
-            DispatchInputs::Call(vec![
-                (Type::Array(declared.clone()), None),
-                (Type::Array(declared.clone()), Some(&relocated)),
-            ]),
-            &options,
-        )
-        .unwrap();
-        assert_eq!(staged_types.as_ref(), &[Type::Array(declared), Type::Array(normalized)]);
-
-        let (key, executable_types, specialized_options) =
-            Session::dispatch_signature(DispatchInputs::Values(vec![(input_types[0].clone(), &input)]), &options)
-                .unwrap();
-        assert_eq!(
-            key,
-            normalize_dispatch_signature(
-                vec![(input_types[0].clone(), ())],
-                &options,
-                options.input_extent_bucketing()
-            )
-            .unwrap()
-            .0,
-        );
-        let [Type::Array(array_type)] = executable_types.as_ref() else {
-            panic!("the executable signature must contain one array");
-        };
-        let [CoreDimension::Dynamic(extent)] = array_type.shape().dimensions() else {
-            panic!("runtime values must select input-extent bucketing");
-        };
-        assert_eq!(extent.name(), "input_0_axis_0");
-        assert_eq!(extent.bounds(), DimensionBounds::new(0, Some(5)).unwrap());
-        assert_eq!(specialized_options, None);
-    }
-
-    #[test]
-    fn test_session_dispatch_signature_runtime_placement() {
-        let client = cpu_client(2);
-        let mesh = domain_mesh(client, "x", 2);
-        let session = Session::builder().client(client).build().unwrap();
-        let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
-        let tiled = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
-        let replicated_input = Value::Array(
-            Array::from_host_buffer(
-                &session,
-                ArrayType::new_static(DataType::F32, [4]),
-                mesh.clone(),
-                Some(replicated.clone()),
-                values_to_bytes(&[1f32, 2.0, 3.0, 4.0]),
-            )
-            .unwrap(),
-        );
-        let tiled_input = Value::Array(
-            Array::from_host_buffer(
-                &session,
-                ArrayType::new_static(DataType::F32, [4]),
-                mesh.clone(),
-                Some(tiled.clone()),
-                values_to_bytes(&[1f32, 2.0, 3.0, 4.0]),
-            )
-            .unwrap(),
-        );
-        assert_eq!(replicated_input.r#type(), tiled_input.r#type());
-        let input_type = replicated_input.r#type().into_owned();
-        let options = CompilationOptions::new(mesh);
-        let (replicated_key, replicated_types, replicated_options) = Session::dispatch_signature(
-            DispatchInputs::Values(vec![(input_type.clone(), &replicated_input)]),
-            &options,
-        )
-        .unwrap();
-        let (tiled_key, tiled_types, tiled_options) =
-            Session::dispatch_signature(DispatchInputs::Values(vec![(input_type.clone(), &tiled_input)]), &options)
-                .unwrap();
-        assert_ne!(replicated_key, tiled_key);
-        assert_eq!(replicated_types, tiled_types);
-        assert_eq!(replicated_options, None);
-        assert_eq!(tiled_options, Some(options.clone().with_input_placements(vec![Some(tiled.clone())].into())),);
-
-        let (_, _, mixed_options) = Session::dispatch_signature(
-            DispatchInputs::Values(vec![
-                (input_type.clone(), &replicated_input),
-                (input_type.clone(), &tiled_input),
-                (input_type.clone(), &replicated_input),
-            ]),
-            &options,
-        )
-        .unwrap();
-        assert_eq!(mixed_options, Some(options.clone().with_input_placements(vec![None, Some(tiled), None].into())));
-
-        let call_signature =
-            Session::dispatch_signature(DispatchInputs::Call(vec![(input_type.clone(), Some(&tiled_input))]), &options)
-                .unwrap();
-        assert_eq!(call_signature, (replicated_key.clone(), replicated_types, None));
-
-        // A declared sharding determines placement instead of the actual placement of either input.
-        let options = options.with_input_shardings(vec![replicated]);
-        let replicated_signature = Session::dispatch_signature(
-            DispatchInputs::Values(vec![(input_type.clone(), &replicated_input)]),
-            &options,
-        )
-        .unwrap();
-        let tiled_signature =
-            Session::dispatch_signature(DispatchInputs::Values(vec![(input_type, &tiled_input)]), &options).unwrap();
-        assert_eq!(replicated_signature, tiled_signature);
-        assert_eq!(replicated_signature.0, replicated_key);
-        assert_eq!(replicated_signature.2, None);
-
-        let unsharded = program_array(&tiled_input).r#type().into_owned().with_sharding(None).unwrap();
-        let call_signature = Session::dispatch_signature(
-            DispatchInputs::Call(vec![(Type::Array(unsharded), Some(&tiled_input))]),
-            &options,
-        )
-        .unwrap();
-        assert_eq!(call_signature, tiled_signature);
-    }
-
-    #[test]
-    fn test_session_dispatch_signature_reuses_one_specialization_for_data_derived_extents() {
-        let client = execution_client();
-        let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
-        let scalar_i64 = replicated_scalar_type(&mesh, DataType::I64);
-        let scalar_f32 = replicated_scalar_type(&mesh, DataType::F32);
-        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(5)).unwrap());
-        let function: CompiledFunctionDispatcher<Session, (), Vec<Type>, Type, _> = session.jit_with_options(
-            move |(), inputs| trace_data_derived(extent.clone(), inputs),
-            CompilationOptions::new(mesh.clone()),
-        );
-
-        let call = |size: i64| {
-            let size = Array::from_host_buffer(
-                &session,
-                scalar_i64.clone(),
-                mesh.clone(),
-                None,
-                size.to_ne_bytes().as_slice(),
-            )
-            .unwrap();
-            let value = Array::from_host_buffer(
-                &session,
-                scalar_f32.clone(),
-                mesh.clone(),
-                None,
-                2.0f32.to_ne_bytes().as_slice(),
-            )
-            .unwrap();
-            function.execute((), vec![Value::Array(size), Value::Array(value)]).unwrap()
-        };
-
-        assert_eq!(read_first_shard::<f32>(client, program_array(&call(2))), vec![4.0]);
-        assert_eq!(read_first_shard::<f32>(client, program_array(&call(4))), vec![8.0]);
-        let statistics = function.statistics();
-        assert_eq!(statistics.dispatch_misses, 1);
-        assert_eq!(statistics.dispatch_hits, 1);
-        assert_eq!(statistics.traces, 1);
-        assert_eq!(statistics.lowerings, 1);
-        assert_eq!(statistics.compilation_requests, 1);
-        assert_eq!(function.executable_specialization_count(), 1);
-        assert_eq!(session.cached_program_count(), 1);
-    }
-
-    #[cfg(feature = "cuda-13")]
-    #[test]
-    fn test_session_dispatch_signature_reuses_one_specialization_for_bounded_dynamic_programs_on_cuda() {
-        let client = Platform::Cuda
-            .client(Some(ClientOptions::GPU(GpuClientOptions {
-                platform: Some(GpuPlatform::CUDA),
-                allocator: GpuMemoryAllocator::CudaAsync { memory_fraction_to_preallocate: None },
-                ..Default::default()
-            })))
-            .unwrap();
-        let mesh = domain_mesh(&client, "x", 1);
-        let session = Session::builder().client(&client).build().unwrap().with_device_mesh(mesh.clone());
-        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(8)).unwrap());
-        let dynamic_type = ArrayType::new(DataType::F32, Shape::new(vec![extent.into()]))
-            .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
-            .unwrap();
-        let staged = stage::<_, ArrayType, ArrayType>(
-            |input| input.clone() + input,
-            dynamic_type,
-            CompilationOptions::new(mesh.clone()),
-        )
-        .unwrap()
-        .into_inner();
-        let compiled: CompiledFunction<Session, Type, Type> =
-            staged.lower(&session).unwrap().compile(&session).unwrap();
-        assert_eq!(session.cached_program_count(), 1);
-
-        for size in [4usize, 7] {
-            let input_type = replicated_vector_type(&mesh, size);
-            let values = (0..size).map(|value| value as f32).collect::<Vec<_>>();
-            let input = Array::from_host_buffer(
-                &session,
-                input_type,
-                mesh.clone(),
-                None,
-                values_to_bytes(values.as_slice()).as_slice(),
-            )
-            .unwrap();
-            for _ in 0..2 {
-                let output = compiled.executable().execute(&session, Value::Array(input.clone())).unwrap();
-                let Value::Array(output) = output else {
-                    panic!("array-only compiled function returned a first-class dimension");
-                };
-                output.block_until_ready().unwrap();
-                assert_eq!(output.shape().as_slice(), &[size]);
-                assert_eq!(
-                    read_first_shard::<f32>(&client, &output),
-                    values.iter().map(|value| value * 2.0).collect::<Vec<_>>()
-                );
-                // The input is padded on the host, which compiles nothing, so every launch reuses the loaded
-                // bounded executable alone.
-                assert_eq!(session.cached_program_count(), 1);
-            }
+        // Queries that differ in any component miss without allocating an owned key.
+        let sharded_inputs = [sharded_array, inputs[1].clone()];
+        let other_dimension_inputs =
+            [replicated_array, Value::Dimension(Dimension::new(DimensionValue::constant(3).unwrap(), session))];
+        for miss in [
+            EagerDispatchQuery::new(&other_operation, &regions, &inputs, Some(&mesh)),
+            EagerDispatchQuery::new(&operation, &[], &inputs, Some(&mesh)),
+            EagerDispatchQuery::new(&operation, &regions, &inputs[..1], Some(&mesh)),
+            EagerDispatchQuery::new(&operation, &regions, &sharded_inputs, Some(&mesh)),
+            EagerDispatchQuery::new(&operation, &regions, &other_dimension_inputs, Some(&mesh)),
+            EagerDispatchQuery::new(&operation, &regions, &inputs, None),
+        ] {
+            assert!(borrowed_key != &miss as &dyn EagerDispatchKeyView);
+            assert_eq!(miss.lookup(&cache), None);
         }
-
-        // The same plugin route also accepts an extent born from device data inside the program. The gateway's
-        // ordered bounds assertion and the reduction's dynamic masking both survive compilation, and the scalar input
-        // values select different logical extents without producing another retained specialization.
-        let scalar_i64 = replicated_scalar_type(&mesh, DataType::I64);
-        let scalar_f32 = replicated_scalar_type(&mesh, DataType::F32);
-        let extent = DimensionVariable::new("data_extent", DimensionBounds::new(1, Some(8)).unwrap());
-        let function: CompiledFunctionDispatcher<Session, (), Vec<Type>, Type, _> = session.jit_with_options(
-            move |(), inputs| trace_data_derived(extent.clone(), inputs),
-            CompilationOptions::new(mesh.clone()),
-        );
-        let call = |size: i64| {
-            let size = Array::from_host_buffer(
-                &session,
-                scalar_i64.clone(),
-                mesh.clone(),
-                None,
-                size.to_ne_bytes().as_slice(),
-            )
-            .unwrap();
-            let value = Array::from_host_buffer(
-                &session,
-                scalar_f32.clone(),
-                mesh.clone(),
-                None,
-                2.0f32.to_ne_bytes().as_slice(),
-            )
-            .unwrap();
-            function.execute((), vec![Value::Array(size), Value::Array(value)])
-        };
-        assert_eq!(read_first_shard::<f32>(&client, program_array(&call(4).unwrap())), vec![8.0]);
-        assert_eq!(read_first_shard::<f32>(&client, program_array(&call(7).unwrap())), vec![14.0]);
-        let invalid = call(8).unwrap();
-        let error = program_array(&invalid).block_until_ready().unwrap_err();
-        assert!(
-            error.to_string().contains(
-                "`dimension_from_scalar` failed: input dimension `data_extent` = 8 is outside its declared bounds \
-                 [1, 8)",
-            ),
-            "{error}",
-        );
-        assert_eq!(function.executable_specialization_count(), 1);
-        assert_eq!(function.statistics().dispatch_misses, 1);
-        assert_eq!(function.statistics().dispatch_hits, 2);
     }
 
     #[test]
     fn test_canonical_boundary_types() {
         let bounds = DimensionBounds::non_negative(Some(4)).unwrap();
+        let wider_bounds = DimensionBounds::non_negative(Some(8)).unwrap();
         let batch = DimensionVariable::new("batch", bounds);
         let renamed = DimensionVariable::new("renamed", bounds);
-        let shared = ArrayType::new(
-            DataType::F32,
-            Shape::new(vec![CoreDimension::Dynamic(batch.clone()), CoreDimension::Dynamic(batch)]),
-        );
-        let shared_renamed = ArrayType::new(
-            DataType::F32,
-            Shape::new(vec![CoreDimension::Dynamic(renamed.clone()), CoreDimension::Dynamic(renamed)]),
-        );
         let first = DimensionVariable::new("first", bounds);
         let second = DimensionVariable::new("second", bounds);
-        let independent = ArrayType::new(
-            DataType::F32,
-            Shape::new(vec![CoreDimension::Dynamic(first), CoreDimension::Dynamic(second)]),
-        );
+        let wider = DimensionVariable::new("batch", wider_bounds);
+        let vector = |variable: DimensionVariable| ArrayType::new(DataType::F32, Shape::new(vec![variable.into()]));
+        let matrix = |rows: DimensionVariable, columns: DimensionVariable| {
+            ArrayType::new(DataType::F32, Shape::new(vec![rows.into(), columns.into()]))
+        };
 
-        let canonical = |r#type: &ArrayType| canonical_boundary_types(std::slice::from_ref(r#type), &[]);
-        assert_eq!(canonical(&shared), canonical(&shared_renamed));
-        assert_ne!(canonical(&shared), canonical(&independent));
+        // Variable names are omitted, while variable sharing within inputs, across inputs and outputs, and bounds
+        // all remain part of the canonical boundary encoding.
+        assert_eq!(
+            canonical_boundary_types(&[matrix(batch.clone(), batch.clone())], &[vector(batch)]),
+            canonical_boundary_types(&[matrix(renamed.clone(), renamed.clone())], &[vector(renamed)]),
+        );
+        assert_ne!(
+            canonical_boundary_types(&[matrix(first.clone(), first.clone())], &[vector(first.clone())]),
+            canonical_boundary_types(&[matrix(first.clone(), second.clone())], &[vector(first.clone())]),
+        );
+        assert_ne!(
+            canonical_boundary_types(&[vector(first.clone())], &[vector(first.clone())]),
+            canonical_boundary_types(&[vector(first)], &[vector(second)]),
+        );
+        assert_ne!(
+            canonical_boundary_types(&[vector(DimensionVariable::new("batch", bounds))], &[]),
+            canonical_boundary_types(&[vector(wider)], &[]),
+        );
     }
 
     #[test]
-    fn test_normalize_dispatch_signature_reuses_power_of_two_specializations() {
-        fn trace(input: CompilationTracer<Session>) -> Result<CompilationTracer<Session>, Error> {
-            let context = input.context().clone();
-            Ok(context.bind(AddOperation::new(), Vec::new(), &[input.clone(), input])?.remove(0))
-        }
-
-        let client = cpu_client(1);
+    fn test_normalize_dispatch_signature() {
+        let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
-        let function: CompiledFunctionDispatcher<Session, (), Type, Type, _> = session.jit_with_options(
-            |(), input| trace(input),
-            CompilationOptions::new(mesh.clone())
-                .with_input_extent_bucketing(InputExtentBucketing::every_axis(ExtentBucketing::PowerOfTwo)),
+        let sharding = Sharding::replicated(mesh.logical_mesh().clone(), 2);
+
+        // Exact normalization applies sharding overrides, strips layouts only from inputs marked for automatic layout,
+        // and shares the resulting type slice with `DispatchKeyKind::Exact`.
+        let layout = Layout::Tiled(TiledLayout::new(vec![0, 1], Vec::new()));
+        let matrix_with_layout = ArrayType::new_static(DataType::F32, [2, 3]).with_layout(layout.clone());
+        let reference_with_layout = ReferenceType::new(matrix_with_layout.clone());
+        let dimension_type = DimensionType::new("n", DimensionBounds::new(1, Some(5)).unwrap());
+        let exact_options =
+            CompilationOptions::new(mesh.clone()).with_automatic_input_layouts(vec![true, false, true, true]);
+        let (exact_key, exact_types) = normalize_dispatch_signature(
+            vec![
+                (Type::Array(matrix_with_layout.clone()), ()),
+                (Type::Array(matrix_with_layout.clone()), ()),
+                (Type::Reference(reference_with_layout), ()),
+                (Type::Dimension(dimension_type.clone()), ()),
+            ],
+            &exact_options,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            exact_types.as_ref(),
+            &[
+                Type::Array(ArrayType::new_static(DataType::F32, [2, 3])),
+                Type::Array(matrix_with_layout),
+                Type::Reference(ReferenceType::new(ArrayType::new_static(DataType::F32, [2, 3]))),
+                Type::Dimension(dimension_type),
+            ],
         );
-        let call = |values: &[f32]| {
-            let input = f32_vector(&session, &mesh, values);
-            function.execute((), Value::Array(input)).unwrap()
+        let DispatchKeyKind::Exact(shared_types) = &exact_key.kind else {
+            panic!("exact normalization must produce an exact dispatch key");
+        };
+        assert!(Arc::ptr_eq(shared_types, &exact_types));
+
+        let sharded_options = CompilationOptions::new(mesh.clone()).with_input_shardings(vec![sharding.clone()]);
+        let (_, sharded_types) = normalize_dispatch_signature(
+            vec![(Type::Array(ArrayType::new_static(DataType::F32, [2, 3])), ())],
+            &sharded_options,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            sharded_types.as_ref(),
+            &[Type::Array(
+                ArrayType::new_static(DataType::F32, [2, 3]).with_sharding(sharding.without_auto_axes()).unwrap()
+            )],
+        );
+        assert_eq!(
+            normalize_dispatch_signature(Vec::<(Type, ())>::new(), &sharded_options, None),
+            Err(Error::Compilation(CompilationError::ShardingCountMismatch {
+                side: ProgramBoundarySide::Input,
+                expected: 0,
+                actual: 1,
+            })),
+        );
+
+        // Bucketed normalization groups extents in the same bucket under one key, stages generated variable names,
+        // and numbers dimension variables by first occurrence rather than by name.
+        let options = CompilationOptions::new(mesh)
+            .with_input_extent_bucketing(InputExtentBucketing::every_axis(ExtentBucketing::PowerOfTwo));
+        let bounds = DimensionBounds::new(0, Some(5)).unwrap();
+        let vector_type =
+            |dimension: CoreDimension| Type::from(ArrayType::new(DataType::F32, Shape::new(vec![dimension])));
+        let key = |input_types: Vec<Type>| {
+            let inputs = input_types.into_iter().map(|r#type| (r#type, ())).collect();
+            normalize_dispatch_signature(inputs, &options, options.input_extent_bucketing()).unwrap().0
         };
 
-        let three = call(&[1.0, 2.0, 3.0]);
-        assert_eq!(program_array(&three).shape(), StaticShape::new(vec![3]));
-        assert_eq!(read_first_shard::<f32>(client, program_array(&three)), vec![2.0, 4.0, 6.0]);
-        let four = call(&[1.0, 2.0, 3.0, 4.0]);
-        assert_eq!(program_array(&four).shape(), StaticShape::new(vec![4]));
-        assert_eq!(read_first_shard::<f32>(client, program_array(&four)), vec![2.0, 4.0, 6.0, 8.0]);
-        let five = call(&[1.0, 2.0, 3.0, 4.0, 5.0]);
-        assert_eq!(program_array(&five).shape(), StaticShape::new(vec![5]));
-        assert_eq!(read_first_shard::<f32>(client, program_array(&five)), vec![2.0, 4.0, 6.0, 8.0, 10.0]);
+        let (three_key, three_types) = normalize_dispatch_signature(
+            vec![(vector_type(CoreDimension::Static(3)), ())],
+            &options,
+            options.input_extent_bucketing(),
+        )
+        .unwrap();
+        assert_eq!(three_key, key(vec![vector_type(CoreDimension::Static(4))]));
+        assert_ne!(three_key, key(vec![vector_type(CoreDimension::Static(5))]));
+        let [Type::Array(three_type)] = three_types.as_ref() else {
+            panic!("bucketing must stage one array input type");
+        };
+        let [CoreDimension::Dynamic(variable)] = three_type.shape().dimensions() else {
+            panic!("bucketing must stage a rank-1 bounded dynamic axis");
+        };
+        assert_eq!(variable.name(), "input_0_axis_0");
+        assert_eq!(variable.bounds(), bounds);
 
-        let statistics = function.statistics();
-        assert_eq!(statistics.dispatch_hits, 1);
-        assert_eq!(statistics.dispatch_misses, 2);
-        assert_eq!(statistics.traces, 2);
-        assert_eq!(statistics.lowerings, 2);
-        assert_eq!(statistics.compilation_requests, 2);
-        assert_eq!(function.executable_specialization_count(), 2);
+        let first = DimensionVariable::new("first", bounds);
+        let second = DimensionVariable::new("second", bounds);
+        let renamed = DimensionVariable::new("renamed", bounds);
+        assert_eq!(
+            key(vec![vector_type(first.clone().into()), vector_type(first.clone().into())]),
+            key(vec![vector_type(renamed.clone().into()), vector_type(renamed.into())]),
+        );
+        assert_ne!(
+            key(vec![vector_type(first.clone().into()), vector_type(first.clone().into())]),
+            key(vec![vector_type(first.clone().into()), vector_type(second.into())]),
+        );
 
-        // The session caches the two specializations alone. The inputs that are below their bounds, which here are
-        // those with the shapes `[3]` and `[5]`, are padded on the host, which compiles nothing.
-        assert_eq!(session.cached_program_count(), 2);
+        // Everything that the carrier without a shape retains (e.g., element data type, layout, and memory) and the
+        // rank still discriminate bucketed keys.
+        let base = ArrayType::new(DataType::F32, Shape::new(vec![first.clone().into()]));
+        assert_ne!(
+            key(vec![base.clone().into()]),
+            key(vec![ArrayType::new(DataType::F64, Shape::new(vec![first.clone().into()])).into()]),
+        );
+        assert_ne!(
+            key(vec![base.clone().into()]),
+            key(vec![base.clone().with_layout(Layout::Tiled(TiledLayout::new(vec![0], Vec::new()))).into()]),
+        );
+        assert_ne!(
+            key(vec![base.into()]),
+            key(vec![
+                ArrayType::new(DataType::F32, Shape::new(vec![first.clone().into()]))
+                    .with_memory(Memory::Host { pinned: false })
+                    .into(),
+            ]),
+        );
+        assert_ne!(
+            key(vec![vector_type(first.clone().into())]),
+            key(vec![ArrayType::new(DataType::F32, Shape::new(vec![first.clone().into(), first.into()])).into()]),
+        );
     }
 
     #[test]
     fn test_normalize_dispatch_signature_buckets_selected_axes() {
-        let client = cpu_client(1);
+        let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
         let bucketing = InputExtentBucketing::new()
             .with_axes([(0, 0), (1, 0)], ExtentBucketing::Boundaries([4, 16].into()))
             .with_axes([(1, 1)], ExtentBucketing::MultipleOf(NonZeroUsize::new(8).unwrap()));
-        let options = CompilationOptions::new(mesh).with_input_extent_bucketing(bucketing);
+        let options = CompilationOptions::new(mesh.clone()).with_input_extent_bucketing(bucketing);
         let matrix_type = |rows: usize, columns: usize| {
             let dimensions = vec![CoreDimension::Static(rows), CoreDimension::Static(columns)];
             Type::from(ArrayType::new(DataType::F32, Shape::new(dimensions)))
         };
         let signature = |first: Type, second: Type| {
             normalize_dispatch_signature(vec![(first, ()), (second, ())], &options, options.input_extent_bucketing())
-                .unwrap()
         };
 
         // The two axes that are selected together share one variable with the bound of their bucket, the other
         // selected axis has a variable of its own, and the axis that is not selected keeps its extent.
-        let (key, input_types) = signature(matrix_type(3, 7), matrix_type(3, 5));
+        let (key, input_types) = signature(matrix_type(3, 7), matrix_type(3, 5)).unwrap();
         let [Type::Array(first_type), Type::Array(second_type)] = input_types.as_ref() else {
             panic!("bucketing must stage two array input types");
         };
@@ -2063,86 +2596,44 @@ mod tests {
 
         // Calls whose selected axes land in the same buckets share one key, while a call in another bucket and a call
         // that differs in the axis that is not selected have keys of their own.
-        assert_eq!(key, signature(matrix_type(4, 7), matrix_type(4, 8)).0);
-        assert_ne!(key, signature(matrix_type(5, 7), matrix_type(5, 5)).0);
-        assert_ne!(key, signature(matrix_type(3, 7), matrix_type(3, 9)).0);
-        assert_ne!(key, signature(matrix_type(3, 8), matrix_type(3, 5)).0);
-    }
+        assert_eq!(key, signature(matrix_type(4, 7), matrix_type(4, 8)).unwrap().0);
+        assert_ne!(key, signature(matrix_type(5, 7), matrix_type(5, 5)).unwrap().0);
+        assert_ne!(key, signature(matrix_type(3, 7), matrix_type(3, 9)).unwrap().0);
+        assert_ne!(key, signature(matrix_type(3, 8), matrix_type(3, 5)).unwrap().0);
 
-    #[test]
-    fn test_normalize_dispatch_signature_reuses_specializations_of_selected_axes() {
-        fn trace(
-            (x, y): (CompilationTracer<Session>, CompilationTracer<Session>),
-        ) -> Result<CompilationTracer<Session>, Error> {
-            let context = x.context().clone();
-            Ok(context.bind(AddOperation::new(), Vec::new(), &[x, y])?.remove(0))
-        }
-
-        let client = cpu_client(1);
-        let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
-        let bucketing =
-            InputExtentBucketing::new().with_axes([(0, 0), (1, 0)], ExtentBucketing::Boundaries([4, 16].into()));
-        let function: CompiledFunctionDispatcher<Session, (), (Type, Type), Type, _> = session.jit_with_options(
-            |(), inputs| trace(inputs),
-            CompilationOptions::new(mesh.clone()).with_input_extent_bucketing(bucketing),
-        );
-        let matrix = |rows: usize, value: f32| {
-            let r#type = ArrayType::new_static(DataType::F32, [rows, 2])
-                .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 2))
-                .unwrap();
-            let bytes = values_to_bytes(&vec![value; rows * 2]);
-            Value::Array(Array::from_host_buffer(&session, r#type, mesh.clone(), None, bytes.as_slice()).unwrap())
-        };
-
-        // The function adds its inputs, which requires their row counts to be equal, so their row axes are bucketed
-        // together. Calls with 3 and with 4 rows share the specialization of the first bucket.
-        let three = function.execute((), (matrix(3, 1.0), matrix(3, 10.0))).unwrap();
-        assert_eq!(program_array(&three).shape(), StaticShape::new(vec![3, 2]));
-        assert_eq!(read_first_shard::<f32>(client, program_array(&three)), vec![11.0; 6]);
-        let four = function.execute((), (matrix(4, 1.0), matrix(4, 10.0))).unwrap();
-        assert_eq!(program_array(&four).shape(), StaticShape::new(vec![4, 2]));
-        assert_eq!(read_first_shard::<f32>(client, program_array(&four)), vec![11.0; 8]);
-        let five = function.execute((), (matrix(5, 1.0), matrix(5, 10.0))).unwrap();
-        assert_eq!(program_array(&five).shape(), StaticShape::new(vec![5, 2]));
-        assert_eq!(read_first_shard::<f32>(client, program_array(&five)), vec![11.0; 10]);
-
-        let statistics = function.statistics();
-        assert_eq!(statistics.dispatch_hits, 1);
-        assert_eq!(statistics.dispatch_misses, 2);
-        assert_eq!(function.executable_specialization_count(), 2);
-
-        // The session caches the two specializations alone. The inputs that are below their bounds, which here are
-        // those with the shapes `[3, 2]` and `[5, 2]`, are padded on the host along the row axis, which compiles
-        // nothing.
-        assert_eq!(session.cached_program_count(), 2);
-
-        // Axes that are bucketed together must have the same extent, and an extent above every boundary has no bucket.
+        // Axes selected together must agree on their runtime extent, and extents without a finite bucket bound fail.
         assert_eq!(
-            function.execute((), (matrix(3, 1.0), matrix(2, 10.0))).err(),
-            Some(Error::from(ProgramError::InvalidArgument {
+            signature(matrix_type(3, 7), matrix_type(2, 5)),
+            Err(Error::from(ProgramError::InvalidArgument {
                 message: "input 1 axis 0 has extent 2, but it is bucketed together with input 0 axis 0, which has \
                           extent 3"
                     .to_string(),
             })),
         );
         assert_eq!(
-            function.execute((), (matrix(17, 1.0), matrix(17, 10.0))).err(),
-            Some(Error::from(ProgramError::InvalidArgument {
+            signature(matrix_type(17, 7), matrix_type(17, 5)),
+            Err(Error::from(ProgramError::InvalidArgument {
                 message: "cannot select a finite input-extent bucket for input 0 axis 0 with extent 17".to_string(),
+            })),
+        );
+        let max_boundary = CompilationOptions::new(mesh).with_input_extent_bucketing(InputExtentBucketing::every_axis(
+            ExtentBucketing::Boundaries([usize::MAX].into()),
+        ));
+        assert_eq!(
+            normalize_dispatch_signature(
+                vec![(Type::from(ArrayType::new_static(DataType::F32, [1])), ())],
+                &max_boundary,
+                max_boundary.input_extent_bucketing(),
+            ),
+            Err(Error::from(ProgramError::InvalidArgument {
+                message: "cannot select a finite input-extent bucket for input 0 axis 0 with extent 1".to_string(),
             })),
         );
     }
 
     #[test]
     fn test_normalize_dispatch_signature_rejects_unsupported_signatures() {
-        let single_device_client = cpu_client(1);
-        let single_device_mesh = domain_mesh(single_device_client, "x", 1);
-        let single_device_session = Session::builder()
-            .client(single_device_client)
-            .build()
-            .unwrap()
-            .with_device_mesh(single_device_mesh.clone());
+        let single_device_mesh = domain_mesh(execution_client(), "x", 1);
         let bucketing = InputExtentBucketing::every_axis(ExtentBucketing::PowerOfTwo);
         let bucketing = Some(&bucketing);
         let bucketed_options = CompilationOptions::new(single_device_mesh.clone())
@@ -2156,6 +2647,7 @@ mod tests {
                      `{dimension_type}`",
                 ),
         ));
+
         // Exact dispatch admits structural reference types for the stateful call surface that callers opt into,
         // while bucketed dispatch rejects them because holder state is not part of the array-only bucketing model.
         let reference_type = ReferenceType::new(ArrayType::scalar(DataType::F32));
@@ -2163,11 +2655,10 @@ mod tests {
         assert_eq!(
             normalize_dispatch_signature(
                 vec![(Type::Reference(reference_type.clone()), ())],
-                &CompilationOptions::new(single_device_mesh.clone()),
-                None
-            )
-            .unwrap(),
-            (DispatchKey::new(DispatchKeyKind::Exact(reference_input_types.clone())), reference_input_types,),
+                &CompilationOptions::new(single_device_mesh),
+                None,
+            ),
+            Ok((DispatchKey::new(DispatchKeyKind::Exact(reference_input_types.clone())), reference_input_types)),
         );
         assert!(matches!(
             normalize_dispatch_signature(
@@ -2178,19 +2669,8 @@ mod tests {
             Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi { reason }))
                 if reason == "external reference input 0 does not support input-extent bucketing",
         ));
-        assert!(matches!(
-            single_device_session.lower_program(
-                &external_reference_read_program(ArrayType::scalar(DataType::F32)),
-                1,
-                &CompilationOptions::new(single_device_mesh.clone())
-                    .with_input_extent_bucketing(InputExtentBucketing::every_axis(ExtentBucketing::PowerOfTwo)),
-            ),
-            Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi { reason }))
-                if reason == "external reference inputs do not support input-extent bucketing",
-        ));
 
-        let multi_device_client = cpu_client(2);
-        let multi_device_options = CompilationOptions::new(domain_mesh(multi_device_client, "x", 2))
+        let multi_device_options = CompilationOptions::new(domain_mesh(cpu_client(2), "x", 2))
             .with_input_extent_bucketing(InputExtentBucketing::every_axis(ExtentBucketing::PowerOfTwo));
         let vector_type = ArrayType::new(DataType::F32, Shape::new(vec![CoreDimension::Static(3)]));
         assert!(matches!(
@@ -2202,11 +2682,7 @@ mod tests {
 
         // Multi-device bucketing is rejected before inspecting individual input kinds.
         assert!(matches!(
-            normalize_dispatch_signature(
-                vec![(Type::Reference(reference_type.clone()), ())],
-                &multi_device_options,
-                bucketing,
-            ),
+            normalize_dispatch_signature(vec![(Type::Reference(reference_type), ())], &multi_device_options, bucketing),
             Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
                 if reason == "input-extent bucketing is unsupported on multi-device meshes because bucketed dynamic \
                               signatures require disabling the Shardy partitioner",
@@ -2215,8 +2691,7 @@ mod tests {
 
     #[test]
     fn test_normalize_dispatch_signature_rejects_invalid_axis_selections() {
-        let client = cpu_client(1);
-        let mesh = domain_mesh(client, "x", 1);
+        let mesh = domain_mesh(execution_client(), "x", 1);
         let vector_type =
             |dimension: CoreDimension| Type::from(ArrayType::new(DataType::F32, Shape::new(vec![dimension])));
 
@@ -2295,73 +2770,5 @@ mod tests {
         )
         .unwrap();
         assert_eq!(input_types.as_ref(), &[vector_type(variable.into())]);
-    }
-
-    #[test]
-    fn test_normalize_dispatch_signature_numbers_variables_by_first_occurrence() {
-        let client = cpu_client(1);
-        let mesh = domain_mesh(client, "x", 1);
-        let options = CompilationOptions::new(mesh)
-            .with_input_extent_bucketing(InputExtentBucketing::every_axis(ExtentBucketing::PowerOfTwo));
-        let bounds = DimensionBounds::new(0, Some(5)).unwrap();
-        let vector_type =
-            |dimension: CoreDimension| Type::from(ArrayType::new(DataType::F32, Shape::new(vec![dimension])));
-        let key = |input_types: Vec<Type>| {
-            let inputs = input_types.into_iter().map(|r#type| (r#type, ())).collect();
-            normalize_dispatch_signature(inputs, &options, options.input_extent_bucketing()).unwrap().0
-        };
-
-        // Two runtime signatures landing in the same power-of-two bucket share one key, and the effective staged
-        // types carry the generated variable name of each axis, which the key itself excludes.
-        let (three_key, three_types) = normalize_dispatch_signature(
-            vec![(vector_type(CoreDimension::Static(3)), ())],
-            &options,
-            options.input_extent_bucketing(),
-        )
-        .unwrap();
-        assert_eq!(three_key, key(vec![vector_type(CoreDimension::Static(4))]));
-        assert_ne!(three_key, key(vec![vector_type(CoreDimension::Static(5))]));
-        let [Type::Array(three_type)] = three_types.as_ref() else {
-            panic!("bucketing must stage exactly one array input type");
-        };
-        let [CoreDimension::Dynamic(variable)] = three_type.shape().dimensions() else {
-            panic!("bucketing must stage a rank-one bounded dynamic axis");
-        };
-        assert_eq!(variable.name(), "input_0_axis_0");
-        assert_eq!(variable.bounds(), bounds);
-
-        // Signatures requested for staging preserve the caller's types without executable dispatch bucketing.
-        let (_, staged_types, _) = Session::dispatch_signature(
-            DispatchInputs::Call(vec![(vector_type(CoreDimension::Static(3)), None)]),
-            &options,
-        )
-        .unwrap();
-        assert_eq!(staged_types.as_ref(), &[vector_type(CoreDimension::Static(3))]);
-
-        // Dimension variables are keyed by their bounds and by the pattern in which inputs share them, numbered by
-        // first occurrence, not by their names, so renaming a variable preserves the key while resharing it across
-        // inputs does not.
-        let first = DimensionVariable::new("first", bounds);
-        let second = DimensionVariable::new("second", bounds);
-        let renamed = DimensionVariable::new("renamed", bounds);
-        assert_eq!(
-            key(vec![vector_type(first.clone().into()), vector_type(first.clone().into())]),
-            key(vec![vector_type(renamed.clone().into()), vector_type(renamed.into())]),
-        );
-        assert_ne!(
-            key(vec![vector_type(first.clone().into()), vector_type(first.clone().into())]),
-            key(vec![vector_type(first.clone().into()), vector_type(second.into())]),
-        );
-
-        // Everything that the carrier without a shape retains still discriminates, which is the element data type and
-        // here also the rank.
-        assert_ne!(
-            key(vec![vector_type(first.clone().into())]),
-            key(vec![ArrayType::new(DataType::F64, Shape::new(vec![first.clone().into()])).into()]),
-        );
-        assert_ne!(
-            key(vec![vector_type(first.clone().into())]),
-            key(vec![ArrayType::new(DataType::F32, Shape::new(vec![first.clone().into(), first.into()])).into()]),
-        );
     }
 }
