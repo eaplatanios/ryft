@@ -18,7 +18,7 @@ use ryft_pjrt::Execution;
 
 use crate::compilation::domains::with_input_shardings;
 use crate::compilation::options::CompilationOptions;
-use crate::compilation::profiling::{AdaptiveProfileGuidedFunction, AdaptiveProfileGuidedOptions};
+use crate::compilation::profiling::{ProfileGuidedFunction, ProfileGuidedOptions};
 use crate::compilation::programs::CompiledProgram;
 use crate::compilation::{CompilationError, ProgramBoundarySide};
 use crate::execution::{validate_input_type, validate_runtime_outputs};
@@ -880,51 +880,20 @@ impl Session {
 
         Ok(ExecutableFunction { function: executable.function.with_compiled_program(program) })
     }
-
-    // TODO(eaplatanios): Should this function be moved to `profiling.rs` and potentially renamed?
-    /// Wraps a compiled function in an adaptive profile-guided dispatcher.
-    ///
-    /// The returned handle retains only runtime state. It samples a bounded number of baseline executions, recompiles
-    /// the already lowered StableHLO through this session's ordinary compilation cache with the aggregated XLA profile,
-    /// and then atomically directs subsequent calls to the compatible optimized executable.
-    #[inline]
-    pub fn adaptive_profile_guided_recompilation<Input, Output>(
-        &self,
-        function: &CompiledFunction<Input, Output>,
-        options: AdaptiveProfileGuidedOptions,
-    ) -> Result<AdaptiveProfileGuidedFunction<Input, Output>, Error>
-    where
-        Input: Parameterized<ArrayType>,
-        Input::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-        Output: Parameterized<ArrayType>,
-        Output::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-    {
-        AdaptiveProfileGuidedFunction::new(
-            self.clone(),
-            function.executable(),
-            function.function.lowered().lowered_program().clone(),
-            function.function.lowered().options().clone(),
-            options,
-        )
-    }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Compiled XLA function for one explicit abstract signature. Returned by [`compile`], [`Self::compile`], and
-/// [`Session::compile_staged_function`].
-///
-/// Holds the cached [`CompiledProgram`], which a PJRT executable backs, together with the [`StagedFunction`] it was
-/// compiled from, whose input and output type metadata marshals a [`Parameterized`] tree of [`Array`]s into the
-/// executable and reassembles the outputs into the expected output structure. [`Self::executable`] extracts the
-/// [`ExecutableFunction`] that retains only runtime state and executes this signature directly.
+/// [`Session::compile_staged_function`]. This function holds the cached [`CompiledProgram`], which a PJRT executable
+/// backs, together with the [`StagedFunction`] it was compiled from, whose input and output type metadata marshals a
+/// [`Parameterized`] tree of [`Array`]s into the executable and reassembles the outputs into the expected output
+/// structure. [`Self::executable`] extracts the [`ExecutableFunction`] that retains only runtime state and executes
+/// this signature directly.
 ///
 /// The retained staged function also keeps the source [`Program`](ryft_core::Program) that was compiled, which makes
-/// this handle transformable. [`Self::call`] calls the function in any context as a `call` boundary that carries
-/// this source (refer to the [module documentation](crate::compilation)), so it composes with enclosing
-/// transforms and compilations. [`Self::batch`], [`Self::gradient`], and [`Self::jvp`] compile transformed functions
-/// around such a call, and [`Self::source_program`] exposes the source for program transforms and diagnostics (e.g.,
-/// printed IR, instruction counts, and graph rendering).
+/// this handle transformable. [`Self::call`] calls the function in any context as a `call` boundary that carries this
+/// source, so it composes with enclosing transforms and compilations. [`Self::batch`], [`Self::gradient`], and
+/// [`Self::jvp`] compile transformed functions around such a call, and [`Self::source_program`] exposes the source
+/// for program transforms and diagnostics (e.g., printed IR, instruction counts, and graph rendering).
 pub struct CompiledFunction<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>>
 where
     Input::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
@@ -934,20 +903,12 @@ where
     /// captured runtime buffers, output structure, and compilation options through its lowered metadata.
     function: CoreCompiledFunction<Session, ProgramParameters<Input>, ProgramParameters<Output>>,
 
-    /// Derived transformed functions retained by [`Self::gradient`] and [`Self::jvp`]. Shared across clones so a
-    /// wrapper's clones reuse one retained derivative per transform.
+    /// Derived transformed functions retained by [`Self::gradient`] and [`Self::jvp`]. Shared across clones
+    /// so a wrapper's clones reuse one retained derivative per transform.
     derived: Arc<DerivedFunctions<Input, Output>>,
 }
 
-impl<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>> Clone for CompiledFunction<Input, Output>
-where
-    Input::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-    Output::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-{
-    fn clone(&self) -> Self {
-        Self { function: self.function.clone(), derived: Arc::clone(&self.derived) }
-    }
-}
+// TODO(eaplatanios): Review from here onwards.
 
 impl<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>> CompiledFunction<Input, Output>
 where
@@ -1102,6 +1063,31 @@ where
     #[inline]
     pub fn into_executable(self) -> ExecutableFunction<Input, Output> {
         ExecutableFunction { function: self.function.into_executable() }
+    }
+
+    /// Returns a [`ProfileGuidedFunction`] that executes this function through `session`, profiles a bounded number of
+    /// its executions as `options` specify, and then recompiles its lowering once with the aggregated profile, after
+    /// which it executes the optimized executable. Like the handle of [`Self::executable`], the returned handle retains
+    /// only runtime state.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the client of `session` does not own the executable of this function, when this function
+    /// was compiled with a feedback-directed profile, when the platform of `session` is neither CUDA nor ROCm, when the
+    /// client has no profiler extension, or when the persistent key of the profile cannot be computed.
+    #[inline]
+    pub fn profile_guided(
+        &self,
+        session: &Session,
+        options: ProfileGuidedOptions,
+    ) -> Result<ProfileGuidedFunction<Input, Output>, Error> {
+        session.validate_program_owner(self.function.program())?;
+        ProfileGuidedFunction::new(
+            session.clone(),
+            self.executable(),
+            self.function.lowered().lowered_program().clone(),
+            options,
+        )
     }
 
     /// Returns the [`CompilationOptions`] with which functions derived from this one (e.g., its gradient) are compiled.
@@ -1593,6 +1579,16 @@ where
     }
 }
 
+impl<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>> Clone for CompiledFunction<Input, Output>
+where
+    Input::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Output::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+{
+    fn clone(&self) -> Self {
+        Self { function: self.function.clone(), derived: Arc::clone(&self.derived) }
+    }
+}
+
 /// Traces `function` against `input_types` and returns the abstract output type tree, without lowering or compiling.
 /// Mirrors `jax.eval_shape`.
 #[track_caller]
@@ -1997,8 +1993,8 @@ mod tests {
     use ryft_pjrt::protos::{OptionOverride, OptionValue};
     use ryft_pjrt::{BufferSpecification, BufferType};
 
-    use crate::compilation::options::CompilationOptions;
-    use crate::compilation::profiling::AdaptiveProfileGuidedOptions;
+    use crate::compilation::options::{CompilationOptions, FeedbackDirectedProfile};
+    use crate::compilation::profiling::ProfileGuidedOptions;
     use crate::compilation::tests::OutputAssignmentFixture;
     use crate::compilation::{CompilationError, ProgramBoundarySide};
     use crate::lowering::programs::{
@@ -3756,19 +3752,38 @@ mod tests {
     }
 
     #[test]
-    fn test_session_adaptive_profile_guided_recompilation_rejects_cpu() {
+    fn test_compiled_function_profile_guided() {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
+        let other_session = Session::builder().client(other_cpu_client(1)).build().unwrap();
         let input_type = replicated_vector_type(&mesh, 1);
         let compiled: CompiledFunction<ArrayType, ArrayType> =
-            compile(|input| input.sin().unwrap(), input_type, &session, CompilationOptions::new(mesh)).unwrap();
+            compile(|input| input.sin().unwrap(), input_type.clone(), &session, CompilationOptions::new(mesh.clone()))
+                .unwrap();
 
+        // The session must own the executable of the baseline.
         assert!(matches!(
-            session.adaptive_profile_guided_recompilation(&compiled, AdaptiveProfileGuidedOptions::default()),
+            compiled.profile_guided(&other_session, ProfileGuidedOptions::default()),
+            Err(Error::Execution(ExecutionError::ClientMismatch)),
+        ));
+
+        // Only CUDA and ROCm profiles can guide recompilation.
+        assert!(matches!(
+            compiled.profile_guided(&session, ProfileGuidedOptions::default()),
             Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
-                if reason == "adaptive profile-guided recompilation requires a CUDA or ROCm PJRT platform, \
-                              but found `cpu`",
+                if reason == "profile-guided recompilation requires a CUDA or ROCm PJRT platform, but found `cpu`",
+        ));
+
+        // A baseline that was already compiled with a profile cannot be recompiled with another one.
+        let options =
+            CompilationOptions::new(mesh).with_feedback_directed_profile(FeedbackDirectedProfile::new(vec![1, 2, 3]));
+        let profiled: CompiledFunction<ArrayType, ArrayType> =
+            compile(|input| input.sin().unwrap(), input_type, &session, options).unwrap();
+        assert!(matches!(
+            profiled.profile_guided(&session, ProfileGuidedOptions::default()),
+            Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
+                if reason == "profile-guided recompilation requires an unprofiled baseline",
         ));
     }
 
