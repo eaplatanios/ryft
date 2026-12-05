@@ -1156,6 +1156,112 @@ where
     }
 }
 
+impl<Input: Clone + Parameterized<ArrayType, To<ArrayType> = Input>, Output: Parameterized<ArrayType>>
+    CompiledFunction<Input, Output>
+where
+    Input::Family: ParameterizedFamily<ArrayType, To = Input>
+        + ParameterizedFamily<Type>
+        + ParameterizedFamily<Constant>
+        + ParameterizedFamily<CompilationTracer<Session>>,
+    Input::ParameterStructure: Debug + Hash + PartialEq,
+    Output::Family: ParameterizedFamily<ArrayType>
+        + ParameterizedFamily<Type>
+        + ParameterizedFamily<Constant>
+        + ParameterizedFamily<CompilationTracer<Session>>,
+{
+    /// Returns a new compiled function that computes the forward mode Jacobian-Vector Product (JVP) of `self`. This
+    /// function mirrors JAX's `jax.jvp(f, primals, tangents)` packaged into one compiled function. The returned
+    /// function takes `(primals, tangents)` and returns `(primal_outputs, tangent_outputs)`.
+    ///
+    /// This function is a thin adapter over the [`ryft_core`] differentiation builder. It stages a compilation that
+    /// applies [`jvp`](ForwardModeDifferentiate::jvp) to a call of this function and compiles the result through the
+    /// ordinary lifecycle. The ordinary JVP rule of the `call` operation therefore builds the tangent call boundary
+    /// over the array IR program, and array tracers are projected only at the boundary of the returned function. The
+    /// captures of `self` enter the new trace through [`ImportingContext`] and become captures of the derived function.
+    ///
+    /// Every call derives, stages, and lowers the JVP again, so keep the returned function to reuse it. Repeated calls
+    /// share the transformed programs that the source program caches and the backend compilation that the shared
+    /// [`CompilationCache`](ryft_core::CompilationCache) deduplicates.
+    #[track_caller]
+    pub fn jvp(&self, session: &Session) -> Result<CompiledFunction<(Input, Input), (Output, Output)>, Error>
+    where
+        Input::Family: ParameterizedFamily<ArrayCompilationTracer, To = Input::To<ArrayCompilationTracer>>,
+        Input::To<ArrayCompilationTracer>: Parameterized<
+                ArrayCompilationTracer,
+                Family = Input::Family,
+                ParameterStructure = Input::ParameterStructure,
+            >,
+        Output::Family: ParameterizedFamily<ArrayCompilationTracer, To = Output::To<ArrayCompilationTracer>>,
+        Output::To<ArrayCompilationTracer>: Parameterized<
+                ArrayCompilationTracer,
+                Family = Output::Family,
+                ParameterStructure = Output::ParameterStructure,
+                To<ArrayType> = Output,
+                To<Constant> = Output::To<Constant>,
+            >,
+        ProgramParameterValues<Output, CompilationTracer<Session>>: Parameterized<
+                CompilationTracer<Session>,
+                To<Type> = ProgramParameters<Output>,
+                To<Constant> = ProgramConstants<Output>,
+            >,
+    {
+        // Forward mode differentiation packaged as a function. This function mirrors JAX's  `jax.jvp(jax.jit(f))`. The
+        // derived trace calls the retained staged program, which binds a `call` boundary that carries the sharding
+        // overrides of the function. Forward mode differentiation rewrites the boundary through the ordinary JVP rule
+        // for `call`.
+        let staged = self.function.staged();
+        let input_signature = self.input_signature()?;
+        let tangent_signature = input_signature.clone().try_map_parameters(|r#type| r#type.tangent())?;
+        CompiledFunction::compile(
+            move |_, _, (primals, tangents)| {
+                let output_structure = staged.output_structure().clone();
+                let primals = primals.into_parameters().map(ProjectedValue::into_value).collect::<Vec<_>>();
+                let tangents = tangents.into_parameters().map(ProjectedValue::into_value).collect::<Vec<_>>();
+                let context = primals
+                    .first()
+                    .ok_or(ProgramError::InvalidInputCount { expected: 1, actual: 0 })?
+                    .context()
+                    .clone();
+                let (primal_outputs, tangent_outputs) = context.jvp(
+                    move |inputs, ()| {
+                        // The call imports the captures of this function into the trace, where they become captures of
+                        // the derived function.
+                        let context = inputs
+                            .first()
+                            .ok_or(ProgramError::InvalidInputCount { expected: 1, actual: 0 })?
+                            .context()
+                            .clone();
+                        staged.staged_program().call_in_context(&context, inputs)
+                    },
+                    primals,
+                    tangents,
+                    (),
+                )?;
+                let primal_outputs = primal_outputs
+                    .into_iter()
+                    .map(|value| ValueProjection::<ArrayType>::into_projected(value).map_err(ProgramError::from))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let tangent_outputs = tangent_outputs
+                    .into_iter()
+                    .map(|value| ValueProjection::<ArrayType>::into_projected(value).map_err(ProgramError::from))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let primal_tree = Output::To::<_>::from_parameters(output_structure.clone(), primal_outputs)
+                    .map_err(ProgramError::from)?;
+                let tangent_tree =
+                    Output::To::<_>::from_parameters(output_structure, tangent_outputs).map_err(ProgramError::from)?;
+                Ok((primal_tree, tangent_tree))
+            },
+            Vec::new(),
+            (input_signature, tangent_signature),
+            session,
+            {
+                let (input_shardings, output_shardings) = self.repeated_boundary_shardings(2);
+                self.derived_options(input_shardings, output_shardings)
+            },
+        )
+    }
+}
+
 impl<Input: Parameterized<ArrayType, To<ArrayType> = Input>> CompiledFunction<Input, ArrayType>
 where
     Input::Family: ParameterizedFamily<ArrayType, To = Input>
@@ -1252,113 +1358,6 @@ where
 }
 
 // TODO(eaplatanios): Review from here onwards.
-
-// Forward mode differentiation packaged as a function. Mirrors `jax.jvp(jax.jit(f))`. The derived trace calls the
-// retained staged program, which binds a `call` boundary that carries the sharding overrides of the function (refer
-// to `Session::call_operation`). Forward mode differentiation rewrites the boundary through the ordinary JVP rule
-// for `call`.
-impl<Input: Clone + Parameterized<ArrayType, To<ArrayType> = Input>, Output: Parameterized<ArrayType>>
-    CompiledFunction<Input, Output>
-where
-    Input::Family: ParameterizedFamily<ArrayType, To = Input>
-        + ParameterizedFamily<Type>
-        + ParameterizedFamily<Constant>
-        + ParameterizedFamily<CompilationTracer<Session>>,
-    Input::ParameterStructure: Debug + Hash + PartialEq,
-    Output::Family: ParameterizedFamily<ArrayType>
-        + ParameterizedFamily<Type>
-        + ParameterizedFamily<Constant>
-        + ParameterizedFamily<CompilationTracer<Session>>,
-{
-    /// Returns a new compiled function that computes the forward mode Jacobian-Vector Product (JVP) of `self`. Mirrors
-    /// `jax.jvp(f, primals, tangents)` packaged into one compiled function. The returned function takes
-    /// `(primals, tangents)` and returns `(primal_outputs, tangent_outputs)`.
-    ///
-    /// This function is a thin adapter over the [`ryft_core`] differentiation builder. It stages a compilation that
-    /// applies [`jvp`](ryft_core::ForwardModeDifferentiate::jvp) to a call of this function and compiles the result
-    /// through the ordinary lifecycle. The ordinary JVP rule of the `call` operation therefore builds the tangent
-    /// call boundary over the array IR program, and array tracers are projected only at the boundary of the returned
-    /// function. The captures of `self` enter the new trace through [`ImportingContext`] and become captures of the
-    /// derived function.
-    ///
-    /// Every call derives, stages, and lowers the JVP again, so keep the returned function to reuse it. Repeated calls
-    /// share the transformed programs that the source program caches and the backend compilation that the shared
-    /// [`CompilationCache`](ryft_core::compilation::CompilationCache) deduplicates.
-    #[track_caller]
-    pub fn jvp(&self, session: &Session) -> Result<CompiledFunction<(Input, Input), (Output, Output)>, Error>
-    where
-        Input::Family: ParameterizedFamily<ArrayCompilationTracer, To = Input::To<ArrayCompilationTracer>>,
-        Input::To<ArrayCompilationTracer>: Parameterized<
-                ArrayCompilationTracer,
-                Family = Input::Family,
-                ParameterStructure = Input::ParameterStructure,
-            >,
-        Output::Family: ParameterizedFamily<ArrayCompilationTracer, To = Output::To<ArrayCompilationTracer>>,
-        Output::To<ArrayCompilationTracer>: Parameterized<
-                ArrayCompilationTracer,
-                Family = Output::Family,
-                ParameterStructure = Output::ParameterStructure,
-                To<ArrayType> = Output,
-                To<Constant> = Output::To<Constant>,
-            >,
-        ProgramParameterValues<Output, CompilationTracer<Session>>: Parameterized<
-                CompilationTracer<Session>,
-                To<Type> = ProgramParameters<Output>,
-                To<Constant> = ProgramConstants<Output>,
-            >,
-    {
-        let staged = self.function.staged();
-        let input_signature = self.input_signature()?;
-        let tangent_signature = input_signature.clone().try_map_parameters(|r#type| r#type.tangent())?;
-        CompiledFunction::compile(
-            move |_, _, (primals, tangents)| {
-                let output_structure = staged.output_structure().clone();
-                let primals = primals.into_parameters().map(ProjectedValue::into_value).collect::<Vec<_>>();
-                let tangents = tangents.into_parameters().map(ProjectedValue::into_value).collect::<Vec<_>>();
-                let context = primals
-                    .first()
-                    .ok_or(ProgramError::InvalidInputCount { expected: 1, actual: 0 })?
-                    .context()
-                    .clone();
-                let (primal_outputs, tangent_outputs) = context.jvp(
-                    move |inputs, ()| {
-                        // The call imports the captures of this function into the trace, where they become captures of
-                        // the derived function.
-                        let context = inputs
-                            .first()
-                            .ok_or(ProgramError::InvalidInputCount { expected: 1, actual: 0 })?
-                            .context()
-                            .clone();
-                        staged.staged_program().call_in_context(&context, inputs)
-                    },
-                    primals,
-                    tangents,
-                    (),
-                )?;
-                let primal_outputs = primal_outputs
-                    .into_iter()
-                    .map(|value| ValueProjection::<ArrayType>::into_projected(value).map_err(ProgramError::from))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let tangent_outputs = tangent_outputs
-                    .into_iter()
-                    .map(|value| ValueProjection::<ArrayType>::into_projected(value).map_err(ProgramError::from))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let primal_tree = Output::To::<_>::from_parameters(output_structure.clone(), primal_outputs)
-                    .map_err(ProgramError::from)?;
-                let tangent_tree =
-                    Output::To::<_>::from_parameters(output_structure, tangent_outputs).map_err(ProgramError::from)?;
-                Ok((primal_tree, tangent_tree))
-            },
-            Vec::new(),
-            (input_signature, tangent_signature),
-            session,
-            {
-                let (input_shardings, output_shardings) = self.repeated_boundary_shardings(2);
-                self.derived_options(input_shardings, output_shardings)
-            },
-        )
-    }
-}
 
 // Batching packaged as a function. Mirrors `jax.jit(jax.vmap(f))` for a static batch extent. The derived trace calls
 // the retained staged function through `call_in_context` under `batch`, which rewrites the resulting `call`
@@ -3716,7 +3715,7 @@ mod tests {
         assert!(matches!(
             compiled.profile_guided(&session, ProfileGuidedOptimizationOptions::default()),
             Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
-                if reason == "profile-guided recompilation requires a CUDA or ROCm PJRT platform, but found `cpu`",
+                if reason == "profile-guided optimization requires a CUDA or ROCm PJRT platform, but found `cpu`",
         ));
 
         // A baseline that was already compiled with a profile cannot be recompiled with another one.
@@ -3727,7 +3726,7 @@ mod tests {
         assert!(matches!(
             profiled.profile_guided(&session, ProfileGuidedOptimizationOptions::default()),
             Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
-                if reason == "profile-guided recompilation requires an unprofiled baseline",
+                if reason == "profile-guided optimization requires an unprofiled baseline",
         ));
     }
 

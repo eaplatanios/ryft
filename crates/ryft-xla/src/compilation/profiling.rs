@@ -340,7 +340,7 @@ where
 
         if profiled {
             return Err(Error::Compilation(CompilationError::InvalidOptions {
-                reason: "profile-guided recompilation requires an unprofiled baseline".to_string(),
+                reason: "profile-guided optimization requires an unprofiled baseline".to_string(),
             }));
         }
 
@@ -1046,7 +1046,7 @@ fn validate_profile_guided_platform(platform_name: &str) -> Result<(), Error> {
     } else {
         Err(Error::Compilation(CompilationError::InvalidOptions {
             reason: format!(
-                "profile-guided recompilation requires a CUDA or ROCm PJRT platform, but found `{platform_name}`",
+                "profile-guided optimization requires a CUDA or ROCm PJRT platform, but found `{platform_name}`",
             ),
         }))
     }
@@ -1662,7 +1662,7 @@ mod tests {
         assert!(matches!(
             validate_profile_guided_platform("cpu"),
             Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
-                if reason == "profile-guided recompilation requires a CUDA or ROCm PJRT platform, but found `cpu`",
+                if reason == "profile-guided optimization requires a CUDA or ROCm PJRT platform, but found `cpu`",
         ));
     }
 
