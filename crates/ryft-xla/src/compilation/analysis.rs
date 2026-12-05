@@ -439,7 +439,7 @@ mod tests {
 
     use crate::compilation::options::CompilationOptions;
     use crate::sessions::tests::domain_mesh;
-    use crate::tests::execution_client;
+    use crate::tests::{cpu_client, execution_client};
     use crate::{Error, Session, Type};
 
     use super::*;
@@ -477,10 +477,9 @@ mod tests {
         );
     }
 
-    // TODO(eaplatanios): What is this?
     #[test]
-    fn test_zz_probe() {
-        let client = execution_client();
+    fn test_session_analyze() {
+        let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
         let staged = StagedFunction::<Session, Type, Type>::stage(
@@ -491,12 +490,19 @@ mod tests {
         )
         .unwrap();
         let compiled = staged.lower(&session).unwrap().compile(&session).unwrap();
-        println!("{:#?}", compiled.program().analyze());
-        println!("{:#?}", compiled.program().analyze());
+        let program = compiled.compiled_program();
+
+        // The first analysis queries the backend and retains its result on the compiled program, and later analyses
+        // return that retained result.
+        assert_eq!(program.compilation_analysis().get(), None);
+        let analysis = session.analyze(compiled.executable());
+        assert_eq!(analysis, program.analyze());
+        assert_eq!(program.compilation_analysis().get(), Some(&analysis));
+        assert_eq!(session.analyze(compiled.executable()), analysis);
     }
 
     #[test]
-    fn test_session_analyze_preserves_cached_errors() {
+    fn test_session_analyze_cached_errors() {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
@@ -527,13 +533,73 @@ mod tests {
     }
 
     #[test]
+    fn test_compiled_program_analyze() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
+        let staged = StagedFunction::<Session, Type, Type>::stage(
+            |_, _, input| Ok(input.clone() + input),
+            Vec::new(),
+            ArrayType::new_static(DataType::F32, vec![4]).into(),
+            CompilationOptions::new(mesh),
+        )
+        .unwrap();
+        let compiled = staged.lower(&session).unwrap().compile(&session).unwrap();
+        let program = compiled.compiled_program();
+        let analysis = program.analyze().unwrap();
+
+        // The CPU plugin implements no cost analysis, so every cost property is absent.
+        assert_eq!(analysis.floating_point_operations(), None);
+        assert_eq!(analysis.transcendental_operations(), None);
+        assert_eq!(analysis.bytes_accessed(), None);
+        assert_eq!(analysis.properties(), &BTreeMap::new());
+
+        // The memory statistics count one `f32` vector with four elements as the input and another one as the output.
+        let memory = analysis.memory().unwrap();
+        assert_eq!(memory.device_generated_code_size_in_bytes(), 0);
+        assert_eq!(memory.device_input_size_in_bytes(), 16);
+        assert_eq!(memory.device_output_size_in_bytes(), 16);
+        assert_eq!(memory.device_alias_size_in_bytes(), 0);
+        assert_eq!(memory.device_temporary_size_in_bytes(), 0);
+        assert_eq!(memory.device_peak_memory_in_bytes(), 32);
+        assert_eq!(memory.device_total_memory_in_bytes(), 0);
+        assert_eq!(memory.device_total_allocation_bytes(), 32);
+        assert_eq!(memory.device_indefinite_allocations(), 32);
+        assert_eq!(memory.device_peak_unpadded_heap_bytes(), 32);
+        assert_eq!(memory.host_generated_code_size_in_bytes(), 0);
+        assert_eq!(memory.host_input_size_in_bytes(), 0);
+        assert_eq!(memory.host_output_size_in_bytes(), 0);
+        assert_eq!(memory.host_alias_size_in_bytes(), 0);
+        assert_eq!(memory.host_temporary_size_in_bytes(), 0);
+
+        // The fingerprint is a hash that the plugin chooses, so only its presence is stable.
+        assert_eq!(analysis.generated_code_size_in_bytes(), Some(0));
+        assert_eq!(analysis.replica_count(), Some(1));
+        assert_eq!(analysis.partition_count(), Some(1));
+        assert!(analysis.executable_fingerprint().is_some());
+        assert_eq!(analysis.compilation_duration(), program.compilation_duration());
+
+        // The query does not update the analysis cache of the program.
+        assert_eq!(program.compilation_analysis().get(), None);
+    }
+
+    #[test]
     fn test_numeric_analysis_property() {
         let properties = BTreeMap::from([
             ("flops".to_string(), AnalysisValue::Integer(12)),
+            ("floating_point_operations".to_string(), AnalysisValue::Integer(7)),
+            ("transcendentals".to_string(), AnalysisValue::Float(2.5)),
             ("bytes_accessed".to_string(), AnalysisValue::Boolean(true)),
         ]);
-        assert_eq!(numeric_analysis_property(&properties, &["flops"]).unwrap(), Some(12.0));
-        assert_eq!(numeric_analysis_property(&properties, &["missing"]).unwrap(), None);
+        assert_eq!(numeric_analysis_property(&properties, &["flops"]), Ok(Some(12.0)));
+        assert_eq!(numeric_analysis_property(&properties, &["transcendentals"]), Ok(Some(2.5)));
+        assert_eq!(numeric_analysis_property(&properties, &["missing"]), Ok(None));
+
+        // The first name that is present wins, and absent names are skipped.
+        assert_eq!(numeric_analysis_property(&properties, &["flops", "floating_point_operations"]), Ok(Some(12.0)));
+        assert_eq!(numeric_analysis_property(&properties, &["missing", "floating_point_operations"]), Ok(Some(7.0)));
+
+        // A property that is present under a requested name must be numeric.
         assert!(matches!(
             numeric_analysis_property(&properties, &["bytes_accessed"]),
             Err(Error::Compilation(CompilationError::InvalidAnalysis { reason }))
@@ -543,9 +609,9 @@ mod tests {
 
     #[test]
     fn test_optional_pjrt_analysis() {
-        assert_eq!(optional_pjrt_analysis(Ok(3usize)).unwrap(), Some(3));
-        assert_eq!(optional_pjrt_analysis::<usize>(Err(ryft_pjrt::Error::unimplemented("cost"))).unwrap(), None);
-        assert_eq!(optional_pjrt_analysis::<usize>(Err(ryft_pjrt::Error::unavailable("cost"))).unwrap(), None);
+        assert_eq!(optional_pjrt_analysis(Ok(3usize)), Ok(Some(3)));
+        assert_eq!(optional_pjrt_analysis::<usize>(Err(ryft_pjrt::Error::unimplemented("cost"))), Ok(None));
+        assert_eq!(optional_pjrt_analysis::<usize>(Err(ryft_pjrt::Error::unavailable("cost"))), Ok(None));
         assert!(matches!(
             optional_pjrt_analysis::<usize>(Err(ryft_pjrt::Error::invalid_argument("cost failed"))),
             Err(Error::Pjrt(ryft_pjrt::Error::InvalidArgument { message, .. })) if message == "cost failed",
