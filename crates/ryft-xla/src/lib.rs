@@ -41,13 +41,12 @@ pub use arrays::{
 };
 pub use compilation::{
     AdaptiveProfileGuidedFunction, AdaptiveProfileGuidedOptions, AdaptiveProfileGuidedState,
-    AdaptiveProfileGuidedStatistics, AnalysisValue, CompilationAnalysis, CompilationError, CompilationKey,
-    CompilationOptions, CompileTracer, CompiledFunction, CompiledFunctionDispatcher, CompiledProgram, DispatchKey,
+    AdaptiveProfileGuidedStatistics, AnalysisValue, ArrayCompilationTracer, CompilationAnalysis, CompilationError,
+    CompilationKey, CompilationOptions, CompiledFunction, CompiledFunctionDispatcher, CompiledProgram, DispatchKey,
     ExecutableFunction, ExtentBucketing, FeedbackDirectedProfile, InputExtentBucketing, LoweredProgram, MemoryAnalysis,
     OptimizedProgram, ProgramBoundaryPosition, ProgramBoundarySide, ProgramInvocationMetadata,
-    SessionCompilationOptions, StagedFunction, StatefulCompileTracer, StatefulCompiledFunction,
-    StatefulCompiledFunctionDispatcher, StatefulValue, compile, compile_statefully, infer_output_types, jit,
-    jit_statefully, stage, with_input_shardings,
+    SessionCompilationOptions, StagedFunction, StatefulCompiledFunction, StatefulCompiledFunctionDispatcher, compile,
+    compile_statefully, infer_output_types, jit, jit_statefully, stage, with_input_shardings,
 };
 pub use distributed::DistributedRuntime;
 pub use errors::Error;

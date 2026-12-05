@@ -35,10 +35,10 @@ use crate::arrays::retained::SessionConstant;
 use crate::compilation::options::{ClientShardyExtension, PjrtCompilationOptionsExtension};
 use crate::compilation::programs::OutputDeviceAssignment;
 use crate::{
-    Array, ArrayTypeLoweringExtension, CompilationOptions, CompileTracer, Constant, EXPORTED_CALL_OPERATION_NAME,
-    Error, ExecutableFunction, ExportedCallOperation, HostConstant, LogicalMeshExtension, LoweredProgram, MlirProgram,
-    MlirProgramBoundaryMapping, OpenDimensions, Operation, ProgramInvocationMetadata, RuntimeRequirement,
-    SHARDY_MESH_SYMBOL_NAME, Session, ShardingExtension, StagedFunction, Type, Value,
+    Array, ArrayCompilationTracer, ArrayTypeLoweringExtension, CompilationOptions, Constant,
+    EXPORTED_CALL_OPERATION_NAME, Error, ExecutableFunction, ExportedCallOperation, HostConstant, LogicalMeshExtension,
+    LoweredProgram, MlirProgram, MlirProgramBoundaryMapping, OpenDimensions, Operation, ProgramInvocationMetadata,
+    RuntimeRequirement, SHARDY_MESH_SYMBOL_NAME, Session, ShardingExtension, StagedFunction, Type, Value,
 };
 
 use super::ExportError;
@@ -836,7 +836,7 @@ impl ExportedFunction {
 
         let staged = staged.clone();
         StagedFunction::stage(
-            move |_, _, inputs: Vec<CompileTracer>| {
+            move |_, _, inputs: Vec<ArrayCompilationTracer>| {
                 let mut primals = inputs.into_iter().map(ProjectedValue::into_value).collect::<Vec<_>>();
                 let cotangents = primals.split_off(input_count);
                 let context = primals

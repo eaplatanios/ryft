@@ -19,8 +19,8 @@ use ryft_pjrt::extensions::ffi::{
 };
 use ryft_pjrt::{Client, ClientOptions, CpuClientOptions, load_cpu_plugin};
 use ryft_xla::{
-    Array, CompilationOptions, CompileTracer, CompiledFunction, FromPjrt, Operation, Session, StatefulCompileTracer,
-    Type, Value, compile,
+    Array, ArrayCompilationTracer, CompilationOptions, CompiledFunction, FromPjrt, Operation, Session, Type, Value,
+    compile,
 };
 
 /// Shape and sampling hyperparameters of the tiny decode loop demo model.
@@ -149,7 +149,7 @@ fn decode_weight_values(seed: u32, count: usize) -> Vec<f32> {
 /// One decode step of the tiny language model with gated attention that the compiled decode loop demo and its
 /// eager reference loop share. The step is written once against the value capability traits of `ryft`, so the
 /// same function executes eagerly over reference [`CoreArray`](ryft_core::Array)s and stages symbolically over
-/// [`CompileTracer`]s inside the compiled `While` body.
+/// [`ArrayCompilationTracer`]s inside the compiled `While` body.
 ///
 /// The decode state is a vector of thirteen values. It holds the current position and token as `i32` scalars, the
 /// `[steps, dimension]` key and value caches, the `[steps]` record of decoded tokens, the `ui64[2]` ThreeFry
@@ -285,20 +285,20 @@ where
 /// traced with [`decode_step`] and a `position < steps` condition through the public tracing API, and the staged
 /// loop returns the decoded tokens together with the final key and value caches.
 fn build_decode_loop(
-    inputs: Vec<CompileTracer>,
+    inputs: Vec<ArrayCompilationTracer>,
     configuration: &DecodeConfiguration,
     sampling: DecodeSampling,
     attention: DecodeAttention,
-) -> Vec<CompileTracer> {
+) -> Vec<ArrayCompilationTracer> {
     let context = inputs[0].value().context().clone();
     let carry_types = inputs.iter().map(|input| input.value().r#type().into_owned()).collect::<Vec<Type>>();
     let steps = configuration.steps;
 
     // The `While` condition and body region programs are staged in the XLA domain universe. Their tracers are
-    // `StatefulCompileTracer`s, whose `ArrayType` projections are `CompileTracer`s, so the shared `decode_step`
-    // model runs unchanged inside the staged regions and in the eager reference loop.
+    // `CompilationTracer<Session>`s, whose `ArrayType` projections are `ArrayCompilationTracer`s, so the shared
+    // `decode_step` model runs unchanged inside the staged regions and in the eager reference loop.
     let (_, condition) = DomainTracingContext::<Session, Value>::trace(
-        |state: Vec<StatefulCompileTracer>| {
+        |state: Vec<CompilationTracer<Session>>| {
             let state = state
                 .into_iter()
                 .map(|value| ValueProjection::<ArrayType>::into_projected(value).unwrap())
@@ -311,7 +311,7 @@ fn build_decode_loop(
     )
     .unwrap();
     let (_, body) = DomainTracingContext::<Session, Value>::trace(
-        |state: Vec<StatefulCompileTracer>| {
+        |state: Vec<CompilationTracer<Session>>| {
             let state = state
                 .into_iter()
                 .map(|value| ValueProjection::<ArrayType>::into_projected(value).unwrap())

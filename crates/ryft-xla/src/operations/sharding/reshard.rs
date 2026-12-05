@@ -47,7 +47,7 @@ mod tests {
     use crate::sessions::tests::{read_first_shard, two_device_mesh};
     use crate::tests::{cpu_client, read_addressable_f32s, shard_values, values_from_bytes, values_to_bytes};
     use crate::{
-        Array, ArrayTracer, CompilationOptions, CompileTracer, CompiledFunction, Error, FromPjrt,
+        Array, ArrayCompilationTracer, ArrayTracer, CompilationOptions, CompiledFunction, Error, FromPjrt,
         ProgramLoweringExtension, ProgramLoweringOptions, Session, TracedProgram, compile, trace,
     };
 
@@ -243,7 +243,7 @@ mod tests {
             Array::from_host_shards(&session, input_type.clone(), mesh.clone(), Some(unreduced.clone()), shards)?;
         let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
             // The traced closure of `compile` is infallible, so it unwraps.
-            move |input: CompileTracer| {
+            move |input: ArrayCompilationTracer| {
                 let resharded = input.reshard(&unreduced).unwrap();
                 resharded.clone() + resharded
             },
@@ -312,7 +312,7 @@ mod tests {
             Array::from_host_shards(&session, input_type.clone(), mesh.clone(), Some(unreduced.clone()), shards)?;
         let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
             // The traced closure of `compile` is infallible, so it unwraps.
-            move |input: CompileTracer| {
+            move |input: ArrayCompilationTracer| {
                 let resharded = input.reshard(&unreduced).unwrap();
                 (resharded.clone() + resharded).reshard(&unreduced).unwrap()
             },
@@ -352,7 +352,7 @@ mod tests {
             let (sharded, replicated) = (sharded.clone(), replicated.clone());
             let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
                 // The traced closure of `compile` is infallible, so it unwraps.
-                move |input: CompileTracer| {
+                move |input: ArrayCompilationTracer| {
                     let split = input.reshard(&sharded).unwrap();
                     (split.clone() + split).reshard(&replicated).unwrap()
                 },
@@ -479,9 +479,9 @@ mod tests {
             {
                 let output_sharding = output_sharding.clone();
                 // The traced closure of `compile` is infallible, so it unwraps.
-                move |input: CompileTracer| {
+                move |input: ArrayCompilationTracer| {
                     auto_axes(
-                        |input: CompileTracer| {
+                        |input: ArrayCompilationTracer| {
                             let sine = input.sin()?;
                             sine.add(&sine)?.reduce_sum(&[1], None)
                         },
@@ -623,9 +623,9 @@ mod tests {
             {
                 let input_sharding = input_sharding.clone();
                 // The traced closure of `compile` is infallible, so it unwraps.
-                move |input: CompileTracer| {
+                move |input: ArrayCompilationTracer| {
                     explicit_axes(
-                        |input: CompileTracer| input.cos()?.reduce_sum(&[1], None),
+                        |input: ArrayCompilationTracer| input.cos()?.reduce_sum(&[1], None),
                         input,
                         Some(&["x"]),
                         input_sharding,
@@ -669,7 +669,7 @@ mod tests {
         let input_sharding = sharding(&logical_mesh, &[Some("x"), None])?;
         let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
             // The traced closure of `compile` is infallible, so it unwraps.
-            move |input: CompileTracer| {
+            move |input: ArrayCompilationTracer| {
                 let gradient = differentiate_at(input.into_value())
                     .gradient(|input| {
                         let input = ValueProjection::<ArrayType>::into_projected(input)?;

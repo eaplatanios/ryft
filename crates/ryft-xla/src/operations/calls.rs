@@ -2222,8 +2222,8 @@ mod tests {
         session_with_print_capture, test_compilation_options, values_from_bytes, values_to_bytes,
     };
     use crate::{
-        CompilationOptions, CompileTracer, CompiledFunction, CustomCallOperationExtension, Dimension, ExportOptions,
-        FromPjrt, LogicalMeshExtension, ProgramLoweringExtension, ProgramLoweringOptions, RetainedArray,
+        ArrayCompilationTracer, CompilationOptions, CompiledFunction, CustomCallOperationExtension, Dimension,
+        ExportOptions, FromPjrt, LogicalMeshExtension, ProgramLoweringExtension, ProgramLoweringOptions, RetainedArray,
         RuntimeRequirement, StagedFunction, ToPjrt, Tracer, compile, ensure_print_handler_is_registered, stage,
     };
 
@@ -2593,7 +2593,7 @@ mod tests {
         let input_type = ArrayType::new_static(DataType::F32, [1, 4]);
         for reads_capture in [false, true] {
             let function: CompiledFunction<ArrayType, ArrayType> = compile(
-                |stack: CompileTracer| {
+                |stack: ArrayCompilationTracer| {
                     if !reads_capture {
                         return stack;
                     }
@@ -2665,7 +2665,7 @@ mod tests {
         for sharding in [&replicated, &split] {
             let options = CompilationOptions::new(mesh.clone()).with_input_shardings(vec![sharding.clone()]);
             let callee: CompiledFunction<ArrayType, ArrayType> =
-                compile(|x: CompileTracer| x, matrix_type.clone(), &session, options)?;
+                compile(|x: ArrayCompilationTracer| x, matrix_type.clone(), &session, options)?;
             let caller: StagedFunction<ArrayType, ArrayType> =
                 stage(|x| callee.call(x).unwrap(), matrix_type.clone(), CompilationOptions::new(mesh.clone()))?;
             let program = caller.source_program().to_program_with_lifted_captures()?;
@@ -2754,7 +2754,7 @@ mod tests {
             (replicated.clone(), vec![vec![2., 3.], vec![2., 3.]]),
         ] {
             let function: CompiledFunction<ArrayType, ArrayType> = compile(
-                |input: CompileTracer| input,
+                |input: ArrayCompilationTracer| input,
                 r#type.clone(),
                 &session,
                 CompilationOptions::new(mesh.clone()).with_output_shardings(vec![sharding.clone()]),
@@ -2805,7 +2805,7 @@ mod tests {
                 Array::from_host_buffer(&session, vector_type.clone(), capture_mesh.clone(), sharding, bytes)?;
             let input_type = ArrayType::new_static(DataType::F32, [length, 4]);
             let function: CompiledFunction<ArrayType, ArrayType> = compile(
-                |stack: CompileTracer| {
+                |stack: ArrayCompilationTracer| {
                     let scanned = scan(
                         |_, (), slice| {
                             let capture = ImportingContext::<Session, ThroughCapture>::import(
@@ -2912,7 +2912,7 @@ mod tests {
         let buffer = manager.retrieve_buffer(0)?;
         let pending = Array::from_addressable_buffers(&session, scalar_type.clone(), mesh.clone(), None, vec![buffer])?;
         let double: CompiledFunction<ArrayType, ArrayType> = compile(
-            |x: CompileTracer| x.clone() + x,
+            |x: ArrayCompilationTracer| x.clone() + x,
             scalar_type.clone(),
             &session,
             CompilationOptions::new(mesh.clone()),
@@ -2935,7 +2935,7 @@ mod tests {
         let mut observations = Vec::new();
         for (failed, failed_type) in [(zero, zero_type), (failed, scalar_type.clone())] {
             let types = (failed_type, scalar_type.clone());
-            let identity = |inputs: (CompileTracer, CompileTracer)| inputs;
+            let identity = |inputs: (ArrayCompilationTracer, ArrayCompilationTracer)| inputs;
             let function: CompiledFunction<(ArrayType, ArrayType), (ArrayType, ArrayType)> =
                 compile(identity, types.clone(), &session, CompilationOptions::new(mesh.clone()))?;
             let inputs = (failed.clone(), scalar.clone());
@@ -3382,7 +3382,7 @@ mod tests {
         // axes, so only the runtime sharding of the executed gradient shows it.
         for sums_both_outputs in [false, true] {
             let outer: CompiledFunction<(ArrayType, ArrayType), ArrayType> = compile(
-                |(x, y): (CompileTracer, CompileTracer)| {
+                |(x, y): (ArrayCompilationTracer, ArrayCompilationTracer)| {
                     let (x, y) = inner.call((x, y)).unwrap();
                     let output = if sums_both_outputs { x + y } else { x };
                     output.reduce_sum(&[0], None).unwrap()
@@ -3433,7 +3433,7 @@ mod tests {
                 let input = Array::from_host_shards(&session, r#type.clone(), mesh.clone(), Some(sharding), shards)?;
                 let derivatives = |options: CompilationOptions| -> Result<_, Error> {
                     let function: CompiledFunction<ArrayType, ArrayType> = compile(
-                        |x: CompileTracer| x.place(&Memory::Device, None).unwrap(),
+                        |x: ArrayCompilationTracer| x.place(&Memory::Device, None).unwrap(),
                         r#type.clone(),
                         &session,
                         options,
@@ -3529,7 +3529,7 @@ mod tests {
         };
         let lower = |inner: StagedFunction<ArrayType, ArrayType>, options: CompilationOptions, adds: bool| {
             let outer: StagedFunction<ArrayType, ArrayType> = stage(
-                move |x: CompileTracer| {
+                move |x: ArrayCompilationTracer| {
                     let y = inner.call(x).unwrap();
                     if adds { y.clone() + y } else { y }
                 },
@@ -4130,9 +4130,9 @@ mod tests {
             )
         };
         let plain: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x: CompileTracer| x, scalar_type.clone(), &session, CompilationOptions::new(mesh.clone()))?;
+            compile(|x: ArrayCompilationTracer| x, scalar_type.clone(), &session, CompilationOptions::new(mesh.clone()))?;
         let overridden: CompiledFunction<ArrayType, ArrayType> = compile(
-            |x: CompileTracer| x,
+            |x: ArrayCompilationTracer| x,
             scalar_type.clone(),
             &session,
             CompilationOptions::new(mesh.clone()).with_input_shardings(vec![replicated.clone()]),
@@ -4200,7 +4200,7 @@ mod tests {
         };
         for (doubled, values) in [(false, [2f32, 4.]), (true, [4., 8.])] {
             let function: CompiledFunction<ArrayType, ArrayType> = compile(
-                move |input: CompileTracer| if doubled { input.clone() + input } else { input },
+                move |input: ArrayCompilationTracer| if doubled { input.clone() + input } else { input },
                 r#type.clone(),
                 &session,
                 CompilationOptions::new(mesh.clone()).with_input_shardings(vec![sharding.clone()]),
@@ -4237,7 +4237,7 @@ mod tests {
                 let replicated = Sharding::replicated(target.logical_mesh().clone(), 1);
                 let declared = vector_type.clone().with_sharding(replicated)?;
                 let identity: CompiledFunction<ArrayType, ArrayType> =
-                    compile(|x: CompileTracer| x, declared.clone(), &session, CompilationOptions::new(target))?;
+                    compile(|x: ArrayCompilationTracer| x, declared.clone(), &session, CompilationOptions::new(target))?;
                 let sources = [
                     ("q", declared_axis_type),
                     ("p", declared_axis_type),
@@ -4378,7 +4378,7 @@ mod tests {
         assert_ne!(input.mesh().devices(), mesh.devices());
 
         let function: CompiledFunction<ArrayType, ArrayType> = compile(
-            |input: CompileTracer| input,
+            |input: ArrayCompilationTracer| input,
             scalar_type.clone(),
             &session,
             CompilationOptions::new(mesh.clone()),
@@ -4405,7 +4405,7 @@ mod tests {
         // A nontrivial split has separate calls for its known and residual outputs. The known call runs on the
         // function's named mesh even though the unknown input will only enter the residual call.
         let split = compile::<_, (ArrayType, ArrayType), (ArrayType, ArrayType)>(
-            |(left, right): (CompileTracer, CompileTracer)| (left.clone() + left, right.clone() + right),
+            |(left, right): (ArrayCompilationTracer, ArrayCompilationTracer)| (left.clone() + left, right.clone() + right),
             (scalar_type.clone(), scalar_type.clone()),
             &session,
             CompilationOptions::new(mesh.clone()),
@@ -4460,7 +4460,7 @@ mod tests {
         // input returns both on that device, committed, when the call is interpreted, as an execution of the callee
         // returns them, rather than filling the value on the default device of the session.
         let function: CompiledFunction<ArrayType, (ArrayType, ArrayType)> = compile(
-            |x: CompileTracer| (x.place(&second_device, None).unwrap(), x.domain().fill(&vector_type, 17f32).unwrap()),
+            |x: ArrayCompilationTracer| (x.place(&second_device, None).unwrap(), x.domain().fill(&vector_type, 17f32).unwrap()),
             vector_type.clone(),
             &session,
             CompilationOptions::new(second_mesh.clone()),
@@ -4484,7 +4484,7 @@ mod tests {
         let first_device = Device::from_pjrt(&client.addressable_devices()?[0])?;
         let first_mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![first_device])?;
         let memory: CompiledFunction<ArrayType, (ArrayType, ArrayType)> = compile(
-            |x: CompileTracer| (x.place(&Memory::Device, None).unwrap(), x.domain().fill(&vector_type, 17f32).unwrap()),
+            |x: ArrayCompilationTracer| (x.place(&Memory::Device, None).unwrap(), x.domain().fill(&vector_type, 17f32).unwrap()),
             vector_type.clone(),
             &session,
             CompilationOptions::new(first_mesh.clone()),
@@ -5700,7 +5700,7 @@ mod tests {
         let client = cpu_client(1);
         let session = Session::builder().client(client).build()?;
         let mesh = domain_mesh(client, "x", 1);
-        let effects = |function: fn(CompileTracer) -> Result<CompileTracer, Error>| -> Result<Effects, Error> {
+        let effects = |function: fn(ArrayCompilationTracer) -> Result<ArrayCompilationTracer, Error>| -> Result<Effects, Error> {
             let staged = StagedFunction::<ArrayType, ArrayType>::stage(
                 |_, _, input| function(input),
                 Vec::new(),
@@ -6876,7 +6876,7 @@ mod tests {
         )?;
         let exported = session.export_staged_function(&staged, &ExportOptions::new())?;
         let caller = StagedFunction::<(ArrayType, ArrayType), ArrayType>::stage(
-            |_, _, (input, predicate): (CompileTracer, CompileTracer)| {
+            |_, _, (input, predicate): (ArrayCompilationTracer, ArrayCompilationTracer)| {
                 let input = input.print("before")?;
                 let output = predicate.into_value().condition(
                     |input| {

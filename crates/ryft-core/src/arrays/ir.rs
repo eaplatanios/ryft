@@ -12,7 +12,7 @@ use crate::arrays::operations::ArrayIrOperation;
 use crate::arrays::references::ArrayReference;
 use crate::arrays::types::arrays::ArrayType;
 use crate::arrays::types::dimensions::DimensionType;
-use crate::arrays::types::ir::{ArrayIrType, SerializedArrayIrType};
+use crate::arrays::types::ir::ArrayIrType;
 use crate::contexts::{Context, EagerContext};
 use crate::macros::check_count;
 use crate::parameters::Parameter;
@@ -199,33 +199,16 @@ impl<A: Value<Type = ArrayType> + LiteralIdentity> LiteralIdentity for ArrayIrVa
 }
 
 impl SerializableValue for ArrayIrValue<Array> {
-    type Wire = SerializedArrayIrValue;
-    type TypeWire = SerializedArrayIrType;
+    type Serialized = SerializedArrayIrValue;
 
     #[inline]
-    fn encode_type(
-        r#type: &ArrayIrType,
-        encoder: &mut SerializationEncoder,
-    ) -> Result<SerializedArrayIrType, SerializationError> {
-        r#type.encode(encoder)
+    fn encode(&self, encoder: &mut SerializationEncoder) -> Result<SerializedArrayIrValue, SerializationError> {
+        ArrayIrValue::encode(self, encoder)
     }
 
     #[inline]
-    fn decode_type(
-        wire: SerializedArrayIrType,
-        decoder: &SerializationDecoder,
-    ) -> Result<ArrayIrType, SerializationError> {
-        ArrayIrType::decode(wire, decoder)
-    }
-
-    #[inline]
-    fn encode_value(&self, encoder: &mut SerializationEncoder) -> Result<SerializedArrayIrValue, SerializationError> {
-        self.encode(encoder)
-    }
-
-    #[inline]
-    fn decode_value(wire: SerializedArrayIrValue, decoder: &SerializationDecoder) -> Result<Self, SerializationError> {
-        Self::decode(wire, decoder)
+    fn decode(wire: SerializedArrayIrValue, decoder: &SerializationDecoder) -> Result<Self, SerializationError> {
+        ArrayIrValue::decode(wire, decoder)
     }
 }
 

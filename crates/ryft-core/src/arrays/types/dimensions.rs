@@ -15,7 +15,7 @@ use crate::arrays::sharding::shardings::Sharding;
 use crate::axes::Axis;
 use crate::parameters::Parameter;
 use crate::programs::serialization::{
-    SerializationDecoder, SerializationEncoder, SerializationError, deserialize_bounded_string,
+    SerializableType, SerializationDecoder, SerializationEncoder, SerializationError, deserialize_bounded_string,
 };
 use crate::programs::types::type_signature_pairs;
 use crate::programs::{
@@ -650,6 +650,20 @@ impl ShardableType for DimensionType {
     #[inline]
     fn sharding(&self) -> Option<&Sharding> {
         None
+    }
+}
+
+impl SerializableType for DimensionType {
+    type Serialized = SerializedDimension;
+
+    #[inline]
+    fn encode(&self, encoder: &mut SerializationEncoder) -> Result<SerializedDimension, SerializationError> {
+        DimensionType::encode(self, encoder)
+    }
+
+    #[inline]
+    fn decode(wire: SerializedDimension, decoder: &SerializationDecoder) -> Result<Self, SerializationError> {
+        DimensionType::decode(wire, decoder)
     }
 }
 

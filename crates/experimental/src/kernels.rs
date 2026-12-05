@@ -965,7 +965,8 @@ mod gpu {
     use ryft_mosaic::xla::MosaicGpuEmbedding;
     use ryft_xla::kernels::{KernelCompilerBinding, KernelExtension, stage_kernel};
     use ryft_xla::{
-        Array as XlaArray, CompilationOptions, CompileTracer, CompiledFunction, Error, FromPjrt, Session, compile,
+        Array as XlaArray, ArrayCompilationTracer, CompilationOptions, CompiledFunction, Error, FromPjrt, Session,
+        compile,
     };
 
     use crate::tests::{TestPlatform, test_for_each_platform};
@@ -1066,7 +1067,7 @@ mod gpu {
         .unwrap();
         let session = Session::builder().client(client).build()?;
         let compiled: CompiledFunction<Vec<ArrayType>, Vec<ArrayType>> = compile(
-            |inputs: Vec<CompileTracer>| {
+            |inputs: Vec<ArrayCompilationTracer>| {
                 let values = inputs.into_iter().map(ProjectedValue::into_value).collect::<Vec<_>>();
                 stage_kernel(values[0].context(), definition, &values)
                     .unwrap()
@@ -1925,7 +1926,7 @@ mod cutile {
     fn test_shard_map_on_cuda() {
         use ryft_core::{ProjectedValue, ShardMapOptions, Sharding, ShardingDimension, Typed, shard_map};
         use ryft_xla::tracing::ArrayTracer;
-        use ryft_xla::{CompilationOptions, CompileTracer, CompiledFunction, compile};
+        use ryft_xla::{ArrayCompilationTracer, CompilationOptions, CompiledFunction, compile};
 
         if env::var("RYFT_PJRT_RUN_CUTILE_KERNELS").ok().as_deref() != Some("1") {
             return;
@@ -1958,7 +1959,7 @@ mod cutile {
                 let mesh = DeviceMesh::new(logical_mesh.clone(), vec![Device::from_pjrt(&device).unwrap()]).unwrap();
                 let session = kernel_session(client).unwrap();
                 let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
-                    |input: CompileTracer| {
+                    |input: ArrayCompilationTracer| {
                         shard_map(
                             |local: ArrayTracer| {
                                 // The kernel is physical, and its call accepts the local shard as it is placed.

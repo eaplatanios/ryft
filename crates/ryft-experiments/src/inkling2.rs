@@ -38,7 +38,7 @@ use ryft_macros::Parameterized as ParameterizedDerive;
 use ryft_models::experts::{BlockScaledExpertProjector, BlockScaledProjections, FloatingExpertProjector};
 use ryft_models::inkling2::{Inkling2Configuration, Inkling2ConfigurationError, Inkling2Decoder, Inkling2Inputs};
 use ryft_optimizers::{AdamW, AdamWState, Optimizer, OptimizerError, UpdateArguments, apply_updates};
-use ryft_xla::{Array, CompilationOptions, CompileTracer, Error as XlaError, Session, jit};
+use ryft_xla::{Array, ArrayCompilationTracer, CompilationOptions, Error as XlaError, Session, jit};
 use thiserror::Error;
 
 // TODO(eaplatanios): Review this module.
@@ -293,7 +293,7 @@ impl<'o> Inkling2Trainer<'o> {
         );
         let projections = BlockScaledProjections::<ProjectedContext<Session, ArrayType>>::new()?;
         let dispatcher = jit::<_, (), StepInputs<ArrayType>, StepOutputs<ArrayType>>(
-            move |(), (decoder, optimizer_state, batch, random_state): StepInputs<CompileTracer>| {
+            move |(), (decoder, optimizer_state, batch, random_state): StepInputs<ArrayCompilationTracer>| {
                 let domain = batch.labels.domain();
                 let compute_type = configuration.compute_type();
                 let (loss, gradients) =

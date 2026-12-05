@@ -109,7 +109,7 @@ use crate::partial::{
     PartiallyEvaluatableOperation,
 };
 use crate::programs::serialization::{
-    SerializableValue, SerializationDecoder, SerializationEncoder, SerializationError, deserialize_bounded_records,
+    SerializableType, SerializationDecoder, SerializationEncoder, SerializationError, deserialize_bounded_records,
 };
 use crate::programs::{
     EffectClass, EffectClasses, Effects, MaybeZero, Operation, OperationFoldOutput, OperationFormatter,
@@ -1451,37 +1451,31 @@ impl<T: Type> CastOperation<T> {
     }
 }
 
-impl<T: Type> CastOperation<T> {
+impl<T: SerializableType> CastOperation<T> {
     /// Encodes this [`CastOperation`] into its [`SerializedCastOperation`] wire representation using `encoder`.
-    /// The [`SerializableValue`] `V` selects the wire representation of the types of the universe `T`.
-    pub(crate) fn encode<V: SerializableValue<Type = T>>(
+    pub(crate) fn encode(
         &self,
         encoder: &mut SerializationEncoder,
-    ) -> Result<SerializedCastOperation<V::TypeWire>, SerializationError> {
+    ) -> Result<SerializedCastOperation<T::Serialized>, SerializationError> {
         encoder.reserve_records(self.input_types.len())?;
         Ok(SerializedCastOperation {
-            output_type: V::encode_type(&self.output_type, encoder)?,
-            input_types: self
-                .input_types
-                .iter()
-                .map(|r#type| V::encode_type(r#type, encoder))
-                .collect::<Result<_, _>>()?,
+            output_type: self.output_type.encode(encoder)?,
+            input_types: self.input_types.iter().map(|r#type| r#type.encode(encoder)).collect::<Result<_, _>>()?,
             checked: self.checked,
         })
     }
 
     /// Reconstructs and validates a [`CastOperation`] from its `wire` representation using `decoder`.
-    /// The [`SerializableValue`] `V` selects the wire representation of the types of the universe `T`.
-    pub(crate) fn decode<V: SerializableValue<Type = T>>(
-        wire: SerializedCastOperation<V::TypeWire>,
+    pub(crate) fn decode(
+        wire: SerializedCastOperation<T::Serialized>,
         decoder: &SerializationDecoder,
     ) -> Result<Self, SerializationError> {
         decoder.reserve_records(wire.input_types.len())?;
-        let output_type = V::decode_type(wire.output_type, decoder)?;
+        let output_type = T::decode(wire.output_type, decoder)?;
         let input_types = wire
             .input_types
             .into_iter()
-            .map(|r#type| V::decode_type(r#type, decoder))
+            .map(|r#type| T::decode(r#type, decoder))
             .collect::<Result<Vec<_>, _>>()?;
         Ok(if wire.checked {
             Self::checked(output_type, input_types)?
@@ -4367,7 +4361,7 @@ mod tests {
                 CastOperation::unchecked(dynamic_type.clone(), vec![static_type.clone(), dynamic_type.clone()]).unwrap()
             };
             let mut encoder = SerializationEncoder::new();
-            let wire = operation.encode::<Array>(&mut encoder).unwrap();
+            let wire = operation.encode(&mut encoder).unwrap();
             assert_eq!(
                 serde_json::to_value(&wire).unwrap(),
                 serde_json::json!({
@@ -4407,7 +4401,7 @@ mod tests {
         )
         .unwrap();
         let mut mixed_encoder = SerializationEncoder::new();
-        let mixed_wire = mixed_cast.encode::<ArrayIrValue<Array>>(&mut mixed_encoder).unwrap();
+        let mixed_wire = mixed_cast.encode(&mut mixed_encoder).unwrap();
         assert_eq!(
             serde_json::to_value(&mixed_wire).unwrap(),
             serde_json::json!({
@@ -4442,7 +4436,7 @@ mod tests {
         let scalar_cast = CastOperation::checked(scalar.clone(), vec![scalar]).unwrap();
         let mut budget_encoder = SerializationEncoder::new();
         budget_encoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 1).unwrap();
-        scalar_cast.encode::<Array>(&mut budget_encoder).unwrap();
+        scalar_cast.encode(&mut budget_encoder).unwrap();
         assert_eq!(
             budget_encoder.reserve_records(1),
             Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
@@ -4481,10 +4475,7 @@ mod tests {
             } else {
                 CastOperation::unchecked(dynamic_type.clone(), vec![static_type.clone(), dynamic_type.clone()]).unwrap()
             };
-            assert_eq!(
-                CastOperation::decode::<Array>(wire, &SerializationDecoder::new(vec![rows.clone()])),
-                Ok(expected),
-            );
+            assert_eq!(CastOperation::decode(wire, &SerializationDecoder::new(vec![rows.clone()])), Ok(expected),);
         }
 
         // Mixed `CastOperation<ArrayIrType>` decodes dimension witnesses through the same identity table.
@@ -4495,7 +4486,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            CastOperation::decode::<ArrayIrValue<Array>>(mixed_wire, &SerializationDecoder::new(vec![rows.clone()])),
+            CastOperation::decode(mixed_wire, &SerializationDecoder::new(vec![rows.clone()])),
             Ok(CastOperation::checked(
                 ArrayIrType::Array(dynamic_type),
                 vec![ArrayIrType::Array(static_type), ArrayIrType::Dimension(DimensionType::from(rows))],
@@ -4505,7 +4496,7 @@ mod tests {
 
         // Empty `input_types` are rejected by the constructor that decode reuses, and unknown fields by serde.
         assert_eq!(
-            CastOperation::decode::<Array>(
+            CastOperation::<ArrayType>::decode(
                 SerializedCastOperation {
                     output_type: ArrayType::scalar(DataType::F32).encode(&mut SerializationEncoder::new()).unwrap(),
                     input_types: Vec::new(),
@@ -4535,7 +4526,7 @@ mod tests {
         let budget_decoder = SerializationDecoder::new(Vec::new());
         budget_decoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 1).unwrap();
         assert_eq!(
-            CastOperation::decode::<Array>(scalar_wire, &budget_decoder),
+            CastOperation::decode(scalar_wire, &budget_decoder),
             Ok(CastOperation::checked(scalar.clone(), vec![scalar]).unwrap()),
         );
         assert_eq!(

@@ -4716,10 +4716,10 @@ mod tests {
         test_compilation_options, values_from_bytes, values_to_bytes,
     };
     use crate::{
-        Array, ArrayConstant, ArrayTracer, CompilationError, CompilationOptions, CompileTracer, CompiledFunction,
-        Constant, FromPjrt, Operation, PlacementOptions, PrintCapture, RetainedArray, Session, StagedFunction,
-        ThroughSession, TracedProgram, Tracer, Type, Value, compile, ensure_print_handler_is_registered, stage, trace,
-        trace_with_context,
+        Array, ArrayCompilationTracer, ArrayConstant, ArrayTracer, CompilationError, CompilationOptions,
+        CompiledFunction, Constant, FromPjrt, Operation, PlacementOptions, PrintCapture, RetainedArray, Session,
+        StagedFunction, ThroughSession, TracedProgram, Tracer, Type, Value, compile,
+        ensure_print_handler_is_registered, stage, trace, trace_with_context,
     };
 
     use super::*;
@@ -8448,7 +8448,7 @@ mod tests {
         // Every operation that returns its input together with its placement keeps the split that a preceding `place`
         // gives its input along an auto mesh axis, which the type of the output does not record, so that the output
         // of the program is split as well (refer to `ProgramLoweringAnalysisExtension::output_sharding_sources`).
-        let operations: [(&str, fn(CompileTracer) -> CompileTracer); 5] = [
+        let operations: [(&str, fn(ArrayCompilationTracer) -> ArrayCompilationTracer); 5] = [
             ("place without a target", |x| x.place(&None::<Placement>, None).unwrap()),
             ("place with an in-place target", |x| x.place(&Memory::Host { pinned: true }, None).unwrap()),
             ("transfer_to_memory", |x| x.transfer_to_memory(Memory::Host { pinned: true }).unwrap()),
@@ -8457,7 +8457,7 @@ mod tests {
         ];
         for (name, operation) in operations {
             let function: CompiledFunction<ArrayType, ArrayType> = compile(
-                |x: CompileTracer| operation(x.place(&target, None).unwrap()),
+                |x: ArrayCompilationTracer| operation(x.place(&target, None).unwrap()),
                 vector_type.clone(),
                 &session,
                 CompilationOptions::new(mesh.clone()),
@@ -8922,12 +8922,12 @@ mod tests {
                 let mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![device]).unwrap();
                 let scalar_type = ArrayType::scalar(DataType::F32);
                 let options = CompilationOptions::new(mesh.clone());
-                let placing = |x: CompileTracer| x.place(&device, None).unwrap();
+                let placing = |x: ArrayCompilationTracer| x.place(&device, None).unwrap();
                 let mut function: StagedFunction<ArrayType, ArrayType> =
                     stage(placing, scalar_type.clone(), options.clone()).unwrap();
                 for _ in 0..depth {
                     function =
-                        stage(|x: CompileTracer| function.call(x).unwrap(), scalar_type.clone(), options.clone())
+                        stage(|x: ArrayCompilationTracer| function.call(x).unwrap(), scalar_type.clone(), options.clone())
                             .unwrap();
                 }
                 let program = function.source_program().program();

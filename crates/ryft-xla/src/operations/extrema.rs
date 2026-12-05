@@ -346,8 +346,8 @@ mod tests {
     use crate::sessions::tests::domain_mesh;
     use crate::tests::{cpu_client, execution_client, replicated_array, values_to_bytes};
     use crate::{
-        Array, ArrayTypeLoweringExtension, CompilationOptions, CompileTracer, CompiledFunction, Constant, FromPjrt,
-        Operation, Session, compile,
+        Array, ArrayCompilationTracer, ArrayTypeLoweringExtension, CompilationOptions, CompiledFunction, Constant,
+        FromPjrt, Operation, Session, compile,
     };
 
     use super::*;
@@ -888,13 +888,13 @@ mod tests {
             // The closures that `compile` traces return their output values, so their failures can only panic.
             let types = (r#type.clone(), r#type.clone());
             let top_level: CompiledFunction<(ArrayType, ArrayType), ArrayType> = compile(
-                |(left, right): (CompileTracer, CompileTracer)| extremum(kind, &left, &right).unwrap(),
+                |(left, right): (ArrayCompilationTracer, ArrayCompilationTracer)| extremum(kind, &left, &right).unwrap(),
                 types.clone(),
                 &session,
                 CompilationOptions::new(mesh.clone()),
             )?;
             let scanned: CompiledFunction<(ArrayType, ArrayType), ArrayType> = compile(
-                |(left, right): (CompileTracer, CompileTracer)| {
+                |(left, right): (ArrayCompilationTracer, ArrayCompilationTracer)| {
                     let ((output, _), ()) = scan(
                         |_, (left, right), ()| {
                             let left = ValueProjection::<ArrayType>::into_projected(left)?;

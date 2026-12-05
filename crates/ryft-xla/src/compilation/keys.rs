@@ -885,7 +885,7 @@ mod tests {
     #[cfg(feature = "cuda-13")]
     use ryft_core::CompiledFunction as CoreCompiledFunction;
 
-    use crate::compilation::functions::{CompileTracer, CompiledFunction, compile, jit, stage};
+    use crate::compilation::functions::{ArrayCompilationTracer, CompiledFunction, compile, jit, stage};
     use crate::compilation::options::ExtentBucketing;
     use crate::sessions::tests::{domain_mesh, f32_vector, program_array, read_first_shard, replicated_scalar_type};
     use crate::tests::{cpu_client, execution_client, hash_of, values_to_bytes};
@@ -1149,7 +1149,7 @@ mod tests {
         // Only the inputs with concrete values lose their incidental placement.
         let expected = [declared.clone(), normalized.clone(), declared.clone(), normalized, declared.clone()];
         let dispatcher = jit::<_, (), Vec<ArrayType>, ArrayType>(
-            move |(), inputs: Vec<CompileTracer>| {
+            move |(), inputs: Vec<ArrayCompilationTracer>| {
                 assert_eq!(inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>(), expected);
                 Ok(inputs[1].clone())
             },
@@ -1380,12 +1380,12 @@ mod tests {
             let device = mesh.devices()[0];
             let context = session.with_device_mesh(mesh.clone());
             let dispatcher = jit::<_, (), ArrayType, ArrayType>(
-                move |(), x: CompileTracer| Ok(x.place(&device, None)?),
+                move |(), x: ArrayCompilationTracer| Ok(x.place(&device, None)?),
                 &session,
                 CompilationOptions::new(mesh.clone()),
             );
             let compiled = compile::<_, ArrayType, ArrayType>(
-                move |x: CompileTracer| x.place(&device, None).unwrap(),
+                move |x: ArrayCompilationTracer| x.place(&device, None).unwrap(),
                 vector_type.clone(),
                 &session,
                 CompilationOptions::new(mesh.clone()),
@@ -1499,7 +1499,9 @@ mod tests {
             let device = Device::from_pjrt(&client.addressable_devices().unwrap()[index]).unwrap();
             let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("q", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
             let mesh = DeviceMesh::new(logical_mesh, vec![device]).unwrap();
-            let place = move |(), x: CompileTracer| -> Result<CompileTracer, Error> { Ok(x.place(&device, None)?) };
+            let place = move |(), x: ArrayCompilationTracer| -> Result<ArrayCompilationTracer, Error> {
+                Ok(x.place(&device, None)?)
+            };
             let dispatcher = jit::<_, (), ArrayType, ArrayType>(place, &session, CompilationOptions::new(mesh));
             let call = dispatcher.call((), uncommitted.clone()).map_err(|error| error.to_string());
             let (primal, tangent) = match differentiate_in_parent_at(uncommitted.clone())
@@ -2025,12 +2027,12 @@ mod tests {
         let device = Device::from_pjrt(&client.addressable_devices().unwrap()[0]).unwrap();
         let mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![device]).unwrap();
         let vector_type = ArrayType::new_static(DataType::F32, [4]);
-        let memory_placement = |x: CompileTracer| x.place(&Memory::Device, None).unwrap();
+        let memory_placement = |x: ArrayCompilationTracer| x.place(&Memory::Device, None).unwrap();
 
         // A placement that only names the memory where a device array already is lowers to nothing, so the function
         // that requests it lowers to the module of the identity, while committing every output of that function.
         let session = Session::builder().client(client).build().unwrap();
-        let lower = |function: fn(CompileTracer) -> CompileTracer| {
+        let lower = |function: fn(ArrayCompilationTracer) -> ArrayCompilationTracer| {
             let staged =
                 stage::<_, ArrayType, ArrayType>(function, vector_type.clone(), CompilationOptions::new(mesh.clone()))
                     .unwrap()
@@ -2051,7 +2053,7 @@ mod tests {
         for placed_first in [false, true] {
             let session = Session::builder().client(client).build().unwrap();
             let compile_function =
-                |function: fn(CompileTracer) -> CompileTracer| -> CompiledFunction<ArrayType, ArrayType> {
+                |function: fn(ArrayCompilationTracer) -> ArrayCompilationTracer| -> CompiledFunction<ArrayType, ArrayType> {
                     compile(function, vector_type.clone(), &session, CompilationOptions::new(mesh.clone())).unwrap()
                 };
             let input =

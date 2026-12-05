@@ -1904,7 +1904,7 @@ mod tests {
     use crate::kernels::{KERNEL_SCHEMA_ATTRIBUTE, KernelEmbeddingError, KernelOutputEmbedding, KernelTarget};
     use crate::tests::{ADD_ONE_CUSTOM_CALL_TARGET, cpu_client, ensure_add_one_handler_registered};
     use crate::{
-        Array, ArrayConstant, ArrayTracer, CompilationOptions, CompileTracer, FromPjrt, Platform, Session,
+        Array, ArrayCompilationTracer, ArrayConstant, ArrayTracer, CompilationOptions, FromPjrt, Platform, Session,
         SessionCompilationOptions, Value, compile, trace_with_context,
     };
 
@@ -4923,9 +4923,9 @@ mod tests {
         .unwrap();
         assert_eq!(traced.instructions().len(), 2);
 
-        // `CompileTracer` (`DomainTracingContext<Session, Value>`) stages and compiles `kernel_call` end to end.
+        // `ArrayCompilationTracer` (`DomainTracingContext<Session, Value>`) stages and compiles `kernel_call` end to end.
         let compiled = compile::<_, ArrayType, ArrayType>(
-            |tracer: CompileTracer| CompileTracer::call_kernel(&add_one_definition, &[tracer]).unwrap().remove(0),
+            |tracer: ArrayCompilationTracer| ArrayCompilationTracer::call_kernel(&add_one_definition, &[tracer]).unwrap().remove(0),
             vector.clone(),
             &session,
             CompilationOptions::new(mesh),

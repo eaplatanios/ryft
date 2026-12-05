@@ -13,7 +13,9 @@ use crate::arrays::types::dimensions::{
     DimensionTypeRefinements, DimensionVariable, SerializedDimension,
 };
 use crate::parameters::Parameter;
-use crate::programs::serialization::{SerializationDecoder, SerializationEncoder, SerializationError};
+use crate::programs::serialization::{
+    SerializableType, SerializationDecoder, SerializationEncoder, SerializationError,
+};
 use crate::programs::types::{derive_signature_identity_renaming, type_signature_pairs};
 use crate::programs::{
     ReferenceMemberType, ReferenceType, Type, TypeError, TypeIdentityClass, TypeIdentityPosition, TypeIdentityRenaming,
@@ -347,6 +349,20 @@ impl ReferenceMemberType for ArrayIrType {
             Self::Array(r#type) => Some(r#type),
             Self::Dimension(_) | Self::Reference(_) => None,
         }
+    }
+}
+
+impl SerializableType for ArrayIrType {
+    type Serialized = SerializedArrayIrType;
+
+    #[inline]
+    fn encode(&self, encoder: &mut SerializationEncoder) -> Result<SerializedArrayIrType, SerializationError> {
+        ArrayIrType::encode(self, encoder)
+    }
+
+    #[inline]
+    fn decode(wire: SerializedArrayIrType, decoder: &SerializationDecoder) -> Result<Self, SerializationError> {
+        ArrayIrType::decode(wire, decoder)
     }
 }
 

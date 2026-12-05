@@ -23,8 +23,8 @@ use ryft_core::{
 use ryft_pjrt::protos::{CompilationOptions as PjrtCompilationOptions, ExecutableCompilationOptions, Precision};
 use ryft_pjrt::{ClientOptions, CpuClientOptions, ExecutionDeviceInputs, ExecutionInput, Program, load_cpu_plugin};
 use ryft_xla::{
-    Array, CompileTracer, CompiledFunctionDispatcher, Constant, Dimension, FromPjrt, Operation, Session, Type, Value,
-    jit,
+    Array, ArrayCompilationTracer, CompiledFunctionDispatcher, Constant, Dimension, FromPjrt, Operation, Session, Type,
+    Value, jit,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -202,7 +202,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Warm JIT dispatch of `x + x`.
     let function: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> =
-        jit(|_, value: CompileTracer| Ok(value.add(&value)?), &session, mesh.clone());
+        jit(|_, value: ArrayCompilationTracer| Ok(value.add(&value)?), &session, mesh.clone());
     if arguments.selects("jit_add") {
         results.insert("jit_add", measure(&arguments, || drop(function.execute((), input.clone()).unwrap())));
     }

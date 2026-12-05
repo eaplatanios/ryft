@@ -26,7 +26,7 @@ use crate::operations::manipulation::diagonal::diagonal_layout;
 use crate::operations::{Gather, GatherOptions, Reshape, Slice};
 use crate::parameters::Parameter;
 use crate::programs::serialization::{
-    SerializationDecoder, SerializationEncoder, SerializationError, deserialize_bounded_records,
+    SerializableType, SerializationDecoder, SerializationEncoder, SerializationError, deserialize_bounded_records,
 };
 use crate::programs::types::type_signature_pairs;
 use crate::programs::{
@@ -943,6 +943,20 @@ impl ReferenceMemberType for ArrayType {
     #[inline]
     fn as_referent(&self) -> Option<&NoReferent> {
         None
+    }
+}
+
+impl SerializableType for ArrayType {
+    type Serialized = SerializedArrayType;
+
+    #[inline]
+    fn encode(&self, encoder: &mut SerializationEncoder) -> Result<SerializedArrayType, SerializationError> {
+        ArrayType::encode(self, encoder)
+    }
+
+    #[inline]
+    fn decode(wire: SerializedArrayType, decoder: &SerializationDecoder) -> Result<Self, SerializationError> {
+        ArrayType::decode(wire, decoder)
     }
 }
 

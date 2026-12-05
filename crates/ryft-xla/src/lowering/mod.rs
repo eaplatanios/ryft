@@ -144,8 +144,9 @@ pub(crate) mod tests {
         values_to_bytes,
     };
     use crate::{
-        ArrayConstant, ArrayTracer, CompilationOptions, CompileTracer, CompiledFunction, Constant, Error, FromPjrt,
-        Operation, PrintCapture, ProgramLoweringExtension, Session, StagedFunction, Type, compile, trace_with_context,
+        ArrayCompilationTracer, ArrayConstant, ArrayTracer, CompilationOptions, CompiledFunction, Constant, Error,
+        FromPjrt, Operation, PrintCapture, ProgramLoweringExtension, Session, StagedFunction, Type, compile,
+        trace_with_context,
     };
 
     use super::*;
@@ -595,8 +596,8 @@ pub(crate) mod tests {
         let top_level = session.compile_staged_function(staged).map_err(|error| error.to_string())?;
         let output_type = <&ArrayType>::try_from(&top_level.output_types()[0]).unwrap().clone();
         let scanned: CompiledFunction<Vec<ArrayType>, ArrayType> = compile(
-            |inputs: Vec<CompileTracer>| {
-                let carry = inputs.into_iter().map(CompileTracer::into_value).collect::<Vec<_>>();
+            |inputs: Vec<ArrayCompilationTracer>| {
+                let carry = inputs.into_iter().map(ArrayCompilationTracer::into_value).collect::<Vec<_>>();
                 let (_, outputs) = scan(
                     |_, carry: Vec<_>, ()| {
                         let inputs = carry

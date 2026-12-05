@@ -7,9 +7,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use ryft_macros::Parameter;
 
 use crate::arrays::operations::DimensionOperation;
-use crate::arrays::types::dimensions::{
-    Dimension, DimensionError, DimensionType, MAX_DIMENSION_EXTENT, SerializedDimension,
-};
+use crate::arrays::types::dimensions::{Dimension, DimensionError, DimensionType, MAX_DIMENSION_EXTENT};
 use crate::contexts::EagerContext;
 use crate::parameters::Parameter;
 use crate::programs::serialization::{
@@ -131,32 +129,15 @@ impl LiteralIdentity for DimensionValue {
 }
 
 impl SerializableValue for DimensionValue {
-    type Wire = Self;
-    type TypeWire = SerializedDimension;
+    type Serialized = Self;
 
     #[inline]
-    fn encode_type(
-        r#type: &DimensionType,
-        encoder: &mut SerializationEncoder,
-    ) -> Result<SerializedDimension, SerializationError> {
-        r#type.encode(encoder)
-    }
-
-    #[inline]
-    fn decode_type(
-        wire: SerializedDimension,
-        decoder: &SerializationDecoder,
-    ) -> Result<DimensionType, SerializationError> {
-        DimensionType::decode(wire, decoder)
-    }
-
-    #[inline]
-    fn encode_value(&self, _encoder: &mut SerializationEncoder) -> Result<Self, SerializationError> {
+    fn encode(&self, _encoder: &mut SerializationEncoder) -> Result<Self, SerializationError> {
         Ok(self.clone())
     }
 
     #[inline]
-    fn decode_value(wire: Self, _decoder: &SerializationDecoder) -> Result<Self, SerializationError> {
+    fn decode(wire: Self, _decoder: &SerializationDecoder) -> Result<Self, SerializationError> {
         Ok(wire)
     }
 }

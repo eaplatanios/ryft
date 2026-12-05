@@ -37,8 +37,8 @@ use ryft_pjrt::{Client, ClientOptions, CpuClientOptions, load_cpu_plugin};
 #[cfg(feature = "cuda-13")]
 use ryft_pjrt::{GpuClientOptions, GpuMemoryAllocator, GpuPlatform, load_cuda_13_plugin};
 use ryft_xla::{
-    Array, CompilationOptions, CompileTracer, CompiledFunction, CompiledFunctionDispatcher, FromPjrt, Operation,
-    Session, Type, Value, compile, jit,
+    Array, ArrayCompilationTracer, CompilationOptions, CompiledFunction, CompiledFunctionDispatcher, FromPjrt,
+    Operation, Session, Type, Value, compile, jit,
 };
 
 // TODO(eaplatanios): Review this module.
@@ -373,7 +373,7 @@ fn jit_eager_gradient(
     let session = Session::builder().client(client).build()?;
     let r#type = replicated_f32_type(mesh, &[])?;
     let function: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> = jit(
-        |_, input: CompileTracer| {
+        |_, input: ArrayCompilationTracer| {
             Ok(input.domain().differentiate_at(input).gradient(|value| Mul::mul(&value, &value))?)
         },
         &session,
@@ -753,7 +753,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let dispatcher: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> =
-        jit(|(), input: CompileTracer| Ok((input.clone() * input.clone() + input).sin()?), &session, mesh.clone());
+        jit(|(), input: ArrayCompilationTracer| Ok((input.clone() * input.clone() + input).sin()?), &session, mesh.clone());
     dispatcher.execute((), input.clone())?.block_until_ready()?;
     let cold_dispatch_statistics = dispatcher.statistics();
     let mut warm_dispatch_samples = Vec::with_capacity(arguments.iterations);

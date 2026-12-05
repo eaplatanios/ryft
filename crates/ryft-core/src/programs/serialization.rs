@@ -1,8 +1,8 @@
 //! Checked, format-independent serialization infrastructure for [`Program`]s, [`Type`]s, [`Value`]s, and
 //! [`Operation`](crate::Operation)s. This module provides the shared wire vocabulary, resource budgets, nominal
-//! [`DimensionVariable`] identity tables, and region arena encoding and decoding of Ryft's wire representations. Value
-//! and operation families participate by implementing [`SerializableValue`] and [`SerializableOperation`] alongside
-//! their canonical definitions.
+//! [`DimensionVariable`] identity tables, and region arena encoding and decoding of Ryft's wire representations. Types,
+//! value families, and operation families participate by implementing [`SerializableType`], [`SerializableValue`], and
+//! [`SerializableOperation`] alongside their canonical definitions.
 //!
 //! [`SerializationEncoder`] produces a portable wire representation that can be sent across processes and reconstructed
 //! through [`SerializationDecoder`]. It preserves diagnostic metadata such as [`Provenance`] and nominal variable
@@ -607,28 +607,29 @@ impl SerializationDecoder {
 
 // TODO(eaplatanios): Review from here onwards.
 
-/// [`Value`] family whose [`Type`]s and stored constants have checked wire representations.
-pub trait SerializableValue: Value {
+/// [`Type`] that has a checked wire representation.
+pub trait SerializableType: Type {
+    /// Wire representation of this type.
+    type Serialized: Serialize + DeserializeOwned;
+
+    /// Encodes this type into its wire representation using `encoder`.
+    fn encode(&self, encoder: &mut SerializationEncoder) -> Result<Self::Serialized, SerializationError>;
+
+    /// Reconstructs and validates a type from its `wire` representation using `decoder`.
+    fn decode(wire: Self::Serialized, decoder: &SerializationDecoder) -> Result<Self, SerializationError>;
+}
+
+/// [`Value`] family whose stored constants have checked wire representations and whose [`Type`]s are
+/// [`SerializableType`]s.
+pub trait SerializableValue: Value<Type: SerializableType> {
     /// Wire representation of stored constants of this value family.
-    type Wire: Serialize + DeserializeOwned;
-
-    /// Wire representation of [`Typed::Type`] descriptors.
-    type TypeWire: Serialize + DeserializeOwned;
-
-    /// Encodes `r#type` into its wire representation using `encoder`.
-    fn encode_type(
-        r#type: &Self::Type,
-        encoder: &mut SerializationEncoder,
-    ) -> Result<Self::TypeWire, SerializationError>;
-
-    /// Reconstructs and validates a [`Typed::Type`] from its `wire` representation using `decoder`.
-    fn decode_type(wire: Self::TypeWire, decoder: &SerializationDecoder) -> Result<Self::Type, SerializationError>;
+    type Serialized: Serialize + DeserializeOwned;
 
     /// Encodes this constant value into its wire representation using `encoder`.
-    fn encode_value(&self, encoder: &mut SerializationEncoder) -> Result<Self::Wire, SerializationError>;
+    fn encode(&self, encoder: &mut SerializationEncoder) -> Result<Self::Serialized, SerializationError>;
 
     /// Reconstructs and validates a constant value from its `wire` representation using `decoder`.
-    fn decode_value(wire: Self::Wire, decoder: &SerializationDecoder) -> Result<Self, SerializationError>;
+    fn decode(wire: Self::Serialized, decoder: &SerializationDecoder) -> Result<Self, SerializationError>;
 }
 
 /// [`ReferenceAccessOperation`] family whose operation payloads and reference transforms have checked wire
@@ -637,7 +638,7 @@ pub trait SerializableOperation<V: SerializableValue>:
     ReferenceAccessOperation<Type = V::Type, Transform: Serialize + DeserializeOwned> + Sized
 {
     /// Wire representation of operation payloads in this family.
-    type Wire: Serialize + DeserializeOwned;
+    type Serialized: Serialize + DeserializeOwned;
 
     /// Validates cumulative transport budgets for one reference access `transform` using `encoder`.
     #[inline]
@@ -664,12 +665,12 @@ pub trait SerializableOperation<V: SerializableValue>:
         &self,
         input_types: &[V::Type],
         encoder: &mut SerializationEncoder,
-    ) -> Result<Self::Wire, SerializationError>;
+    ) -> Result<Self::Serialized, SerializationError>;
 
     /// Reconstructs an operation payload from its `wire` representation using the instruction's `input_types` and
     /// `decoder`.
     fn decode(
-        wire: Self::Wire,
+        wire: Self::Serialized,
         input_types: &[V::Type],
         decoder: &SerializationDecoder,
     ) -> Result<Self, SerializationError>;
@@ -713,9 +714,9 @@ pub struct SerializedProgram<T, C, O, R> {
 /// Wire representation of a [`Program`] over the [`SerializableValue`] family `V` and the [`SerializableOperation`]
 /// family `O`. Refer to the documentation of [`SerializedProgram`] for more information.
 pub type ProgramWire<V, O> = SerializedProgram<
-    <V as SerializableValue>::TypeWire,
-    <V as SerializableValue>::Wire,
-    <O as SerializableOperation<V>>::Wire,
+    <<V as Typed>::Type as SerializableType>::Serialized,
+    <V as SerializableValue>::Serialized,
+    <O as SerializableOperation<V>>::Serialized,
     <O as ReferenceAccessOperation>::Transform,
 >;
 
@@ -794,8 +795,8 @@ impl<V: SerializableValue, O: SerializableOperation<V>> Program<V, O, Vec<V>, Ve
                 .into_iter()
                 .map(|atom| {
                     Ok(match atom {
-                        SerializedAtom::Constant(value) => Atom::Constant(V::decode_value(value, decoder)?),
-                        SerializedAtom::Variable(r#type) => Atom::Variable(V::decode_type(r#type, decoder)?),
+                        SerializedAtom::Constant(value) => Atom::Constant(V::decode(value, decoder)?),
+                        SerializedAtom::Variable(r#type) => Atom::Variable(V::Type::decode(r#type, decoder)?),
                     })
                 })
                 .collect::<Result<Vec<Atom<V>>, SerializationError>>()?;
@@ -1011,7 +1012,10 @@ pub(crate) fn encode_program<V, O, Input, Output, E, K>(
     encoder: &mut E,
     wire_encoder: fn(&mut E) -> &mut SerializationEncoder,
     encode_operation: impl Fn(&O, &[V::Type], &mut E) -> Result<K, SerializationError>,
-) -> Result<SerializedProgram<V::TypeWire, V::Wire, K, O::Transform>, SerializationError>
+) -> Result<
+    SerializedProgram<<V::Type as SerializableType>::Serialized, V::Serialized, K, O::Transform>,
+    SerializationError,
+>
 where
     V: SerializableValue,
     O: SerializableOperation<V>,
@@ -1057,10 +1061,8 @@ where
                 .iter()
                 .map(|atom| {
                     Ok(match atom {
-                        Atom::Constant(value) => SerializedAtom::Constant(value.encode_value(wire_encoder(encoder))?),
-                        Atom::Variable(r#type) => {
-                            SerializedAtom::Variable(V::encode_type(r#type, wire_encoder(encoder))?)
-                        }
+                        Atom::Constant(value) => SerializedAtom::Constant(value.encode(wire_encoder(encoder))?),
+                        Atom::Variable(r#type) => SerializedAtom::Variable(r#type.encode(wire_encoder(encoder))?),
                     })
                 })
                 .collect::<Result<Vec<_>, SerializationError>>()?;
@@ -1330,7 +1332,7 @@ mod tests {
     /// Wire record of a [`TestSerializableOperation`].
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
-    enum TestOperationWire {
+    enum SerializedTestOperation {
         Add,
         DimensionAdd { left: SerializedDimension, right: SerializedDimension },
         ReferenceRead,
@@ -1483,44 +1485,44 @@ mod tests {
     }
 
     impl SerializableOperation<ArrayIrValue<Array>> for TestSerializableOperation {
-        type Wire = TestOperationWire;
+        type Serialized = SerializedTestOperation;
 
         fn encode(
             &self,
             _input_types: &[ArrayIrType],
             encoder: &mut SerializationEncoder,
-        ) -> Result<Self::Wire, SerializationError> {
+        ) -> Result<Self::Serialized, SerializationError> {
             Ok(match self {
-                Self::Add(_) => TestOperationWire::Add,
-                Self::DimensionAdd(operation) => TestOperationWire::DimensionAdd {
+                Self::Add(_) => SerializedTestOperation::Add,
+                Self::DimensionAdd(operation) => SerializedTestOperation::DimensionAdd {
                     left: operation.left_type().encode(encoder)?,
                     right: operation.right_type().encode(encoder)?,
                 },
-                Self::ReferenceRead(_) => TestOperationWire::ReferenceRead,
-                Self::ReferenceWrite(_) => TestOperationWire::ReferenceWrite,
-                Self::Call { slot_count } => TestOperationWire::Call { slot_count: *slot_count },
-                Self::Finalized { .. } => TestOperationWire::Finalized,
+                Self::ReferenceRead(_) => SerializedTestOperation::ReferenceRead,
+                Self::ReferenceWrite(_) => SerializedTestOperation::ReferenceWrite,
+                Self::Call { slot_count } => SerializedTestOperation::Call { slot_count: *slot_count },
+                Self::Finalized { .. } => SerializedTestOperation::Finalized,
             })
         }
 
         fn decode(
-            wire: Self::Wire,
+            wire: Self::Serialized,
             _input_types: &[ArrayIrType],
             decoder: &SerializationDecoder,
         ) -> Result<Self, SerializationError> {
             Ok(match wire {
-                TestOperationWire::Add => Self::Add(AddOperation::new()),
-                TestOperationWire::DimensionAdd { left, right } => Self::DimensionAdd(
+                SerializedTestOperation::Add => Self::Add(AddOperation::new()),
+                SerializedTestOperation::DimensionAdd { left, right } => Self::DimensionAdd(
                     DimensionAddOperation::new(
                         &DimensionType::decode(left, decoder)?,
                         &DimensionType::decode(right, decoder)?,
                     )
                     .map_err(ProgramError::from)?,
                 ),
-                TestOperationWire::ReferenceRead => Self::ReferenceRead(ReferenceReadOperation::new()),
-                TestOperationWire::ReferenceWrite => Self::ReferenceWrite(ReferenceWriteOperation::new()),
-                TestOperationWire::Call { slot_count } => Self::Call { slot_count },
-                TestOperationWire::Finalized => Self::Finalized { finalized: false },
+                SerializedTestOperation::ReferenceRead => Self::ReferenceRead(ReferenceReadOperation::new()),
+                SerializedTestOperation::ReferenceWrite => Self::ReferenceWrite(ReferenceWriteOperation::new()),
+                SerializedTestOperation::Call { slot_count } => Self::Call { slot_count },
+                SerializedTestOperation::Finalized => Self::Finalized { finalized: false },
             })
         }
 
@@ -2492,7 +2494,7 @@ mod tests {
 
         // An error of the finalization hook, which runs before type inference.
         let mut invalid = wire.clone();
-        invalid.regions[0].instructions[0].operation = TestOperationWire::Finalized;
+        invalid.regions[0].instructions[0].operation = SerializedTestOperation::Finalized;
         assert_eq!(
             TestProgram::decode(invalid, &decoder).unwrap_err(),
             SerializationError::invalid("`test_finalized` expects 1 input"),
@@ -2557,7 +2559,7 @@ mod tests {
         let decoder = SerializationDecoder::new(Vec::new());
 
         // The operation record holds no transforms. They are reattached from the descriptor of the instruction.
-        assert_eq!(wire.regions[0].instructions[0].operation, TestOperationWire::ReferenceRead);
+        assert_eq!(wire.regions[0].instructions[0].operation, SerializedTestOperation::ReferenceRead);
         let decoded = TestProgram::decode(wire.clone(), &decoder).unwrap();
         assert_eq!(decoded.instructions()[0].operation(), program.instructions()[0].operation());
 
@@ -2696,7 +2698,7 @@ mod tests {
                 inputs: vec![0],
                 outputs: vec![1],
                 instructions: vec![SerializedInstruction {
-                    operation: TestOperationWire::Call { slot_count: 1 },
+                    operation: SerializedTestOperation::Call { slot_count: 1 },
                     reference_transforms: vec![],
                     inputs: vec![0],
                     outputs: vec![1],

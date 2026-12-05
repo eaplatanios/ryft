@@ -31,7 +31,8 @@ mod benchmark {
 
     use ryft::pjrt::{ClientOptions, GpuClientOptions, GpuMemoryAllocator, GpuPlatform};
     use ryft::xla::{
-        Array, CompilationOptions, CompileTracer, CompiledFunctionDispatcher, Error as XlaError, Platform, Session, jit,
+        Array, ArrayCompilationTracer, CompilationOptions, CompiledFunctionDispatcher, Error as XlaError, Platform,
+        Session, jit,
     };
     use ryft::{
         Add, ArrayMemberType, ArrayOperations, ArrayType, AttentionConfiguration, AttentionInputs, DataType,
@@ -946,13 +947,13 @@ mod benchmark {
         let mut compile_seconds = None;
         let mut pass: Box<dyn FnMut() -> BenchmarkResult<(f32, f64)> + '_> = if configuration.jit {
             let dispatcher: CompiledFunctionDispatcher<_, (), (Model<ArrayType>, Inputs<ArrayType>), ArrayType> = jit(
-                |(), (model, inputs): (Model<CompileTracer>, Inputs<CompileTracer>)| {
+                |(), (model, inputs): (Model<ArrayCompilationTracer>, Inputs<ArrayCompilationTracer>)| {
                     let attention = dot_product_attention
                         .as_ref()
-                        .map(|attention| move |inputs: AttentionInputs<CompileTracer>| attention.call(inputs));
+                        .map(|attention| move |inputs: AttentionInputs<ArrayCompilationTracer>| attention.call(inputs));
                     let softmax =
-                        softmax_composite.as_ref().map(|softmax| move |scores: CompileTracer| softmax.call(scores));
-                    let attention: Functions<'_, CompileTracer> = Functions {
+                        softmax_composite.as_ref().map(|softmax| move |scores: ArrayCompilationTracer| softmax.call(scores));
+                    let attention: Functions<'_, ArrayCompilationTracer> = Functions {
                         attention: attention.as_ref().map(|attention| attention as &dyn Fn(_) -> _),
                         softmax: softmax.as_ref().map(|softmax| softmax as &dyn Fn(_) -> _),
                     };

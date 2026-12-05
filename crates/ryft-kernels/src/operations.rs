@@ -839,7 +839,7 @@ pub enum SerializedKernelOperation {
 }
 
 impl<Extension: KernelExtension> SerializableOperation<ArrayIrValue<Array>> for KernelOperation<Extension> {
-    type Wire = SerializedKernelOperation;
+    type Serialized = SerializedKernelOperation;
 
     #[inline]
     fn validate_encoded_transform(
@@ -863,9 +863,7 @@ impl<Extension: KernelExtension> SerializableOperation<ArrayIrValue<Array>> for 
         encoder: &mut SerializationEncoder,
     ) -> Result<SerializedKernelOperation, SerializationError> {
         Ok(match self {
-            Self::Portable(operation) => {
-                SerializedKernelOperation::Portable(operation.encode(input_types, encoder)?)
-            }
+            Self::Portable(operation) => SerializedKernelOperation::Portable(operation.encode(input_types, encoder)?),
             Self::Call(operation) => {
                 return Err(SerializationError::unsupported(format!("nested `{}`", operation.name())));
             }

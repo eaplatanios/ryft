@@ -831,30 +831,16 @@ impl LiteralIdentity for Array {
 }
 
 impl SerializableValue for Array {
-    type Wire = SerializedArray;
-    type TypeWire = SerializedArrayType;
+    type Serialized = SerializedArray;
 
     #[inline]
-    fn encode_type(
-        r#type: &ArrayType,
-        encoder: &mut SerializationEncoder,
-    ) -> Result<SerializedArrayType, SerializationError> {
-        r#type.encode(encoder)
+    fn encode(&self, encoder: &mut SerializationEncoder) -> Result<SerializedArray, SerializationError> {
+        Array::encode(self, encoder)
     }
 
     #[inline]
-    fn decode_type(wire: SerializedArrayType, decoder: &SerializationDecoder) -> Result<ArrayType, SerializationError> {
-        ArrayType::decode(wire, decoder)
-    }
-
-    #[inline]
-    fn encode_value(&self, encoder: &mut SerializationEncoder) -> Result<SerializedArray, SerializationError> {
-        self.encode(encoder)
-    }
-
-    #[inline]
-    fn decode_value(wire: SerializedArray, decoder: &SerializationDecoder) -> Result<Self, SerializationError> {
-        Self::decode(wire, decoder)
+    fn decode(wire: SerializedArray, decoder: &SerializationDecoder) -> Result<Self, SerializationError> {
+        Array::decode(wire, decoder)
     }
 }
 

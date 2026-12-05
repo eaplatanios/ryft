@@ -748,7 +748,7 @@ mod tests {
         cpu_client, device_mesh_2x2, execution_client, logical_mesh_2x2, replicated_array, values_from_bytes,
         values_to_bytes,
     };
-    use crate::{CompilationOptions, CompileTracer, CompiledFunction, Session, compile};
+    use crate::{ArrayCompilationTracer, CompilationOptions, CompiledFunction, Session, compile};
 
     use super::*;
 
@@ -1398,7 +1398,7 @@ mod tests {
         let extent = DimensionVariable::new("n", DimensionBounds::new(0, Some(7)).unwrap());
         let bounded_type = ArrayType::new(DataType::Boolean, Shape::new(vec![extent.into(), Dimension::Static(3)]));
         let negation: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x: CompileTracer| !x, bounded_type, &session, CompilationOptions::new(mesh.clone())).unwrap();
+            compile(|x: ArrayCompilationTracer| !x, bounded_type, &session, CompilationOptions::new(mesh.clone())).unwrap();
         let empty_type = ArrayType::new_static(DataType::Boolean, [0, 3]);
         let input = Array::from_host_buffer(&session, empty_type, Some(mesh.clone()), None, Vec::new()).unwrap();
         let output = negation.executable().execute(&session, input).unwrap();

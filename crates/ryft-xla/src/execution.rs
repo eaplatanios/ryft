@@ -2408,9 +2408,9 @@ mod tests {
         values_from_bytes, values_to_bytes,
     };
     use crate::{
-        Array, CompilationOptions, CompileTracer, Constant, Error, ExecutionError, Operation, PRINT_CUSTOM_CALL_TARGET,
-        Platform, Reference, RetainedArray, RuntimeError, RuntimeExtension, RuntimeExtensions, RuntimeProvider,
-        Session, StatefulCompiledFunction, Type, Value, compile_statefully, stage,
+        Array, ArrayCompilationTracer, CompilationOptions, Constant, Error, ExecutionError, Operation,
+        PRINT_CUSTOM_CALL_TARGET, Platform, Reference, RetainedArray, RuntimeError, RuntimeExtension,
+        RuntimeExtensions, RuntimeProvider, Session, StatefulCompiledFunction, Type, Value, compile_statefully, stage,
     };
 
     use super::*;
@@ -3348,7 +3348,7 @@ mod tests {
         // Staged types record no placement over auto mesh axes, so overrides and runtime placements over them leave
         // the same staged input type.
         let staged_type = vector_type.with_sharding(sharded.without_auto_axes()).unwrap();
-        let lower = |function: fn(CompileTracer, &Placement) -> CompileTracer, options: CompilationOptions| {
+        let lower = |function: fn(ArrayCompilationTracer, &Placement) -> ArrayCompilationTracer, options: CompilationOptions| {
             let target = Placement::new(mesh.clone(), sharded.clone()).unwrap();
             stage::<_, ArrayType, ArrayType>(move |input| function(input, &target), staged_type.clone(), options)
                 .unwrap()
@@ -3362,14 +3362,14 @@ mod tests {
             assert_eq!(program_array(&output).copy_to_host().unwrap().elements::<f32>().unwrap(), vec![2.0, 4.0]);
             program_array(&output).is_committed()
         };
-        let double = |input: CompileTracer, _: &Placement| input.clone() + input;
+        let double = |input: ArrayCompilationTracer, _: &Placement| input.clone() + input;
         let double_and_place =
-            |input: CompileTracer, target: &Placement| (input.clone() + input).place(target, None).unwrap();
-        let place_and_double = |input: CompileTracer, target: &Placement| {
+            |input: ArrayCompilationTracer, target: &Placement| (input.clone() + input).place(target, None).unwrap();
+        let place_and_double = |input: ArrayCompilationTracer, target: &Placement| {
             let placed = input.place(target, None).unwrap();
             placed.clone() + placed
         };
-        let constrain_and_double = |input: CompileTracer, target: &Placement| {
+        let constrain_and_double = |input: ArrayCompilationTracer, target: &Placement| {
             let constrained = input.constrain_sharding(target.sharding()).unwrap();
             constrained.clone() + constrained
         };
@@ -3392,7 +3392,7 @@ mod tests {
         // A request commits every output of the function, including outputs that it does not reach.
         let target = Placement::new(mesh.clone(), sharded.clone()).unwrap();
         let staged = stage::<_, ArrayType, (ArrayType, ArrayType)>(
-            move |input: CompileTracer| {
+            move |input: ArrayCompilationTracer| {
                 let placed = input.clone().place(&target, None).unwrap();
                 (placed.clone() + placed, input)
             },
@@ -3515,7 +3515,7 @@ mod tests {
         assert!(!uncommitted.is_committed());
         let execute = |mesh: &DeviceMesh| {
             let staged = stage::<_, ArrayType, (ArrayType, ArrayType)>(
-                |input: CompileTracer| (input.clone() + input.clone(), input),
+                |input: ArrayCompilationTracer| (input.clone() + input.clone(), input),
                 replicated_vector_type(mesh, 2),
                 CompilationOptions::new(mesh.clone()),
             )
@@ -3557,7 +3557,7 @@ mod tests {
         let execute = |first: &Array, second: &Array| {
             let (first, second) = (RetainedArray::new(first), RetainedArray::new(second));
             let staged = stage::<_, ArrayType, ArrayType>(
-                move |input: CompileTracer| {
+                move |input: ArrayCompilationTracer| {
                     let context = input.value().context().clone();
                     let first = context.lift(Constant::Session(first)).unwrap();
                     let second = context.lift(Constant::Session(second)).unwrap();
@@ -4314,7 +4314,7 @@ mod tests {
             .unwrap()
         };
         let function = crate::compile::<_, ArrayType, ArrayType>(
-            |x: CompileTracer| x.place(&None::<Placement>, None).unwrap(),
+            |x: ArrayCompilationTracer| x.place(&None::<Placement>, None).unwrap(),
             scalar_type.clone(),
             &session,
             CompilationOptions::new(mesh.clone()),
@@ -4394,7 +4394,7 @@ mod tests {
             let pending = replicated.clone().with_unreduced_axes(["x"]).unwrap().with_unreduced_kind(kind).unwrap();
             for function_mesh in [mesh.clone(), single_device_mesh.clone()] {
                 let compiled = crate::CompiledFunction::<ArrayType, ArrayType>::compile(
-                    |_, captures: Vec<CompileTracer>, x: CompileTracer| Ok(x.add(&captures[0]).unwrap()),
+                    |_, captures: Vec<ArrayCompilationTracer>, x: ArrayCompilationTracer| Ok(x.add(&captures[0]).unwrap()),
                     vec![input(&pending)],
                     scalar_type.clone(),
                     &session,
@@ -4413,7 +4413,7 @@ mod tests {
             }
         }
         let other_topology = crate::compile::<_, ArrayType, ArrayType>(
-            |x: CompileTracer| x.place(&None::<Placement>, None).unwrap(),
+            |x: ArrayCompilationTracer| x.place(&None::<Placement>, None).unwrap(),
             scalar_type.clone(),
             &session,
             CompilationOptions::new(single_device_mesh),
@@ -4521,7 +4521,7 @@ mod tests {
             let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 0);
             let zero_type = ArrayType::scalar(DataType::Zero).with_sharding(replicated.clone()).unwrap();
             let identity = crate::compile::<_, ArrayType, ArrayType>(
-                |x: CompileTracer| x,
+                |x: ArrayCompilationTracer| x,
                 zero_type.clone(),
                 &session,
                 CompilationOptions::new(mesh.clone()),
@@ -5140,7 +5140,7 @@ mod tests {
             let session = Session::builder().client(client).host_padding_byte_limit(limit).build().unwrap();
             let declared_type = bounded_vector_type(replicated.clone()).with_memory(memory);
             let identity = crate::compile::<_, ArrayType, ArrayType>(
-                |x: CompileTracer| x,
+                |x: ArrayCompilationTracer| x,
                 declared_type.clone(),
                 &session,
                 CompilationOptions::new(mesh.clone()),
@@ -5195,7 +5195,7 @@ mod tests {
             let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(5)).unwrap());
             let declared_type = typed(ArrayType::new(DataType::F32, Shape::new(vec![extent.into()])));
             let identity = crate::compile::<_, ArrayType, ArrayType>(
-                |x: CompileTracer| x,
+                |x: ArrayCompilationTracer| x,
                 declared_type,
                 &session,
                 CompilationOptions::new(mesh.clone()).with_input_shardings(vec![pending.clone()]),
@@ -5241,7 +5241,7 @@ mod tests {
             let split = Sharding::new(logical_mesh, vec![ShardingDimension::sharded(["x"])]).unwrap();
             let extent = DimensionVariable::new("n", DimensionBounds::new(1, Some(5)).unwrap());
             let identity = crate::compile::<_, ArrayType, ArrayType>(
-                |x: CompileTracer| x,
+                |x: ArrayCompilationTracer| x,
                 ArrayType::new(DataType::F32, Shape::new(vec![extent.into()])),
                 &session,
                 CompilationOptions::new(mesh.clone()),
@@ -5287,7 +5287,7 @@ mod tests {
         let pending = Sharding::replicated(logical_mesh, 1).with_unreduced_axes(["x"]).unwrap();
         let extent = DimensionVariable::new("n", DimensionBounds::new(1, Some(5)).unwrap());
         let identity = crate::compile::<_, ArrayType, ArrayType>(
-            |x: CompileTracer| x,
+            |x: ArrayCompilationTracer| x,
             ArrayType::new(DataType::F32, Shape::new(vec![extent.into()])),
             &session,
             CompilationOptions::new(mesh.clone()).with_input_shardings(vec![pending.clone()]),
@@ -5355,7 +5355,7 @@ mod tests {
             let replicated = Sharding::replicated(logical_mesh, 1);
             let extent = DimensionVariable::new("n", DimensionBounds::new(1, Some(5)).unwrap());
             let identity = crate::compile::<_, ArrayType, ArrayType>(
-                |x: CompileTracer| x,
+                |x: ArrayCompilationTracer| x,
                 ArrayType::new(DataType::Zero, Shape::new(vec![extent.into()])),
                 &session,
                 CompilationOptions::new(mesh.clone()).with_input_shardings(vec![replicated.clone()]),
@@ -5402,7 +5402,7 @@ mod tests {
             [(replicated, vec![1f32, 2., 3., 4.], Ok(vec![1f32, 2., 3., 4.])), (split, vec![1f32, 2.], Err(missing))]
         {
             let identity = crate::compile::<_, ArrayType, ArrayType>(
-                |x: CompileTracer| x,
+                |x: ArrayCompilationTracer| x,
                 vector_type.clone(),
                 &session,
                 CompilationOptions::new(mesh.clone()).with_input_shardings(vec![sharding.clone()]),
@@ -5455,7 +5455,7 @@ mod tests {
         ];
         for (source, expected_sharding, tiles, expected) in cases {
             let identity = crate::compile::<_, ArrayType, ArrayType>(
-                |x: CompileTracer| x,
+                |x: ArrayCompilationTracer| x,
                 vector_type.clone(),
                 &session,
                 CompilationOptions::new(mesh.clone()).with_input_shardings(vec![expected_sharding.clone()]),
@@ -5494,7 +5494,7 @@ mod tests {
         let matrix_type = ArrayType::new_static(DataType::F32, [4, 2]).with_layout(layout);
         let replicated = Sharding::replicated(renamed.logical_mesh().clone(), 2);
         let identity = crate::compile::<_, ArrayType, ArrayType>(
-            |x: CompileTracer| x,
+            |x: ArrayCompilationTracer| x,
             matrix_type.clone(),
             &session,
             CompilationOptions::new(renamed).with_input_shardings(vec![replicated]),
@@ -5590,7 +5590,7 @@ mod tests {
             };
             let extent = DimensionVariable::new("n", DimensionBounds::new(1, Some(5)).unwrap());
             let identity = crate::compile::<_, ArrayType, ArrayType>(
-                |x: CompileTracer| x,
+                |x: ArrayCompilationTracer| x,
                 ArrayType::new(DataType::F32, Shape::new(vec![extent.into()]))
                     .with_sharding(marked.clone())
                     .unwrap(),

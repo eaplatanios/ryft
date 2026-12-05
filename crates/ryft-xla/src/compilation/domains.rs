@@ -2095,8 +2095,8 @@ mod tests {
     use ryft_core::ConstrainShardingOperation;
 
     use crate::compilation::functions::{
-        CompileTracer, CompiledFunction, CompiledFunctionDispatcher, StagedFunction, StatefulCompiledFunction, compile,
-        jit, stage,
+        ArrayCompilationTracer, CompiledFunction, CompiledFunctionDispatcher, StagedFunction, StatefulCompiledFunction,
+        compile, jit, stage,
     };
     use crate::compilation::options::{ExtentBucketing, InputExtentBucketing, SessionCompilationOptions};
     use crate::compilation::tests::{OutputAssignmentFixture, external_reference_read_program};
@@ -2745,7 +2745,7 @@ mod tests {
             let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
             let input_type = ArrayType::new_static(DataType::F32, [length, extent]);
             let function = compile::<_, ArrayType, ArrayType>(
-                |stack: CompileTracer| {
+                |stack: ArrayCompilationTracer| {
                     let scanned = scan(
                         |_, (), slice| {
                             let capture = ImportingContext::<Session, ThroughCapture>::import(
@@ -2835,7 +2835,7 @@ mod tests {
         let caller = |capture: &Array, length: usize| {
             let (function, input) = compiled(capture, length)?;
             let caller = compile::<_, ArrayType, ArrayType>(
-                |x: CompileTracer| function.call(x).unwrap(),
+                |x: ArrayCompilationTracer| function.call(x).unwrap(),
                 input.r#type().into_owned(),
                 &session,
                 CompilationOptions::new(mesh.clone()),
@@ -2915,7 +2915,7 @@ mod tests {
         // constant of the capture of the callee was counted as a read of the capture zero of the function, which
         // rejected the first function with the error of the second.
         let input_type = |length: usize| ArrayType::new_static(DataType::F32, [length, 4]);
-        let scan_adding = |stack: CompileTracer, capture: &Array| {
+        let scan_adding = |stack: ArrayCompilationTracer, capture: &Array| {
             let scanned = scan(
                 |_, (), slice| {
                     let capture = ImportingContext::<Session, ThroughCapture>::import(
@@ -2943,14 +2943,14 @@ mod tests {
         };
         let nested = |outer: &Array, outer_length: usize, inner: &Array, inner_length: usize| {
             let callee = compile::<_, ArrayType, ArrayType>(
-                |stack: CompileTracer| scan_adding(stack, inner),
+                |stack: ArrayCompilationTracer| scan_adding(stack, inner),
                 input_type(inner_length),
                 &session,
                 CompilationOptions::new(mesh.clone()),
             )?;
             let types = (input_type(outer_length), input_type(inner_length));
             let function = compile::<_, (ArrayType, ArrayType), (ArrayType, ArrayType)>(
-                |(first, second): (CompileTracer, CompileTracer)| {
+                |(first, second): (ArrayCompilationTracer, ArrayCompilationTracer)| {
                     (scan_adding(first, outer), callee.call(second).unwrap())
                 },
                 types.clone(),
@@ -3003,7 +3003,7 @@ mod tests {
             });
             let caller = compiled().and_then(|(function, types, inputs)| {
                 let caller = compile::<_, (ArrayType, ArrayType), (ArrayType, ArrayType)>(
-                    |inputs: (CompileTracer, CompileTracer)| function.call(inputs).unwrap(),
+                    |inputs: (ArrayCompilationTracer, ArrayCompilationTracer)| function.call(inputs).unwrap(),
                     types,
                     &session,
                     CompilationOptions::new(mesh.clone()),
@@ -3041,7 +3041,7 @@ mod tests {
         let predicate_type = replicated_scalar_type(&mesh, DataType::Boolean);
         let vector_type = replicated_vector_type(&mesh, 4);
         let staged = StagedFunction::<(ArrayType, ArrayType), ArrayType>::stage(
-            |_, _, (predicate, x): (CompileTracer, CompileTracer)| {
+            |_, _, (predicate, x): (ArrayCompilationTracer, ArrayCompilationTracer)| {
                 type BranchTracer = Tracer<NestedTracingContext<TracingContext<Constant, Operation, Value>>>;
                 let capture = foreign_capture.clone();
                 let (live, _) = predicate.into_value().condition(
@@ -3626,14 +3626,14 @@ mod tests {
         // Both an output that forwards an input and one produced by an explicit placement retain the requested
         // metadata. The anonymous type omits its sharding, and every executable buffer holds the full extent.
         let identity = compile::<_, ArrayType, ArrayType>(
-            |x: CompileTracer| x,
+            |x: ArrayCompilationTracer| x,
             r#type.clone(),
             &session,
             options().with_input_shardings(vec![unconstrained.clone()]),
         )
         .unwrap();
         let placed = compile::<_, ArrayType, ArrayType>(
-            |x: CompileTracer| x.place(&target, None).unwrap(),
+            |x: ArrayCompilationTracer| x.place(&target, None).unwrap(),
             r#type.clone(),
             &session,
             options(),
@@ -6517,7 +6517,7 @@ mod tests {
         for (source, forward_rendering, reverse_rendering) in cases {
             let options = || PlacementOptions::to(PlacementRequest::from(Memory::Device)).with_source(source.clone());
             let forward = compile::<_, ArrayType, ArrayType>(
-                |x: CompileTracer| session.place(x, options()).unwrap(),
+                |x: ArrayCompilationTracer| session.place(x, options()).unwrap(),
                 r#type.clone(),
                 &session,
                 CompilationOptions::new(mesh.clone()),
@@ -6529,7 +6529,7 @@ mod tests {
             assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
 
             let reverse = compile::<_, (ArrayType, ArrayType), ArrayType>(
-                |(x, seed): (CompileTracer, CompileTracer)| {
+                |(x, seed): (ArrayCompilationTracer, ArrayCompilationTracer)| {
                     let (_, pullback) = differentiate_at(x).vjp(|x| Ok(session.place(x, options()).unwrap())).unwrap();
                     pullback.apply_materialized(seed).unwrap()
                 },
@@ -6582,7 +6582,7 @@ mod tests {
             let eager = session.place(input.clone(), options()).map(|output| observe(&output));
             let error = RefCell::new(None);
             let compiled = compile::<_, ArrayType, ArrayType>(
-                |x: CompileTracer| {
+                |x: ArrayCompilationTracer| {
                     session.place(x.clone(), options()).unwrap_or_else(|failure| {
                         error.replace(Some(failure));
                         x
@@ -6604,7 +6604,7 @@ mod tests {
         // Returns the error of compiling the reverse mode program of the same placement for the mesh of `input`.
         let reverse = |input: &Array, source: &PlacementRequest| {
             compile::<_, (ArrayType, ArrayType), ArrayType>(
-                |(x, seed): (CompileTracer, CompileTracer)| {
+                |(x, seed): (ArrayCompilationTracer, ArrayCompilationTracer)| {
                     let (_, pullback) =
                         differentiate_at(x).vjp(|x| Ok(session.place(x, options(source)).unwrap())).unwrap();
                     pullback.apply_materialized(seed).unwrap()
@@ -6868,7 +6868,7 @@ mod tests {
         let input_type = ArrayType::new_static(DataType::F32, [2]);
         let place_error = |device: Device, mesh: &DeviceMesh| {
             compile::<_, ArrayType, ArrayType>(
-                |input: CompileTracer| session.place(input, PlacementOptions::to(device)).unwrap(),
+                |input: ArrayCompilationTracer| session.place(input, PlacementOptions::to(device)).unwrap(),
                 input_type.clone(),
                 &session,
                 CompilationOptions::new(mesh.clone()),
@@ -6948,7 +6948,7 @@ mod tests {
             let source = Some(PlacementRequest::from(devices[0]));
             let options = PlacementOptions::<PlacementRequest>::new(target, source, None, None);
             let compiled = compile::<_, ArrayType, ArrayType>(
-                |input: CompileTracer| session.place(input, options.clone()).unwrap(),
+                |input: ArrayCompilationTracer| session.place(input, options.clone()).unwrap(),
                 input_type.clone(),
                 &session,
                 CompilationOptions::new(mesh.clone()),

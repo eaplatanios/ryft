@@ -398,7 +398,7 @@ mod tests {
     use crate::sessions::tests::{domain_mesh, read_first_shard, replicated_vector_type};
     use crate::tests::{cpu_client, execution_client, test_compilation_options, values_from_bytes, values_to_bytes};
     use crate::{
-        Array, ArrayConstant, ArrayTracer, CompilationOptions, CompileTracer, CompiledFunction, Constant,
+        Array, ArrayCompilationTracer, ArrayConstant, ArrayTracer, CompilationOptions, CompiledFunction, Constant,
         ExecutionArguments, FromPjrt, ProgramLoweringExtension, ProgramLoweringOptions, Session, TracedProgram, Value,
         compile, trace_with_context,
     };
@@ -1235,7 +1235,7 @@ mod tests {
             // A compiled batched function.
             let error = RefCell::new(None::<String>);
             let compiled: Result<CompiledFunction<(ArrayType, ArrayType), ArrayType>, _> = compile(
-                |(x, u): (CompileTracer, CompileTracer)| {
+                |(x, u): (ArrayCompilationTracer, ArrayCompilationTracer)| {
                     batched_combine!(state, x.clone(), u).unwrap_or_else(|message| {
                         error.replace(Some(diagnostic(message)));
                         x

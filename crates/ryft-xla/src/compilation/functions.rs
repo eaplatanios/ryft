@@ -1,5 +1,3 @@
-// TODO(eaplatanios): Review this module.
-
 use std::borrow::Cow;
 use std::fmt::Debug;
 use std::hash::Hash;
@@ -26,22 +24,10 @@ use crate::compilation::{CompilationError, ProgramBoundarySide};
 use crate::execution::{validate_input_type, validate_runtime_outputs};
 use crate::{Array, Constant, Error, ExecutionError, Operation, Session, Type, Value};
 
-/// Array IR tracer retained by the experimental stateful XLA program.
-///
-/// # Stability
-///
-/// This alias is experimental while the external reference ABI is evolving.
-pub type StatefulCompileTracer = Tracer<DomainTracingContext<Session, Value>>;
+// TODO(eaplatanios): Review from here onwards.
 
 /// Tracer leaf exposed by the public XLA compilation facade over arrays.
-pub type CompileTracer = ProjectedValue<ArrayType, StatefulCompileTracer>;
-
-/// Heterogeneous XLA runtime value used by the stateful compilation facade.
-///
-/// # Stability
-///
-/// This alias is experimental while the external reference ABI is evolving.
-pub type StatefulValue = Value;
+pub type ArrayCompilationTracer = ProjectedValue<ArrayType, CompilationTracer<Session>>;
 
 /// Retained XLA JIT dispatcher over arrays with explicit static parameters on the host.
 ///
@@ -97,14 +83,14 @@ where
     In::Family: ParameterizedFamily<Type>
         + ParameterizedFamily<Constant>
         + ParameterizedFamily<Array>
-        + ParameterizedFamily<StatefulValue>
-        + ParameterizedFamily<StatefulCompileTracer>,
+        + ParameterizedFamily<Value>
+        + ParameterizedFamily<CompilationTracer<Session>>,
     Out: Parameterized<ArrayType>,
     Out::Family: ParameterizedFamily<Type>
         + ParameterizedFamily<Constant>
         + ParameterizedFamily<Array>
-        + ParameterizedFamily<StatefulValue>
-        + ParameterizedFamily<StatefulCompileTracer>,
+        + ParameterizedFamily<Value>
+        + ParameterizedFamily<CompilationTracer<Session>>,
 {
     /// Executes a specialization with public array inputs, compiling it on a miss and reusing it on warm invocations.
     /// The array IR runtime outputs are projected back to the array representation of the output container family.
@@ -112,19 +98,19 @@ where
     where
         F: Fn(
             Static,
-            ProgramParameterValues<In, StatefulCompileTracer>,
-        ) -> Result<ProgramParameterValues<Out, StatefulCompileTracer>, Error>,
+            ProgramParameterValues<In, CompilationTracer<Session>>,
+        ) -> Result<ProgramParameterValues<Out, CompilationTracer<Session>>, Error>,
         ProgramParameters<In>: Parameterized<Type, To<Type> = ProgramParameters<In>>,
         ProgramParameters<Out>: Parameterized<Type, To<Type> = ProgramParameters<Out>>,
-        ProgramParameterValues<In, StatefulValue>: Parameterized<StatefulValue, To<Type> = ProgramParameters<In>>,
-        ProgramParameterValues<Out, StatefulCompileTracer>: Parameterized<
-                StatefulCompileTracer,
+        ProgramParameterValues<In, Value>: Parameterized<Value, To<Type> = ProgramParameters<In>>,
+        ProgramParameterValues<Out, CompilationTracer<Session>>: Parameterized<
+                CompilationTracer<Session>,
                 To<Type> = ProgramParameters<Out>,
                 To<Constant> = ProgramConstants<Out>,
             >,
     {
-        let inputs = lift_values::<In, StatefulValue>(inputs)?;
-        Ok(project_values::<Out, StatefulValue>(self.function.execute(static_parameters, inputs)?)?)
+        let inputs = lift_values::<In, Value>(inputs)?;
+        Ok(project_values::<Out, Value>(self.function.execute(static_parameters, inputs)?)?)
     }
 
     /// Calls the staged specialization of this dispatcher for `static_parameters` and the abstract types of `inputs` as
@@ -145,8 +131,8 @@ where
     where
         F: Fn(
             Static,
-            ProgramParameterValues<In, StatefulCompileTracer>,
-        ) -> Result<ProgramParameterValues<Out, StatefulCompileTracer>, Error>,
+            ProgramParameterValues<In, CompilationTracer<Session>>,
+        ) -> Result<ProgramParameterValues<Out, CompilationTracer<Session>>, Error>,
         L: CoreValue<Type = ArrayType, Domain = ProjectedContext<C, ArrayType>>,
         C: Context<Type = Type, Constant = Constant, Operation = Operation>
             + ContextProjection<ArrayType>
@@ -184,8 +170,8 @@ where
     where
         F: Fn(
             Static,
-            ProgramParameterValues<In, StatefulCompileTracer>,
-        ) -> Result<ProgramParameterValues<Out, StatefulCompileTracer>, Error>,
+            ProgramParameterValues<In, CompilationTracer<Session>>,
+        ) -> Result<ProgramParameterValues<Out, CompilationTracer<Session>>, Error>,
         C: Context<Type = Type, Constant = Constant, Operation = Operation>
             + ImportingContext<Session, Path>
             + NamedAxes
@@ -244,32 +230,32 @@ pub fn jit<F, Static, In, Out>(
 ) -> CompiledFunctionDispatcher<
     impl Fn(
         Static,
-        ProgramParameterValues<In, StatefulCompileTracer>,
-    ) -> Result<ProgramParameterValues<Out, StatefulCompileTracer>, Error>,
+        ProgramParameterValues<In, CompilationTracer<Session>>,
+    ) -> Result<ProgramParameterValues<Out, CompilationTracer<Session>>, Error>,
     Static,
     In,
     Out,
 >
 where
-    F: Fn(Static, In::To<CompileTracer>) -> Result<Out::To<CompileTracer>, Error>,
+    F: Fn(Static, In::To<ArrayCompilationTracer>) -> Result<Out::To<ArrayCompilationTracer>, Error>,
     Static: Clone + Debug + Eq + Hash,
     In: Parameterized<ArrayType>,
     In::ParameterStructure: Eq + Hash,
     In::Family: ParameterizedFamily<Type>
         + ParameterizedFamily<Constant>
-        + ParameterizedFamily<StatefulCompileTracer>
-        + ParameterizedFamily<CompileTracer>,
+        + ParameterizedFamily<CompilationTracer<Session>>
+        + ParameterizedFamily<ArrayCompilationTracer>,
     Out: Parameterized<ArrayType>,
     Out::Family: ParameterizedFamily<Type>
         + ParameterizedFamily<Constant>
-        + ParameterizedFamily<StatefulCompileTracer>
-        + ParameterizedFamily<CompileTracer>,
+        + ParameterizedFamily<CompilationTracer<Session>>
+        + ParameterizedFamily<ArrayCompilationTracer>,
 {
     // Executable and staged specializations both trace this closure, so both stage the output sharding overrides.
     let output_shardings = options.output_shardings().map(<[Sharding]>::to_vec);
     let function = move |static_parameters, inputs| {
-        let outputs = function(static_parameters, project_values::<In, StatefulCompileTracer>(inputs)?)?;
-        place_outputs(lift_values::<Out, StatefulCompileTracer>(outputs)?, output_shardings.as_deref())
+        let outputs = function(static_parameters, project_values::<In, CompilationTracer<Session>>(inputs)?)?;
+        place_outputs(lift_values::<Out, CompilationTracer<Session>>(outputs)?, output_shardings.as_deref())
     };
     CompiledFunctionDispatcher { function: session.jit_with_options(function, options) }
 }
@@ -277,17 +263,12 @@ where
 /// Retained heterogeneous XLA JIT dispatcher whose calls may bind external references.
 ///
 /// The dispatcher retains one compiled specialization per combination of static parameters and input types, exactly
-/// like [`CompiledFunctionDispatcher`], but its boundary is the heterogeneous [`StatefulValue`] family, whose leaves of
+/// like [`CompiledFunctionDispatcher`], but its boundary is the heterogeneous [`Value`] family, whose leaves of
 /// reference type bind live [`ryft_core::ArrayReference`] values at call time instead of immutable arrays. Every
 /// reference leaf must be an unrenamed root handle whose type refines the effective compiled boundary, including its
 /// declared sharding and memory. A read-only bounded dynamic reference may refine its finite replicated declaration.
 /// The runtime snapshots every reference, releases its state locks at the backend submission handoff, and publishes
 /// read leases that carry the completion of the call, or hidden final states, before public outputs are exposed.
-///
-/// # Stability
-///
-/// This external state surface is experimental. Ordinary [`CompiledFunctionDispatcher`] calls remain the stable
-/// boundary over arrays.
 pub struct StatefulCompiledFunctionDispatcher<
     F,
     Static: Clone + Debug + Eq + Hash,
@@ -324,16 +305,15 @@ where
     In: Parameterized<Type>,
     In::ParameterStructure: Eq + Hash,
     In::Family:
-        ParameterizedFamily<Constant> + ParameterizedFamily<StatefulValue> + ParameterizedFamily<StatefulCompileTracer>,
-    In::To<StatefulValue>:
-        Parameterized<StatefulValue, Family = In::Family, ParameterStructure = In::ParameterStructure, To<Type> = In>,
+        ParameterizedFamily<Constant> + ParameterizedFamily<Value> + ParameterizedFamily<CompilationTracer<Session>>,
+    In::To<Value>:
+        Parameterized<Value, Family = In::Family, ParameterStructure = In::ParameterStructure, To<Type> = In>,
     Out: Parameterized<Type>,
     Out::Family:
-        ParameterizedFamily<Constant> + ParameterizedFamily<StatefulValue> + ParameterizedFamily<StatefulCompileTracer>,
-    Out::To<StatefulValue>:
-        Parameterized<StatefulValue, Family = Out::Family, ParameterStructure = Out::ParameterStructure>,
-    Out::To<StatefulCompileTracer>:
-        Parameterized<StatefulCompileTracer, To<Type> = Out, To<Constant> = Out::To<Constant>>,
+        ParameterizedFamily<Constant> + ParameterizedFamily<Value> + ParameterizedFamily<CompilationTracer<Session>>,
+    Out::To<Value>: Parameterized<Value, Family = Out::Family, ParameterStructure = Out::ParameterStructure>,
+    Out::To<CompilationTracer<Session>>:
+        Parameterized<CompilationTracer<Session>, To<Type> = Out, To<Constant> = Out::To<Constant>>,
 {
     /// Executes one specialization statefully, compiling it on the first call and reusing it on warm calls.
     ///
@@ -345,10 +325,10 @@ where
     pub fn execute_statefully_and_wait(
         &self,
         static_parameters: Static,
-        inputs: In::To<StatefulValue>,
-    ) -> Result<Out::To<StatefulValue>, Error>
+        inputs: In::To<Value>,
+    ) -> Result<Out::To<Value>, Error>
     where
-        F: Fn(Static, In::To<StatefulCompileTracer>) -> Result<Out::To<StatefulCompileTracer>, Error>,
+        F: Fn(Static, In::To<CompilationTracer<Session>>) -> Result<Out::To<CompilationTracer<Session>>, Error>,
     {
         self.function.execute_statefully_and_wait(static_parameters, inputs)
     }
@@ -363,10 +343,10 @@ where
     pub fn execute_statefully(
         &self,
         static_parameters: Static,
-        inputs: In::To<StatefulValue>,
-    ) -> StatefulExecution<Out::To<StatefulValue>, Error>
+        inputs: In::To<Value>,
+    ) -> StatefulExecution<Out::To<Value>, Error>
     where
-        F: Fn(Static, In::To<StatefulCompileTracer>) -> Result<Out::To<StatefulCompileTracer>, Error>,
+        F: Fn(Static, In::To<CompilationTracer<Session>>) -> Result<Out::To<CompilationTracer<Session>>, Error>,
     {
         self.function.execute_statefully(static_parameters, inputs)
     }
@@ -399,26 +379,22 @@ where
 ///
 /// `function` is fallible so that it can reject its inputs while it is traced, and an infallible function returns its
 /// outputs wrapped in [`Ok`].
-///
-/// # Stability
-///
-/// This external state entry point is experimental.
 pub fn jit_statefully<F, Static, In, Out>(
     function: F,
     session: &Session,
     options: CompilationOptions,
 ) -> StatefulCompiledFunctionDispatcher<
-    impl Fn(Static, In::To<StatefulCompileTracer>) -> Result<Out::To<StatefulCompileTracer>, Error>,
+    impl Fn(Static, In::To<CompilationTracer<Session>>) -> Result<Out::To<CompilationTracer<Session>>, Error>,
     Static,
     In,
     Out,
 >
 where
-    F: Fn(Static, In::To<StatefulCompileTracer>) -> Result<Out::To<StatefulCompileTracer>, Error>,
+    F: Fn(Static, In::To<CompilationTracer<Session>>) -> Result<Out::To<CompilationTracer<Session>>, Error>,
     Static: Clone + Debug + Eq + Hash,
-    In: Parameterized<Type, Family: ParameterizedFamily<Constant> + ParameterizedFamily<StatefulCompileTracer>>,
+    In: Parameterized<Type, Family: ParameterizedFamily<Constant> + ParameterizedFamily<CompilationTracer<Session>>>,
     In::ParameterStructure: Eq + Hash,
-    Out: Parameterized<Type, Family: ParameterizedFamily<Constant> + ParameterizedFamily<StatefulCompileTracer>>,
+    Out: Parameterized<Type, Family: ParameterizedFamily<Constant> + ParameterizedFamily<CompilationTracer<Session>>>,
 {
     let output_shardings = options.output_shardings().map(<[Sharding]>::to_vec);
     let function = move |static_parameters, inputs| {
@@ -434,11 +410,6 @@ where
 /// boundary, including its declared sharding and memory. Read-only bounded dynamic references may refine finite
 /// replicated declarations. Each invocation uses the same snapshot, generation revalidation, asynchronous publication,
 /// and completion protocol as the retained dispatcher.
-///
-/// # Stability
-///
-/// This external state surface is experimental. Ordinary [`CompiledFunction`] calls remain the stable boundary over
-/// arrays.
 pub struct StatefulCompiledFunction<In: Parameterized<Type>, Out: Parameterized<Type>>
 where
     In::Family: ParameterizedFamily<Constant>,
@@ -468,13 +439,9 @@ where
     ///     apply.
     ///   - `session`: Session that lowers and compiles the staged program.
     ///   - `options`: Options retained for lowering and compilation.
-    ///
-    /// # Stability
-    ///
-    /// This external state entry point is experimental.
     pub fn compile<F>(
         function: F,
-        captures: Vec<StatefulValue>,
+        captures: Vec<Value>,
         input_types: In,
         session: &Session,
         options: CompilationOptions,
@@ -482,14 +449,14 @@ where
     where
         F: FnOnce(
             Vec<Constant>,
-            Vec<StatefulCompileTracer>,
-            In::To<StatefulCompileTracer>,
-        ) -> Result<Out::To<StatefulCompileTracer>, Error>,
-        In::Family: ParameterizedFamily<StatefulCompileTracer>,
+            Vec<CompilationTracer<Session>>,
+            In::To<CompilationTracer<Session>>,
+        ) -> Result<Out::To<CompilationTracer<Session>>, Error>,
+        In::Family: ParameterizedFamily<CompilationTracer<Session>>,
         In::ParameterStructure: Hash,
-        Out::Family: ParameterizedFamily<StatefulCompileTracer>,
-        Out::To<StatefulCompileTracer>:
-            Parameterized<StatefulCompileTracer, To<Type> = Out, To<Constant> = Out::To<Constant>>,
+        Out::Family: ParameterizedFamily<CompilationTracer<Session>>,
+        Out::To<CompilationTracer<Session>>:
+            Parameterized<CompilationTracer<Session>, To<Type> = Out, To<Constant> = Out::To<Constant>>,
     {
         let input_types = with_input_shardings(input_types, options.input_shardings())?;
         let output_shardings = options.output_shardings().map(<[Sharding]>::to_vec);
@@ -510,11 +477,10 @@ impl<In, Out> StatefulCompiledFunction<In, Out>
 where
     In: Parameterized<Type>,
     Out: Parameterized<Type>,
-    In::Family: ParameterizedFamily<Constant> + ParameterizedFamily<StatefulValue>,
-    Out::Family: ParameterizedFamily<Constant> + ParameterizedFamily<StatefulValue>,
-    In::To<StatefulValue>: Parameterized<StatefulValue>,
-    Out::To<StatefulValue>:
-        Parameterized<StatefulValue, Family = Out::Family, ParameterStructure = Out::ParameterStructure>,
+    In::Family: ParameterizedFamily<Constant> + ParameterizedFamily<Value>,
+    Out::Family: ParameterizedFamily<Constant> + ParameterizedFamily<Value>,
+    In::To<Value>: Parameterized<Value>,
+    Out::To<Value>: Parameterized<Value, Family = Out::Family, ParameterStructure = Out::ParameterStructure>,
 {
     /// Returns the executable handle, which retains only the runtime state of this function.
     #[inline]
@@ -537,8 +503,8 @@ where
     pub fn execute_statefully_and_wait(
         &self,
         session: &Session,
-        inputs: In::To<StatefulValue>,
-    ) -> Result<Out::To<StatefulValue>, Error> {
+        inputs: In::To<Value>,
+    ) -> Result<Out::To<Value>, Error> {
         self.function.executable().execute_statefully_and_wait(session, inputs)
     }
 
@@ -549,18 +515,14 @@ where
     pub fn execute_statefully(
         &self,
         session: &Session,
-        inputs: In::To<StatefulValue>,
-    ) -> StatefulExecution<Out::To<StatefulValue>, Error> {
+        inputs: In::To<Value>,
+    ) -> StatefulExecution<Out::To<Value>, Error> {
         self.function.executable().execute_statefully(session, inputs)
     }
 }
 
 /// Compiles one heterogeneous signature of `function` for stateful invocation. Use
 /// [`StatefulCompiledFunction::compile`] when the function has explicit captures.
-///
-/// # Stability
-///
-/// This external state entry point is experimental.
 pub fn compile_statefully<F, In, Out>(
     function: F,
     input_types: In,
@@ -568,14 +530,14 @@ pub fn compile_statefully<F, In, Out>(
     options: CompilationOptions,
 ) -> Result<StatefulCompiledFunction<In, Out>, Error>
 where
-    F: FnOnce(In::To<StatefulCompileTracer>) -> Result<Out::To<StatefulCompileTracer>, Error>,
+    F: FnOnce(In::To<CompilationTracer<Session>>) -> Result<Out::To<CompilationTracer<Session>>, Error>,
     In: Parameterized<Type>,
-    In::Family: ParameterizedFamily<Constant> + ParameterizedFamily<StatefulCompileTracer>,
+    In::Family: ParameterizedFamily<Constant> + ParameterizedFamily<CompilationTracer<Session>>,
     In::ParameterStructure: Hash,
     Out: Parameterized<Type>,
-    Out::Family: ParameterizedFamily<Constant> + ParameterizedFamily<StatefulCompileTracer>,
-    Out::To<StatefulCompileTracer>:
-        Parameterized<StatefulCompileTracer, To<Type> = Out, To<Constant> = Out::To<Constant>>,
+    Out::Family: ParameterizedFamily<Constant> + ParameterizedFamily<CompilationTracer<Session>>,
+    Out::To<CompilationTracer<Session>>:
+        Parameterized<CompilationTracer<Session>, To<Type> = Out, To<Constant> = Out::To<Constant>>,
 {
     StatefulCompiledFunction::compile(move |_, _, inputs| function(inputs), Vec::new(), input_types, session, options)
 }
@@ -638,13 +600,18 @@ where
         options: CompilationOptions,
     ) -> Result<Self, Error>
     where
-        F: FnOnce(Vec<Constant>, Vec<CompileTracer>, In::To<CompileTracer>) -> Result<Out::To<CompileTracer>, Error>,
-        In::Family: ParameterizedFamily<CompileTracer> + ParameterizedFamily<StatefulCompileTracer>,
+        F: FnOnce(
+            Vec<Constant>,
+            Vec<ArrayCompilationTracer>,
+            In::To<ArrayCompilationTracer>,
+        ) -> Result<Out::To<ArrayCompilationTracer>, Error>,
+        In::Family: ParameterizedFamily<ArrayCompilationTracer> + ParameterizedFamily<CompilationTracer<Session>>,
         In::ParameterStructure: Hash,
-        Out::Family: ParameterizedFamily<CompileTracer> + ParameterizedFamily<StatefulCompileTracer>,
-        Out::To<CompileTracer>: Parameterized<CompileTracer, To<ArrayType> = Out, To<Constant> = Out::To<Constant>>,
-        ProgramParameterValues<Out, StatefulCompileTracer>: Parameterized<
-                StatefulCompileTracer,
+        Out::Family: ParameterizedFamily<ArrayCompilationTracer> + ParameterizedFamily<CompilationTracer<Session>>,
+        Out::To<ArrayCompilationTracer>:
+            Parameterized<ArrayCompilationTracer, To<ArrayType> = Out, To<Constant> = Out::To<Constant>>,
+        ProgramParameterValues<Out, CompilationTracer<Session>>: Parameterized<
+                CompilationTracer<Session>,
                 To<Type> = ProgramParameters<Out>,
                 To<Constant> = ProgramConstants<Out>,
             >,
@@ -659,16 +626,16 @@ where
                 .map_err(ProgramError::from)?;
         let output_shardings = options.output_shardings().map(<[Sharding]>::to_vec);
         let function = move |capture_references,
-                             capture_tracers: Vec<StatefulCompileTracer>,
-                             inputs: ProgramParameterValues<In, StatefulCompileTracer>| {
+                             capture_tracers: Vec<CompilationTracer<Session>>,
+                             inputs: ProgramParameterValues<In, CompilationTracer<Session>>| {
             let capture_tracers = capture_tracers
                 .into_iter()
                 .map(ValueProjection::<ArrayType>::into_projected)
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(ProgramError::from)?;
-            let inputs = project_values::<In, StatefulCompileTracer>(inputs)?;
+            let inputs = project_values::<In, CompilationTracer<Session>>(inputs)?;
             let outputs =
-                lift_values::<Out, StatefulCompileTracer>(function(capture_references, capture_tracers, inputs)?)?;
+                lift_values::<Out, CompilationTracer<Session>>(function(capture_references, capture_tracers, inputs)?)?;
             place_outputs(outputs, output_shardings.as_deref())
         };
         let input_types = with_input_shardings(input_types, options.input_shardings())?;
@@ -686,7 +653,7 @@ where
     /// diagnostics such as printed IR, instruction counts, and graph rendering. Transforms of values instead call this
     /// function through [`Self::call`].
     #[inline]
-    pub fn source_program(&self) -> &ClosedProgram<StatefulValue, Constant, Operation, Vec<Constant>, Vec<Constant>> {
+    pub fn source_program(&self) -> &ClosedProgram<Value, Constant, Operation, Vec<Constant>, Vec<Constant>> {
         self.function.source_program()
     }
 
@@ -876,19 +843,19 @@ where
                 Family: ParameterizedFamily<Type>
                             + ParameterizedFamily<Constant>
                             + ParameterizedFamily<Array>
-                            + ParameterizedFamily<StatefulValue>,
+                            + ParameterizedFamily<Value>,
             >,
         Out: Parameterized<
                 ArrayType,
                 Family: ParameterizedFamily<Type>
                             + ParameterizedFamily<Constant>
                             + ParameterizedFamily<Array>
-                            + ParameterizedFamily<StatefulValue>,
+                            + ParameterizedFamily<Value>,
             >,
         Out::To<Array>: Parameterized<Array, Family = Out::Family, ParameterStructure = Out::ParameterStructure>,
     {
-        let inputs = lift_values::<In, StatefulValue>(inputs)?;
-        Ok(project_values::<Out, StatefulValue>(self.function.execute(session, inputs)?)?)
+        let inputs = lift_values::<In, Value>(inputs)?;
+        Ok(project_values::<Out, Value>(self.function.execute(session, inputs)?)?)
     }
 
     /// Submits this function through `session` and returns its structured outputs together with the completion of the
@@ -910,21 +877,21 @@ where
                 Family: ParameterizedFamily<Type>
                             + ParameterizedFamily<Constant>
                             + ParameterizedFamily<Array>
-                            + ParameterizedFamily<StatefulValue>,
+                            + ParameterizedFamily<Value>,
             >,
         Out: Parameterized<
                 ArrayType,
                 Family: ParameterizedFamily<Type>
                             + ParameterizedFamily<Constant>
                             + ParameterizedFamily<Array>
-                            + ParameterizedFamily<StatefulValue>,
+                            + ParameterizedFamily<Value>,
             >,
         Out::To<Array>: Parameterized<Array, Family = Out::Family, ParameterStructure = Out::ParameterStructure>,
     {
         if self.function.compiled_program().requires_stateful_call() {
             return Err(ExecutionError::StatefulInvocationRequired.into());
         }
-        let flat_inputs = lift_values::<In, StatefulValue>(inputs)?.into_parameters().collect::<Vec<_>>();
+        let flat_inputs = lift_values::<In, Value>(inputs)?.into_parameters().collect::<Vec<_>>();
         self.function.validate_input_count(flat_inputs.len())?;
         for (expected, actual) in self.function.input_types().iter().zip(flat_inputs.iter().map(Typed::r#type)) {
             validate_input_type(
@@ -948,7 +915,7 @@ where
             flat_outputs.into_iter().map(Value::Array),
         )
         .map_err(ProgramError::from)?;
-        Ok(Execution::new(project_values::<Out, StatefulValue>(outputs)?, fence))
+        Ok(Execution::new(project_values::<Out, Value>(outputs)?, fence))
     }
 }
 
@@ -1104,13 +1071,18 @@ where
         options: CompilationOptions,
     ) -> Result<Self, Error>
     where
-        F: FnOnce(Vec<Constant>, Vec<CompileTracer>, In::To<CompileTracer>) -> Result<Out::To<CompileTracer>, Error>,
-        In::Family: ParameterizedFamily<CompileTracer> + ParameterizedFamily<StatefulCompileTracer>,
+        F: FnOnce(
+            Vec<Constant>,
+            Vec<ArrayCompilationTracer>,
+            In::To<ArrayCompilationTracer>,
+        ) -> Result<Out::To<ArrayCompilationTracer>, Error>,
+        In::Family: ParameterizedFamily<ArrayCompilationTracer> + ParameterizedFamily<CompilationTracer<Session>>,
         In::ParameterStructure: Hash,
-        Out::Family: ParameterizedFamily<CompileTracer> + ParameterizedFamily<StatefulCompileTracer>,
-        Out::To<CompileTracer>: Parameterized<CompileTracer, To<ArrayType> = Out, To<Constant> = Out::To<Constant>>,
-        ProgramParameterValues<Out, StatefulCompileTracer>: Parameterized<
-                StatefulCompileTracer,
+        Out::Family: ParameterizedFamily<ArrayCompilationTracer> + ParameterizedFamily<CompilationTracer<Session>>,
+        Out::To<ArrayCompilationTracer>:
+            Parameterized<ArrayCompilationTracer, To<ArrayType> = Out, To<Constant> = Out::To<Constant>>,
+        ProgramParameterValues<Out, CompilationTracer<Session>>: Parameterized<
+                CompilationTracer<Session>,
                 To<Type> = ProgramParameters<Out>,
                 To<Constant> = ProgramConstants<Out>,
             >,
@@ -1141,7 +1113,7 @@ where
     /// as printed IR, instruction counts, and graph rendering. Transforms of values instead call this function through
     /// [`Self::call`].
     #[inline]
-    pub fn source_program(&self) -> &ClosedProgram<StatefulValue, Constant, Operation, Vec<Constant>, Vec<Constant>> {
+    pub fn source_program(&self) -> &ClosedProgram<Value, Constant, Operation, Vec<Constant>, Vec<Constant>> {
         self.function.source_program()
     }
 
@@ -1285,7 +1257,7 @@ where
     In::Family: ParameterizedFamily<ArrayType, To = In>
         + ParameterizedFamily<Type>
         + ParameterizedFamily<Constant>
-        + ParameterizedFamily<StatefulCompileTracer>,
+        + ParameterizedFamily<CompilationTracer<Session>>,
     In::ParameterStructure: Debug + Hash + PartialEq,
 {
     /// Returns a new compiled function that computes the reverse mode gradient of `self` with respect to its inputs.
@@ -1313,16 +1285,19 @@ where
     #[track_caller]
     pub fn gradient(&self, session: &Session) -> Result<CompiledFunction<In, In>, Error>
     where
-        In::Family: ParameterizedFamily<CompileTracer, To = In::To<CompileTracer>>,
-        In::To<CompileTracer>: Parameterized<
-                CompileTracer,
+        In::Family: ParameterizedFamily<ArrayCompilationTracer, To = In::To<ArrayCompilationTracer>>,
+        In::To<ArrayCompilationTracer>: Parameterized<
+                ArrayCompilationTracer,
                 Family = In::Family,
                 ParameterStructure = In::ParameterStructure,
                 To<ArrayType> = In,
                 To<Constant> = In::To<Constant>,
             >,
-        ProgramParameterValues<In, StatefulCompileTracer>:
-            Parameterized<StatefulCompileTracer, To<Type> = ProgramParameters<In>, To<Constant> = ProgramConstants<In>>,
+        ProgramParameterValues<In, CompilationTracer<Session>>: Parameterized<
+                CompilationTracer<Session>,
+                To<Type> = ProgramParameters<In>,
+                To<Constant> = ProgramConstants<In>,
+            >,
     {
         {
             let slot = self.derived.gradient.lock().expect("derived-gradient retention slot mutex poisoned");
@@ -1371,7 +1346,7 @@ where
                     .into_iter()
                     .map(|value| ValueProjection::<ArrayType>::into_projected(value).map_err(ProgramError::from))
                     .collect::<Result<Vec<_>, _>>()?;
-                In::To::<CompileTracer>::from_parameters(input_structure, gradients)
+                In::To::<ArrayCompilationTracer>::from_parameters(input_structure, gradients)
                     .map_err(ProgramError::from)
                     .map_err(Into::into)
             },
@@ -1395,12 +1370,12 @@ where
     In::Family: ParameterizedFamily<ArrayType, To = In>
         + ParameterizedFamily<Type>
         + ParameterizedFamily<Constant>
-        + ParameterizedFamily<StatefulCompileTracer>,
+        + ParameterizedFamily<CompilationTracer<Session>>,
     In::ParameterStructure: Debug + Hash + PartialEq,
     Out::Family: ParameterizedFamily<ArrayType>
         + ParameterizedFamily<Type>
         + ParameterizedFamily<Constant>
-        + ParameterizedFamily<StatefulCompileTracer>,
+        + ParameterizedFamily<CompilationTracer<Session>>,
 {
     /// Returns a new compiled function that computes the forward mode Jacobian-Vector Product (JVP) of `self`. Mirrors
     /// `jax.jvp(f, primals, tangents)` packaged into one compiled function. The returned function takes
@@ -1422,19 +1397,19 @@ where
     #[track_caller]
     pub fn jvp(&self, session: &Session) -> Result<CompiledFunction<(In, In), (Out, Out)>, Error>
     where
-        In::Family: ParameterizedFamily<CompileTracer, To = In::To<CompileTracer>>,
-        In::To<CompileTracer>:
-            Parameterized<CompileTracer, Family = In::Family, ParameterStructure = In::ParameterStructure>,
-        Out::Family: ParameterizedFamily<CompileTracer, To = Out::To<CompileTracer>>,
-        Out::To<CompileTracer>: Parameterized<
-                CompileTracer,
+        In::Family: ParameterizedFamily<ArrayCompilationTracer, To = In::To<ArrayCompilationTracer>>,
+        In::To<ArrayCompilationTracer>:
+            Parameterized<ArrayCompilationTracer, Family = In::Family, ParameterStructure = In::ParameterStructure>,
+        Out::Family: ParameterizedFamily<ArrayCompilationTracer, To = Out::To<ArrayCompilationTracer>>,
+        Out::To<ArrayCompilationTracer>: Parameterized<
+                ArrayCompilationTracer,
                 Family = Out::Family,
                 ParameterStructure = Out::ParameterStructure,
                 To<ArrayType> = Out,
                 To<Constant> = Out::To<Constant>,
             >,
-        ProgramParameterValues<Out, StatefulCompileTracer>: Parameterized<
-                StatefulCompileTracer,
+        ProgramParameterValues<Out, CompilationTracer<Session>>: Parameterized<
+                CompilationTracer<Session>,
                 To<Type> = ProgramParameters<Out>,
                 To<Constant> = ProgramConstants<Out>,
             >,
@@ -1516,20 +1491,24 @@ where
         + ParameterizedFamily<Type>
         + ParameterizedFamily<Constant>
         + ParameterizedFamily<BatchAxis>
-        + ParameterizedFamily<CompileTracer>
-        + ParameterizedFamily<StatefulCompileTracer>
+        + ParameterizedFamily<ArrayCompilationTracer>
+        + ParameterizedFamily<CompilationTracer<Session>>
         + ParameterizedFamily<CompileBatchTracer>,
     In::ParameterStructure: Hash,
     Out::Family: ParameterizedFamily<ArrayType>
         + ParameterizedFamily<Type>
         + ParameterizedFamily<Constant>
         + ParameterizedFamily<BatchAxis>
-        + ParameterizedFamily<CompileTracer>
-        + ParameterizedFamily<StatefulCompileTracer>
+        + ParameterizedFamily<ArrayCompilationTracer>
+        + ParameterizedFamily<CompilationTracer<Session>>
         + ParameterizedFamily<CompileBatchTracer>,
-    Out::To<CompileTracer>: Parameterized<CompileTracer, To<ArrayType> = Out, To<Constant> = Out::To<Constant>>,
-    ProgramParameterValues<Out, StatefulCompileTracer>:
-        Parameterized<StatefulCompileTracer, To<Type> = ProgramParameters<Out>, To<Constant> = ProgramConstants<Out>>,
+    Out::To<ArrayCompilationTracer>:
+        Parameterized<ArrayCompilationTracer, To<ArrayType> = Out, To<Constant> = Out::To<Constant>>,
+    ProgramParameterValues<Out, CompilationTracer<Session>>: Parameterized<
+            CompilationTracer<Session>,
+            To<Type> = ProgramParameters<Out>,
+            To<Constant> = ProgramConstants<Out>,
+        >,
 {
     /// Returns a new compiled function that runs `self` once over a whole batch of `batch_axis.extent()` items instead
     /// of once per item. Mirrors `jax.jit(jax.vmap(f))`. The returned function stages [`batch`](ryft_core::batch)
@@ -1686,7 +1665,8 @@ where
                     .into_iter()
                     .map(|value| ValueProjection::<ArrayType>::into_projected(value).map_err(ProgramError::from))
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok(Out::To::<CompileTracer>::from_parameters(output_structure, outputs).map_err(ProgramError::from)?)
+                Ok(Out::To::<ArrayCompilationTracer>::from_parameters(output_structure, outputs)
+                    .map_err(ProgramError::from)?)
             },
             Vec::new(),
             batched_input_types,
@@ -1716,21 +1696,25 @@ pub fn compile<F, In: Parameterized<ArrayType>, Out: Parameterized<ArrayType>>(
     options: CompilationOptions,
 ) -> Result<CompiledFunction<In, Out>, Error>
 where
-    F: FnOnce(In::To<CompileTracer>) -> Out::To<CompileTracer>,
+    F: FnOnce(In::To<ArrayCompilationTracer>) -> Out::To<ArrayCompilationTracer>,
     In::Family: ParameterizedFamily<ArrayType>
         + ParameterizedFamily<Type>
         + ParameterizedFamily<Constant>
-        + ParameterizedFamily<CompileTracer>
-        + ParameterizedFamily<StatefulCompileTracer>,
+        + ParameterizedFamily<ArrayCompilationTracer>
+        + ParameterizedFamily<CompilationTracer<Session>>,
     In::ParameterStructure: Hash,
     Out::Family: ParameterizedFamily<ArrayType>
         + ParameterizedFamily<Type>
         + ParameterizedFamily<Constant>
-        + ParameterizedFamily<CompileTracer>
-        + ParameterizedFamily<StatefulCompileTracer>,
-    Out::To<CompileTracer>: Parameterized<CompileTracer, To<ArrayType> = Out, To<Constant> = Out::To<Constant>>,
-    ProgramParameterValues<Out, StatefulCompileTracer>:
-        Parameterized<StatefulCompileTracer, To<Type> = ProgramParameters<Out>, To<Constant> = ProgramConstants<Out>>,
+        + ParameterizedFamily<ArrayCompilationTracer>
+        + ParameterizedFamily<CompilationTracer<Session>>,
+    Out::To<ArrayCompilationTracer>:
+        Parameterized<ArrayCompilationTracer, To<ArrayType> = Out, To<Constant> = Out::To<Constant>>,
+    ProgramParameterValues<Out, CompilationTracer<Session>>: Parameterized<
+            CompilationTracer<Session>,
+            To<Type> = ProgramParameters<Out>,
+            To<Constant> = ProgramConstants<Out>,
+        >,
 {
     CompiledFunction::compile(|_, _, inputs| Ok(function(inputs)), Vec::new(), input_types, session, options)
 }
@@ -1750,21 +1734,25 @@ pub fn stage<F, In: Parameterized<ArrayType>, Out: Parameterized<ArrayType>>(
     options: CompilationOptions,
 ) -> Result<StagedFunction<In, Out>, Error>
 where
-    F: FnOnce(In::To<CompileTracer>) -> Out::To<CompileTracer>,
+    F: FnOnce(In::To<ArrayCompilationTracer>) -> Out::To<ArrayCompilationTracer>,
     In::Family: ParameterizedFamily<ArrayType>
         + ParameterizedFamily<Type>
         + ParameterizedFamily<Constant>
-        + ParameterizedFamily<CompileTracer>
-        + ParameterizedFamily<StatefulCompileTracer>,
+        + ParameterizedFamily<ArrayCompilationTracer>
+        + ParameterizedFamily<CompilationTracer<Session>>,
     In::ParameterStructure: Hash,
     Out::Family: ParameterizedFamily<ArrayType>
         + ParameterizedFamily<Type>
         + ParameterizedFamily<Constant>
-        + ParameterizedFamily<CompileTracer>
-        + ParameterizedFamily<StatefulCompileTracer>,
-    Out::To<CompileTracer>: Parameterized<CompileTracer, To<ArrayType> = Out, To<Constant> = Out::To<Constant>>,
-    ProgramParameterValues<Out, StatefulCompileTracer>:
-        Parameterized<StatefulCompileTracer, To<Type> = ProgramParameters<Out>, To<Constant> = ProgramConstants<Out>>,
+        + ParameterizedFamily<ArrayCompilationTracer>
+        + ParameterizedFamily<CompilationTracer<Session>>,
+    Out::To<ArrayCompilationTracer>:
+        Parameterized<ArrayCompilationTracer, To<ArrayType> = Out, To<Constant> = Out::To<Constant>>,
+    ProgramParameterValues<Out, CompilationTracer<Session>>: Parameterized<
+            CompilationTracer<Session>,
+            To<Type> = ProgramParameters<Out>,
+            To<Constant> = ProgramConstants<Out>,
+        >,
 {
     StagedFunction::stage(|_, _, inputs| Ok(function(inputs)), Vec::new(), input_types, options)
 }
@@ -1777,33 +1765,33 @@ pub fn infer_output_types<F, In: Parameterized<ArrayType>, Out: Parameterized<Ar
     input_types: In,
 ) -> Result<Out, Error>
 where
-    F: FnOnce(In::To<CompileTracer>) -> Out::To<CompileTracer>,
+    F: FnOnce(In::To<ArrayCompilationTracer>) -> Out::To<ArrayCompilationTracer>,
     In::Family: ParameterizedFamily<ArrayType>
         + ParameterizedFamily<Type>
         + ParameterizedFamily<Constant>
-        + ParameterizedFamily<CompileTracer>
-        + ParameterizedFamily<StatefulCompileTracer>,
+        + ParameterizedFamily<ArrayCompilationTracer>
+        + ParameterizedFamily<CompilationTracer<Session>>,
     Out::Family: ParameterizedFamily<ArrayType>
         + ParameterizedFamily<Type>
         + ParameterizedFamily<Constant>
-        + ParameterizedFamily<CompileTracer>
-        + ParameterizedFamily<StatefulCompileTracer>,
-    Out::To<CompileTracer>: Parameterized<CompileTracer, To<ArrayType> = Out>,
+        + ParameterizedFamily<ArrayCompilationTracer>
+        + ParameterizedFamily<CompilationTracer<Session>>,
+    Out::To<ArrayCompilationTracer>: Parameterized<ArrayCompilationTracer, To<ArrayType> = Out>,
 {
     let input_structure = input_types.parameter_structure();
     let input_types =
         ProgramParameters::<In>::from_parameters(input_structure, input_types.into_parameters().map(Type::from))?;
-    let output_types = DomainTracingContext::<Session, StatefulValue>::infer_output_type(
+    let output_types = DomainTracingContext::<Session, Value>::infer_output_type(
         |tracers| {
             let input_structure = tracers.parameter_structure();
             let input_parameters = tracers
                 .into_parameters()
                 .map(|value| ValueProjection::<ArrayType>::into_projected(value).map_err(ProgramError::from))
                 .collect::<Result<Vec<_>, _>>()?;
-            let tracers = In::To::<CompileTracer>::from_parameters(input_structure, input_parameters)?;
+            let tracers = In::To::<ArrayCompilationTracer>::from_parameters(input_structure, input_parameters)?;
             let outputs = function(tracers);
             let output_structure = outputs.parameter_structure();
-            ProgramParameterValues::<Out, StatefulCompileTracer>::from_parameters(
+            ProgramParameterValues::<Out, CompilationTracer<Session>>::from_parameters(
                 output_structure,
                 outputs.into_parameters().map(ProjectedValue::into_value),
             )
@@ -1891,7 +1879,7 @@ impl SessionWitness {
 /// Batched tracer of one array IR batching level directly inside an XLA compilation trace.
 type CompileBatchTracer = BatchingTracer<DomainTracingContext<Session, Value>, ArrayIrBatchingPolicy>;
 
-/// Projects one tree of array IR values of any context (e.g., runtime [`Value`]s or [`StatefulCompileTracer`]s) to the
+/// Projects one tree of array IR values of any context (e.g., runtime [`Value`]s or [`CompilationTracer`]s) to the
 /// tree of their `ArrayType` projections.
 fn project_values<P, V>(
     values: ProgramParameterValues<P, V>,
@@ -1911,7 +1899,7 @@ where
     Ok(P::To::<<V as ValueProjection<ArrayType>>::Projected>::from_parameters(structure, parameters)?)
 }
 
-/// Lifts one tree of `ArrayType` projections (e.g., public [`Array`]s or [`CompileTracer`]s) back into the tree of the
+/// Lifts one tree of `ArrayType` projections (e.g., public [`Array`]s or [`ArrayCompilationTracer`]s) back into the tree of the
 /// array IR values that they project.
 fn lift_values<P, V>(
     values: P::To<<V as ValueProjection<ArrayType>>::Projected>,
@@ -2131,7 +2119,7 @@ mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
         let function: CompiledFunctionDispatcher<_, bool, ArrayType, ArrayType> = jit(
-            |apply_sine, input: CompileTracer| Ok(if apply_sine { input.sin()? } else { input }),
+            |apply_sine, input: ArrayCompilationTracer| Ok(if apply_sine { input.sin()? } else { input }),
             &session,
             CompilationOptions::new(mesh.clone()),
         );
@@ -2175,8 +2163,11 @@ mod tests {
 
         // Inputs whose types agree but whose placements over auto mesh axes differ get their own executables, which
         // keep each placement instead of resharding to the other, and the compiler chooses the output placements.
-        let dispatcher: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> =
-            jit(|(), x: CompileTracer| Ok::<_, Error>(x.sin()?), &engine, CompilationOptions::new(mesh.clone()));
+        let dispatcher: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> = jit(
+            |(), x: ArrayCompilationTracer| Ok::<_, Error>(x.sin()?),
+            &engine,
+            CompilationOptions::new(mesh.clone()),
+        );
         let sharded_output = dispatcher.execute((), sharded_input.clone()).unwrap();
         let replicated_output = dispatcher.execute((), replicated_input).unwrap();
         let _ = dispatcher.execute((), sharded_input).unwrap();
@@ -2193,8 +2184,11 @@ mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let engine = Session::builder().client(client).build().unwrap();
         let input_type = replicated_vector_type(&mesh, 2);
-        let function: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> =
-            jit(|(), x: CompileTracer| Ok::<_, Error>(x.sin()?), &engine, CompilationOptions::new(mesh.clone()));
+        let function: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> = jit(
+            |(), x: ArrayCompilationTracer| Ok::<_, Error>(x.sin()?),
+            &engine,
+            CompilationOptions::new(mesh.clone()),
+        );
 
         // A call traces the closure into the calling trace, and neither lowers, compiles, nor executes it.
         let outer: CompiledFunction<ArrayType, ArrayType> = compile(
@@ -2261,7 +2255,7 @@ mod tests {
             }};
         }
         let dispatcher: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> = jit(
-            |(), x: CompileTracer| Ok::<_, Error>(plus_axis_index!(x)),
+            |(), x: ArrayCompilationTracer| Ok::<_, Error>(plus_axis_index!(x)),
             &engine,
             CompilationOptions::new(mesh.clone()),
         );
@@ -2303,7 +2297,7 @@ mod tests {
         // The closure reads the index along the named batch axis `i` of the level that calls it. The call traces
         // it in that level's scope, and batching the resulting call resolves the axis once per batch item.
         let function: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> = jit(
-            |(), x: CompileTracer| {
+            |(), x: ArrayCompilationTracer| {
                 let index = x.into_value().context().axis_index("i")?;
                 Ok::<_, Error>(
                     ValueProjection::<ArrayType>::into_projected(index)
@@ -2398,7 +2392,7 @@ mod tests {
         .unwrap();
         let target = Placement::new(mesh.clone(), sharded.clone()).unwrap();
         let placing: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> = jit(
-            move |(), x: CompileTracer| Ok::<_, Error>(x.place(&target, None)?),
+            move |(), x: ArrayCompilationTracer| Ok::<_, Error>(x.place(&target, None)?),
             &engine,
             CompilationOptions::new(mesh.clone()).with_output_shardings(vec![replicated.clone()]),
         );
@@ -2453,7 +2447,7 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let array_type = replicated_scalar_type(&mesh, DataType::F32);
         let function = jit_statefully::<_, (), (Type, Type), Type>(
-            |(), (reference, update): (StatefulCompileTracer, StatefulCompileTracer)| {
+            |(), (reference, update): (CompilationTracer<Session>, CompilationTracer<Session>)| {
                 reference.add_update(&update)?;
                 Ok(reference.read()?)
             },
@@ -2495,7 +2489,7 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let array_type = replicated_scalar_type(&mesh, DataType::F32);
         let function = jit_statefully::<_, (), (Type, Type), Type>(
-            |(), (reference, update): (StatefulCompileTracer, StatefulCompileTracer)| {
+            |(), (reference, update): (CompilationTracer<Session>, CompilationTracer<Session>)| {
                 reference.add_update(&update)?;
                 Ok(reference.read()?)
             },
@@ -2813,7 +2807,7 @@ mod tests {
         // The executable of a retained specialization does not take the unread input either, so its donation is
         // ignored and the array stays readable.
         let dispatcher: CompiledFunctionDispatcher<_, (), (ArrayType, ArrayType), ArrayType> = jit(
-            |(), (x, _): (CompileTracer, CompileTracer)| Ok::<_, Error>(x.clone() + x),
+            |(), (x, _): (ArrayCompilationTracer, ArrayCompilationTracer)| Ok::<_, Error>(x.clone() + x),
             &session,
             CompilationOptions::new(mesh).with_donation_flags((false, true)),
         );
@@ -3088,9 +3082,9 @@ mod tests {
 
         fn forward(
             _: Vec<Constant>,
-            _: Vec<StatefulCompileTracer>,
-            input: StatefulCompileTracer,
-        ) -> Result<StatefulCompileTracer, Error> {
+            _: Vec<CompilationTracer<Session>>,
+            input: CompilationTracer<Session>,
+        ) -> Result<CompilationTracer<Session>, Error> {
             Ok(input)
         }
 
@@ -3130,9 +3124,9 @@ mod tests {
 
         fn allocate_reference(
             _: Vec<Constant>,
-            _: Vec<StatefulCompileTracer>,
-            input: StatefulCompileTracer,
-        ) -> Result<StatefulCompileTracer, Error> {
+            _: Vec<CompilationTracer<Session>>,
+            input: CompilationTracer<Session>,
+        ) -> Result<CompilationTracer<Session>, Error> {
             input.reference_new().map_err(Into::into)
         }
 
@@ -3469,7 +3463,7 @@ mod tests {
             |_, _, input| {
                 // No input leaf can recover the enclosing trace when the callee has no public inputs.
                 assert!(matches!(
-                    inner.call::<StatefulCompileTracer, _>(()),
+                    inner.call::<CompilationTracer<Session>, _>(()),
                     Err(ProgramError::InvalidInputCount { expected: 1, actual: 0 }),
                 ));
                 let context = input.context();
@@ -4182,7 +4176,7 @@ mod tests {
 
         // Dispatcher calls constrain their inputs to the input types of their staged specializations alike.
         let dispatcher: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> =
-            jit(|(), x: CompileTracer| Ok::<_, Error>(x.sin()?), &engine, options);
+            jit(|(), x: ArrayCompilationTracer| Ok::<_, Error>(x.sin()?), &engine, options);
         let executed = dispatcher.execute((), input.clone()).unwrap();
         let called = dispatcher.call((), input).unwrap();
         assert_eq!(called.r#type(), executed.r#type());
@@ -4278,7 +4272,7 @@ mod tests {
 
         // Executable and staged specializations of a dispatcher stage the override alike.
         let dispatcher: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> =
-            jit(|(), x: CompileTracer| Ok::<_, Error>(x.sin()?), &engine, options);
+            jit(|(), x: ArrayCompilationTracer| Ok::<_, Error>(x.sin()?), &engine, options);
         let executed = dispatcher.execute((), input.clone()).unwrap();
         assert_eq!(executed.sharding(), &sharded);
         let called = dispatcher.call((), input).unwrap();
@@ -4392,7 +4386,7 @@ mod tests {
         let rebound = session.with_default_device(devices[0]).unwrap();
         let mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![target]).unwrap();
         let scalar_type = ArrayType::scalar(DataType::F32);
-        let identity = |input: CompileTracer| input;
+        let identity = |input: ArrayCompilationTracer| input;
         // The caller and committed inputs provide the assignment of an anonymous function mesh.
         // The handles that originally compiled the functions do not affect that decision.
         let shared = compile::<_, ArrayType, ArrayType>(
@@ -4410,7 +4404,7 @@ mod tests {
         )
         .unwrap();
         let explicit = compile::<_, ArrayType, ArrayType>(
-            move |input: CompileTracer| input.place(&target, None).unwrap(),
+            move |input: ArrayCompilationTracer| input.place(&target, None).unwrap(),
             scalar_type.clone(),
             &default,
             CompilationOptions::new(mesh),
@@ -4461,7 +4455,8 @@ mod tests {
                 fixture.assert_output(&direct, locally_assigned);
                 fixture.assert_output(&function.call(input.clone()).unwrap(), locally_assigned);
                 fixture.assert_output(&executable.execute(caller, input.clone()).unwrap(), locally_assigned);
-                fixture.assert_output(&executable.execute_async(caller, input).unwrap().into_output(), locally_assigned);
+                fixture
+                    .assert_output(&executable.execute_async(caller, input).unwrap().into_output(), locally_assigned);
             }
         }
         assert_eq!(session.compilation_cache().statistics().compilations, 1);
@@ -4650,7 +4645,7 @@ mod tests {
         let input = Array::from_host_buffer(&session, ty.clone(), reversed.clone(), None, []).unwrap();
         let options = CompilationOptions::new(mesh.clone()).with_output_shardings(vec![sharding]);
         let dispatcher: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> =
-            jit(|(), x: CompileTracer| Ok(x), &session, options.clone());
+            jit(|(), x: ArrayCompilationTracer| Ok(x), &session, options.clone());
         let function: CompiledFunction<ArrayType, ArrayType> = compile(|x| x, ty, &session, options).unwrap();
         let error = ExecutionError::CommittedInputDeviceMismatch {
             index: 0,
@@ -4888,7 +4883,7 @@ mod tests {
                 Array::from_host_buffer(&session, vector_type.clone(), mesh, Some(split), values_to_bytes(&values))
                     .unwrap();
             CompiledFunction::compile(
-                |_, captures, _: CompileTracer| Ok(captures[0].clone()),
+                |_, captures, _: ArrayCompilationTracer| Ok(captures[0].clone()),
                 vec![capture],
                 vector_type.clone(),
                 &session,
@@ -4923,7 +4918,7 @@ mod tests {
             Array::from_host_buffer(&session, vector_type.clone(), mesh, Some(split), values_to_bytes(&values))
                 .unwrap();
         let function: CompiledFunction<ArrayType, ArrayType> = CompiledFunction::compile(
-            |_, _, x: CompileTracer| Ok(x),
+            |_, _, x: ArrayCompilationTracer| Ok(x),
             vec![capture],
             vector_type.clone(),
             &session,
@@ -4946,7 +4941,7 @@ mod tests {
         )
         .unwrap();
         let function: CompiledFunction<ArrayType, ArrayType> = CompiledFunction::compile(
-            |_, captures, _: CompileTracer| Ok(captures[0].clone()),
+            |_, captures, _: ArrayCompilationTracer| Ok(captures[0].clone()),
             vec![capture],
             vector_type.clone(),
             &session,
@@ -4963,7 +4958,7 @@ mod tests {
         let capture =
             Array::from_addressable_buffers(&session, vector_type.clone(), mesh, Some(split), Vec::new()).unwrap();
         let function: CompiledFunction<ArrayType, ArrayType> = CompiledFunction::compile(
-            |_, _, x: CompileTracer| Ok(x),
+            |_, _, x: ArrayCompilationTracer| Ok(x),
             vec![capture],
             vector_type.clone(),
             &session,
@@ -4991,7 +4986,7 @@ mod tests {
                 ImportingContext::<Session, ThroughSession>::import(x.context(), Value::Array(capture.clone()))
             });
             compile::<_, ArrayType, ArrayType>(
-                move |x: CompileTracer| {
+                move |x: ArrayCompilationTracer| {
                     ValueProjection::<ArrayType>::into_projected(body.call(x.into_value()).unwrap()).unwrap()
                 },
                 vector_type.clone(),
@@ -5046,7 +5041,7 @@ mod tests {
                 ImportingContext::<Session, ThroughSession>::import(x.context(), Value::Array(imported.clone()))
             });
             let importing: CompiledFunction<ArrayType, ArrayType> = compile(
-                move |x: CompileTracer| {
+                move |x: ArrayCompilationTracer| {
                     x.clone()
                         + ValueProjection::<ArrayType>::into_projected(body.call(x.into_value()).unwrap()).unwrap()
                 },
@@ -5056,7 +5051,7 @@ mod tests {
             )
             .unwrap();
             let capturing: CompiledFunction<ArrayType, ArrayType> = CompiledFunction::compile(
-                |_, mut captures, x: CompileTracer| Ok(x + captures.remove(0)),
+                |_, mut captures, x: ArrayCompilationTracer| Ok(x + captures.remove(0)),
                 vec![capture],
                 input_type.clone(),
                 &session,
@@ -5093,7 +5088,7 @@ mod tests {
             CompilationOptions::new(single_device_mesh.clone()),
         );
         let importing = compile::<_, ArrayType, (ArrayType, ArrayType)>(
-            move |x: CompileTracer| {
+            move |x: ArrayCompilationTracer| {
                 let imported =
                     ValueProjection::<ArrayType>::into_projected(body.call(x.clone().into_value()).unwrap()).unwrap();
                 (x, imported)
@@ -5175,9 +5170,11 @@ mod tests {
             assert_eq!(output.mesh(), &single_device_mesh);
             output.copy_to_host().unwrap().elements::<f32>().unwrap()
         };
-        let compile_on_device = |function: &dyn Fn(StatefulCompileTracer) -> StatefulCompileTracer| {
+        let compile_on_device = |function: &dyn Fn(CompilationTracer<Session>) -> CompilationTracer<Session>| {
             compile::<_, ArrayType, ArrayType>(
-                |x: CompileTracer| ValueProjection::<ArrayType>::into_projected(function(x.into_value())).unwrap(),
+                |x: ArrayCompilationTracer| {
+                    ValueProjection::<ArrayType>::into_projected(function(x.into_value())).unwrap()
+                },
                 input_type.clone(),
                 &session,
                 CompilationOptions::new(single_device_mesh.clone()),
@@ -5249,7 +5246,7 @@ mod tests {
         let input_type = ArrayType::new_static(DataType::F32, [4]);
         let compile_on = |device_mesh: DeviceMesh| {
             compile::<_, ArrayType, ArrayType>(
-                |x: CompileTracer| {
+                |x: ArrayCompilationTracer| {
                     ValueProjection::<ArrayType>::into_projected(composed.call(x.into_value()).unwrap()).unwrap()
                 },
                 input_type.clone(),
@@ -5290,7 +5287,7 @@ mod tests {
         let vector_type = ArrayType::new_static(DataType::F32, [4]);
         let pinned_host = Memory::Host { pinned: true };
         let function: CompiledFunction<ArrayType, ArrayType> = compile(
-            |x: CompileTracer| x.place(&pinned_host, None).unwrap(),
+            |x: ArrayCompilationTracer| x.place(&pinned_host, None).unwrap(),
             vector_type.clone(),
             &session,
             CompilationOptions::new(mesh(devices[0])),
@@ -5347,7 +5344,7 @@ mod tests {
         let vector_type = ArrayType::new_static(DataType::F32, [2]);
         let second = devices[1];
         let g: CompiledFunction<ArrayType, (ArrayType, ArrayType)> = compile(
-            move |x: CompileTracer| (x.sin().unwrap(), x.place(&second, None).unwrap()),
+            move |x: ArrayCompilationTracer| (x.sin().unwrap(), x.place(&second, None).unwrap()),
             vector_type.clone(),
             &session,
             CompilationOptions::new(single(devices[1])),
@@ -5387,7 +5384,7 @@ mod tests {
         let vector_type = ArrayType::new_static(DataType::F32, [4]);
         let input = Array::from_host_buffer(&session, vector_type.clone(), None, None, [0u8; 16]).unwrap();
         let placing: CompiledFunction<ArrayType, (ArrayType, ArrayType)> = compile(
-            |x: CompileTracer| (x.clone(), x.place(&Memory::Device, None).unwrap()),
+            |x: ArrayCompilationTracer| (x.clone(), x.place(&Memory::Device, None).unwrap()),
             vector_type.clone(),
             &session,
             CompilationOptions::new(mesh.clone()),
@@ -5427,7 +5424,7 @@ mod tests {
             .with_input_shardings(vec![sharding.clone()])
             .with_output_shardings(vec![sharding.clone()]);
         let function: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x: CompileTracer| -x, declared, &session, options).unwrap();
+            compile(|x: ArrayCompilationTracer| -x, declared, &session, options).unwrap();
         let input =
             Array::from_host_buffer(&session, array_type.clone(), mesh.clone(), None, values_to_bytes(&[2f32, -3.]))
                 .unwrap();
@@ -5490,14 +5487,14 @@ mod tests {
             ("anonymous mesh", anonymous(devices[1]), on_device(devices[1])),
         ] {
             let function: CompiledFunction<ArrayType, ArrayType> = compile(
-                |x: CompileTracer| x.clone() + x,
+                |x: ArrayCompilationTracer| x.clone() + x,
                 vector_type.clone(),
                 &session,
                 CompilationOptions::new(mesh.clone()),
             )
             .unwrap();
             let scalar_function: CompiledFunction<ArrayType, ArrayType> = compile(
-                |x: CompileTracer| x.clone() + x,
+                |x: ArrayCompilationTracer| x.clone() + x,
                 ArrayType::scalar(DataType::F32),
                 &session,
                 CompilationOptions::new(mesh),
@@ -5758,9 +5755,13 @@ mod tests {
         };
         let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("q", 1, MeshAxisType::Explicit).unwrap()]).unwrap();
         let mesh = DeviceMesh::new(logical_mesh, vec![second_device]).unwrap();
-        let function: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x: CompileTracer| x.clone() * x, vector_type.clone(), &session, CompilationOptions::new(mesh))
-                .unwrap();
+        let function: CompiledFunction<ArrayType, ArrayType> = compile(
+            |x: ArrayCompilationTracer| x.clone() * x,
+            vector_type.clone(),
+            &session,
+            CompilationOptions::new(mesh),
+        )
+        .unwrap();
         let (output, pullback) = session
             .differentiate_at(Value::Array(upload(&[1.0, 2.0])))
             .vjp(|x| Ok(function.call(ValueProjection::<ArrayType>::into_projected(x)?)?.into_value()))
@@ -5804,7 +5805,7 @@ mod tests {
             let logical = LogicalMesh::new(vec![MeshAxis::new("x", count, MeshAxisType::Explicit).unwrap()]).unwrap();
             let mesh = DeviceMesh::new(logical, devices[1..=count].to_vec()).unwrap();
             let function: CompiledFunction<ArrayType, ArrayType> = compile(
-                |x: CompileTracer| x.clone() + x,
+                |x: ArrayCompilationTracer| x.clone() + x,
                 vector_type.clone(),
                 &session,
                 CompilationOptions::new(mesh.clone()),
@@ -5877,8 +5878,8 @@ mod tests {
         where
             F: Fn(
                 (),
-                ProgramParameterValues<ArrayType, StatefulCompileTracer>,
-            ) -> Result<ProgramParameterValues<ArrayType, StatefulCompileTracer>, Error>,
+                ProgramParameterValues<ArrayType, CompilationTracer<Session>>,
+            ) -> Result<ProgramParameterValues<ArrayType, CompilationTracer<Session>>, Error>,
         {
             fn execute(&self, session: &Session, input: Array) -> Result<Array, Error> {
                 match self {
@@ -5988,7 +5989,9 @@ mod tests {
         let closed_over = |mesh: &DeviceMesh| -> CompiledFunction<ArrayType, ArrayType> {
             let body = &body;
             compile(
-                move |x: CompileTracer| ValueProjection::into_projected(body.call(x.into_value()).unwrap()).unwrap(),
+                move |x: ArrayCompilationTracer| {
+                    ValueProjection::into_projected(body.call(x.into_value()).unwrap()).unwrap()
+                },
                 vector_type.clone(),
                 &session,
                 CompilationOptions::new(mesh.clone()),
@@ -5999,14 +6002,14 @@ mod tests {
         // returns the first output drops, so that the wrapper requests no placement, as JAX lowers a nested `jit`
         // function pruned to the outputs that its caller uses.
         let placing: CompiledFunction<ArrayType, (ArrayType, ArrayType)> = compile(
-            |x: CompileTracer| (x.clone(), x.place(&Memory::Device, None).unwrap()),
+            |x: ArrayCompilationTracer| (x.clone(), x.place(&Memory::Device, None).unwrap()),
             vector_type.clone(),
             &session,
             CompilationOptions::new(first_canonical_mesh.clone()),
         )
         .unwrap();
         let values = [1.0f32, 2.0, 3.0, 4.0];
-        let identity = |(), x: CompileTracer| Ok::<_, Error>(x);
+        let identity = |(), x: ArrayCompilationTracer| Ok::<_, Error>(x);
         // An input that carries a pending sum over an auto mesh axis, which only an input override can state.
         let pending_sum = replicated.clone().with_unreduced_axes(["x"]).unwrap();
         let pending_sum_shards =
@@ -6171,7 +6174,7 @@ mod tests {
                 input_type: vector_type.clone(),
                 callee: Callee::Compiled(
                     compile(
-                        |x: CompileTracer| x.place(&second_placement, None).unwrap(),
+                        |x: ArrayCompilationTracer| x.place(&second_placement, None).unwrap(),
                         vector_type.clone(),
                         &session,
                         CompilationOptions::new(second_mesh.clone()),
@@ -6186,7 +6189,7 @@ mod tests {
                 input_type: vector_type.clone(),
                 callee: Callee::Compiled(
                     compile(
-                        |x: CompileTracer| x.place(&second_device, None).unwrap(),
+                        |x: ArrayCompilationTracer| x.place(&second_device, None).unwrap(),
                         vector_type.clone(),
                         &session,
                         CompilationOptions::new(second_mesh.clone()),
@@ -6201,7 +6204,7 @@ mod tests {
                 input_type: vector_type.clone(),
                 callee: Callee::Compiled(
                     compile(
-                        |x: CompileTracer| x.place(&unconstrained_placement, None).unwrap(),
+                        |x: ArrayCompilationTracer| x.place(&unconstrained_placement, None).unwrap(),
                         vector_type.clone(),
                         &session,
                         CompilationOptions::new(mesh.clone()),
@@ -6534,7 +6537,7 @@ mod tests {
                 .map(|output| observe(&output, false))
                 .map_err(|error| error.to_string()),
                 StagedFunction::stage(
-                    |_, _, x: CompileTracer| Ok(Neg::neg(&callee.call(x)?)?),
+                    |_, _, x: ArrayCompilationTracer| Ok(Neg::neg(&callee.call(x)?)?),
                     Vec::new(),
                     row.input_type.clone(),
                     CompilationOptions::new(row.caller_mesh.clone()),
@@ -6562,7 +6565,7 @@ mod tests {
                     .map_err(|error| error.to_string())
                     .and_then(observe_value),
                 compile(
-                    |(x, length): (CompileTracer, CompileTracer)| (callee.call(x).unwrap(), length),
+                    |(x, length): (ArrayCompilationTracer, ArrayCompilationTracer)| (callee.call(x).unwrap(), length),
                     (row.input_type.clone(), dynamic_type.clone()),
                     &session,
                     CompilationOptions::new(row.caller_mesh.clone()),
@@ -6586,7 +6589,7 @@ mod tests {
                     .map_err(|error| error.to_string())
                     .and_then(|(_, output)| observe_value(output)),
                 StagedFunction::stage(
-                    |_, _, x: CompileTracer| {
+                    |_, _, x: ArrayCompilationTracer| {
                         // The loop carries the output of a call, whose type the calls in its body return.
                         let carry = callee.call(x)?.into_value();
                         let (carry, ()) = scan(
@@ -6611,7 +6614,7 @@ mod tests {
                 .map(|output| observe(&output, false))
                 .map_err(|error| error.to_string()),
                 StagedFunction::stage(
-                    |_, _, (x, predicate): (CompileTracer, CompileTracer)| {
+                    |_, _, (x, predicate): (ArrayCompilationTracer, ArrayCompilationTracer)| {
                         let output = predicate.into_value().condition(
                             |x| Ok(callee.call(ValueProjection::<ArrayType>::into_projected(x)?)?.into_value()),
                             |x| Ok(callee.call(ValueProjection::<ArrayType>::into_projected(x)?)?.into_value()),
@@ -6630,7 +6633,7 @@ mod tests {
                 .map(|output| observe(&output, false))
                 .map_err(|error| error.to_string()),
                 StagedFunction::stage(
-                    |_, _, (x, predicate): (CompileTracer, CompileTracer)| {
+                    |_, _, (x, predicate): (ArrayCompilationTracer, ArrayCompilationTracer)| {
                         // The loop carries the output of a call, whose type the calls in its body return.
                         let state = (predicate.into_value(), callee.call(x)?.into_value());
                         let (_, output) = r#while(
@@ -6722,7 +6725,7 @@ mod tests {
                     array.map(|array| observe_derivative(&array)).map_err(|error| error.to_string())
                 });
                 let gradient = StagedFunction::stage(
-                    |_, _, x: CompileTracer| {
+                    |_, _, x: ArrayCompilationTracer| {
                         let output: Result<_, ProgramError> = (|| apply!(compiled, x.into_value()))();
                         Ok(ValueProjection::<ArrayType>::into_projected(output?)?.reduce_sum(&[0], None)?)
                     },
@@ -7043,8 +7046,11 @@ mod tests {
         let Row { callee: Callee::Dispatcher(dispatcher), input, .. } = rows.last().unwrap() else {
             unreachable!("the last row calls a dispatcher");
         };
-        let caller: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> =
-            jit(|(), x: CompileTracer| dispatcher.call((), x), &session, CompilationOptions::new(mesh.clone()));
+        let caller: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> = jit(
+            |(), x: ArrayCompilationTracer| dispatcher.call((), x),
+            &session,
+            CompilationOptions::new(mesh.clone()),
+        );
         assert_eq!(
             observe(&caller.execute((), input.clone()).unwrap(), false),
             observe(&dispatcher.execute((), input.clone()).unwrap(), false),
@@ -7054,7 +7060,7 @@ mod tests {
         // replicated gets the replicated output that an execution of the function returns, because the call places its
         // input as the declared input type of the callee does, along the auto axes that the type does not record.
         let caller: CompiledFunction<ArrayType, ArrayType> = compile(
-            |x: CompileTracer| replicated_callee.call(x.place(&split_placement, None).unwrap()).unwrap(),
+            |x: ArrayCompilationTracer| replicated_callee.call(x.place(&split_placement, None).unwrap()).unwrap(),
             vector_type.clone(),
             &session,
             CompilationOptions::new(mesh.clone()),
@@ -7243,7 +7249,7 @@ mod tests {
             let expected = callee.execute(&session, row.input.clone()).map(|output| observe(&output, false));
             let staged = |drops_output: bool| {
                 StagedFunction::stage(
-                    |_, _, x: CompileTracer| {
+                    |_, _, x: ArrayCompilationTracer| {
                         let output = callee.call(x.clone())?;
                         Ok(if drops_output { x } else { output })
                     },
@@ -7293,7 +7299,7 @@ mod tests {
                     .and_then(|mut outputs| observe_value(outputs.remove(0)))
             };
             let caller: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> = jit(
-                |(), x: CompileTracer| Ok::<_, Error>(callee.call(x)?),
+                |(), x: ArrayCompilationTracer| Ok::<_, Error>(callee.call(x)?),
                 &session,
                 CompilationOptions::new(row.caller_mesh.clone()),
             );
@@ -7428,7 +7434,7 @@ mod tests {
         .unwrap();
         let mapped = |output_sharding: &Sharding| {
             StagedFunction::stage(
-                |_, _, x: CompileTracer| {
+                |_, _, x: ArrayCompilationTracer| {
                     Ok(shard_map(
                         |local| inner.call(local),
                         x,
@@ -7511,7 +7517,7 @@ mod tests {
                 expected
             );
             let nested = StagedFunction::stage(
-                |_, _, x: CompileTracer| Ok(plain.call(x)?),
+                |_, _, x: ArrayCompilationTracer| Ok(plain.call(x)?),
                 Vec::new(),
                 input_type,
                 CompilationOptions::new(mesh.clone()),
@@ -7882,12 +7888,16 @@ mod tests {
         let input =
             Array::from_host_buffer(&session, vector_type.clone(), mesh.clone(), None, values_to_bytes(&[1.0f32; 4]))
                 .unwrap();
-        let function: CompiledFunction<ArrayType, ()> =
-            compile(|_: CompileTracer| (), vector_type.clone(), &session, CompilationOptions::new(mesh.clone()))
-                .unwrap();
+        let function: CompiledFunction<ArrayType, ()> = compile(
+            |_: ArrayCompilationTracer| (),
+            vector_type.clone(),
+            &session,
+            CompilationOptions::new(mesh.clone()),
+        )
+        .unwrap();
         assert_eq!(function.call(input.clone()), Ok(()));
         let caller: CompiledFunction<ArrayType, ArrayType> = compile(
-            |x: CompileTracer| {
+            |x: ArrayCompilationTracer| {
                 function.call(x.clone()).unwrap();
                 x
             },
@@ -8070,7 +8080,9 @@ mod tests {
         let placement = Placement::new(mesh.clone(), split.clone()).unwrap();
         let vector_type = ArrayType::new_static(DataType::F32, [4]);
         let function: CompiledFunction<ArrayType, ArrayType> = compile(
-            |x: CompileTracer| x.place(&placement, None).unwrap().sin().unwrap().reduce_sum(&[0], None).unwrap(),
+            |x: ArrayCompilationTracer| {
+                x.place(&placement, None).unwrap().sin().unwrap().reduce_sum(&[0], None).unwrap()
+            },
             vector_type.clone(),
             &session,
             CompilationOptions::new(mesh.clone()),
@@ -8378,9 +8390,13 @@ mod tests {
             DeviceMesh::new(logical_mesh, vec![devices[1]]).unwrap(),
             DeviceMesh::new(LogicalMesh::single_device(), vec![devices[0]]).unwrap(),
         ] {
-            let function: CompiledFunction<ArrayType, ArrayType> =
-                compile(|x: CompileTracer| x.clone() * x, vector_type.clone(), &session, CompilationOptions::new(mesh))
-                    .unwrap();
+            let function: CompiledFunction<ArrayType, ArrayType> = compile(
+                |x: ArrayCompilationTracer| x.clone() * x,
+                vector_type.clone(),
+                &session,
+                CompilationOptions::new(mesh),
+            )
+            .unwrap();
             let body = |x: Body| Ok(function.call(ValueProjection::<ArrayType>::into_projected(x)?)?.into_value());
             for everything in [false, true] {
                 let nothing = rematerialize(body);
@@ -9111,7 +9127,7 @@ mod tests {
             .with_input_shardings(vec![split.clone()])
             .with_output_shardings(vec![replicated.clone()]);
         let function: CompiledFunction<ArrayType, ArrayType> = compile(
-            |x: CompileTracer| x.sin().unwrap().reduce_sum(&[0], None).unwrap(),
+            |x: ArrayCompilationTracer| x.sin().unwrap().reduce_sum(&[0], None).unwrap(),
             vector_type.clone(),
             &session,
             options,
@@ -9905,7 +9921,7 @@ mod tests {
         )
         .unwrap();
         let caller = StagedFunction::stage(
-            |_, _, x: CompileTracer| {
+            |_, _, x: ArrayCompilationTracer| {
                 let output = batch(
                     |x| Ok(function.call(ValueProjection::<ArrayType>::into_projected(x)?)?.into_value()),
                     x.into_value(),

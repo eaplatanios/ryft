@@ -153,9 +153,9 @@ mod tests {
     use crate::sessions::tests::{f32_vector, two_device_mesh};
     use crate::tests::{cpu_client, native_buffer_addresses, shard_values, values_from_bytes, values_to_bytes};
     use crate::{
-        ArrayTracer, CompilationError, CompilationOptions, CompileTracer, CompiledFunction, Constant, FromPjrt,
-        PlacementOptions, ProgramLoweringExtension, ProgramLoweringOptions, Session, StatefulCompileTracer,
-        TracedProgram, Type, Value, compile, compile_statefully, trace,
+        ArrayCompilationTracer, ArrayTracer, CompilationError, CompilationOptions, CompiledFunction, Constant,
+        FromPjrt, PlacementOptions, ProgramLoweringExtension, ProgramLoweringOptions, Session, TracedProgram, Type,
+        Value, compile, compile_statefully, trace,
     };
 
     use super::*;
@@ -634,7 +634,7 @@ mod tests {
                 .with_sharding(Sharding::replicated(program_mesh.logical_mesh().clone(), 1))?;
             // The traced closures cannot return errors, so a failed staging panics the test.
             let forward: Result<CompiledFunction<ArrayType, ArrayType>, _> = compile(
-                |x: CompileTracer| {
+                |x: ArrayCompilationTracer| {
                     let options = ShardMapOptions::new();
                     let body = |local: ProjectedValue<ArrayType, _>| local.place(&target, &source);
                     shard_map(body, x, manual_mesh.clone(), specification.clone(), specification.clone(), options)
@@ -649,7 +649,7 @@ mod tests {
                 None => r#type.clone(),
             };
             let reverse: Result<CompiledFunction<(ArrayType, ArrayType), ArrayType>, _> = compile(
-                |(x, seed): (CompileTracer, CompileTracer)| {
+                |(x, seed): (ArrayCompilationTracer, ArrayCompilationTracer)| {
                     let (_, pullback) = differentiate_at(x.into_value())
                         .vjp(|x| {
                             let x = ValueProjection::<ArrayType>::into_projected(x)?;
@@ -811,7 +811,7 @@ mod tests {
 
             // The traced closure cannot return errors, so a failed staging panics the test.
             let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
-                move |input: CompileTracer| place_on(&input, &staged).unwrap(),
+                move |input: ArrayCompilationTracer| place_on(&input, &staged).unwrap(),
                 input_type.clone(),
                 &session,
                 CompilationOptions::new(mesh.clone()),
@@ -841,7 +841,7 @@ mod tests {
         let memory = Memory::Host { pinned: true };
         let target = PlacementRequest::Device { device: mesh.devices()[0], memory: Some(memory), layout: None };
         let compiled = compile_statefully::<_, Type, Type>(
-            |input| Ok(<StatefulCompileTracer as CoreValue>::Dispatch::place(&input, Some(&target), None, true)?),
+            |input| Ok(<CompilationTracer<Session> as CoreValue>::Dispatch::place(&input, Some(&target), None, true)?),
             Type::Array(input_type.clone()),
             &session,
             CompilationOptions::new(mesh.clone()),
@@ -877,7 +877,7 @@ mod tests {
             let r#type = ArrayType::new_static(data_type, [2]).with_sharding(sharding)?;
             // The traced closure cannot return errors, so a failed staging panics the test.
             let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
-                move |input: CompileTracer| place_on(&input, &PlacementRequest::from(device)).unwrap(),
+                move |input: ArrayCompilationTracer| place_on(&input, &PlacementRequest::from(device)).unwrap(),
                 r#type.clone(),
                 &session,
                 CompilationOptions::new(mesh.clone()),
@@ -1247,9 +1247,9 @@ mod tests {
         // A placement without a target leaves the placed value where it is, so the output keeps the target placement.
         let target = Placement::new(mesh.clone(), sharded.clone())?;
         let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
-            move |input: CompileTracer| {
+            move |input: ArrayCompilationTracer| {
                 let placed = input.place(&target, None).unwrap();
-                <CompileTracer as CoreValue>::Dispatch::place(&placed, None, None, true).unwrap()
+                <ArrayCompilationTracer as CoreValue>::Dispatch::place(&placed, None, None, true).unwrap()
             },
             input_type,
             &session,
@@ -1274,7 +1274,7 @@ mod tests {
         let target = Placement::new(mesh.clone(), sharded.clone())?;
         // The traced closure cannot return errors, so a failed staging panics the test.
         let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
-            move |input: CompileTracer| input.place(&target, None).unwrap().stop_gradient().unwrap(),
+            move |input: ArrayCompilationTracer| input.place(&target, None).unwrap().stop_gradient().unwrap(),
             input_type.clone(),
             &session,
             CompilationOptions::new(mesh.clone()).with_input_shardings(vec![replicated.clone()]),
@@ -1297,7 +1297,7 @@ mod tests {
         let input_type = ArrayType::new_static(DataType::I32, [4]).with_sharding(input_sharding.clone())?;
         let target = Placement::new(mesh.clone(), reduced.clone())?;
         let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
-            move |input: CompileTracer| input.place(&target, None).unwrap().stop_gradient().unwrap(),
+            move |input: ArrayCompilationTracer| input.place(&target, None).unwrap().stop_gradient().unwrap(),
             input_type.clone(),
             &session,
             CompilationOptions::new(mesh.clone()),

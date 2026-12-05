@@ -647,7 +647,7 @@ mod tests {
     use crate::lowering::types::ArrayTypeLoweringExtension;
     use crate::tests::{cpu_client, logical_mesh_3x2x1, mixed_axis_matrix_type, values_to_bytes};
     use crate::{
-        ArrayTracer, CompilationOptions, CompileTracer, CompiledFunction, Constant, FromPjrt, Operation,
+        ArrayCompilationTracer, ArrayTracer, CompilationOptions, CompiledFunction, Constant, FromPjrt, Operation,
         ProgramLoweringExtension, ProgramLoweringOptions, Session, TracedProgram, compile, stage, trace,
     };
 
@@ -983,7 +983,7 @@ mod tests {
             )
             .unwrap();
             let function: CompiledFunction<ArrayType, ArrayType> =
-                compile(|x: CompileTracer| x.clone() + x, input_type, &session, CompilationOptions::new(mesh)).unwrap();
+                compile(|x: ArrayCompilationTracer| x.clone() + x, input_type, &session, CompilationOptions::new(mesh)).unwrap();
             let output = function.executable().execute(&session, input).unwrap();
             assert_eq!(output.sharding(), &unreduced);
             assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![6.0; 4], "{axis_type:?}");
@@ -1056,7 +1056,7 @@ mod tests {
         let options = CompilationOptions::new(mesh.clone())
             .with_input_shardings(vec![split.clone()])
             .with_output_shardings(vec![split.clone()]);
-        let body = |x: CompileTracer| {
+        let body = |x: ArrayCompilationTracer| {
             let y = x.clone() + x;
             y.clone() + y
         };
@@ -1146,7 +1146,7 @@ mod tests {
             let options = CompilationOptions::new(mesh.clone())
                 .with_input_shardings(vec![split.clone(), input_type.sharding().unwrap().clone()])
                 .with_output_shardings(vec![split.clone()]);
-            let body = move |(a, b): (CompileTracer, CompileTracer)| if split_first { a + b } else { b + a };
+            let body = move |(a, b): (ArrayCompilationTracer, ArrayCompilationTracer)| if split_first { a + b } else { b + a };
             let input_types = (input_type.clone(), input_type.clone());
             let lowered = stage::<_, (ArrayType, ArrayType), ArrayType>(body, input_types.clone(), options.clone())
                 .unwrap()
@@ -1201,7 +1201,7 @@ mod tests {
             let options = CompilationOptions::new(mesh.clone())
                 .with_input_shardings(vec![left.clone(), right.clone()])
                 .with_output_shardings(vec![rows.clone()]);
-            let body = |(a, b): (CompileTracer, CompileTracer)| a + b;
+            let body = |(a, b): (ArrayCompilationTracer, ArrayCompilationTracer)| a + b;
             let input_types = (matrix_type.clone(), matrix_type.clone());
             let lowered = stage::<_, (ArrayType, ArrayType), ArrayType>(body, input_types.clone(), options.clone())
                 .unwrap()
@@ -1234,8 +1234,8 @@ mod tests {
         // selects, for a split value), so the value is `3 * [1, 2, 3, 4]`, and each construct multiplies it by a known
         // factor. Each cell is the right value or an error of the lowering that names the construct, never a wrong
         // value or a module that Shardy rejects.
-        type Construct = Rc<dyn Fn(CompileTracer, CompileTracer, CompileTracer) -> CompileTracer>;
-        fn project(value: crate::StatefulCompileTracer) -> CompileTracer {
+        type Construct = Rc<dyn Fn(ArrayCompilationTracer, ArrayCompilationTracer, ArrayCompilationTracer) -> ArrayCompilationTracer>;
+        fn project(value: CompilationTracer<Session>) -> ArrayCompilationTracer {
             ValueProjection::<ArrayType>::into_projected(value).unwrap()
         }
         let client = cpu_client(4);
@@ -1294,7 +1294,7 @@ mod tests {
                     scalar_sharding.clone(),
                 ]);
                 let doubled: CompiledFunction<ArrayType, ArrayType> = compile(
-                    |x: CompileTracer| x.clone() + x,
+                    |x: ArrayCompilationTracer| x.clone() + x,
                     test_vector_type(4),
                     &session,
                     CompilationOptions::new(mesh.clone()).with_input_shardings(vec![runtime.clone()]),
@@ -1443,7 +1443,7 @@ mod tests {
                         (test_vector_type(4), ArrayType::scalar(DataType::Boolean), ArrayType::scalar(DataType::F32));
                     let body = {
                         let construct = Rc::clone(&construct);
-                        move |(x, p, n): (CompileTracer, CompileTracer, CompileTracer)| construct(x, p, n)
+                        move |(x, p, n): (ArrayCompilationTracer, ArrayCompilationTracer, ArrayCompilationTracer)| construct(x, p, n)
                     };
                     let compiled = stage::<_, (ArrayType, ArrayType, ArrayType), ArrayType>(
                         body.clone(),
@@ -1703,7 +1703,7 @@ mod tests {
                             stage(|x| x, input_type, options.with_output_shardings(vec![declared_sharding]))
                         } else {
                             stage(
-                                move |x: CompileTracer| x.constrain_sharding(&declared_sharding).unwrap(),
+                                move |x: ArrayCompilationTracer| x.constrain_sharding(&declared_sharding).unwrap(),
                                 input_type,
                                 options,
                             )
@@ -1819,7 +1819,7 @@ mod tests {
                 }
                 let declared = pending(UnreducedKind::Sum);
                 let constrained = stage(
-                    move |x: CompileTracer| x.constrain_sharding(&declared).unwrap(),
+                    move |x: ArrayCompilationTracer| x.constrain_sharding(&declared).unwrap(),
                     input_type.clone(),
                     options,
                 );

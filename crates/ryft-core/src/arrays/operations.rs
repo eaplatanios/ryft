@@ -205,7 +205,7 @@ impl<V: Value<Type = ArrayType>> OperationProjection<ArrayType> for ArrayOperati
 }
 
 impl SerializableOperation<Array> for ArrayOperation<Array> {
-    type Wire = SerializedArrayOperation;
+    type Serialized = SerializedArrayOperation;
 
     fn encode(
         &self,
@@ -432,7 +432,7 @@ impl SerializableOperation<Array> for ArrayOperation<Array> {
                 SerializedArrayOperation::Assert(inner.clone())
             }
             Self::Guard(_) => return Err(SerializationError::unsupported(format!("`{}`", self.name()))),
-            Self::Cast(inner) => SerializedArrayOperation::Cast(inner.encode::<Array>(encoder)?),
+            Self::Cast(inner) => SerializedArrayOperation::Cast(inner.encode(encoder)?),
             Self::CustomCall(_) | Self::Composite(_) | Self::CompositeTranspose(_) => {
                 return Err(SerializationError::unsupported(format!("`{}`", self.name())));
             }
@@ -649,7 +649,7 @@ impl SerializableOperation<Array> for ArrayOperation<Array> {
                 decoder.reserve_records(operation.labels().len())?;
                 Self::Assert(operation)
             }
-            SerializedArrayOperation::Cast(wire) => Self::Cast(CastOperation::decode::<Array>(wire, decoder)?),
+            SerializedArrayOperation::Cast(wire) => Self::Cast(CastOperation::decode(wire, decoder)?),
         })
     }
 }
@@ -916,7 +916,7 @@ pub enum DimensionOperation<V: Value<Type = DimensionType>> {
 }
 
 impl SerializableOperation<DimensionValue> for DimensionOperation<DimensionValue> {
-    type Wire = SerializedDimensionOperation;
+    type Serialized = SerializedDimensionOperation;
 
     fn encode(
         &self,
@@ -1482,7 +1482,7 @@ impl<A: Value<Type = ArrayType>> From<ArrayOperation<A>> for ArrayIrOperation<A>
 }
 
 impl SerializableOperation<ArrayIrValue<Array>> for ArrayIrOperation<Array> {
-    type Wire = SerializedArrayIrOperation;
+    type Serialized = SerializedArrayIrOperation;
 
     #[inline]
     fn validate_encoded_transform(
@@ -1609,7 +1609,7 @@ impl SerializableOperation<ArrayIrValue<Array>> for ArrayIrOperation<Array> {
                 SerializedArrayIrOperation::Assert(inner.clone())
             }
             Self::Guard(_) => return Err(SerializationError::unsupported(format!("`{}`", self.name()))),
-            Self::Cast(inner) => SerializedArrayIrOperation::Cast(inner.encode::<ArrayIrValue<Array>>(encoder)?),
+            Self::Cast(inner) => SerializedArrayIrOperation::Cast(inner.encode(encoder)?),
             Self::CustomCall(_)
             | Self::Composite(_)
             | Self::CompositeTranspose(_)
@@ -1724,9 +1724,7 @@ impl SerializableOperation<ArrayIrValue<Array>> for ArrayIrOperation<Array> {
                 decoder.reserve_records(operation.labels().len())?;
                 Self::Assert(operation)
             }
-            SerializedArrayIrOperation::Cast(wire) => {
-                Self::Cast(CastOperation::decode::<ArrayIrValue<Array>>(wire, decoder)?)
-            }
+            SerializedArrayIrOperation::Cast(wire) => Self::Cast(CastOperation::decode(wire, decoder)?),
         })
     }
 }

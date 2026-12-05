@@ -123,8 +123,8 @@
 //! to. These inputs and outputs are the `ArrayType` leaves of a [`ProjectedContext`](ryft_core::ProjectedContext) over
 //! an array IR context, which the call recovers from the first input. They are [`Array`](crate::Array)s under a
 //! [`Session`](crate::Session) and [`ProjectedValue`](ryft_core::ProjectedValue)s of tracers under a trace or a
-//! transform (e.g., the [`CompileTracer`]s of an enclosing compilation). The `call_in_context` variants take the array
-//! IR context explicitly, which also serves nullary functions. Every parent context is supported:
+//! transform (e.g., the [`ArrayCompilationTracer`]s of an enclosing compilation). The `call_in_context` variants take
+//! the array IR context explicitly, which also serves nullary functions. Every parent context is supported:
 //!
 //!   - An eager parent lowers the retained source on first use. When the callee requests placement, the call honors
 //!     its mesh and sharding overrides. Otherwise it runs and commits its outputs as stated in
@@ -205,10 +205,10 @@
 //! General transforms call compiled functions from their closures. Over array IR [`Value`](crate::Value)s, the ordinary
 //! [`batch`](ryft_core::batch) and [`differentiate_at`](ryft_core::differentiate_at) entry points apply directly, and
 //! their closures pass the `ArrayType` projections of their leaves (refer to
-//! [`ValueProjection`](ryft_core::ValueProjection)) to the call. Over [`Array`](crate::Array) or [`CompileTracer`]
-//! leaves, those entry points transform the [`ProjectedContext`](ryft_core::ProjectedContext) itself, whose operation
-//! family has no call operation, so their closures cannot call compiled functions.
-//! [`batch_in_parent`](ryft_core::batch_in_parent) and
+//! [`ValueProjection`](ryft_core::ValueProjection)) to the call. Over [`Array`](crate::Array)
+//! or [`ArrayCompilationTracer`] leaves, those entry points transform the
+//! [`ProjectedContext`](ryft_core::ProjectedContext) itself, whose operation family has no call operation, so their
+//! closures cannot call compiled functions. [`batch_in_parent`](ryft_core::batch_in_parent) and
 //! [`differentiate_in_parent_at`](ryft_core::differentiate_in_parent_at) instead run the transform in the array IR
 //! parent of those leaves, hand the closure projected leaves, and project the results back. The reusable
 //! [`ParentPushforward`](ryft_core::ParentPushforward) and [`ParentPullback`](ryft_core::ParentPullback) results
@@ -230,10 +230,6 @@
 //!     surface.
 //!
 //! # External Reference ABI
-//!
-//! The stateful surface is experimental. Its names and serialized executable metadata may change while external
-//! automatic differentiation and the semantics of preserved kernels remain under development. Ordinary staging,
-//! compilation, and execution over arrays alone are unaffected.
 //!
 //! Reference lowering opens each external reference as an ordinary array input. A read-only reference has no hidden
 //! output. A mutated reference gains one hidden final state output after the public output prefix, and the runtime
@@ -317,9 +313,9 @@ pub mod programs;
 pub use analysis::{AnalysisValue, CompilationAnalysis, MemoryAnalysis, OptimizedProgram};
 pub use domains::with_input_shardings;
 pub use functions::{
-    CompileTracer, CompiledFunction, CompiledFunctionDispatcher, ExecutableFunction, StagedFunction,
-    StatefulCompileTracer, StatefulCompiledFunction, StatefulCompiledFunctionDispatcher, StatefulValue, compile,
-    compile_statefully, infer_output_types, jit, jit_statefully, stage,
+    ArrayCompilationTracer, CompiledFunction, CompiledFunctionDispatcher, ExecutableFunction, StagedFunction,
+    StatefulCompiledFunction, StatefulCompiledFunctionDispatcher, compile, compile_statefully, infer_output_types, jit,
+    jit_statefully, stage,
 };
 pub use keys::{CompilationKey, DispatchKey};
 pub use options::{

@@ -44,7 +44,7 @@ use crate::arrays::shards::ArrayShard;
 use crate::arrays::{Array, ArrayError};
 use crate::devices::{PjrtDeviceExtension, devices_span_processes};
 use crate::sessions::effects::ensure_effect_dispatch_is_allowed;
-use crate::{ArrayTypeExtension, CompileTracer, Error, FromPjrt, Session, Value};
+use crate::{ArrayCompilationTracer, ArrayTypeExtension, Error, FromPjrt, Session, Value};
 
 use sealed::PlaceableParameter;
 
@@ -225,7 +225,7 @@ impl Default for PlacementOptions {
 /// other element types (e.g., complex scalars), so that one tree can mix them. Ryft also provides implementations for
 /// the traced values of `ryft-core` that can hold arrays of this backend (i.e., [`Tracer`], [`PartialTracer`],
 /// [`DifferentiationTracer`], [`BatchingTracer`], and [`ProjectedValue`] over [`ArrayType`], which covers
-/// [`CompileTracer`]), so that the same call works inside compiled functions, differentiation, and batching.
+/// [`ArrayCompilationTracer`]), so that the same call works inside compiled functions, differentiation, and batching.
 /// A traced leaf stays traced and records its placement through the [`PlaceDispatch`] primitive of the
 /// [`Place`](ryft_core::Place) capability (i.e., by staging a [`PlaceOperation`] whose copy policy follows the
 /// `may_alias` option of the leaf). Omitting the target leaves the leaf where it is. Those implementations require
@@ -1047,11 +1047,11 @@ fn default_upload_device(session: &Session, addressable_devices: &[PjrtDevice<'s
     Ok(Device::from_pjrt(device)?)
 }
 
-/// Input leaf of [`Session::place`] that holds a host value, a runtime [`Array`], or a [`CompileTracer`].
+/// Input leaf of [`Session::place`] that holds a host value, a runtime [`Array`], or a [`ArrayCompilationTracer`].
 /// A [`Parameterized`] tree has one leaf type, so use [`PlaceInput`] to mix these values in one call. When `V` is
 /// [`Array`], host arrays of the reference backend and scalars of every [`ArrayElement`](ryft_core::ArrayElement) type
 /// convert to [`Self::Host`] with [`From`]. Runtime arrays convert to [`Self::Runtime`] with [`From`] and are placed
-/// the same way as [`Self::Concrete`]. When `V` is [`CompileTracer`], [`Self::Runtime`] holds a tracer that identifies
+/// the same way as [`Self::Concrete`]. When `V` is [`ArrayCompilationTracer`], [`Self::Runtime`] holds a tracer that identifies
 /// the compilation trace. The trace receives host values as uploads on the default device and concrete arrays as
 /// runtime captures. The imported leaves receive the target, source, and aliasing options of their positions in the
 /// tree. Donation and process value comparison do not apply. A tree that spans different compilation traces, or has
@@ -1095,7 +1095,7 @@ pub enum PlaceInput<V = Array> {
     Concrete(Array),
 }
 
-impl PlaceInput<CompileTracer> {
+impl PlaceInput<ArrayCompilationTracer> {
     /// Checks the type rule of [`PlaceOperation`] and the target of the placement of this leaf, for the type
     /// that the leaf has in a trace whose captures are placed as `capture_placement` states. A host value or a concrete
     /// array joins such a trace as a capture, which keeps its own type under [`CapturePlacement::Preserve`] and is
@@ -1223,7 +1223,7 @@ impl Placeable for PlaceInput {
     }
 }
 
-impl PlaceableParameter<CompileTracer> for PlaceInput<CompileTracer> {
+impl PlaceableParameter<ArrayCompilationTracer> for PlaceInput<ArrayCompilationTracer> {
     fn validate_placement(
         &self,
         session: &Session,
@@ -1327,8 +1327,8 @@ impl PlaceableParameter<CompileTracer> for PlaceInput<CompileTracer> {
     }
 }
 
-impl Placeable for PlaceInput<CompileTracer> {
-    type Output = CompileTracer;
+impl Placeable for PlaceInput<ArrayCompilationTracer> {
+    type Output = ArrayCompilationTracer;
 
     fn place_parameter(
         self,
@@ -1337,7 +1337,7 @@ impl Placeable for PlaceInput<CompileTracer> {
         source: Option<PlacementRequest>,
         donate: bool,
         may_alias: Option<bool>,
-    ) -> Result<CompileTracer, Error> {
+    ) -> Result<ArrayCompilationTracer, Error> {
         match self {
             Self::Host(_) | Self::Concrete(_) => {
                 validate_parameter_options(ParameterPath::root, target.as_ref(), source.as_ref(), donate, may_alias)?;
@@ -1369,9 +1369,9 @@ impl From<Array> for PlaceInput {
     }
 }
 
-impl From<CompileTracer> for PlaceInput<CompileTracer> {
+impl From<ArrayCompilationTracer> for PlaceInput<ArrayCompilationTracer> {
     #[inline]
-    fn from(value: CompileTracer) -> Self {
+    fn from(value: ArrayCompilationTracer) -> Self {
         Self::Runtime(value)
     }
 }
@@ -2353,8 +2353,8 @@ mod tests {
         session_with_remote_devices, sessions_of_processes, shard_values, values_from_bytes, values_to_bytes,
     };
     use crate::{
-        ArrayTracer, CompilationOptions, CompileTracer, CompiledFunction, CompiledFunctionDispatcher, Constant,
-        DistributedRuntime, ExecutionError, Operation, SessionError, StagedFunction, StatefulCompileTracer,
+        ArrayCompilationTracer, ArrayTracer, CompilationOptions, CompiledFunction, CompiledFunctionDispatcher,
+        Constant, DistributedRuntime, ExecutionError, Operation, SessionError, StagedFunction,
         StatefulCompiledFunction, ToPjrt, TracedProgram, Type, Value, compile, jit, stage, trace,
     };
 
@@ -7535,7 +7535,7 @@ mod tests {
             .with_sharding(Sharding::replicated(logical_mesh.clone(), 2))
             .unwrap();
         let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
-            |input: CompileTracer| session.place(input, PlacementOptions::to(placement)).unwrap(),
+            |input: ArrayCompilationTracer| session.place(input, PlacementOptions::to(placement)).unwrap(),
             input_type,
             &session,
             CompilationOptions::new(mesh.clone()),
@@ -8116,7 +8116,7 @@ mod tests {
                 },
             };
             let compiled: Result<CompiledFunction<ArrayType, ArrayType>, _> = compile(
-                |x: CompileTracer| {
+                |x: ArrayCompilationTracer| {
                     record_placement_error(&error, session.place(x.clone(), options(layout))).unwrap_or(x)
                 },
                 array.r#type().into_owned(),
@@ -8827,7 +8827,7 @@ mod tests {
         // The traced input stays traced, and its placement on the mesh of the compiled function is staged in it.
         let target = PlacementRequest::from(session.placement(sharding.clone()).unwrap());
         let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
-            |input: CompileTracer| session.place(input, PlacementOptions::to(target)).unwrap(),
+            |input: ArrayCompilationTracer| session.place(input, PlacementOptions::to(target)).unwrap(),
             input_type.clone(),
             &session,
             CompilationOptions::new(mesh.clone()),
@@ -8871,7 +8871,7 @@ mod tests {
         let input_type = ArrayType::new_static(DataType::F32, [4]);
         let sharding = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
         let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
-            |input: CompileTracer| session.place(input, PlacementOptions::to(pinned)).unwrap(),
+            |input: ArrayCompilationTracer| session.place(input, PlacementOptions::to(pinned)).unwrap(),
             input_type.clone(),
             &session,
             CompilationOptions::new(mesh.clone()).with_input_shardings(vec![sharding.clone()]),
@@ -8920,7 +8920,7 @@ mod tests {
         // mesh.
         for session in [session.clone(), session.with_device_mesh(two_device_mesh(client, MeshAxisType::Explicit))] {
             let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
-                |input: CompileTracer| session.place(input, PlacementOptions::to(devices[1])).unwrap(),
+                |input: ArrayCompilationTracer| session.place(input, PlacementOptions::to(devices[1])).unwrap(),
                 input_type.clone(),
                 &session,
                 CompilationOptions::new(mesh.clone()),
@@ -8953,7 +8953,7 @@ mod tests {
         // The placed value keeps the sharding that the input is tracked with over the mesh of the function, so it can
         // be added to another input of that function.
         let compiled: CompiledFunction<(ArrayType, ArrayType), ArrayType> = compile(
-            |(x, y): (CompileTracer, CompileTracer)| {
+            |(x, y): (ArrayCompilationTracer, ArrayCompilationTracer)| {
                 session.place(x, PlacementOptions::to(devices[1])).unwrap().add(&y).unwrap()
             },
             (input_type.clone(), input_type.clone()),
@@ -8996,7 +8996,7 @@ mod tests {
         // records a type without it, `exp` applies to that value, and the compiled function places its output as a
         // direct placement of the input array on the device does.
         let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
-            |input: CompileTracer| session.place(input, PlacementOptions::to(devices[1])).unwrap().exp().unwrap(),
+            |input: ArrayCompilationTracer| session.place(input, PlacementOptions::to(devices[1])).unwrap().exp().unwrap(),
             input_type.clone(),
             &session,
             CompilationOptions::new(mesh.clone()),
@@ -9040,7 +9040,7 @@ mod tests {
 
         // A function that is staged and compiled later traces its input without a concrete placement as well.
         let staged: StagedFunction<ArrayType, ArrayType> = stage(
-            |input: CompileTracer| session.place(input, PlacementOptions::to(target.clone())).unwrap(),
+            |input: ArrayCompilationTracer| session.place(input, PlacementOptions::to(target.clone())).unwrap(),
             input_type.clone(),
             CompilationOptions::new(mesh.clone()),
         )
@@ -9063,7 +9063,7 @@ mod tests {
 
         // So does a function that is dispatched with `jit`, which traces it on its first call.
         let function: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> = jit(
-            |_, input: CompileTracer| Ok(session.place(input, PlacementOptions::to(target.clone())).unwrap()),
+            |_, input: ArrayCompilationTracer| Ok(session.place(input, PlacementOptions::to(target.clone())).unwrap()),
             &session,
             CompilationOptions::new(mesh.clone()),
         );
@@ -9087,7 +9087,7 @@ mod tests {
             .place(CoreArray::vector(vec![3f32]).unwrap(), PlacementOptions::to(device))
             .unwrap();
         let staged: StagedFunction<ArrayType, (ArrayType, ArrayType)> = stage(
-            |input: CompileTracer| {
+            |input: ArrayCompilationTracer| {
                 let direct = staging_session.place(input.clone(), PlacementOptions::to(device)).unwrap();
                 let wrapped = staging_session.place(PlaceInput::from(input), PlacementOptions::to(device)).unwrap();
                 (direct, wrapped)
@@ -9121,7 +9121,7 @@ mod tests {
         let eager = session.place(input.clone(), options()).unwrap();
         assert_eq!(shard_values(&eager), vec![vec![1., 2.]]);
         let compiled: CompiledFunction<ArrayType, (ArrayType, ArrayType)> = compile(
-            |input: CompileTracer| {
+            |input: ArrayCompilationTracer| {
                 let direct = session.place(input.clone(), options()).unwrap();
                 let wrapped = session.place(PlaceInput::from(input), options()).unwrap();
                 (direct, wrapped)
@@ -9155,7 +9155,7 @@ mod tests {
         let layout = Layout::Tiled(TiledLayout::new(vec![0, 1], vec![]));
         let target = PlacementRequest::Device { device, memory: Some(memory), layout: Some(layout.clone()) };
         let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
-            |input: CompileTracer| session.place(input, PlacementOptions::to(target)).unwrap(),
+            |input: ArrayCompilationTracer| session.place(input, PlacementOptions::to(target)).unwrap(),
             input_type.clone(),
             &session,
             CompilationOptions::new(mesh.clone()),
@@ -9506,7 +9506,7 @@ mod tests {
         // stays a device, which only transposition uses, and the placement without a target compiles and leaves the
         // value where it is.
         let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
-            |input: CompileTracer| session.place(input, PlacementOptions::default().with_source(device)).unwrap(),
+            |input: ArrayCompilationTracer| session.place(input, PlacementOptions::default().with_source(device)).unwrap(),
             input_type.clone(),
             &session,
             CompilationOptions::new(mesh.clone()),
@@ -9721,7 +9721,7 @@ mod tests {
         let captured_type = ArrayType::new_static(DataType::F32, [2]);
         let captured = Array::from_host_buffer(&session, captured_type, None, None, values_to_bytes(&[3f32, 4.]));
         let captured = captured.unwrap();
-        let place = |x: CompileTracer| {
+        let place = |x: ArrayCompilationTracer| {
             let tree = (
                 PlaceInput::from(x),
                 PlaceInput::Host(scalar()),
@@ -9792,7 +9792,7 @@ mod tests {
         let error = RefCell::new(None);
         let before = session.array_statistics();
         let staged: StagedFunction<ArrayType, ArrayType> = stage(
-            |scalar: CompileTracer| {
+            |scalar: ArrayCompilationTracer| {
                 let tree = (PlaceInput::Host(CoreArray::scalar(2f32).unwrap()), PlaceInput::from(scalar.clone()));
                 let options = PlacementOptions::to((None, Some(rank_one.clone())));
                 *error.borrow_mut() = session.place(tree, options).err();
@@ -9833,7 +9833,7 @@ mod tests {
             PlacementOptions::to((None, Some(devices[1]), None)).with_may_alias((unset, unset, (Some(false), unset)));
         type Outputs = (ArrayType, ArrayType, (ArrayType, ArrayType));
         let compiled: CompiledFunction<(ArrayType, ArrayType), Outputs> = compile(
-            |(x, y): (CompileTracer, CompileTracer)| {
+            |(x, y): (ArrayCompilationTracer, ArrayCompilationTracer)| {
                 let tree = (
                     PlaceInput::from(x),
                     PlaceInput::Host(CoreArray::scalar(2f32).unwrap()),
@@ -9893,9 +9893,9 @@ mod tests {
         let error = RefCell::new(None);
         let inner_rendering = RefCell::new(None);
         let outer: CompiledFunction<ArrayType, ArrayType> = compile(
-            |x: CompileTracer| {
+            |x: ArrayCompilationTracer| {
                 let inner: CompiledFunction<ArrayType, ArrayType> = compile(
-                    |y: CompileTracer| {
+                    |y: ArrayCompilationTracer| {
                         let host = PlaceInput::Host(CoreArray::scalar(2f32).unwrap());
                         let tree = (PlaceInput::from(x.clone()), PlaceInput::from(y.clone()), host);
                         *error.borrow_mut() = session.place(tree, PlacementOptions::to(device)).err();
@@ -9923,7 +9923,7 @@ mod tests {
         assert_eq!(outer.source_program().program().to_string(), rendering);
 
         // A host leaf without traced leaves in its tree has no trace to join.
-        let host = PlaceInput::<CompileTracer>::Host(CoreArray::scalar(2f32).unwrap());
+        let host = PlaceInput::<ArrayCompilationTracer>::Host(CoreArray::scalar(2f32).unwrap());
         assert_eq!(
             message(session.place(host, PlacementOptions::to(device)).err()),
             "cannot place a host value or a runtime array as a traced value without a traced value in the same call",
@@ -9944,9 +9944,9 @@ mod tests {
         let captured: Array = session.place(5f32, PlacementOptions::to(target)).unwrap();
         let input_type = ArrayType::scalar(DataType::F32);
         let (_, program) = DomainTracingContext::<Session, Value>::trace_with_context_and_named_axes(
-            |context, input: StatefulCompileTracer| {
+            |context, input: CompilationTracer<Session>| {
                 let tree = (
-                    PlaceInput::Runtime(CompileTracer::new(input.clone(), input_type.clone())),
+                    PlaceInput::Runtime(ArrayCompilationTracer::new(input.clone(), input_type.clone())),
                     PlaceInput::Concrete(captured.clone()),
                 );
                 let options = PlacementOptions::default().with_source((None, Some(devices[0])));
@@ -10811,7 +10811,7 @@ mod tests {
                     let is_sole_device = *target_name == "own device" && mesh.devices().len() == 1;
                     if matches!(*target_name, "memory" | "none" | "unconstrained") || is_sole_device {
                         let compiled: Result<CompiledFunction<ArrayType, ArrayType>, _> = compile(
-                            |x: CompileTracer| {
+                            |x: ArrayCompilationTracer| {
                                 record_placement_error(&error, session.place(x.clone(), options())).unwrap_or(x)
                             },
                             input.r#type().into_owned(),
@@ -11649,7 +11649,7 @@ mod tests {
                         let options =
                             || PlacementOptions::new(target.clone(), source.clone(), None::<bool>, None::<bool>);
                         let forward: Result<CompiledFunction<ArrayType, ArrayType>, _> = compile(
-                            |x: CompileTracer| {
+                            |x: ArrayCompilationTracer| {
                                 shard_map(
                                     |local| {
                                         record_placement_error(&RefCell::new(None), session.place(local, options()))
@@ -11668,7 +11668,7 @@ mod tests {
                         );
                         let seed_type = if target.is_some() { pinned_seed(&output_type) } else { output_type.clone() };
                         let reverse: Result<CompiledFunction<(ArrayType, ArrayType), ArrayType>, _> = compile(
-                            |(x, seed): (CompileTracer, CompileTracer)| {
+                            |(x, seed): (ArrayCompilationTracer, ArrayCompilationTracer)| {
                                 let (_, pullback) = differentiate_at(x.into_value())
                                     .vjp(|x| {
                                         let x = ValueProjection::<ArrayType>::into_projected(x)?;

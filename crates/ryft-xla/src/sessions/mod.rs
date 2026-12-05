@@ -3502,7 +3502,7 @@ pub(crate) mod tests {
         values_from_bytes, values_to_bytes,
     };
     use crate::{
-        CompileTracer, CompiledFunction, CompiledFunctionDispatcher, Dimension, ExecutionError, FromPjrt,
+        ArrayCompilationTracer, CompiledFunction, CompiledFunctionDispatcher, Dimension, ExecutionError, FromPjrt,
         LoweringError, LoweringRuleContext, PlacementOptions, PrintCapture, Reference, compile, jit,
     };
 
@@ -4243,7 +4243,7 @@ pub(crate) mod tests {
         let mut outcomes = Vec::new();
         for function_mesh in [mesh, other, anonymous] {
             let function: CompiledFunction<ArrayType, ArrayType> = compile(
-                |x: CompileTracer| x.clone() + x,
+                |x: ArrayCompilationTracer| x.clone() + x,
                 r#type.clone(),
                 &meshed,
                 CompilationOptions::new(function_mesh),
@@ -4364,7 +4364,7 @@ pub(crate) mod tests {
         let (c0, c1) = (committed(devices[0]), committed(devices[1]));
         let host = || CoreArray::vector(vec![1f32, 2.]).unwrap();
         let function: CompiledFunction<ArrayType, ArrayType> =
-            compile(|x: CompileTracer| x.clone() + x, r#type.clone(), &default, CompilationOptions::new(mesh.clone()))
+            compile(|x: ArrayCompilationTracer| x.clone() + x, r#type.clone(), &default, CompilationOptions::new(mesh.clone()))
                 .unwrap();
         let outcomes = vec![
             // `jax.device_put(np.array(..))` and `jnp.array(..)`: `[2] False`.
@@ -4533,7 +4533,7 @@ pub(crate) mod tests {
             let mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![own]).unwrap();
             let upload = upload_f32_vector(&default, &[1.0, 2.0]);
             let function: CompiledFunction<ArrayType, ArrayType> =
-                compile(|x: CompileTracer| x.clone() + x, r#type.clone(), &default, CompilationOptions::new(mesh))
+                compile(|x: ArrayCompilationTracer| x.clone() + x, r#type.clone(), &default, CompilationOptions::new(mesh))
                     .unwrap();
             let called = function.call(upload.clone()).unwrap();
             let executed = function.executable().execute(&default, upload.clone()).unwrap();
@@ -6101,7 +6101,7 @@ pub(crate) mod tests {
             Array::from_host_buffer(&session, ArrayType::scalar(DataType::Boolean), None, None, [1]).unwrap();
         let first_mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![devices[0]]).unwrap();
         let placing: CompiledFunction<ArrayType, ArrayType> = compile(
-            |input: CompileTracer| input.place(&devices[0], None).unwrap(),
+            |input: ArrayCompilationTracer| input.place(&devices[0], None).unwrap(),
             r#type.clone(),
             &session,
             CompilationOptions::new(first_mesh.clone()),
@@ -6148,7 +6148,7 @@ pub(crate) mod tests {
         let input = Array::from_host_buffer(&session, r#type.clone(), None, None, 7f32.to_ne_bytes()).unwrap();
         let first_mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![devices[0]]).unwrap();
         let placing: CompiledFunction<ArrayType, ArrayType> = compile(
-            |input: CompileTracer| input.place(&devices[0], None).unwrap(),
+            |input: ArrayCompilationTracer| input.place(&devices[0], None).unwrap(),
             r#type.clone(),
             &session,
             CompilationOptions::new(first_mesh.clone()),
@@ -6186,7 +6186,7 @@ pub(crate) mod tests {
             // A compiled caller stages the same condition, whose output records no sharding.
             for branches in [["call", "identity"], ["identity", "call"]] {
                 let caller: CompiledFunction<(ArrayType, ArrayType), ArrayType> = compile(
-                    |(x, predicate): (CompileTracer, CompileTracer)| {
+                    |(x, predicate): (ArrayCompilationTracer, ArrayCompilationTracer)| {
                         let output = predicate
                             .into_value()
                             .condition(|x| branch!(branches[0], x), |x| branch!(branches[1], x), x.into_value())
@@ -6241,7 +6241,7 @@ pub(crate) mod tests {
         };
         for doubled in [false, true] {
             let function: CompiledFunction<ArrayType, ArrayType> = compile(
-                move |input: CompileTracer| if doubled { input.clone() + input } else { input },
+                move |input: ArrayCompilationTracer| if doubled { input.clone() + input } else { input },
                 r#type.clone(),
                 &session,
                 CompilationOptions::new(mesh.clone()).with_input_shardings(vec![sharding.clone()]),
@@ -6553,7 +6553,7 @@ pub(crate) mod tests {
             .map(|((), (first, second))| (facts(&first), facts(&second)))
             .map_err(|error| error.to_string());
             let compiled: Result<CompiledFunction<ArrayType, (ArrayType, ArrayType)>, _> = compile(
-                |slices: CompileTracer| {
+                |slices: ArrayCompilationTracer| {
                     scan(
                         |_, (), slice| {
                             Ok(((), (slice.clone().place(&devices[0], None)?, slice.place(&devices[1], None)?)))
@@ -6591,7 +6591,7 @@ pub(crate) mod tests {
             .map(|(carry, placed)| (carry_facts(&carry), facts(&placed)))
             .map_err(|error| error.to_string());
             let compiled: Result<CompiledFunction<(ArrayType, ArrayType), (ArrayType, ArrayType)>, _> = compile(
-                |(carry, slices): (CompileTracer, CompileTracer)| {
+                |(carry, slices): (ArrayCompilationTracer, ArrayCompilationTracer)| {
                     scan(
                         |_, carry, slice| Ok((carry, slice.place(&devices[1], None)?)),
                         carry,
@@ -8237,7 +8237,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         let inner: CompiledFunction<ArrayType, ArrayType> = compile(
-            |x: CompileTracer| x.place(&target, None).unwrap().sin().unwrap().reduce_sum(&[0], None).unwrap(),
+            |x: ArrayCompilationTracer| x.place(&target, None).unwrap().sin().unwrap().reduce_sum(&[0], None).unwrap(),
             r#type,
             &session,
             CompilationOptions::new(mesh.clone()),
@@ -8468,7 +8468,7 @@ pub(crate) mod tests {
         let mesh = DeviceMesh::new(logical_mesh, vec![device]).unwrap();
         let x = f32_scalar(&session, &mesh, 3.0);
         let square: CompiledFunction<ArrayType, ArrayType> = compile(
-            |x: CompileTracer| x.mul(&x).unwrap().place(&device, None).unwrap(),
+            |x: ArrayCompilationTracer| x.mul(&x).unwrap().place(&device, None).unwrap(),
             scalar_type.clone(),
             &session,
             CompilationOptions::new(x.mesh().clone()),
@@ -8635,7 +8635,7 @@ pub(crate) mod tests {
             input.add(&input).unwrap();
         });
         let function: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> =
-            jit(|_, value: CompileTracer| Ok(value.add(&value)?), &session, CompilationOptions::new(mesh.clone()));
+            jit(|_, value: ArrayCompilationTracer| Ok(value.add(&value)?), &session, CompilationOptions::new(mesh.clone()));
         measure("JIT add (warm dispatch)", &mut || {
             function.execute((), input.clone()).unwrap();
         });
@@ -8991,7 +8991,7 @@ pub(crate) mod tests {
             }
             let session = builder.build().unwrap();
             let identity = compile::<_, ArrayType, ArrayType>(
-                |x: CompileTracer| x,
+                |x: ArrayCompilationTracer| x,
                 declared_type.clone(),
                 &session,
                 CompilationOptions::new(mesh.clone()),
@@ -9152,7 +9152,7 @@ pub(crate) mod tests {
             assert_eq!(read_addressable_f32s(&input.neg().unwrap()), vec![expected.clone()]);
 
             let function: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> =
-                jit(|_, value: CompileTracer| Ok(value.neg()?), &session, CompilationOptions::new(mesh.clone()));
+                jit(|_, value: ArrayCompilationTracer| Ok(value.neg()?), &session, CompilationOptions::new(mesh.clone()));
             assert_eq!(read_addressable_f32s(&function.execute((), input).unwrap()), vec![expected]);
         }
     }
