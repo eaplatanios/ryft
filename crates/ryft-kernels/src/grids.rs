@@ -55,8 +55,6 @@ use ryft_macros::Parameter;
 use crate::calls::KernelError;
 use crate::serialization::KernelSerializationError;
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Error produced when constructing a [`Grid`], resolving one of its dimensions, or binding its runtime extents.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
 pub enum GridError {
@@ -195,7 +193,6 @@ impl Display for GridDimension {
 }
 
 /// Validated logical grid. Symbolic extents remain unspecialized until execution binds their concrete values.
-///
 /// [`Grid::empty`] and [`Grid::default`] construct the rank-0 grid, which executes a single program at the empty
 /// coordinate tuple.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Parameter)]
@@ -226,6 +223,7 @@ impl Grid {
                         - 1
                 }
             };
+
             if maximum > MAX_DIMENSION_EXTENT {
                 return Err(DimensionError::ExtentExceedsBackendWidth {
                     value: maximum,
@@ -233,12 +231,14 @@ impl Grid {
                 }
                 .into());
             }
+
             if let Some(name) = dimension.name()
                 && !names.insert(name)
             {
                 return Err(AxisError::DuplicateAxisName { name: name.to_owned() }.into());
             }
         }
+
         dimensions
             .iter()
             .filter_map(|dimension| match dimension.extent() {
@@ -247,6 +247,7 @@ impl Grid {
             })
             .try_fold(1usize, |count, extent| if extent == 0 { Some(count) } else { count.checked_mul(extent) })
             .ok_or(GridError::ProgramCountOverflow)?;
+
         Ok(Self { dimensions })
     }
 
@@ -254,25 +255,6 @@ impl Grid {
     #[inline]
     pub const fn empty() -> Self {
         Self { dimensions: Vec::new() }
-    }
-
-    /// Reconstructs and validates a [`Grid`] from its [`SerializedGridDimension`] wire records using `decoder`.
-    pub(crate) fn decode(
-        wire: Vec<SerializedGridDimension>,
-        decoder: &SerializationDecoder,
-    ) -> Result<Self, KernelSerializationError> {
-        decoder.reserve_records(wire.len())?;
-        let dimensions = wire
-            .into_iter()
-            .map(|dimension| {
-                let mut result = GridDimension::new(Dimension::decode(dimension.extent, decoder)?, dimension.execution);
-                if let Some(name) = dimension.name {
-                    result = result.with_name(name).map_err(KernelError::from)?;
-                }
-                Ok(result)
-            })
-            .collect::<Result<Vec<_>, KernelSerializationError>>()?;
-        Ok(Self::new(dimensions).map_err(KernelError::from)?)
     }
 
     /// Returns the dimensions in logical order.
@@ -287,7 +269,7 @@ impl Grid {
         self.dimensions.len()
     }
 
-    /// Returns the static extent of every dimension in logical order, or `None` when any dimension has a dynamic
+    /// Returns the static extent of every dimension in logical order, or [`None`] when any dimension has a dynamic
     /// extent.
     pub fn static_extents(&self) -> Option<Vec<usize>> {
         self.dimensions.iter().map(|dimension| dimension.extent().value()).collect()
@@ -309,10 +291,10 @@ impl Grid {
         self.dimensions.iter().position(|dimension| dimension.name() == Some(name))
     }
 
-    /// Binds concrete extents and enumerates coordinates without changing the grid's specialization identity.
-    /// Repeated symbolic dimensions must receive identical extents. Static extents must match exactly, and dynamic
-    /// extents must satisfy their declared bounds. The product of the nonzero extents and the total program count are
-    /// checked before iteration begins.
+    /// Binds concrete extents and enumerates coordinates without changing the grid's specialization identity. Repeated
+    /// symbolic dimensions must receive identical extents. Static extents must match exactly, and dynamic extents must
+    /// satisfy their declared bounds. The product of the nonzero extents and the total program count are checked before
+    /// iteration begins.
     ///
     /// # Errors
     ///
@@ -325,6 +307,7 @@ impl Grid {
         if extents.len() != self.dimensions.len() {
             return Err(GridError::RankMismatch { expected: self.dimensions.len(), actual: extents.len() });
         }
+
         let mut bindings = HashMap::<&DimensionVariable, usize>::new();
         for (axis, (dimension, actual)) in self.dimensions.iter().zip(extents).enumerate() {
             match dimension.extent() {
@@ -340,6 +323,7 @@ impl Grid {
                         }
                         .into());
                     }
+
                     if let Some(expected) = bindings.insert(variable, *actual)
                         && expected != *actual
                     {
@@ -354,13 +338,17 @@ impl Grid {
                 _ => {}
             }
         }
-        let nonzero_product = extents
+
+        let non_zero_product = extents
             .iter()
             .try_fold(1usize, |count, &extent| if extent == 0 { Some(count) } else { count.checked_mul(extent) })
             .ok_or(GridError::ProgramCountOverflow)?;
-        let remaining = if extents.contains(&0) { 0 } else { nonzero_product };
+        let remaining = if extents.contains(&0) { 0 } else { non_zero_product };
+
         Ok(GridPoints { extents: extents.to_vec(), coordinate: vec![0; extents.len()], remaining })
     }
+
+    // TODO(eaplatanios): Review from here onwards.
 
     /// Specializes bounded symbolic extents to checked concrete values. Names and execution semantics are retained,
     /// and repeated symbolic identities must receive the same extent. The original grid remains unchanged. A
@@ -430,6 +418,21 @@ impl Grid {
         !increasing || !decreasing
     }
 
+    /// Encodes the semantic key records of this [`Grid`] using `encoder`. They are its [`SerializedGridDimension`]
+    /// records without the axis names, which are diagnostic.
+    pub(crate) fn encode_key(
+        &self,
+        encoder: &mut SemanticKeyEncoder,
+    ) -> Result<Vec<SerializedGridDimension>, SerializationError> {
+        self.dimensions
+            .iter()
+            .map(|dimension| {
+                let extent = dimension.extent().encode(encoder.encoder())?;
+                Ok(SerializedGridDimension { extent, name: None, execution: dimension.execution() })
+            })
+            .collect()
+    }
+
     /// Encodes this [`Grid`] into [`SerializedGridDimension`] wire records using `encoder`, validating the byte
     /// lengths of axis names.
     pub(crate) fn encode(
@@ -447,19 +450,23 @@ impl Grid {
             .collect()
     }
 
-    /// Encodes the semantic key records of this [`Grid`] using `encoder`. They are its [`SerializedGridDimension`]
-    /// records without the axis names, which are diagnostic.
-    pub(crate) fn encode_key(
-        &self,
-        encoder: &mut SemanticKeyEncoder,
-    ) -> Result<Vec<SerializedGridDimension>, SerializationError> {
-        self.dimensions
-            .iter()
+    /// Reconstructs and validates a [`Grid`] from its [`SerializedGridDimension`] wire records using `decoder`.
+    pub(crate) fn decode(
+        wire: Vec<SerializedGridDimension>,
+        decoder: &SerializationDecoder,
+    ) -> Result<Self, KernelSerializationError> {
+        decoder.reserve_records(wire.len())?;
+        let dimensions = wire
+            .into_iter()
             .map(|dimension| {
-                let extent = dimension.extent().encode(encoder.encoder())?;
-                Ok(SerializedGridDimension { extent, name: None, execution: dimension.execution() })
+                let mut result = GridDimension::new(Dimension::decode(dimension.extent, decoder)?, dimension.execution);
+                if let Some(name) = dimension.name {
+                    result = result.with_name(name).map_err(KernelError::from)?;
+                }
+                Ok(result)
             })
-            .collect()
+            .collect::<Result<Vec<_>, KernelSerializationError>>()?;
+        Ok(Self::new(dimensions).map_err(KernelError::from)?)
     }
 }
 
