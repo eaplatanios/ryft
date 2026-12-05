@@ -381,6 +381,48 @@ impl LoweredProgram {
     }
 }
 
+/// Common view of an owned [`EagerDispatchKey`] and a borrowed [`EagerDispatchQuery`]. Both forms are compared and
+/// hashed through `dyn EagerDispatchKeyView`, so that equal keys and queries hash alike and an owned key can be
+/// [borrowed](std::borrow::Borrow) as a view for lookups in the eager dispatch cache.
+trait EagerDispatchKeyView {
+    /// Returns the applied operation.
+    fn operation(&self) -> &Operation;
+
+    /// Returns the keys of the regions attached to the application, in the order that the operation defines.
+    fn regions(&self) -> &[RegionKey<Constant, Operation>];
+
+    /// Returns the number of inputs of the application.
+    fn input_count(&self) -> usize;
+
+    /// Returns the input at `index`, which must be smaller than [`Self::input_count`].
+    fn input(&self, index: usize) -> EagerDispatchInputRef<'_>;
+
+    /// Returns the mesh that the eager lowering compiles against, if it is not derived from the operation alone.
+    fn mesh(&self) -> Option<&DeviceMesh>;
+}
+
+impl PartialEq for dyn EagerDispatchKeyView + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.operation() == other.operation()
+            && self.regions() == other.regions()
+            && self.input_count() == other.input_count()
+            && (0..self.input_count()).all(|index| self.input(index) == other.input(index))
+            && self.mesh() == other.mesh()
+    }
+}
+
+impl Eq for dyn EagerDispatchKeyView + '_ {}
+
+impl Hash for dyn EagerDispatchKeyView + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.operation().hash(state);
+        self.regions().hash(state);
+        self.input_count().hash(state);
+        (0..self.input_count()).for_each(|index| self.input(index).hash(state));
+        self.mesh().hash(state);
+    }
+}
+
 /// Key of the eager dispatch cache of a [`Session`](crate::Session), which maps one eager operation application
 /// directly to its compiled program so that a repeated application skips tracing, lowering, and the construction of
 /// compilation keys. The key must capture everything that the eager lowering reads besides the session itself, whose
@@ -430,6 +472,53 @@ impl EagerDispatchKey {
     }
 }
 
+impl PartialEq for EagerDispatchKey {
+    fn eq(&self, other: &Self) -> bool {
+        (self as &dyn EagerDispatchKeyView) == (other as &dyn EagerDispatchKeyView)
+    }
+}
+
+impl Eq for EagerDispatchKey {}
+
+impl Hash for EagerDispatchKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (self as &dyn EagerDispatchKeyView).hash(state);
+    }
+}
+
+impl EagerDispatchKeyView for EagerDispatchKey {
+    fn operation(&self) -> &Operation {
+        &self.operation
+    }
+
+    fn regions(&self) -> &[RegionKey<Constant, Operation>] {
+        &self.regions
+    }
+
+    fn input_count(&self) -> usize {
+        self.inputs.len()
+    }
+
+    fn input(&self, index: usize) -> EagerDispatchInputRef<'_> {
+        match &self.inputs[index] {
+            EagerDispatchInput::Array(r#type, sharding) => {
+                EagerDispatchInputRef::Array(Cow::Borrowed(r#type), sharding)
+            }
+            EagerDispatchInput::Dimension(dimension) => EagerDispatchInputRef::Dimension(dimension),
+        }
+    }
+
+    fn mesh(&self) -> Option<&DeviceMesh> {
+        self.mesh.as_ref()
+    }
+}
+
+impl<'o> std::borrow::Borrow<dyn EagerDispatchKeyView + 'o> for EagerDispatchKey {
+    fn borrow(&self) -> &(dyn EagerDispatchKeyView + 'o) {
+        self
+    }
+}
+
 /// One input of an [`EagerDispatchKey`].
 #[derive(Clone)]
 enum EagerDispatchInput {
@@ -471,95 +560,6 @@ impl<'o> EagerDispatchInputRef<'o> {
 }
 
 // TODO(eaplatanios): Review from here onwards.
-
-/// Common view of an owned [`EagerDispatchKey`] and a borrowed [`EagerDispatchQuery`]. Both forms are compared
-/// and hashed through `dyn EagerDispatchKeyView`, so that equal keys and queries hash alike and an owned key can be
-/// [borrowed](std::borrow::Borrow) as a view for lookups in the eager dispatch cache.
-trait EagerDispatchKeyView {
-    /// Returns the applied operation.
-    fn operation(&self) -> &Operation;
-
-    /// Returns the keys of the regions attached to the application, in the order that the operation defines.
-    fn regions(&self) -> &[RegionKey<Constant, Operation>];
-
-    /// Returns the number of inputs of the application.
-    fn input_count(&self) -> usize;
-
-    /// Returns the input at `index`, which must be smaller than [`Self::input_count`].
-    fn input(&self, index: usize) -> EagerDispatchInputRef<'_>;
-
-    /// Returns the mesh that the eager lowering compiles against, if it is not derived from the operation alone.
-    fn mesh(&self) -> Option<&DeviceMesh>;
-}
-
-impl EagerDispatchKeyView for EagerDispatchKey {
-    fn operation(&self) -> &Operation {
-        &self.operation
-    }
-
-    fn regions(&self) -> &[RegionKey<Constant, Operation>] {
-        &self.regions
-    }
-
-    fn input_count(&self) -> usize {
-        self.inputs.len()
-    }
-
-    fn input(&self, index: usize) -> EagerDispatchInputRef<'_> {
-        match &self.inputs[index] {
-            EagerDispatchInput::Array(r#type, sharding) => {
-                EagerDispatchInputRef::Array(Cow::Borrowed(r#type), sharding)
-            }
-            EagerDispatchInput::Dimension(dimension) => EagerDispatchInputRef::Dimension(dimension),
-        }
-    }
-
-    fn mesh(&self) -> Option<&DeviceMesh> {
-        self.mesh.as_ref()
-    }
-}
-
-impl PartialEq for dyn EagerDispatchKeyView + '_ {
-    fn eq(&self, other: &Self) -> bool {
-        self.operation() == other.operation()
-            && self.regions() == other.regions()
-            && self.input_count() == other.input_count()
-            && (0..self.input_count()).all(|index| self.input(index) == other.input(index))
-            && self.mesh() == other.mesh()
-    }
-}
-
-impl Eq for dyn EagerDispatchKeyView + '_ {}
-
-impl Hash for dyn EagerDispatchKeyView + '_ {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.operation().hash(state);
-        self.regions().hash(state);
-        self.input_count().hash(state);
-        (0..self.input_count()).for_each(|index| self.input(index).hash(state));
-        self.mesh().hash(state);
-    }
-}
-
-impl PartialEq for EagerDispatchKey {
-    fn eq(&self, other: &Self) -> bool {
-        (self as &dyn EagerDispatchKeyView) == (other as &dyn EagerDispatchKeyView)
-    }
-}
-
-impl Eq for EagerDispatchKey {}
-
-impl Hash for EagerDispatchKey {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        (self as &dyn EagerDispatchKeyView).hash(state);
-    }
-}
-
-impl<'o> std::borrow::Borrow<dyn EagerDispatchKeyView + 'o> for EagerDispatchKey {
-    fn borrow(&self) -> &(dyn EagerDispatchKeyView + 'o) {
-        self
-    }
-}
 
 /// Borrowed [`EagerDispatchKey`] over the inputs of one eager application, used to look up cache hits without
 /// building an owned key.
