@@ -163,8 +163,6 @@ impl TryFrom<PersistentDeviceMesh> for DeviceMesh {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Persisted form of the [`ProgramInvocationMetadata`] fields shared by compilation keys and stored executables.
 /// The logical signature and PJRT compilation options are encoded beside it, because a key encodes them canonically
 /// (i.e., without the names of dimension variables and with sorted protobuf maps), while a stored executable encodes
@@ -293,10 +291,6 @@ impl PersistentProgramInvocationMetadata {
         identity: &TargetIdentity,
         target: &Target,
     ) -> Result<Option<ProgramInvocationMetadata>, Error> {
-        let invalid = |reason: String| Error::Compilation(CompilationError::InvalidPersistentExecutable { reason });
-        let to_usize =
-            |value: u64| usize::try_from(value).map_err(|_| invalid(format!("value {value} does not fit in `usize`")));
-
         let stored_mesh = DeviceMesh::try_from(self.mesh)?;
         let mesh = match requester_mesh {
             Some(requester_mesh) => {
@@ -310,23 +304,39 @@ impl PersistentProgramInvocationMetadata {
             }
             None => stored_mesh,
         };
+
         let runtime_requirements = normalize_runtime_requirements(self.runtime_requirements)?;
+
         let device_kinds = match target.mesh_device_kinds(&mesh) {
             Err(CompilationError::UnknownTargetDevice { .. }) => return Ok(None),
             result => result?,
         };
+
         if let Some(expected) = &self.kernel_execution_facts {
             let actual = crate::kernels::KernelExecutionFacts::from_target(target, &mesh)?.configuration_key()?;
             if expected != &actual {
                 return Ok(None);
             }
         }
-        let capture_count = to_usize(self.capture_count)?;
-        let output_count = to_usize(self.output_count)?;
+
+        let capture_count =
+            usize::try_from(self.capture_count).map_err(|_| CompilationError::InvalidPersistentExecutable {
+                reason: format!("value {} does not fit in `usize`", self.capture_count),
+            })?;
+
+        let output_count =
+            usize::try_from(self.output_count).map_err(|_| CompilationError::InvalidPersistentExecutable {
+                reason: format!("value {} does not fit in `usize`", self.output_count),
+            })?;
+
         let reference_states = self.reference_states;
         if !reference_states.is_empty() && !target.is_participating_mesh(&mesh) {
-            return Err(invalid("reference-state mesh does not include an addressable device of this process".into()));
+            return Err(CompilationError::InvalidPersistentExecutable {
+                reason: "reference-state mesh does not include an addressable device of this process".into(),
+            }
+            .into());
         }
+
         if identity.device_kinds() != device_kinds
             || mesh
                 .devices()
@@ -336,8 +346,7 @@ impl PersistentProgramInvocationMetadata {
             return Ok(None);
         }
 
-        // Lowering admits reference states by the same rules (refer to
-        // `ProgramInvocationMetadata::reference_state_input_indices`), which are checked again here with its errors.
+        // Lowering admits reference states by the same rules, which are checked again here with its errors.
         let (logical_input_types, logical_output_types) = signature.decode()?;
         let reference_state_input_indices = ProgramInvocationMetadata::reference_state_input_indices(
             &reference_states,
@@ -346,59 +355,79 @@ impl PersistentProgramInvocationMetadata {
             output_count,
             logical_output_types.len(),
         )
-        .map_err(|error| invalid(error.to_string()))?;
+        .map_err(|error| CompilationError::InvalidPersistentExecutable { reason: error.to_string() })?;
+
         if capture_count > logical_input_types.len()
             || self.donation_flags.len() != logical_input_types.len() - capture_count
         {
-            return Err(invalid("capture or donation metadata has an invalid arity".into()));
+            return Err(CompilationError::InvalidPersistentExecutable {
+                reason: "capture or donation metadata has an invalid arity".into(),
+            }
+            .into());
         }
+
         let automatic_input_layouts = decode_automatic_layouts(
             self.automatic_input_layouts,
             &logical_input_types[capture_count..],
             ProgramBoundarySide::Input,
         )
-        .map_err(invalid)?;
+        .map_err(|reason| CompilationError::InvalidPersistentExecutable { reason })?;
+
         let automatic_output_layouts = decode_automatic_layouts(
             self.automatic_output_layouts,
             &logical_output_types[..output_count],
             ProgramBoundarySide::Output,
         )
-        .map_err(invalid)?;
+        .map_err(|reason| CompilationError::InvalidPersistentExecutable { reason })?;
+
         for &input_index in &reference_state_input_indices {
             let input_type = &logical_input_types[input_index];
             if input_type.static_shape().is_some() {
                 continue;
             }
+
             if input_type.sharding().is_some_and(|sharding| !sharding.is_replicated()) {
-                return Err(invalid(format!(
-                    "bounded-dynamic reference-state input {input_index} logical sharding is not replicated",
-                )));
+                return Err(CompilationError::InvalidPersistentExecutable {
+                    reason: format!(
+                        "bounded-dynamic reference-state input {input_index} logical sharding is not replicated",
+                    ),
+                }
+                .into());
             }
+
             if !target.is_fully_addressable_single_process_mesh(&mesh) {
-                return Err(invalid(format!(
-                    "bounded-dynamic reference-state input {input_index} requires a fully addressable \
-                     single-process mesh",
-                )));
+                return Err(CompilationError::InvalidPersistentExecutable {
+                    reason: format!(
+                        "bounded-dynamic reference-state input {input_index} requires a fully addressable \
+                         single-process mesh",
+                    ),
+                }
+                .into());
             }
         }
 
         if self.device_ordered_io && !self.ordered_io {
-            return Err(invalid("device-ordered I/O metadata requires an ordered boundary slot".into()));
+            return Err(CompilationError::InvalidPersistentExecutable {
+                reason: "device-ordered I/O metadata requires an ordered boundary slot".into(),
+            }
+            .into());
         }
+
         for (required, identifier) in
             [(self.requires_assertion_handler, "ryft.assert"), (self.ordered_io, ORDERED_IO_RUNTIME_IDENTIFIER)]
         {
             if required && !runtime_requirements.contains(&RuntimeRequirement::builtin(identifier)) {
-                return Err(invalid(format!(
-                    "effect metadata requires runtime extension `{identifier}` with ABI version 1",
-                )));
+                return Err(CompilationError::InvalidPersistentExecutable {
+                    reason: format!("effect metadata requires runtime extension `{identifier}` with ABI version 1"),
+                }
+                .into());
             }
         }
 
-        // Lowering records which inputs the executable never reads (refer to
-        // `MlirProgramBoundaryMapping::with_unread_inputs`). An erased slot can also represent a read input without
-        // a buffer. Each unread input must have a static shape and back no reference state. After checking these
-        // conditions, rebuild the boundary mapping including the hidden extent slots and check the saved array slots.
+        // Lowering records which inputs the executable never reads. An erased slot can also represent a read input
+        // without a buffer. Each unread input must have a static shape and back no reference state. After checking
+        // these conditions, rebuild the boundary mapping including the hidden extent slots and check the saved array
+        // slots.
         let unread_inputs = self.unread_inputs;
         if !unread_inputs.is_empty()
             && (unread_inputs.len() != logical_input_types.len()
@@ -406,8 +435,12 @@ impl PersistentProgramInvocationMetadata {
                     *is_unread && (r#type.static_shape().is_none() || reference_state_input_indices.contains(&index))
                 }))
         {
-            return Err(invalid("unread input metadata does not match the logical inputs".into()));
+            return Err(CompilationError::InvalidPersistentExecutable {
+                reason: "unread input metadata does not match the logical inputs".into(),
+            }
+            .into());
         }
+
         let boundary_mapping =
             MlirProgramBoundaryMapping::new(logical_input_types.as_slice(), logical_output_types.as_slice())
                 .with_unread_inputs(&unread_inputs)
@@ -422,7 +455,10 @@ impl PersistentProgramInvocationMetadata {
         if persistent_mapping(boundary_mapping.input_mapping())? != self.input_mapping
             || persistent_mapping(boundary_mapping.output_mapping())? != self.output_mapping
         {
-            return Err(invalid("executable signature does not match logical input and output types".into()));
+            return Err(CompilationError::InvalidPersistentExecutable {
+                reason: "executable signature does not match logical input and output types".into(),
+            }
+            .into());
         }
 
         if logical_input_types
@@ -431,15 +467,23 @@ impl PersistentProgramInvocationMetadata {
             .filter_map(ArrayType::sharding)
             .any(|sharding| !sharding.mesh().has_same_topology(mesh.logical_mesh()))
         {
-            return Err(invalid("input or output sharding mesh does not match executable mesh".into()));
+            return Err(CompilationError::InvalidPersistentExecutable {
+                reason: "input or output sharding mesh does not match executable mesh".into(),
+            }
+            .into());
         }
+
         let executable_input_shardings = self.executable_input_shardings;
         if executable_input_shardings
             .iter()
             .any(|sharding| !sharding.mesh().has_same_topology(mesh.logical_mesh()))
         {
-            return Err(invalid("input sharding mesh does not match executable mesh".into()));
+            return Err(CompilationError::InvalidPersistentExecutable {
+                reason: "input sharding mesh does not match executable mesh".into(),
+            }
+            .into());
         }
+
         let logical_output_shardings = self.logical_output_shardings;
         if logical_output_shardings.len() != logical_output_types.len()
             || logical_output_types.iter().zip(&logical_output_shardings).any(|(output_type, sharding)| {
@@ -449,53 +493,91 @@ impl PersistentProgramInvocationMetadata {
                         .is_some_and(|type_sharding| *type_sharding != sharding.without_auto_axes())
             })
         {
-            return Err(invalid("output shardings do not match the output types or the executable mesh".into()));
+            return Err(CompilationError::InvalidPersistentExecutable {
+                reason: "output shardings do not match the output types or the executable mesh".into(),
+            }
+            .into());
         }
+
         if self.logical_committed_outputs.len() != logical_output_types.len() {
-            return Err(invalid("output commitment metadata does not match the output count".into()));
+            return Err(CompilationError::InvalidPersistentExecutable {
+                reason: "output commitment metadata does not match the output count".into(),
+            }
+            .into());
         }
+
         if executable_input_shardings.len() != boundary_mapping.input_array_count() {
-            return Err(invalid("executable input shardings do not match the executable array input count".into()));
+            return Err(CompilationError::InvalidPersistentExecutable {
+                reason: "executable input shardings do not match the executable array input count".into(),
+            }
+            .into());
         }
 
         // Lowering derives the hidden final state of a reference from its input, so these hold for every lowering
         // and are only checked here.
         for (state, &input_index) in reference_states.iter().zip(&reference_state_input_indices) {
-            let executable_input_index = boundary_mapping.input_mapping()[input_index]
-                .ok_or_else(|| invalid("reference-state input is erased from the executable boundary".into()))?;
+            let executable_input_index = boundary_mapping.input_mapping()[input_index].ok_or_else(|| {
+                CompilationError::InvalidPersistentExecutable {
+                    reason: "reference-state input is erased from the executable boundary".into(),
+                }
+            })?;
+
             let input_type = &logical_input_types[input_index];
             let executable_sharding = &executable_input_shardings[executable_input_index];
             if input_type.static_shape().is_none() && !executable_sharding.is_replicated() {
-                return Err(invalid(format!(
-                    "bounded-dynamic reference-state input {input_index} executable input sharding is not replicated",
-                )));
+                return Err(CompilationError::InvalidPersistentExecutable {
+                    reason: format!(
+                        "bounded-dynamic reference-state input {input_index} executable input sharding is not \
+                         replicated",
+                    ),
+                }
+                .into());
             }
+
             if executable_sharding.rank() != input_type.rank()
                 || input_type.sharding().is_some_and(|sharding| *sharding != executable_sharding.without_auto_axes())
             {
-                return Err(invalid(format!(
-                    "reference-state input {input_index} logical sharding does not match its executable input sharding",
-                )));
+                return Err(CompilationError::InvalidPersistentExecutable {
+                    reason: format!(
+                        "reference-state input {input_index} logical sharding does not match its executable input \
+                         sharding",
+                    ),
+                }
+                .into());
             }
+
             if let Some(output_index) = state.output_index() {
                 if let ReferenceSource::Input { index } = state.source()
                     && automatic_input_layouts.get(index) == Some(&true)
                 {
-                    return Err(invalid(format!(
-                        "mutated reference-state input {input_index} requests an automatic layout"
-                    )));
+                    return Err(CompilationError::InvalidPersistentExecutable {
+                        reason: format!("mutated reference-state input {input_index} requests an automatic layout"),
+                    }
+                    .into());
                 }
-                boundary_mapping.output_mapping()[output_index]
-                    .ok_or_else(|| invalid("reference-state output is erased from the executable boundary".into()))?;
+
+                boundary_mapping.output_mapping()[output_index].ok_or_else(|| {
+                    CompilationError::InvalidPersistentExecutable {
+                        reason: "reference-state output is erased from the executable boundary".into(),
+                    }
+                })?;
+
                 let output_type = &logical_output_types[output_index];
                 if output_type.sharding().is_some_and(|sharding| *sharding != executable_sharding.without_auto_axes()) {
-                    return Err(invalid(format!(
-                        "reference-state output {output_index} logical sharding does not match state input \
-                         {input_index}",
-                    )));
+                    return Err(CompilationError::InvalidPersistentExecutable {
+                        reason: format!(
+                            "reference-state output {output_index} logical sharding does not match state input \
+                             {input_index}",
+                        ),
+                    }
+                    .into());
                 }
+
                 if input_type != output_type {
-                    return Err(invalid("reference-state output is not type-compatible with its input".into()));
+                    return Err(CompilationError::InvalidPersistentExecutable {
+                        reason: "reference-state output is not type-compatible with its input".into(),
+                    }
+                    .into());
                 }
             }
         }
@@ -524,68 +606,27 @@ impl PersistentProgramInvocationMetadata {
     }
 }
 
-/// Decodes the layout requests of the public inputs or outputs of a persisted executable or exported function.
-pub(crate) fn decode_automatic_layouts(
-    flags: Vec<bool>,
-    types: &[ArrayType],
-    side: ProgramBoundarySide,
-) -> Result<Vec<bool>, String> {
-    if !flags.is_empty() && flags.len() != types.len() {
-        return Err(format!("the automatic {side} layout flags do not match the public {side} count"));
-    }
-    for (index, (&automatic, r#type)) in flags.iter().zip(types).enumerate() {
-        if !automatic {
-            continue;
-        }
-        if r#type.layout().is_some() {
-            return Err(format!("public {side} {index} requests both an automatic layout and an explicit layout"));
-        }
-        if side == ProgramBoundarySide::Output && r#type.rank() > 1 && r#type.static_shape().is_none() {
-            return Err(format!(
-                "public output {index} requests an automatic layout for a dynamic shape of rank greater than one"
-            ));
-        }
-    }
-    Ok(if flags.contains(&true) { flags } else { Vec::new() })
-}
-
-/// Converts executable slot indices from an in-memory boundary mapping to their stable persistent representation.
-pub(crate) fn persistent_mapping(mapping: &[Option<usize>]) -> Result<Vec<Option<u64>>, Error> {
-    mapping
-        .iter()
-        .map(|index| {
-            index
-                .map(|index| {
-                    u64::try_from(index).map_err(|_| {
-                        Error::Compilation(CompilationError::EncodingFailed {
-                            reason: format!("executable signature index {index} does not fit in `u64`"),
-                        })
-                    })
-                })
-                .transpose()
-        })
-        .collect()
-}
-
 impl CompiledProgram {
     /// Serializes the executable and its versioned invocation contract, or returns `None` when PJRT does not support
-    /// executable serialization or when the executable takes a platform index (refer to
-    /// [`MlirProgramBoundaryMapping::platform_index_input_index`]), whose value the envelope does not record.
-    /// Persistent cache directories must be trusted sources of executable code.
+    /// executable serialization or when the executable takes a platform index, whose value the envelope does not
+    /// record. Persistent cache directories must be trusted sources of executable code.
     pub(crate) fn serialize(&self) -> Result<Option<Vec<u8>>, Error> {
         if self.invocation().boundary_mapping().platform_index_input_index().is_some() {
             return Ok(None);
         }
+
         let executable = match self.executable().executable() {
             Ok(executable) => executable,
             Err(ryft_pjrt::Error::Unimplemented { .. }) => return Ok(None),
             Err(error) => return Err(error.into()),
         };
+
         let serialized = match executable.serialize() {
             Ok(serialized) => serialized,
             Err(ryft_pjrt::Error::Unimplemented { .. }) => return Ok(None),
             Err(error) => return Err(error.into()),
         };
+
         let invocation = self.invocation();
         let device_assignment = self.executable().device_assignment()?;
         let metadata = PersistentExecutableMetadata {
@@ -607,19 +648,20 @@ impl CompiledProgram {
                 .map(|duration| duration.as_nanos())
                 .map(|nanoseconds| u64::try_from(nanoseconds).unwrap_or(u64::MAX)),
         };
+
         metadata.to_envelope(serialized.data()).map(Some)
     }
 }
 
 impl Session {
-    /// Restores the executable that `program` requests from an envelope that a persistent cache or an artifact
-    /// exchange found under the persistent compilation key of `program`. Unsupported schemas, target configurations,
-    /// PJRT loading, and contracts that cannot serve `program` return `None`. Malformed supported metadata returns an
-    /// error. Persistent cache directories must be trusted sources of executable code.
+    /// Restores the executable that `program` requests from an envelope that a persistent cache or an artifact exchange
+    /// found under the persistent compilation key of `program`. Unsupported schemas, target configurations, PJRT
+    /// loading, and contracts that cannot serve `program` return `None`. Malformed supported metadata returns an error.
+    /// Persistent cache directories must be trusted sources of executable code.
     ///
     /// The persistent compilation key identifies devices by their positions in the mesh on the platforms of
-    /// [`TargetIdentity::identifies_devices_by_position`], so the envelope may have been written for other devices of
-    /// the same kinds than those of `program`. The envelope keeps the concrete contract of its writer, and this
+    /// [`TargetIdentity::identifies_devices_by_position`], so the envelope may have been written for other devices
+    /// of the same kinds than those of `program`. The envelope keeps the concrete contract of its writer, and this
     /// function compares everything that the key covers with `program` again before it takes anything from `program`.
     /// The target identity (i.e., the platform and its version, the device kinds by position, the compiler identity,
     /// and the canonical XLA flags) must equal that of `program`. The stored compilation options must have the same
@@ -628,42 +670,45 @@ impl Session {
     /// the mesh of `program`, which keeps the logical mesh, the device count, and which positions share a process, and
     /// also the device identifiers on the other platforms. The logical signature, shardings, slot mapping, reference
     /// states, effects, and runtime requirements come from the envelope and are validated as for any envelope, and the
-    /// cache compares them with `program` afterwards (refer to
-    /// [`CompilationCacheDomain::reuse_cached_program`](ryft_core::CompilationCacheDomain::reuse_cached_program)).
+    /// cache compares them with `program` afterwards.
     ///
     /// Only the concrete devices and processes of the mesh and the compilation options are then taken from `program`.
     /// Taking the devices is safe, because on these platforms an executable depends on its devices only through their
-    /// positions, kinds, and processes, which were compared, and PJRT loads it for the device assignment of the
-    /// options that it receives. The device checks of the stored contract (i.e., that the devices are live, have the
-    /// recorded kinds, and admit its reference states) and its kernel execution facts are evaluated for that mesh, and
-    /// the device assignment of the loaded executable must equal the one that the options of `program` request.
-    /// Taking the options is safe, because they differ from the stored ones only in which devices they assign and in
-    /// options that do not change generated code, so a restored executable also stops writing the diagnostics that its
-    /// writer requested. On the other platforms the compared meshes are equal, so nothing changes but the options.
+    /// positions, kinds, and processes, which were compared, and PJRT loads it for the device assignment of the options
+    /// that it receives. The device checks of the stored contract (i.e., that the devices are live, have the recorded
+    /// kinds, and admit its reference states) and its kernel execution facts are evaluated for that mesh, and the
+    /// device assignment of the loaded executable must equal the one that the options of `program` request. Taking the
+    /// options is safe, because they differ from the stored ones only in which devices they assign and in options that
+    /// do not change generated code, so a restored executable also stops writing the diagnostics that its writer
+    /// requested. On the other platforms the compared meshes are equal, so nothing changes but the options.
     ///
-    /// A `program` without a target identity (refer to [`LoweredProgram::required_identity`]) cannot be compiled by
-    /// this process, so restoring an executable for it fails with
-    /// [`ProgramError::UnsupportedOperation`](ryft_core::ProgramError::UnsupportedOperation) before the envelope is
-    /// read.
+    /// A `program` without a target identity cannot be compiled by this process, so restoring an executable for it
+    /// fails with [`ProgramError::UnsupportedOperation`](ryft_core::ProgramError::UnsupportedOperation) before the
+    /// envelope is read.
     pub(crate) fn restore_compiled_program(
         &self,
         program: &LoweredProgram,
         bytes: &[u8],
     ) -> Result<Option<CompiledProgram>, Error> {
         let identity = program.required_identity()?;
+
         let Some((metadata, executable_bytes)) = self.read_persisted_executable(bytes)? else {
             return Ok(None);
         };
+
         if *identity != metadata.identity {
             return Ok(None);
         }
+
         let positional_devices = metadata.identity.identifies_devices_by_position();
         let invocation = program.invocation();
+
         if metadata.compilation_options()?.encode_persistent(positional_devices)
             != invocation.pjrt_compilation_options().encode_persistent(positional_devices)
         {
             return Ok(None);
         }
+
         self.load_persisted_executable(
             metadata,
             executable_bytes,
@@ -672,11 +717,10 @@ impl Session {
         )
     }
 
-    /// Loads the executable of an envelope with the contract and the devices that it was written with, for callers
-    /// that have no lowering to bind it to and validate the result themselves (e.g.,
-    /// [`KernelAotBundle::load`](crate::KernelAotBundle::load)). Unsupported schemas, target configurations, and PJRT
-    /// loading return `None`. Malformed supported metadata returns an error. Persistent cache directories must be
-    /// trusted sources of executable code.
+    /// Loads the executable of an envelope with the contract and the devices that it was written with, for
+    /// callers that have no lowering to bind it to and validate the result themselves. Unsupported schemas, target
+    /// configurations, and PJRT loading return `None`. Malformed supported metadata returns an error/ Persistent cache
+    /// directories must be trusted sources of executable code.
     pub(crate) fn load_compiled_program(&self, bytes: &[u8]) -> Result<Option<CompiledProgram>, Error> {
         let Some((metadata, executable_bytes)) = self.read_persisted_executable(bytes)? else {
             return Ok(None);
@@ -686,8 +730,8 @@ impl Session {
     }
 
     /// Reads the metadata record and the serialized executable from the envelope `bytes`. Returns `None` for an
-    /// envelope of another format or schema, and for one that another platform, platform version, compiler, or set of
-    /// XLA flags wrote than those of this session.
+    /// envelope of another format or schema, and for one that another platform, platform version, compiler, or set
+    /// of XLA flags wrote than those of this session.
     fn read_persisted_executable<'b>(
         &self,
         bytes: &'b [u8],
@@ -695,8 +739,10 @@ impl Session {
         let Some((metadata, executable_bytes)) = PersistentExecutableMetadata::from_envelope(bytes)? else {
             return Ok(None);
         };
+
         let target = self.target()?;
         let identity = &metadata.identity;
+
         // The identity records canonical flags, so executables written under other diagnostic flags still load.
         let xla_flags = TargetIdentity::canonical_xla_flags(&std::env::var("XLA_FLAGS").unwrap_or_default());
         if identity.platform_name() != target.platform_name()
@@ -706,13 +752,16 @@ impl Session {
         {
             return Ok(None);
         }
+
         Ok(Some((metadata, executable_bytes)))
     }
 
+    // TODO(eaplatanios): Review from here onwards.
+
     /// Validates the contract of `metadata` and loads its executable from `executable_bytes` with
     /// `compilation_options`, on the devices of `mesh` when one is provided and on the stored devices otherwise. The
-    /// target, the runtime contracts, and the mapping from logical values to executable slots are validated before
-    /// the native PJRT executable bytes are loaded. Returns `None` when the contract is valid for another target
+    /// target, the runtime contracts, and the mapping from logical values to executable slots are validated before the
+    /// native PJRT executable bytes are loaded. Returns `None` when the contract is valid for another target
     /// configuration than this one.
     fn load_persisted_executable(
         &self,
@@ -974,6 +1023,53 @@ struct PersistentDevice {
     /// Index of the process that owns this device, or the rank of that process among the processes of the mesh by
     /// first occurrence.
     process_index: u64,
+}
+
+/// Converts executable slot indices from an in-memory boundary mapping to their stable persistent representation.
+pub(crate) fn persistent_mapping(mapping: &[Option<usize>]) -> Result<Vec<Option<u64>>, Error> {
+    mapping
+        .iter()
+        .map(|index| {
+            index
+                .map(|index| {
+                    u64::try_from(index).map_err(|_| {
+                        Error::Compilation(CompilationError::EncodingFailed {
+                            reason: format!("executable signature index {index} does not fit in `u64`"),
+                        })
+                    })
+                })
+                .transpose()
+        })
+        .collect()
+}
+
+/// Decodes the layout requests of the public inputs or outputs of a persisted executable or exported function.
+pub(crate) fn decode_automatic_layouts(
+    flags: Vec<bool>,
+    types: &[ArrayType],
+    side: ProgramBoundarySide,
+) -> Result<Vec<bool>, String> {
+    if !flags.is_empty() && flags.len() != types.len() {
+        return Err(format!("the automatic {side} layout flags do not match the public {side} count"));
+    }
+
+    for (index, (&automatic, r#type)) in flags.iter().zip(types).enumerate() {
+        if !automatic {
+            continue;
+        }
+
+        if r#type.layout().is_some() {
+            return Err(format!("public {side} {index} requests both an automatic layout and an explicit layout"));
+        }
+
+        if side == ProgramBoundarySide::Output && r#type.rank() > 1 && r#type.static_shape().is_none() {
+            return Err(format!(
+                "public output {index} requests an automatic layout for a dynamic shape of rank greater than one",
+            ));
+        }
+    }
+
+    Ok(if flags.contains(&true) { flags } else { Vec::new() })
 }
 
 #[cfg(test)]
