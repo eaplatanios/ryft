@@ -9065,7 +9065,7 @@ mod tests {
         assert_eq!(shard_values(&output), vec![vec![1., 2.]]);
 
         // So does a function that is dispatched with `jit`, which traces it on its first call.
-        let function: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> = jit(
+        let function: CompiledFunctionDispatcher<(), ArrayType, ArrayType, _> = jit(
             |_, input: ArrayCompilationTracer| Ok(session.place(input, PlacementOptions::to(target.clone())).unwrap()),
             &session,
             CompilationOptions::new(mesh.clone()),
@@ -12488,7 +12488,7 @@ mod tests {
         };
         let direct = upload(Some(mesh.clone()));
         let first = DeviceMesh::new(LogicalMesh::single_device(), vec![mesh.devices()[0]]).unwrap();
-        let identity = compile::<_, ArrayType, ArrayType>(
+        let identity = compile::<ArrayType, ArrayType, _>(
             |input| input,
             r#type.clone(),
             &session,

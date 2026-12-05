@@ -860,7 +860,7 @@ mod tests {
         // operation rule runs, so the joint rule is driven through the dynamic extent policy directly, with the mapped
         // extent read from the staged input.
         // The staged closure cannot return errors, so it unwraps them.
-        let staged = stage::<_, Vec<ArrayType>, Vec<ArrayType>>(
+        let staged = stage::<Vec<ArrayType>, Vec<ArrayType>, _>(
             |inputs| {
                 let extent = inputs[0].dimension_size(0).unwrap();
                 let context = BatchingContext::<_, ArrayBatchingPolicy<DynamicArrayExtentBatchingPolicy>>::with_policy(
@@ -915,7 +915,7 @@ mod tests {
                 program.clone().specialize(&input_types[..2].iter().cloned().map(Type::from).collect::<Vec<_>>())?;
             assert_eq!(specialized.output_types(), vec![Type::from(output_type.clone())], "n={size}");
             // The compiled closure cannot return errors, so it unwraps them.
-            let compiled = crate::compile::<_, Vec<ArrayType>, Vec<ArrayType>>(
+            let compiled = crate::compile::<Vec<ArrayType>, Vec<ArrayType>, _>(
                 |inputs| {
                     let mut inputs = inputs.into_iter().map(|input| input.into_value()).collect::<Vec<_>>();
                     let cotangent = inputs.pop().unwrap();
@@ -972,7 +972,7 @@ mod tests {
         let extent = Dimension::Dynamic(DimensionVariable::new("n", DimensionBounds::new(4, Some(6))?));
 
         // The staged closure cannot return errors, so it unwraps them.
-        let staged = stage::<_, Vec<ArrayType>, Vec<ArrayType>>(
+        let staged = stage::<Vec<ArrayType>, Vec<ArrayType>, _>(
             |inputs| {
                 let indices = inputs[1].reshape(Shape::new(vec![Dimension::Static(3)])).unwrap();
                 vec![inputs[0].gather_axis(&indices, 0, GatherMode::Clip).unwrap()]

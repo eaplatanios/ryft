@@ -1227,7 +1227,7 @@ mod tests {
         let extent = Dimension::Dynamic(DimensionVariable::new("n", DimensionBounds::new(4, Some(6))?));
 
         // The staged closure cannot return errors, so it unwraps them.
-        let staged = stage::<_, Vec<ArrayType>, Vec<ArrayType>>(
+        let staged = stage::<Vec<ArrayType>, Vec<ArrayType>, _>(
             |inputs| {
                 let starts = inputs[1].reshape(Shape::new(vec![Dimension::Static(3)])).unwrap();
                 vec![
@@ -1282,7 +1282,7 @@ mod tests {
         let extent = Dimension::Dynamic(DimensionVariable::new("n", DimensionBounds::new(4, Some(6))?));
 
         // The staged closure cannot return errors, so it unwraps them.
-        let staged = stage::<_, Vec<ArrayType>, Vec<ArrayType>>(
+        let staged = stage::<Vec<ArrayType>, Vec<ArrayType>, _>(
             |inputs| {
                 let starts = inputs[1].reshape(Shape::new(vec![Dimension::Static(4)])).unwrap();
                 vec![
@@ -1945,7 +1945,7 @@ mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build()?.with_device_mesh(mesh.clone());
         let extent = Dimension::Dynamic(DimensionVariable::new("n", DimensionBounds::new(4, Some(6))?));
-        let staged = stage::<_, Vec<ArrayType>, Vec<ArrayType>>(
+        let staged = stage::<Vec<ArrayType>, Vec<ArrayType>, _>(
             // The staged function has an infallible signature, so a staging failure panics here.
             |inputs| vec![inputs[0].dynamic_update_slice(&inputs[1], &inputs[2..]).unwrap()],
             vec![
@@ -1991,7 +1991,7 @@ mod tests {
                 .specialize(&input_types[..4].iter().cloned().map(Type::from).collect::<Vec<_>>())
                 .unwrap_or_else(|error| panic!("n={size} specialization: {error}\n{}", linearization.primal()));
             assert_eq!(specialized.output_types()[0], Type::from(input_types[0].clone()), "n={size}");
-            let compiled = crate::compile::<_, Vec<ArrayType>, Vec<ArrayType>>(
+            let compiled = crate::compile::<Vec<ArrayType>, Vec<ArrayType>, _>(
                 // The compiled function has an infallible signature, so its failures panic.
                 |inputs| {
                     let mut inputs = inputs.into_iter().map(|input| input.into_value()).collect::<Vec<_>>();

@@ -546,7 +546,7 @@ mod tests {
             )
             .unwrap();
 
-            let staged = stage::<_, ArrayType, ArrayType>(
+            let staged = stage::<ArrayType, ArrayType, _>(
                 |x| {
                     shard_map(
                         |x| Ok(x.parallel_broadcast("x", 1)?),

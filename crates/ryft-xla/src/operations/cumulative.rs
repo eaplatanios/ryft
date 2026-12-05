@@ -1371,7 +1371,7 @@ mod tests {
                 .with_sharding(sharding.clone())?;
 
         // The traced closure cannot return errors, so a failed scan panics the test.
-        let staged = stage::<_, ArrayType, ArrayType>(
+        let staged = stage::<ArrayType, ArrayType, _>(
             |input| associative_scan(&input, 1, false, &|left, right| left.max(right)).unwrap(),
             dynamic_type,
             CompilationOptions::new(mesh.clone()),

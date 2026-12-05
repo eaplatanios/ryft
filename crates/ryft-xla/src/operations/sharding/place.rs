@@ -841,7 +841,7 @@ mod tests {
             .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))?;
         let memory = Memory::Host { pinned: true };
         let target = PlacementRequest::Device { device: mesh.devices()[0], memory: Some(memory), layout: None };
-        let compiled = compile_statefully::<_, Type, Type>(
+        let compiled = compile_statefully::<Type, Type, _>(
             |input| Ok(<CompilationTracer<Session> as CoreValue>::Dispatch::place(&input, Some(&target), None, true)?),
             Type::Array(input_type.clone()),
             &session,

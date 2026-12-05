@@ -1222,7 +1222,7 @@ mod tests {
             replicated.clone(),
             replicated,
         ]);
-        let staged = stage::<_, (ArrayType, ArrayType, ArrayType), (ArrayType, ArrayType, ArrayType)>(
+        let staged = stage::<(ArrayType, ArrayType, ArrayType), (ArrayType, ArrayType, ArrayType), _>(
             |(x, z, _)| (x.sin().unwrap(), x, z),
             input_types,
             options,
@@ -1335,7 +1335,7 @@ mod tests {
         let state_type = ArrayType::scalar(DataType::F32)
             .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 0))
             .unwrap();
-        let stateful = compile_statefully::<_, (Type, Type), Type>(
+        let stateful = compile_statefully::<(Type, Type), Type, _>(
             |(reference, update)| {
                 reference.add_update(&update)?;
                 reference.read().map_err(Into::into)
@@ -1360,7 +1360,7 @@ mod tests {
             let input_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(extent)]))
                 .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
                 .unwrap();
-            let staged = stage::<_, ArrayType, ArrayType>(
+            let staged = stage::<ArrayType, ArrayType, _>(
                 |input| input.clone() + input,
                 input_type,
                 CompilationOptions::new(mesh.clone()),
@@ -1387,7 +1387,7 @@ mod tests {
         let state_type = ArrayType::scalar(DataType::F32)
             .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 0))
             .unwrap();
-        let stateful = compile_statefully::<_, (Type, Type), Type>(
+        let stateful = compile_statefully::<(Type, Type), Type, _>(
             |(reference, update)| {
                 reference.add_update(&update)?;
                 reference.read().map_err(Into::into)
@@ -1715,7 +1715,7 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
         let sharding = Sharding::replicated(mesh.logical_mesh().clone(), 1);
         let input_type = ArrayType::new_static(DataType::F32, [4]).with_sharding(sharding.clone()).unwrap();
-        let staged = stage::<_, ArrayType, ArrayType>(
+        let staged = stage::<ArrayType, ArrayType, _>(
             |input| input.clone() + input,
             input_type,
             CompilationOptions::new(mesh.clone()),
@@ -1734,7 +1734,7 @@ mod tests {
         let input_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(extent)]))
             .with_sharding(sharding)
             .unwrap();
-        let staged = stage::<_, ArrayType, ArrayType>(
+        let staged = stage::<ArrayType, ArrayType, _>(
             |input| input.clone() + input,
             input_type,
             CompilationOptions::new(mesh.clone()),

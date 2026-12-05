@@ -58,7 +58,7 @@ use std::fmt::Display;
 use std::hash::Hash;
 
 use ryft_core::programs::serialization::{
-    SerializedProgram, SerializationDecoder, SerializationEncoder, SerializationError, deserialize_bounded_records,
+    SerializationDecoder, SerializationEncoder, SerializationError, SerializedProgram, deserialize_bounded_records,
 };
 use ryft_core::{
     Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayReferenceTransform, ArraySliceAxis, ArrayType,

@@ -1125,7 +1125,7 @@ mod tests {
             )
             .unwrap();
         // `stage` takes an infallible function, so failures inside it unwrap.
-        let staged = stage::<_, ArrayType, ArrayType>(
+        let staged = stage::<ArrayType, ArrayType, _>(
             |input| {
                 let output = batch(
                     |item| {
@@ -1184,7 +1184,7 @@ mod tests {
         // processes, each process calls with its own reference, binds and commits only its addressable shards, and,
         // because the referent is replicated, can read the whole final state densely.
         let (program, referent_type) = doubling_reduced_reference_program(&manual_mesh).unwrap();
-        let compiled = compile_statefully::<_, Vec<Type>, Vec<Type>>(
+        let compiled = compile_statefully::<Vec<Type>, Vec<Type>, _>(
             |inputs| {
                 let context = inputs[0].context().clone();
                 program.interpret_in_context(&context, inputs)?;
@@ -3269,7 +3269,7 @@ mod tests {
         let program = nonlinear_reference_shard_map_program(&logical_mesh, false)?.jvp()?;
         let inputs = program.input_types().into_owned();
         let array_type = <&ReferenceType<ArrayType>>::try_from(&inputs[0])?.referent().clone();
-        let compiled = compile_statefully::<_, Vec<Type>, Vec<Type>>(
+        let compiled = compile_statefully::<Vec<Type>, Vec<Type>, _>(
             |inputs| program.interpret_in_context(inputs[0].context(), inputs.clone()).map_err(Into::into),
             inputs,
             &session,
@@ -3326,7 +3326,7 @@ mod tests {
             &[0, 1],
             &[CotangentDestinationKind::Reference, CotangentDestinationKind::Return],
         )?;
-        let compiled = compile_statefully::<_, Vec<Type>, Vec<Type>>(
+        let compiled = compile_statefully::<Vec<Type>, Vec<Type>, _>(
             |inputs| {
                 let context = inputs[0].context().clone();
                 let mut primals = primal.interpret_in_context(&context, inputs[..2].to_vec())?;
@@ -3403,7 +3403,7 @@ mod tests {
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
         let pullback = program.transpose_with_respect_to(&[0], &[CotangentDestinationKind::Reference])?;
-        let compiled = compile_statefully::<_, Vec<Type>, Vec<Type>>(
+        let compiled = compile_statefully::<Vec<Type>, Vec<Type>, _>(
             |inputs| {
                 let context = inputs[0].context().clone();
                 let outputs = pullback.interpret_in_context(&context, inputs)?;
@@ -3448,7 +3448,7 @@ mod tests {
         let pullback = program.transpose_with_respect_to(&[0], &[CotangentDestinationKind::Reference])?;
         let cotangent_type = referent_type.clone().with_sharding(referent_type.sharding().unwrap().cotangent()?)?;
         let cotangent_reference_type = Type::Reference(ReferenceType::new(cotangent_type.clone()));
-        let compiled = compile_statefully::<_, Vec<Type>, Vec<Type>>(
+        let compiled = compile_statefully::<Vec<Type>, Vec<Type>, _>(
             |inputs| {
                 let context = inputs[0].context().clone();
                 pullback.interpret_in_context(&context, inputs)?;
@@ -3515,7 +3515,7 @@ mod tests {
         .map_err(ProgramError::from)?;
         assert_eq!(operation.global_output_types(), &[Type::Array(sharded_type.clone())]);
         let operation = Operation::ShardMap(Box::new(operation));
-        let compiled = compile_statefully::<_, (Type, Type), Type>(
+        let compiled = compile_statefully::<(Type, Type), Type, _>(
             |(reference, update)| {
                 let context = reference.domain();
                 let mut outputs = context.bind(operation, vec![body], &[reference, update])?;
@@ -3604,7 +3604,7 @@ mod tests {
         .map_err(ProgramError::from)?;
         assert_eq!(operation.global_output_types(), &[Type::Array(sharded_type.clone())]);
         let operation = Operation::ShardMap(Box::new(operation));
-        let compiled = compile_statefully::<_, (Type, Type), Type>(
+        let compiled = compile_statefully::<(Type, Type), Type, _>(
             |(reference, update)| {
                 let context = reference.domain();
                 let mut outputs = context.bind(operation, vec![body], &[reference, update])?;
@@ -5294,7 +5294,7 @@ mod tests {
         let input_type = ArrayType::new_static(DataType::F32, [4])
             .with_sharding(Sharding::new(caller_mesh, vec![ShardingDimension::sharded(["x"])])?)?;
         // `stage` takes an infallible function, so failures inside it unwrap.
-        let staged = stage::<_, ArrayType, ArrayType>(
+        let staged = stage::<ArrayType, ArrayType, _>(
             |input| {
                 let output = batch(
                     |item| {
@@ -5380,7 +5380,7 @@ mod tests {
             let (second, second_body) = coordinate_map(second_mesh)?;
             let output_type = output_type.clone();
             // `compile` takes an infallible function, so failures inside it unwrap.
-            crate::compile::<_, ArrayType, (ArrayType, ArrayType)>(
+            crate::compile::<ArrayType, (ArrayType, ArrayType), _>(
                 move |input| {
                     let context = input.into_value().domain();
                     let replicate = |output| {
@@ -5462,7 +5462,7 @@ mod tests {
         let unplaced_type = ArrayType::new_static(DataType::U64, [2]);
         let replicated_type = unplaced_type.clone().with_sharding(Sharding::replicated(mesh.clone(), 1))?;
         // `compile` takes an infallible function, so failures inside it unwrap.
-        let compiled = crate::compile::<_, ArrayType, (ArrayType, ArrayType)>(
+        let compiled = crate::compile::<ArrayType, (ArrayType, ArrayType), _>(
             move |input| {
                 let context = input.into_value().domain();
                 let coordinates = context.bind(map, vec![body], &[]).unwrap().remove(0);
@@ -5534,7 +5534,7 @@ mod tests {
             let input_type = ArrayType::new_static(DataType::F32, [4]).with_sharding(split.clone())?;
             let input = upload(&[4], &split, input_memory, &[1.0, 2.0, 3.0, 4.0])?;
             // `compile` takes an infallible function, so failures inside it unwrap.
-            let function = crate::compile::<_, ArrayType, ArrayType>(
+            let function = crate::compile::<ArrayType, ArrayType, _>(
                 |x| {
                     shard_map(
                         |local: ProjectedValue<ArrayType, _>| match body {

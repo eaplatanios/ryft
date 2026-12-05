@@ -784,7 +784,7 @@ mod tests {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
-        let staged = stage::<_, ArrayType, ArrayType>(
+        let staged = stage::<ArrayType, ArrayType, _>(
             |input| input.sin().unwrap(),
             ArrayType::new_static(DataType::F32, [2, 3]),
             CompilationOptions::new(mesh.clone())
@@ -1068,7 +1068,7 @@ mod tests {
         );
 
         // So is the VJP of another function, whose signature is not that of the VJP of this function.
-        let sum = stage::<_, ArrayType, ArrayType>(
+        let sum = stage::<ArrayType, ArrayType, _>(
             |input| input.reduce(&[0], ReductionKind::Sum).unwrap(),
             ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)])),
             CompilationOptions::new(domain_mesh(session.client(), "x", 1)),
@@ -1088,7 +1088,7 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let export = |upper_bound: usize| {
             let extent = DimensionVariable::new("n", DimensionBounds::new(1, Some(upper_bound)).unwrap());
-            let staged = stage::<_, ArrayType, ArrayType>(
+            let staged = stage::<ArrayType, ArrayType, _>(
                 |input| input.clone() + input,
                 ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(2), Dimension::Dynamic(extent)])),
                 CompilationOptions::new(mesh.clone()),
@@ -1139,7 +1139,7 @@ mod tests {
 
         // So is the module of another function, whose entry function has other types than the contract describes.
         let input_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(8)]));
-        let other = stage::<_, ArrayType, ArrayType>(
+        let other = stage::<ArrayType, ArrayType, _>(
             |input| input.sin().unwrap(),
             input_type,
             CompilationOptions::new(mesh.clone()),
@@ -1164,7 +1164,7 @@ mod tests {
         let input_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(8)]));
         let export = |options: CompilationOptions| {
             let staged =
-                stage::<_, ArrayType, ArrayType>(|input| input.sin().unwrap(), input_type.clone(), options).unwrap();
+                stage::<ArrayType, ArrayType, _>(|input| input.sin().unwrap(), input_type.clone(), options).unwrap();
             session.export_staged_function(&staged, &ExportOptions::new()).unwrap().serialize().unwrap()
         };
         let sharded = export(

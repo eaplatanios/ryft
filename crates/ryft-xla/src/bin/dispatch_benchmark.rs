@@ -201,7 +201,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     // Warm JIT dispatch of `x + x`.
-    let function: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> =
+    let function: CompiledFunctionDispatcher<(), ArrayType, ArrayType, _> =
         jit(|_, value: ArrayCompilationTracer| Ok(value.add(&value)?), &session, mesh.clone());
     if arguments.selects("jit_add") {
         results.insert("jit_add", measure(&arguments, || drop(function.execute((), input.clone()).unwrap())));

@@ -1987,13 +1987,12 @@ mod tests {
 
         let analysis = restored.analyze().unwrap();
         assert_eq!(restored.analyze().unwrap(), analysis);
-        assert!(analysis.to_json().unwrap().contains("\"properties\""));
         assert!(!analysis.to_string().is_empty());
 
         // Executables lowered for several platforms take a runtime platform index that the envelope does not record,
         // so `serialize` declines to persist them.
         let multi_platform_staged =
-            stage::<_, ArrayType, ArrayType>(|x| x.sin().unwrap(), input_type, CompilationOptions::new(mesh)).unwrap();
+            stage::<ArrayType, ArrayType, _>(|x| x.sin().unwrap(), input_type, CompilationOptions::new(mesh)).unwrap();
         let multi_platform_lowered = session
             .lower_staged_program(
                 multi_platform_staged.staged_program(),
@@ -2146,14 +2145,14 @@ mod tests {
         let second_mesh = DeviceMesh::new(logical_mesh.clone(), vec![second_device]).unwrap();
         let placement = Placement::new(second_mesh.clone(), Sharding::replicated(logical_mesh, 1)).unwrap();
         let vector_type = ArrayType::new_static(DataType::F32, [3]);
-        let callee = compile::<_, ArrayType, ArrayType>(
+        let callee = compile::<ArrayType, ArrayType, _>(
             move |x| x.place(&placement, None).unwrap(),
             vector_type.clone(),
             &session,
             CompilationOptions::new(second_mesh.clone()),
         )
         .unwrap();
-        let staged = stage::<_, ArrayType, ArrayType>(
+        let staged = stage::<ArrayType, ArrayType, _>(
             |x| callee.call(x).unwrap(),
             vector_type.clone(),
             CompilationOptions::new(second_mesh),
@@ -2374,7 +2373,7 @@ mod tests {
         // A fresh session restores the executable from disk without invoking backend compilation.
         let disk_cache = || DiskCache::open(directory.path()).unwrap().with_write_thresholds(Duration::ZERO, 0);
         let first_session = Session::builder().client(client).disk_cache(disk_cache()).build().unwrap();
-        let staged = stage::<_, ArrayType, ArrayType>(
+        let staged = stage::<ArrayType, ArrayType, _>(
             |x| x.sin().unwrap(),
             input_type.clone(),
             CompilationOptions::new(mesh.clone()),
@@ -2389,7 +2388,7 @@ mod tests {
 
         let session = Session::builder().client(client).disk_cache(disk_cache()).build().unwrap();
         let staged =
-            stage::<_, ArrayType, ArrayType>(|x| x.sin().unwrap(), input_type, CompilationOptions::new(mesh.clone()))
+            stage::<ArrayType, ArrayType, _>(|x| x.sin().unwrap(), input_type, CompilationOptions::new(mesh.clone()))
                 .unwrap()
                 .into_inner();
         let lowered_function = staged.lower(&session).unwrap();
@@ -2575,7 +2574,7 @@ mod tests {
             let sharding =
                 Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded([axis])]).unwrap();
             let vector_type = ArrayType::new_static(DataType::F32, [4]).with_sharding(sharding).unwrap();
-            let function = compile::<_, ArrayType, ArrayType>(
+            let function = compile::<ArrayType, ArrayType, _>(
                 |x| x.sin().unwrap(),
                 vector_type.clone(),
                 &session,

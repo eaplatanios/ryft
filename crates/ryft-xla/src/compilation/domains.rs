@@ -2317,7 +2317,7 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let input_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]));
         let staged =
-            stage::<_, ArrayType, ArrayType>(|x| x.sin().unwrap(), input_type, CompilationOptions::new(mesh)).unwrap();
+            stage::<ArrayType, ArrayType, _>(|x| x.sin().unwrap(), input_type, CompilationOptions::new(mesh)).unwrap();
         let staged = staged.staged_program();
 
         // A module for several platforms takes the platform index as its last input, even when every platform shares
@@ -2457,7 +2457,7 @@ mod tests {
         let cpu_replaced = named_add("ryft.tests.multi_platform_cpu_square", second_constant);
         let both_replaced = named_add("ryft.tests.multi_platform_both_square", third_constant);
 
-        let staged = stage::<_, (ArrayType, ArrayType, ArrayType), (ArrayType, ArrayType, ArrayType)>(
+        let staged = stage::<(ArrayType, ArrayType, ArrayType), (ArrayType, ArrayType, ArrayType), _>(
             |(x, y, z)| {
                 (
                     ValueProjection::<ArrayType>::into_projected(cuda_replaced.call(x.into_value()).unwrap()).unwrap(),
@@ -2547,7 +2547,7 @@ mod tests {
                 .unwrap();
         let same_type_cuda_replaced = named_add("ryft.tests.multi_platform_cuda_square", first_constant);
         let same_type_cpu_replaced = named_add("ryft.tests.multi_platform_cpu_square", other_constant);
-        let same_type_staged = stage::<_, (ArrayType, ArrayType), (ArrayType, ArrayType)>(
+        let same_type_staged = stage::<(ArrayType, ArrayType), (ArrayType, ArrayType), _>(
             |(a, b)| {
                 (
                     ValueProjection::<ArrayType>::into_projected(same_type_cuda_replaced.call(a.into_value()).unwrap())
@@ -2744,7 +2744,7 @@ mod tests {
             let is_zero = capture.data_type().is_zero();
             let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
             let input_type = ArrayType::new_static(DataType::F32, [length, extent]);
-            let function = compile::<_, ArrayType, ArrayType>(
+            let function = compile::<ArrayType, ArrayType, _>(
                 |stack: ArrayCompilationTracer| {
                     let scanned = scan(
                         |_, (), slice| {
@@ -2834,7 +2834,7 @@ mod tests {
         // of the function on to the call.
         let caller = |capture: &Array, length: usize| {
             let (function, input) = compiled(capture, length)?;
-            let caller = compile::<_, ArrayType, ArrayType>(
+            let caller = compile::<ArrayType, ArrayType, _>(
                 |x: ArrayCompilationTracer| function.call(x).unwrap(),
                 input.r#type().into_owned(),
                 &session,
@@ -2942,14 +2942,14 @@ mod tests {
             read_pair((ValueProjection::<ArrayType>::into_projected(outputs.remove(0)).unwrap(), second))
         };
         let nested = |outer: &Array, outer_length: usize, inner: &Array, inner_length: usize| {
-            let callee = compile::<_, ArrayType, ArrayType>(
+            let callee = compile::<ArrayType, ArrayType, _>(
                 |stack: ArrayCompilationTracer| scan_adding(stack, inner),
                 input_type(inner_length),
                 &session,
                 CompilationOptions::new(mesh.clone()),
             )?;
             let types = (input_type(outer_length), input_type(inner_length));
-            let function = compile::<_, (ArrayType, ArrayType), (ArrayType, ArrayType)>(
+            let function = compile::<(ArrayType, ArrayType), (ArrayType, ArrayType), _>(
                 |(first, second): (ArrayCompilationTracer, ArrayCompilationTracer)| {
                     (scan_adding(first, outer), callee.call(second).unwrap())
                 },
@@ -3002,7 +3002,7 @@ mod tests {
                 session.execute(&restored, inputs).map(read_values)
             });
             let caller = compiled().and_then(|(function, types, inputs)| {
-                let caller = compile::<_, (ArrayType, ArrayType), (ArrayType, ArrayType)>(
+                let caller = compile::<(ArrayType, ArrayType), (ArrayType, ArrayType), _>(
                     |inputs: (ArrayCompilationTracer, ArrayCompilationTracer)| function.call(inputs).unwrap(),
                     types,
                     &session,
@@ -3625,14 +3625,14 @@ mod tests {
 
         // Both an output that forwards an input and one produced by an explicit placement retain the requested
         // metadata. The anonymous type omits its sharding, and every executable buffer holds the full extent.
-        let identity = compile::<_, ArrayType, ArrayType>(
+        let identity = compile::<ArrayType, ArrayType, _>(
             |x: ArrayCompilationTracer| x,
             r#type.clone(),
             &session,
             options().with_input_shardings(vec![unconstrained.clone()]),
         )
         .unwrap();
-        let placed = compile::<_, ArrayType, ArrayType>(
+        let placed = compile::<ArrayType, ArrayType, _>(
             |x: ArrayCompilationTracer| x.place(&target, None).unwrap(),
             r#type.clone(),
             &session,
@@ -4002,7 +4002,7 @@ mod tests {
         let sharded = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
         let compile_placed = |extent: usize, options: CompilationOptions| {
             let target = Placement::new(mesh.clone(), replicated.clone()).unwrap();
-            compile::<_, ArrayType, ArrayType>(
+            compile::<ArrayType, ArrayType, _>(
                 move |input| input.place(&target, None).unwrap(),
                 ArrayType::new_static(DataType::F32, [extent]),
                 &session,
@@ -4096,7 +4096,7 @@ mod tests {
         let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
         let shapes = |array: &Array| array.shards().iter().map(|shard| shard.shape().to_string()).collect::<Vec<_>>();
         let identity = |extent: usize, options: CompilationOptions| {
-            compile::<_, ArrayType, ArrayType>(
+            compile::<ArrayType, ArrayType, _>(
                 |input| input,
                 ArrayType::new_static(DataType::Zero, [extent]),
                 &session,
@@ -4113,7 +4113,7 @@ mod tests {
                 Array::from_host_buffer(&session, zero_type.clone(), mesh.clone(), Some(sharded.clone()), []).unwrap();
             let expected_shapes = if extent == 5 { ["[3]", "[2]"] } else { ["[2]", "[2]"] };
             assert_eq!(shapes(&zero), expected_shapes);
-            let dispatcher: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> =
+            let dispatcher: CompiledFunctionDispatcher<(), ArrayType, ArrayType, _> =
                 jit(|(), x| Ok::<_, Error>(x), &session, CompilationOptions::new(mesh.clone()));
             for output in [
                 identity(extent, CompilationOptions::new(mesh.clone()).with_input_shardings(vec![sharded.clone()]))
@@ -4920,7 +4920,7 @@ mod tests {
         // consumes it with `reduce(Mean)` is rejected as well.
         let formal_extent = DimensionVariable::new("formal_extent", DimensionBounds::new(1, Some(5)).unwrap());
         let formal_dynamic_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(formal_extent)]));
-        let consumer = stage::<_, ArrayType, ArrayType>(
+        let consumer = stage::<ArrayType, ArrayType, _>(
             |input| input.reduce_mean(&[0]).unwrap(),
             formal_dynamic_type,
             CompilationOptions::new(mesh.clone()),
@@ -4929,7 +4929,7 @@ mod tests {
         let caller_extent = DimensionVariable::new("caller_extent", DimensionBounds::new(1, Some(5)).unwrap());
         let caller_dynamic_type =
             ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(caller_extent.clone())]));
-        let caller = stage::<_, ArrayType, ArrayType>(
+        let caller = stage::<ArrayType, ArrayType, _>(
             |size| {
                 let dimension = size.into_value().to_dimension(caller_extent.clone()).unwrap();
                 let context = dimension.context().clone();
@@ -5340,7 +5340,7 @@ mod tests {
         // An exported function with static boundary types and an internal bounded dynamic tensor forces a static
         // caller onto the replica path without Shardy, and compiles and executes cleanly.
         let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(8)).unwrap());
-        let dynamic_staged = stage::<_, (ArrayType, ArrayType), ArrayType>(
+        let dynamic_staged = stage::<(ArrayType, ArrayType), ArrayType, _>(
             |(size, value)| {
                 let dimension = size.into_value().to_dimension(extent.clone()).unwrap();
                 let output =
@@ -5399,7 +5399,7 @@ mod tests {
         let manual_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Manual).unwrap()]).unwrap();
         let manual_replicated = Sharding::replicated(manual_mesh.clone(), 1);
         let vector_type = ArrayType::new_static(DataType::F32, [4]);
-        let shard_map_staged = stage::<_, ArrayType, ArrayType>(
+        let shard_map_staged = stage::<ArrayType, ArrayType, _>(
             |input| {
                 shard_map(
                     |local_input| local_input.sin(),
@@ -6516,7 +6516,7 @@ mod tests {
         ];
         for (source, forward_rendering, reverse_rendering) in cases {
             let options = || PlacementOptions::to(PlacementRequest::from(Memory::Device)).with_source(source.clone());
-            let forward = compile::<_, ArrayType, ArrayType>(
+            let forward = compile::<ArrayType, ArrayType, _>(
                 |x: ArrayCompilationTracer| session.place(x, options()).unwrap(),
                 r#type.clone(),
                 &session,
@@ -6528,7 +6528,7 @@ mod tests {
             assert_eq!(output.mesh(), &mesh);
             assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
 
-            let reverse = compile::<_, (ArrayType, ArrayType), ArrayType>(
+            let reverse = compile::<(ArrayType, ArrayType), ArrayType, _>(
                 |(x, seed): (ArrayCompilationTracer, ArrayCompilationTracer)| {
                     let (_, pullback) = differentiate_at(x).vjp(|x| Ok(session.place(x, options()).unwrap())).unwrap();
                     pullback.apply_materialized(seed).unwrap()
@@ -6581,7 +6581,7 @@ mod tests {
             let options = || options(source);
             let eager = session.place(input.clone(), options()).map(|output| observe(&output));
             let error = RefCell::new(None);
-            let compiled = compile::<_, ArrayType, ArrayType>(
+            let compiled = compile::<ArrayType, ArrayType, _>(
                 |x: ArrayCompilationTracer| {
                     session.place(x.clone(), options()).unwrap_or_else(|failure| {
                         error.replace(Some(failure));
@@ -6603,7 +6603,7 @@ mod tests {
 
         // Returns the error of compiling the reverse mode program of the same placement for the mesh of `input`.
         let reverse = |input: &Array, source: &PlacementRequest| {
-            compile::<_, (ArrayType, ArrayType), ArrayType>(
+            compile::<(ArrayType, ArrayType), ArrayType, _>(
                 |(x, seed): (ArrayCompilationTracer, ArrayCompilationTracer)| {
                     let (_, pullback) =
                         differentiate_at(x).vjp(|x| Ok(session.place(x, options(source)).unwrap())).unwrap();
@@ -6867,7 +6867,7 @@ mod tests {
         let devices = session.addressable_devices().unwrap();
         let input_type = ArrayType::new_static(DataType::F32, [2]);
         let place_error = |device: Device, mesh: &DeviceMesh| {
-            compile::<_, ArrayType, ArrayType>(
+            compile::<ArrayType, ArrayType, _>(
                 |input: ArrayCompilationTracer| session.place(input, PlacementOptions::to(device)).unwrap(),
                 input_type.clone(),
                 &session,
@@ -6947,7 +6947,7 @@ mod tests {
         for (target, rendering) in cases {
             let source = Some(PlacementRequest::from(devices[0]));
             let options = PlacementOptions::<PlacementRequest>::new(target, source, None, None);
-            let compiled = compile::<_, ArrayType, ArrayType>(
+            let compiled = compile::<ArrayType, ArrayType, _>(
                 |input: ArrayCompilationTracer| session.place(input, options.clone()).unwrap(),
                 input_type.clone(),
                 &session,
@@ -7092,7 +7092,7 @@ mod tests {
             .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
             .unwrap();
         let options = CompilationOptions::new(mesh.clone());
-        let staged = stage::<_, ArrayType, ArrayType>(|x| x.sin().unwrap(), input_type.clone(), options)
+        let staged = stage::<ArrayType, ArrayType, _>(|x| x.sin().unwrap(), input_type.clone(), options)
             .unwrap()
             .into_inner();
         let compiled: CoreCompiledFunction<Session, Type, Type> =
@@ -7122,7 +7122,7 @@ mod tests {
         // Equivalent lowerings share the entry populated by the first compilation, independent of source location.
         let program_count_before = session.cached_program_count();
         for _ in 0..3 {
-            let staged = stage::<_, ArrayType, ArrayType>(
+            let staged = stage::<ArrayType, ArrayType, _>(
                 |x| x.sin().unwrap(),
                 input_type.clone(),
                 CompilationOptions::new(mesh.clone()),
@@ -7203,7 +7203,7 @@ mod tests {
         // The foreign executable keeps the requesting lowering's boundary types so that it loads and passes every
         // output type check in the core crate, and differs only in the donation contract the runtime call path trusts.
         let producer = Session::builder().client(client).build().unwrap();
-        let staged = stage::<_, ArrayType, ArrayType>(
+        let staged = stage::<ArrayType, ArrayType, _>(
             |x| x.sin().unwrap(),
             input_type.clone(),
             CompilationOptions::new(mesh.clone()).with_donation_flags(true),
@@ -7223,7 +7223,7 @@ mod tests {
                 .build()
                 .unwrap()
         };
-        let staged = stage::<_, ArrayType, ArrayType>(|x| x.sin().unwrap(), input_type, CompilationOptions::new(mesh))
+        let staged = stage::<ArrayType, ArrayType, _>(|x| x.sin().unwrap(), input_type, CompilationOptions::new(mesh))
             .unwrap()
             .into_inner();
 

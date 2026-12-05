@@ -1532,7 +1532,7 @@ mod tests {
 
         // The module of a replicated function names no mesh axis.
         let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
-        let staged = stage::<_, ArrayType, ArrayType>(
+        let staged = stage::<ArrayType, ArrayType, _>(
             |input| input.clone() * input,
             input_type.clone(),
             CompilationOptions::new(mesh.clone())
@@ -1546,7 +1546,7 @@ mod tests {
         // The module of a function that is split over `x` names that axis at its boundary. The shardings are also read
         // from the module of a function that was deserialized.
         let split = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
-        let staged = stage::<_, ArrayType, ArrayType>(
+        let staged = stage::<ArrayType, ArrayType, _>(
             |input| input.clone() * input,
             input_type.clone(),
             CompilationOptions::new(mesh.clone())
@@ -1565,7 +1565,7 @@ mod tests {
         assert_eq!(exported.module_shardings().unwrap(), &shardings);
 
         // The module of a replicated function that constrains a value inside its body names the axes of the constraint.
-        let staged = stage::<_, ArrayType, ArrayType>(
+        let staged = stage::<ArrayType, ArrayType, _>(
             |input| (input.clone() * input).constrain_sharding(&split).unwrap(),
             input_type.clone(),
             CompilationOptions::new(mesh.clone())
@@ -1579,7 +1579,7 @@ mod tests {
         // The module of a function that maps over the shards of a manual axis holds a manual computation.
         let manual_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 4, MeshAxisType::Manual).unwrap()]).unwrap();
         let replicated = Sharding::replicated(manual_mesh.clone(), 1);
-        let staged = stage::<_, ArrayType, ArrayType>(
+        let staged = stage::<ArrayType, ArrayType, _>(
             |input| {
                 shard_map(
                     |local_input| Ok(local_input.sin()?),
@@ -1610,7 +1610,7 @@ mod tests {
         // tensors in its module, both before and after serialization.
         let mesh = domain_mesh(session.client(), "x", 1);
         let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(8)).unwrap());
-        let dynamic_staged = stage::<_, (ArrayType, ArrayType), ArrayType>(
+        let dynamic_staged = stage::<(ArrayType, ArrayType), ArrayType, _>(
             |(size, value)| {
                 let dimension = size.into_value().to_dimension(extent.clone()).unwrap();
                 let output =
@@ -1681,7 +1681,7 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let sharding = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
         let input_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(8)]));
-        let staged = stage::<_, ArrayType, ArrayType>(
+        let staged = stage::<ArrayType, ArrayType, _>(
             |input| input.clone() * input,
             input_type.clone(),
             CompilationOptions::new(mesh.clone())
@@ -1731,7 +1731,7 @@ mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
         let vector_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]));
-        let staged = stage::<_, (ArrayType, ArrayType), ArrayType>(
+        let staged = stage::<(ArrayType, ArrayType), ArrayType, _>(
             |(left, right)| left.max(&right).unwrap(),
             (vector_type.clone(), vector_type),
             CompilationOptions::new(mesh.clone()),
@@ -1811,7 +1811,7 @@ mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
         let vector_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]));
-        let staged = stage::<_, (ArrayType, ArrayType), ArrayType>(
+        let staged = stage::<(ArrayType, ArrayType), ArrayType, _>(
             |(left, right)| left.max(&right).unwrap(),
             (vector_type.clone(), vector_type),
             CompilationOptions::new(mesh.clone()),
@@ -1850,7 +1850,7 @@ mod tests {
         let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(8)).unwrap());
         let dynamic_type =
             ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(2), Dimension::Dynamic(extent)]));
-        let staged = stage::<_, ArrayType, ArrayType>(
+        let staged = stage::<ArrayType, ArrayType, _>(
             |input| input.clone() + input,
             dynamic_type.clone(),
             CompilationOptions::new(mesh.clone()),
@@ -1894,7 +1894,7 @@ mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let (session, prints) = session_with_print_capture(client).unwrap();
         let input_type = ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Static(2)]));
-        let staged = stage::<_, ArrayType, ArrayType>(
+        let staged = stage::<ArrayType, ArrayType, _>(
             |input| {
                 let input = input.print("input").unwrap();
                 (input.clone() + input).print("doubled").unwrap()
@@ -2065,7 +2065,7 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let mesh = domain_mesh(client, "x", 1);
         let vector_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]));
-        let staged = stage::<_, ArrayType, ArrayType>(
+        let staged = stage::<ArrayType, ArrayType, _>(
             |input| (input.sin().unwrap() * input).reduce(&[0], ReductionKind::Sum).unwrap(),
             vector_type.clone(),
             CompilationOptions::new(mesh.clone()),
@@ -2156,7 +2156,7 @@ mod tests {
         let dynamic_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(extent)]))
             .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
             .unwrap();
-        let staged = stage::<_, ArrayType, ArrayType>(
+        let staged = stage::<ArrayType, ArrayType, _>(
             |input| input.clone() + input,
             dynamic_type,
             CompilationOptions::new(mesh),
@@ -2174,7 +2174,7 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let mesh = domain_mesh(client, "x", 4);
         let vector_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(8)]));
-        let staged = stage::<_, ArrayType, ArrayType>(
+        let staged = stage::<ArrayType, ArrayType, _>(
             |input| input.clone() + input,
             vector_type,
             CompilationOptions::new(mesh.clone()),
@@ -2251,7 +2251,7 @@ mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let vector_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]));
         let input_types = Layer { weights: vector_type.clone(), bias: vector_type, scale: 2 };
-        let staged = stage::<_, Layer<ArrayType>, (Activation<ArrayType>, Vec<ArrayType>)>(
+        let staged = stage::<Layer<ArrayType>, (Activation<ArrayType>, Vec<ArrayType>), _>(
             |layer| {
                 let sum = layer.weights.clone() + layer.bias.clone();
                 (Activation::Clipped { value: sum.clone(), bound: layer.bias }, vec![layer.weights, sum])
@@ -2316,7 +2316,7 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let mesh = domain_mesh(client, "x", 1);
         let vector_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]));
-        let staged = stage::<_, (Vec<ArrayType>, Vec<ArrayType>), Choice<ArrayType>>(
+        let staged = stage::<(Vec<ArrayType>, Vec<ArrayType>), Choice<ArrayType>, _>(
             |(left, right)| Choice::First(left[0].clone() + left[1].clone() + right[0].clone()),
             (vec![vector_type.clone(); 2], vec![vector_type]),
             CompilationOptions::new(mesh.clone()),
@@ -2379,7 +2379,7 @@ mod tests {
         let mesh = domain_mesh(client, "x", 4);
         let (session, prints) = session_with_print_capture(client).unwrap();
         let input_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(8)]));
-        let staged = stage::<_, ArrayType, ArrayType>(
+        let staged = stage::<ArrayType, ArrayType, _>(
             |input| input.print("input").unwrap(),
             input_type,
             CompilationOptions::new(mesh.clone()),

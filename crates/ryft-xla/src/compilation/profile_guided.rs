@@ -292,19 +292,20 @@ impl AdaptiveProfileGuidedStatistics {
 /// trace is complete. Concurrent calls copy the currently active executable handle and execute without holding the
 /// state or dispatch locks. Recompilation happens at most once and is terminal. It either installs one compatible
 /// executable or records a permanent failure while continuing to serve the baseline.
-pub struct AdaptiveProfileGuidedFunction<In: Parameterized<ArrayType>, Out: Parameterized<ArrayType>>
+pub struct AdaptiveProfileGuidedFunction<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>>
 where
-    In::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-    Out::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Input::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Output::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
 {
     /// State shared by all clones of this function.
-    inner: Arc<AdaptiveProfileGuidedFunctionInner<In, Out>>,
+    inner: Arc<AdaptiveProfileGuidedFunctionInner<Input, Output>>,
 }
 
-impl<In: Parameterized<ArrayType>, Out: Parameterized<ArrayType>> Clone for AdaptiveProfileGuidedFunction<In, Out>
+impl<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>> Clone
+    for AdaptiveProfileGuidedFunction<Input, Output>
 where
-    In::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-    Out::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Input::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Output::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
 {
     #[inline]
     fn clone(&self) -> Self {
@@ -312,10 +313,10 @@ where
     }
 }
 
-impl<In: Parameterized<ArrayType>, Out: Parameterized<ArrayType>> AdaptiveProfileGuidedFunction<In, Out>
+impl<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>> AdaptiveProfileGuidedFunction<Input, Output>
 where
-    In::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-    Out::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Input::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Output::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
 {
     /// Creates an adaptive function over `baseline`, the executable compiled from `lowered_program`, and installs an
     /// executable compiled with a persisted profile right away when the disk cache holds one.
@@ -327,7 +328,7 @@ where
     /// profile cannot be computed.
     pub(crate) fn new(
         session: Session,
-        baseline: ExecutableFunction<In, Out>,
+        baseline: ExecutableFunction<Input, Output>,
         lowered_program: LoweredProgram,
         compilation_options: CompilationOptions,
         options: AdaptiveProfileGuidedOptions,
@@ -390,11 +391,12 @@ where
     }
 
     /// Executes with the active executable and advances adaptive profiling when this call wins ownership.
-    pub fn interpret(&self, inputs: In::To<Array>) -> Result<Out::To<Array>, Error>
+    pub fn interpret(&self, inputs: Input::To<Array>) -> Result<Output::To<Array>, Error>
     where
-        In::Family: ParameterizedFamily<Array> + ParameterizedFamily<Value>,
-        Out::Family: ParameterizedFamily<Array> + ParameterizedFamily<Value>,
-        Out::To<Array>: Parameterized<Array, Family = Out::Family, ParameterStructure = Out::ParameterStructure>,
+        Input::Family: ParameterizedFamily<Array> + ParameterizedFamily<Value>,
+        Output::Family: ParameterizedFamily<Array> + ParameterizedFamily<Value>,
+        Output::To<Array>:
+            Parameterized<Array, Family = Output::Family, ParameterStructure = Output::ParameterStructure>,
     {
         self.inner.statistics.executions.fetch_add(1, Ordering::Relaxed);
         let (dispatch, executable) = {
@@ -426,13 +428,14 @@ where
     /// execution are still returned.
     fn profile_baseline(
         &self,
-        executable: ExecutableFunction<In, Out>,
-        inputs: In::To<Array>,
-    ) -> Result<Out::To<Array>, Error>
+        executable: ExecutableFunction<Input, Output>,
+        inputs: Input::To<Array>,
+    ) -> Result<Output::To<Array>, Error>
     where
-        In::Family: ParameterizedFamily<Array> + ParameterizedFamily<Value>,
-        Out::Family: ParameterizedFamily<Array> + ParameterizedFamily<Value>,
-        Out::To<Array>: Parameterized<Array, Family = Out::Family, ParameterStructure = Out::ParameterStructure>,
+        Input::Family: ParameterizedFamily<Array> + ParameterizedFamily<Value>,
+        Output::Family: ParameterizedFamily<Array> + ParameterizedFamily<Value>,
+        Output::To<Array>:
+            Parameterized<Array, Family = Output::Family, ParameterStructure = Output::ParameterStructure>,
     {
         let profiler_options = ProfileOptions {
             version: 1,
@@ -512,7 +515,7 @@ where
 
     /// Compiles the baseline lowering with the aggregated `profile` attached and validates the result as a replacement
     /// of the baseline executable.
-    fn compile_profile(&self, profile: Vec<u8>) -> Result<ExecutableFunction<In, Out>, Error> {
+    fn compile_profile(&self, profile: Vec<u8>) -> Result<ExecutableFunction<Input, Output>, Error> {
         let profile = FeedbackDirectedProfile::new(profile).with_version(self.inner.options.profile_version);
         let lowered_program = self.inner.lowered_program.clone().with_feedback_directed_profile(profile);
         let session = &self.inner.session;
@@ -872,19 +875,19 @@ impl AdaptiveProfileGuidedStateMachine {
 /// executes or compiles. A call claims its dispatch and clones the active executable handle under one hold of the
 /// `state` mutex, and the single caller that owns recompilation or restoration replaces the executable and advances
 /// the state under one hold as well. A call therefore always executes the executable that its dispatch names.
-struct AdaptiveProfileGuidedFunctionInner<In: Parameterized<ArrayType>, Out: Parameterized<ArrayType>>
+struct AdaptiveProfileGuidedFunctionInner<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>>
 where
-    In::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-    Out::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Input::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Output::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
 {
     /// Domain that executes and recompiles the function.
     session: Session,
 
     /// Unprofiled baseline executable, which also defines the invocation contract of every replacement.
-    baseline: ExecutableFunction<In, Out>,
+    baseline: ExecutableFunction<Input, Output>,
 
     /// Executable that calls currently dispatch to, which is the baseline until an optimized executable is installed.
-    active: RwLock<ExecutableFunction<In, Out>>,
+    active: RwLock<ExecutableFunction<Input, Output>>,
 
     /// Lowering of the baseline, which recompilation reuses with a feedback-directed profile attached.
     lowered_program: LoweredProgram,

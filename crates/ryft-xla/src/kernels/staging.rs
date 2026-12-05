@@ -4925,7 +4925,7 @@ mod tests {
 
         // `ArrayCompilationTracer` (`DomainTracingContext<Session, Value>`) stages and compiles `kernel_call` end to
         // end.
-        let compiled = compile::<_, ArrayType, ArrayType>(
+        let compiled = compile::<ArrayType, ArrayType, _>(
             |tracer: ArrayCompilationTracer| {
                 ArrayCompilationTracer::call_kernel(&add_one_definition, &[tracer]).unwrap().remove(0)
             },

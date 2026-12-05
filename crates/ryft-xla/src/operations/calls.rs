@@ -4412,7 +4412,7 @@ mod tests {
 
         // A nontrivial split has separate calls for its known and residual outputs. The known call runs on the
         // function's named mesh even though the unknown input will only enter the residual call.
-        let split = compile::<_, (ArrayType, ArrayType), (ArrayType, ArrayType)>(
+        let split = compile::<(ArrayType, ArrayType), (ArrayType, ArrayType), _>(
             |(left, right): (ArrayCompilationTracer, ArrayCompilationTracer)| {
                 (left.clone() + left, right.clone() + right)
             },

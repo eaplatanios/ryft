@@ -292,7 +292,7 @@ impl<'o> Inkling2Trainer<'o> {
             false,
         );
         let projections = BlockScaledProjections::<ProjectedContext<Session, ArrayType>>::new()?;
-        let dispatcher = jit::<_, (), StepInputs<ArrayType>, StepOutputs<ArrayType>>(
+        let dispatcher = jit::<(), StepInputs<ArrayType>, StepOutputs<ArrayType>, _>(
             move |(), (decoder, optimizer_state, batch, random_state): StepInputs<ArrayCompilationTracer>| {
                 let domain = batch.labels.domain();
                 let compute_type = configuration.compute_type();

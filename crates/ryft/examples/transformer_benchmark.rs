@@ -946,7 +946,7 @@ mod benchmark {
         // Every pass returns the logit sum on the host together with its timed duration.
         let mut compile_seconds = None;
         let mut pass: Box<dyn FnMut() -> BenchmarkResult<(f32, f64)> + '_> = if configuration.jit {
-            let dispatcher: CompiledFunctionDispatcher<_, (), (Model<ArrayType>, Inputs<ArrayType>), ArrayType> = jit(
+            let dispatcher: CompiledFunctionDispatcher<(), (Model<ArrayType>, Inputs<ArrayType>), ArrayType, _> = jit(
                 |(), (model, inputs): (Model<ArrayCompilationTracer>, Inputs<ArrayCompilationTracer>)| {
                     let attention = dot_product_attention
                         .as_ref()

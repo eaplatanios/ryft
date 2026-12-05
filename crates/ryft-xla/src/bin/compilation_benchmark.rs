@@ -372,7 +372,7 @@ fn jit_eager_gradient(
 ) -> Result<JsonValue, Box<dyn std::error::Error>> {
     let session = Session::builder().client(client).build()?;
     let r#type = replicated_f32_type(mesh, &[])?;
-    let function: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> = jit(
+    let function: CompiledFunctionDispatcher<(), ArrayType, ArrayType, _> = jit(
         |_, input: ArrayCompilationTracer| {
             Ok(input.domain().differentiate_at(input).gradient(|value| Mul::mul(&value, &value))?)
         },
@@ -752,7 +752,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         synchronized_samples.push(duration_nanoseconds(start));
     }
 
-    let dispatcher: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> = jit(
+    let dispatcher: CompiledFunctionDispatcher<(), ArrayType, ArrayType, _> = jit(
         |(), input: ArrayCompilationTracer| Ok((input.clone() * input.clone() + input).sin()?),
         &session,
         mesh.clone(),

@@ -7483,7 +7483,7 @@ mod tests {
             // anything, because the source is committed to the device of rank 0 alone and a fixed device assignment
             // constrains committed public arguments.
             let input_type = ArrayType::new_static(DataType::F32, [2, 3]).with_sharding(replicated).unwrap();
-            let compiled = compile::<_, ArrayType, ArrayType>(
+            let compiled = compile::<ArrayType, ArrayType, _>(
                 |x| x.clone() + x,
                 input_type,
                 &session,

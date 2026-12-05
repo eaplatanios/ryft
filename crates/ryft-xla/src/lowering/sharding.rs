@@ -1061,7 +1061,7 @@ mod tests {
             let y = x.clone() + x;
             y.clone() + y
         };
-        let lowered = stage::<_, ArrayType, ArrayType>(body, input_type.clone(), options.clone())
+        let lowered = stage::<ArrayType, ArrayType, _>(body, input_type.clone(), options.clone())
             .unwrap()
             .into_inner()
             .lower(&session)
@@ -1150,7 +1150,7 @@ mod tests {
             let body =
                 move |(a, b): (ArrayCompilationTracer, ArrayCompilationTracer)| if split_first { a + b } else { b + a };
             let input_types = (input_type.clone(), input_type.clone());
-            let lowered = stage::<_, (ArrayType, ArrayType), ArrayType>(body, input_types.clone(), options.clone())
+            let lowered = stage::<(ArrayType, ArrayType), ArrayType, _>(body, input_types.clone(), options.clone())
                 .unwrap()
                 .into_inner()
                 .lower(&session)
@@ -1205,7 +1205,7 @@ mod tests {
                 .with_output_shardings(vec![rows.clone()]);
             let body = |(a, b): (ArrayCompilationTracer, ArrayCompilationTracer)| a + b;
             let input_types = (matrix_type.clone(), matrix_type.clone());
-            let lowered = stage::<_, (ArrayType, ArrayType), ArrayType>(body, input_types.clone(), options.clone())
+            let lowered = stage::<(ArrayType, ArrayType), ArrayType, _>(body, input_types.clone(), options.clone())
                 .unwrap()
                 .into_inner()
                 .lower(&session)
@@ -1451,7 +1451,7 @@ mod tests {
                             construct(x, p, n)
                         }
                     };
-                    let compiled = stage::<_, (ArrayType, ArrayType, ArrayType), ArrayType>(
+                    let compiled = stage::<(ArrayType, ArrayType, ArrayType), ArrayType, _>(
                         body.clone(),
                         input_types.clone(),
                         options.clone(),

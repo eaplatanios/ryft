@@ -26,7 +26,8 @@
 use std::fmt::{Display, Formatter};
 
 use ryft_core::programs::serialization::{
-    SerializableOperation, SerializationDecoder, SerializationEncoder, SerializationError,
+    SerializableOperation, SerializableReferenceTransform, SerializationDecoder, SerializationEncoder,
+    SerializationError,
 };
 use ryft_core::{
     AddOperation, Array, ArrayIrOperation, ArrayIrOperationKey, ArrayIrType, ArrayIrValue, ArrayOperation,
@@ -1009,17 +1010,16 @@ pub(crate) mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
     use ryft_core::macros::check_count;
-    use ryft_core::programs::serialization::MAXIMUM_SERIALIZED_RECORDS;
     use ryft_core::{
-        Add, AddOperation, ArrayReference, ArrayReferenceDischarge, ArrayReferenceTransformIndex, ArraySliceAxis,
-        AssertOperation, AssertionError, AttachedRegions, Compare, Condition, DataType, Dimension, DimensionBounds,
-        DimensionError, DimensionMulOperation, DimensionVariable, EagerContext, EffectClasses, Effects,
-        EmptyRegionDriver, ErasedOperation, GuardOperation, LogicalMesh, MeshAxis, MeshAxisType, NegOperation,
-        OperationFoldOutput, OperationPayloadProjection, PartialEvaluation, PartialEvaluationOutput, PartialValue,
-        PartitionedProgram, Placeholder, ProgramBuilder, RecursiveReferenceDischargeDriver, ReferenceAccessMode,
-        ReferenceEffect, ReferencePlacement, ReferenceRead, ReferenceSwap, ReferenceType, ReferenceWrite,
-        RegionDataFlow, RegionDriver, RegionRef, ScanOperation, Select, Shape, Sharding, StagingContext, SubOperation,
-        TagOperation, Tracer, TracingContext, TypeIdentityRenaming,
+        Add, AddOperation, ArrayReference, ArrayReferenceDischarge, ArrayReferenceTransformIndex, AssertOperation,
+        AssertionError, AttachedRegions, Compare, Condition, DataType, Dimension, DimensionBounds, DimensionError,
+        DimensionMulOperation, DimensionVariable, EagerContext, EffectClasses, Effects, EmptyRegionDriver,
+        ErasedOperation, GuardOperation, LogicalMesh, MeshAxis, MeshAxisType, NegOperation, OperationFoldOutput,
+        OperationPayloadProjection, PartialEvaluation, PartialEvaluationOutput, PartialValue, PartitionedProgram,
+        Placeholder, ProgramBuilder, RecursiveReferenceDischargeDriver, ReferenceAccessMode, ReferenceEffect,
+        ReferencePlacement, ReferenceRead, ReferenceSwap, ReferenceType, ReferenceWrite, RegionDataFlow, RegionDriver,
+        RegionRef, ScanOperation, Select, Shape, Sharding, StagingContext, SubOperation, TagOperation, Tracer,
+        TracingContext, TypeIdentityRenaming,
     };
 
     use crate::authoring::{MappingExpression, ParameterWindow, mapped_call};

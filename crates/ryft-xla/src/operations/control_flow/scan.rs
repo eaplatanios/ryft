@@ -2211,7 +2211,7 @@ mod tests {
         let session = Session::builder().client(client).build()?;
         // Staging succeeds, so the error comes from the discharge that precedes lowering.
         let mut staged = false;
-        let Err(error) = compile_statefully::<_, (Type, Type, Type), Type>(
+        let Err(error) = compile_statefully::<(Type, Type, Type), Type, _>(
             |(sum, elements, runtime_length)| {
                 let context = sum.context().clone();
                 let sum = program.interpret_in_context(&context, vec![sum, elements, runtime_length])?.remove(0);

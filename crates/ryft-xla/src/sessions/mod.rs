@@ -5604,7 +5604,7 @@ pub(crate) mod tests {
         let lifted = program_array(&lifted);
         assert_eq!(lifted.mesh().devices(), mesh.devices());
         assert!(lifted.is_committed());
-        let identity = compile::<_, ArrayType, ArrayType>(
+        let identity = compile::<ArrayType, ArrayType, _>(
             |x| x,
             scalar_type.clone(),
             &session,
@@ -8642,7 +8642,7 @@ pub(crate) mod tests {
         measure("eager add (end to end)", &mut || {
             input.add(&input).unwrap();
         });
-        let function: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> = jit(
+        let function: CompiledFunctionDispatcher<(), ArrayType, ArrayType, _> = jit(
             |_, value: ArrayCompilationTracer| Ok(value.add(&value)?),
             &session,
             CompilationOptions::new(mesh.clone()),
@@ -9001,7 +9001,7 @@ pub(crate) mod tests {
                 builder = builder.host_padding_byte_limit(limit);
             }
             let session = builder.build().unwrap();
-            let identity = compile::<_, ArrayType, ArrayType>(
+            let identity = compile::<ArrayType, ArrayType, _>(
                 |x: ArrayCompilationTracer| x,
                 declared_type.clone(),
                 &session,
@@ -9162,7 +9162,7 @@ pub(crate) mod tests {
             let input = f32_vector(&session, &mesh, &[1.0, -2.0, 3.0]);
             assert_eq!(read_addressable_f32s(&input.neg().unwrap()), vec![expected.clone()]);
 
-            let function: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> = jit(
+            let function: CompiledFunctionDispatcher<(), ArrayType, ArrayType, _> = jit(
                 |_, value: ArrayCompilationTracer| Ok(value.neg()?),
                 &session,
                 CompilationOptions::new(mesh.clone()),

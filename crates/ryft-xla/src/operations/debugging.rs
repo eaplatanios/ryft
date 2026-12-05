@@ -988,7 +988,7 @@ mod tests {
         let (second, second_prints) = session_with_print_capture(client)?;
         let input_type = f64_vector(&first, &mesh, &[1.5]).r#type().into_owned();
         // The staged closure cannot return errors, so a failed print panics the test.
-        let staged = stage::<_, Vec<ArrayType>, Vec<ArrayType>>(
+        let staged = stage::<Vec<ArrayType>, Vec<ArrayType>, _>(
             |inputs| vec![inputs[0].clone().print("x").unwrap()],
             vec![input_type],
             CompilationOptions::new(mesh.clone()),
@@ -1194,7 +1194,7 @@ mod tests {
 
         // Batching under a staging parent keeps the print in the staged program, which prints the whole batch once
         // per execution. The staged closure cannot return errors, so a failed batch panics the test.
-        let staged = stage::<_, Vec<ArrayType>, Vec<ArrayType>>(
+        let staged = stage::<Vec<ArrayType>, Vec<ArrayType>, _>(
             |inputs| {
                 let output =
                     batch(|item| item.print("x"), inputs[0].clone(), BatchAxis::new(0), BatchAxis::new(0), None);

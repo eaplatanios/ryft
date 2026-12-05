@@ -1148,7 +1148,7 @@ mod tests {
 
         // Only the inputs with concrete values lose their incidental placement.
         let expected = [declared.clone(), normalized.clone(), declared.clone(), normalized, declared.clone()];
-        let dispatcher = jit::<_, (), Vec<ArrayType>, ArrayType>(
+        let dispatcher = jit::<(), Vec<ArrayType>, ArrayType, _>(
             move |(), inputs: Vec<ArrayCompilationTracer>| {
                 assert_eq!(inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>(), expected);
                 Ok(inputs[1].clone())
@@ -1224,7 +1224,7 @@ mod tests {
         let options = CompilationOptions::new(mesh.clone())
             .with_automatic_input_layouts(vec![true])
             .with_automatic_output_layouts(vec![true]);
-        let dispatcher = jit::<_, (), ArrayType, ArrayType>(|(), x| Ok(x), &session, options.clone());
+        let dispatcher = jit::<(), ArrayType, ArrayType, _>(|(), x| Ok(x), &session, options.clone());
         let row_major = Layout::Tiled(TiledLayout::new(vec![1, 0], vec![]));
         let declared = ArrayType::new_static(DataType::F32, [2, 3]).with_layout(row_major.clone());
         let restricted: CoreCompiledFunctionDispatcher<Session, (), Type, Type, _> =
@@ -1325,13 +1325,13 @@ mod tests {
         let mut rejected_rows = Vec::new();
         for (mesh_name, mesh) in &meshes {
             let dispatcher =
-                jit::<_, (), ArrayType, ArrayType>(|(), x| Ok(x), &session, CompilationOptions::new(mesh.clone()));
+                jit::<(), ArrayType, ArrayType, _>(|(), x| Ok(x), &session, CompilationOptions::new(mesh.clone()));
             for (input_name, input) in &inputs {
                 let compiled_type =
                     if input.is_committed() { input.r#type().into_owned() } else { vector_type.clone() };
                 let execution = observe(dispatcher.execute((), input.clone()));
                 let call = observe(dispatcher.call((), input.clone()));
-                match compile::<_, ArrayType, ArrayType>(
+                match compile::<ArrayType, ArrayType, _>(
                     |x| x,
                     compiled_type,
                     &session,
@@ -1379,12 +1379,12 @@ mod tests {
         for (mesh_name, mesh) in &meshes[..2] {
             let device = mesh.devices()[0];
             let context = session.with_device_mesh(mesh.clone());
-            let dispatcher = jit::<_, (), ArrayType, ArrayType>(
+            let dispatcher = jit::<(), ArrayType, ArrayType, _>(
                 move |(), x: ArrayCompilationTracer| Ok(x.place(&device, None)?),
                 &session,
                 CompilationOptions::new(mesh.clone()),
             );
-            let compiled = compile::<_, ArrayType, ArrayType>(
+            let compiled = compile::<ArrayType, ArrayType, _>(
                 move |x: ArrayCompilationTracer| x.place(&device, None).unwrap(),
                 vector_type.clone(),
                 &session,
@@ -1502,7 +1502,7 @@ mod tests {
             let place = move |(), x: ArrayCompilationTracer| -> Result<ArrayCompilationTracer, Error> {
                 Ok(x.place(&device, None)?)
             };
-            let dispatcher = jit::<_, (), ArrayType, ArrayType>(place, &session, CompilationOptions::new(mesh));
+            let dispatcher = jit::<(), ArrayType, ArrayType, _>(place, &session, CompilationOptions::new(mesh));
             let call = dispatcher.call((), uncommitted.clone()).map_err(|error| error.to_string());
             let (primal, tangent) = match differentiate_in_parent_at(uncommitted.clone())
                 .jvp(uncommitted.clone(), |x| dispatcher.call((), x).map_err(program_error))
@@ -1696,7 +1696,7 @@ mod tests {
         let dynamic_type = ArrayType::new(DataType::F32, Shape::new(vec![extent.into()]))
             .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
             .unwrap();
-        let staged = stage::<_, ArrayType, ArrayType>(
+        let staged = stage::<ArrayType, ArrayType, _>(
             |input| input.clone() + input,
             dynamic_type,
             CompilationOptions::new(mesh.clone()),
@@ -1952,7 +1952,7 @@ mod tests {
         let input_type = ArrayType::new(DataType::F32, Shape::new(vec![CoreDimension::Static(4)]))
             .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
             .unwrap();
-        let staged = stage::<_, ArrayType, ArrayType>(|x| x.sin().unwrap(), input_type, CompilationOptions::new(mesh))
+        let staged = stage::<ArrayType, ArrayType, _>(|x| x.sin().unwrap(), input_type, CompilationOptions::new(mesh))
             .unwrap()
             .into_inner();
         let lowered_function = staged.lower(&session).unwrap();
@@ -2034,7 +2034,7 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let lower = |function: fn(ArrayCompilationTracer) -> ArrayCompilationTracer| {
             let staged =
-                stage::<_, ArrayType, ArrayType>(function, vector_type.clone(), CompilationOptions::new(mesh.clone()))
+                stage::<ArrayType, ArrayType, _>(function, vector_type.clone(), CompilationOptions::new(mesh.clone()))
                     .unwrap()
                     .into_inner();
             staged.lower(&session).unwrap().lowered_program().clone()
@@ -2080,7 +2080,7 @@ mod tests {
             .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
             .unwrap();
         let lower_with_options = |options: CompilationOptions| {
-            stage::<_, ArrayType, ArrayType>(|x| x.sin().unwrap(), input_type.clone(), options)
+            stage::<ArrayType, ArrayType, _>(|x| x.sin().unwrap(), input_type.clone(), options)
                 .unwrap()
                 .into_inner()
                 .lower(&session)

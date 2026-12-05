@@ -1083,7 +1083,7 @@ mod tests {
         // extent read from the staged input. The staged and compiled closures cannot return errors, so they unwrap
         // them.
         let stage_scatter = |operation: ScatterOperation| -> Result<FlatProgram<Session>, Error> {
-            Ok(stage::<_, Vec<ArrayType>, Vec<ArrayType>>(
+            Ok(stage::<Vec<ArrayType>, Vec<ArrayType>, _>(
                 |inputs| {
                     let extent = inputs[0].dimension_size(0).unwrap();
                     let context = BatchingContext::<_, DynamicPolicy>::with_policy(
@@ -1131,7 +1131,7 @@ mod tests {
                 .specialize(&input_types[..3].iter().cloned().map(Type::from).collect::<Vec<_>>())
                 .unwrap_or_else(|error| panic!("n={size} specialization: {error}\n{}", linearization.primal()));
             assert_eq!(specialized.output_types()[0], Type::from(input_types[0].clone()), "n={size}");
-            let compiled = crate::compile::<_, Vec<ArrayType>, Vec<ArrayType>>(
+            let compiled = crate::compile::<Vec<ArrayType>, Vec<ArrayType>, _>(
                 |inputs| {
                     let mut inputs = inputs.into_iter().map(|input| input.into_value()).collect::<Vec<_>>();
                     let cotangent = inputs.pop().unwrap();
@@ -1304,7 +1304,7 @@ mod tests {
         let extent = Dimension::Dynamic(DimensionVariable::new("n", DimensionBounds::new(4, Some(6))?));
 
         // The staged closure cannot return errors, so it unwraps them.
-        let staged = stage::<_, Vec<ArrayType>, Vec<ArrayType>>(
+        let staged = stage::<Vec<ArrayType>, Vec<ArrayType>, _>(
             |inputs| {
                 let indices = inputs[1].reshape(Shape::new(vec![Dimension::Static(3)])).unwrap();
                 vec![

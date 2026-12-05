@@ -580,7 +580,7 @@ mod tests {
             assert_eq!(specialized.output_types(), vec![Type::from(output_type)], "n={size}");
 
             // The compiled closure cannot return errors, so it unwraps them.
-            let compiled = crate::compile::<_, Vec<ArrayType>, Vec<ArrayType>>(
+            let compiled = crate::compile::<Vec<ArrayType>, Vec<ArrayType>, _>(
                 |inputs| {
                     let mut inputs = inputs.into_iter().map(|input| input.into_value()).collect::<Vec<_>>();
                     let cotangent = inputs.pop().unwrap();

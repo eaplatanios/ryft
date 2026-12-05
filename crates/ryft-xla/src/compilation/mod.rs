@@ -501,7 +501,7 @@ mod tests {
         /// lower to the same module and commit their output while differing in [`OutputDeviceAssignment`](super::programs::OutputDeviceAssignment).
         pub(super) fn stage(&self, places_on_device: bool) -> StagedFunction<ArrayType, ArrayType> {
             let device = self.device;
-            stage::<_, ArrayType, ArrayType>(
+            stage::<ArrayType, ArrayType, _>(
                 move |input| {
                     if places_on_device {
                         input.place(&device, None).unwrap()

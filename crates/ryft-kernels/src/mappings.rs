@@ -69,7 +69,9 @@
 use std::fmt::Display;
 use std::hash::{Hash, Hasher};
 
-use ryft_core::programs::serialization::{SerializedProgram, SerializationDecoder, SerializationEncoder, SerializationError};
+use ryft_core::programs::serialization::{
+    SerializationDecoder, SerializationEncoder, SerializationError, SerializedProgram,
+};
 use ryft_core::{
     Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayReferenceTransform, ArraySliceAxis, Atom, AtomId, Context,
     Dimension, DimensionAddOperation, DimensionDivOperation, DimensionMaxOperation, DimensionMinOperation,

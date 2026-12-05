@@ -110,7 +110,7 @@ fn test_batched_shard_map_mutates_mapped_reference_items_on_cpu() {
     let batched_sharding =
         Sharding::new(logical_mesh, vec![ShardingDimension::replicated(), ShardingDimension::sharded(["x"])]).unwrap();
     let batched_type = ArrayType::new_static(DataType::F32, [3, 4]).with_sharding(batched_sharding.clone()).unwrap();
-    let compiled = compile_statefully::<_, (Type, Type), Type>(
+    let compiled = compile_statefully::<(Type, Type), Type, _>(
         |(reference, update)| {
             Ok(batch(
                 |(reference, update)| {

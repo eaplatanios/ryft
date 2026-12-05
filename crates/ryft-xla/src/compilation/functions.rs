@@ -29,7 +29,7 @@ use crate::{Array, Constant, Error, ExecutionError, Operation, Session, Type, Va
 /// Tracer leaf exposed by the public XLA compilation facade over arrays.
 pub type ArrayCompilationTracer = ProjectedValue<ArrayType, CompilationTracer<Session>>;
 
-/// Retained XLA JIT dispatcher over arrays with explicit static parameters on the host.
+/// Retained XLA Just-In-Time (JIT) compilation dispatcher over arrays with explicit static parameters on the host.
 ///
 /// [`Self::execute`] runs the dispatcher on concrete arrays. Its first execution for each `(static parameters, dynamic
 /// parameter structure, dynamic abstract types)` specialization stages, lowers, and requests compilation, and warm
@@ -42,32 +42,31 @@ pub type ArrayCompilationTracer = ProjectedValue<ArrayType, CompilationTracer<Se
 /// in a cache separate from the executables. Transformed calls therefore never evict executables, and warm executions
 /// never trace. Host side effects of the closure run once per executable specialization and once per source
 /// specialization. Both kinds of specialization stage the output sharding overrides of the dispatcher's
-/// [`CompilationOptions`], and calls bring their inputs to the input sharding overrides first, so that calls and
-/// executions agree on the placement of values at the boundary (refer to the [module
-/// documentation](crate::compilation)).
+/// [`CompilationOptions`], and calls bring their inputs to the input sharding overrides first, so that
+/// calls and executions agree on the placement of values at the boundary.
 pub struct CompiledFunctionDispatcher<
-    F,
     Static: Clone + Debug + Eq + Hash,
-    In: Parameterized<ArrayType>,
-    Out: Parameterized<ArrayType>,
+    Input: Parameterized<ArrayType>,
+    Output: Parameterized<ArrayType>,
+    F,
 > where
-    In::ParameterStructure: Eq + Hash,
-    In::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-    Out::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Input::ParameterStructure: Eq + Hash,
+    Input::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Output::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
 {
     /// Array IR domain dispatcher hidden behind the public array projection boundary.
-    function: CoreCompiledFunctionDispatcher<Session, Static, ProgramParameters<In>, ProgramParameters<Out>, F>,
+    function: CoreCompiledFunctionDispatcher<Session, Static, ProgramParameters<Input>, ProgramParameters<Output>, F>,
 }
 
-impl<F, Static, In, Out> Clone for CompiledFunctionDispatcher<F, Static, In, Out>
+impl<Static, Input, Output, F> Clone for CompiledFunctionDispatcher<Static, Input, Output, F>
 where
     Static: Clone + Debug + Eq + Hash,
-    In: Parameterized<ArrayType>,
-    In::ParameterStructure: Eq + Hash,
-    In::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-    Out: Parameterized<ArrayType>,
-    Out::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-    CoreCompiledFunctionDispatcher<Session, Static, ProgramParameters<In>, ProgramParameters<Out>, F>: Clone,
+    Input: Parameterized<ArrayType>,
+    Input::ParameterStructure: Eq + Hash,
+    Input::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Output: Parameterized<ArrayType>,
+    Output::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    CoreCompiledFunctionDispatcher<Session, Static, ProgramParameters<Input>, ProgramParameters<Output>, F>: Clone,
 {
     #[inline]
     fn clone(&self) -> Self {
@@ -75,18 +74,18 @@ where
     }
 }
 
-impl<F, Static, In, Out> CompiledFunctionDispatcher<F, Static, In, Out>
+impl<Static, Input, Output, F> CompiledFunctionDispatcher<Static, Input, Output, F>
 where
     Static: Clone + Debug + Eq + Hash,
-    In: Parameterized<ArrayType>,
-    In::ParameterStructure: Eq + Hash,
-    In::Family: ParameterizedFamily<Type>
+    Input: Parameterized<ArrayType>,
+    Input::ParameterStructure: Eq + Hash,
+    Input::Family: ParameterizedFamily<Type>
         + ParameterizedFamily<Constant>
         + ParameterizedFamily<Array>
         + ParameterizedFamily<Value>
         + ParameterizedFamily<CompilationTracer<Session>>,
-    Out: Parameterized<ArrayType>,
-    Out::Family: ParameterizedFamily<Type>
+    Output: Parameterized<ArrayType>,
+    Output::Family: ParameterizedFamily<Type>
         + ParameterizedFamily<Constant>
         + ParameterizedFamily<Array>
         + ParameterizedFamily<Value>
@@ -94,23 +93,23 @@ where
 {
     /// Executes a specialization with public array inputs, compiling it on a miss and reusing it on warm invocations.
     /// The array IR runtime outputs are projected back to the array representation of the output container family.
-    pub fn execute(&self, static_parameters: Static, inputs: In::To<Array>) -> Result<Out::To<Array>, Error>
+    pub fn execute(&self, static_parameters: Static, inputs: Input::To<Array>) -> Result<Output::To<Array>, Error>
     where
         F: Fn(
             Static,
-            ProgramParameterValues<In, CompilationTracer<Session>>,
-        ) -> Result<ProgramParameterValues<Out, CompilationTracer<Session>>, Error>,
-        ProgramParameters<In>: Parameterized<Type, To<Type> = ProgramParameters<In>>,
-        ProgramParameters<Out>: Parameterized<Type, To<Type> = ProgramParameters<Out>>,
-        ProgramParameterValues<In, Value>: Parameterized<Value, To<Type> = ProgramParameters<In>>,
-        ProgramParameterValues<Out, CompilationTracer<Session>>: Parameterized<
+            ProgramParameterValues<Input, CompilationTracer<Session>>,
+        ) -> Result<ProgramParameterValues<Output, CompilationTracer<Session>>, Error>,
+        ProgramParameters<Input>: Parameterized<Type, To<Type> = ProgramParameters<Input>>,
+        ProgramParameters<Output>: Parameterized<Type, To<Type> = ProgramParameters<Output>>,
+        ProgramParameterValues<Input, Value>: Parameterized<Value, To<Type> = ProgramParameters<Input>>,
+        ProgramParameterValues<Output, CompilationTracer<Session>>: Parameterized<
                 CompilationTracer<Session>,
-                To<Type> = ProgramParameters<Out>,
-                To<Constant> = ProgramConstants<Out>,
+                To<Type> = ProgramParameters<Output>,
+                To<Constant> = ProgramConstants<Output>,
             >,
     {
-        let inputs = lift_values::<In, Value>(inputs)?;
-        Ok(project_values::<Out, Value>(self.function.execute(static_parameters, inputs)?)?)
+        let inputs = lift_values::<Input, Value>(inputs)?;
+        Ok(project_values::<Output, Value>(self.function.execute(static_parameters, inputs)?)?)
     }
 
     /// Calls the staged specialization of this dispatcher for `static_parameters` and the abstract types of `inputs` as
@@ -127,12 +126,12 @@ where
     /// Returns [`ProgramError::InvalidInputCount`] when `inputs` has no leaves, and the errors of
     /// [`Self::call_in_context`] otherwise.
     #[inline]
-    pub fn call<L, C, Path>(&self, static_parameters: Static, inputs: In::To<L>) -> Result<Out::To<L>, Error>
+    pub fn call<L, C, Path>(&self, static_parameters: Static, inputs: Input::To<L>) -> Result<Output::To<L>, Error>
     where
         F: Fn(
             Static,
-            ProgramParameterValues<In, CompilationTracer<Session>>,
-        ) -> Result<ProgramParameterValues<Out, CompilationTracer<Session>>, Error>,
+            ProgramParameterValues<Input, CompilationTracer<Session>>,
+        ) -> Result<ProgramParameterValues<Output, CompilationTracer<Session>>, Error>,
         L: CoreValue<Type = ArrayType, Domain = ProjectedContext<C, ArrayType>>,
         C: Context<Type = Type, Constant = Constant, Operation = Operation>
             + ContextProjection<ArrayType>
@@ -141,8 +140,8 @@ where
             + MeshContext
             + CapturePlacementContext,
         C::Value: ValueProjection<ArrayType, Projected = L> + Reshard + ConstrainSharding,
-        In::Family: ParameterizedFamily<C::Value> + ParameterizedFamily<L>,
-        Out::Family: ParameterizedFamily<C::Value> + ParameterizedFamily<L>,
+        Input::Family: ParameterizedFamily<C::Value> + ParameterizedFamily<L>,
+        Output::Family: ParameterizedFamily<C::Value> + ParameterizedFamily<L>,
     {
         let context = inputs
             .parameters()
@@ -165,39 +164,39 @@ where
         &self,
         context: &C,
         static_parameters: Static,
-        inputs: In::To<<C::Value as ValueProjection<ArrayType>>::Projected>,
-    ) -> Result<Out::To<<C::Value as ValueProjection<ArrayType>>::Projected>, Error>
+        inputs: Input::To<<C::Value as ValueProjection<ArrayType>>::Projected>,
+    ) -> Result<Output::To<<C::Value as ValueProjection<ArrayType>>::Projected>, Error>
     where
         F: Fn(
             Static,
-            ProgramParameterValues<In, CompilationTracer<Session>>,
-        ) -> Result<ProgramParameterValues<Out, CompilationTracer<Session>>, Error>,
+            ProgramParameterValues<Input, CompilationTracer<Session>>,
+        ) -> Result<ProgramParameterValues<Output, CompilationTracer<Session>>, Error>,
         C: Context<Type = Type, Constant = Constant, Operation = Operation>
             + ImportingContext<Session, Path>
             + NamedAxes
             + MeshContext
             + CapturePlacementContext,
         C::Value: ValueProjection<ArrayType, Projected: Parameter> + Reshard + ConstrainSharding,
-        In::Family:
+        Input::Family:
             ParameterizedFamily<C::Value> + ParameterizedFamily<<C::Value as ValueProjection<ArrayType>>::Projected>,
-        Out::Family:
+        Output::Family:
             ParameterizedFamily<C::Value> + ParameterizedFamily<<C::Value as ValueProjection<ArrayType>>::Projected>,
     {
         // The dispatcher traces with its input shardings and the call applies them on the callee devices.
-        let inputs = lift_values::<In, C::Value>(inputs)?;
+        let inputs = lift_values::<Input, C::Value>(inputs)?;
         let outputs = self.function.call_in_context(context, static_parameters, inputs)?;
-        Ok(project_values::<Out, C::Value>(outputs)?)
+        Ok(project_values::<Output, C::Value>(outputs)?)
     }
 }
 
-impl<F, Static, In, Out> CompiledFunctionDispatcher<F, Static, In, Out>
+impl<Static, Input, Output, F> CompiledFunctionDispatcher<Static, Input, Output, F>
 where
     Static: Clone + Debug + Eq + Hash,
-    In: Parameterized<ArrayType>,
-    In::ParameterStructure: Eq + Hash,
-    In::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-    Out: Parameterized<ArrayType>,
-    Out::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Input: Parameterized<ArrayType>,
+    Input::ParameterStructure: Eq + Hash,
+    Input::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Output: Parameterized<ArrayType>,
+    Output::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
 {
     /// Returns this handle with `reporter` installed as the hook that explains its specialization misses before
     /// tracing (refer to [`CoreCompiledFunctionDispatcher::with_miss_reporter`]). Explanations of executable misses
@@ -223,39 +222,39 @@ where
 ///
 /// `function` is fallible so that it can reject its inputs while it is traced, and an infallible function returns its
 /// outputs wrapped in [`Ok`].
-pub fn jit<F, Static, In, Out>(
+pub fn jit<Static, Input, Output, F>(
     function: F,
     session: &Session,
     options: CompilationOptions,
 ) -> CompiledFunctionDispatcher<
+    Static,
+    Input,
+    Output,
     impl Fn(
         Static,
-        ProgramParameterValues<In, CompilationTracer<Session>>,
-    ) -> Result<ProgramParameterValues<Out, CompilationTracer<Session>>, Error>,
-    Static,
-    In,
-    Out,
+        ProgramParameterValues<Input, CompilationTracer<Session>>,
+    ) -> Result<ProgramParameterValues<Output, CompilationTracer<Session>>, Error>,
 >
 where
-    F: Fn(Static, In::To<ArrayCompilationTracer>) -> Result<Out::To<ArrayCompilationTracer>, Error>,
     Static: Clone + Debug + Eq + Hash,
-    In: Parameterized<ArrayType>,
-    In::ParameterStructure: Eq + Hash,
-    In::Family: ParameterizedFamily<Type>
+    Input: Parameterized<ArrayType>,
+    Input::ParameterStructure: Eq + Hash,
+    Input::Family: ParameterizedFamily<Type>
         + ParameterizedFamily<Constant>
         + ParameterizedFamily<CompilationTracer<Session>>
         + ParameterizedFamily<ArrayCompilationTracer>,
-    Out: Parameterized<ArrayType>,
-    Out::Family: ParameterizedFamily<Type>
+    Output: Parameterized<ArrayType>,
+    Output::Family: ParameterizedFamily<Type>
         + ParameterizedFamily<Constant>
         + ParameterizedFamily<CompilationTracer<Session>>
         + ParameterizedFamily<ArrayCompilationTracer>,
+    F: Fn(Static, Input::To<ArrayCompilationTracer>) -> Result<Output::To<ArrayCompilationTracer>, Error>,
 {
     // Executable and staged specializations both trace this closure, so both stage the output sharding overrides.
     let output_shardings = options.output_shardings().map(<[Sharding]>::to_vec);
     let function = move |static_parameters, inputs| {
-        let outputs = function(static_parameters, project_values::<In, CompilationTracer<Session>>(inputs)?)?;
-        place_outputs(lift_values::<Out, CompilationTracer<Session>>(outputs)?, output_shardings.as_deref())
+        let outputs = function(static_parameters, project_values::<Input, CompilationTracer<Session>>(inputs)?)?;
+        place_outputs(lift_values::<Output, CompilationTracer<Session>>(outputs)?, output_shardings.as_deref())
     };
     CompiledFunctionDispatcher { function: session.jit_with_options(function, options) }
 }
@@ -270,28 +269,28 @@ where
 /// The runtime snapshots every reference, releases its state locks at the backend submission handoff, and publishes
 /// read leases that carry the completion of the call, or hidden final states, before public outputs are exposed.
 pub struct StatefulCompiledFunctionDispatcher<
-    F,
     Static: Clone + Debug + Eq + Hash,
-    In: Parameterized<Type>,
-    Out: Parameterized<Type>,
+    Input: Parameterized<Type>,
+    Output: Parameterized<Type>,
+    F,
 > where
-    In::ParameterStructure: Eq + Hash,
-    In::Family: ParameterizedFamily<Constant>,
-    Out::Family: ParameterizedFamily<Constant>,
+    Input::ParameterStructure: Eq + Hash,
+    Input::Family: ParameterizedFamily<Constant>,
+    Output::Family: ParameterizedFamily<Constant>,
 {
     /// Backend-neutral dispatcher retaining heterogeneous runtime values and compiled specializations.
-    function: CoreCompiledFunctionDispatcher<Session, Static, In, Out, F>,
+    function: CoreCompiledFunctionDispatcher<Session, Static, Input, Output, F>,
 }
 
-impl<F, Static, In, Out> Clone for StatefulCompiledFunctionDispatcher<F, Static, In, Out>
+impl<Static, Input, Output, F> Clone for StatefulCompiledFunctionDispatcher<Static, Input, Output, F>
 where
     Static: Clone + Debug + Eq + Hash,
-    In: Parameterized<Type>,
-    In::ParameterStructure: Eq + Hash,
-    In::Family: ParameterizedFamily<Constant>,
-    Out: Parameterized<Type>,
-    Out::Family: ParameterizedFamily<Constant>,
-    CoreCompiledFunctionDispatcher<Session, Static, In, Out, F>: Clone,
+    Input: Parameterized<Type>,
+    Input::ParameterStructure: Eq + Hash,
+    Input::Family: ParameterizedFamily<Constant>,
+    Output: Parameterized<Type>,
+    Output::Family: ParameterizedFamily<Constant>,
+    CoreCompiledFunctionDispatcher<Session, Static, Input, Output, F>: Clone,
 {
     #[inline]
     fn clone(&self) -> Self {
@@ -299,21 +298,21 @@ where
     }
 }
 
-impl<F, Static, In, Out> StatefulCompiledFunctionDispatcher<F, Static, In, Out>
+impl<Static, Input, Output, F> StatefulCompiledFunctionDispatcher<Static, Input, Output, F>
 where
     Static: Clone + Debug + Eq + Hash,
-    In: Parameterized<Type>,
-    In::ParameterStructure: Eq + Hash,
-    In::Family:
+    Input: Parameterized<Type>,
+    Input::ParameterStructure: Eq + Hash,
+    Input::Family:
         ParameterizedFamily<Constant> + ParameterizedFamily<Value> + ParameterizedFamily<CompilationTracer<Session>>,
-    In::To<Value>:
-        Parameterized<Value, Family = In::Family, ParameterStructure = In::ParameterStructure, To<Type> = In>,
-    Out: Parameterized<Type>,
-    Out::Family:
+    Input::To<Value>:
+        Parameterized<Value, Family = Input::Family, ParameterStructure = Input::ParameterStructure, To<Type> = Input>,
+    Output: Parameterized<Type>,
+    Output::Family:
         ParameterizedFamily<Constant> + ParameterizedFamily<Value> + ParameterizedFamily<CompilationTracer<Session>>,
-    Out::To<Value>: Parameterized<Value, Family = Out::Family, ParameterStructure = Out::ParameterStructure>,
-    Out::To<CompilationTracer<Session>>:
-        Parameterized<CompilationTracer<Session>, To<Type> = Out, To<Constant> = Out::To<Constant>>,
+    Output::To<Value>: Parameterized<Value, Family = Output::Family, ParameterStructure = Output::ParameterStructure>,
+    Output::To<CompilationTracer<Session>>:
+        Parameterized<CompilationTracer<Session>, To<Type> = Output, To<Constant> = Output::To<Constant>>,
 {
     /// Executes one specialization statefully, compiling it on the first call and reusing it on warm calls.
     ///
@@ -325,10 +324,10 @@ where
     pub fn execute_statefully_and_wait(
         &self,
         static_parameters: Static,
-        inputs: In::To<Value>,
-    ) -> Result<Out::To<Value>, Error>
+        inputs: Input::To<Value>,
+    ) -> Result<Output::To<Value>, Error>
     where
-        F: Fn(Static, In::To<CompilationTracer<Session>>) -> Result<Out::To<CompilationTracer<Session>>, Error>,
+        F: Fn(Static, Input::To<CompilationTracer<Session>>) -> Result<Output::To<CompilationTracer<Session>>, Error>,
     {
         self.function.execute_statefully_and_wait(static_parameters, inputs)
     }
@@ -343,23 +342,23 @@ where
     pub fn execute_statefully(
         &self,
         static_parameters: Static,
-        inputs: In::To<Value>,
-    ) -> StatefulExecution<Out::To<Value>, Error>
+        inputs: Input::To<Value>,
+    ) -> StatefulExecution<Output::To<Value>, Error>
     where
-        F: Fn(Static, In::To<CompilationTracer<Session>>) -> Result<Out::To<CompilationTracer<Session>>, Error>,
+        F: Fn(Static, Input::To<CompilationTracer<Session>>) -> Result<Output::To<CompilationTracer<Session>>, Error>,
     {
         self.function.execute_statefully(static_parameters, inputs)
     }
 }
 
-impl<F, Static, In, Out> StatefulCompiledFunctionDispatcher<F, Static, In, Out>
+impl<Static, Input, Output, F> StatefulCompiledFunctionDispatcher<Static, Input, Output, F>
 where
     Static: Clone + Debug + Eq + Hash,
-    In: Parameterized<Type>,
-    In::ParameterStructure: Eq + Hash,
-    In::Family: ParameterizedFamily<Constant>,
-    Out: Parameterized<Type>,
-    Out::Family: ParameterizedFamily<Constant>,
+    Input: Parameterized<Type>,
+    Input::ParameterStructure: Eq + Hash,
+    Input::Family: ParameterizedFamily<Constant>,
+    Output: Parameterized<Type>,
+    Output::Family: ParameterizedFamily<Constant>,
 {
     /// Returns this handle with `reporter` installed as the hook that explains its specialization misses before
     /// tracing (refer to [`CompiledFunctionDispatcher::with_miss_reporter`]).
@@ -379,22 +378,23 @@ where
 ///
 /// `function` is fallible so that it can reject its inputs while it is traced, and an infallible function returns its
 /// outputs wrapped in [`Ok`].
-pub fn jit_statefully<F, Static, In, Out>(
+pub fn jit_statefully<Static, Input, Output, F>(
     function: F,
     session: &Session,
     options: CompilationOptions,
 ) -> StatefulCompiledFunctionDispatcher<
-    impl Fn(Static, In::To<CompilationTracer<Session>>) -> Result<Out::To<CompilationTracer<Session>>, Error>,
     Static,
-    In,
-    Out,
+    Input,
+    Output,
+    impl Fn(Static, Input::To<CompilationTracer<Session>>) -> Result<Output::To<CompilationTracer<Session>>, Error>,
 >
 where
-    F: Fn(Static, In::To<CompilationTracer<Session>>) -> Result<Out::To<CompilationTracer<Session>>, Error>,
     Static: Clone + Debug + Eq + Hash,
-    In: Parameterized<Type, Family: ParameterizedFamily<Constant> + ParameterizedFamily<CompilationTracer<Session>>>,
-    In::ParameterStructure: Eq + Hash,
-    Out: Parameterized<Type, Family: ParameterizedFamily<Constant> + ParameterizedFamily<CompilationTracer<Session>>>,
+    Input: Parameterized<Type, Family: ParameterizedFamily<Constant> + ParameterizedFamily<CompilationTracer<Session>>>,
+    Input::ParameterStructure: Eq + Hash,
+    Output:
+        Parameterized<Type, Family: ParameterizedFamily<Constant> + ParameterizedFamily<CompilationTracer<Session>>>,
+    F: Fn(Static, Input::To<CompilationTracer<Session>>) -> Result<Output::To<CompilationTracer<Session>>, Error>,
 {
     let output_shardings = options.output_shardings().map(<[Sharding]>::to_vec);
     let function = move |static_parameters, inputs| {
@@ -410,19 +410,19 @@ where
 /// boundary, including its declared sharding and memory. Read-only bounded dynamic references may refine finite
 /// replicated declarations. Each invocation uses the same snapshot, generation revalidation, asynchronous publication,
 /// and completion protocol as the retained dispatcher.
-pub struct StatefulCompiledFunction<In: Parameterized<Type>, Out: Parameterized<Type>>
+pub struct StatefulCompiledFunction<Input: Parameterized<Type>, Output: Parameterized<Type>>
 where
-    In::Family: ParameterizedFamily<Constant>,
-    Out::Family: ParameterizedFamily<Constant>,
+    Input::Family: ParameterizedFamily<Constant>,
+    Output::Family: ParameterizedFamily<Constant>,
 {
     /// Backend-neutral compiled function retaining the array IR runtime boundary.
-    function: CoreCompiledFunction<Session, In, Out>,
+    function: CoreCompiledFunction<Session, Input, Output>,
 }
 
-impl<In: Parameterized<Type>, Out: Parameterized<Type>> StatefulCompiledFunction<In, Out>
+impl<Input: Parameterized<Type>, Output: Parameterized<Type>> StatefulCompiledFunction<Input, Output>
 where
-    In::Family: ParameterizedFamily<Constant>,
-    Out::Family: ParameterizedFamily<Constant>,
+    Input::Family: ParameterizedFamily<Constant>,
+    Output::Family: ParameterizedFamily<Constant>,
 {
     /// Compiles one heterogeneous signature of `function` for stateful invocation. This is the general constructor,
     /// whose `function` is fallible and receives the symbolic capture constants, the capture tracers, and the
@@ -442,7 +442,7 @@ where
     pub fn compile<F>(
         function: F,
         captures: Vec<Value>,
-        input_types: In,
+        input_types: Input,
         session: &Session,
         options: CompilationOptions,
     ) -> Result<Self, Error>
@@ -450,17 +450,17 @@ where
         F: FnOnce(
             Vec<Constant>,
             Vec<CompilationTracer<Session>>,
-            In::To<CompilationTracer<Session>>,
-        ) -> Result<Out::To<CompilationTracer<Session>>, Error>,
-        In::Family: ParameterizedFamily<CompilationTracer<Session>>,
-        In::ParameterStructure: Hash,
-        Out::Family: ParameterizedFamily<CompilationTracer<Session>>,
-        Out::To<CompilationTracer<Session>>:
-            Parameterized<CompilationTracer<Session>, To<Type> = Out, To<Constant> = Out::To<Constant>>,
+            Input::To<CompilationTracer<Session>>,
+        ) -> Result<Output::To<CompilationTracer<Session>>, Error>,
+        Input::Family: ParameterizedFamily<CompilationTracer<Session>>,
+        Input::ParameterStructure: Hash,
+        Output::Family: ParameterizedFamily<CompilationTracer<Session>>,
+        Output::To<CompilationTracer<Session>>:
+            Parameterized<CompilationTracer<Session>, To<Type> = Output, To<Constant> = Output::To<Constant>>,
     {
         let input_types = with_input_shardings(input_types, options.input_shardings())?;
         let output_shardings = options.output_shardings().map(<[Sharding]>::to_vec);
-        let staged = CoreStagedFunction::<Session, In, Out>::stage(
+        let staged = CoreStagedFunction::<Session, Input, Output>::stage(
             |capture_constants, capture_tracers, inputs| {
                 place_outputs(function(capture_constants, capture_tracers, inputs)?, output_shardings.as_deref())
             },
@@ -473,18 +473,18 @@ where
     }
 }
 
-impl<In, Out> StatefulCompiledFunction<In, Out>
+impl<Input, Output> StatefulCompiledFunction<Input, Output>
 where
-    In: Parameterized<Type>,
-    Out: Parameterized<Type>,
-    In::Family: ParameterizedFamily<Constant> + ParameterizedFamily<Value>,
-    Out::Family: ParameterizedFamily<Constant> + ParameterizedFamily<Value>,
-    In::To<Value>: Parameterized<Value>,
-    Out::To<Value>: Parameterized<Value, Family = Out::Family, ParameterStructure = Out::ParameterStructure>,
+    Input: Parameterized<Type>,
+    Output: Parameterized<Type>,
+    Input::Family: ParameterizedFamily<Constant> + ParameterizedFamily<Value>,
+    Output::Family: ParameterizedFamily<Constant> + ParameterizedFamily<Value>,
+    Input::To<Value>: Parameterized<Value>,
+    Output::To<Value>: Parameterized<Value, Family = Output::Family, ParameterStructure = Output::ParameterStructure>,
 {
     /// Returns the executable handle, which retains only the runtime state of this function.
     #[inline]
-    pub fn executable(&self) -> &CoreExecutableFunction<Session, In, Out> {
+    pub fn executable(&self) -> &CoreExecutableFunction<Session, Input, Output> {
         self.function.executable()
     }
 
@@ -503,8 +503,8 @@ where
     pub fn execute_statefully_and_wait(
         &self,
         session: &Session,
-        inputs: In::To<Value>,
-    ) -> Result<Out::To<Value>, Error> {
+        inputs: Input::To<Value>,
+    ) -> Result<Output::To<Value>, Error> {
         self.function.executable().execute_statefully_and_wait(session, inputs)
     }
 
@@ -515,29 +515,29 @@ where
     pub fn execute_statefully(
         &self,
         session: &Session,
-        inputs: In::To<Value>,
-    ) -> StatefulExecution<Out::To<Value>, Error> {
+        inputs: Input::To<Value>,
+    ) -> StatefulExecution<Output::To<Value>, Error> {
         self.function.executable().execute_statefully(session, inputs)
     }
 }
 
 /// Compiles one heterogeneous signature of `function` for stateful invocation. Use
 /// [`StatefulCompiledFunction::compile`] when the function has explicit captures.
-pub fn compile_statefully<F, In, Out>(
+pub fn compile_statefully<Input, Output, F>(
     function: F,
-    input_types: In,
+    input_types: Input,
     session: &Session,
     options: CompilationOptions,
-) -> Result<StatefulCompiledFunction<In, Out>, Error>
+) -> Result<StatefulCompiledFunction<Input, Output>, Error>
 where
-    F: FnOnce(In::To<CompilationTracer<Session>>) -> Result<Out::To<CompilationTracer<Session>>, Error>,
-    In: Parameterized<Type>,
-    In::Family: ParameterizedFamily<Constant> + ParameterizedFamily<CompilationTracer<Session>>,
-    In::ParameterStructure: Hash,
-    Out: Parameterized<Type>,
-    Out::Family: ParameterizedFamily<Constant> + ParameterizedFamily<CompilationTracer<Session>>,
-    Out::To<CompilationTracer<Session>>:
-        Parameterized<CompilationTracer<Session>, To<Type> = Out, To<Constant> = Out::To<Constant>>,
+    Input: Parameterized<Type>,
+    Input::Family: ParameterizedFamily<Constant> + ParameterizedFamily<CompilationTracer<Session>>,
+    Input::ParameterStructure: Hash,
+    Output: Parameterized<Type>,
+    Output::Family: ParameterizedFamily<Constant> + ParameterizedFamily<CompilationTracer<Session>>,
+    Output::To<CompilationTracer<Session>>:
+        Parameterized<CompilationTracer<Session>, To<Type> = Output, To<Constant> = Output::To<Constant>>,
+    F: FnOnce(Input::To<CompilationTracer<Session>>) -> Result<Output::To<CompilationTracer<Session>>, Error>,
 {
     StatefulCompiledFunction::compile(move |_, _, inputs| function(inputs), Vec::new(), input_types, session, options)
 }
@@ -552,29 +552,29 @@ where
 /// [`CompiledFunction`] when an executable is needed. Executable cache identity is derived from the complete lowered
 /// computation and the backend state that affects compilation, so equivalent lowerings can share an executable even
 /// when they were produced at different Rust call sites.
-pub struct StagedFunction<In: Parameterized<ArrayType>, Out: Parameterized<ArrayType>>
+pub struct StagedFunction<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>>
 where
-    In::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-    Out::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Input::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Output::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
 {
     /// Backend-neutral staged function carrying the source program, captures, structures, and retained options.
-    function: CoreStagedFunction<Session, ProgramParameters<In>, ProgramParameters<Out>>,
+    function: CoreStagedFunction<Session, ProgramParameters<Input>, ProgramParameters<Output>>,
 }
 
-impl<In: Parameterized<ArrayType>, Out: Parameterized<ArrayType>> Clone for StagedFunction<In, Out>
+impl<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>> Clone for StagedFunction<Input, Output>
 where
-    In::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-    Out::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Input::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Output::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
 {
     fn clone(&self) -> Self {
         Self { function: self.function.clone() }
     }
 }
 
-impl<In: Parameterized<ArrayType>, Out: Parameterized<ArrayType>> StagedFunction<In, Out>
+impl<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>> StagedFunction<Input, Output>
 where
-    In::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-    Out::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Input::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Output::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
 {
     /// Traces `function` into a staged program, without compiling a PJRT executable. This is the general constructor,
     /// whose `function` is fallible and receives the symbolic capture constants, the capture tracers, and the
@@ -596,24 +596,24 @@ where
     pub fn stage<F>(
         function: F,
         captures: Vec<Array>,
-        input_types: In,
+        input_types: Input,
         options: CompilationOptions,
     ) -> Result<Self, Error>
     where
         F: FnOnce(
             Vec<Constant>,
             Vec<ArrayCompilationTracer>,
-            In::To<ArrayCompilationTracer>,
-        ) -> Result<Out::To<ArrayCompilationTracer>, Error>,
-        In::Family: ParameterizedFamily<ArrayCompilationTracer> + ParameterizedFamily<CompilationTracer<Session>>,
-        In::ParameterStructure: Hash,
-        Out::Family: ParameterizedFamily<ArrayCompilationTracer> + ParameterizedFamily<CompilationTracer<Session>>,
-        Out::To<ArrayCompilationTracer>:
-            Parameterized<ArrayCompilationTracer, To<ArrayType> = Out, To<Constant> = Out::To<Constant>>,
-        ProgramParameterValues<Out, CompilationTracer<Session>>: Parameterized<
+            Input::To<ArrayCompilationTracer>,
+        ) -> Result<Output::To<ArrayCompilationTracer>, Error>,
+        Input::Family: ParameterizedFamily<ArrayCompilationTracer> + ParameterizedFamily<CompilationTracer<Session>>,
+        Input::ParameterStructure: Hash,
+        Output::Family: ParameterizedFamily<ArrayCompilationTracer> + ParameterizedFamily<CompilationTracer<Session>>,
+        Output::To<ArrayCompilationTracer>:
+            Parameterized<ArrayCompilationTracer, To<ArrayType> = Output, To<Constant> = Output::To<Constant>>,
+        ProgramParameterValues<Output, CompilationTracer<Session>>: Parameterized<
                 CompilationTracer<Session>,
-                To<Type> = ProgramParameters<Out>,
-                To<Constant> = ProgramConstants<Out>,
+                To<Type> = ProgramParameters<Output>,
+                To<Constant> = ProgramConstants<Output>,
             >,
     {
         // A capture over a logical mesh of another topology than the mesh of the function is staged with the type with
@@ -622,24 +622,27 @@ where
         let captures = captures.into_iter().map(Value::Array).collect::<Vec<_>>();
         let input_structure = input_types.parameter_structure();
         let input_types =
-            ProgramParameters::<In>::from_parameters(input_structure, input_types.into_parameters().map(Type::from))
+            ProgramParameters::<Input>::from_parameters(input_structure, input_types.into_parameters().map(Type::from))
                 .map_err(ProgramError::from)?;
         let output_shardings = options.output_shardings().map(<[Sharding]>::to_vec);
         let function = move |capture_references,
                              capture_tracers: Vec<CompilationTracer<Session>>,
-                             inputs: ProgramParameterValues<In, CompilationTracer<Session>>| {
+                             inputs: ProgramParameterValues<Input, CompilationTracer<Session>>| {
             let capture_tracers = capture_tracers
                 .into_iter()
                 .map(ValueProjection::<ArrayType>::into_projected)
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(ProgramError::from)?;
-            let inputs = project_values::<In, CompilationTracer<Session>>(inputs)?;
-            let outputs =
-                lift_values::<Out, CompilationTracer<Session>>(function(capture_references, capture_tracers, inputs)?)?;
+            let inputs = project_values::<Input, CompilationTracer<Session>>(inputs)?;
+            let outputs = lift_values::<Output, CompilationTracer<Session>>(function(
+                capture_references,
+                capture_tracers,
+                inputs,
+            )?)?;
             place_outputs(outputs, output_shardings.as_deref())
         };
         let input_types = with_input_shardings(input_types, options.input_shardings())?;
-        let function = CoreStagedFunction::<Session, ProgramParameters<In>, ProgramParameters<Out>>::stage(
+        let function = CoreStagedFunction::<Session, ProgramParameters<Input>, ProgramParameters<Output>>::stage(
             function,
             captures,
             input_types,
@@ -667,14 +670,14 @@ where
     /// Returns the parameter structure of the inputs of this function, whose paths the export of staged functions
     /// records (refer to [`export`](crate::export)).
     #[inline]
-    pub(crate) fn input_structure(&self) -> &In::ParameterStructure {
+    pub(crate) fn input_structure(&self) -> &Input::ParameterStructure {
         self.function.input_structure()
     }
 
     /// Returns the parameter structure of the outputs of this function, whose paths the export of staged functions
     /// records (refer to [`export`](crate::export)).
     #[inline]
-    pub(crate) fn output_structure(&self) -> &Out::ParameterStructure {
+    pub(crate) fn output_structure(&self) -> &Output::ParameterStructure {
         self.function.output_structure()
     }
 
@@ -714,15 +717,15 @@ where
     /// Returns [`ProgramError::InvalidInputCount`] when `inputs` has no leaves, and an error when importing a capture,
     /// binding the call, or reassembling the structured outputs fails.
     #[inline]
-    pub fn call<L, C, Path>(&self, inputs: In::To<L>) -> Result<Out::To<L>, ProgramError>
+    pub fn call<L, C, Path>(&self, inputs: Input::To<L>) -> Result<Output::To<L>, ProgramError>
     where
         L: CoreValue<Type = ArrayType, Domain = ProjectedContext<C, ArrayType>>,
         C: Context<Type = Type, Constant = Constant, Operation = Operation>
             + ContextProjection<ArrayType>
             + ImportingContext<Session, Path>,
         C::Value: ValueProjection<ArrayType, Projected = L> + Reshard + ConstrainSharding,
-        In::Family: ParameterizedFamily<C::Value> + ParameterizedFamily<L>,
-        Out::Family: ParameterizedFamily<C::Value> + ParameterizedFamily<L>,
+        Input::Family: ParameterizedFamily<C::Value> + ParameterizedFamily<L>,
+        Output::Family: ParameterizedFamily<C::Value> + ParameterizedFamily<L>,
     {
         let context = inputs
             .parameters()
@@ -741,28 +744,29 @@ where
     pub fn call_in_context<C, Path>(
         &self,
         context: &C,
-        inputs: In::To<<C::Value as ValueProjection<ArrayType>>::Projected>,
-    ) -> Result<Out::To<<C::Value as ValueProjection<ArrayType>>::Projected>, ProgramError>
+        inputs: Input::To<<C::Value as ValueProjection<ArrayType>>::Projected>,
+    ) -> Result<Output::To<<C::Value as ValueProjection<ArrayType>>::Projected>, ProgramError>
     where
         C: Context<Type = Type, Constant = Constant, Operation = Operation> + ImportingContext<Session, Path>,
         C::Value: ValueProjection<ArrayType, Projected: Parameter> + Reshard + ConstrainSharding,
-        In::Family:
+        Input::Family:
             ParameterizedFamily<C::Value> + ParameterizedFamily<<C::Value as ValueProjection<ArrayType>>::Projected>,
-        Out::Family:
+        Output::Family:
             ParameterizedFamily<C::Value> + ParameterizedFamily<<C::Value as ValueProjection<ArrayType>>::Projected>,
     {
-        call_staged_in_context::<In, Out, C, Path>(&self.function, context, inputs)
+        call_staged_in_context::<Input, Output, C, Path>(&self.function, context, inputs)
     }
 }
 
-impl<In: Parameterized<ArrayType>, Out: Parameterized<ArrayType>>
-    From<CoreStagedFunction<Session, ProgramParameters<In>, ProgramParameters<Out>>> for StagedFunction<In, Out>
+impl<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>>
+    From<CoreStagedFunction<Session, ProgramParameters<Input>, ProgramParameters<Output>>>
+    for StagedFunction<Input, Output>
 where
-    In::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-    Out::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Input::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Output::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
 {
     #[inline]
-    fn from(function: CoreStagedFunction<Session, ProgramParameters<In>, ProgramParameters<Out>>) -> Self {
+    fn from(function: CoreStagedFunction<Session, ProgramParameters<Input>, ProgramParameters<Output>>) -> Self {
         Self { function }
     }
 }
@@ -773,20 +777,20 @@ where
 /// transforms use. It can only execute and inspect its runtime signature, so it cannot be called inside traces or
 /// transforms, which require [`CompiledFunction::call`] and the source program that it carries. Its thread safety is
 /// derived from its backend state, and no unsafe blanket implementation is used.
-pub struct ExecutableFunction<In: Parameterized<ArrayType>, Out: Parameterized<ArrayType>>
+pub struct ExecutableFunction<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>>
 where
-    In::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-    Out::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Input::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Output::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
 {
     /// Backend-neutral executable function retaining the compiled program, the captured runtime values, and the
     /// runtime signature.
-    function: CoreExecutableFunction<Session, ProgramParameters<In>, ProgramParameters<Out>>,
+    function: CoreExecutableFunction<Session, ProgramParameters<Input>, ProgramParameters<Output>>,
 }
 
-impl<In: Parameterized<ArrayType>, Out: Parameterized<ArrayType>> Clone for ExecutableFunction<In, Out>
+impl<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>> Clone for ExecutableFunction<Input, Output>
 where
-    In::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-    Out::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Input::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Output::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
 {
     #[inline]
     fn clone(&self) -> Self {
@@ -794,10 +798,10 @@ where
     }
 }
 
-impl<In: Parameterized<ArrayType>, Out: Parameterized<ArrayType>> ExecutableFunction<In, Out>
+impl<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>> ExecutableFunction<Input, Output>
 where
-    In::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-    Out::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Input::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Output::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
 {
     /// Returns the flat output [`ArrayType`]s in executor order.
     #[inline]
@@ -836,26 +840,27 @@ where
     /// Returns an error if the executable belongs to another client, input validation or output reconstruction fails,
     /// or execution reports a failure. Deferred device failures can also surface when an output is awaited.
     #[inline]
-    pub fn execute(&self, session: &Session, inputs: In::To<Array>) -> Result<Out::To<Array>, Error>
+    pub fn execute(&self, session: &Session, inputs: Input::To<Array>) -> Result<Output::To<Array>, Error>
     where
-        In: Parameterized<
+        Input: Parameterized<
                 ArrayType,
                 Family: ParameterizedFamily<Type>
                             + ParameterizedFamily<Constant>
                             + ParameterizedFamily<Array>
                             + ParameterizedFamily<Value>,
             >,
-        Out: Parameterized<
+        Output: Parameterized<
                 ArrayType,
                 Family: ParameterizedFamily<Type>
                             + ParameterizedFamily<Constant>
                             + ParameterizedFamily<Array>
                             + ParameterizedFamily<Value>,
             >,
-        Out::To<Array>: Parameterized<Array, Family = Out::Family, ParameterStructure = Out::ParameterStructure>,
+        Output::To<Array>:
+            Parameterized<Array, Family = Output::Family, ParameterStructure = Output::ParameterStructure>,
     {
-        let inputs = lift_values::<In, Value>(inputs)?;
-        Ok(project_values::<Out, Value>(self.function.execute(session, inputs)?)?)
+        let inputs = lift_values::<Input, Value>(inputs)?;
+        Ok(project_values::<Output, Value>(self.function.execute(session, inputs)?)?)
     }
 
     /// Submits this function through `session` and returns its structured outputs together with the completion of the
@@ -870,28 +875,33 @@ where
     ///
     /// Returns an error if the executable requires stateful invocation, belongs to another client, or fails input
     /// validation, submission, or output reconstruction.
-    pub fn execute_async(&self, session: &Session, inputs: In::To<Array>) -> Result<Execution<Out::To<Array>>, Error>
+    pub fn execute_async(
+        &self,
+        session: &Session,
+        inputs: Input::To<Array>,
+    ) -> Result<Execution<Output::To<Array>>, Error>
     where
-        In: Parameterized<
+        Input: Parameterized<
                 ArrayType,
                 Family: ParameterizedFamily<Type>
                             + ParameterizedFamily<Constant>
                             + ParameterizedFamily<Array>
                             + ParameterizedFamily<Value>,
             >,
-        Out: Parameterized<
+        Output: Parameterized<
                 ArrayType,
                 Family: ParameterizedFamily<Type>
                             + ParameterizedFamily<Constant>
                             + ParameterizedFamily<Array>
                             + ParameterizedFamily<Value>,
             >,
-        Out::To<Array>: Parameterized<Array, Family = Out::Family, ParameterStructure = Out::ParameterStructure>,
+        Output::To<Array>:
+            Parameterized<Array, Family = Output::Family, ParameterStructure = Output::ParameterStructure>,
     {
         if self.function.compiled_program().requires_stateful_call() {
             return Err(ExecutionError::StatefulInvocationRequired.into());
         }
-        let flat_inputs = lift_values::<In, Value>(inputs)?.into_parameters().collect::<Vec<_>>();
+        let flat_inputs = lift_values::<Input, Value>(inputs)?.into_parameters().collect::<Vec<_>>();
         self.function.validate_input_count(flat_inputs.len())?;
         for (expected, actual) in self.function.input_types().iter().zip(flat_inputs.iter().map(Typed::r#type)) {
             validate_input_type(
@@ -910,54 +920,55 @@ where
         let execution = session.execute_compiled_async(self.function.compiled_program(), inputs)?;
         let (flat_outputs, fence) = execution.into_parts();
         validate_runtime_outputs(self.function.compiled_program().output_types(), flat_outputs.as_slice())?;
-        let outputs = ProgramParameterValues::<Out, Value>::from_parameters(
+        let outputs = ProgramParameterValues::<Output, Value>::from_parameters(
             self.function.output_structure().clone(),
             flat_outputs.into_iter().map(Value::Array),
         )
         .map_err(ProgramError::from)?;
-        Ok(Execution::new(project_values::<Out, Value>(outputs)?, fence))
+        Ok(Execution::new(project_values::<Output, Value>(outputs)?, fence))
     }
 }
 
-impl<In: Parameterized<ArrayType>, Out: Parameterized<ArrayType>>
-    From<CoreExecutableFunction<Session, ProgramParameters<In>, ProgramParameters<Out>>> for ExecutableFunction<In, Out>
+impl<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>>
+    From<CoreExecutableFunction<Session, ProgramParameters<Input>, ProgramParameters<Output>>>
+    for ExecutableFunction<Input, Output>
 where
-    In::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-    Out::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Input::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Output::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
 {
     #[inline]
-    fn from(function: CoreExecutableFunction<Session, ProgramParameters<In>, ProgramParameters<Out>>) -> Self {
+    fn from(function: CoreExecutableFunction<Session, ProgramParameters<Input>, ProgramParameters<Output>>) -> Self {
         Self { function }
     }
 }
 
 impl Session {
     /// Lowers and compiles a staged XLA function using the options that it retained when it was staged.
-    pub fn compile_staged_function<In, Out>(
+    pub fn compile_staged_function<Input, Output>(
         &self,
-        staged: StagedFunction<In, Out>,
-    ) -> Result<CompiledFunction<In, Out>, Error>
+        staged: StagedFunction<Input, Output>,
+    ) -> Result<CompiledFunction<Input, Output>, Error>
     where
-        In: Parameterized<ArrayType>,
-        In::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-        Out: Parameterized<ArrayType>,
-        Out::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+        Input: Parameterized<ArrayType>,
+        Input::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+        Output: Parameterized<ArrayType>,
+        Output::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
     {
         let function = staged.function.lower(self)?.compile(self)?;
         Ok(CompiledFunction { function, derived: Arc::new(DerivedFunctionSlots::new()) })
     }
 
     /// Replaces an executable program while preserving and validating its ownership and complete invocation contract.
-    pub(crate) fn replace_executable_program<In, Out>(
+    pub(crate) fn replace_executable_program<Input, Output>(
         &self,
-        executable: &ExecutableFunction<In, Out>,
+        executable: &ExecutableFunction<Input, Output>,
         program: Arc<CompiledProgram>,
-    ) -> Result<ExecutableFunction<In, Out>, Error>
+    ) -> Result<ExecutableFunction<Input, Output>, Error>
     where
-        In: Parameterized<ArrayType>,
-        In::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-        Out: Parameterized<ArrayType>,
-        Out::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+        Input: Parameterized<ArrayType>,
+        Input::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+        Output: Parameterized<ArrayType>,
+        Output::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
     {
         let current = executable.function.compiled_program();
         self.validate_program_owner(current)?;
@@ -982,16 +993,16 @@ impl Session {
     /// The returned handle retains only runtime state. It samples a bounded number of baseline executions, recompiles
     /// the already lowered StableHLO through this session's ordinary compilation cache with the aggregated XLA profile,
     /// and then atomically directs subsequent calls to the compatible optimized executable.
-    pub fn adaptive_profile_guided_recompilation<In, Out>(
+    pub fn adaptive_profile_guided_recompilation<Input, Output>(
         &self,
-        function: &CompiledFunction<In, Out>,
+        function: &CompiledFunction<Input, Output>,
         options: AdaptiveProfileGuidedOptions,
-    ) -> Result<AdaptiveProfileGuidedFunction<In, Out>, Error>
+    ) -> Result<AdaptiveProfileGuidedFunction<Input, Output>, Error>
     where
-        In: Parameterized<ArrayType>,
-        In::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-        Out: Parameterized<ArrayType>,
-        Out::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+        Input: Parameterized<ArrayType>,
+        Input::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+        Output: Parameterized<ArrayType>,
+        Output::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
     {
         AdaptiveProfileGuidedFunction::new(
             self.clone(),
@@ -1017,34 +1028,34 @@ impl Session {
 /// transforms and compilations. [`Self::batch`], [`Self::gradient`], and [`Self::jvp`] compile transformed functions
 /// around such a call, and [`Self::source_program`] exposes the source for program transforms and diagnostics (e.g.,
 /// printed IR, instruction counts, and graph rendering).
-pub struct CompiledFunction<In: Parameterized<ArrayType>, Out: Parameterized<ArrayType>>
+pub struct CompiledFunction<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>>
 where
-    In::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-    Out::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Input::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Output::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
 {
     /// Backend-neutral compiled function backed by an XLA executable. Retains the staged source function,
     /// captured runtime buffers, output structure, and compilation options through its lowered metadata.
-    function: CoreCompiledFunction<Session, ProgramParameters<In>, ProgramParameters<Out>>,
+    function: CoreCompiledFunction<Session, ProgramParameters<Input>, ProgramParameters<Output>>,
 
     /// Derived transformed functions retained by [`Self::gradient`] and [`Self::jvp`]. Shared across clones so a
     /// wrapper's clones reuse one retained derivative per transform.
-    derived: Arc<DerivedFunctions<In, Out>>,
+    derived: Arc<DerivedFunctions<Input, Output>>,
 }
 
-impl<In: Parameterized<ArrayType>, Out: Parameterized<ArrayType>> Clone for CompiledFunction<In, Out>
+impl<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>> Clone for CompiledFunction<Input, Output>
 where
-    In::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-    Out::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Input::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Output::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
 {
     fn clone(&self) -> Self {
         Self { function: self.function.clone(), derived: Arc::clone(&self.derived) }
     }
 }
 
-impl<In: Parameterized<ArrayType>, Out: Parameterized<ArrayType>> CompiledFunction<In, Out>
+impl<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>> CompiledFunction<Input, Output>
 where
-    In::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-    Out::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Input::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Output::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
 {
     /// Stages `function` through [`StagedFunction::stage`] and compiles the result against `session`. This is the
     /// general constructor, whose `function` is fallible and receives the symbolic capture constants, the capture
@@ -1052,7 +1063,7 @@ where
     /// captures.
     ///
     /// Captures are compiled as hidden executable inputs and are supplied from the returned function at execution
-    /// time, so callers of the compiled function still pass only `In` inputs.
+    /// time, so callers of the compiled function still pass only `Input` inputs.
     ///
     /// # Parameters
     ///
@@ -1066,7 +1077,7 @@ where
     pub fn compile<F>(
         function: F,
         captures: Vec<Array>,
-        input_types: In,
+        input_types: Input,
         session: &Session,
         options: CompilationOptions,
     ) -> Result<Self, Error>
@@ -1074,17 +1085,17 @@ where
         F: FnOnce(
             Vec<Constant>,
             Vec<ArrayCompilationTracer>,
-            In::To<ArrayCompilationTracer>,
-        ) -> Result<Out::To<ArrayCompilationTracer>, Error>,
-        In::Family: ParameterizedFamily<ArrayCompilationTracer> + ParameterizedFamily<CompilationTracer<Session>>,
-        In::ParameterStructure: Hash,
-        Out::Family: ParameterizedFamily<ArrayCompilationTracer> + ParameterizedFamily<CompilationTracer<Session>>,
-        Out::To<ArrayCompilationTracer>:
-            Parameterized<ArrayCompilationTracer, To<ArrayType> = Out, To<Constant> = Out::To<Constant>>,
-        ProgramParameterValues<Out, CompilationTracer<Session>>: Parameterized<
+            Input::To<ArrayCompilationTracer>,
+        ) -> Result<Output::To<ArrayCompilationTracer>, Error>,
+        Input::Family: ParameterizedFamily<ArrayCompilationTracer> + ParameterizedFamily<CompilationTracer<Session>>,
+        Input::ParameterStructure: Hash,
+        Output::Family: ParameterizedFamily<ArrayCompilationTracer> + ParameterizedFamily<CompilationTracer<Session>>,
+        Output::To<ArrayCompilationTracer>:
+            Parameterized<ArrayCompilationTracer, To<ArrayType> = Output, To<Constant> = Output::To<Constant>>,
+        ProgramParameterValues<Output, CompilationTracer<Session>>: Parameterized<
                 CompilationTracer<Session>,
-                To<Type> = ProgramParameters<Out>,
-                To<Constant> = ProgramConstants<Out>,
+                To<Type> = ProgramParameters<Output>,
+                To<Constant> = ProgramConstants<Output>,
             >,
     {
         session.compile_staged_function(StagedFunction::stage(function, captures, input_types, options)?)
@@ -1098,13 +1109,13 @@ where
 
     /// Returns a handle that retains only runtime state and omits staged and lowered transform metadata.
     #[inline]
-    pub fn executable(&self) -> ExecutableFunction<In, Out> {
+    pub fn executable(&self) -> ExecutableFunction<Input, Output> {
         ExecutableFunction { function: self.function.executable().clone() }
     }
 
     /// Returns the staged function this executable was compiled from.
     #[inline]
-    pub fn staged(&self) -> StagedFunction<In, Out> {
+    pub fn staged(&self) -> StagedFunction<Input, Output> {
         self.function.staged().clone().into()
     }
 
@@ -1152,15 +1163,15 @@ where
     ///
     /// Refer to the documentation of [`StagedFunction::call`] for more information.
     #[inline]
-    pub fn call<L, C, Path>(&self, inputs: In::To<L>) -> Result<Out::To<L>, ProgramError>
+    pub fn call<L, C, Path>(&self, inputs: Input::To<L>) -> Result<Output::To<L>, ProgramError>
     where
         L: CoreValue<Type = ArrayType, Domain = ProjectedContext<C, ArrayType>>,
         C: Context<Type = Type, Constant = Constant, Operation = Operation>
             + ContextProjection<ArrayType>
             + ImportingContext<Session, Path>,
         C::Value: ValueProjection<ArrayType, Projected = L> + Reshard + ConstrainSharding,
-        In::Family: ParameterizedFamily<C::Value> + ParameterizedFamily<L>,
-        Out::Family: ParameterizedFamily<C::Value> + ParameterizedFamily<L>,
+        Input::Family: ParameterizedFamily<C::Value> + ParameterizedFamily<L>,
+        Output::Family: ParameterizedFamily<C::Value> + ParameterizedFamily<L>,
     {
         let context = inputs
             .parameters()
@@ -1176,23 +1187,23 @@ where
     pub fn call_in_context<C, Path>(
         &self,
         context: &C,
-        inputs: In::To<<C::Value as ValueProjection<ArrayType>>::Projected>,
-    ) -> Result<Out::To<<C::Value as ValueProjection<ArrayType>>::Projected>, ProgramError>
+        inputs: Input::To<<C::Value as ValueProjection<ArrayType>>::Projected>,
+    ) -> Result<Output::To<<C::Value as ValueProjection<ArrayType>>::Projected>, ProgramError>
     where
         C: Context<Type = Type, Constant = Constant, Operation = Operation> + ImportingContext<Session, Path>,
         C::Value: ValueProjection<ArrayType, Projected: Parameter> + Reshard + ConstrainSharding,
-        In::Family:
+        Input::Family:
             ParameterizedFamily<C::Value> + ParameterizedFamily<<C::Value as ValueProjection<ArrayType>>::Projected>,
-        Out::Family:
+        Output::Family:
             ParameterizedFamily<C::Value> + ParameterizedFamily<<C::Value as ValueProjection<ArrayType>>::Projected>,
     {
-        let inputs = lift_values::<In, C::Value>(inputs)?;
-        project_values::<Out, C::Value>(self.function.call_in_context(context, inputs)?)
+        let inputs = lift_values::<Input, C::Value>(inputs)?;
+        project_values::<Output, C::Value>(self.function.call_in_context(context, inputs)?)
     }
 
     /// Consumes this transformable handle and returns its executable, which retains only runtime state.
     #[inline]
-    pub fn into_executable(self) -> ExecutableFunction<In, Out> {
+    pub fn into_executable(self) -> ExecutableFunction<Input, Output> {
         ExecutableFunction { function: self.function.into_executable() }
     }
 
@@ -1237,14 +1248,14 @@ where
 
     /// Returns the input types of this function in its input structure, from which functions derived from this one
     /// (e.g., its gradient) are traced.
-    fn input_signature(&self) -> Result<In, Error> {
+    fn input_signature(&self) -> Result<Input, Error> {
         let staged = self.function.staged();
         let input_types = staged
             .input_types()
             .iter()
             .map(|r#type| <&ArrayType>::try_from(r#type).cloned().map_err(ProgramError::from))
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(In::from_parameters(staged.input_structure().clone(), input_types).map_err(ProgramError::from)?)
+        Ok(Input::from_parameters(staged.input_structure().clone(), input_types).map_err(ProgramError::from)?)
     }
 }
 
@@ -1252,18 +1263,18 @@ where
 // traced again. The derived trace calls the retained staged function through `call_flat_in_context`, which binds a
 // `call` boundary that carries the sharding overrides of the function (refer to `Session::call_operation`) and that
 // reverse mode differentiation rewrites through its ordinary JVP and transpose rules.
-impl<In: Parameterized<ArrayType, To<ArrayType> = In>> CompiledFunction<In, ArrayType>
+impl<Input: Parameterized<ArrayType, To<ArrayType> = Input>> CompiledFunction<Input, ArrayType>
 where
-    In::Family: ParameterizedFamily<ArrayType, To = In>
+    Input::Family: ParameterizedFamily<ArrayType, To = Input>
         + ParameterizedFamily<Type>
         + ParameterizedFamily<Constant>
         + ParameterizedFamily<CompilationTracer<Session>>,
-    In::ParameterStructure: Debug + Hash + PartialEq,
+    Input::ParameterStructure: Debug + Hash + PartialEq,
 {
     /// Returns a new compiled function that computes the reverse mode gradient of `self` with respect to its inputs.
     /// Mirrors `jax.grad(jax.jit(f))`.
     ///
-    /// `self` must produce a single rank-0 output. The `Out = ArrayType` bound of this function requires a single
+    /// `self` must produce a single rank-0 output. The `Output = ArrayType` bound of this function requires a single
     /// output, and seeding the pullback rejects outputs of any other rank. The returned compiled function has the input
     /// structure of `self`, and each of its output leaves holds the partial derivative with respect to the
     /// corresponding input leaf.
@@ -1283,20 +1294,20 @@ where
     /// last one wins, while the shared [`CompilationCache`](ryft_core::compilation::CompilationCache) still
     /// deduplicates their backend compilation.
     #[track_caller]
-    pub fn gradient(&self, session: &Session) -> Result<CompiledFunction<In, In>, Error>
+    pub fn gradient(&self, session: &Session) -> Result<CompiledFunction<Input, Input>, Error>
     where
-        In::Family: ParameterizedFamily<ArrayCompilationTracer, To = In::To<ArrayCompilationTracer>>,
-        In::To<ArrayCompilationTracer>: Parameterized<
+        Input::Family: ParameterizedFamily<ArrayCompilationTracer, To = Input::To<ArrayCompilationTracer>>,
+        Input::To<ArrayCompilationTracer>: Parameterized<
                 ArrayCompilationTracer,
-                Family = In::Family,
-                ParameterStructure = In::ParameterStructure,
-                To<ArrayType> = In,
-                To<Constant> = In::To<Constant>,
+                Family = Input::Family,
+                ParameterStructure = Input::ParameterStructure,
+                To<ArrayType> = Input,
+                To<Constant> = Input::To<Constant>,
             >,
-        ProgramParameterValues<In, CompilationTracer<Session>>: Parameterized<
+        ProgramParameterValues<Input, CompilationTracer<Session>>: Parameterized<
                 CompilationTracer<Session>,
-                To<Type> = ProgramParameters<In>,
-                To<Constant> = ProgramConstants<In>,
+                To<Type> = ProgramParameters<Input>,
+                To<Constant> = ProgramConstants<Input>,
             >,
     {
         {
@@ -1346,7 +1357,7 @@ where
                     .into_iter()
                     .map(|value| ValueProjection::<ArrayType>::into_projected(value).map_err(ProgramError::from))
                     .collect::<Result<Vec<_>, _>>()?;
-                In::To::<ArrayCompilationTracer>::from_parameters(input_structure, gradients)
+                Input::To::<ArrayCompilationTracer>::from_parameters(input_structure, gradients)
                     .map_err(ProgramError::from)
                     .map_err(Into::into)
             },
@@ -1365,14 +1376,15 @@ where
 // retained staged function through `call_flat_in_context`, which binds a `call` boundary that carries the sharding
 // overrides of the function (refer to `Session::call_operation`) and that forward mode differentiation rewrites through
 // its ordinary JVP rule.
-impl<In: Clone + Parameterized<ArrayType, To<ArrayType> = In>, Out: Parameterized<ArrayType>> CompiledFunction<In, Out>
+impl<Input: Clone + Parameterized<ArrayType, To<ArrayType> = Input>, Output: Parameterized<ArrayType>>
+    CompiledFunction<Input, Output>
 where
-    In::Family: ParameterizedFamily<ArrayType, To = In>
+    Input::Family: ParameterizedFamily<ArrayType, To = Input>
         + ParameterizedFamily<Type>
         + ParameterizedFamily<Constant>
         + ParameterizedFamily<CompilationTracer<Session>>,
-    In::ParameterStructure: Debug + Hash + PartialEq,
-    Out::Family: ParameterizedFamily<ArrayType>
+    Input::ParameterStructure: Debug + Hash + PartialEq,
+    Output::Family: ParameterizedFamily<ArrayType>
         + ParameterizedFamily<Type>
         + ParameterizedFamily<Constant>
         + ParameterizedFamily<CompilationTracer<Session>>,
@@ -1395,23 +1407,26 @@ where
     /// are interchangeable, the inserts are idempotent and the last one wins, while the shared
     /// [`CompilationCache`](ryft_core::compilation::CompilationCache) still deduplicates their backend compilation.
     #[track_caller]
-    pub fn jvp(&self, session: &Session) -> Result<CompiledFunction<(In, In), (Out, Out)>, Error>
+    pub fn jvp(&self, session: &Session) -> Result<CompiledFunction<(Input, Input), (Output, Output)>, Error>
     where
-        In::Family: ParameterizedFamily<ArrayCompilationTracer, To = In::To<ArrayCompilationTracer>>,
-        In::To<ArrayCompilationTracer>:
-            Parameterized<ArrayCompilationTracer, Family = In::Family, ParameterStructure = In::ParameterStructure>,
-        Out::Family: ParameterizedFamily<ArrayCompilationTracer, To = Out::To<ArrayCompilationTracer>>,
-        Out::To<ArrayCompilationTracer>: Parameterized<
+        Input::Family: ParameterizedFamily<ArrayCompilationTracer, To = Input::To<ArrayCompilationTracer>>,
+        Input::To<ArrayCompilationTracer>: Parameterized<
                 ArrayCompilationTracer,
-                Family = Out::Family,
-                ParameterStructure = Out::ParameterStructure,
-                To<ArrayType> = Out,
-                To<Constant> = Out::To<Constant>,
+                Family = Input::Family,
+                ParameterStructure = Input::ParameterStructure,
             >,
-        ProgramParameterValues<Out, CompilationTracer<Session>>: Parameterized<
+        Output::Family: ParameterizedFamily<ArrayCompilationTracer, To = Output::To<ArrayCompilationTracer>>,
+        Output::To<ArrayCompilationTracer>: Parameterized<
+                ArrayCompilationTracer,
+                Family = Output::Family,
+                ParameterStructure = Output::ParameterStructure,
+                To<ArrayType> = Output,
+                To<Constant> = Output::To<Constant>,
+            >,
+        ProgramParameterValues<Output, CompilationTracer<Session>>: Parameterized<
                 CompilationTracer<Session>,
-                To<Type> = ProgramParameters<Out>,
-                To<Constant> = ProgramConstants<Out>,
+                To<Type> = ProgramParameters<Output>,
+                To<Constant> = ProgramConstants<Output>,
             >,
     {
         {
@@ -1461,10 +1476,10 @@ where
                     .into_iter()
                     .map(|value| ValueProjection::<ArrayType>::into_projected(value).map_err(ProgramError::from))
                     .collect::<Result<Vec<_>, _>>()?;
-                let primal_tree = Out::To::<_>::from_parameters(output_structure.clone(), primal_outputs)
+                let primal_tree = Output::To::<_>::from_parameters(output_structure.clone(), primal_outputs)
                     .map_err(ProgramError::from)?;
                 let tangent_tree =
-                    Out::To::<_>::from_parameters(output_structure, tangent_outputs).map_err(ProgramError::from)?;
+                    Output::To::<_>::from_parameters(output_structure, tangent_outputs).map_err(ProgramError::from)?;
                 Ok((primal_tree, tangent_tree))
             },
             Vec::new(),
@@ -1485,29 +1500,30 @@ where
 // the retained staged function through `call_in_context` under `batch`, which rewrites the resulting `call`
 // boundary, which carries the sharding overrides of the function (refer to `Session::call_operation`), through its
 // ordinary batching rule.
-impl<In: Parameterized<ArrayType, To<ArrayType> = In>, Out: Parameterized<ArrayType>> CompiledFunction<In, Out>
+impl<Input: Parameterized<ArrayType, To<ArrayType> = Input>, Output: Parameterized<ArrayType>>
+    CompiledFunction<Input, Output>
 where
-    In::Family: ParameterizedFamily<ArrayType, To = In>
+    Input::Family: ParameterizedFamily<ArrayType, To = Input>
         + ParameterizedFamily<Type>
         + ParameterizedFamily<Constant>
         + ParameterizedFamily<BatchAxis>
         + ParameterizedFamily<ArrayCompilationTracer>
         + ParameterizedFamily<CompilationTracer<Session>>
         + ParameterizedFamily<CompileBatchTracer>,
-    In::ParameterStructure: Hash,
-    Out::Family: ParameterizedFamily<ArrayType>
+    Input::ParameterStructure: Hash,
+    Output::Family: ParameterizedFamily<ArrayType>
         + ParameterizedFamily<Type>
         + ParameterizedFamily<Constant>
         + ParameterizedFamily<BatchAxis>
         + ParameterizedFamily<ArrayCompilationTracer>
         + ParameterizedFamily<CompilationTracer<Session>>
         + ParameterizedFamily<CompileBatchTracer>,
-    Out::To<ArrayCompilationTracer>:
-        Parameterized<ArrayCompilationTracer, To<ArrayType> = Out, To<Constant> = Out::To<Constant>>,
-    ProgramParameterValues<Out, CompilationTracer<Session>>: Parameterized<
+    Output::To<ArrayCompilationTracer>:
+        Parameterized<ArrayCompilationTracer, To<ArrayType> = Output, To<Constant> = Output::To<Constant>>,
+    ProgramParameterValues<Output, CompilationTracer<Session>>: Parameterized<
             CompilationTracer<Session>,
-            To<Type> = ProgramParameters<Out>,
-            To<Constant> = ProgramConstants<Out>,
+            To<Type> = ProgramParameters<Output>,
+            To<Constant> = ProgramConstants<Output>,
         >,
 {
     /// Returns a new compiled function that runs `self` once over a whole batch of `batch_axis.extent()` items instead
@@ -1540,7 +1556,7 @@ where
         input_batch_axes: InputBatchAxes,
         output_batch_axes: OutputBatchAxes,
         batch_axis: BatchAxisSpecification<usize>,
-    ) -> Result<CompiledFunction<In, Out>, Error> {
+    ) -> Result<CompiledFunction<Input, Output>, Error> {
         let extent = *batch_axis.extent().ok_or_else(|| ProgramError::InvalidArgument {
             message: "compiled function batching requires an explicit static batch extent".to_string(),
         })?;
@@ -1551,12 +1567,12 @@ where
         let output_structure = staged.output_structure().clone();
         let input_types = self.input_signature()?;
         let input_batch_axes = input_batch_axes
-            .broadcast_to_parameter_structure::<In::To<BatchAxis>>(input_structure.clone())
+            .broadcast_to_parameter_structure::<Input::To<BatchAxis>>(input_structure.clone())
             .map_err(ProgramError::from)?
             .into_parameters()
             .collect::<Vec<_>>();
         let output_batch_axes = output_batch_axes
-            .broadcast_to_parameter_structure::<Out::To<BatchAxis>>(output_structure.clone())
+            .broadcast_to_parameter_structure::<Output::To<BatchAxis>>(output_structure.clone())
             .map_err(ProgramError::from)?
             .into_parameters()
             .collect::<Vec<_>>();
@@ -1596,7 +1612,7 @@ where
             .collect::<Result<Vec<_>, BatchingError>>()
             .map_err(ProgramError::from)?;
         let batched_input_types =
-            In::from_parameters(input_structure.clone(), batched_input_types).map_err(ProgramError::from)?;
+            Input::from_parameters(input_structure.clone(), batched_input_types).map_err(ProgramError::from)?;
 
         // The sharding overrides of this function apply to each batch item, as an explicit placement does under
         // batching, and the batch dimension of a mapped input or output takes the placement of the batch axis.
@@ -1624,7 +1640,7 @@ where
         let input_shardings = batched(options.input_shardings(), &input_batch_axes)?;
         let output_shardings = batched(options.output_shardings(), &output_batch_axes)?;
 
-        CompiledFunction::<In, Out>::compile(
+        CompiledFunction::<Input, Output>::compile(
             move |_, _, inputs| {
                 let inputs = inputs.into_parameters().map(ProjectedValue::into_value).collect::<Vec<_>>();
                 let context =
@@ -1648,7 +1664,7 @@ where
                                 .ok_or(ProgramError::InvalidInputCount { expected: 1, actual: 0 })?
                                 .context()
                                 .clone();
-                            let inputs = ProgramParameterValues::<In, CompileBatchTracer>::from_parameters(
+                            let inputs = ProgramParameterValues::<Input, CompileBatchTracer>::from_parameters(
                                 input_structure,
                                 inputs,
                             )?;
@@ -1665,7 +1681,7 @@ where
                     .into_iter()
                     .map(|value| ValueProjection::<ArrayType>::into_projected(value).map_err(ProgramError::from))
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok(Out::To::<ArrayCompilationTracer>::from_parameters(output_structure, outputs)
+                Ok(Output::To::<ArrayCompilationTracer>::from_parameters(output_structure, outputs)
                     .map_err(ProgramError::from)?)
             },
             Vec::new(),
@@ -1689,32 +1705,32 @@ where
 /// compiled and executed against `session`. Its [`CompilationCache`](ryft_core::compilation::CompilationCache)
 /// structurally shares equivalent lowerings even when they originate at different Rust call sites.
 #[track_caller]
-pub fn compile<F, In: Parameterized<ArrayType>, Out: Parameterized<ArrayType>>(
+pub fn compile<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>, F>(
     function: F,
-    input_types: In,
+    input_types: Input,
     session: &Session,
     options: CompilationOptions,
-) -> Result<CompiledFunction<In, Out>, Error>
+) -> Result<CompiledFunction<Input, Output>, Error>
 where
-    F: FnOnce(In::To<ArrayCompilationTracer>) -> Out::To<ArrayCompilationTracer>,
-    In::Family: ParameterizedFamily<ArrayType>
+    Input::Family: ParameterizedFamily<ArrayType>
         + ParameterizedFamily<Type>
         + ParameterizedFamily<Constant>
         + ParameterizedFamily<ArrayCompilationTracer>
         + ParameterizedFamily<CompilationTracer<Session>>,
-    In::ParameterStructure: Hash,
-    Out::Family: ParameterizedFamily<ArrayType>
+    Input::ParameterStructure: Hash,
+    Output::Family: ParameterizedFamily<ArrayType>
         + ParameterizedFamily<Type>
         + ParameterizedFamily<Constant>
         + ParameterizedFamily<ArrayCompilationTracer>
         + ParameterizedFamily<CompilationTracer<Session>>,
-    Out::To<ArrayCompilationTracer>:
-        Parameterized<ArrayCompilationTracer, To<ArrayType> = Out, To<Constant> = Out::To<Constant>>,
-    ProgramParameterValues<Out, CompilationTracer<Session>>: Parameterized<
+    Output::To<ArrayCompilationTracer>:
+        Parameterized<ArrayCompilationTracer, To<ArrayType> = Output, To<Constant> = Output::To<Constant>>,
+    ProgramParameterValues<Output, CompilationTracer<Session>>: Parameterized<
             CompilationTracer<Session>,
-            To<Type> = ProgramParameters<Out>,
-            To<Constant> = ProgramConstants<Out>,
+            To<Type> = ProgramParameters<Output>,
+            To<Constant> = ProgramConstants<Output>,
         >,
+    F: FnOnce(Input::To<ArrayCompilationTracer>) -> Output::To<ArrayCompilationTracer>,
 {
     CompiledFunction::compile(|_, _, inputs| Ok(function(inputs)), Vec::new(), input_types, session, options)
 }
@@ -1728,31 +1744,31 @@ where
 /// `options` are applied to the abstract input signature before tracing and retained for subsequent lowering and
 /// compilation. Use [`StagedFunction::stage`] when the function is fallible or has explicit captures.
 #[track_caller]
-pub fn stage<F, In: Parameterized<ArrayType>, Out: Parameterized<ArrayType>>(
+pub fn stage<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>, F>(
     function: F,
-    input_types: In,
+    input_types: Input,
     options: CompilationOptions,
-) -> Result<StagedFunction<In, Out>, Error>
+) -> Result<StagedFunction<Input, Output>, Error>
 where
-    F: FnOnce(In::To<ArrayCompilationTracer>) -> Out::To<ArrayCompilationTracer>,
-    In::Family: ParameterizedFamily<ArrayType>
+    Input::Family: ParameterizedFamily<ArrayType>
         + ParameterizedFamily<Type>
         + ParameterizedFamily<Constant>
         + ParameterizedFamily<ArrayCompilationTracer>
         + ParameterizedFamily<CompilationTracer<Session>>,
-    In::ParameterStructure: Hash,
-    Out::Family: ParameterizedFamily<ArrayType>
+    Input::ParameterStructure: Hash,
+    Output::Family: ParameterizedFamily<ArrayType>
         + ParameterizedFamily<Type>
         + ParameterizedFamily<Constant>
         + ParameterizedFamily<ArrayCompilationTracer>
         + ParameterizedFamily<CompilationTracer<Session>>,
-    Out::To<ArrayCompilationTracer>:
-        Parameterized<ArrayCompilationTracer, To<ArrayType> = Out, To<Constant> = Out::To<Constant>>,
-    ProgramParameterValues<Out, CompilationTracer<Session>>: Parameterized<
+    Output::To<ArrayCompilationTracer>:
+        Parameterized<ArrayCompilationTracer, To<ArrayType> = Output, To<Constant> = Output::To<Constant>>,
+    ProgramParameterValues<Output, CompilationTracer<Session>>: Parameterized<
             CompilationTracer<Session>,
-            To<Type> = ProgramParameters<Out>,
-            To<Constant> = ProgramConstants<Out>,
+            To<Type> = ProgramParameters<Output>,
+            To<Constant> = ProgramConstants<Output>,
         >,
+    F: FnOnce(Input::To<ArrayCompilationTracer>) -> Output::To<ArrayCompilationTracer>,
 {
     StagedFunction::stage(|_, _, inputs| Ok(function(inputs)), Vec::new(), input_types, options)
 }
@@ -1760,27 +1776,27 @@ where
 /// Traces `function` against `input_types` and returns the abstract output type tree, without lowering or compiling.
 /// Mirrors `jax.eval_shape`.
 #[track_caller]
-pub fn infer_output_types<F, In: Parameterized<ArrayType>, Out: Parameterized<ArrayType>>(
+pub fn infer_output_types<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>, F>(
     function: F,
-    input_types: In,
-) -> Result<Out, Error>
+    input_types: Input,
+) -> Result<Output, Error>
 where
-    F: FnOnce(In::To<ArrayCompilationTracer>) -> Out::To<ArrayCompilationTracer>,
-    In::Family: ParameterizedFamily<ArrayType>
+    Input::Family: ParameterizedFamily<ArrayType>
         + ParameterizedFamily<Type>
         + ParameterizedFamily<Constant>
         + ParameterizedFamily<ArrayCompilationTracer>
         + ParameterizedFamily<CompilationTracer<Session>>,
-    Out::Family: ParameterizedFamily<ArrayType>
+    Output::Family: ParameterizedFamily<ArrayType>
         + ParameterizedFamily<Type>
         + ParameterizedFamily<Constant>
         + ParameterizedFamily<ArrayCompilationTracer>
         + ParameterizedFamily<CompilationTracer<Session>>,
-    Out::To<ArrayCompilationTracer>: Parameterized<ArrayCompilationTracer, To<ArrayType> = Out>,
+    Output::To<ArrayCompilationTracer>: Parameterized<ArrayCompilationTracer, To<ArrayType> = Output>,
+    F: FnOnce(Input::To<ArrayCompilationTracer>) -> Output::To<ArrayCompilationTracer>,
 {
     let input_structure = input_types.parameter_structure();
     let input_types =
-        ProgramParameters::<In>::from_parameters(input_structure, input_types.into_parameters().map(Type::from))?;
+        ProgramParameters::<Input>::from_parameters(input_structure, input_types.into_parameters().map(Type::from))?;
     let output_types = DomainTracingContext::<Session, Value>::infer_output_type(
         |tracers| {
             let input_structure = tracers.parameter_structure();
@@ -1788,10 +1804,10 @@ where
                 .into_parameters()
                 .map(|value| ValueProjection::<ArrayType>::into_projected(value).map_err(ProgramError::from))
                 .collect::<Result<Vec<_>, _>>()?;
-            let tracers = In::To::<ArrayCompilationTracer>::from_parameters(input_structure, input_parameters)?;
+            let tracers = Input::To::<ArrayCompilationTracer>::from_parameters(input_structure, input_parameters)?;
             let outputs = function(tracers);
             let output_structure = outputs.parameter_structure();
-            ProgramParameterValues::<Out, CompilationTracer<Session>>::from_parameters(
+            ProgramParameterValues::<Output, CompilationTracer<Session>>::from_parameters(
                 output_structure,
                 outputs.into_parameters().map(ProjectedValue::into_value),
             )
@@ -1804,7 +1820,7 @@ where
         .into_parameters()
         .map(|r#type| <&ArrayType>::try_from(&r#type).cloned().map_err(ProgramError::from))
         .collect::<Result<Vec<_>, _>>()?;
-    Out::from_parameters(output_structure, output_parameters).map_err(Error::from)
+    Output::from_parameters(output_structure, output_parameters).map_err(Error::from)
 }
 
 /// Internal reparameterization of one public array parameter tree into the production array IR type family.
@@ -1818,9 +1834,9 @@ type ProgramConstants<P> = ProgramParameterValues<P, Constant>;
 
 /// Retention slots for the derived functions of one [`CompiledFunction`] (i.e., the reverse mode gradient and the
 /// forward mode JVP compiled around a call of its retained source program).
-type DerivedFunctions<In, Out> = DerivedFunctionSlots<
-    CoreCompiledFunction<Session, ProgramParameters<In>, ProgramParameters<In>>,
-    CoreCompiledFunction<Session, ProgramParameters<(In, In)>, ProgramParameters<(Out, Out)>>,
+type DerivedFunctions<Input, Output> = DerivedFunctionSlots<
+    CoreCompiledFunction<Session, ProgramParameters<Input>, ProgramParameters<Input>>,
+    CoreCompiledFunction<Session, ProgramParameters<(Input, Input)>, ProgramParameters<(Output, Output)>>,
 >;
 
 /// Retention slots, each holding one entry, for functions derived from a [`CompiledFunction`].
@@ -1988,27 +2004,27 @@ where
 
 /// Binds the retained callee with its original public inputs. The call owns input placement so it can validate
 /// commitment before any sharding override or implicit transfer is applied.
-fn call_staged_in_context<In, Out, C, Path>(
-    function: &CoreStagedFunction<Session, ProgramParameters<In>, ProgramParameters<Out>>,
+fn call_staged_in_context<Input, Output, C, Path>(
+    function: &CoreStagedFunction<Session, ProgramParameters<Input>, ProgramParameters<Output>>,
     context: &C,
-    inputs: In::To<<C::Value as ValueProjection<ArrayType>>::Projected>,
-) -> Result<Out::To<<C::Value as ValueProjection<ArrayType>>::Projected>, ProgramError>
+    inputs: Input::To<<C::Value as ValueProjection<ArrayType>>::Projected>,
+) -> Result<Output::To<<C::Value as ValueProjection<ArrayType>>::Projected>, ProgramError>
 where
-    In: Parameterized<ArrayType>,
-    In::Family: ParameterizedFamily<Type>
+    Input: Parameterized<ArrayType>,
+    Input::Family: ParameterizedFamily<Type>
         + ParameterizedFamily<Constant>
         + ParameterizedFamily<C::Value>
         + ParameterizedFamily<<C::Value as ValueProjection<ArrayType>>::Projected>,
-    Out: Parameterized<ArrayType>,
-    Out::Family: ParameterizedFamily<Type>
+    Output: Parameterized<ArrayType>,
+    Output::Family: ParameterizedFamily<Type>
         + ParameterizedFamily<Constant>
         + ParameterizedFamily<C::Value>
         + ParameterizedFamily<<C::Value as ValueProjection<ArrayType>>::Projected>,
     C: Context<Type = Type, Constant = Constant, Operation = Operation> + ImportingContext<Session, Path>,
     C::Value: ValueProjection<ArrayType, Projected: Parameter> + Reshard + ConstrainSharding,
 {
-    let inputs = lift_values::<In, C::Value>(inputs)?;
-    project_values::<Out, C::Value>(function.call_in_context(context, inputs)?)
+    let inputs = lift_values::<Input, C::Value>(inputs)?;
+    project_values::<Output, C::Value>(function.call_in_context(context, inputs)?)
 }
 
 #[cfg(test)]
@@ -2066,13 +2082,15 @@ mod tests {
 
     use super::*;
 
-    impl<In: Parameterized<ArrayType>, Out: Parameterized<ArrayType>> StagedFunction<In, Out>
+    impl<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>> StagedFunction<Input, Output>
     where
-        In::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-        Out::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+        Input::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+        Output::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
     {
         /// Consumes this facade and returns its array IR staged artifact for verification within the crate.
-        pub(crate) fn into_inner(self) -> CoreStagedFunction<Session, ProgramParameters<In>, ProgramParameters<Out>> {
+        pub(crate) fn into_inner(
+            self,
+        ) -> CoreStagedFunction<Session, ProgramParameters<Input>, ProgramParameters<Output>> {
             self.function
         }
     }
@@ -2080,12 +2098,12 @@ mod tests {
     /// Returns the number of runtime captures of the staged program of `function` and the number of distinct arrays
     /// that its session constants hold, which is how a function holds a capture whose type records nothing beyond
     /// replication (refer to `Session::capture_constant`).
-    fn captured_arrays<In: Parameterized<ArrayType>, Out: Parameterized<ArrayType>>(
-        function: &CompiledFunction<In, Out>,
+    fn captured_arrays<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>>(
+        function: &CompiledFunction<Input, Output>,
     ) -> (usize, usize)
     where
-        In::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-        Out::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+        Input::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+        Output::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
     {
         let program = function.source_program().to_program_with_lifted_captures().unwrap();
         let regions = program.entry_region_ref().emitted_regions(None, LoweringRules::builtin(), CallTraversal::Enter);
@@ -2118,7 +2136,7 @@ mod tests {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
-        let function: CompiledFunctionDispatcher<_, bool, ArrayType, ArrayType> = jit(
+        let function: CompiledFunctionDispatcher<bool, ArrayType, ArrayType, _> = jit(
             |apply_sine, input: ArrayCompilationTracer| Ok(if apply_sine { input.sin()? } else { input }),
             &session,
             CompilationOptions::new(mesh.clone()),
@@ -2163,7 +2181,7 @@ mod tests {
 
         // Inputs whose types agree but whose placements over auto mesh axes differ get their own executables, which
         // keep each placement instead of resharding to the other, and the compiler chooses the output placements.
-        let dispatcher: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> = jit(
+        let dispatcher: CompiledFunctionDispatcher<(), ArrayType, ArrayType, _> = jit(
             |(), x: ArrayCompilationTracer| Ok::<_, Error>(x.sin()?),
             &engine,
             CompilationOptions::new(mesh.clone()),
@@ -2184,7 +2202,7 @@ mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let engine = Session::builder().client(client).build().unwrap();
         let input_type = replicated_vector_type(&mesh, 2);
-        let function: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> = jit(
+        let function: CompiledFunctionDispatcher<(), ArrayType, ArrayType, _> = jit(
             |(), x: ArrayCompilationTracer| Ok::<_, Error>(x.sin()?),
             &engine,
             CompilationOptions::new(mesh.clone()),
@@ -2213,7 +2231,7 @@ mod tests {
         assert!(observed.iter().zip([0.5f32, -1.0]).all(|(observed, x)| (observed - x.sin().cos()).abs() < 1e-6));
 
         // Another call with the same types and scope reuses the staged specialization.
-        compile::<_, ArrayType, ArrayType>(
+        compile::<ArrayType, ArrayType, _>(
             |x| function.call((), x).unwrap(),
             input_type,
             &engine,
@@ -2254,7 +2272,7 @@ mod tests {
                 x.add(&index)?
             }};
         }
-        let dispatcher: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> = jit(
+        let dispatcher: CompiledFunctionDispatcher<(), ArrayType, ArrayType, _> = jit(
             |(), x: ArrayCompilationTracer| Ok::<_, Error>(plus_axis_index!(x)),
             &engine,
             CompilationOptions::new(mesh.clone()),
@@ -2296,7 +2314,7 @@ mod tests {
 
         // The closure reads the index along the named batch axis `i` of the level that calls it. The call traces
         // it in that level's scope, and batching the resulting call resolves the axis once per batch item.
-        let function: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> = jit(
+        let function: CompiledFunctionDispatcher<(), ArrayType, ArrayType, _> = jit(
             |(), x: ArrayCompilationTracer| {
                 let index = x.into_value().context().axis_index("i")?;
                 Ok::<_, Error>(
@@ -2391,7 +2409,7 @@ mod tests {
         )
         .unwrap();
         let target = Placement::new(mesh.clone(), sharded.clone()).unwrap();
-        let placing: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> = jit(
+        let placing: CompiledFunctionDispatcher<(), ArrayType, ArrayType, _> = jit(
             move |(), x: ArrayCompilationTracer| Ok::<_, Error>(x.place(&target, None)?),
             &engine,
             CompilationOptions::new(mesh.clone()).with_output_shardings(vec![replicated.clone()]),
@@ -2422,7 +2440,7 @@ mod tests {
         let options = CompilationOptions::new(mesh.clone())
             .with_automatic_input_layouts(vec![true])
             .with_automatic_output_layouts(vec![true]);
-        let function = jit_statefully::<_, (), Type, Type>(|(), reference| Ok(reference.read()?), &session, options);
+        let function = jit_statefully::<(), Type, Type, _>(|(), reference| Ok(reference.read()?), &session, options);
         let values = [1f32, 2., 3., 4., 5., 6.];
         for order in [[0, 1], [1, 0]] {
             let layout = Layout::Tiled(TiledLayout::new(order.to_vec(), vec![]));
@@ -2446,7 +2464,7 @@ mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
         let array_type = replicated_scalar_type(&mesh, DataType::F32);
-        let function = jit_statefully::<_, (), (Type, Type), Type>(
+        let function = jit_statefully::<(), (Type, Type), Type, _>(
             |(), (reference, update): (CompilationTracer<Session>, CompilationTracer<Session>)| {
                 reference.add_update(&update)?;
                 Ok(reference.read()?)
@@ -2488,7 +2506,7 @@ mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
         let array_type = replicated_scalar_type(&mesh, DataType::F32);
-        let function = jit_statefully::<_, (), (Type, Type), Type>(
+        let function = jit_statefully::<(), (Type, Type), Type, _>(
             |(), (reference, update): (CompilationTracer<Session>, CompilationTracer<Session>)| {
                 reference.add_update(&update)?;
                 Ok(reference.read()?)
@@ -2522,7 +2540,7 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let array_type = replicated_scalar_type(&mesh, DataType::F32);
         let reference_type = Type::Reference(ReferenceType::new(array_type.clone()));
-        let compiled = compile_statefully::<_, (Type, Type), Type>(
+        let compiled = compile_statefully::<(Type, Type), Type, _>(
             |(reference, update)| {
                 reference.add_update(&update)?;
                 reference.read().map_err(Into::into)
@@ -2543,7 +2561,7 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let array_type = ArrayType::scalar(DataType::F32);
         let reference_type = Type::Reference(ReferenceType::new(array_type.clone()));
-        let compiled = compile_statefully::<_, (Type, Type), Type>(
+        let compiled = compile_statefully::<(Type, Type), Type, _>(
             |(reference, update)| {
                 reference.add_update(&update)?;
                 reference.read().map_err(Into::into)
@@ -2613,7 +2631,7 @@ mod tests {
                 Type::Array(array_type.clone()),
             ],
         );
-        let compiled = compile_statefully::<_, (Type, Type, Type, Type), (Type, Type)>(
+        let compiled = compile_statefully::<(Type, Type, Type, Type), (Type, Type), _>(
             |(reference, update, tangent_reference, tangent_update)| {
                 let context = reference.context().clone();
                 let mut outputs =
@@ -2677,7 +2695,7 @@ mod tests {
             .unwrap();
         assert_eq!(pullback.input_types(), vec![Type::Array(array_type.clone()), reference_type.clone()]);
         assert_eq!(pullback.output_types(), vec![reference_type.clone(), Type::Array(array_type.clone())]);
-        let compiled = compile_statefully::<_, (Type, Type), Type>(
+        let compiled = compile_statefully::<(Type, Type), Type, _>(
             |(cotangent_reference, output_cotangent)| {
                 let context = cotangent_reference.context().clone();
                 let mut outputs =
@@ -2719,7 +2737,7 @@ mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
         let array_type = replicated_scalar_type(&mesh, DataType::F32);
-        let compiled = compile_statefully::<_, Type, Type>(
+        let compiled = compile_statefully::<Type, Type, _>(
             |input| {
                 let input = ValueProjection::<ArrayType>::into_projected(input).map_err(ProgramError::from)?;
                 Ok((input.clone() + input).into_value())
@@ -2742,7 +2760,7 @@ mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
         let array_type = replicated_scalar_type(&mesh, DataType::F32);
-        let compiled = compile_statefully::<_, Type, Type>(
+        let compiled = compile_statefully::<Type, Type, _>(
             |reference| reference.read().map_err(Into::into),
             Type::Reference(ReferenceType::new(array_type.clone())),
             &session,
@@ -2774,7 +2792,7 @@ mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
         let array_type = replicated_scalar_type(&mesh, DataType::F32);
-        let compiled = compile_statefully::<_, Type, Type>(
+        let compiled = compile_statefully::<Type, Type, _>(
             |input| {
                 let input = ValueProjection::<ArrayType>::into_projected(input).map_err(ProgramError::from)?;
                 Ok((input.clone() + input).into_value())
@@ -2806,7 +2824,7 @@ mod tests {
 
         // The executable of a retained specialization does not take the unread input either, so its donation is
         // ignored and the array stays readable.
-        let dispatcher: CompiledFunctionDispatcher<_, (), (ArrayType, ArrayType), ArrayType> = jit(
+        let dispatcher: CompiledFunctionDispatcher<(), (ArrayType, ArrayType), ArrayType, _> = jit(
             |(), (x, _): (ArrayCompilationTracer, ArrayCompilationTracer)| Ok::<_, Error>(x.clone() + x),
             &session,
             CompilationOptions::new(mesh).with_donation_flags((false, true)),
@@ -2828,7 +2846,7 @@ mod tests {
 
         // The unread array is not an input of the executable, while the external reference state, which the function
         // does not read either, keeps its input.
-        let compiled = compile_statefully::<_, (Type, Type, Type), Type>(
+        let compiled = compile_statefully::<(Type, Type, Type), Type, _>(
             |(_, _, update)| Ok(update),
             (
                 Type::Reference(ReferenceType::new(array_type.clone())),
@@ -2901,7 +2919,7 @@ mod tests {
         let (value, gradient) = differentiate_at(bind(&eager_reference))
             .value_and_gradient(|reference| square_after_doubling!(reference))
             .unwrap();
-        let compiled = compile_statefully::<_, Type, (Type, Type)>(
+        let compiled = compile_statefully::<Type, (Type, Type), _>(
             |reference| {
                 Ok(differentiate_at(reference)
                     .value_and_gradient(|reference| square_after_doubling!(reference))
@@ -2933,7 +2951,7 @@ mod tests {
             BatchAxisSpecification::default(),
         )
         .unwrap_err();
-        let compiled_error = compile_statefully::<_, (Type, Type), Type>(
+        let compiled_error = compile_statefully::<(Type, Type), Type, _>(
             |(reference, updates)| {
                 Ok(batch(
                     |(reference, update)| {
@@ -3007,7 +3025,7 @@ mod tests {
             "}
             .trim_end(),
         );
-        let compiled = compile_statefully::<_, (Type, Type), ()>(
+        let compiled = compile_statefully::<(Type, Type), (), _>(
             |(buffer, seed)| {
                 let context = buffer.context().clone();
                 pullback.interpret_in_context(&context, vec![seed, buffer])?;
@@ -3039,7 +3057,7 @@ mod tests {
         let array_type = ArrayType::scalar(DataType::F32);
 
         // A reference allocated inside the program has no host identity the ABI could hand back.
-        let error = compile_statefully::<_, Type, Type>(
+        let error = compile_statefully::<Type, Type, _>(
             |input| input.reference_new().map_err(Into::into),
             Type::Array(array_type.clone()),
             &session,
@@ -3056,7 +3074,7 @@ mod tests {
 
         // A forwarded external reference is rejected as well, because the ABI commits holders in place and returns no
         // reference outputs.
-        let error = compile_statefully::<_, Type, Type>(
+        let error = compile_statefully::<Type, Type, _>(
             Ok,
             Type::Reference(ReferenceType::new(array_type)),
             &session,
@@ -3097,7 +3115,7 @@ mod tests {
             CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
-        let outer = compile_statefully::<_, Type, Type>(
+        let outer = compile_statefully::<Type, Type, _>(
             move |reference| inner.call(reference)?.read().map_err(Into::into),
             reference_type,
             &session,
@@ -3139,7 +3157,7 @@ mod tests {
             CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
-        let error = compile_statefully::<_, Type, Type>(
+        let error = compile_statefully::<Type, Type, _>(
             move |input| inner.call(input)?.freeze().map_err(Into::into),
             Type::Array(array_type),
             &session,
@@ -3168,14 +3186,14 @@ mod tests {
         let declared_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(extent)]))
             .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
             .unwrap();
-        let read = compile_statefully::<_, Type, Type>(
+        let read = compile_statefully::<Type, Type, _>(
             |reference| reference.read().map_err(Into::into),
             Type::Reference(ReferenceType::new(declared_type.clone())),
             &session,
             CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
-        let mutation = compile_statefully::<_, (Type, Type), ()>(
+        let mutation = compile_statefully::<(Type, Type), (), _>(
             |(reference, update)| reference.add_update(&update).map_err(Into::into),
             (Type::Reference(ReferenceType::new(declared_type.clone())), Type::Array(declared_type)),
             &session,
@@ -3583,7 +3601,7 @@ mod tests {
             .with_automatic_input_layouts(vec![true])
             .with_automatic_output_layouts(vec![true]);
         let staged =
-            stage::<_, ArrayType, ArrayType>(|input| input, ArrayType::new_static(DataType::F32, [2, 3]), options)
+            stage::<ArrayType, ArrayType, _>(|input| input, ArrayType::new_static(DataType::F32, [2, 3]), options)
                 .unwrap();
         let compiled = session.compile_staged_function(staged).unwrap();
         let lowered = compiled.function.lowered().lowered_program().clone();
@@ -3697,7 +3715,7 @@ mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
         let array_type = replicated_scalar_type(&mesh, DataType::F32);
-        let compiled = compile_statefully::<_, Type, Type>(
+        let compiled = compile_statefully::<Type, Type, _>(
             |reference| reference.read().map_err(Into::into),
             Type::Reference(ReferenceType::new(array_type.clone())),
             &session,
@@ -4175,7 +4193,7 @@ mod tests {
         );
 
         // Dispatcher calls constrain their inputs to the input types of their staged specializations alike.
-        let dispatcher: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> =
+        let dispatcher: CompiledFunctionDispatcher<(), ArrayType, ArrayType, _> =
             jit(|(), x: ArrayCompilationTracer| Ok::<_, Error>(x.sin()?), &engine, options);
         let executed = dispatcher.execute((), input.clone()).unwrap();
         let called = dispatcher.call((), input).unwrap();
@@ -4271,7 +4289,7 @@ mod tests {
         assert_eq!(outer.output_types(), function.output_types());
 
         // Executable and staged specializations of a dispatcher stage the override alike.
-        let dispatcher: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> =
+        let dispatcher: CompiledFunctionDispatcher<(), ArrayType, ArrayType, _> =
             jit(|(), x: ArrayCompilationTracer| Ok::<_, Error>(x.sin()?), &engine, options);
         let executed = dispatcher.execute((), input.clone()).unwrap();
         assert_eq!(executed.sharding(), &sharded);
@@ -4389,21 +4407,21 @@ mod tests {
         let identity = |input: ArrayCompilationTracer| input;
         // The caller and committed inputs provide the assignment of an anonymous function mesh.
         // The handles that originally compiled the functions do not affect that decision.
-        let shared = compile::<_, ArrayType, ArrayType>(
+        let shared = compile::<ArrayType, ArrayType, _>(
             identity,
             scalar_type.clone(),
             &session,
             CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
-        let implicit = compile::<_, ArrayType, ArrayType>(
+        let implicit = compile::<ArrayType, ArrayType, _>(
             identity,
             scalar_type.clone(),
             &default,
             CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
-        let explicit = compile::<_, ArrayType, ArrayType>(
+        let explicit = compile::<ArrayType, ArrayType, _>(
             move |input: ArrayCompilationTracer| input.place(&target, None).unwrap(),
             scalar_type.clone(),
             &default,
@@ -4644,7 +4662,7 @@ mod tests {
         let sharding = Sharding::replicated(mesh.logical_mesh().clone(), 1);
         let input = Array::from_host_buffer(&session, ty.clone(), reversed.clone(), None, []).unwrap();
         let options = CompilationOptions::new(mesh.clone()).with_output_shardings(vec![sharding]);
-        let dispatcher: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> =
+        let dispatcher: CompiledFunctionDispatcher<(), ArrayType, ArrayType, _> =
             jit(|(), x: ArrayCompilationTracer| Ok(x), &session, options.clone());
         let function: CompiledFunction<ArrayType, ArrayType> = compile(|x| x, ty, &session, options).unwrap();
         let error = ExecutionError::CommittedInputDeviceMismatch {
@@ -4985,7 +5003,7 @@ mod tests {
             let body = rematerialize(move |x: Tracer<TracingContext<Constant, Operation>>| {
                 ImportingContext::<Session, ThroughSession>::import(x.context(), Value::Array(capture.clone()))
             });
-            compile::<_, ArrayType, ArrayType>(
+            compile::<ArrayType, ArrayType, _>(
                 move |x: ArrayCompilationTracer| {
                     ValueProjection::<ArrayType>::into_projected(body.call(x.into_value()).unwrap()).unwrap()
                 },
@@ -5081,13 +5099,13 @@ mod tests {
         let body = rematerialize(move |x: Tracer<TracingContext<Constant, Operation>>| {
             ImportingContext::<Session, ThroughSession>::import(x.context(), Value::Array(capture.clone()))
         });
-        let identity = compile::<_, ArrayType, ArrayType>(
+        let identity = compile::<ArrayType, ArrayType, _>(
             |x| x,
             declared_type.clone(),
             &session,
             CompilationOptions::new(single_device_mesh.clone()),
         );
-        let importing = compile::<_, ArrayType, (ArrayType, ArrayType)>(
+        let importing = compile::<ArrayType, (ArrayType, ArrayType), _>(
             move |x: ArrayCompilationTracer| {
                 let imported =
                     ValueProjection::<ArrayType>::into_projected(body.call(x.clone().into_value()).unwrap()).unwrap();
@@ -5171,7 +5189,7 @@ mod tests {
             output.copy_to_host().unwrap().elements::<f32>().unwrap()
         };
         let compile_on_device = |function: &dyn Fn(CompilationTracer<Session>) -> CompilationTracer<Session>| {
-            compile::<_, ArrayType, ArrayType>(
+            compile::<ArrayType, ArrayType, _>(
                 |x: ArrayCompilationTracer| {
                     ValueProjection::<ArrayType>::into_projected(function(x.into_value())).unwrap()
                 },
@@ -5245,7 +5263,7 @@ mod tests {
         };
         let input_type = ArrayType::new_static(DataType::F32, [4]);
         let compile_on = |device_mesh: DeviceMesh| {
-            compile::<_, ArrayType, ArrayType>(
+            compile::<ArrayType, ArrayType, _>(
                 |x: ArrayCompilationTracer| {
                     ValueProjection::<ArrayType>::into_projected(composed.call(x.into_value()).unwrap()).unwrap()
                 },
@@ -5871,7 +5889,7 @@ mod tests {
         // Callee of a row, which is a function compiled ahead of time or a `jit` dispatcher.
         enum Callee<F> {
             Compiled(CompiledFunction<ArrayType, ArrayType>),
-            Dispatcher(CompiledFunctionDispatcher<F, (), ArrayType, ArrayType>),
+            Dispatcher(CompiledFunctionDispatcher<(), ArrayType, ArrayType, F>),
         }
 
         impl<F> Callee<F>
@@ -7046,7 +7064,7 @@ mod tests {
         let Row { callee: Callee::Dispatcher(dispatcher), input, .. } = rows.last().unwrap() else {
             unreachable!("the last row calls a dispatcher");
         };
-        let caller: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> = jit(
+        let caller: CompiledFunctionDispatcher<(), ArrayType, ArrayType, _> = jit(
             |(), x: ArrayCompilationTracer| dispatcher.call((), x),
             &session,
             CompilationOptions::new(mesh.clone()),
@@ -7298,7 +7316,7 @@ mod tests {
                     .map_err(|error| error.to_string())
                     .and_then(|mut outputs| observe_value(outputs.remove(0)))
             };
-            let caller: CompiledFunctionDispatcher<_, (), ArrayType, ArrayType> = jit(
+            let caller: CompiledFunctionDispatcher<(), ArrayType, ArrayType, _> = jit(
                 |(), x: ArrayCompilationTracer| Ok::<_, Error>(callee.call(x)?),
                 &session,
                 CompilationOptions::new(row.caller_mesh.clone()),
@@ -10060,7 +10078,7 @@ mod tests {
         ];
 
         // The traced closure of `compile` is infallible, so it unwraps.
-        let compiled = crate::compile::<_, Vec<ArrayType>, Vec<ArrayType>>(
+        let compiled = crate::compile::<Vec<ArrayType>, Vec<ArrayType>, _>(
             |inputs| {
                 let selection = index![&inputs[1], &inputs[2]];
                 vec![
@@ -10113,7 +10131,7 @@ mod tests {
         let extent = Dimension::Dynamic(DimensionVariable::new("n", DimensionBounds::new(4, Some(6))?));
 
         // The traced closure of `stage` is infallible, so it unwraps.
-        let staged = stage::<_, Vec<ArrayType>, Vec<ArrayType>>(
+        let staged = stage::<Vec<ArrayType>, Vec<ArrayType>, _>(
             |inputs| {
                 // Runtime dimension operations live in the mixed IR family. Explicitly retain that family while
                 // indexing symbolic extents, and project the array outputs back to the public JIT signature.
@@ -10147,7 +10165,7 @@ mod tests {
             ];
 
             // The traced closure of `compile` is infallible, so it unwraps.
-            let compiled = crate::compile::<_, Vec<ArrayType>, Vec<ArrayType>>(
+            let compiled = crate::compile::<Vec<ArrayType>, Vec<ArrayType>, _>(
                 |inputs| {
                     let mut inputs = inputs.into_iter().map(|input| input.into_value()).collect::<Vec<_>>();
                     let mut cotangents = inputs.split_off(3);

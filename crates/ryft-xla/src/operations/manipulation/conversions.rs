@@ -3604,7 +3604,7 @@ mod tests {
         let input =
             Array::from_host_buffer(&session, actual_type.clone(), mesh.clone(), None, values_to_bytes(&values))?;
         let target = input.r#type().into_owned().with_layout(layout.clone());
-        let consumer = crate::compile::<_, ArrayType, ArrayType>(
+        let consumer = crate::compile::<ArrayType, ArrayType, _>(
             |input| input.clone() + input,
             input.r#type().into_owned(),
             &session,
