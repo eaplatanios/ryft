@@ -8,8 +8,8 @@ use ryft_macros::Parameter;
 use crate::arrays::sharding::ShardingError;
 use crate::arrays::sharding::meshes::{LogicalMesh, MeshAxisType, render_mesh_axis_name};
 use crate::parameters::Parameter;
-use crate::programs::deserialize_bounded_records;
 use crate::programs::serialization::deserialize_bounded_strings;
+use crate::programs::{SerializationDecoder, SerializationEncoder, SerializationError, deserialize_bounded_records};
 
 /// Describes how a single dimension of an array/tensor is distributed across [`LogicalMesh`] axes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -916,6 +916,37 @@ impl Sharding {
         }
         Ok(())
     }
+
+    /// Validates cumulative transport string and record budgets for this [`Sharding`] using `encoder`.
+    pub(crate) fn validate_encoded(&self, encoder: &mut SerializationEncoder) -> Result<(), SerializationError> {
+        for axis in self.mesh.axes() {
+            encoder.validate_string(axis.name())?;
+        }
+        encoder.validate_records(self.record_count())
+    }
+
+    /// Validates cumulative decoded record budgets for this [`Sharding`] using `decoder`.
+    #[inline]
+    pub(crate) fn validate_decoded(&self, decoder: &SerializationDecoder) -> Result<(), SerializationError> {
+        decoder.validate_records(self.record_count())
+    }
+
+    /// Returns the total number of sequence records nested inside this [`Sharding`].
+    fn record_count(&self) -> usize {
+        self.mesh.axes().len()
+            + self.dimensions.len()
+            + self
+                .dimensions
+                .iter()
+                .map(|dimension| match dimension {
+                    ShardingDimension::Sharded(axes) => axes.len(),
+                    ShardingDimension::Replicated | ShardingDimension::Unconstrained => 0,
+                })
+                .sum::<usize>()
+            + self.unreduced_axes.len()
+            + self.reduced_axes.len()
+            + self.varying_manual_axes.len()
+    }
 }
 
 impl Display for Sharding {
@@ -963,6 +994,9 @@ impl Display for Sharding {
 }
 
 /// Unvalidated deserialization helper for [`Sharding`] that enforces [`Sharding::new`] and reduction-axis invariants.
+/// A separate shadow struct is needed because [`Sharding`] validates axis membership, axis types, and mutual
+/// disjointness across `mesh`, `dimensions`, and all three axis sets together while converting bounded `Vec<String>`
+/// wire sequences into [`BTreeSet`]s.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UncheckedSharding {

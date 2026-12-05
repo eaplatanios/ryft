@@ -1,20 +1,23 @@
 use std::borrow::Borrow;
 use std::fmt::Display;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::Parameter;
 
 use crate::arrays::sharding::ShardableType;
 use crate::arrays::sharding::shardings::Sharding;
-use crate::arrays::types::arrays::{ArrayMemberType, ArrayType, ArrayTypeRefinements};
+use crate::arrays::types::arrays::{ArrayMemberType, ArrayType, ArrayTypeRefinements, SerializedArrayType};
 use crate::arrays::types::dimensions::{
     Dimension, DimensionComparison, DimensionMemberType, DimensionRefinementFact, DimensionRefinements, DimensionType,
-    DimensionTypeRefinements, DimensionVariable,
+    DimensionTypeRefinements, DimensionVariable, SerializedDimension,
 };
 use crate::parameters::Parameter;
 use crate::programs::types::{derive_signature_identity_renaming, type_signature_pairs};
 use crate::programs::{
-    ReferenceMemberType, ReferenceType, Type, TypeError, TypeIdentityClass, TypeIdentityPosition, TypeIdentityRenaming,
-    TypeRefinements, type_identities_needing_runtime_checks,
+    ReferenceMemberType, ReferenceType, SerializationDecoder, SerializationEncoder, SerializationError, Type,
+    TypeError, TypeIdentityClass, TypeIdentityPosition, TypeIdentityRenaming, TypeRefinements,
+    type_identities_needing_runtime_checks,
 };
 
 /// [`Type`] vocabulary of Ryft's array Intermediate Representation (IR), whose values may be ordinary arrays,
@@ -74,6 +77,19 @@ impl ArrayIrType {
             .into_iter()
             .map(|r#type| <&DimensionType>::try_from(r#type.borrow()).map(DimensionType::simplified_dimension))
             .collect()
+    }
+
+    /// Encodes this [`ArrayIrType`] into its [`SerializedArrayIrType`] wire representation using `encoder`.
+    #[inline]
+    pub fn encode(&self, encoder: &mut SerializationEncoder) -> Result<SerializedArrayIrType, SerializationError> {
+        SerializedArrayIrType::encode(self, encoder)
+    }
+
+    /// Reconstructs and validates an [`ArrayIrType`] from its [`SerializedArrayIrType`] wire representation using
+    /// `decoder`.
+    #[inline]
+    pub fn decode(wire: SerializedArrayIrType, decoder: &SerializationDecoder) -> Result<Self, SerializationError> {
+        wire.decode(decoder)
     }
 
     /// Returns this array IR member's diagnostic kind name.
@@ -560,12 +576,47 @@ impl TypeRefinements<ArrayIrType> for ArrayIrTypeRefinements {
     }
 }
 
+/// Wire representation of an [`ArrayIrType`]. [`ArrayIrType`] cannot derive [`Serialize`] and [`Deserialize`] directly
+/// because its [`ArrayType`] and [`DimensionType`] variants contain symbolic [`DimensionVariable`]s that resolve
+/// through a shared [`SerializationEncoder`] / [`SerializationDecoder`] identity table via [`SerializedArrayType`]
+/// and [`SerializedDimension`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum SerializedArrayIrType {
+    Array(SerializedArrayType),
+    Dimension(SerializedDimension),
+    Reference(SerializedArrayType),
+}
+
+impl SerializedArrayIrType {
+    /// Encodes `r#type` into a [`SerializedArrayIrType`] using `encoder`.
+    pub fn encode(r#type: &ArrayIrType, encoder: &mut SerializationEncoder) -> Result<Self, SerializationError> {
+        Ok(match r#type {
+            ArrayIrType::Array(r#type) => Self::Array(r#type.encode(encoder)?),
+            ArrayIrType::Dimension(r#type) => Self::Dimension(r#type.encode(encoder)?),
+            ArrayIrType::Reference(r#type) => Self::Reference(r#type.referent().encode(encoder)?),
+        })
+    }
+
+    /// Reconstructs and validates an [`ArrayIrType`] from this [`SerializedArrayIrType`] using `decoder`.
+    pub fn decode(self, decoder: &SerializationDecoder) -> Result<ArrayIrType, SerializationError> {
+        Ok(match self {
+            Self::Array(r#type) => ArrayIrType::Array(ArrayType::decode(r#type, decoder)?),
+            Self::Dimension(dimension) => ArrayIrType::Dimension(DimensionType::decode(dimension, decoder)?),
+            Self::Reference(referent) => {
+                ArrayIrType::Reference(ReferenceType::new(ArrayType::decode(referent, decoder)?))
+            }
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
 
     use crate::arrays::types::data::DataType::F32;
     use crate::arrays::types::dimensions::{Dimension, DimensionBounds, DimensionError, Shape};
+    use crate::programs::SerializationMode;
 
     use super::*;
 
@@ -1445,5 +1496,33 @@ mod tests {
 
         // Representation normalization is requested only for a class with a protected member.
         assert_eq!(refinements.retype_actual(&declared[1], &actual[1], &[]), Ok(actual_dimension.into()));
+    }
+
+    #[test]
+    fn test_array_ir_type_serialization() {
+        let extent = DimensionVariable::new("extent", DimensionBounds::positive(Some(8)).unwrap());
+        let array = ArrayIrType::Array(ArrayType::new(F32, Shape::new(vec![Dimension::Dynamic(extent.clone())])));
+        let dimension = ArrayIrType::Dimension(DimensionType::from(extent));
+        let reference = ArrayIrType::Reference(ReferenceType::new(ArrayType::new_static(F32, [2, 3])));
+
+        let mut encoder = SerializationEncoder::new(SerializationMode::Transport);
+        let array_wire = array.encode(&mut encoder).unwrap();
+        let dimension_wire = dimension.encode(&mut encoder).unwrap();
+        let reference_wire = reference.encode(&mut encoder).unwrap();
+
+        assert_eq!(serde_json::to_string(&dimension_wire).unwrap(), r#"{"Dimension":{"Dynamic":0}}"#,);
+        assert_eq!(
+            serde_json::to_string(&reference_wire).unwrap(),
+            r#"{"Reference":{"data_type":"F32","shape":[{"Static":2},{"Static":3}],"layout":null,"memory":"Device"}}"#,
+        );
+
+        let decoder = SerializationDecoder::from_variables(encoder.into_variables()).unwrap();
+        let decoded_array = ArrayIrType::decode(array_wire, &decoder).unwrap();
+        let decoded_dimension = ArrayIrType::decode(dimension_wire, &decoder).unwrap();
+        let decoded_reference = ArrayIrType::decode(reference_wire, &decoder).unwrap();
+
+        // Both occurrences of the nominal variable share the reconstructed identity.
+        assert_eq!(decoded_array.dimensions(), decoded_dimension.dimensions());
+        assert_eq!(decoded_reference, reference);
     }
 }

@@ -101,7 +101,10 @@ impl Display for MeshAxis {
     }
 }
 
-/// Unvalidated deserialization helper for [`MeshAxis`] that enforces [`MeshAxis::new`] invariants.
+/// Unvalidated deserialization helper for [`MeshAxis`] that enforces [`MeshAxis::new`] invariants. A separate shadow
+/// struct is needed because [`MeshAxis::new`] validates `name` and `size` together (reporting `name` when `size` is
+/// zero), which per-field `deserialize_with` hooks cannot observe without exposing `#[serde(remote = "Self")]` inherent
+/// functions on the public type.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UncheckedMeshAxis {

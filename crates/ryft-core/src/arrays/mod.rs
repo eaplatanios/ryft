@@ -46,7 +46,7 @@ pub use elements::{
     f4e2m1fn, f6e2m3fn, f6e3m2fn, f8e3m4, f8e4m3, f8e4m3b11fnuz, f8e4m3fn, f8e4m3fnuz, f8e5m2, f8e5m2fnuz, f8e8m0fnu,
     f16, i1, i2, i4, u1, u2, u4,
 };
-pub use ir::{ArrayIrContext, ArrayIrValue, SerializedArrayIrValue, SerializedDimensionValue};
+pub use ir::{ArrayIrContext, ArrayIrValue, SerializedArrayIrValue};
 pub use macros::dispatch_on_array_element_type;
 pub use operations::{
     ArrayIrOperation, ArrayIrOperations, ArrayOperation, ArrayOperations, DimensionOperation, DimensionOperations,
@@ -54,13 +54,8 @@ pub use operations::{
 pub use references::{
     ArrayReference, ArrayReferenceAnalysis, ArrayReferenceDischarge, ArrayReferenceTransform,
     ArrayReferenceTransformIndex, ArrayReferenceTransformPath, ArrayReferenceViewError,
-    SerializedArrayReferenceTransform, SerializedSliceAxis,
 };
-pub use serialization::{
-    SerializedAccurateFunction, SerializedArrayIrOperation, SerializedCompositeCarrier, SerializedDotDimensionNumbers,
-    SerializedGatherDimensionNumbers, SerializedGatherMode, SerializedGuard, SerializedKeyOnlyOperation,
-    SerializedScatterDimensionNumbers,
-};
+pub use serialization::SerializedArrayIrOperation;
 pub use sharding::{
     Device, DeviceId, DeviceMesh, LogicalMesh, MeshAxis, MeshAxisType, Placement, ProcessIndex, ReductionStateKind,
     ShardableType, Sharding, ShardingDimension, ShardingError, ShardingVisualization, UnreducedKind,
@@ -69,7 +64,6 @@ pub use types::{
     ArrayIrType, ArrayIrTypeRefinements, ArrayMemberType, ArrayType, ArrayTypeRefinements, DataType, DataTypeError,
     Dimension, DimensionBounds, DimensionError, DimensionMemberType, DimensionRefinements, DimensionType,
     DimensionTypeRefinements, DimensionVariable, Layout, LayoutError, MAX_DIMENSION_EXTENT, Memory,
-    SerializedArrayIrType, SerializedArrayType, SerializedDimension, SerializedLayout, SerializedMeshAxis,
-    SerializedSharding, SerializedShardingDimension, Shape, StaticShape, StridedLayout, Tile, TileDimension,
-    TiledLayout,
+    SerializedArrayIrType, SerializedArrayType, SerializedDimension, Shape, StaticShape, StridedLayout, Tile,
+    TileDimension, TiledLayout,
 };

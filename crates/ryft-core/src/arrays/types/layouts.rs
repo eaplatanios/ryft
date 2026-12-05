@@ -3,7 +3,7 @@ use std::fmt::Display;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::programs::deserialize_bounded_records;
+use crate::programs::{SerializationDecoder, SerializationEncoder, SerializationError, deserialize_bounded_records};
 
 /// Represents [`Layout`]-related errors.
 #[derive(Error, Clone, Debug, PartialEq, Eq, Hash)]
@@ -230,6 +230,32 @@ pub enum Layout {
 
     /// Strided [`Layout`]. Refer to [`StridedLayout`] for more information.
     Strided(StridedLayout),
+}
+
+impl Layout {
+    /// Validates cumulative transport record budgets for this [`Layout`] using `encoder`.
+    #[inline]
+    pub(crate) fn validate_encoded(&self, encoder: &mut SerializationEncoder) -> Result<(), SerializationError> {
+        encoder.validate_records(self.record_count())
+    }
+
+    /// Validates cumulative decoded record budgets for this [`Layout`] using `decoder`.
+    #[inline]
+    pub(crate) fn validate_decoded(&self, decoder: &SerializationDecoder) -> Result<(), SerializationError> {
+        decoder.validate_records(self.record_count())
+    }
+
+    /// Returns the number of sequence records nested inside this [`Layout`].
+    pub(crate) fn record_count(&self) -> usize {
+        match self {
+            Self::Tiled(layout) => {
+                layout.minor_to_major().len()
+                    + layout.tiles().len()
+                    + layout.tiles().iter().map(|tile| tile.dimensions().len()).sum::<usize>()
+            }
+            Self::Strided(layout) => layout.strides().len(),
+        }
+    }
 }
 
 impl Display for Layout {
