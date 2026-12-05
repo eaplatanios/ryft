@@ -984,8 +984,6 @@ impl<V: SerializableValue, O: SerializableOperation<V>> Program<V, O, Vec<V>, Ve
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Record of one [`Region`] inside a [`SerializedProgram`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -1087,6 +1085,7 @@ impl<'de, T: Deserialize<'de>, const LIMIT: usize> Deserialize<'de> for BoundedC
                 if sequence.size_hint().is_some_and(|size| size > LIMIT) {
                     return Err(serde::de::Error::custom(format!("serialized sequence exceeds {LIMIT} entries")));
                 }
+
                 let mut values = Vec::new();
                 while let Some(value) = sequence.next_element()? {
                     if values.len() == LIMIT {
@@ -1094,6 +1093,7 @@ impl<'de, T: Deserialize<'de>, const LIMIT: usize> Deserialize<'de> for BoundedC
                     }
                     values.push(value);
                 }
+
                 Ok(BoundedCollection(values))
             }
         }
@@ -1142,6 +1142,8 @@ impl<'de> Deserialize<'de> for BoundedString {
         deserializer.deserialize_string(Visitor)
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Encodes `program` into a [`SerializedProgram`] whose operation records are produced by `encode_operation`,
 /// preserving region sharing and arena order. The walk is shared by wire representations and semantic keys, which
