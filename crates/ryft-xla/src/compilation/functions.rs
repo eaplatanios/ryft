@@ -24,9 +24,7 @@ use crate::compilation::{CompilationError, ProgramBoundarySide};
 use crate::execution::{validate_input_type, validate_runtime_outputs};
 use crate::{Array, Constant, Error, ExecutionError, Operation, Session, Type, Value};
 
-// TODO(eaplatanios): Review from here onwards.
-
-/// Tracer leaf exposed by the public XLA compilation facade over arrays.
+/// Tracer exposed by the public XLA compilation facade over arrays.
 pub type ArrayCompilationTracer = ProjectedValue<ArrayType, CompilationTracer<Session>>;
 
 /// Retained XLA Just-In-Time (JIT) compilation dispatcher over arrays with explicit static parameters on the host.
@@ -58,7 +56,7 @@ pub struct CompiledFunctionDispatcher<
     function: CoreCompiledFunctionDispatcher<Session, Static, ProgramParameters<Input>, ProgramParameters<Output>, F>,
 }
 
-impl<Static, Input, Output, F> Clone for CompiledFunctionDispatcher<Static, Input, Output, F>
+impl<Static, Input, Output, F> CompiledFunctionDispatcher<Static, Input, Output, F>
 where
     Static: Clone + Debug + Eq + Hash,
     Input: Parameterized<ArrayType>,
@@ -66,11 +64,20 @@ where
     Input::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
     Output: Parameterized<ArrayType>,
     Output::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-    CoreCompiledFunctionDispatcher<Session, Static, ProgramParameters<Input>, ProgramParameters<Output>, F>: Clone,
 {
+    /// Returns this handle with `reporter` installed as the hook that explains its specialization misses before
+    /// tracing. Explanations of executable misses describe how the [`DispatchKey`](crate::DispatchKey) of the request
+    /// differs from that of the closest retained specialization (e.g., in an input type or in a runtime placement over
+    /// auto mesh axes). Refer to [`CoreCompiledFunctionDispatcher::with_miss_reporter`] for more information.
     #[inline]
-    fn clone(&self) -> Self {
-        Self { function: self.function.clone() }
+    pub fn with_miss_reporter(self, reporter: Arc<dyn Fn(&DispatchMissExplanation) + Send + Sync>) -> Self {
+        Self { function: self.function.with_miss_reporter(reporter) }
+    }
+
+    /// Returns a snapshot of this dispatcher's frontend activity.
+    #[inline]
+    pub fn statistics(&self) -> DispatcherStatistics {
+        self.function.statistics()
     }
 }
 
@@ -93,6 +100,7 @@ where
 {
     /// Executes a specialization with public array inputs, compiling it on a miss and reusing it on warm invocations.
     /// The array IR runtime outputs are projected back to the array representation of the output container family.
+    #[inline]
     pub fn execute(&self, static_parameters: Static, inputs: Input::To<Array>) -> Result<Output::To<Array>, Error>
     where
         F: Fn(
@@ -113,35 +121,35 @@ where
     }
 
     /// Calls the staged specialization of this dispatcher for `static_parameters` and the abstract types of `inputs` as
-    /// a `call` operation in the array IR context recovered from `inputs`. Unlike [`Self::execute`], it works under
-    /// any context, including eager, staging, and transform contexts, so this dispatcher's closure composes with
-    /// enclosing transforms and compilations. Inputs and outputs are `ArrayType` values of a [`ProjectedContext`] over
-    /// that context (e.g., [`Array`]s under a [`Session`] and [`ProjectedValue`]s under traces and transforms),
-    /// as for [`StagedFunction::call`]. The closure is traced with the named axes and default mesh of that context, so
-    /// it can read named batch and mesh axes of its caller. Refer to
-    /// [`CoreCompiledFunctionDispatcher::call_in_context`] for how staged specializations are traced and retained.
+    /// a `call` operation in the array IR context recovered from `inputs`. Unlike [`Self::execute`], it works under any
+    /// context, including eager, staging, and transform contexts, so this dispatcher's closure composes with enclosing
+    /// transforms and compilations. Inputs and outputs are `ArrayType` values of a [`ProjectedContext`] over that
+    /// context (e.g., [`Array`]s under a [`Session`] and [`ProjectedValue`]s under traces and transforms), as for
+    /// [`StagedFunction::call`]. The closure is traced with the named axes and default mesh of that context, so it can
+    /// read named batch and mesh axes of its caller. Refer to [`CoreCompiledFunctionDispatcher::call_in_context`] for
+    /// how staged specializations are traced and retained.
     ///
     /// # Errors
     ///
     /// Returns [`ProgramError::InvalidInputCount`] when `inputs` has no leaves, and the errors of
     /// [`Self::call_in_context`] otherwise.
     #[inline]
-    pub fn call<L, C, Path>(&self, static_parameters: Static, inputs: Input::To<L>) -> Result<Output::To<L>, Error>
+    pub fn call<V, C, Path>(&self, static_parameters: Static, inputs: Input::To<V>) -> Result<Output::To<V>, Error>
     where
         F: Fn(
             Static,
             ProgramParameterValues<Input, CompilationTracer<Session>>,
         ) -> Result<ProgramParameterValues<Output, CompilationTracer<Session>>, Error>,
-        L: CoreValue<Type = ArrayType, Domain = ProjectedContext<C, ArrayType>>,
+        V: CoreValue<Type = ArrayType, Domain = ProjectedContext<C, ArrayType>>,
         C: Context<Type = Type, Constant = Constant, Operation = Operation>
             + ContextProjection<ArrayType>
             + ImportingContext<Session, Path>
             + NamedAxes
             + MeshContext
             + CapturePlacementContext,
-        C::Value: ValueProjection<ArrayType, Projected = L> + Reshard + ConstrainSharding,
-        Input::Family: ParameterizedFamily<C::Value> + ParameterizedFamily<L>,
-        Output::Family: ParameterizedFamily<C::Value> + ParameterizedFamily<L>,
+        C::Value: ValueProjection<ArrayType, Projected = V> + Reshard + ConstrainSharding,
+        Input::Family: ParameterizedFamily<C::Value> + ParameterizedFamily<V>,
+        Output::Family: ParameterizedFamily<C::Value> + ParameterizedFamily<V>,
     {
         let context = inputs
             .parameters()
@@ -189,7 +197,7 @@ where
     }
 }
 
-impl<Static, Input, Output, F> CompiledFunctionDispatcher<Static, Input, Output, F>
+impl<Static, Input, Output, F> Clone for CompiledFunctionDispatcher<Static, Input, Output, F>
 where
     Static: Clone + Debug + Eq + Hash,
     Input: Parameterized<ArrayType>,
@@ -197,22 +205,15 @@ where
     Input::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
     Output: Parameterized<ArrayType>,
     Output::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    CoreCompiledFunctionDispatcher<Session, Static, ProgramParameters<Input>, ProgramParameters<Output>, F>: Clone,
 {
-    /// Returns this handle with `reporter` installed as the hook that explains its specialization misses before
-    /// tracing (refer to [`CoreCompiledFunctionDispatcher::with_miss_reporter`]). Explanations of executable misses
-    /// describe how the [`DispatchKey`](crate::DispatchKey) of the request differs from that of the
-    /// closest retained specialization (e.g., in an input type or in a runtime placement over auto mesh axes).
     #[inline]
-    pub fn with_miss_reporter(self, reporter: Arc<dyn Fn(&DispatchMissExplanation) + Send + Sync>) -> Self {
-        Self { function: self.function.with_miss_reporter(reporter) }
-    }
-
-    /// Returns a snapshot of this dispatcher's frontend activity (refer to [`DispatcherStatistics`]).
-    #[inline]
-    pub fn statistics(&self) -> DispatcherStatistics {
-        self.function.statistics()
+    fn clone(&self) -> Self {
+        Self { function: self.function.clone() }
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Constructs a retained dispatcher for `function` with the provided `options`. Execute it on concrete arrays through
 /// [`CompiledFunctionDispatcher::execute`], and call it from traces and transforms through
@@ -254,7 +255,7 @@ where
     let output_shardings = options.output_shardings().map(<[Sharding]>::to_vec);
     let function = move |static_parameters, inputs| {
         let outputs = function(static_parameters, project::<Input, CompilationTracer<Session>>(inputs)?)?;
-        place_outputs(lift::<Output, CompilationTracer<Session>>(outputs)?, output_shardings.as_deref())
+        place(lift::<Output, CompilationTracer<Session>>(outputs)?, output_shardings.as_deref())
     };
     CompiledFunctionDispatcher { function: session.jit_with_options(function, options) }
 }
@@ -397,9 +398,8 @@ where
     F: Fn(Static, Input::To<CompilationTracer<Session>>) -> Result<Output::To<CompilationTracer<Session>>, Error>,
 {
     let output_shardings = options.output_shardings().map(<[Sharding]>::to_vec);
-    let function = move |static_parameters, inputs| {
-        place_outputs(function(static_parameters, inputs)?, output_shardings.as_deref())
-    };
+    let function =
+        move |static_parameters, inputs| place(function(static_parameters, inputs)?, output_shardings.as_deref());
     StatefulCompiledFunctionDispatcher { function: session.jit_with_options(function, options) }
 }
 
@@ -462,7 +462,7 @@ where
         let output_shardings = options.output_shardings().map(<[Sharding]>::to_vec);
         let staged = CoreStagedFunction::<Session, Input, Output>::stage(
             |capture_constants, capture_tracers, inputs| {
-                place_outputs(function(capture_constants, capture_tracers, inputs)?, output_shardings.as_deref())
+                place(function(capture_constants, capture_tracers, inputs)?, output_shardings.as_deref())
             },
             captures,
             input_types,
@@ -583,7 +583,7 @@ where
     /// Captures are runtime arrays that the staged program reads without embedding them in the IR. They are retained
     /// on the staged handle, and every [`Self::call`] imports them into the calling context as leading inputs of its
     /// `call` boundary. The outputs of `function` receive the output sharding overrides of `options` (refer to
-    /// `place_outputs`).
+    /// `place`).
     ///
     /// # Parameters
     ///
@@ -636,7 +636,7 @@ where
             let inputs = project::<Input, CompilationTracer<Session>>(inputs)?;
             let outputs =
                 lift::<Output, CompilationTracer<Session>>(function(capture_references, capture_tracers, inputs)?)?;
-            place_outputs(outputs, output_shardings.as_deref())
+            place(outputs, output_shardings.as_deref())
         };
         let input_types = with_input_shardings(input_types, options.input_shardings())?;
         let function = CoreStagedFunction::<Session, ProgramParameters<Input>, ProgramParameters<Output>>::stage(
@@ -1284,14 +1284,12 @@ where
     /// never traced again, the `call` boundary is differentiated by its ordinary rules, and the captures of `self`
     /// enter the new trace through [`ImportingContext`] and become captures of the derived function.
     ///
-    /// The derived function is retained on this wrapper and shared across its clones. Repeated calls with an
-    /// interchangeable `session` return the retained compiled function without repeating differentiation, staging, or
-    /// lowering, while a call with a different session identity produces a fresh derivative and replaces the retained
-    /// one. The retained artifact is a compiled program whose residuals are runtime values, so reuse across calls with
-    /// different runtime inputs is sound by construction. Retention is not single-flight. Concurrent cold calls may
-    /// each derive a gradient, and because those derivations are interchangeable, the inserts are idempotent and the
-    /// last one wins, while the shared [`CompilationCache`](ryft_core::compilation::CompilationCache) still
-    /// deduplicates their backend compilation.
+    /// The derived function is retained on this wrapper and shared across its clones. Calls with the same underlying
+    /// session and default device mesh reuse the retained function and skip differentiation, staging, and lowering.
+    /// If either differs, a successful derivation replaces the retained function. Its residuals are runtime values,
+    /// so the same function can serve calls with different inputs. Concurrent cold calls may each derive an
+    /// interchangeable gradient. The last one stored fills the slot, and the shared
+    /// [`CompilationCache`](ryft_core::compilation::CompilationCache) deduplicates their backend compilation.
     #[track_caller]
     pub fn gradient(&self, session: &Session) -> Result<CompiledFunction<Input, Input>, Error>
     where
@@ -1309,16 +1307,19 @@ where
                 To<Constant> = ProgramConstants<Input>,
             >,
     {
-        {
-            let slot = self.derived.gradient.lock().expect("derived-gradient retention slot mutex poisoned");
-            if let Some((witness, artifact)) = slot.as_ref()
-                && witness.matches(session)
-            {
-                return Ok(CompiledFunction {
-                    function: artifact.clone(),
-                    derived: Arc::new(DerivedFunctionSlots::new()),
-                });
-            }
+        let cached_function = self
+            .derived
+            .gradient
+            .lock()
+            .expect("derived-gradient retention slot mutex poisoned")
+            .as_ref()
+            .filter(|(retained_session, _)| {
+                retained_session.is_same_session(session)
+                    && retained_session.device_mesh().ok() == session.device_mesh().ok()
+            })
+            .map(|(_, function)| function.clone());
+        if let Some(function) = cached_function {
+            return Ok(CompiledFunction { function, derived: Arc::new(DerivedFunctionSlots::new()) });
         }
         let staged = self.function.staged();
         let input_structure = staged.input_structure().clone();
@@ -1366,7 +1367,7 @@ where
             self.derived_options(self.repeated_boundary_shardings(1).0, None),
         )?;
         *self.derived.gradient.lock().expect("derived-gradient retention slot mutex poisoned") =
-            Some((SessionWitness::new(session), compiled.function.clone()));
+            Some((session.clone(), compiled.function.clone()));
         Ok(compiled)
     }
 }
@@ -1399,12 +1400,11 @@ where
     /// function. The captures of `self` enter the new trace through [`ImportingContext`] and become captures of the
     /// derived function.
     ///
-    /// The derived function is retained on this wrapper and shared across its clones. Repeated calls with an
-    /// interchangeable `session` return the retained compiled function without repeating differentiation, staging, or
-    /// lowering, while a call with a different session identity produces a fresh derivative and replaces the retained
-    /// one. Retention is not single-flight. Concurrent cold calls may each derive a JVP, and because those derivations
-    /// are interchangeable, the inserts are idempotent and the last one wins, while the shared
-    /// [`CompilationCache`](ryft_core::compilation::CompilationCache) still deduplicates their backend compilation.
+    /// The derived function is retained on this wrapper and shared across its clones. Calls with the same underlying
+    /// session and default device mesh reuse the retained function and skip differentiation, staging, and lowering.
+    /// If either differs, a successful derivation replaces the retained function. Concurrent cold calls may each
+    /// derive an interchangeable JVP. The last one stored fills the slot, and the shared
+    /// [`CompilationCache`](ryft_core::compilation::CompilationCache) deduplicates their backend compilation.
     #[track_caller]
     pub fn jvp(&self, session: &Session) -> Result<CompiledFunction<(Input, Input), (Output, Output)>, Error>
     where
@@ -1428,16 +1428,19 @@ where
                 To<Constant> = ProgramConstants<Output>,
             >,
     {
-        {
-            let slot = self.derived.jvp.lock().expect("derived-jvp retention slot mutex poisoned");
-            if let Some((witness, artifact)) = slot.as_ref()
-                && witness.matches(session)
-            {
-                return Ok(CompiledFunction {
-                    function: artifact.clone(),
-                    derived: Arc::new(DerivedFunctionSlots::new()),
-                });
-            }
+        let cached_function = self
+            .derived
+            .jvp
+            .lock()
+            .expect("derived-jvp retention slot mutex poisoned")
+            .as_ref()
+            .filter(|(retained_session, _)| {
+                retained_session.is_same_session(session)
+                    && retained_session.device_mesh().ok() == session.device_mesh().ok()
+            })
+            .map(|(_, function)| function.clone());
+        if let Some(function) = cached_function {
+            return Ok(CompiledFunction { function, derived: Arc::new(DerivedFunctionSlots::new()) });
         }
         let staged = self.function.staged();
         let input_signature = self.input_signature()?;
@@ -1490,7 +1493,7 @@ where
             },
         )?;
         *self.derived.jvp.lock().expect("derived-jvp retention slot mutex poisoned") =
-            Some((SessionWitness::new(session), compiled.function.clone()));
+            Some((session.clone(), compiled.function.clone()));
         Ok(compiled)
     }
 }
@@ -1508,7 +1511,7 @@ where
         + ParameterizedFamily<BatchAxis>
         + ParameterizedFamily<ArrayCompilationTracer>
         + ParameterizedFamily<CompilationTracer<Session>>
-        + ParameterizedFamily<CompileBatchTracer>,
+        + ParameterizedFamily<CompilationBatchingTracer>,
     Input::ParameterStructure: Hash,
     Output::Family: ParameterizedFamily<ArrayType>
         + ParameterizedFamily<Type>
@@ -1516,7 +1519,7 @@ where
         + ParameterizedFamily<BatchAxis>
         + ParameterizedFamily<ArrayCompilationTracer>
         + ParameterizedFamily<CompilationTracer<Session>>
-        + ParameterizedFamily<CompileBatchTracer>,
+        + ParameterizedFamily<CompilationBatchingTracer>,
     Output::To<ArrayCompilationTracer>:
         Parameterized<ArrayCompilationTracer, To<ArrayType> = Output, To<Constant> = Output::To<Constant>>,
     ProgramParameterValues<Output, CompilationTracer<Session>>: Parameterized<
@@ -1657,18 +1660,19 @@ where
                 };
                 let outputs = context
                     .batch(
-                        |inputs: Vec<CompileBatchTracer>| {
+                        |inputs: Vec<CompilationBatchingTracer>| {
                             let context = inputs
                                 .first()
                                 .ok_or(ProgramError::InvalidInputCount { expected: 1, actual: 0 })?
                                 .context()
                                 .clone();
-                            let inputs = ProgramParameterValues::<Input, CompileBatchTracer>::from_parameters(
+                            let inputs = ProgramParameterValues::<Input, CompilationBatchingTracer>::from_parameters(
                                 input_structure,
                                 inputs,
                             )?;
-                            let outputs = staged.call_in_context::<CompileBatchTracer, _, _>(&context, inputs)?;
-                            Ok(outputs.into_parameters().collect::<Vec<CompileBatchTracer>>())
+                            let outputs =
+                                staged.call_in_context::<CompilationBatchingTracer, _, _>(&context, inputs)?;
+                            Ok(outputs.into_parameters().collect::<Vec<CompilationBatchingTracer>>())
                         },
                         inputs,
                         input_batch_axes,
@@ -1840,12 +1844,10 @@ type DerivedFunctions<Input, Output> = DerivedFunctionSlots<
 
 /// Retention slots, each holding one entry, for functions derived from a [`CompiledFunction`].
 ///
-/// [`CompiledFunction::gradient`] and [`CompiledFunction::jvp`] take no transform configuration per call, so each
-/// derived function has exactly one valid form per session identity. The slot retains the most recently produced
-/// artifact together with a witness of the session that produced it. A later call with a matching session reuses the
-/// retained artifact and skips differentiation, staging, and lowering entirely, while a call with a different session
-/// identity produces a fresh artifact and replaces the slot. Failed productions are never stored, so they retry
-/// naturally.
+/// Each slot holds the last successfully derived function and a clone of the [`Session`] that produced it. The clone
+/// keeps the shared session state alive for the identity check. A cache hit requires the same session state and
+/// equal default meshes, including when both handles have no mesh. [`Session::with_device_mesh`] can give handles
+/// of the same session different default meshes.
 ///
 /// A slot is a retention slot and not a single-flight barrier. Its lock is released before the artifact is derived, so
 /// concurrent cold calls may each derive their own copy and the last insert wins. That is sound because the copies are
@@ -1854,10 +1856,10 @@ type DerivedFunctions<Input, Output> = DerivedFunctionSlots<
 /// deduplicates the backend compilation those duplicate derivations request.
 struct DerivedFunctionSlots<Gradient, Jvp> {
     /// Retained reverse mode gradient function, if any.
-    gradient: Mutex<Option<(SessionWitness, Gradient)>>,
+    gradient: Mutex<Option<(Session, Gradient)>>,
 
     /// Retained forward mode JVP function, if any.
-    jvp: Mutex<Option<(SessionWitness, Jvp)>>,
+    jvp: Mutex<Option<(Session, Jvp)>>,
 }
 
 impl<Gradient, Jvp> DerivedFunctionSlots<Gradient, Jvp> {
@@ -1867,32 +1869,8 @@ impl<Gradient, Jvp> DerivedFunctionSlots<Gradient, Jvp> {
     }
 }
 
-/// Identity of the [`Session`] that produced a retained derived function.
-///
-/// [`Session`] handles are cheap clones of shared state, so two handles denote interchangeable compilation
-/// pipelines exactly when they are handles of the same session, and therefore share one client, one compilation
-/// context, and one template of compilation options, and have an equal mesh. The witness stores a full session clone,
-/// which both provides those comparisons and keeps the shared state alive so its address can never be reused by a
-/// later allocation.
-struct SessionWitness {
-    /// Session handle captured when the retained artifact was produced.
-    session: Session,
-}
-
-impl SessionWitness {
-    /// Captures the identity of `session`.
-    fn new(session: &Session) -> Self {
-        Self { session: session.clone() }
-    }
-
-    /// Returns whether `session` is interchangeable with the session that produced the retained artifact.
-    fn matches(&self, session: &Session) -> bool {
-        self.session.is_same_session(session) && self.session.device_mesh().ok() == session.device_mesh().ok()
-    }
-}
-
 /// Batched tracer of one array IR batching level directly inside an XLA compilation trace.
-type CompileBatchTracer = BatchingTracer<DomainTracingContext<Session, Value>, ArrayIrBatchingPolicy>;
+type CompilationBatchingTracer = BatchingTracer<DomainTracingContext<Session, Value>, ArrayIrBatchingPolicy>;
 
 /// Projects one tree of array IR values of any context (e.g., runtime [`Value`]s or [`CompilationTracer`]s) to the
 /// tree of their `ArrayType` projections.
@@ -1934,7 +1912,7 @@ where
 /// Stages the output sharding overrides `shardings` (i.e., [`CompilationOptions::output_shardings`]) on the outputs of
 /// a traced function, so that the staged function and every call of it have the output types that its executions
 /// return. Lowering rejects sharding overrides on dimensions and references.
-fn place_outputs<V, P>(outputs: P, shardings: Option<&[Sharding]>) -> Result<P, Error>
+fn place<V, P>(outputs: P, shardings: Option<&[Sharding]>) -> Result<P, Error>
 where
     V: CoreValue<Type = Type> + Reshard + ConstrainSharding,
     P: Parameterized<V>,
