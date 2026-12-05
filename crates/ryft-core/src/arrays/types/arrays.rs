@@ -1222,7 +1222,7 @@ pub struct SerializedArrayType {
 
     /// Logical [`Sharding`] of the array, or [`None`] when unsharded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    sharding: Option<Sharding>,
+    sharding: Option<Box<Sharding>>,
 }
 
 impl SerializedArrayType {
@@ -1253,7 +1253,7 @@ impl SerializedArrayType {
     /// Returns the optional [`Sharding`] recorded in this [`SerializedArrayType`].
     #[inline]
     pub fn sharding(&self) -> Option<&Sharding> {
-        self.sharding.as_ref()
+        self.sharding.as_deref()
     }
 
     /// Encodes `r#type` into a [`SerializedArrayType`] using `encoder`.
@@ -1279,7 +1279,7 @@ impl SerializedArrayType {
             shape,
             layout: layout.cloned(),
             memory: r#type.memory(),
-            sharding: sharding.cloned(),
+            sharding: sharding.cloned().map(Box::new),
         })
     }
 
@@ -1297,7 +1297,7 @@ impl SerializedArrayType {
         let r#type = ArrayType::new(self.data_type, shape)
             .with_layout(self.layout)
             .with_memory(self.memory)
-            .with_sharding(self.sharding)
+            .with_sharding(self.sharding.map(|sharding| *sharding))
             .map_err(|error| SerializationError::invalid(error.to_string()))?;
 
         validate_serialized_array_type(&r#type)?;

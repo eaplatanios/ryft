@@ -2,20 +2,24 @@ use std::borrow::Cow;
 use std::fmt::Display;
 use std::hash::{Hash, Hasher};
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::Parameter;
 
+use crate::arrays::arrays::{Array, SerializedArray};
 use crate::arrays::dimensions::DimensionValue;
 use crate::arrays::operations::ArrayIrOperation;
 use crate::arrays::references::ArrayReference;
 use crate::arrays::types::arrays::ArrayType;
 use crate::arrays::types::dimensions::DimensionType;
-use crate::arrays::types::ir::ArrayIrType;
+use crate::arrays::types::ir::{ArrayIrType, SerializedArrayIrType};
 use crate::contexts::{Context, EagerContext};
 use crate::macros::check_count;
 use crate::parameters::Parameter;
 use crate::programs::{
-    Concretizable, LiteralIdentity, OperationProjection, ProgramError, ReferenceId, ReferenceType, Type, TypeError,
-    TypeIdentityRenaming, Typed, Value, ValueDirectDispatch, ValueProjection,
+    Concretizable, LiteralIdentity, OperationProjection, ProgramError, ReferenceId, ReferenceType, SerializableValue,
+    SerializationDecoder, SerializationEncoder, SerializationError, Type, TypeError, TypeIdentityRenaming, Typed,
+    Value, ValueDirectDispatch, ValueProjection,
 };
 
 /// [`Value`]-level counterpart to [`ArrayIrType`] that is used by [`Program`](crate::Program)s that may contain
@@ -49,6 +53,27 @@ impl<A: Value<Type = ArrayType>> ArrayIrValue<A> {
             Self::Dimension(_) => "dimension",
             Self::Reference(_) => "reference",
         }
+    }
+}
+
+impl ArrayIrValue<Array> {
+    /// Encodes this [`ArrayIrValue<Array>`] constant into its [`SerializedArrayIrValue`] wire representation using
+    /// `encoder`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SerializationError::Type`] if `self` is an [`ArrayIrValue::Reference`], because reference handles
+    /// cannot be serialized as program constants.
+    #[inline]
+    pub fn encode(&self, encoder: &mut SerializationEncoder) -> Result<SerializedArrayIrValue, SerializationError> {
+        SerializedArrayIrValue::encode(self, encoder)
+    }
+
+    /// Reconstructs and validates an [`ArrayIrValue<Array>`] constant from its [`SerializedArrayIrValue`] wire
+    /// representation using `decoder`.
+    #[inline]
+    pub fn decode(wire: SerializedArrayIrValue, decoder: &SerializationDecoder) -> Result<Self, SerializationError> {
+        wire.decode(decoder)
     }
 }
 
@@ -163,6 +188,37 @@ impl<A: Value<Type = ArrayType> + LiteralIdentity> LiteralIdentity for ArrayIrVa
             Self::Dimension(dimension) => dimension.literal_hash(state),
             Self::Reference(reference) => reference.hash(state),
         }
+    }
+}
+
+impl SerializableValue for ArrayIrValue<Array> {
+    type Wire = SerializedArrayIrValue;
+    type TypeWire = SerializedArrayIrType;
+
+    #[inline]
+    fn encode_type(
+        r#type: &ArrayIrType,
+        encoder: &mut SerializationEncoder,
+    ) -> Result<SerializedArrayIrType, SerializationError> {
+        r#type.encode(encoder)
+    }
+
+    #[inline]
+    fn decode_type(
+        wire: SerializedArrayIrType,
+        decoder: &SerializationDecoder,
+    ) -> Result<ArrayIrType, SerializationError> {
+        ArrayIrType::decode(wire, decoder)
+    }
+
+    #[inline]
+    fn encode_value(&self, encoder: &mut SerializationEncoder) -> Result<SerializedArrayIrValue, SerializationError> {
+        self.encode(encoder)
+    }
+
+    #[inline]
+    fn decode_value(wire: SerializedArrayIrValue, decoder: &SerializationDecoder) -> Result<Self, SerializationError> {
+        Self::decode(wire, decoder)
     }
 }
 
@@ -357,21 +413,56 @@ impl<C: Context<Type = ArrayIrType, Operation: OperationProjection<ArrayType>>> 
     }
 }
 
+/// Wire representation of a storable [`ArrayIrValue<Array>`] constant. [`ArrayIrValue`] cannot derive [`Serialize`] and
+/// [`Deserialize`] directly because its [`ArrayIrValue::Array`] variant requires [`SerializedArray`]'s shared identity
+/// table and literal byte budget, and its [`ArrayIrValue::Reference`] variant holds process-local runtime state that is
+/// excluded from storable constants.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum SerializedArrayIrValue {
+    /// Array literal.
+    Array(Box<SerializedArray>),
+
+    /// First-class dimension literal.
+    Dimension(DimensionValue),
+}
+
+impl SerializedArrayIrValue {
+    /// Encodes `value` into a [`SerializedArrayIrValue`] using `encoder`, rejecting [`ArrayIrValue::Reference`]
+    /// constants.
+    pub fn encode(value: &ArrayIrValue<Array>, encoder: &mut SerializationEncoder) -> Result<Self, SerializationError> {
+        match value {
+            ArrayIrValue::Array(value) => Ok(Self::Array(Box::new(value.encode(encoder)?))),
+            ArrayIrValue::Dimension(value) => Ok(Self::Dimension(value.clone())),
+            ArrayIrValue::Reference(_) => Err(TypeError::invalid("reference constants cannot be serialized").into()),
+        }
+    }
+
+    /// Reconstructs and validates an [`ArrayIrValue<Array>`] from this [`SerializedArrayIrValue`] using `decoder`.
+    pub fn decode(self, decoder: &SerializationDecoder) -> Result<ArrayIrValue<Array>, SerializationError> {
+        match self {
+            Self::Array(value) => Ok(ArrayIrValue::Array(Array::decode(*value, decoder)?)),
+            Self::Dimension(value) => Ok(ArrayIrValue::Dimension(value)),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
 
-    use crate::arrays::arrays::Array;
     use crate::arrays::operations::ArrayIrOperation;
     use crate::arrays::types::data::DataType;
-    use crate::arrays::types::dimensions::{Dimension, DimensionBounds, DimensionVariable, Shape};
+    use crate::arrays::types::dimensions::{
+        Dimension, DimensionBounds, DimensionVariable, MAX_DIMENSION_EXTENT, Shape,
+    };
     use crate::captures::CaptureReference;
     use crate::contexts::{Context, StagingContext};
     use crate::differentiation::DifferentiationTracer;
     use crate::operations::ConstantOperation;
     use crate::parameters::Placeholder;
     use crate::partial::PartialTracer;
-    use crate::programs::{Atom, Program, ProgramBuilder, Region, RegionArena, RegionId};
+    use crate::programs::{Atom, Program, ProgramBuilder, Region, RegionArena, RegionId, SerializationMode};
     use crate::tests::literal_hash_of;
     use crate::tracing::{Tracer, TracingContext};
 
@@ -664,5 +755,31 @@ mod tests {
         assert_projection::<DifferentiationTracer<TestContext>>();
         assert_reference_projection::<PartialTracer<TestContext>>();
         assert_reference_projection::<DifferentiationTracer<TestContext>>();
+    }
+
+    #[test]
+    fn test_array_ir_value_serialization() {
+        let array_value = ArrayIrValue::Array(Array::scalar(-0.0f32).unwrap());
+        let mut encoder = SerializationEncoder::new(SerializationMode::Transport);
+        let array_wire = array_value.encode(&mut encoder).unwrap();
+        let decoded_array = ArrayIrValue::decode(array_wire, &SerializationDecoder::new(vec![])).unwrap();
+        assert!(decoded_array.literal_eq(&array_value));
+
+        let dimension_value = ArrayIrValue::<Array>::Dimension(DimensionValue::constant(3).unwrap());
+        let dimension_wire = dimension_value.encode(&mut encoder).unwrap();
+        assert_eq!(serde_json::to_string(&dimension_wire).unwrap(), r#"{"Dimension":{"extent":3}}"#);
+        assert_eq!(ArrayIrValue::decode(dimension_wire, &SerializationDecoder::new(vec![])), Ok(dimension_value));
+        if let Some(wide) = MAX_DIMENSION_EXTENT.checked_add(1) {
+            assert!(serde_json::from_str::<DimensionValue>(&format!(r#"{{"extent":{wide}}}"#)).is_err());
+        }
+
+        // Reference constants are rejected in both transport and key modes with the canonical `TypeError`.
+        let reference = ArrayIrValue::Reference(ArrayReference::new(Array::scalar(1.0f32).unwrap()));
+        for mode in [SerializationMode::Transport, SerializationMode::Key] {
+            assert_eq!(
+                reference.encode(&mut SerializationEncoder::new(mode)),
+                Err(SerializationError::Type(TypeError::invalid("reference constants cannot be serialized"))),
+            );
+        }
     }
 }

@@ -2,15 +2,19 @@ use std::borrow::Cow;
 use std::fmt::Display;
 use std::hash::{Hash, Hasher};
 
+use serde::{Deserialize, Deserializer, Serialize};
+
 use ryft_macros::Parameter;
 
 use crate::arrays::operations::DimensionOperation;
-use crate::arrays::types::dimensions::{Dimension, DimensionError, DimensionType, MAX_DIMENSION_EXTENT};
+use crate::arrays::types::dimensions::{
+    Dimension, DimensionError, DimensionType, MAX_DIMENSION_EXTENT, SerializedDimension,
+};
 use crate::contexts::EagerContext;
 use crate::parameters::Parameter;
 use crate::programs::{
-    Concretizable, LiteralIdentity, ProgramError, Type, TypeError, TypeIdentityRenaming, Typed, Value,
-    ValueDirectDispatch,
+    Concretizable, LiteralIdentity, ProgramError, SerializableValue, SerializationDecoder, SerializationEncoder,
+    SerializationError, Type, TypeError, TypeIdentityRenaming, Typed, Value, ValueDirectDispatch,
 };
 
 /// Checked host representation of a first-class runtime [`Dimension`] value. Its eager domain performs checked host
@@ -27,9 +31,11 @@ use crate::programs::{
 /// the symbolic types at which to stage its inputs explicitly. Refer to the documentation of
 /// [`CompiledFunctionDispatcher::with_staged_input_types`](crate::CompiledFunctionDispatcher::with_staged_input_types)
 /// for more information on that.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Parameter)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Parameter, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DimensionValue {
     /// Concrete non-negative extent of this [`DimensionValue`].
+    #[serde(deserialize_with = "deserialize_dimension_extent")]
     extent: usize,
 }
 
@@ -121,11 +127,48 @@ impl LiteralIdentity for DimensionValue {
     }
 }
 
+impl SerializableValue for DimensionValue {
+    type Wire = Self;
+    type TypeWire = SerializedDimension;
+
+    #[inline]
+    fn encode_type(
+        r#type: &DimensionType,
+        encoder: &mut SerializationEncoder,
+    ) -> Result<SerializedDimension, SerializationError> {
+        r#type.encode(encoder)
+    }
+
+    #[inline]
+    fn decode_type(
+        wire: SerializedDimension,
+        decoder: &SerializationDecoder,
+    ) -> Result<DimensionType, SerializationError> {
+        DimensionType::decode(wire, decoder)
+    }
+
+    #[inline]
+    fn encode_value(&self, _encoder: &mut SerializationEncoder) -> Result<Self, SerializationError> {
+        Ok(self.clone())
+    }
+
+    #[inline]
+    fn decode_value(wire: Self, _decoder: &SerializationDecoder) -> Result<Self, SerializationError> {
+        Ok(wire)
+    }
+}
+
 impl Concretizable<usize> for DimensionValue {
     #[inline]
     fn concretize(&self) -> Result<usize, ProgramError> {
         Ok(self.extent)
     }
+}
+
+/// Deserializes a concrete dimension extent while enforcing [`DimensionValue::constant`] invariants.
+fn deserialize_dimension_extent<'de, D: Deserializer<'de>>(deserializer: D) -> Result<usize, D::Error> {
+    let extent = usize::deserialize(deserializer)?;
+    DimensionValue::constant(extent).map(|value| value.extent()).map_err(serde::de::Error::custom)
 }
 
 #[cfg(test)]
