@@ -81,7 +81,6 @@ pub enum KernelSerializationError {
 impl From<SerializationError> for KernelSerializationError {
     fn from(error: SerializationError) -> Self {
         match error {
-            SerializationError::Schema { version } => Self::Schema { version },
             SerializationError::Unsupported { feature } => Self::Unsupported { feature },
             SerializationError::Invalid { message } => Self::Invalid { message },
             SerializationError::Program(error) => Self::Program(error),
@@ -365,7 +364,7 @@ mod tests {
     #[test]
     fn test_kernel_serialization_error() {
         assert_eq!(
-            KernelSerializationError::from(SerializationError::schema(999)).to_string(),
+            KernelSerializationError::Schema { version: 999 }.to_string(),
             "unsupported kernel source schema version 999",
         );
         assert_eq!(

@@ -2504,14 +2504,14 @@ mod tests {
         let mut encoder = SerializationEncoder::new();
         encoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 2).unwrap();
         let operation = ArrayOperation::<Array>::Reduce(unsharded);
-        let wire = operation.encode_operation(&[], &mut encoder).unwrap();
+        let wire = operation.encode(&[], &mut encoder).unwrap();
         assert_eq!(
             encoder.validate_records(1),
             Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
         let decoder = SerializationDecoder::new(Vec::new());
         decoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 2).unwrap();
-        assert_eq!(ArrayOperation::decode_operation(wire, &[], &decoder), Ok(operation));
+        assert_eq!(ArrayOperation::decode(wire, &[], &decoder), Ok(operation));
         assert_eq!(
             decoder.validate_records(1),
             Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
@@ -2536,14 +2536,14 @@ mod tests {
         let mut sharded_encoder = SerializationEncoder::new();
         sharded_encoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 4).unwrap();
         let operation = ArrayOperation::<Array>::Reduce(sharded);
-        let wire = operation.encode_operation(&[], &mut sharded_encoder).unwrap();
+        let wire = operation.encode(&[], &mut sharded_encoder).unwrap();
         assert_eq!(
             sharded_encoder.validate_records(1),
             Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
         let sharded_decoder = SerializationDecoder::new(Vec::new());
         sharded_decoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 4).unwrap();
-        assert_eq!(ArrayOperation::decode_operation(wire, &[], &sharded_decoder), Ok(operation));
+        assert_eq!(ArrayOperation::decode(wire, &[], &sharded_decoder), Ok(operation));
         assert_eq!(
             sharded_decoder.validate_records(1),
             Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),

@@ -4698,7 +4698,7 @@ mod tests {
         let mut encoder = SerializationEncoder::new();
         encoder.validate_records(already_used).unwrap();
         let operation = ArrayIrOperation::<Array>::Broadcast(operation);
-        let wire = operation.encode_operation(&[], &mut encoder).unwrap();
+        let wire = operation.encode(&[], &mut encoder).unwrap();
         assert_eq!(
             encoder.validate_records(1),
             Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
@@ -4706,7 +4706,7 @@ mod tests {
 
         let decoder = SerializationDecoder::new(Vec::new());
         decoder.validate_records(already_used).unwrap();
-        assert_eq!(ArrayIrOperation::decode_operation(wire, &[], &decoder), Ok(operation));
+        assert_eq!(ArrayIrOperation::decode(wire, &[], &decoder), Ok(operation));
         assert_eq!(
             decoder.validate_records(1),
             Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),

@@ -855,14 +855,14 @@ impl<Extension: KernelExtension> SerializableOperation<ArrayIrValue<Array>> for 
         decoder.validate_records(reference_transform_nested_record_count(transform))
     }
 
-    fn encode_operation(
+    fn encode(
         &self,
         input_types: &[ArrayIrType],
         encoder: &mut SerializationEncoder,
     ) -> Result<SerializedKernelOperation, SerializationError> {
         Ok(match self {
             Self::Portable(operation) => {
-                SerializedKernelOperation::Portable(operation.encode_operation(input_types, encoder)?)
+                SerializedKernelOperation::Portable(operation.encode(input_types, encoder)?)
             }
             Self::Call(operation) => {
                 return Err(SerializationError::unsupported(format!("nested `{}`", operation.name())));
@@ -895,14 +895,14 @@ impl<Extension: KernelExtension> SerializableOperation<ArrayIrValue<Array>> for 
         })
     }
 
-    fn decode_operation(
+    fn decode(
         wire: SerializedKernelOperation,
         input_types: &[ArrayIrType],
         decoder: &SerializationDecoder,
     ) -> Result<Self, SerializationError> {
         Ok(match wire {
             SerializedKernelOperation::Portable(wire) => {
-                Self::Portable(ArrayIrOperation::decode_operation(wire, input_types, decoder)?)
+                Self::Portable(ArrayIrOperation::decode(wire, input_types, decoder)?)
             }
             SerializedKernelOperation::Scratch(wire) => Self::Scratch(ScratchOperation::decode(wire, decoder)?),
             SerializedKernelOperation::TileLoad(operation) => {
@@ -997,7 +997,7 @@ impl<Extension: KernelExtension> SemanticKeyOperation<ArrayIrValue<Array>> for K
                 }
                 KernelOperationKey::Extension(key)
             }
-            _ => KernelOperationKey::Wire(self.encode_operation(input_types, encoder.encoder())?),
+            _ => KernelOperationKey::Wire(self.encode(input_types, encoder.encoder())?),
         })
     }
 }
@@ -3001,7 +3001,7 @@ pub(crate) mod tests {
         let call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), vec![]).unwrap();
         let nested_call = KernelOperation::<TestExtension>::Call(call);
         assert_eq!(
-            nested_call.encode_operation(&[], &mut SerializationEncoder::new()),
+            nested_call.encode(&[], &mut SerializationEncoder::new()),
             Err(SerializationError::unsupported("nested `kernel_call`")),
         );
         let call_key = nested_call.encode_operation_key(&[], &mut SemanticKeyEncoder::new()).unwrap();
@@ -3012,7 +3012,7 @@ pub(crate) mod tests {
 
         let extension = KernelOperation::Extension(TestExtension::HiddenKey { key: 42, exact: true });
         assert_eq!(
-            extension.encode_operation(&[], &mut SerializationEncoder::new()),
+            extension.encode(&[], &mut SerializationEncoder::new()),
             Err(SerializationError::unsupported("kernel extension `hidden_key_extension`")),
         );
         let extension_key = extension.encode_operation_key(&[], &mut SemanticKeyEncoder::new()).unwrap();
@@ -3021,14 +3021,14 @@ pub(crate) mod tests {
         );
 
         let atomic_add = KernelOperation::<NoKernelExtension>::from(MaskedAtomicAddUpdateOperation::new());
-        let wire = atomic_add.encode_operation(&[], &mut SerializationEncoder::new()).unwrap();
+        let wire = atomic_add.encode(&[], &mut SerializationEncoder::new()).unwrap();
         assert_eq!(serde_json::to_string(&wire).unwrap(), r#""MaskedAtomicAddUpdate""#);
         assert_eq!(
             atomic_add.encode_operation_key(&[], &mut SemanticKeyEncoder::new()),
             Ok(KernelOperationKey::Wire(wire.clone())),
         );
         assert_eq!(
-            KernelOperation::<NoKernelExtension>::decode_operation(wire, &[], &SerializationDecoder::new(Vec::new())),
+            KernelOperation::<NoKernelExtension>::decode(wire, &[], &SerializationDecoder::new(Vec::new())),
             Ok(atomic_add)
         );
     }

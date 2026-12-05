@@ -3,7 +3,7 @@ use std::fmt::Display;
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 
-use crate::programs::serialization::BoundedCollection;
+use crate::programs::serialization::deserialize_bounded_collection;
 use crate::programs::{MAXIMUM_SERIALIZED_LAYOUT_TILES, deserialize_bounded_records};
 
 /// Represents [`Layout`]-related errors.
@@ -271,7 +271,7 @@ impl From<StridedLayout> for Layout {
 /// Deserializes the nested [`Tile`]s of a [`TiledLayout`], accepting at most [`MAXIMUM_SERIALIZED_LAYOUT_TILES`]
 /// of them.
 fn deserialize_bounded_tiles<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Tile>, D::Error> {
-    Ok(BoundedCollection::<Tile, MAXIMUM_SERIALIZED_LAYOUT_TILES>::deserialize(deserializer)?.0)
+    deserialize_bounded_collection::<_, _, MAXIMUM_SERIALIZED_LAYOUT_TILES>(deserializer)
 }
 
 #[cfg(test)]

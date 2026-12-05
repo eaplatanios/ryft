@@ -4214,14 +4214,14 @@ mod tests {
         let mut encoder = SerializationEncoder::new();
         encoder.validate_records(already_used).unwrap();
         let operation = ArrayIrOperation::<Array>::Reshape(proven.clone());
-        let wire = operation.encode_operation(&proven_inputs, &mut encoder).unwrap();
+        let wire = operation.encode(&proven_inputs, &mut encoder).unwrap();
         assert_eq!(
             encoder.validate_records(1),
             Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
         let decoder = SerializationDecoder::new(Vec::new());
         decoder.validate_records(already_used).unwrap();
-        assert_eq!(ArrayIrOperation::decode_operation(wire, &proven_inputs, &decoder), Ok(operation));
+        assert_eq!(ArrayIrOperation::decode(wire, &proven_inputs, &decoder), Ok(operation));
         assert_eq!(
             decoder.validate_records(1),
             Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),

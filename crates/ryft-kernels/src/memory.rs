@@ -3108,7 +3108,7 @@ mod tests {
         // The two transforms and one slice axis bring the record count to the limit.
         let mut encoder = SerializationEncoder::new();
         encoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 3)?;
-        let wire = <KernelOperation>::WindowMask(viewed.clone()).encode_operation(&[], &mut encoder)?;
+        let wire = <KernelOperation>::WindowMask(viewed.clone()).encode(&[], &mut encoder)?;
         assert_eq!(
             encoder.validate_records(1),
             Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
@@ -3118,7 +3118,7 @@ mod tests {
         let decoder = SerializationDecoder::new(Vec::new());
         decoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 3)?;
         assert_eq!(
-            <KernelOperation>::decode_operation(wire, &[], &decoder),
+            <KernelOperation>::decode(wire, &[], &decoder),
             Ok(<KernelOperation>::WindowMask(viewed.clone())),
         );
         assert_eq!(
