@@ -325,18 +325,23 @@ pub struct CompilationKey {
     persistent_bytes: Arc<[u8]>,
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 impl CompilationKey {
+    /// Returns the complete canonical compilation contract, compared and hashed without reducing it to a fingerprint.
+    #[inline]
+    pub fn exact_bytes(&self) -> &[u8] {
+        &self.exact_bytes
+    }
+
     /// Returns the canonical compilation contract that addresses the executable in persistent caches and artifact
     /// exchanges.
     #[inline]
-    pub(super) fn persistent_bytes(&self) -> &[u8] {
+    pub fn persistent_bytes(&self) -> &[u8] {
         &self.persistent_bytes
     }
 }
 
 impl PartialEq for CompilationKey {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
         self.exact_bytes == other.exact_bytes
     }
@@ -345,6 +350,7 @@ impl PartialEq for CompilationKey {
 impl Eq for CompilationKey {}
 
 impl Hash for CompilationKey {
+    #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.exact_bytes.hash(state);
     }
@@ -357,9 +363,10 @@ impl LoweredProgram {
     ///
     /// Returns [`ProgramError::UnsupportedOperation`] for a program without a target identity (refer to
     /// [`LoweredProgram::required_identity`]), and [`CompilationError::EncodingFailed`] when the key cannot be encoded.
-    pub(super) fn compilation_key(&self) -> Result<CompilationKey, Error> {
+    pub fn compilation_key(&self) -> Result<CompilationKey, Error> {
         let invocation = self.invocation();
         let identity = self.required_identity()?;
+
         let encode = |module: &str, compilation_options: &[u8], positional_devices: bool| -> Result<Arc<[u8]>, Error> {
             let key = PersistentKey {
                 schema_version: PERSISTENT_KEY_SCHEMA_VERSION,
@@ -373,13 +380,16 @@ impl LoweredProgram {
                 invocation: PersistentInvocation::encode(invocation, positional_devices)?,
                 identity,
             };
+
             let bytes = serde_json::to_vec(&key).map_err(|error| {
                 Error::Compilation(CompilationError::EncodingFailed {
                     reason: format!("persistent compilation key: {error}"),
                 })
             })?;
+
             Ok(bytes.into())
         };
+
         let compilation_options = invocation.pjrt_compilation_options().encode_canonical();
         let exact_bytes = encode(self.stable_hlo(), compilation_options.as_slice(), false)?;
         let positional_devices = identity.identifies_devices_by_position();
@@ -388,9 +398,12 @@ impl LoweredProgram {
         let location_free_digest = hex::encode(self.digest());
         let persistent_bytes =
             encode(&location_free_digest, persistent_compilation_options.as_slice(), positional_devices)?;
+
         Ok(CompilationKey { exact_bytes, persistent_bytes })
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Key of the eager dispatch cache of a [`Session`](crate::Session), which maps one eager operation application
 /// directly to its compiled program so that a repeated application skips tracing, lowering, and the construction of
