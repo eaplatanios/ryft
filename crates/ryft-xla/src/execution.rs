@@ -610,7 +610,7 @@ impl Session {
     ///
     /// The backend may execute inline or return pending arrays and a completion fence. This function adds no wait
     /// solely because public outputs are empty. Bounded dynamic boundaries can introduce additional waits. Inputs
-    /// below their bounds are padded to those bounds on their devices before launch (refer to
+    /// below their bounds are padded to those bounds before launch (refer to
     /// `Self::materialize_bounded_dynamic_inputs`), and each dynamic output reads its hidden extent scalar before
     /// constructing the logical output type. Erased inputs of the zero data type await producer completion before
     /// launch because they have no physical buffer to carry that dependency.
@@ -1697,25 +1697,37 @@ impl Session {
     /// input. An input of the zero data type is not placed before this point, and its devices may be ones that each
     /// process chose on its own, which an explicit upload would then name as if every process knew them.
     ///
-    /// Every bounded input takes one of three paths:
+    /// Every bounded input takes one of four paths:
     ///
     ///   - An input whose actual shape equals its bound is passed through as it is.
-    ///   - A smaller input is padded on its devices with zeros after its last element along every axis, by applying
-    ///     [`Pad`] to it through this session. The padding is an ordinary eager operation, so its compiled program is
-    ///     cached by the session per input type and padding amounts, no data moves through the host, and the padded
-    ///     array is owned by the returned inputs alone. Nothing is retained on the source array, so the copy with the
-    ///     bound shape is released as soon as the execution that consumes it lets go of it.
+    ///   - A smaller input whose storage at its bound is at most the limit of this session (refer to
+    ///     [`SessionBuilder::host_padding_byte_limit`](crate::SessionBuilder::host_padding_byte_limit)) is padded on
+    ///     the host with zeros after its last element along every axis. Its bytes are read back and uploaded at the
+    ///     bound in the background (refer to [`Array::from_host_buffer_in_background`]), with the mesh, the sharding,
+    ///     the memory, and the layout of the input. Nothing is compiled, so the many shapes that such an input can
+    ///     take below one bound (e.g., the token indices of a function with bucketed input extents) cost no program
+    ///     each.
+    ///   - Any other smaller input is padded on its devices in the same way, by applying [`Pad`] to it through this
+    ///     session. That is an input with more storage at its bound, an input of a plugin that hands out no buffers
+    ///     for background uploads, and an input whose value one host array cannot hold (refer to
+    ///     [`Array::validate_host_readback`]). The padding is an ordinary eager operation, so its compiled program is
+    ///     cached by the session per input type and padding amounts, and no data moves through the host.
     ///   - A zero-space input below its bound is passed through as well, because
     ///     [`Self::materialize_zero_space_carriers`] synthesizes its carrier with the bound shape directly.
     ///
+    /// A padded array is owned by the returned inputs alone. Nothing is retained on the source array, so the copy
+    /// with the bound shape is released as soon as the execution that consumes it lets go of it.
+    ///
     /// The padded arrays may still be pending when this function returns. The executable that takes them as inputs
-    /// waits for them, and a failure of the padding surfaces as a failure of that execution.
+    /// waits for them, and a failure of the padding, or of an input that is padded on the host, surfaces as a failure
+    /// of that execution.
     ///
     /// # Errors
     ///
     /// Returns [`ProgramError::InvalidArgument`] if a bounded input has no static bound shape or no static runtime
     /// shape, exceeds its bound, has shards in other processes while it is below its bound, or has an extent that does
-    /// not fit in an `i32`. Errors of the padding operation and of the uploads of the scalars are returned unchanged.
+    /// not fit in an `i32`. Errors of starting a padding on the host, of the padding operation, and of the uploads of
+    /// the scalars are returned unchanged.
     fn materialize_bounded_dynamic_inputs(
         &self,
         mesh: &DeviceMesh,
@@ -1802,12 +1814,44 @@ impl Session {
                         "cannot pad runtime shape `{actual_extents:?}` into bounded physical shape `{bound_extents:?}`",
                     ),
                 })?;
+
+            // An input with little storage at its bound is padded on the host, which compiles nothing. Its bytes are
+            // read back and uploaded at the bound in the background, so this function does not wait for the input.
+            // The padded array keeps the mesh, the sharding, the memory, and the declared layout of the input. A
+            // plugin without host to device transfer managers hands out no target buffers, and an input whose value
+            // one host array cannot hold cannot be read back, so both are padded on their devices below instead.
+            let data_type = input.data_type();
+            let input_type = input.r#type();
+            let element_size = data_type.size_in_bytes()?;
+            let bound_byte_count =
+                bound_extents.iter().try_fold(element_size, |count, extent| count.checked_mul(*extent));
+            if bound_byte_count.is_some_and(|count| count <= self.host_padding_byte_limit())
+                && input.validate_host_readback().is_ok()
+            {
+                let source = input.clone();
+                let (actual_extents, bound_extents) = (actual_extents.to_vec(), bound_extents.to_vec());
+                let padded = Array::from_host_buffer_in_background(
+                    self,
+                    input_type.as_ref().clone().with_shape(physical_shape.clone()),
+                    input.mesh().clone(),
+                    input.sharding().clone(),
+                    input.host_readback_fence()?,
+                    move || {
+                        let bytes = source.copy_to_host_bytes()?;
+                        Ok(pad_row_major_bytes(&bytes, element_size, &actual_extents, &bound_extents))
+                    },
+                    Error::into_pjrt_error,
+                )?;
+                if let Some(padded) = padded {
+                    executable_inputs[executable_input_index] = padded;
+                    continue;
+                }
+            }
+
             // The padding value lives in the memory of the input, as `Pad` requires, a scalar has no layout, and it
             // carries the completed reductions and the manual variation that the type of the input records, which
             // `Pad` requires of it.
             let rank = padding.len();
-            let data_type = input.data_type();
-            let input_type = input.r#type();
             let mut zero_sharding = Sharding::replicated(input.sharding().mesh().clone(), 0);
             if let Some(input_sharding) = input_type.sharding() {
                 zero_sharding = zero_sharding
@@ -1816,7 +1860,7 @@ impl Session {
             }
             let zero_type =
                 ArrayType::scalar(data_type).with_memory(input_type.memory()).with_sharding(zero_sharding)?;
-            let zero_bytes = vec![0u8; data_type.size_in_bytes()?];
+            let zero_bytes = vec![0u8; element_size];
             let zero = Array::from_host_buffer(self, zero_type, input.mesh().clone(), None, zero_bytes)?;
 
             // The operation runs in this session, which executes the program and is not necessarily the session of
@@ -2294,6 +2338,40 @@ fn validate_compiled_output_refinements(
         )
         .map_err(ProgramError::from)
         .map_err(Into::into)
+}
+
+/// Returns the dense row-major bytes of an array with the extents `bound` that holds the array with the extents
+/// `actual` and the dense row-major `bytes` at its origin and zeros everywhere else. Every extent of `actual` must be
+/// at most the extent of `bound` along the same axis, and `element_size` is the size of one element in bytes.
+fn pad_row_major_bytes(bytes: &[u8], element_size: usize, actual: &[usize], bound: &[usize]) -> Vec<u8> {
+    let mut padded = vec![0u8; bound.iter().product::<usize>() * element_size];
+    if bytes.is_empty() {
+        return padded;
+    }
+
+    // The elements along the axes that follow the last padded axis are contiguous in both arrays, so they are
+    // copied together with the elements along that axis.
+    let Some(last_padded_axis) = actual.iter().zip(bound).rposition(|(actual, bound)| actual != bound) else {
+        padded.copy_from_slice(bytes);
+        return padded;
+    };
+    let run = actual[last_padded_axis..].iter().product::<usize>() * element_size;
+    let strides = (0..last_padded_axis)
+        .map(|axis| bound[axis + 1..].iter().product::<usize>() * element_size)
+        .collect::<Vec<_>>();
+    let mut index = vec![0usize; last_padded_axis];
+    for source in bytes.chunks_exact(run) {
+        let offset = index.iter().zip(&strides).map(|(index, stride)| index * stride).sum::<usize>();
+        padded[offset..offset + run].copy_from_slice(source);
+        for axis in (0..last_padded_axis).rev() {
+            index[axis] += 1;
+            if index[axis] < actual[axis] {
+                break;
+            }
+            index[axis] = 0;
+        }
+    }
+    padded
 }
 
 #[cfg(test)]
@@ -3692,9 +3770,9 @@ mod tests {
             );
         }
 
-        // Besides the compiled function, the session caches the padding program of the one input shape that is below
-        // its bound.
-        assert_eq!(session.cached_program_count(), 2);
+        // The session caches the compiled function alone. The input that is below its bound is padded on the host,
+        // which compiles nothing.
+        assert_eq!(session.cached_program_count(), 1);
 
         // Dynamic tensor partitioning remains an explicit backend limitation rather than silently changing a user's
         // requested placement to replication. Types record no placement over auto mesh axes, so that placement is an
@@ -4848,6 +4926,9 @@ mod tests {
         );
         assert_eq!(padded[1].copy_to_host().unwrap().elements::<i32>().unwrap(), vec![4]);
 
+        // An input with this little storage at its bound is padded on the host, so the session compiled nothing.
+        assert_eq!(session.cached_program_count(), 0);
+
         // The padded array and the extent scalar are owned by the result alone. The source array retains neither, so
         // the source can still donate its buffers, and dropping the result releases both.
         assert!(padded[0].has_unique_shard_buffers());
@@ -4923,7 +5004,7 @@ mod tests {
                 .unwrap();
         let boundary_mapping = MlirProgramBoundaryMapping::new(std::slice::from_ref(&declared_type), &[]);
 
-        // The padding runs on the four devices and keeps the result sharded over them.
+        // The padded array keeps the sharding of the input over the four devices.
         let padded = session
             .materialize_bounded_dynamic_inputs(
                 &mesh,
@@ -4939,6 +5020,76 @@ mod tests {
         );
         assert_eq!(padded[0].shards().len(), 4);
         assert_eq!(padded[0].shards()[0].shape(), StaticShape::new(vec![2]));
+    }
+
+    #[test]
+    fn test_session_materialize_bounded_dynamic_inputs_pads_inputs_above_the_limit_on_their_devices() {
+        let client = cpu_client(4);
+        let mesh = DeviceMesh::new(
+            LogicalMesh::new(vec![MeshAxis::new("x", 4, MeshAxisType::Explicit).unwrap()]).unwrap(),
+            client
+                .addressable_devices()
+                .unwrap()
+                .iter()
+                .map(|device| Device::from_pjrt(device).unwrap())
+                .collect(),
+        )
+        .unwrap();
+        let sharding = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+
+        // The storage of the input at its bound, which is eight `f32` elements, is one byte above the limit.
+        let session = Session::builder().client(client).host_padding_byte_limit(31).build().unwrap();
+        let declared_type = bounded_vector_type(sharding.clone());
+        let actual_type = ArrayType::new_static(DataType::F32, [4]).with_sharding(sharding).unwrap();
+        let source_values = values_to_bytes::<f32>(&[1.0, 2.0, 3.0, 4.0]);
+        let source =
+            Array::from_host_buffer(&session, actual_type.clone(), mesh.clone(), None, source_values.as_slice())
+                .unwrap();
+        let boundary_mapping = MlirProgramBoundaryMapping::new(std::slice::from_ref(&declared_type), &[]);
+        let padded = session
+            .materialize_bounded_dynamic_inputs(
+                &mesh,
+                &boundary_mapping,
+                &[declared_type],
+                &[actual_type],
+                vec![source],
+            )
+            .unwrap();
+        assert_eq!(
+            padded[0].copy_to_host().unwrap().elements::<f32>().unwrap(),
+            vec![1.0, 2.0, 3.0, 4.0, 0.0, 0.0, 0.0, 0.0],
+        );
+        assert_eq!(padded[0].shards().len(), 4);
+
+        // The padding runs on the four devices as an eager operation, whose program the session caches.
+        assert_eq!(session.cached_program_count(), 1);
+    }
+
+    #[test]
+    fn test_session_materialize_bounded_dynamic_inputs_propagates_input_failures() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let declared_type = bounded_vector_type(Sharding::replicated(mesh.logical_mesh().clone(), 1));
+        let boundary_mapping = MlirProgramBoundaryMapping::new(std::slice::from_ref(&declared_type), &[]);
+
+        // The input has healthy buffers and a failed fence. Its padded copy is handed out before the input is read
+        // back and reports the failure of the input to whatever waits for it.
+        let (event, promise) = client.event(()).unwrap();
+        promise.set(Some(ryft_pjrt::Error::failed_precondition("values differ"))).unwrap();
+        let failed = f32_vector(&session, &mesh, &[1.0, 2.0]).with_execution_fence(ExecutionFence::new(vec![event]));
+        let actual_type = failed.r#type().into_owned();
+        let padded = session
+            .materialize_bounded_dynamic_inputs(
+                &mesh,
+                &boundary_mapping,
+                std::slice::from_ref(&declared_type),
+                std::slice::from_ref(&actual_type),
+                vec![failed],
+            )
+            .unwrap();
+        assert_eq!(padded[0].shape(), StaticShape::new(vec![8]));
+        assert_eq!(padded[0].block_until_ready().map_err(|error| error.to_string()), Err("values differ".to_string()));
     }
 
     #[test]
@@ -4980,9 +5131,13 @@ mod tests {
     fn test_session_materialize_bounded_dynamic_inputs_pads_inputs_in_host_memory() {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap();
         let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
-        for memory in [Memory::Host { pinned: true }, Memory::Host { pinned: false }] {
+
+        // A session with the first limit pads the input on the host and one with the second limit on its device.
+        let limits = [usize::MAX, 0];
+        let memories = [Memory::Host { pinned: true }, Memory::Host { pinned: false }];
+        for (limit, memory) in limits.into_iter().flat_map(|limit| memories.map(|memory| (limit, memory))) {
+            let session = Session::builder().client(client).host_padding_byte_limit(limit).build().unwrap();
             let declared_type = bounded_vector_type(replicated.clone()).with_memory(memory);
             let identity = crate::compile::<_, ArrayType, ArrayType>(
                 |x: CompileTracer| x,
@@ -4998,8 +5153,8 @@ mod tests {
                 array.unwrap().to_placement(&session, memory).unwrap()
             };
 
-            // The padding value of an input below its bound lives in the memory of the input, as `Pad` requires, so
-            // the input is padded where it is, like an input at its bound is passed as it is.
+            // An input below its bound is padded into the memory that it is in, by an upload into that memory or by
+            // a padding value that lives in it, as `Pad` requires, like an input at its bound is passed as it is.
             for extent in [8, 3] {
                 let output = identity.executable().execute(&session, input(extent)).unwrap();
                 assert_eq!(output.r#type().memory(), memory);
@@ -5416,14 +5571,15 @@ mod tests {
 
     #[test]
     fn test_session_materialize_bounded_dynamic_inputs_pads_completed_reductions_and_manual_variation() {
-        // An input with a completed reduction or with manual variation is padded below its bound with a padding
-        // value that carries the same markers, which `Pad` requires of it. Before, the padding value was plainly
-        // replicated and padding rejected the input below its bound.
+        // An input with a completed reduction or with manual variation is padded below its bound, on the host by an
+        // upload that carries the same markers and on its device with a padding value that carries them, which `Pad`
+        // requires of it. Before, the padding value was plainly replicated and padding rejected the input below its
+        // bound. A session with the first limit pads the input on the host and one with the second limit on its device.
         let client = cpu_client(1);
-        let session = Session::builder().client(client).build().unwrap();
-        for (axis_type, varies) in
-            [(MeshAxisType::Explicit, false), (MeshAxisType::Manual, false), (MeshAxisType::Manual, true)]
-        {
+        let limits = [usize::MAX, 0];
+        let markers = [(MeshAxisType::Explicit, false), (MeshAxisType::Manual, false), (MeshAxisType::Manual, true)];
+        for (limit, (axis_type, varies)) in limits.into_iter().flat_map(|limit| markers.map(|marker| (limit, marker))) {
+            let session = Session::builder().client(client).host_padding_byte_limit(limit).build().unwrap();
             let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 1, axis_type).unwrap()]).unwrap();
             let mesh = DeviceMesh::new(logical_mesh.clone(), domain_mesh(client, "x", 1).devices().to_vec()).unwrap();
             let replicated = Sharding::replicated(logical_mesh, 1);
@@ -5458,10 +5614,16 @@ mod tests {
                     .map(|output| output.copy_to_host().unwrap().elements::<f32>().unwrap())
                     .map_err(|error| error.to_string())
             };
+            assert_eq!(execute(4), Ok(vec![1.0, 2.0, 3.0, 4.0]), "{limit} {axis_type:?} {varies}");
+            let program_count = session.cached_program_count();
+            assert_eq!(execute(2), Ok(vec![1.0, 2.0]), "{limit} {axis_type:?} {varies}");
+
+            // Only the padding on the device compiles a program.
+            let padding_program_count = usize::from(limit == 0);
             assert_eq!(
-                (execute(4), execute(2)),
-                (Ok(vec![1.0, 2.0, 3.0, 4.0]), Ok(vec![1.0, 2.0])),
-                "{axis_type:?} {varies}",
+                session.cached_program_count() - program_count,
+                padding_program_count,
+                "{limit} {axis_type:?} {varies}",
             );
         }
     }
@@ -6368,5 +6530,24 @@ mod tests {
 
         completion.complete(Ok(()));
         assert_eq!(read_first_shard::<f32>(client, &reference.read().unwrap()), vec![3.0]);
+    }
+
+    #[test]
+    fn test_pad_row_major_bytes() {
+        // The elements stay at the origin and zeros follow them along every padded axis.
+        assert_eq!(pad_row_major_bytes(&[1, 2], 1, &[2], &[4]), vec![1, 2, 0, 0]);
+        assert_eq!(pad_row_major_bytes(&[1, 2, 3, 4], 1, &[2, 2], &[3, 4]), vec![1, 2, 0, 0, 3, 4, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(pad_row_major_bytes(&[1, 2, 3, 4], 1, &[2, 2], &[3, 2]), vec![1, 2, 3, 4, 0, 0]);
+        assert_eq!(pad_row_major_bytes(&[1, 2, 3, 4], 1, &[2, 2], &[2, 3]), vec![1, 2, 0, 3, 4, 0]);
+
+        // Elements of several bytes move as a whole, also when only an axis in the middle is padded.
+        assert_eq!(
+            pad_row_major_bytes(&[1, 1, 2, 2, 3, 3, 4, 4], 2, &[2, 1, 2], &[2, 2, 2]),
+            vec![1, 1, 2, 2, 0, 0, 0, 0, 3, 3, 4, 4, 0, 0, 0, 0],
+        );
+
+        // An array at its bound keeps its bytes, and an array without elements becomes all zeros.
+        assert_eq!(pad_row_major_bytes(&[1, 2, 3, 4], 1, &[2, 2], &[2, 2]), vec![1, 2, 3, 4]);
+        assert_eq!(pad_row_major_bytes(&[], 1, &[0, 2], &[2, 2]), vec![0, 0, 0, 0]);
     }
 }

@@ -629,9 +629,7 @@ struct BucketedArrayTypeKey {
 /// One static extent or canonical variable index of a [`BucketedArrayTypeKey`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 enum BucketedDimensionKey {
-    /// Statically known extent. Bucketing rewrites every static input axis into a bounded dynamic axis, so this
-    /// variant is unreachable for signatures produced today. It is retained so that the normalization stays total over
-    /// [`Dimension`].
+    /// Exact extent of an axis that the bucketing policy does not select.
     Static(usize),
 
     /// Index of the axis' dimension variable in [`BucketedDispatchSignature::variables`].
@@ -667,7 +665,7 @@ struct PersistentKey<'o> {
 fn normalize_dispatch_signature<T>(
     mut inputs: Vec<(Type, T)>,
     options: &CompilationOptions,
-    bucketing: Option<InputExtentBucketing>,
+    bucketing: Option<&InputExtentBucketing>,
 ) -> Result<(DispatchKey, Arc<[Type]>), Error> {
     apply_shardings(
         inputs.iter_mut().map(|(r#type, _)| r#type),
@@ -696,6 +694,42 @@ fn normalize_dispatch_signature<T>(
                     .to_string(),
             }));
         }
+        // Each axis that the policy names must be an axis of an input, and of only one bucketed dimension.
+        let dimensions = bucketing.dimensions();
+        for (dimension_index, (axes, _)) in dimensions.iter().enumerate() {
+            for (axis_index, &(input_index, axis)) in axes.iter().enumerate() {
+                let Some((r#type, _)) = inputs.get(input_index) else {
+                    return Err(Error::Compilation(CompilationError::InvalidOptions {
+                        reason: format!(
+                            "input-extent bucketing selects input {input_index}, but the input count is {}",
+                            inputs.len(),
+                        ),
+                    }));
+                };
+                if let Type::Array(array_type) = r#type
+                    && axis >= array_type.rank()
+                {
+                    return Err(Error::Compilation(CompilationError::InvalidOptions {
+                        reason: format!(
+                            "input-extent bucketing selects axis {axis} of input {input_index}, which has rank {}",
+                            array_type.rank(),
+                        ),
+                    }));
+                }
+                if axes[..axis_index].contains(&(input_index, axis))
+                    || dimensions[..dimension_index].iter().any(|(axes, _)| axes.contains(&(input_index, axis)))
+                {
+                    return Err(Error::Compilation(CompilationError::InvalidOptions {
+                        reason: format!(
+                            "input-extent bucketing selects axis {axis} of input {input_index} more than once",
+                        ),
+                    }));
+                }
+            }
+        }
+
+        // The axes of one bucketed dimension share the variable that its first axis creates.
+        let mut dimension_variables = vec![None::<(usize, usize, usize, DimensionVariable)>; dimensions.len()];
         let mut variables = Vec::<DimensionVariable>::new();
         let mut bucketed_input_types = Vec::with_capacity(inputs.len());
         for (input_index, (r#type, _)) in inputs.iter_mut().enumerate() {
@@ -704,8 +738,8 @@ fn normalize_dispatch_signature<T>(
                 Type::Dimension(_) => {
                     return Err(Error::Compilation(CompilationError::InvalidOptions {
                         reason: format!(
-                            "input-extent bucketing only supports array inputs, but input {input_index} has first-class \
-                             dimension type `{type}`",
+                            "input-extent bucketing only supports array inputs, but input {input_index} has \
+                             first-class dimension type `{type}`",
                         ),
                     }));
                 }
@@ -717,33 +751,60 @@ fn normalize_dispatch_signature<T>(
                     }));
                 }
             };
-            let dimensions = array_type
-                .shape()
-                .dimensions()
-                .iter()
-                .enumerate()
-                .map(|(axis, dimension)| match dimension {
-                    Dimension::Static(extent) => {
-                        let bound = match bucketing {
-                            InputExtentBucketing::PowerOfTwo => extent.checked_next_power_of_two(),
-                        }
-                        .and_then(|bound| bound.checked_add(1))
-                        .ok_or_else(|| ProgramError::InvalidArgument {
-                            message: format!(
-                                "cannot select a finite input-extent bucket for input {input_index} axis {axis} with \
-                                 extent {extent}",
+            let mut bucketed_dimensions = Vec::with_capacity(array_type.rank());
+            for (axis, dimension) in array_type.shape().dimensions().iter().enumerate() {
+                let dimension_index = dimensions.iter().position(|(axes, _)| axes.contains(&(input_index, axis)));
+                let Dimension::Static(extent) = dimension else {
+                    if dimension_index.is_some() {
+                        return Err(Error::Compilation(CompilationError::InvalidOptions {
+                            reason: format!(
+                                "input-extent bucketing selects axis {axis} of input {input_index}, which is already \
+                                 dynamic",
                             ),
-                        })?;
-                        let bounds = DimensionBounds::new(0, Some(bound))?;
-                        Ok(Dimension::Dynamic(DimensionVariable::new(
-                            format!("input_{input_index}_axis_{axis}"),
-                            bounds,
-                        )))
+                        }));
                     }
-                    Dimension::Dynamic(variable) => Ok(Dimension::Dynamic(variable.clone())),
-                })
-                .collect::<Result<Vec<_>, ProgramError>>()?;
-            *array_type = array_type.clone().with_shape(Shape::new(dimensions));
+                    bucketed_dimensions.push(dimension.clone());
+                    continue;
+                };
+                if let Some(dimension_index) = dimension_index
+                    && let Some((first_input_index, first_axis, first_extent, variable)) =
+                        &dimension_variables[dimension_index]
+                {
+                    if first_extent != extent {
+                        return Err(ProgramError::InvalidArgument {
+                            message: format!(
+                                "input {input_index} axis {axis} has extent {extent}, but it is bucketed together \
+                                 with input {first_input_index} axis {first_axis}, which has extent {first_extent}",
+                            ),
+                        }
+                        .into());
+                    }
+                    bucketed_dimensions.push(Dimension::Dynamic(variable.clone()));
+                    continue;
+                }
+                let rule = dimension_index.map(|index| &dimensions[index].1).or(bucketing.default_bucketing());
+                let Some(rule) = rule else {
+                    bucketed_dimensions.push(Dimension::Static(*extent));
+                    continue;
+                };
+                let bound = rule.bound(*extent).and_then(|bound| bound.checked_add(1)).ok_or_else(|| {
+                    ProgramError::InvalidArgument {
+                        message: format!(
+                            "cannot select a finite input-extent bucket for input {input_index} axis {axis} with \
+                             extent {extent}",
+                        ),
+                    }
+                })?;
+                let variable = DimensionVariable::new(
+                    format!("input_{input_index}_axis_{axis}"),
+                    DimensionBounds::new(0, Some(bound))?,
+                );
+                if let Some(dimension_index) = dimension_index {
+                    dimension_variables[dimension_index] = Some((input_index, axis, *extent, variable.clone()));
+                }
+                bucketed_dimensions.push(Dimension::Dynamic(variable));
+            }
+            *array_type = array_type.clone().with_shape(Shape::new(bucketed_dimensions));
             bucketed_input_types.push(BucketedArrayTypeKey {
                 carrier: array_type.clone().with_shape(Shape::new(Vec::new())),
                 dimensions: array_type
@@ -778,6 +839,7 @@ fn normalize_dispatch_signature<T>(
 
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroUsize;
     use std::sync::Arc;
 
     use pretty_assertions::assert_eq;
@@ -799,7 +861,7 @@ mod tests {
     use crate::Platform;
     use crate::compilation::CompilationError;
     use crate::compilation::functions::stage;
-    use crate::compilation::options::CompilationOptions;
+    use crate::compilation::options::{CompilationOptions, ExtentBucketing};
     use crate::compilation::tests::external_reference_read_program;
     #[cfg(feature = "cuda-13")]
     use crate::sessions::tests::replicated_vector_type;
@@ -1566,7 +1628,8 @@ mod tests {
             .unwrap(),
         );
         let input_types = vec![input.r#type().into_owned()];
-        let options = CompilationOptions::new(mesh).with_input_extent_bucketing(InputExtentBucketing::PowerOfTwo);
+        let options = CompilationOptions::new(mesh)
+            .with_input_extent_bucketing(InputExtentBucketing::every_axis(ExtentBucketing::PowerOfTwo));
 
         let (key, staged_types, specialized_options) =
             Session::dispatch_signature(DispatchInputs::Call(vec![(input_types[0].clone(), None)]), &options).unwrap();
@@ -1783,7 +1846,6 @@ mod tests {
                 values_to_bytes(values.as_slice()).as_slice(),
             )
             .unwrap();
-            let mut programs_after_first_launch = None;
             for _ in 0..2 {
                 let output = compiled.executable().execute(&session, Value::Array(input.clone())).unwrap();
                 let Value::Array(output) = output else {
@@ -1795,11 +1857,9 @@ mod tests {
                     read_first_shard::<f32>(&client, &output),
                     values.iter().map(|value| value * 2.0).collect::<Vec<_>>()
                 );
-                // Materializing the input compiles a padding program for each concrete size. The repeat launch
-                // reuses both that padding program and the already loaded bounded executable.
-                let program_count = session.cached_program_count();
-                let expected_count = programs_after_first_launch.get_or_insert(program_count);
-                assert_eq!(program_count, *expected_count);
+                // The input is padded on the host, which compiles nothing, so every launch reuses the loaded
+                // bounded executable alone.
+                assert_eq!(session.cached_program_count(), 1);
             }
         }
 
@@ -1885,7 +1945,8 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
         let function: CompiledFunctionDispatcher<Session, (), Type, Type, _> = session.jit_with_options(
             |(), input| trace(input),
-            CompilationOptions::new(mesh.clone()).with_input_extent_bucketing(InputExtentBucketing::PowerOfTwo),
+            CompilationOptions::new(mesh.clone())
+                .with_input_extent_bucketing(InputExtentBucketing::every_axis(ExtentBucketing::PowerOfTwo)),
         );
         let call = |values: &[f32]| {
             let input = f32_vector(&session, &mesh, values);
@@ -1910,9 +1971,118 @@ mod tests {
         assert_eq!(statistics.compilation_requests, 2);
         assert_eq!(function.executable_specialization_count(), 2);
 
-        // Besides the two specializations, the session caches one padding program for each input shape that is below
-        // its bound, which here are the shapes `[3]` and `[5]`.
-        assert_eq!(session.cached_program_count(), 4);
+        // The session caches the two specializations alone. The inputs that are below their bounds, which here are
+        // those with the shapes `[3]` and `[5]`, are padded on the host, which compiles nothing.
+        assert_eq!(session.cached_program_count(), 2);
+    }
+
+    #[test]
+    fn test_normalize_dispatch_signature_buckets_selected_axes() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let bucketing = InputExtentBucketing::new()
+            .with_axes([(0, 0), (1, 0)], ExtentBucketing::Boundaries([4, 16].into()))
+            .with_axes([(1, 1)], ExtentBucketing::MultipleOf(NonZeroUsize::new(8).unwrap()));
+        let options = CompilationOptions::new(mesh).with_input_extent_bucketing(bucketing);
+        let matrix_type = |rows: usize, columns: usize| {
+            let dimensions = vec![CoreDimension::Static(rows), CoreDimension::Static(columns)];
+            Type::from(ArrayType::new(DataType::F32, Shape::new(dimensions)))
+        };
+        let signature = |first: Type, second: Type| {
+            normalize_dispatch_signature(vec![(first, ()), (second, ())], &options, options.input_extent_bucketing())
+                .unwrap()
+        };
+
+        // The two axes that are selected together share one variable with the bound of their bucket, the other
+        // selected axis has a variable of its own, and the axis that is not selected keeps its extent.
+        let (key, input_types) = signature(matrix_type(3, 7), matrix_type(3, 5));
+        let [Type::Array(first_type), Type::Array(second_type)] = input_types.as_ref() else {
+            panic!("bucketing must stage two array input types");
+        };
+        let [CoreDimension::Dynamic(rows), CoreDimension::Static(7)] = first_type.shape().dimensions() else {
+            panic!("bucketing must stage only the first axis of the first input as dynamic");
+        };
+        let [CoreDimension::Dynamic(shared_rows), CoreDimension::Dynamic(columns)] = second_type.shape().dimensions()
+        else {
+            panic!("bucketing must stage both axes of the second input as dynamic");
+        };
+        assert_eq!(rows, shared_rows);
+        assert_eq!(rows.name(), "input_0_axis_0");
+        assert_eq!(rows.bounds(), DimensionBounds::new(0, Some(5)).unwrap());
+        assert_eq!(columns.name(), "input_1_axis_1");
+        assert_eq!(columns.bounds(), DimensionBounds::new(0, Some(9)).unwrap());
+
+        // Calls whose selected axes land in the same buckets share one key, while a call in another bucket and a call
+        // that differs in the axis that is not selected have keys of their own.
+        assert_eq!(key, signature(matrix_type(4, 7), matrix_type(4, 8)).0);
+        assert_ne!(key, signature(matrix_type(5, 7), matrix_type(5, 5)).0);
+        assert_ne!(key, signature(matrix_type(3, 7), matrix_type(3, 9)).0);
+        assert_ne!(key, signature(matrix_type(3, 8), matrix_type(3, 5)).0);
+    }
+
+    #[test]
+    fn test_normalize_dispatch_signature_reuses_specializations_of_selected_axes() {
+        fn trace(
+            (x, y): (CompilationTracer<Session>, CompilationTracer<Session>),
+        ) -> Result<CompilationTracer<Session>, Error> {
+            let context = x.context().clone();
+            Ok(context.bind(AddOperation::new(), Vec::new(), &[x, y])?.remove(0))
+        }
+
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
+        let bucketing =
+            InputExtentBucketing::new().with_axes([(0, 0), (1, 0)], ExtentBucketing::Boundaries([4, 16].into()));
+        let function: CompiledFunctionDispatcher<Session, (), (Type, Type), Type, _> = session.jit_with_options(
+            |(), inputs| trace(inputs),
+            CompilationOptions::new(mesh.clone()).with_input_extent_bucketing(bucketing),
+        );
+        let matrix = |rows: usize, value: f32| {
+            let r#type = ArrayType::new_static(DataType::F32, [rows, 2])
+                .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 2))
+                .unwrap();
+            let bytes = values_to_bytes(&vec![value; rows * 2]);
+            Value::Array(Array::from_host_buffer(&session, r#type, mesh.clone(), None, bytes.as_slice()).unwrap())
+        };
+
+        // The function adds its inputs, which requires their row counts to be equal, so their row axes are bucketed
+        // together. Calls with 3 and with 4 rows share the specialization of the first bucket.
+        let three = function.execute((), (matrix(3, 1.0), matrix(3, 10.0))).unwrap();
+        assert_eq!(program_array(&three).shape(), StaticShape::new(vec![3, 2]));
+        assert_eq!(read_first_shard::<f32>(client, program_array(&three)), vec![11.0; 6]);
+        let four = function.execute((), (matrix(4, 1.0), matrix(4, 10.0))).unwrap();
+        assert_eq!(program_array(&four).shape(), StaticShape::new(vec![4, 2]));
+        assert_eq!(read_first_shard::<f32>(client, program_array(&four)), vec![11.0; 8]);
+        let five = function.execute((), (matrix(5, 1.0), matrix(5, 10.0))).unwrap();
+        assert_eq!(program_array(&five).shape(), StaticShape::new(vec![5, 2]));
+        assert_eq!(read_first_shard::<f32>(client, program_array(&five)), vec![11.0; 10]);
+
+        let statistics = function.statistics();
+        assert_eq!(statistics.dispatch_hits, 1);
+        assert_eq!(statistics.dispatch_misses, 2);
+        assert_eq!(function.executable_specialization_count(), 2);
+
+        // The session caches the two specializations alone. The inputs that are below their bounds, which here are
+        // those with the shapes `[3, 2]` and `[5, 2]`, are padded on the host along the row axis, which compiles
+        // nothing.
+        assert_eq!(session.cached_program_count(), 2);
+
+        // Axes that are bucketed together must have the same extent, and an extent above every boundary has no bucket.
+        assert_eq!(
+            function.execute((), (matrix(3, 1.0), matrix(2, 10.0))).err(),
+            Some(Error::from(ProgramError::InvalidArgument {
+                message: "input 1 axis 0 has extent 2, but it is bucketed together with input 0 axis 0, which has \
+                          extent 3"
+                    .to_string(),
+            })),
+        );
+        assert_eq!(
+            function.execute((), (matrix(17, 1.0), matrix(17, 10.0))).err(),
+            Some(Error::from(ProgramError::InvalidArgument {
+                message: "cannot select a finite input-extent bucket for input 0 axis 0 with extent 17".to_string(),
+            })),
+        );
     }
 
     #[test]
@@ -1924,9 +2094,10 @@ mod tests {
             .build()
             .unwrap()
             .with_device_mesh(single_device_mesh.clone());
-        let bucketing = Some(InputExtentBucketing::PowerOfTwo);
+        let bucketing = InputExtentBucketing::every_axis(ExtentBucketing::PowerOfTwo);
+        let bucketing = Some(&bucketing);
         let bucketed_options = CompilationOptions::new(single_device_mesh.clone())
-            .with_input_extent_bucketing(InputExtentBucketing::PowerOfTwo);
+            .with_input_extent_bucketing(InputExtentBucketing::every_axis(ExtentBucketing::PowerOfTwo));
         let dimension_type = DimensionType::new("extent", DimensionBounds::new(1, Some(5)).unwrap());
         assert!(matches!(
             normalize_dispatch_signature(vec![(dimension_type.clone().into(), ())], &bucketed_options, bucketing),
@@ -1963,7 +2134,7 @@ mod tests {
                 &external_reference_read_program(ArrayType::scalar(DataType::F32)),
                 1,
                 &CompilationOptions::new(single_device_mesh.clone())
-                    .with_input_extent_bucketing(InputExtentBucketing::PowerOfTwo),
+                    .with_input_extent_bucketing(InputExtentBucketing::every_axis(ExtentBucketing::PowerOfTwo)),
             ),
             Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi { reason }))
                 if reason == "external reference inputs do not support input-extent bucketing",
@@ -1971,7 +2142,7 @@ mod tests {
 
         let multi_device_client = cpu_client(2);
         let multi_device_options = CompilationOptions::new(domain_mesh(multi_device_client, "x", 2))
-            .with_input_extent_bucketing(InputExtentBucketing::PowerOfTwo);
+            .with_input_extent_bucketing(InputExtentBucketing::every_axis(ExtentBucketing::PowerOfTwo));
         let vector_type = ArrayType::new(DataType::F32, Shape::new(vec![CoreDimension::Static(3)]));
         assert!(matches!(
             normalize_dispatch_signature(vec![(vector_type.into(), ())], &multi_device_options, bucketing),
@@ -1994,10 +2165,95 @@ mod tests {
     }
 
     #[test]
+    fn test_normalize_dispatch_signature_rejects_invalid_axis_selections() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let vector_type =
+            |dimension: CoreDimension| Type::from(ArrayType::new(DataType::F32, Shape::new(vec![dimension])));
+
+        let options = CompilationOptions::new(mesh.clone())
+            .with_input_extent_bucketing(InputExtentBucketing::new().with_axes([(1, 0)], ExtentBucketing::PowerOfTwo));
+        assert!(matches!(
+            normalize_dispatch_signature(
+                vec![(vector_type(CoreDimension::Static(3)), ())],
+                &options,
+                options.input_extent_bucketing(),
+            ),
+            Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
+                if reason == "input-extent bucketing selects input 1, but the input count is 1",
+        ));
+
+        let options = CompilationOptions::new(mesh.clone())
+            .with_input_extent_bucketing(InputExtentBucketing::new().with_axes([(0, 1)], ExtentBucketing::PowerOfTwo));
+        assert!(matches!(
+            normalize_dispatch_signature(
+                vec![(vector_type(CoreDimension::Static(3)), ())],
+                &options,
+                options.input_extent_bucketing(),
+            ),
+            Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
+                if reason == "input-extent bucketing selects axis 1 of input 0, which has rank 1",
+        ));
+
+        // An axis belongs to one bucketed dimension, whether it is repeated in one selection or across two.
+        let options = CompilationOptions::new(mesh.clone()).with_input_extent_bucketing(
+            InputExtentBucketing::new().with_axes([(0, 0), (0, 0)], ExtentBucketing::PowerOfTwo),
+        );
+        assert!(matches!(
+            normalize_dispatch_signature(
+                vec![(vector_type(CoreDimension::Static(3)), ())],
+                &options,
+                options.input_extent_bucketing(),
+            ),
+            Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
+                if reason == "input-extent bucketing selects axis 0 of input 0 more than once",
+        ));
+        let options = CompilationOptions::new(mesh.clone()).with_input_extent_bucketing(
+            InputExtentBucketing::new()
+                .with_axes([(0, 0)], ExtentBucketing::PowerOfTwo)
+                .with_axes([(0, 0)], ExtentBucketing::MultipleOf(NonZeroUsize::new(8).unwrap())),
+        );
+        assert!(matches!(
+            normalize_dispatch_signature(
+                vec![(vector_type(CoreDimension::Static(3)), ())],
+                &options,
+                options.input_extent_bucketing(),
+            ),
+            Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
+                if reason == "input-extent bucketing selects axis 0 of input 0 more than once",
+        ));
+
+        // A selected axis must be static at the call, while an axis that only the rule of every axis covers may
+        // already be dynamic and is then left as it is.
+        let variable = DimensionVariable::new("n", DimensionBounds::new(0, Some(5)).unwrap());
+        let options = CompilationOptions::new(mesh.clone())
+            .with_input_extent_bucketing(InputExtentBucketing::new().with_axes([(0, 0)], ExtentBucketing::PowerOfTwo));
+        assert!(matches!(
+            normalize_dispatch_signature(
+                vec![(vector_type(variable.clone().into()), ())],
+                &options,
+                options.input_extent_bucketing(),
+            ),
+            Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
+                if reason == "input-extent bucketing selects axis 0 of input 0, which is already dynamic",
+        ));
+        let options = CompilationOptions::new(mesh)
+            .with_input_extent_bucketing(InputExtentBucketing::every_axis(ExtentBucketing::PowerOfTwo));
+        let (_, input_types) = normalize_dispatch_signature(
+            vec![(vector_type(variable.clone().into()), ())],
+            &options,
+            options.input_extent_bucketing(),
+        )
+        .unwrap();
+        assert_eq!(input_types.as_ref(), &[vector_type(variable.into())]);
+    }
+
+    #[test]
     fn test_normalize_dispatch_signature_numbers_variables_by_first_occurrence() {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
-        let options = CompilationOptions::new(mesh).with_input_extent_bucketing(InputExtentBucketing::PowerOfTwo);
+        let options = CompilationOptions::new(mesh)
+            .with_input_extent_bucketing(InputExtentBucketing::every_axis(ExtentBucketing::PowerOfTwo));
         let bounds = DimensionBounds::new(0, Some(5)).unwrap();
         let vector_type =
             |dimension: CoreDimension| Type::from(ArrayType::new(DataType::F32, Shape::new(vec![dimension])));

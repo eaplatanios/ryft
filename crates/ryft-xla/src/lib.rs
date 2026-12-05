@@ -43,7 +43,7 @@ pub use compilation::{
     AdaptiveProfileGuidedFunction, AdaptiveProfileGuidedOptions, AdaptiveProfileGuidedState,
     AdaptiveProfileGuidedStatistics, AnalysisValue, CompilationAnalysis, CompilationError, CompilationKey,
     CompilationOptions, CompileTracer, CompiledFunction, CompiledFunctionDispatcher, CompiledProgram, DispatchKey,
-    ExecutableFunction, FeedbackDirectedProfile, InputExtentBucketing, LoweredProgram, MemoryAnalysis,
+    ExecutableFunction, ExtentBucketing, FeedbackDirectedProfile, InputExtentBucketing, LoweredProgram, MemoryAnalysis,
     OptimizedProgram, ProgramBoundaryPosition, ProgramBoundarySide, ProgramInvocationMetadata,
     SessionCompilationOptions, StagedFunction, StatefulCompileTracer, StatefulCompiledFunction,
     StatefulCompiledFunctionDispatcher, StatefulValue, compile, compile_statefully, infer_output_types, jit,

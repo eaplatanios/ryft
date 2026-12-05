@@ -322,7 +322,9 @@ pub use functions::{
     compile_statefully, infer_output_types, jit, jit_statefully, stage,
 };
 pub use keys::{CompilationKey, DispatchKey};
-pub use options::{CompilationOptions, FeedbackDirectedProfile, InputExtentBucketing, SessionCompilationOptions};
+pub use options::{
+    CompilationOptions, ExtentBucketing, FeedbackDirectedProfile, InputExtentBucketing, SessionCompilationOptions,
+};
 pub use profile_guided::{
     AdaptiveProfileGuidedFunction, AdaptiveProfileGuidedOptions, AdaptiveProfileGuidedState,
     AdaptiveProfileGuidedStatistics,

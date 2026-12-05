@@ -199,6 +199,10 @@ pub enum SessionError {
 /// [`SessionBuilder::eager_dispatch_cache_capacity`] overrides.
 const DEFAULT_EAGER_DISPATCH_CACHE_CAPACITY: usize = 4096;
 
+/// Default largest storage in bytes, at its bound, of an input that a session pads on the host, which
+/// [`SessionBuilder::host_padding_byte_limit`] overrides.
+const DEFAULT_HOST_PADDING_BYTE_LIMIT: usize = 1 << 20;
+
 /// Stateful backend that materializes, lowers, compiles, and executes traced XLA programs against a live PJRT
 /// [`Client`]. A session is the handle through which Ryft's XLA backend executes on a client. Every [`Array`] carries
 /// the session that it belongs to, so eager operations and transforms recover their execution context from their
@@ -315,6 +319,7 @@ impl Session {
             disk_cache: None,
             eager_dispatch_cache_capacity: DEFAULT_EAGER_DISPATCH_CACHE_CAPACITY,
             live_array_tracking: false,
+            host_padding_byte_limit: DEFAULT_HOST_PADDING_BYTE_LIMIT,
             runtime_extensions: RuntimeExtensions::new(),
             print_sink: None,
             lowering_rules: LoweringRules::default(),
@@ -990,6 +995,13 @@ impl Session {
     #[inline]
     pub(crate) fn host_upload_workers(&self) -> &HostUploadWorkers {
         &self.state.host_upload_workers
+    }
+
+    /// Returns the largest storage in bytes, at its bound, of an input that this session pads on the host. Refer to
+    /// [`SessionBuilder::host_padding_byte_limit`] for more information.
+    #[inline]
+    pub(crate) fn host_padding_byte_limit(&self) -> usize {
+        self.state.host_padding_byte_limit
     }
 
     /// Returns the [`LoweringRule`]s that everything that this session lowers uses.
@@ -2695,6 +2707,10 @@ struct SessionState {
     /// is dropped and their queued uploads have run.
     host_upload_workers: HostUploadWorkers,
 
+    /// Largest storage in bytes, at its bound, of an input that the session pads on the host.
+    /// Refer to [`SessionBuilder::host_padding_byte_limit`] for more information.
+    host_padding_byte_limit: usize,
+
     /// [`LoweringRule`]s that everything that the session lowers uses, which are the built-in rules unless
     /// [`SessionBuilder::lowering_rule`] or [`SessionBuilder::named_composite_lowering_rule`] registered others.
     lowering_rules: LoweringRules,
@@ -2782,6 +2798,10 @@ pub struct SessionBuilder {
     /// Whether the session keeps descriptions of its live arrays for [`Session::live_arrays`] and
     /// [`Session::live_array_bytes_by_device`].
     live_array_tracking: bool,
+
+    /// Largest storage in bytes, at its bound, of an input that the session pads on the host.
+    /// Refer to [`Self::host_padding_byte_limit`] for more information.
+    host_padding_byte_limit: usize,
 
     /// [`RuntimeExtensions`] of the session.
     runtime_extensions: RuntimeExtensions,
@@ -2959,6 +2979,27 @@ impl SessionBuilder {
     #[inline]
     pub fn live_array_tracking(mut self, enabled: bool) -> Self {
         self.live_array_tracking = enabled;
+        self
+    }
+
+    /// Sets the largest storage in bytes, at its bound, of an input that the session pads on the host, in place
+    /// of its default of 1 MiB. A function that is compiled for bounded dynamic input shapes (e.g., one with
+    /// [`CompilationOptions::with_input_extent_bucketing`]) takes each such input padded to its bound,
+    /// so the session pads an input below its bound at every call:
+    ///
+    ///   - An input whose storage at the bound is at most `limit` bytes is read back, padded on the host, and
+    ///     uploaded again in the background. Nothing is compiled, so the many shapes that a small input can take
+    ///     (e.g., token indices) cost no compiled program each, but its bytes move through the host at every call.
+    ///   - A larger input is padded on its devices by a compiled program that is specific to its shape and that the
+    ///     compilation cache of the session retains. Nothing moves through the host, but each new shape costs one
+    ///     compilation.
+    ///
+    /// Lower the limit for inputs with few distinct shapes that recur, and raise it for inputs whose shapes rarely
+    /// recur. A limit of zero pads every input on its devices. The limit changes no compiled program, so it is not
+    /// part of any cache key.
+    #[inline]
+    pub fn host_padding_byte_limit(mut self, limit: usize) -> Self {
+        self.host_padding_byte_limit = limit;
         self
     }
 
@@ -3187,6 +3228,7 @@ impl SessionBuilder {
                 work: SessionWorkTracker::default(),
                 array_tracker: Arc::new(ArrayTracker::new(self.live_array_tracking)),
                 host_upload_workers: HostUploadWorkers::default(),
+                host_padding_byte_limit: self.host_padding_byte_limit,
                 lowering_rules: self.lowering_rules,
                 value_comparison: ValueComparisonState {
                     enabled: self.value_comparison,
@@ -8935,6 +8977,36 @@ pub(crate) mod tests {
         assert!(session.live_arrays().is_none());
         let session = Session::builder().client(client).live_array_tracking(true).build().unwrap();
         assert!(session.live_arrays().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_session_builder_host_padding_byte_limit() {
+        // An input below its bound is padded on the host, which compiles nothing, when its storage at the bound is at
+        // most the limit, which it is by default. Above the limit it is padded on its device by a program that the
+        // session caches beside the compiled function. The bound of the input is eight `f32` elements.
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let extent = DimensionVariable::new("extent", DimensionBounds::new(0, Some(9)).unwrap());
+        let declared_type = ArrayType::new(DataType::F32, Shape::new(vec![extent.into()]))
+            .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
+            .unwrap();
+        for (limit, program_count) in [(None, 1), (Some(32), 1), (Some(31), 2), (Some(0), 2)] {
+            let mut builder = Session::builder().client(client);
+            if let Some(limit) = limit {
+                builder = builder.host_padding_byte_limit(limit);
+            }
+            let session = builder.build().unwrap();
+            let identity = compile::<_, ArrayType, ArrayType>(
+                |x: CompileTracer| x,
+                declared_type.clone(),
+                &session,
+                CompilationOptions::new(mesh.clone()),
+            )
+            .unwrap();
+            let output = identity.executable().execute(&session, f32_vector(&session, &mesh, &[1.0, 2.0])).unwrap();
+            assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![1.0, 2.0]);
+            assert_eq!(session.cached_program_count(), program_count, "{limit:?}");
+        }
     }
 
     #[test]

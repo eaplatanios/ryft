@@ -329,7 +329,7 @@ impl Array {
     ///     background job at most once, and it may block only on the work that `sources` covers.
     ///   - `poison`: Function that converts a failure of the background work into the error that the target
     ///     buffers report. It runs in the background job at most once.
-    pub(super) fn from_host_buffer_in_background<R, P>(
+    pub(crate) fn from_host_buffer_in_background<R, P>(
         session: &Session,
         r#type: ArrayType,
         mesh: DeviceMesh,
@@ -841,7 +841,7 @@ impl Array {
     /// does not hold the whole value of this array (i.e., [`ArrayError::MissingShardBuffer`]) or when the devices of
     /// this array can hold different values of one tile along a varying manual mesh axis, so that a caller which reads
     /// the value back later can report that error right away.
-    pub(super) fn validate_host_readback(&self) -> Result<(), Error> {
+    pub(crate) fn validate_host_readback(&self) -> Result<(), Error> {
         let global_shape = self.shape();
         if self.data_type().is_zero() || global_shape.as_slice().contains(&0) {
             return Ok(());
@@ -865,7 +865,7 @@ impl Array {
     ///
     /// Returns [`ArrayError::MissingShardBuffer`] as [`Self::validate_host_readback`] does, and the PJRT errors
     /// of querying the readiness of the shard buffers.
-    pub(super) fn host_readback_fence(&self) -> Result<ExecutionFence, Error> {
+    pub(crate) fn host_readback_fence(&self) -> Result<ExecutionFence, Error> {
         let global_shape = self.shape();
         let shards = if self.data_type().is_zero() || global_shape.as_slice().contains(&0) {
             // A readback without elements copies nothing and waits for the producing execution and for every
