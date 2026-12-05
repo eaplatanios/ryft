@@ -32,15 +32,12 @@ pub(crate) static COMPILER_IDENTITY: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// TODO(eaplatanios): Review from here onwards.
-
-/// Opaque key of a retained `jit` specialization, derived by [`Session`](crate::Session).
-///
+/// Opaque key of a retained Just-In-Time (JIT) compilation specialization, derived by [`Session`](crate::Session).
 /// Exact dispatch preserves nominal [`DimensionVariable`] identity and shares its type slice with the effective staged
 /// signature, so keying a call costs no deep type clone. Dispatch with [`InputExtentBucketing`] instead uses a
-/// structural signature over allocation bounds, numbering dimension variables by first occurrence. Calls routed to
-/// the same bucket share one staged and compiled specialization. Bucketed keys exclude diagnostic names, which survive
-/// only in the effective staged types.
+/// structural signature over allocation bounds, numbering dimension variables by first occurrence. Calls routed to the
+/// same bucket share one staged and compiled specialization. Bucketed keys exclude diagnostic names, which survive only
+/// in the effective staged types.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct DispatchKey {
     /// Signature component of this key.
@@ -58,10 +55,10 @@ impl DispatchKey {
         Self { kind, placements: None }
     }
 
-    /// Derives the retained dispatch key, the effective staged input types, and any options specialized on input
-    /// placements for one dispatch request. This function implements
-    /// [`CompilationDomain::dispatch_signature`](ryft_core::CompilationDomain::dispatch_signature) for
-    /// [`Session`](crate::Session).
+    /// Derives the retained dispatch key, the effective staged input types, and any
+    /// options specialized on input placements for one dispatch request. This function implements
+    /// [`CompilationDomain::dispatch_signature`](ryft_core::CompilationDomain::dispatch_signature)
+    /// for [`Session`](crate::Session).
     pub(super) fn signature(
         inputs: DispatchInputs<'_, Value>,
         options: &CompilationOptions,
@@ -97,6 +94,7 @@ impl DispatchKey {
                 (Value::Array(array), _) => array.sharding().references_auto_axis().then(|| array.sharding().clone()),
                 _ => None,
             };
+
             match (placement, &mut placements) {
                 (Some(placement), placements) => {
                     placements.get_or_insert_with(|| vec![None; index]).push(Some(placement))
@@ -105,6 +103,7 @@ impl DispatchKey {
                 (None, None) => {}
             }
         }
+
         let (key, input_types) = normalize_dispatch_signature(inputs, options, options.input_extent_bucketing())?;
         let Some(placements) = placements.filter(|_| options.input_shardings().is_none()) else {
             return Ok((key, input_types, None));
@@ -114,14 +113,14 @@ impl DispatchKey {
         Ok((Self { placements: Some(placements), ..key }, input_types, Some(options)))
     }
 
-    /// Describes the ways in which this key differs from a `retained` key, for the explanations of dispatch misses that
-    /// [`Session`](crate::Session) produces through
+    /// Describes the ways in which this key differs from a `retained` key,
+    /// for the explanations of dispatch misses that [`Session`](crate::Session) produces through
     /// [`CompilationDomain::dispatch_key_differences`](ryft_core::CompilationDomain::dispatch_key_differences). Exact
     /// keys report each input whose type differs, including types that render identically but differ in the identities
     /// of their dimension variables, which [`ArrayType`] equality compares. Bucketed keys report the carriers, ranks,
     /// and bucket bounds that differ for each input, and a different pattern of variable sharing. Keys under different
-    /// dispatch policies report only that difference. Each input whose runtime placement over auto mesh axes differs is
-    /// reported as well.
+    /// dispatch policies report only that difference. Each input whose runtime placement over auto mesh axes differs
+    /// is reported as well.
     pub(super) fn differences(&self, retained: &Self) -> Vec<DispatchKeyDifference> {
         let mut differences = Vec::new();
         match (&self.kind, &retained.kind) {
@@ -132,16 +131,20 @@ impl DispatchKey {
                     if input_type == retained_input_type {
                         continue;
                     }
+
                     let (rendered, retained_rendered) = (input_type.to_string(), retained_input_type.to_string());
+
                     let description = if rendered == retained_rendered {
                         format!(
-                            "the type is `{rendered}` now and before, but with different dimension variable identities"
+                            "the type is `{rendered}` now and before, but with different dimension variable identities",
                         )
                     } else {
                         format!("the type is `{rendered}` now and `{retained_rendered}` before")
                     };
+
                     differences.push(DispatchKeyDifference::new(Some(index), description));
                 }
+
                 if input_types.len() != retained_input_types.len() {
                     differences.push(DispatchKeyDifference::new(
                         None,
@@ -158,6 +161,7 @@ impl DispatchKey {
                             DimensionBounds::new(lower, upper).unwrap().to_string()
                         }
                     };
+
                 let mut bounds_agree = true;
                 for (index, (input, retained_input)) in
                     signature.input_types.iter().zip(&retained_signature.input_types).enumerate()
@@ -172,6 +176,7 @@ impl DispatchKey {
                             ),
                         ));
                     }
+
                     if input.dimensions.len() != retained_input.dimensions.len() {
                         bounds_agree = false;
                         differences.push(DispatchKeyDifference::new(
@@ -184,6 +189,7 @@ impl DispatchKey {
                         ));
                         continue;
                     }
+
                     for (axis, (dimension, retained_dimension)) in
                         input.dimensions.iter().zip(&retained_input.dimensions).enumerate()
                     {
@@ -200,6 +206,7 @@ impl DispatchKey {
                         }
                     }
                 }
+
                 if signature.input_types.len() != retained_signature.input_types.len() {
                     differences.push(DispatchKeyDifference::new(
                         None,
@@ -227,16 +234,19 @@ impl DispatchKey {
                     .push(DispatchKeyDifference::new(None, "the dispatch policy is bucketed now and exact before"));
             }
         }
+
         if self.placements != retained.placements {
             let placement = |placements: &Option<Arc<[Option<Sharding>]>>, index: usize| {
                 placements.as_ref().and_then(|placements| placements.get(index).cloned().flatten())
             };
+
             let input_count = [&self.placements, &retained.placements]
                 .into_iter()
                 .flatten()
                 .map(|placements| placements.len())
                 .max()
                 .unwrap_or_default();
+
             for index in 0..input_count {
                 let (placement, retained_placement) =
                     (placement(&self.placements, index), placement(&retained.placements, index));
@@ -244,6 +254,7 @@ impl DispatchKey {
                     let render = |placement: Option<Sharding>| {
                         placement.map_or_else(|| "none".to_string(), |placement| format!("`{placement}`"))
                     };
+
                     differences.push(DispatchKeyDifference::new(
                         Some(index),
                         format!(
@@ -255,20 +266,42 @@ impl DispatchKey {
                 }
             }
         }
+
         differences
     }
 }
 
+/// Internal representation of [`DispatchKey`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum DispatchKeyKind {
+    /// Exact runtime abstract signature used when bucketing is disabled, shared with the effective staged types.
+    Exact(Arc<[Type]>),
+
+    /// Bounded signature using canonical variable indices when bucketing is enabled.
+    Bucketed(BucketedDispatchSignature),
+}
+
+/// Bounded input signature with dimension variables numbered by first occurrence, used as the key of retained dispatch.
+/// Dimension variables are numbered by first occurrence across the whole input signature under [`DimensionVariable`]
+/// identity, and only their bounds are retained. Two bucketed signatures are therefore equal exactly when they agree on
+/// every input's data type, layout, sharding, memory space, rank, static extent of each axis, and pattern of variable
+/// sharing across axes with matching bounds, regardless of how the variables are named.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct BucketedDispatchSignature {
+    /// `(lower, upper)` bounds of each distinct dimension variable, in the order of their first occurrence.
+    variables: Vec<(usize, Option<usize>)>,
+
+    /// Bucketed input array types with their shapes rewritten into patterns of variable indices.
+    input_types: Vec<BucketedArrayTypeKey>,
+}
+
 /// Exact process-local compilation key for an XLA lowering, together with the persistent key that addresses its
-/// executable across processes and runs.
-///
-/// This key carries the complete StableHLO computation and the executable contract retained by [`LoweredProgram`].
-/// Equal keys share a native executable. Each invocation retains its own device assignment and dimension identities.
-///
-/// Dynamic dimensions are numbered by first occurrence, so diagnostic variable names do not affect identity.
-/// Compilation options, shardings, the outputs that executions commit, target facts, runtime requirements, and effect
-/// metadata remain part of the key.
-/// This complete compilation identity is distinct from a [`DispatchKey`], which selects a retained specialization.
+/// executable across processes and runs. This key carries the complete StableHLO computation and the executable
+/// contract retained by [`LoweredProgram`]. Equal keys share a native executable. Each invocation retains its own
+/// device assignment and dimension identities. Dynamic dimensions are numbered by first occurrence, so diagnostic
+/// variable names do not affect identity. Compilation options, shardings, the outputs that executions commit, target
+/// facts, runtime requirements, and effect metadata remain part of the key. This complete compilation identity is
+/// distinct from a [`DispatchKey`], which selects a retained specialization.
 ///
 /// Keys compare and hash by their exact bytes only, because the compilation cache of a session rejects a cached
 /// program whose invocation contract does not match the requesting lowering, so that an in-memory hit must be exact.
@@ -277,10 +310,10 @@ impl DispatchKey {
 /// overrides that only write diagnostics, name local paths, or set the device count of the host platform, and the
 /// same flags in `XLA_FLAGS`. Lowerings that differ only in those therefore share one persistent entry, whose
 /// executable keeps the debug metadata of the lowering that first wrote it. On the platforms whose executables do not
-/// depend on which devices of the same kinds they run on (refer to `TargetIdentity::identifies_devices_by_position`),
-/// the persistent bytes also identify the devices of the mesh and of the device assignment by their positions, so that
-/// lowerings for other devices of the same kinds, with the same logical mesh and the same pattern of processes over
-/// positions, share one persistent entry, which loading binds to the devices of each requesting lowering.
+/// depend on which devices of the same kinds they run on, the persistent bytes also identify the devices of the mesh
+/// and of the device assignment by their positions, so that lowerings for other devices of the same kinds, with the
+/// same logical mesh and the same pattern of processes over positions, share one persistent entry, which loading
+/// binds to the devices of each requesting lowering.
 #[derive(Clone, Debug)]
 pub struct CompilationKey {
     /// Complete canonical compilation contract, compared and hashed without reducing it to a fingerprint.
@@ -291,6 +324,8 @@ pub struct CompilationKey {
     /// place of the module text.
     persistent_bytes: Arc<[u8]>,
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 impl CompilationKey {
     /// Returns the canonical compilation contract that addresses the executable in persistent caches and artifact
@@ -588,31 +623,6 @@ impl EagerDispatchKeyView for EagerDispatchQuery<'_> {
 pub(super) fn canonical_boundary_types(input_types: &[ArrayType], output_types: &[ArrayType]) -> Vec<u8> {
     // Serializing the plain persistent data model cannot fail.
     serde_json::to_vec(&PersistentArraySignature::encode(input_types, output_types).into_canonical()).unwrap()
-}
-
-/// Internal representation of [`DispatchKey`].
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum DispatchKeyKind {
-    /// Exact runtime abstract signature used when bucketing is disabled, shared with the effective staged types.
-    Exact(Arc<[Type]>),
-
-    /// Bounded signature using canonical variable indices when bucketing is enabled.
-    Bucketed(BucketedDispatchSignature),
-}
-
-/// Bounded input signature with dimension variables numbered by first occurrence, used as the key of retained dispatch.
-///
-/// Dimension variables are numbered by first occurrence across the whole input signature under
-/// [`DimensionVariable`] identity, and only their bounds are retained. Two bucketed signatures are therefore equal
-/// exactly when they agree on every input's data type, layout, sharding, memory space, rank, static extent of each
-/// axis, and pattern of variable sharing across axes with matching bounds, regardless of how the variables are named.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct BucketedDispatchSignature {
-    /// `(lower, upper)` bounds of each distinct dimension variable, in the order of their first occurrence.
-    variables: Vec<(usize, Option<usize>)>,
-
-    /// Bucketed input array types with their shapes rewritten into patterns of variable indices.
-    input_types: Vec<BucketedArrayTypeKey>,
 }
 
 /// One bucketed input array type split into a carrier without a shape and a shape pattern of canonical variable
