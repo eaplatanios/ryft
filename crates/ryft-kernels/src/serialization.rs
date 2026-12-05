@@ -261,10 +261,11 @@ mod tests {
         AddOperation, ArrayIrOperation, ArrayIrType, ArrayOperation, ArrayReferenceTransform,
         ArrayReferenceTransformIndex, ArrayType, BroadcastOperation, ConditionOperation, ConstantOperation, Context,
         DataType, Dimension, DimensionBounds, DimensionValue, DimensionVariable, DynamicBroadcastOperation,
-        EffectClass, GatherDimensionNumbers, GatherOperation, Layout, LogicalMesh, MAX_DIMENSION_EXTENT,
-        MAXIMUM_SERIALIZED_RECORDS, MeshAxis, MeshAxisType, Placeholder, PrintOperation, ProgramBuilder,
-        ReferenceAccessOperation, ReferenceReadOperation, ReferenceSwapOperation, ReferenceWriteOperation, Shape,
-        Sharding, StridedLayout, Tile, TileDimension, TiledLayout, Typed, ZeroOperation, bf16, f8e4m3fn, i4,
+        EffectClass, GatherDimensionNumbers, GatherOperation, GuardOperation, Layout, LogicalMesh,
+        MAX_DIMENSION_EXTENT, MAXIMUM_SERIALIZED_RECORDS, MeshAxis, MeshAxisType, Placeholder, PrintOperation,
+        ProgramBuilder, ReferenceAccessOperation, ReferenceReadOperation, ReferenceSwapOperation,
+        ReferenceWriteOperation, Shape, Sharding, StridedLayout, Tile, TileDimension, TiledLayout, Typed,
+        ZeroOperation, bf16, f8e4m3fn, i4,
     };
     use ryft_macros::kernel;
 
@@ -538,27 +539,27 @@ mod tests {
             Grid::new(vec![]).unwrap(),
             vec![
                 whole_array_parameter(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap(),
-                whole_array_parameter(r#type, KernelParameterAccess::WriteOnly).unwrap(),
+                whole_array_parameter(r#type.clone(), KernelParameterAccess::WriteOnly).unwrap(),
             ],
         )
         .unwrap();
         let definition = KernelDefinition::trace(operation, |(references, _)| {
             let context = references[0].context();
             let input = context.bind(ReferenceReadOperation::new(), vec![], &[references[0].clone()])?.remove(0);
-            let output = context
-                .bind(ArrayIrOperation::Array(ArrayOperation::Print(PrintOperation::new("value"))), vec![], &[input])?
-                .remove(0);
+            let guard = GuardOperation::new("value", vec![r#type.clone()]);
+            let output =
+                context.bind(ArrayIrOperation::Array(ArrayOperation::Guard(guard)), vec![], &[input])?.remove(0);
             context.bind(ReferenceWriteOperation::new(), vec![], &[references[1].clone(), output])?;
             Ok(())
         })
         .unwrap();
         assert_eq!(
             definition.to_source().unwrap_err(),
-            KernelSerializationError::Unsupported { feature: "`print`".to_owned() },
+            KernelSerializationError::Unsupported { feature: "`guard`".to_owned() },
         );
         assert_eq!(
             serde_json::to_vec(&definition).unwrap_err().to_string(),
-            "kernel source serialization does not support `print`",
+            "kernel source serialization does not support `guard`",
         );
 
         // Nested kernel calls are key-only and rejected in transport mode.
@@ -919,7 +920,7 @@ mod tests {
         })
         .unwrap();
         let key_document = serde_json::to_string(&KernelKey::encode(&print_definition).unwrap()).unwrap();
-        assert!(key_document.contains(r#"{"Portable":{"Array":{"Debug":"#));
+        assert!(key_document.contains(r#"{"Portable":{"Array":{"Wire":{"Print":"#));
         let error = serde_json::from_str::<KernelSource>(&key_document).unwrap_err();
         assert!(error.to_string().contains("unknown variant `Wire`"));
 

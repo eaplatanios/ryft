@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 use std::fmt::Display;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::{
@@ -89,7 +91,8 @@ pub const PARALLEL_SUM_SCATTER_OPERATION_NAME: &str = "parallel_sum_scatter";
 /// the scattered chunks back onto it, so that batch item `i` receives chunk `i` of the sum and a value that is the
 /// same for every item counts once per item. A matching level rejects participant groups and sum-scatters over a
 /// manual mesh axis.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ParallelSumScatterOperation {
     /// Names of the axes referenced by this collective.
     axes: CollectiveAxes,

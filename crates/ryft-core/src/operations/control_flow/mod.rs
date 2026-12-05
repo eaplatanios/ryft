@@ -94,7 +94,8 @@ pub mod r#while;
 
 pub use condition::{CONDITION_OPERATION_NAME, Condition, ConditionOperation, ConditionType};
 pub use scan::{
-    SCAN_OPERATION_NAME, Scan, ScanInterpretationDomain, ScanIterationCount, ScanOperation, ScanOptions, ScanType, scan,
+    SCAN_OPERATION_NAME, Scan, ScanInterpretationDomain, ScanIterationCount, ScanOperation, ScanOptions, ScanType,
+    SerializedScanOperation, scan,
 };
 pub use select::{SELECT_OPERATION_NAME, Select, SelectOperation};
 pub use r#while::{WHILE_OPERATION_NAME, While, WhileOperation, WhileOptions, WhilePredicate, WhileType, r#while};

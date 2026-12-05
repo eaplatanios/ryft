@@ -148,6 +148,8 @@
 use std::borrow::Cow;
 use std::fmt::{Debug, Display};
 
+use serde::{Deserialize, Deserializer, Serialize};
+
 use crate::arrays::{
     Array, ArrayBatch, ArrayBatchingPolicy, ArrayExtentBatchingPolicy, ArrayIrBatch, ArrayIrBatchingPolicy,
     ArrayIrType, ArrayIrTypeRefinements, ArrayType, Dimension, DimensionType, DimensionValue,
@@ -180,9 +182,10 @@ use crate::operations::manipulation::transposition::Transpose;
 use crate::operations::reductions::{Reduce, ReductionKind};
 use crate::operations::sharding::reshard::Reshard;
 use crate::partial::PartialValue;
+use crate::programs::serialization::deserialize_bounded_strings;
 use crate::programs::{
     MaybeZero, Operation, OperationProjection, ProgramError, RegionInterface, Type, TypeError, TypeRefinements, Typed,
-    Value, ValueProjection,
+    Value, ValueProjection, deserialize_bounded_records,
 };
 use crate::tracing::{Tracer, TracingContext};
 
@@ -232,8 +235,9 @@ pub use parallel_vary::{ManualVariationAlignment, PARALLEL_VARY_OPERATION_NAME, 
 ///
 /// The [`Display`] form names the axes for diagnostics (e.g., `x` or `(x, y)`), and the [`Debug`] form renders them
 /// as they appear in programs (e.g., `"x"` or `("x", "y")`).
-#[derive(Clone, Default, PartialEq, Eq, Hash)]
-pub struct CollectiveAxes(Vec<String>);
+#[derive(Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CollectiveAxes(#[serde(deserialize_with = "deserialize_bounded_strings")] Vec<String>);
 
 impl CollectiveAxes {
     /// Returns the axis names, in the order that linearizes the combined axis.
@@ -379,7 +383,7 @@ impl<const N: usize> From<[&str; N]> for CollectiveAxes {
 /// tiled `f32[1, 24]` result from the untiled `f32[6, 4]` result also requires moving that sender dimension in front of
 /// the concatenated dimension first. An untiled sum-scatter and an untiled all-to-all require the selected axis to have
 /// extent exactly `n`, while their tiled forms only require it to be divisible by `n`.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CollectiveMode {
     /// Gives the participants an array dimension of their own with extent `n`: an all-gather inserts it at its
     /// concatenation axis, a sum-scatter consumes its scatter axis (whose extent must be exactly `n`), and an
@@ -439,12 +443,14 @@ impl CollectiveMode {
 
 /// Shared shape and grouping options for collective operations that resize an array axis (e.g.,
 /// [`ParallelAllGatherOperation`], [`ParallelSumScatterOperation`], and [`ParallelAllToAllOperation`]).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CollectiveOptions {
     /// [`CollectiveMode`] of the collective.
     mode: CollectiveMode,
 
     /// Optional ordered partition of logical participant indices.
+    #[serde(deserialize_with = "deserialize_bounded_axis_index_groups")]
     axis_index_groups: Option<Vec<Vec<usize>>>,
 }
 
@@ -1390,6 +1396,22 @@ where
     }
 }
 
+/// Deserializes an optional ordered partition of logical participant indices, with at most
+/// [`MAXIMUM_SERIALIZED_RECORDS`](crate::programs::MAXIMUM_SERIALIZED_RECORDS) groups, each
+/// of at most that many participants.
+pub(super) fn deserialize_bounded_axis_index_groups<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Vec<Vec<usize>>>, D::Error> {
+    #[derive(Deserialize)]
+    struct Group(#[serde(deserialize_with = "deserialize_bounded_records")] Vec<usize>);
+
+    #[derive(Deserialize)]
+    struct Groups(#[serde(deserialize_with = "deserialize_bounded_records")] Vec<Group>);
+
+    let groups = Option::<Groups>::deserialize(deserializer)?;
+    Ok(groups.map(|groups| groups.0.into_iter().map(|group| group.0).collect()))
+}
+
 /// Validates that `axis_name` is a manual axis of `mesh` and, when `axis_size` is provided, that the size the collective
 /// recorded at staging time matches the size of that mesh axis. Collectives that carry a mesh use it to validate the
 /// manual axis they exchange values over (e.g., [`AxisIndexOperation`], which has no input).
@@ -2036,7 +2058,7 @@ mod tests {
         LockstepDeviceGrid, LockstepDomain, LockstepOperation, LockstepValue, ShardMapBoundary,
     };
     use crate::parameters::Placeholder;
-    use crate::programs::{EffectClasses, EmptyRegionDriver, Program, ProgramBuilder};
+    use crate::programs::{EffectClasses, EmptyRegionDriver, MAXIMUM_SERIALIZED_RECORDS, Program, ProgramBuilder};
     use crate::tests::TestArrayTracingContext;
 
     use super::*;
@@ -2416,6 +2438,35 @@ mod tests {
                 .with_axis_index_groups(vec![vec![0, 1], vec![1, 2]])
                 .effective_axis_size("parallel_all_gather", 4),
             Err(TypeError::invalid("`parallel_all_gather` axis index groups contain participant 1 more than once")),
+        );
+    }
+
+    #[test]
+    fn test_deserialize_bounded_axis_index_groups() {
+        let mut absent = serde_json::Deserializer::from_str("null");
+        assert_eq!(deserialize_bounded_axis_index_groups(&mut absent).unwrap(), None);
+        let mut groups = serde_json::Deserializer::from_str("[[0,1],[2,3]]");
+        assert_eq!(deserialize_bounded_axis_index_groups(&mut groups).unwrap(), Some(vec![vec![0, 1], vec![2, 3]]));
+
+        // Both the number of groups and the number of participants of each group are bounded.
+        let oversized_groups =
+            serde_json::to_string(&vec![Vec::<usize>::new(); MAXIMUM_SERIALIZED_RECORDS + 1]).unwrap();
+        let mut oversized_groups = serde_json::Deserializer::from_str(&oversized_groups);
+        assert_eq!(
+            deserialize_bounded_axis_index_groups(&mut oversized_groups).unwrap_err().to_string(),
+            format!(
+                "serialized sequence exceeds {MAXIMUM_SERIALIZED_RECORDS} entries at line 1 column {}",
+                3 * MAXIMUM_SERIALIZED_RECORDS + 4,
+            ),
+        );
+        let oversized_group = serde_json::to_string(&vec![vec![0usize; MAXIMUM_SERIALIZED_RECORDS + 1]]).unwrap();
+        let mut oversized_group = serde_json::Deserializer::from_str(&oversized_group);
+        assert_eq!(
+            deserialize_bounded_axis_index_groups(&mut oversized_group).unwrap_err().to_string(),
+            format!(
+                "serialized sequence exceeds {MAXIMUM_SERIALIZED_RECORDS} entries at line 1 column {}",
+                2 * MAXIMUM_SERIALIZED_RECORDS + 4,
+            ),
         );
     }
 

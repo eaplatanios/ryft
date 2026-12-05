@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 use std::fmt::Display;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::{
@@ -29,7 +31,8 @@ use crate::operations::collectives::parallel_vary::{
 };
 use crate::operations::collectives::{
     CollectiveArrayExtentBatchingPolicy, CollectiveAxes, CollectiveOperation, CollectiveOptions,
-    effective_collective_axis_size, resolve_named_axis_size, validate_manual_mesh_input, with_cotangent_type,
+    deserialize_bounded_axis_index_groups, effective_collective_axis_size, resolve_named_axis_size,
+    validate_manual_mesh_input, with_cotangent_type,
 };
 use crate::operations::comparisons::{Compare, CompareOperation};
 use crate::operations::constants::one::{One, OneOperation};
@@ -50,13 +53,13 @@ use crate::partial::{PartialValue, PartiallyEvaluatableOperation};
 use crate::programs::{
     EmptyRegionDriver, MaybeZero, MemberOperation, Operation, OperationFormatter, OperationPayloadProjection,
     OperationProjection, OperationProvider, ProgramError, ProvenanceScope, RegionInterface, TypeError,
-    TypeIdentityRenaming, Typed, Value, ValueDomainDispatch, ValueProjection, infer_projected_operation_output_types,
-    infer_projected_operation_region_input_types,
+    TypeIdentityRenaming, Typed, Value, ValueDomainDispatch, ValueProjection, deserialize_bounded_string,
+    infer_projected_operation_output_types, infer_projected_operation_region_input_types,
 };
 use crate::tracing::{Tracer, TracingContext};
 
 /// Input representation carried by [`ParallelRaggedAllToAllOperation`].
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 enum ParallelRaggedAllToAllRepresentation {
     /// Public per-participant representation with rank-one metadata inputs.
     Logical,
@@ -67,7 +70,7 @@ enum ParallelRaggedAllToAllRepresentation {
 
 /// Update semantics used by the public forward exchange and by the internal adjoint exchange that computes the
 /// `operand` cotangent.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 enum ParallelRaggedAllToAllUpdateKind {
     /// Received segments replace the corresponding output seed regions.
     Overwrite,
@@ -133,15 +136,18 @@ pub const PARALLEL_RAGGED_ALL_TO_ALL_OPERATION_NAME: &str = "parallel_ragged_all
 /// [`gather`](https://openxla.org/stablehlo/spec#gather) rather than JAX's batching rule, which flattens the items into
 /// one exchange and rebases their offsets. The XLA lowering performs that flattening instead, because the native
 /// exchange has no batch dimensions and staged execution treats valid metadata as a precondition anyway.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ParallelRaggedAllToAllOperation {
     /// Axis name referenced by this collective.
+    #[serde(deserialize_with = "deserialize_bounded_string")]
     axis_name: String,
 
     /// Full number of participants along the named axis, resolved when the operation is staged.
     axis_size: usize,
 
     /// Optional ordered partition of logical participant indices.
+    #[serde(deserialize_with = "deserialize_bounded_axis_index_groups")]
     axis_index_groups: Option<Vec<Vec<usize>>>,
 
     /// Public logical or batching-internal physical input representation.

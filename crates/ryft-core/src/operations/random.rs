@@ -44,7 +44,8 @@ use ryft_macros::capability;
 use crate::arrays::{
     Array, ArrayAddressing, ArrayBatch, ArrayBatchingPolicy, ArrayExtentBatchingPolicy, ArrayIrBatch,
     ArrayIrBatchingPolicy, ArrayIrType, ArrayIrValue, ArrayType, ArrayTypeRefinements, DataType, Dimension,
-    DimensionRefinements, DimensionType, DimensionValue, DimensionVariable, Shape, Sharding, ShardingDimension,
+    DimensionRefinements, DimensionType, DimensionValue, DimensionVariable, SerializedArrayType, Shape, Sharding,
+    ShardingDimension,
 };
 use crate::axes::{Axes, Axis};
 use crate::batching::{
@@ -81,15 +82,16 @@ use crate::partial::{
     PartialEvaluationContext, PartialEvaluationDriver, PartialEvaluationValue, PartiallyEvaluatableOperation,
 };
 use crate::programs::{
-    MaybeZero, Operation, OperationFormatter, OperationProjection, ProgramBuilder, ProgramError, RegionInterface, Type,
-    TypeError, TypeIdentityRenaming, TypeRefinements, Typed, Value, ValueDomainDispatch, ValueProjection, f64_bits,
+    MaybeZero, Operation, OperationFormatter, OperationProjection, ProgramBuilder, ProgramError, RegionInterface,
+    SerializationDecoder, SerializationEncoder, SerializationError, Type, TypeError, TypeIdentityRenaming,
+    TypeRefinements, Typed, Value, ValueDomainDispatch, ValueProjection, f64_bits,
 };
 use crate::tracing::{Tracer, TracingContext};
 
 /// Deterministic counter-based pseudorandom bit-generation algorithm used by an [`RngBitGeneratorOperation`].
 /// Both algorithms come from [Salmon et al. paper](https://doi.org/10.1145/2063384.2063405), and their states hold
 /// a `u64` key followed by a counter that every draw advances by the number of cipher invocations it performs.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RandomAlgorithm {
     /// The 20-round ThreeFry-2x32 generator, whose `u64[2]` state holds `[key, counter]`.
     ThreeFry,
@@ -281,6 +283,27 @@ impl<T: Type> RngBitGeneratorOperation<T> {
             operation.field("algorithm", self.algorithm)?;
             operation.field("output_type", &self.output_type)
         })
+    }
+
+    /// Encodes this [`RngBitGeneratorOperation`] into its [`SerializedRngBitGeneratorOperation`] wire representation
+    /// using `encoder`.
+    pub fn encode(
+        &self,
+        encoder: &mut SerializationEncoder,
+    ) -> Result<SerializedRngBitGeneratorOperation, SerializationError> {
+        Ok(SerializedRngBitGeneratorOperation {
+            algorithm: self.algorithm,
+            output_type: self.output_type.encode(encoder)?,
+        })
+    }
+
+    /// Reconstructs and validates an [`RngBitGeneratorOperation`] from its [`SerializedRngBitGeneratorOperation`] wire
+    /// representation using `decoder`.
+    pub fn decode(
+        wire: SerializedRngBitGeneratorOperation,
+        decoder: &SerializationDecoder,
+    ) -> Result<Self, SerializationError> {
+        Ok(Self::new(wire.algorithm, ArrayType::decode(wire.output_type, decoder)?))
     }
 }
 
@@ -552,6 +575,20 @@ impl_non_differentiable_operation!(<T> RngBitGeneratorOperation<T> where T: Type
 
 // Random bits are discrete and therefore never form a linear map that can be transposed.
 impl_non_transposable_operation!(<T> RngBitGeneratorOperation<T> where T: Type);
+
+/// Wire representation of an [`RngBitGeneratorOperation`]. [`RngBitGeneratorOperation`] uses
+/// [`SerializedRngBitGeneratorOperation`] instead of deriving [`Serialize`] and [`Deserialize`] directly because
+/// its output [`ArrayType`] may contain symbolic [`DimensionVariable`]s that resolve through the shared
+/// [`SerializationEncoder`] and [`SerializationDecoder`] identity table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SerializedRngBitGeneratorOperation {
+    /// Algorithm that generates the bits.
+    algorithm: RandomAlgorithm,
+
+    /// Serialized [`ArrayType`] of the generated bits.
+    output_type: SerializedArrayType,
+}
 
 /// Represents the ability to generate deterministic, uniformly distributed random bits from a counter-based generator
 /// state, which is the primitive underlying [`Random`]. Randomness is _functional_. Specifically, the same state always
@@ -2046,6 +2083,44 @@ mod tests {
         assert_eq!(operation.algorithm(), RandomAlgorithm::Philox);
         assert_eq!(operation.output_type(), &output_type);
         assert_eq!(operation.to_string(), "rng_bit_generator [algorithm=philox, output_type=u64[length]]");
+    }
+
+    #[test]
+    fn test_rng_bit_generator_encode() {
+        // The output type resolves its dimension variables through the identity table of the encoder.
+        let length = DimensionVariable::new("length", DimensionBounds::unbounded());
+        let output_type = ArrayType::new(DataType::U64, Shape::new(vec![Dimension::Dynamic(length)]));
+        let operation = RngBitGeneratorOperation::<ArrayIrType>::new(RandomAlgorithm::Philox, output_type);
+        let wire = operation.encode(&mut SerializationEncoder::new()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&wire).unwrap(),
+            serde_json::json!({
+                "algorithm": "Philox",
+                "output_type": {
+                    "data_type": "U64",
+                    "shape": [{ "Dynamic": 0 }],
+                    "layout": null,
+                    "memory": "Device",
+                    "sharding": null,
+                },
+            }),
+        );
+    }
+
+    #[test]
+    fn test_rng_bit_generator_decode() {
+        let length = DimensionVariable::new("length", DimensionBounds::unbounded());
+        let output_type = ArrayType::new(DataType::U64, Shape::new(vec![Dimension::Dynamic(length.clone())]));
+        let operation = RngBitGeneratorOperation::<ArrayIrType>::new(RandomAlgorithm::Philox, output_type);
+        let wire = operation.encode(&mut SerializationEncoder::new()).unwrap();
+        let decoder = SerializationDecoder::new(vec![length]);
+        assert_eq!(RngBitGeneratorOperation::decode(wire.clone(), &decoder), Ok(operation));
+
+        // A dimension variable outside the identity table of the decoder is rejected.
+        assert_eq!(
+            RngBitGeneratorOperation::<ArrayIrType>::decode(wire, &SerializationDecoder::new(Vec::new())),
+            Err(SerializationError::invalid("dimension identity 0 is out of bounds")),
+        );
     }
 
     #[test]

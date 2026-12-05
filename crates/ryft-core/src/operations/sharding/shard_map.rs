@@ -279,6 +279,7 @@ use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use ryft_macros::Parameter;
@@ -287,8 +288,8 @@ use crate::arrays::sharding::meshes::render_mesh_axis_name;
 use crate::arrays::{
     Array, ArrayIrBatch, ArrayIrBatchingPolicy, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayReference,
     ArrayReferenceTransform, ArraySliceAxis, ArrayType, DataType, Dimension, DimensionType, DimensionValue,
-    DimensionVariable, LogicalMesh, MeshAxisType, ReductionStateKind, Shape, Sharding, ShardingDimension,
-    ShardingError, UnreducedKind,
+    DimensionVariable, LogicalMesh, MeshAxisType, ReductionStateKind, SerializedArrayIrType, Shape, Sharding,
+    ShardingDimension, ShardingError, UnreducedKind,
 };
 use crate::axes::{MeshContext, NamedAxes, NamedAxis};
 use crate::batching::{
@@ -335,6 +336,7 @@ use crate::partial::{
     PartialEvaluationContext, PartialEvaluationDriver, PartialEvaluationValue, PartialValue,
     PartiallyEvaluatableOperation, ResidualInputSource,
 };
+use crate::programs::serialization::deserialize_bounded_strings;
 use crate::programs::{
     AtomId, AttachedRegions, Concretizable, EffectClass, EffectClasses, ErasedOperation, FlatProgram,
     InputRegionProvenance, Instruction, MaybeZero, Operation, OperationBoundaryPruning, OperationFormatter,
@@ -343,8 +345,9 @@ use crate::programs::{
     ReferenceDischargePolicy, ReferenceDischargeRegionBoundary, ReferenceDischargeRegionBoundaryInsertion,
     ReferenceDischargeRegionInput, ReferenceDischargeRegionOutput, ReferenceDischargeValue,
     ReferenceDischargeableOperation, ReferenceRoot, ReferenceType, Region, RegionArena, RegionDataFlow, RegionDriver,
-    RegionInterface, RegionLiveness, RegionRef, RegionReplayMappings, RegionRole, RegionSlot, ReplayRegionDriver, Type,
-    TypeError, Typed, TypedProgram, Value, ValueDirectDispatch, ValueProjection,
+    RegionInterface, RegionLiveness, RegionRef, RegionReplayMappings, RegionRole, RegionSlot, ReplayRegionDriver,
+    SerializationDecoder, SerializationEncoder, SerializationError, Type, TypeError, Typed, TypedProgram, Value,
+    ValueDirectDispatch, ValueProjection, deserialize_bounded_records,
 };
 use crate::tracing::{DomainTracer, DomainTracingContext, Tracer, TracingContext, TracingScope};
 
@@ -784,6 +787,30 @@ impl ShardMapBoundary {
             manual_axes,
             manual_variation_checks: ManualVariationChecks::CHECKED,
         }
+    }
+
+    /// Creates a new [`ShardMapBoundary`] from the parts that a [`SerializedShardMapOperation`] stores, validating
+    /// them as [`Self::new`] does, except that `manual_axes` lists the active manual axes exactly, so an empty list
+    /// leaves the boundary without active manual axes. The caller mesh, if any, must have the topology of `mesh`.
+    fn from_serialized_parts(
+        mesh: LogicalMesh,
+        caller_mesh: Option<LogicalMesh>,
+        input_shardings: Vec<Sharding>,
+        output_shardings: Vec<Sharding>,
+        manual_axes: Vec<String>,
+        checks: ManualVariationChecks,
+    ) -> Result<Self, ShardMapError> {
+        if let Some(caller_mesh) = caller_mesh.as_ref().filter(|caller_mesh| !mesh.has_same_topology(caller_mesh)) {
+            return Err(ShardMapError::Sharding(ShardingError::MeshMismatch {
+                expected: mesh,
+                actual: caller_mesh.clone(),
+            }));
+        }
+
+        let manual_axes = ManualAxisSelection::Listed(manual_axes);
+        Ok(Self::new_with_enclosing_manual_axes(mesh, input_shardings, output_shardings, manual_axes, &HashSet::new())?
+            .with_caller_mesh(caller_mesh)
+            .with_manual_variation_checks(checks))
     }
 
     /// Restores the complete checking policy while rebuilding a derived boundary.
@@ -2046,6 +2073,114 @@ impl ShardMapOperation {
     #[inline]
     fn output_forwarding(&self) -> &[Option<usize>] {
         &self.output_forwarding
+    }
+
+    /// Encodes this [`ShardMapOperation`] into its [`SerializedShardMapOperation`] wire representation using `encoder`.
+    /// In a transport document, a boundary that [`Self::decode`] would not rebuild as it is (e.g., one whose shardings
+    /// a transform rule derived without normalizing them) is rejected with [`SerializationError::Unsupported`].
+    pub fn encode(
+        &self,
+        encoder: &mut SerializationEncoder,
+    ) -> Result<SerializedShardMapOperation, SerializationError> {
+        let boundary = &self.boundary;
+        for mesh in std::iter::once(&boundary.mesh).chain(&boundary.caller_mesh) {
+            for axis in mesh.axes() {
+                encoder.validate_string(axis.name())?;
+            }
+            encoder.validate_records(mesh.axes().len())?;
+        }
+
+        encoder.validate_records(boundary.input_shardings.len())?;
+        encoder.validate_records(boundary.output_shardings.len())?;
+        for sharding in boundary.input_shardings.iter().chain(&boundary.output_shardings) {
+            encoder.validate_sharding(sharding)?;
+        }
+
+        encoder.validate_records(boundary.manual_axes.len())?;
+        for axis_name in &boundary.manual_axes {
+            encoder.validate_string(axis_name)?;
+        }
+
+        encoder.validate_records(self.input_types.len())?;
+        encoder.validate_records(self.output_types.len())?;
+        encoder.validate_records(self.output_forwarding.len())?;
+        if encoder.is_portable() {
+            let rebuilt = ShardMapBoundary::from_serialized_parts(
+                boundary.mesh.clone(),
+                boundary.caller_mesh.clone(),
+                boundary.input_shardings.clone(),
+                boundary.output_shardings.clone(),
+                boundary.manual_axes.clone(),
+                boundary.manual_variation_checks,
+            );
+            if rebuilt.ok().as_ref() != Some(boundary) {
+                return Err(SerializationError::unsupported(format!(
+                    "`{SHARD_MAP_OPERATION_NAME}` boundary that validation does not preserve",
+                )));
+            }
+        }
+
+        Ok(SerializedShardMapOperation {
+            mesh: boundary.mesh.clone(),
+            caller_mesh: boundary.caller_mesh.clone(),
+            input_shardings: boundary.input_shardings.clone(),
+            output_shardings: boundary.output_shardings.clone(),
+            manual_axes: boundary.manual_axes.clone(),
+            checks_manual_variation: boundary.checks_manual_variation(),
+            checks_output_replication: boundary.checks_output_replication(),
+            input_types: self.input_types.iter().map(|r#type| r#type.encode(encoder)).collect::<Result<_, _>>()?,
+            output_types: self.output_types.iter().map(|r#type| r#type.encode(encoder)).collect::<Result<_, _>>()?,
+            output_forwarding: self.output_forwarding.clone(),
+        })
+    }
+
+    /// Reconstructs and validates a [`ShardMapOperation`] from its [`SerializedShardMapOperation`] wire representation
+    /// using `decoder`. The boundary is validated as [`ShardMapBoundary::new`] validates it, with the stored manual
+    /// axes as its exact active manual axes, and the body is validated against it by the type inference that binds the
+    /// decoded operation to its region.
+    pub fn decode(
+        wire: SerializedShardMapOperation,
+        decoder: &SerializationDecoder,
+    ) -> Result<Self, SerializationError> {
+        for mesh in std::iter::once(&wire.mesh).chain(&wire.caller_mesh) {
+            decoder.validate_records(mesh.axes().len())?;
+        }
+
+        decoder.validate_records(wire.input_shardings.len())?;
+        decoder.validate_records(wire.output_shardings.len())?;
+        for sharding in wire.input_shardings.iter().chain(&wire.output_shardings) {
+            decoder.validate_records(sharding.record_count())?;
+        }
+
+        decoder.validate_records(wire.manual_axes.len())?;
+        decoder.validate_records(wire.input_types.len())?;
+        decoder.validate_records(wire.output_types.len())?;
+        decoder.validate_records(wire.output_forwarding.len())?;
+        let boundary = ShardMapBoundary::from_serialized_parts(
+            wire.mesh,
+            wire.caller_mesh,
+            wire.input_shardings,
+            wire.output_shardings,
+            wire.manual_axes,
+            ManualVariationChecks {
+                manual_variation: wire.checks_manual_variation,
+                output_replication: wire.checks_output_replication,
+            },
+        )
+        .map_err(ProgramError::from)?;
+        let input_types = wire
+            .input_types
+            .into_iter()
+            .map(|r#type| ArrayIrType::decode(r#type, decoder))
+            .collect::<Result<Vec<_>, _>>()?;
+        let output_types = wire
+            .output_types
+            .into_iter()
+            .map(|r#type| ArrayIrType::decode(r#type, decoder))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self::from_boundary(boundary, input_types, output_types)
+            .with_output_forwarding(wire.output_forwarding)
+            .map_err(ProgramError::from)?)
     }
 
     /// Validates the effects of a `shard_map` body, rejecting a body with the [`EffectClass::OrderedIo`] effect,
@@ -4929,6 +5064,50 @@ where
         }
         Ok(())
     }
+}
+
+/// Wire representation of a [`ShardMapOperation`]. [`ShardMapOperation`] uses [`SerializedShardMapOperation`]
+/// instead of deriving [`Serialize`] and [`Deserialize`] directly because its global types may contain symbolic
+/// [`DimensionVariable`]s that resolve through the shared [`SerializationEncoder`] and [`SerializationDecoder`]
+/// identity table, and because its [`ShardMapBoundary`] is validated again when it is decoded.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SerializedShardMapOperation {
+    /// Mesh of the boundary.
+    mesh: LogicalMesh,
+
+    /// Mesh of the caller of the boundary, when its axis types differ from those of `mesh`.
+    caller_mesh: Option<LogicalMesh>,
+
+    /// Shardings of the global inputs.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    input_shardings: Vec<Sharding>,
+
+    /// Shardings of the global outputs.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    output_shardings: Vec<Sharding>,
+
+    /// Names of the axes that the boundary makes manual, in mesh order.
+    #[serde(deserialize_with = "deserialize_bounded_strings")]
+    manual_axes: Vec<String>,
+
+    /// Whether the boundary checks the manual variation of its body.
+    checks_manual_variation: bool,
+
+    /// Whether the boundary checks the replication of its outputs.
+    checks_output_replication: bool,
+
+    /// Serialized global input types.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    input_types: Vec<SerializedArrayIrType>,
+
+    /// Serialized global output types.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    output_types: Vec<SerializedArrayIrType>,
+
+    /// Input that each global output forwards, if any.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    output_forwarding: Vec<Option<usize>>,
 }
 
 /// Configuration of the `shard_map` function of [`ShardMap`] and of [`shard_map()`](fn@shard_map). By default, every
@@ -9116,6 +9295,37 @@ mod tests {
     }
 
     #[test]
+    fn test_shard_map_boundary_from_serialized_parts() {
+        // The stored parts of a boundary rebuild it together with its caller mesh and its checking policy.
+        let boundary = replicated_scalar_boundary().with_explicit_caller_axes().with_check_output_replication(false);
+        let rebuild = |caller_mesh: Option<LogicalMesh>, manual_axes: Vec<String>| {
+            ShardMapBoundary::from_serialized_parts(
+                boundary.mesh.clone(),
+                caller_mesh,
+                boundary.input_shardings.clone(),
+                boundary.output_shardings.clone(),
+                manual_axes,
+                boundary.manual_variation_checks,
+            )
+        };
+        assert_eq!(rebuild(boundary.caller_mesh.clone(), vec!["x".to_string()]), Ok(boundary.clone()));
+
+        // The manual axes are used as they are, so an empty list leaves the boundary without active manual axes.
+        assert_eq!(rebuild(None, Vec::new()).unwrap().manual_axes(), &[] as &[String]);
+
+        // A caller mesh with another topology and an unknown manual axis are rejected.
+        let other_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 4, MeshAxisType::Explicit).unwrap()]).unwrap();
+        assert_eq!(
+            rebuild(Some(other_mesh.clone()), vec!["x".to_string()]),
+            Err(ShardMapError::Sharding(ShardingError::MeshMismatch { expected: manual_mesh(), actual: other_mesh })),
+        );
+        assert_eq!(
+            rebuild(None, vec!["z".to_string()]),
+            Err(ShardMapError::Sharding(ShardingError::UnknownMeshAxisName { name: "z".to_string() })),
+        );
+    }
+
+    #[test]
     fn test_shard_map_boundary_with_check_output_replication() {
         let boundary = ShardMapBoundary::new(manual_mesh(), Vec::new(), Vec::new(), Vec::new()).unwrap();
         let trusted = boundary.clone().with_check_output_replication(false);
@@ -10659,6 +10869,98 @@ mod tests {
         // Checked construction derives the forwarding from the body's reference analysis, so the value output forwards
         // nothing and the reference output forwards the reference input that the body returns.
         assert_eq!(forwarding_reference_shard_map().0.output_forwarding(), &[None, Some(0)]);
+    }
+
+    #[test]
+    fn test_shard_map_operation_encode() {
+        // The boundary is stored as it is and the global types go through the identity table of the encoder.
+        let (operation, _) = forwarding_reference_shard_map();
+        let sharded = sharded_along_x();
+        let global_type = f32_type(&[4], None).with_sharding(sharded.clone()).unwrap();
+        let mut encoder = SerializationEncoder::new();
+        let array_type = ArrayIrType::Array(global_type.clone()).encode(&mut encoder).unwrap();
+        let reference_type = ArrayIrType::Reference(ReferenceType::new(global_type)).encode(&mut encoder).unwrap();
+        assert_eq!(
+            operation.encode(&mut encoder),
+            Ok(SerializedShardMapOperation {
+                mesh: manual_mesh(),
+                caller_mesh: None,
+                input_shardings: vec![sharded.clone(); 2],
+                output_shardings: vec![sharded; 2],
+                manual_axes: vec!["x".to_string()],
+                checks_manual_variation: true,
+                checks_output_replication: true,
+                input_types: vec![reference_type.clone(), array_type.clone()],
+                output_types: vec![array_type, reference_type],
+                output_forwarding: vec![None, Some(0)],
+            }),
+        );
+
+        // A boundary that validation would not rebuild as it is (here, one whose input sharding kept the manual
+        // variation that normalization strips) has no transport encoding, while a semantic key still encodes it.
+        let mesh = manual_mesh_2x2();
+        let varying = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["y"])])
+            .unwrap()
+            .with_varying_manual_axes(["x"])
+            .unwrap();
+        let derived = ShardMapOperation::from_boundary(
+            ShardMapBoundary::from_validated_shardings(mesh, vec![varying], Vec::new(), vec!["y".to_string()]),
+            [f32_type(&[4], None)],
+            Vec::<ArrayType>::new(),
+        );
+        assert_eq!(
+            derived.encode(&mut SerializationEncoder::new()),
+            Err(SerializationError::unsupported("`shard_map` boundary that validation does not preserve")),
+        );
+        assert!(derived.encode(&mut SerializationEncoder::for_semantic_key()).is_ok());
+    }
+
+    #[test]
+    fn test_shard_map_operation_decode() {
+        let (operation, _) = forwarding_reference_shard_map();
+        let wire = operation.encode(&mut SerializationEncoder::new()).unwrap();
+        let decoder = SerializationDecoder::new(Vec::new());
+        assert_eq!(ShardMapOperation::decode(wire.clone(), &decoder), Ok(operation));
+
+        // A boundary without active manual axes, which batching derives, decodes as it was encoded.
+        let inactive = ShardMapOperation::from_boundary(
+            ShardMapBoundary::from_validated_shardings(manual_mesh(), Vec::new(), Vec::new(), Vec::new()),
+            Vec::<ArrayType>::new(),
+            Vec::<ArrayType>::new(),
+        );
+        let inactive_wire = inactive.encode(&mut SerializationEncoder::new()).unwrap();
+        assert_eq!(ShardMapOperation::decode(inactive_wire, &decoder), Ok(inactive));
+
+        // Decoding validates the output forwarding and the boundary that the record declares.
+        assert_eq!(
+            ShardMapOperation::decode(
+                SerializedShardMapOperation { output_forwarding: vec![None], ..wire.clone() },
+                &decoder,
+            ),
+            Err(SerializationError::Program(ProgramError::from(ShardMapError::OutputForwardingCountMismatch {
+                expected: 2,
+                actual: 1,
+            }))),
+        );
+        let other_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 4, MeshAxisType::Explicit).unwrap()]).unwrap();
+        assert_eq!(
+            ShardMapOperation::decode(
+                SerializedShardMapOperation { caller_mesh: Some(other_mesh.clone()), ..wire.clone() },
+                &decoder,
+            ),
+            Err(SerializationError::Program(ProgramError::from(ShardMapError::Sharding(
+                ShardingError::MeshMismatch { expected: manual_mesh(), actual: other_mesh },
+            )))),
+        );
+        assert_eq!(
+            ShardMapOperation::decode(
+                SerializedShardMapOperation { manual_axes: vec!["z".to_string()], ..wire },
+                &decoder,
+            ),
+            Err(SerializationError::Program(ProgramError::from(ShardMapError::Sharding(
+                ShardingError::UnknownMeshAxisName { name: "z".to_string() },
+            )))),
+        );
     }
 
     #[test]

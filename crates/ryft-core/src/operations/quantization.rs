@@ -34,6 +34,8 @@
 
 use std::fmt::Display;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::{Parameterized, capability};
 
 use crate::arrays::{
@@ -1331,7 +1333,8 @@ pub const SCALED_DOT_OPERATION_NAME: &str = "scaled_dot";
 /// block-scaled formats, use [`block_scaled_dot`], which quantizes unquantized inputs and defines an explicit
 /// gradient policy, like JAX's
 /// [`jax.nn.scaled_dot_general`](https://docs.jax.dev/en/latest/_autosummary/jax.nn.scaled_dot_general.html).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScaledDotOperation {
     /// Contracting and batching dimension specification.
     dimensions: DotDimensionNumbers,

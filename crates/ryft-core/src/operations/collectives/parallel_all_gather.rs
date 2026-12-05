@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 use std::fmt::Display;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::{
@@ -60,7 +62,7 @@ use crate::tracing::{Tracer, TracingContext};
 ///
 /// This is an operation option rather than parallel type metadata. Type inference maps it onto the canonical
 /// [`Sharding::varying_manual_axes`] and [`Sharding::reduced_axes`] sets of a result over a manual mesh axis.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ParallelAllGatherOutputVariance {
     /// The result continues to vary across the gathered manual mesh axis.
     #[default]
@@ -116,7 +118,8 @@ pub const PARALLEL_ALL_GATHER_OPERATION_NAME: &str = "parallel_all_gather";
 /// `concatenation_axis` and, in tiled mode, merging it into the existing axis in batch item order, so that every batch
 /// item receives the same gathered value and the output is replicated. A matching level rejects participant groups and
 /// all-gathers over a manual mesh axis.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ParallelAllGatherOperation {
     /// Names of the axes referenced by this collective.
     axes: CollectiveAxes,

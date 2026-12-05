@@ -621,11 +621,12 @@ pub const PLACE_OPERATION_NAME: &str = "place";
 /// device.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlaceOperation {
-    /// Optional source [`PlacementRequest`] where the input is expected to live, which is informative only.
-    source: Option<PlacementRequest>,
+    /// Optional source [`PlacementRequest`] where the input is expected to live, which is informative only. The
+    /// requests of a placement are boxed so that the rare placement does not set the size of every operation.
+    source: Option<Box<PlacementRequest>>,
 
     /// Optional [`PlacementRequest`] that the input is moved to. When it is [`None`], the input stays where it is.
-    target: Option<PlacementRequest>,
+    target: Option<Box<PlacementRequest>>,
 
     /// Boolean indicating whether the output may share storage with the input. When it is `false`, the output must
     /// have storage of its own.
@@ -637,7 +638,7 @@ pub struct PlaceOperation {
     /// return the cotangent in place of `source` (refer to [`Self::source`]), is never validated against the input, and
     /// is [`None`] when it would equal `source`. The rules that rebuild the operation (i.e., interpretation, batching,
     /// and differentiation) carry it along.
-    inferred_source: Option<PlacementRequest>,
+    inferred_source: Option<Box<PlacementRequest>>,
 }
 
 impl PlaceOperation {
@@ -649,7 +650,12 @@ impl PlaceOperation {
     /// with its input (refer to [`Self::with_may_alias`]).
     #[inline]
     pub fn new(target: impl Into<Option<PlacementRequest>>, source: impl Into<Option<PlacementRequest>>) -> Self {
-        Self { source: source.into(), target: target.into(), may_alias: true, inferred_source: None }
+        Self {
+            source: source.into().map(Box::new),
+            target: target.into().map(Box::new),
+            may_alias: true,
+            inferred_source: None,
+        }
     }
 
     /// Returns this [`PlaceOperation`] with its copy policy replaced by `may_alias`. With `true`, which is the default,
@@ -675,15 +681,16 @@ impl PlaceOperation {
     /// nothing more than the forward source. Refer to [`Self::return_placement`] for more information.
     #[inline]
     fn with_inferred_source(mut self, inferred_source: Option<PlacementRequest>) -> Self {
-        self.inferred_source = inferred_source.filter(|inferred_source| Some(inferred_source) != self.source.as_ref());
+        self.inferred_source =
+            inferred_source.filter(|inferred_source| Some(inferred_source) != self.source()).map(Box::new);
         self
     }
 
     /// Returns this [`PlaceOperation`] with its target and source padded for an input of rank `rank`.
     /// Refer to [`PlacementRequest::padded`] for more information.
     fn padded(mut self, rank: usize) -> Result<Self, TypeError> {
-        self.target = self.target.map(|target| target.padded(rank)).transpose()?;
-        self.source = self.source.map(|source| source.padded(rank)).transpose()?;
+        self.target = self.target.map(|target| target.padded(rank).map(Box::new)).transpose()?;
+        self.source = self.source.map(|source| source.padded(rank).map(Box::new)).transpose()?;
         Ok(self)
     }
 
@@ -693,7 +700,7 @@ impl PlaceOperation {
     /// source, and reads the return placement (refer to [`Self::return_placement`]) only when it transposes it.
     #[inline]
     pub fn source(&self) -> Option<&PlacementRequest> {
-        self.source.as_ref()
+        self.source.as_deref()
     }
 
     /// Returns the return placement of this placement (i.e., the [`PlacementRequest`] where transposition returns
@@ -703,13 +710,13 @@ impl PlaceOperation {
     /// nothing that the placement receives.
     #[inline]
     pub fn return_placement(&self) -> Option<&PlacementRequest> {
-        self.inferred_source.as_ref().or(self.source.as_ref())
+        self.inferred_source.as_deref().or(self.source.as_deref())
     }
 
     /// Returns the [`PlacementRequest`] that the input is moved to, or [`None`] if the input stays where it is.
     #[inline]
     pub fn target(&self) -> Option<&PlacementRequest> {
-        self.target.as_ref()
+        self.target.as_deref()
     }
 
     /// Returns whether the output may share storage with the input (refer to [`Self::with_may_alias`]).
@@ -760,7 +767,7 @@ impl PlaceOperation {
     /// says moves the cotangent, through its target, and admits the forward placement.
     #[inline]
     pub fn transposes_in_place(&self, input: &ArrayType) -> bool {
-        let target_moves = self.target.as_ref().is_some_and(PlacementRequest::moves);
+        let target_moves = self.target().is_some_and(PlacementRequest::moves);
         match self.return_placement() {
             Some(PlacementRequest::InPlace { .. }) => true,
             Some(_) => !target_moves && input.sharding().is_some_and(is_manual_region_sharding),
@@ -1540,20 +1547,20 @@ impl Hash for PlaceOperation {
         // so that the hashes (and with them the digests) of programs without the other forms do not depend on their
         // representation. A device or an in-place form hashes as a whole after the discriminant of `Some`, and the
         // derived hash of a request starts with the discriminant of its form, which tells the two forms apart.
-        let hash = |end: &Option<PlacementRequest>, state: &mut H| match end {
+        let hash = |end: Option<&PlacementRequest>, state: &mut H| match end {
             None => Option::<&Placement>::None.hash(state),
             Some(PlacementRequest::Resolved(placement)) => Some(placement).hash(state),
             Some(end @ (PlacementRequest::Device { .. } | PlacementRequest::InPlace { .. })) => Some(end).hash(state),
         };
 
         // An inferred source is hashed after the rest, so that operations without one hash as they always have.
-        hash(if self.source.is_some() { &self.source } else { &self.inferred_source }, state);
-        hash(&self.target, state);
+        hash(if self.source.is_some() { self.source() } else { self.inferred_source.as_deref() }, state);
+        hash(self.target(), state);
         self.may_alias.hash(state);
         if self.inferred_source.is_some() {
             true.hash(state);
             if self.source.is_some() {
-                hash(&self.inferred_source, state);
+                hash(self.inferred_source.as_deref(), state);
             }
         }
     }
@@ -1594,15 +1601,15 @@ impl Operation for PlaceOperation {
         }
 
         formatter.bracketed(|operation| {
-            if let Some(source) = &self.source {
+            if let Some(source) = self.source() {
                 operation.field("source", source)?;
             }
 
-            if let Some(inferred_source) = &self.inferred_source {
+            if let Some(inferred_source) = self.inferred_source.as_deref() {
                 operation.field("inferred_source", inferred_source)?;
             }
 
-            if let Some(target) = &self.target {
+            if let Some(target) = self.target() {
                 operation.field("target", target)?;
             }
 
@@ -1643,9 +1650,9 @@ where
         }
 
         let source = PlacementRequest::resolve_source(self.source().cloned(), placement);
-        let operation = PlaceOperation::new(self.target.clone(), source)
+        let operation = PlaceOperation::new(self.target().cloned(), source)
             .with_may_alias(self.may_alias)
-            .with_inferred_source(self.inferred_source.clone());
+            .with_inferred_source(self.inferred_source.as_deref().cloned());
         Ok(vec![<C::Value as Value>::Dispatch::place_operation(input, operation)?])
     }
 }
@@ -1730,9 +1737,9 @@ where
             item_placement.as_ref().map(Placement::sharding),
         )?;
 
-        let mut target = self.target.clone();
+        let mut target = self.target().cloned();
         let mut source = self.source().cloned();
-        let mut inferred_source = self.inferred_source.clone();
+        let mut inferred_source = self.inferred_source.as_deref().cloned();
         let pop_batch_sharding = |end: &mut Option<PlacementRequest>| match end {
             Some(PlacementRequest::Resolved(placement)) => placement.pop_batch_sharding(),
             Some(PlacementRequest::Device { .. } | PlacementRequest::InPlace { .. }) | None => None,
@@ -1871,7 +1878,7 @@ impl_differentiable_operation! {
             let source = PlacementRequest::resolve_source(given.cloned(), placement);
             let primal_operation = PlaceOperation::new(operation.target().cloned(), source.clone())
                 .with_may_alias(may_alias)
-                .with_inferred_source(operation.inferred_source.clone());
+                .with_inferred_source(operation.inferred_source.as_deref().cloned());
             let primal = <C::Value as Value>::Dispatch::place_operation(input, primal_operation)?;
             let tangent = match inputs[0].tangent() {
                 MaybeZero::Zero(_) => MaybeZero::Zero(primal.r#type().tangent()?),
@@ -1912,7 +1919,7 @@ impl_differentiable_operation! {
                             let source = PlacementRequest::resolve_source(given, Some(placement));
                             let operation = PlaceOperation::new(target, source)
                                 .with_may_alias(may_alias)
-                                .with_inferred_source(without_layout(operation.inferred_source.clone()));
+                                .with_inferred_source(without_layout(operation.inferred_source.as_deref().cloned()));
                             <C::Value as Value>::Dispatch::place_operation(tangent, operation)?
                         }
                         None => {
@@ -1923,7 +1930,7 @@ impl_differentiable_operation! {
                             // return placement is the completed source of a concrete primal, and a staged primal says
                             // nothing about where it lives, so the tangent returns the cotangent where the transpose
                             // of this placement would.
-                            let returned = without_layout(match &operation.inferred_source {
+                            let returned = without_layout(match operation.inferred_source.as_deref() {
                                 Some(inferred_source) => Some(inferred_source.clone()),
                                 None if is_placed => source,
                                 None => operation.return_placement().cloned(),

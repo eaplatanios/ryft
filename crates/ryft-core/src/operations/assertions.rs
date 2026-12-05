@@ -79,7 +79,7 @@ use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 
 use half::{bf16, f16};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use ryft_macros::capability;
 
@@ -124,13 +124,14 @@ use crate::partial::{
     PartialEvaluationContext, PartialEvaluationDriver, PartialEvaluationValue, PartialValue,
     PartiallyEvaluatableOperation,
 };
+use crate::programs::serialization::deserialize_bounded_strings;
 use crate::programs::{
     Concretizable, EffectClass, EffectClasses, Effects, MaybeZero, Operation, OperationFormatter,
     OperationPayloadProjection, OperationProvider, ProgramError, ReferenceAccessMode, ReferenceDischargeContext,
     ReferenceDischargeDriver, ReferenceDischargePolicy, ReferenceDischargeValue, ReferenceDischargeableOperation,
     ReferenceEffect, ReferenceMemberType, RegionInterface, SemanticKeyEncoder, SerializationEncoder,
     SerializationError, SerializedDimensionVariable, Type, TypeError, TypeIdentity, TypeIdentityRenaming,
-    TypeRefinements, Typed, Value, ValueDomainDispatch, ValueProjection,
+    TypeRefinements, Typed, Value, ValueDomainDispatch, ValueProjection, deserialize_bounded_string,
 };
 
 use crate::tracing::{Tracer, TracingContext};
@@ -279,18 +280,22 @@ pub const ASSERT_OPERATION_NAME: &str = "assert";
 /// one unused padding item so that diagnostic selection remains valid; the padded extent must also fit `i32`.
 ///
 /// Refer to the documentation of [`Assert`] for more information.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, bound = "")]
 pub struct AssertOperation<T: Type> {
     /// Refer to the documentation of [`message`](Self::message) for more information.
+    #[serde(deserialize_with = "deserialize_bounded_string")]
     message: String,
 
     /// Refer to the documentation of [`labels`](Self::labels) for more information.
+    #[serde(deserialize_with = "deserialize_bounded_strings")]
     labels: Vec<String>,
 
     /// Refer to the documentation of [`failure_limit`](Self::failure_limit) for more information.
     failure_limit: Option<NonZeroUsize>,
 
     /// [`PhantomData`] marker tying this [`Operation`] to the [`Type`] universe in which it is valid.
+    #[serde(skip)]
     marker: PhantomData<fn() -> T>,
 }
 

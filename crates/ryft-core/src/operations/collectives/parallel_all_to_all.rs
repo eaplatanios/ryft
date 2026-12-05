@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 use std::fmt::Display;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::{
@@ -84,7 +86,8 @@ pub const PARALLEL_ALL_TO_ALL_OPERATION_NAME: &str = "parallel_all_to_all";
 ///
 /// Exchanges whose per-destination sizes vary use the explicit offsets and sizes of
 /// [`ParallelRaggedAllToAllOperation`](crate::ParallelRaggedAllToAllOperation).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ParallelAllToAllOperation {
     /// Names of the axes referenced by this collective.
     axes: CollectiveAxes,

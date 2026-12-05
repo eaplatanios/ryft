@@ -107,8 +107,8 @@ pub use control_flow::r#while::r#while;
 pub use control_flow::{
     CONDITION_OPERATION_NAME, Condition, ConditionOperation, ConditionType, ControlFlowType, ResidualStorageOperation,
     SCAN_OPERATION_NAME, SELECT_OPERATION_NAME, Scan, ScanInterpretationDomain, ScanIterationCount, ScanOperation,
-    ScanOptions, ScanType, Select, SelectOperation, WHILE_OPERATION_NAME, While, WhileOperation, WhileOptions,
-    WhilePredicate, WhileType,
+    ScanOptions, ScanType, Select, SelectOperation, SerializedScanOperation, WHILE_OPERATION_NAME, While,
+    WhileOperation, WhileOptions, WhilePredicate, WhileType,
 };
 pub use cumulative::{CUMULATIVE_OPERATION_NAME, Cumulative, CumulativeKind, CumulativeOperation, associative_scan};
 pub use custom_call::{
@@ -183,6 +183,7 @@ pub use quantization::{
 pub use random::{
     CategoricalSamplingMode, DROPOUT_OPERATION_NAME, Dropout, DropoutOperation, DynamicRngBitGenerator,
     RNG_BIT_GENERATOR_OPERATION_NAME, Random, RandomAlgorithm, RngBitGenerator, RngBitGeneratorOperation,
+    SerializedRngBitGeneratorOperation,
 };
 pub use reductions::{
     ARG_MAX_OPERATION_NAME, ARG_MIN_OPERATION_NAME, ArgMax, ArgMaxOperation, ArgMin, ArgMinOperation,
@@ -205,9 +206,9 @@ pub use sharding::{
     ConstrainShardingOperation, LockstepDeviceGrid, LockstepDomain, LockstepOperation, LockstepValue,
     PLACE_OPERATION_NAME, Place, PlaceDispatch, PlaceOperation, PlaceThroughDomain, Placed, PlacementRequest,
     PlacementRequestParameter, PlacementSources, RESHARD_OPERATION_NAME, Reshard, ReshardDispatch, ReshardOperation,
-    SHARD_MAP_OPERATION_NAME, ShardMap, ShardMapBoundary, ShardMapError, ShardMapOperation, ShardMapOptions,
-    ShardMapValueKind, ShardingOperations, auto_axes, explicit_axes, shard_map, shard_map_along,
-    shard_map_with_inferred_input_shardings,
+    SHARD_MAP_OPERATION_NAME, SerializedShardMapOperation, ShardMap, ShardMapBoundary, ShardMapError,
+    ShardMapOperation, ShardMapOptions, ShardMapValueKind, ShardingOperations, auto_axes, explicit_axes, shard_map,
+    shard_map_along, shard_map_with_inferred_input_shardings,
 };
 pub use softmax::{
     SOFTMAX_COMPOSITE_NAME, SOFTMAX_COMPOSITE_VERSION, Softmax, SoftmaxComposite, SoftmaxCrossEntropyWithTargetLogits,

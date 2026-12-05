@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 use std::fmt::Display;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::{
@@ -17,8 +19,8 @@ use crate::operations::arithmetic::{Add, DivOperation, Sub};
 use crate::operations::collectives::parallel_cast::{ParallelCastOperation, ParallelCastTarget};
 use crate::operations::collectives::parallel_vary::{ManualVariationAlignment, ParallelVary, ParallelVaryOperation};
 use crate::operations::collectives::{
-    CollectiveAxes, CollectiveOperation, effective_collective_axis_size, reduce_participants, resolve_named_axis_size,
-    validate_manual_mesh_input, with_placement_of,
+    CollectiveAxes, CollectiveOperation, deserialize_bounded_axis_index_groups, effective_collective_axis_size,
+    reduce_participants, resolve_named_axis_size, validate_manual_mesh_input, with_placement_of,
 };
 use crate::operations::comparisons::Compare;
 use crate::operations::complex::{Complex, Real};
@@ -34,7 +36,7 @@ use crate::operations::sharding::{LockstepDomain, LockstepOperation, LockstepVal
 use crate::partial::PartiallyEvaluatableOperation;
 use crate::programs::{
     MaybeZero, Operation, OperationFormatter, OperationProvider, ProgramError, RegionInterface, TypeError, Typed,
-    Value, ValueDomainDispatch,
+    Value, ValueDomainDispatch, deserialize_bounded_string,
 };
 
 /// Name of [`ParallelReduceOperation`]. The operation's [`ReductionKind`] is rendered as its `kind` attribute.
@@ -71,18 +73,21 @@ pub const PARALLEL_REDUCE_OPERATION_NAME: &str = "parallel_reduce";
 /// the operation outside one is therefore an error, and partial evaluation preserves it for the binder or backend that
 /// owns the axis.
 ///
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ParallelReduceOperation {
     /// Refer to the documentation of [`kind`](Self::kind) for more information.
     kind: ReductionKind,
 
     /// Refer to the documentation of [`axis_name`](Self::axis_name) for more information.
+    #[serde(deserialize_with = "deserialize_bounded_string")]
     axis_name: String,
 
     /// Refer to the documentation of [`axis_size`](Self::axis_size) for more information.
     axis_size: Option<usize>,
 
     /// Refer to the documentation of [`axis_index_groups`](Self::axis_index_groups) for more information.
+    #[serde(deserialize_with = "deserialize_bounded_axis_index_groups")]
     axis_index_groups: Option<Vec<Vec<usize>>>,
 
     /// Refer to the documentation of [`mesh`](Self::mesh) for more information.

@@ -8,8 +8,9 @@
 //! that has one, so that a field added to a wire record is part of the key without further work. They differ from
 //! a transport document in three ways:
 //!
-//!   - Diagnostic metadata is projected out. Nominal [`DimensionVariable`]s are numbered in first-occurrence order and
-//!     lose their names, and [`Provenance`](crate::programs::provenance::Provenance) is replaced by an unknown origin.
+//!   - Diagnostic metadata is projected out. Nominal [`DimensionVariable`](crate::DimensionVariable)s are numbered in
+//!     first-occurrence order and lose their names, and [`Provenance`](crate::programs::provenance::Provenance) is
+//!     replaced by an unknown origin.
 //!   - The resource budgets of transport documents are not enforced, because a key is produced from a trusted in-memory
 //!     program and is not parsed back.
 //!   - Operations that have no wire record can still have a key record. [`SemanticKeyOperation`] is the extension point
@@ -17,9 +18,7 @@
 
 use serde::Serialize;
 
-use crate::arrays::DimensionVariable;
 use crate::parameters::Parameterized;
-use crate::programs::identities::TypeIdentityRenaming;
 use crate::programs::programs::Program;
 use crate::programs::references::ReferenceAccessOperation;
 use crate::programs::serialization::{
@@ -27,10 +26,10 @@ use crate::programs::serialization::{
     SerializedDimensionVariable, encode_program_document,
 };
 
-/// Stateful encoder for one semantic key. It owns a [`SerializationEncoder`] that numbers nominal [`DimensionVariable`]
-/// identities in occurrence order without their diagnostic names and that enforces no transport budget. Every record of
-/// a key that has a wire form is encoded through [`Self::encoder`], so that all records of one key share one identity
-/// table.
+/// Stateful encoder for one semantic key. It owns a [`SerializationEncoder`] that numbers nominal
+/// [`DimensionVariable`](crate::DimensionVariable) identities in occurrence order without their diagnostic names and
+/// that enforces no transport budget. Every record of a key that has a wire form is encoded through [`Self::encoder`],
+/// so that all records of one key share one identity table.
 #[derive(Clone, Debug)]
 pub struct SemanticKeyEncoder {
     /// Wire encoder that produces the records that keys share with transport documents.
@@ -48,19 +47,6 @@ impl SemanticKeyEncoder {
     #[inline]
     pub fn encoder(&mut self) -> &mut SerializationEncoder {
         &mut self.encoder
-    }
-
-    /// Returns a [`TypeIdentityRenaming`] that maps every registered [`DimensionVariable`] to a fresh variable with the
-    /// same bounds and the canonical name `dimension_{index}`. Key records that fall back to a rendering of a payload
-    /// apply it first, so that the rendering does not depend on diagnostic names.
-    pub fn canonical_renaming(&self) -> TypeIdentityRenaming<DimensionVariable> {
-        let mut renaming = TypeIdentityRenaming::new();
-        for (index, variable) in self.encoder.ordered_identities().iter().enumerate() {
-            renaming
-                .insert(variable.clone(), DimensionVariable::new(format!("dimension_{index}"), variable.bounds()))
-                .unwrap();
-        }
-        renaming
     }
 
     /// Consumes this encoder and returns its nominal dimension variable table in registration order. The entries carry
@@ -106,7 +92,8 @@ impl<V: SerializableValue, O: SemanticKeyOperation<V>, Input: Parameterized<V>, 
     Program<V, O, Input, Output>
 {
     /// Encodes this [`Program`] into its [`ProgramKey`] using `encoder`. The key is independent of the diagnostic names
-    /// of [`DimensionVariable`]s and of instruction provenance, and it preserves region sharing and arena order.
+    /// of [`DimensionVariable`](crate::DimensionVariable)s and of instruction provenance, and it preserves region
+    /// sharing and arena order.
     #[inline]
     pub fn encode_semantic_key(
         &self,
@@ -123,7 +110,7 @@ mod tests {
 
     use crate::arrays::{
         Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayType, DataType, Dimension,
-        DimensionBounds, Shape,
+        DimensionBounds, DimensionVariable, Shape,
     };
     use crate::operations::AddOperation;
     use crate::parameters::Placeholder;
@@ -172,15 +159,6 @@ mod tests {
         assert_eq!(encoder.encoder().identity(&second), Ok(0));
         assert_eq!(encoder.encoder().identity(&first), Ok(1));
         assert_eq!(encoder.encoder().identity(&second), Ok(0));
-
-        // Canonical renaming replaces diagnostic names with positions and preserves bounds.
-        let renaming = encoder.canonical_renaming();
-        let renamed_first = renaming.target(&first).unwrap();
-        let renamed_second = renaming.target(&second).unwrap();
-        assert_eq!(renamed_first.name(), "dimension_1");
-        assert_eq!(renamed_first.bounds(), bounds);
-        assert_eq!(renamed_second.name(), "dimension_0");
-        assert_eq!(renamed_second.bounds(), second.bounds());
 
         // The variable table carries bounds only.
         assert_eq!(

@@ -6,6 +6,7 @@ use crate::arrays::arrays::{Array, SerializedArray};
 use crate::arrays::dimensions::DimensionValue;
 use crate::arrays::ir::ArrayIrValue;
 use crate::arrays::references::ArrayReferenceTransform;
+use crate::arrays::sharding::meshes::LogicalMesh;
 use crate::arrays::types::arrays::{ArrayMemberType, ArrayType, SerializedArrayType};
 use crate::arrays::types::dimensions::{DimensionMemberType, DimensionType, SerializedDimension};
 use crate::arrays::types::ir::{ArrayIrType, SerializedArrayIrType};
@@ -39,7 +40,8 @@ use crate::operations::{
     RngBitGeneratorOperation, RoundOperation, RoundingOperations, RsqrtOperation, SaturatingSub,
     SaturatingSubOperation, ScaledDotOperation, ScanOperation, ScatterOperation, Select, SelectOperation,
     SerializedBroadcastOperation, SerializedCastOperation, SerializedGatherOperation, SerializedIotaOperation,
-    SerializedReshapeOperation, SerializedSliceOperation, ShardMapOperation, ShardingOperations, SignOperation,
+    SerializedReshapeOperation, SerializedRngBitGeneratorOperation, SerializedScanOperation,
+    SerializedShardMapOperation, SerializedSliceOperation, ShardMapOperation, ShardingOperations, SignOperation,
     SinOperation, SliceOperation, Softmax, Sort, SortOperation, SqrtOperation, StopGradient, StopGradientOperation,
     Sub, SubOperation, Tag, TagOperation, TanOperation, TanhOperation, TransferToMemoryOperation, TransposeOperation,
     TrigonometricOperations, UpdateSliceOperation, WhileOperation, XorOperation, ZeroLikeOperation, ZeroOperation,
@@ -48,7 +50,7 @@ use crate::operations::{
 use crate::partial::{PartialEvaluationContext, PartialEvaluationDriver, PartialEvaluationValue};
 use crate::programs::{
     Operation, OperationProjection, ProgramError, SemanticKeyEncoder, SemanticKeyOperation, SerializableOperation,
-    SerializationDecoder, SerializationEncoder, SerializationError, Type, TypeError, Value, ValueProjection,
+    SerializationDecoder, SerializationEncoder, SerializationError, TypeError, Value, ValueProjection,
 };
 
 /// [`Operation`] family for ordinary staged [`Program`](crate::Program)s over [`Array`]s.
@@ -277,20 +279,65 @@ impl SerializableOperation<Array> for ArrayOperation<Array> {
                 }
                 SerializedArrayOperation::Dot(Box::new(inner.clone()))
             }
-            Self::RaggedDot(_) | Self::ScaledDot(_) => {
-                return Err(SerializationError::unsupported(format!("`{}`", self.name())));
+            Self::RaggedDot(inner) => {
+                let dimensions = inner.dimensions().dot_dimensions();
+                encoder.validate_records(dimensions.lhs_contracting_dimensions().len())?;
+                encoder.validate_records(dimensions.rhs_contracting_dimensions().len())?;
+                encoder.validate_records(dimensions.lhs_batching_dimensions().len())?;
+                encoder.validate_records(dimensions.rhs_batching_dimensions().len())?;
+                SerializedArrayOperation::RaggedDot(Box::new(inner.clone()))
             }
-            Self::AxisIndex(_)
-            | Self::ParallelReduce(_)
-            | Self::ParallelVary(_)
-            | Self::ParallelCast(_)
-            | Self::ParallelAllGather(_)
-            | Self::ParallelSumScatter(_)
-            | Self::ParallelPermute(_)
-            | Self::ParallelBroadcast(_)
-            | Self::ParallelAllToAll(_)
-            | Self::ParallelRaggedAllToAll(_) => {
-                return Err(SerializationError::unsupported(format!("`{}`", self.name())));
+            Self::ScaledDot(inner) => {
+                let dimensions = inner.dimensions();
+                encoder.validate_records(dimensions.lhs_contracting_dimensions().len())?;
+                encoder.validate_records(dimensions.rhs_contracting_dimensions().len())?;
+                encoder.validate_records(dimensions.lhs_batching_dimensions().len())?;
+                encoder.validate_records(dimensions.rhs_batching_dimensions().len())?;
+                SerializedArrayOperation::ScaledDot(Box::new(inner.clone()))
+            }
+            Self::AxisIndex(inner) => {
+                validate_encoded_collective(&[inner.axis_name()], None, inner.mesh(), encoder)?;
+                SerializedArrayOperation::AxisIndex(inner.clone())
+            }
+            Self::ParallelReduce(inner) => {
+                validate_encoded_collective(&[inner.axis_name()], inner.axis_index_groups(), inner.mesh(), encoder)?;
+                SerializedArrayOperation::ParallelReduce(Box::new(inner.clone()))
+            }
+            Self::ParallelVary(inner) => {
+                validate_encoded_collective(&[inner.axis_name()], None, None, encoder)?;
+                SerializedArrayOperation::ParallelVary(inner.clone())
+            }
+            Self::ParallelCast(inner) => {
+                validate_encoded_collective(&[inner.axis_name()], None, None, encoder)?;
+                SerializedArrayOperation::ParallelCast(inner.clone())
+            }
+            Self::ParallelAllGather(inner) => {
+                let groups = inner.options().axis_index_groups();
+                validate_encoded_collective(inner.axes().names(), groups, inner.mesh(), encoder)?;
+                SerializedArrayOperation::ParallelAllGather(Box::new(inner.clone()))
+            }
+            Self::ParallelSumScatter(inner) => {
+                let groups = inner.options().axis_index_groups();
+                validate_encoded_collective(inner.axes().names(), groups, inner.mesh(), encoder)?;
+                SerializedArrayOperation::ParallelSumScatter(Box::new(inner.clone()))
+            }
+            Self::ParallelPermute(inner) => {
+                validate_encoded_collective(inner.axes().names(), None, inner.mesh(), encoder)?;
+                encoder.validate_records(inner.source_target_pairs().len())?;
+                SerializedArrayOperation::ParallelPermute(Box::new(inner.clone()))
+            }
+            Self::ParallelBroadcast(inner) => {
+                validate_encoded_collective(inner.axes().names(), None, inner.mesh(), encoder)?;
+                SerializedArrayOperation::ParallelBroadcast(Box::new(inner.clone()))
+            }
+            Self::ParallelAllToAll(inner) => {
+                let groups = inner.options().axis_index_groups();
+                validate_encoded_collective(inner.axes().names(), groups, inner.mesh(), encoder)?;
+                SerializedArrayOperation::ParallelAllToAll(Box::new(inner.clone()))
+            }
+            Self::ParallelRaggedAllToAll(inner) => {
+                validate_encoded_collective(&[inner.axis_name()], inner.axis_index_groups(), inner.mesh(), encoder)?;
+                SerializedArrayOperation::ParallelRaggedAllToAll(Box::new(inner.clone()))
             }
             Self::Compare(inner) => SerializedArrayOperation::Compare(*inner),
             Self::Select(_) => SerializedArrayOperation::Select,
@@ -356,19 +403,30 @@ impl SerializableOperation<Array> for ArrayOperation<Array> {
             }
             Self::Condition(_) => SerializedArrayOperation::Condition,
             Self::While(inner) => SerializedArrayOperation::While(*inner),
-            Self::Scan(_) => return Err(SerializationError::unsupported(format!("`{}`", self.name()))),
+            Self::Scan(inner) => SerializedArrayOperation::Scan(inner.encode(encoder)?),
             Self::StopGradient(_) => SerializedArrayOperation::StopGradient,
             Self::Tag(inner) => {
                 encoder.validate_string(inner.key())?;
                 SerializedArrayOperation::Tag(inner.clone())
             }
             Self::Rematerialize(_) => return Err(SerializationError::unsupported(format!("`{}`", self.name()))),
-            Self::LinearCall(_) | Self::RngBitGenerator(_) | Self::Print(_) | Self::Assert(_) => {
-                return Err(SerializationError::unsupported(format!("`{}`", self.name())));
-            }
+            Self::LinearCall(inner) => SerializedArrayOperation::LinearCall(inner.clone()),
+            Self::RngBitGenerator(inner) => SerializedArrayOperation::RngBitGenerator(inner.encode(encoder)?),
             Self::Dropout(inner) => {
                 encoder.validate_records(inner.broadcast_axes().len())?;
                 SerializedArrayOperation::Dropout(inner.clone())
+            }
+            Self::Print(inner) => {
+                encoder.validate_string(inner.label())?;
+                SerializedArrayOperation::Print(inner.clone())
+            }
+            Self::Assert(inner) => {
+                encoder.validate_string(inner.message())?;
+                encoder.validate_records(inner.labels().len())?;
+                for label in inner.labels() {
+                    encoder.validate_string(label)?;
+                }
+                SerializedArrayOperation::Assert(inner.clone())
             }
             Self::Guard(_) => return Err(SerializationError::unsupported(format!("`{}`", self.name()))),
             Self::Cast(inner) => SerializedArrayOperation::Cast(inner.encode::<Array>(encoder)?),
@@ -457,6 +515,60 @@ impl SerializableOperation<Array> for ArrayOperation<Array> {
                 }
                 Self::Dot(*operation)
             }
+            SerializedArrayOperation::RaggedDot(operation) => {
+                let dimensions = operation.dimensions().dot_dimensions();
+                decoder.validate_records(dimensions.lhs_contracting_dimensions().len())?;
+                decoder.validate_records(dimensions.rhs_contracting_dimensions().len())?;
+                decoder.validate_records(dimensions.lhs_batching_dimensions().len())?;
+                decoder.validate_records(dimensions.rhs_batching_dimensions().len())?;
+                Self::RaggedDot(*operation)
+            }
+            SerializedArrayOperation::ScaledDot(operation) => {
+                let dimensions = operation.dimensions();
+                decoder.validate_records(dimensions.lhs_contracting_dimensions().len())?;
+                decoder.validate_records(dimensions.rhs_contracting_dimensions().len())?;
+                decoder.validate_records(dimensions.lhs_batching_dimensions().len())?;
+                decoder.validate_records(dimensions.rhs_batching_dimensions().len())?;
+                Self::ScaledDot(*operation)
+            }
+            SerializedArrayOperation::AxisIndex(operation) => {
+                validate_decoded_collective(1, None, operation.mesh(), decoder)?;
+                Self::AxisIndex(operation)
+            }
+            SerializedArrayOperation::ParallelReduce(operation) => {
+                validate_decoded_collective(1, operation.axis_index_groups(), operation.mesh(), decoder)?;
+                Self::ParallelReduce(*operation)
+            }
+            SerializedArrayOperation::ParallelVary(operation) => Self::ParallelVary(operation),
+            SerializedArrayOperation::ParallelCast(operation) => Self::ParallelCast(operation),
+            SerializedArrayOperation::ParallelAllGather(operation) => {
+                let (axis_count, groups) = (operation.axes().names().len(), operation.options().axis_index_groups());
+                validate_decoded_collective(axis_count, groups, operation.mesh(), decoder)?;
+                Self::ParallelAllGather(*operation)
+            }
+            SerializedArrayOperation::ParallelSumScatter(operation) => {
+                let (axis_count, groups) = (operation.axes().names().len(), operation.options().axis_index_groups());
+                validate_decoded_collective(axis_count, groups, operation.mesh(), decoder)?;
+                Self::ParallelSumScatter(*operation)
+            }
+            SerializedArrayOperation::ParallelPermute(operation) => {
+                validate_decoded_collective(operation.axes().names().len(), None, operation.mesh(), decoder)?;
+                decoder.validate_records(operation.source_target_pairs().len())?;
+                Self::ParallelPermute(*operation)
+            }
+            SerializedArrayOperation::ParallelBroadcast(operation) => {
+                validate_decoded_collective(operation.axes().names().len(), None, operation.mesh(), decoder)?;
+                Self::ParallelBroadcast(*operation)
+            }
+            SerializedArrayOperation::ParallelAllToAll(operation) => {
+                let (axis_count, groups) = (operation.axes().names().len(), operation.options().axis_index_groups());
+                validate_decoded_collective(axis_count, groups, operation.mesh(), decoder)?;
+                Self::ParallelAllToAll(*operation)
+            }
+            SerializedArrayOperation::ParallelRaggedAllToAll(operation) => {
+                validate_decoded_collective(1, operation.axis_index_groups(), operation.mesh(), decoder)?;
+                Self::ParallelRaggedAllToAll(*operation)
+            }
             SerializedArrayOperation::Compare(operation) => Self::Compare(operation),
             SerializedArrayOperation::Select => Self::Select(SelectOperation::new()),
             SerializedArrayOperation::Transpose(operation) => {
@@ -518,11 +630,21 @@ impl SerializableOperation<Array> for ArrayOperation<Array> {
             }
             SerializedArrayOperation::Condition => Self::Condition(ConditionOperation::new()),
             SerializedArrayOperation::While(operation) => Self::While(operation),
+            SerializedArrayOperation::Scan(wire) => Self::Scan(ScanOperation::decode(wire, decoder)?),
             SerializedArrayOperation::StopGradient => Self::StopGradient(StopGradientOperation::new()),
             SerializedArrayOperation::Tag(operation) => Self::Tag(operation),
+            SerializedArrayOperation::LinearCall(operation) => Self::LinearCall(operation),
+            SerializedArrayOperation::RngBitGenerator(wire) => {
+                Self::RngBitGenerator(RngBitGeneratorOperation::decode(wire, decoder)?)
+            }
             SerializedArrayOperation::Dropout(operation) => {
                 decoder.validate_records(operation.broadcast_axes().len())?;
                 Self::Dropout(operation)
+            }
+            SerializedArrayOperation::Print(operation) => Self::Print(operation),
+            SerializedArrayOperation::Assert(operation) => {
+                decoder.validate_records(operation.labels().len())?;
+                Self::Assert(operation)
             }
             SerializedArrayOperation::Cast(wire) => Self::Cast(CastOperation::decode::<Array>(wire, decoder)?),
         })
@@ -538,40 +660,12 @@ impl SemanticKeyOperation<Array> for ArrayOperation<Array> {
         encoder: &mut SemanticKeyEncoder,
     ) -> Result<ArrayOperationKey, SerializationError> {
         Ok(match self {
-            Self::RaggedDot(_) | Self::ScaledDot(_) => {
-                // TODO(eaplatanios): Replace this fallback with a wire record once the wire form covers ragged and
-                //  scaled dots.
-                ArrayOperationKey::Debug(encode_array_debug(self, input_types, encoder)?)
-            }
-            Self::AxisIndex(_)
-            | Self::ParallelReduce(_)
-            | Self::ParallelVary(_)
-            | Self::ParallelCast(_)
-            | Self::ParallelAllGather(_)
-            | Self::ParallelSumScatter(_)
-            | Self::ParallelPermute(_)
-            | Self::ParallelBroadcast(_)
-            | Self::ParallelAllToAll(_)
-            | Self::ParallelRaggedAllToAll(_) => {
-                // TODO(eaplatanios): Replace this fallback with a wire record once the wire form covers collective
-                //  operations.
-                ArrayOperationKey::Debug(encode_array_debug(self, input_types, encoder)?)
-            }
-            Self::Scan(_) => {
-                // TODO(eaplatanios): Replace this fallback with a wire record once the wire form covers scans.
-                ArrayOperationKey::Debug(encode_array_debug(self, input_types, encoder)?)
-            }
             Self::Rematerialize(_) => {
                 return Err(TypeError::invalid(format!(
                     "`{REMATERIALIZE_OPERATION_NAME}` operations have no semantic key encoding, because the identity \
                      of their residual policies is local to the process",
                 ))
                 .into());
-            }
-            Self::LinearCall(_) | Self::RngBitGenerator(_) | Self::Print(_) | Self::Assert(_) => {
-                // TODO(eaplatanios): Replace this fallback with a wire record once the wire form covers linear calls,
-                //  random bit generation, printing, and assertions.
-                ArrayOperationKey::Debug(encode_array_debug(self, input_types, encoder)?)
             }
             Self::Guard(inner) => ArrayOperationKey::Guard(inner.encode_key(
                 |r#type, local_encoder| Ok(SerializedArrayIrType::Array(r#type.encode(local_encoder)?)),
@@ -655,6 +749,18 @@ pub enum SerializedArrayOperation {
     Cumulative(CumulativeOperation),
     Sort(SortOperation),
     Dot(Box<DotOperation>),
+    RaggedDot(Box<RaggedDotOperation>),
+    ScaledDot(Box<ScaledDotOperation>),
+    AxisIndex(AxisIndexOperation),
+    ParallelReduce(Box<ParallelReduceOperation>),
+    ParallelVary(ParallelVaryOperation),
+    ParallelCast(ParallelCastOperation),
+    ParallelAllGather(Box<ParallelAllGatherOperation>),
+    ParallelSumScatter(Box<ParallelSumScatterOperation>),
+    ParallelPermute(Box<ParallelPermuteOperation>),
+    ParallelBroadcast(Box<ParallelBroadcastOperation>),
+    ParallelAllToAll(Box<ParallelAllToAllOperation>),
+    ParallelRaggedAllToAll(Box<ParallelRaggedAllToAllOperation>),
     Compare(CompareOperation<ArrayType>),
     Select,
     Transpose(TransposeOperation),
@@ -677,9 +783,14 @@ pub enum SerializedArrayOperation {
     ConstrainSharding(Box<ConstrainShardingOperation>),
     Condition,
     While(WhileOperation<ArrayType>),
+    Scan(SerializedScanOperation),
     StopGradient,
     Tag(TagOperation<ArrayType>),
+    LinearCall(LinearCallOperation<ArrayType>),
+    RngBitGenerator(SerializedRngBitGeneratorOperation),
     Dropout(DropoutOperation),
+    Print(PrintOperation<ArrayType>),
+    Assert(AssertOperation<ArrayType>),
     Cast(SerializedCastOperation<SerializedArrayType>),
 }
 
@@ -691,7 +802,6 @@ pub enum ArrayOperationKey {
     Guard(GuardOperationKey),
     CustomCall(CustomCallOperationKey),
     Composite(CompositeOperationKey<SerializedArrayType>),
-    Debug(String),
 }
 
 /// Value-level capability bundle that groups every operation Ryft supports on arrays, so that generic array code can
@@ -802,31 +912,6 @@ pub enum DimensionOperation<V: Value<Type = DimensionType>> {
     Pow(DimensionPowOperation),
 }
 
-/// Encodes one binary [`DimensionOperation`] variant through [`encode_dimension_arithmetic`].
-macro_rules! encode_dimension_binary {
-    // Rebuilds the operation from its input types, as decoding does, to check that the wire record preserves it.
-    ($encoder:expr, $operation:expr, $constructor:ident, $variant:ident) => {{
-        let (left, right) = encode_dimension_arithmetic(
-            $operation,
-            $constructor::new($operation.left_type(), $operation.right_type()),
-            $encoder,
-        )?;
-        SerializedDimensionOperation::$variant { left, right }
-    }};
-}
-
-/// Encodes the key record of one binary [`DimensionOperation`] variant through [`encode_dimension_arithmetic_key`].
-macro_rules! encode_dimension_binary_key {
-    // Rebuilds the operation from its input types, as decoding does, to check whether its wire record preserves it.
-    ($encoder:expr, $operation:expr, $constructor:ident) => {
-        encode_dimension_arithmetic_key(
-            $operation,
-            $constructor::new($operation.left_type(), $operation.right_type()),
-            $encoder,
-        )?
-    };
-}
-
 impl SerializableOperation<DimensionValue> for DimensionOperation<DimensionValue> {
     type Wire = SerializedDimensionOperation;
 
@@ -836,17 +921,76 @@ impl SerializableOperation<DimensionValue> for DimensionOperation<DimensionValue
         encoder: &mut SerializationEncoder,
     ) -> Result<SerializedDimensionOperation, SerializationError> {
         let _ = input_types;
+
+        // Each arithmetic arm rebuilds the operation from its input types, as decoding does, to check that the wire
+        // record preserves it.
         Ok(match self {
             Self::Constant(constant) => SerializedDimensionOperation::Constant(constant.value().clone()),
-            Self::Max(binary) => encode_dimension_binary!(encoder, binary, DimensionMaxOperation, Max),
-            Self::Min(binary) => encode_dimension_binary!(encoder, binary, DimensionMinOperation, Min),
-            Self::Add(binary) => encode_dimension_binary!(encoder, binary, DimensionAddOperation, Add),
-            Self::Sub(binary) => encode_dimension_binary!(encoder, binary, DimensionSubOperation, Sub),
+            Self::Max(binary) => {
+                let (left, right) = encode_dimension_arithmetic(
+                    binary,
+                    DimensionMaxOperation::new(binary.left_type(), binary.right_type()),
+                    encoder,
+                )?;
+                SerializedDimensionOperation::Max { left, right }
+            }
+            Self::Min(binary) => {
+                let (left, right) = encode_dimension_arithmetic(
+                    binary,
+                    DimensionMinOperation::new(binary.left_type(), binary.right_type()),
+                    encoder,
+                )?;
+                SerializedDimensionOperation::Min { left, right }
+            }
+            Self::Add(binary) => {
+                let (left, right) = encode_dimension_arithmetic(
+                    binary,
+                    DimensionAddOperation::new(binary.left_type(), binary.right_type()),
+                    encoder,
+                )?;
+                SerializedDimensionOperation::Add { left, right }
+            }
+            Self::Sub(binary) => {
+                let (left, right) = encode_dimension_arithmetic(
+                    binary,
+                    DimensionSubOperation::new(binary.left_type(), binary.right_type()),
+                    encoder,
+                )?;
+                SerializedDimensionOperation::Sub { left, right }
+            }
             Self::SaturatingSub(_) => SerializedDimensionOperation::SaturatingSub,
-            Self::Mul(binary) => encode_dimension_binary!(encoder, binary, DimensionMulOperation, Mul),
-            Self::Div(binary) => encode_dimension_binary!(encoder, binary, DimensionDivOperation, Div),
-            Self::Rem(binary) => encode_dimension_binary!(encoder, binary, DimensionRemOperation, Rem),
-            Self::Pow(binary) => encode_dimension_binary!(encoder, binary, DimensionPowOperation, Pow),
+            Self::Mul(binary) => {
+                let (left, right) = encode_dimension_arithmetic(
+                    binary,
+                    DimensionMulOperation::new(binary.left_type(), binary.right_type()),
+                    encoder,
+                )?;
+                SerializedDimensionOperation::Mul { left, right }
+            }
+            Self::Div(binary) => {
+                let (left, right) = encode_dimension_arithmetic(
+                    binary,
+                    DimensionDivOperation::new(binary.left_type(), binary.right_type()),
+                    encoder,
+                )?;
+                SerializedDimensionOperation::Div { left, right }
+            }
+            Self::Rem(binary) => {
+                let (left, right) = encode_dimension_arithmetic(
+                    binary,
+                    DimensionRemOperation::new(binary.left_type(), binary.right_type()),
+                    encoder,
+                )?;
+                SerializedDimensionOperation::Rem { left, right }
+            }
+            Self::Pow(binary) => {
+                let (left, right) = encode_dimension_arithmetic(
+                    binary,
+                    DimensionPowOperation::new(binary.left_type(), binary.right_type()),
+                    encoder,
+                )?;
+                SerializedDimensionOperation::Pow { left, right }
+            }
         })
     }
 
@@ -895,16 +1039,50 @@ impl SemanticKeyOperation<DimensionValue> for DimensionOperation<DimensionValue>
         input_types: &[DimensionType],
         encoder: &mut SemanticKeyEncoder,
     ) -> Result<DimensionOperationKey, SerializationError> {
+        // Each arithmetic arm rebuilds the operation from its input types, as decoding does, to check whether its wire
+        // record preserves it.
         let arithmetic = match self {
             Self::Constant(_) | Self::SaturatingSub(_) => None,
-            Self::Max(binary) => encode_dimension_binary_key!(encoder, binary, DimensionMaxOperation),
-            Self::Min(binary) => encode_dimension_binary_key!(encoder, binary, DimensionMinOperation),
-            Self::Add(binary) => encode_dimension_binary_key!(encoder, binary, DimensionAddOperation),
-            Self::Sub(binary) => encode_dimension_binary_key!(encoder, binary, DimensionSubOperation),
-            Self::Mul(binary) => encode_dimension_binary_key!(encoder, binary, DimensionMulOperation),
-            Self::Div(binary) => encode_dimension_binary_key!(encoder, binary, DimensionDivOperation),
-            Self::Rem(binary) => encode_dimension_binary_key!(encoder, binary, DimensionRemOperation),
-            Self::Pow(binary) => encode_dimension_binary_key!(encoder, binary, DimensionPowOperation),
+            Self::Max(binary) => encode_dimension_arithmetic_key(
+                binary,
+                DimensionMaxOperation::new(binary.left_type(), binary.right_type()),
+                encoder,
+            )?,
+            Self::Min(binary) => encode_dimension_arithmetic_key(
+                binary,
+                DimensionMinOperation::new(binary.left_type(), binary.right_type()),
+                encoder,
+            )?,
+            Self::Add(binary) => encode_dimension_arithmetic_key(
+                binary,
+                DimensionAddOperation::new(binary.left_type(), binary.right_type()),
+                encoder,
+            )?,
+            Self::Sub(binary) => encode_dimension_arithmetic_key(
+                binary,
+                DimensionSubOperation::new(binary.left_type(), binary.right_type()),
+                encoder,
+            )?,
+            Self::Mul(binary) => encode_dimension_arithmetic_key(
+                binary,
+                DimensionMulOperation::new(binary.left_type(), binary.right_type()),
+                encoder,
+            )?,
+            Self::Div(binary) => encode_dimension_arithmetic_key(
+                binary,
+                DimensionDivOperation::new(binary.left_type(), binary.right_type()),
+                encoder,
+            )?,
+            Self::Rem(binary) => encode_dimension_arithmetic_key(
+                binary,
+                DimensionRemOperation::new(binary.left_type(), binary.right_type()),
+                encoder,
+            )?,
+            Self::Pow(binary) => encode_dimension_arithmetic_key(
+                binary,
+                DimensionPowOperation::new(binary.left_type(), binary.right_type()),
+                encoder,
+            )?,
         };
         Ok(match arithmetic {
             Some(arithmetic) => DimensionOperationKey::Arithmetic(arithmetic),
@@ -1348,11 +1526,10 @@ impl SerializableOperation<ArrayIrValue<Array>> for ArrayIrOperation<Array> {
                     .collect::<Result<Vec<_>, SerializationError>>()?;
                 SerializedArrayIrOperation::Dimension(inner.encode(&dimension_inputs, encoder)?)
             }
-            Self::DimensionSize(inner) => SerializedArrayIrOperation::DimensionSize {
-                axis: inner
-                    .try_encode(input_types)
-                    .ok_or_else(|| unsupported_cached_inference_metadata(self.name()))?,
-            },
+            Self::DimensionSize(inner) => {
+                let (axis, input_dimension) = inner.encode(input_types, encoder)?;
+                SerializedArrayIrOperation::DimensionSize { axis, input_dimension }
+            }
             Self::DimensionFromScalar(inner) => SerializedArrayIrOperation::DimensionFromScalar {
                 output_type: inner.output_type().encode(encoder)?,
                 requires_runtime_assertion: inner.requires_runtime_assertion(),
@@ -1365,11 +1542,24 @@ impl SerializableOperation<ArrayIrValue<Array>> for ArrayIrOperation<Array> {
             Self::ReferenceAddUpdate(_) => SerializedArrayIrOperation::ReferenceAddUpdate,
             Self::ReferenceAtomicAddUpdate(_) => SerializedArrayIrOperation::ReferenceAtomicAddUpdate,
             Self::ReferenceFreeze(_) => SerializedArrayIrOperation::ReferenceFreeze,
-            Self::ParallelAllGather(_)
-            | Self::ParallelSumScatter(_)
-            | Self::ParallelAllToAll(_)
-            | Self::ParallelRaggedAllToAll(_) => {
-                return Err(SerializationError::unsupported(format!("`{}`", self.name())));
+            Self::ParallelAllGather(inner) => {
+                let groups = inner.options().axis_index_groups();
+                validate_encoded_collective(inner.axes().names(), groups, inner.mesh(), encoder)?;
+                SerializedArrayIrOperation::ParallelAllGather(Box::new(inner.clone()))
+            }
+            Self::ParallelSumScatter(inner) => {
+                let groups = inner.options().axis_index_groups();
+                validate_encoded_collective(inner.axes().names(), groups, inner.mesh(), encoder)?;
+                SerializedArrayIrOperation::ParallelSumScatter(Box::new(inner.clone()))
+            }
+            Self::ParallelAllToAll(inner) => {
+                let groups = inner.options().axis_index_groups();
+                validate_encoded_collective(inner.axes().names(), groups, inner.mesh(), encoder)?;
+                SerializedArrayIrOperation::ParallelAllToAll(Box::new(inner.clone()))
+            }
+            Self::ParallelRaggedAllToAll(inner) => {
+                validate_encoded_collective(&[inner.axis_name()], inner.axis_index_groups(), inner.mesh(), encoder)?;
+                SerializedArrayIrOperation::ParallelRaggedAllToAll(Box::new(inner.clone()))
             }
             Self::Compare(inner) => SerializedArrayIrOperation::Compare(*inner),
             Self::Reshape(inner) => {
@@ -1399,16 +1589,23 @@ impl SerializableOperation<ArrayIrValue<Array>> for ArrayIrOperation<Array> {
                 encoder.validate_records(inner.strides().len())?;
                 SerializedArrayIrOperation::DynamicSlice(inner.clone())
             }
-            Self::ShardMap(_) => return Err(SerializationError::unsupported(format!("`{}`", self.name()))),
+            Self::ShardMap(inner) => SerializedArrayIrOperation::ShardMap(Box::new(inner.encode(encoder)?)),
             Self::Condition(_) => SerializedArrayIrOperation::Condition,
             Self::While(inner) => SerializedArrayIrOperation::While(*inner),
-            Self::Scan(_)
-            | Self::Rematerialize(_)
-            | Self::LinearCall(_)
-            | Self::Call(_)
-            | Self::RngBitGenerator(_)
-            | Self::Assert(_)
-            | Self::Guard(_) => return Err(SerializationError::unsupported(format!("`{}`", self.name()))),
+            Self::Scan(inner) => SerializedArrayIrOperation::Scan(inner.encode(encoder)?),
+            Self::LinearCall(inner) => SerializedArrayIrOperation::LinearCall(inner.clone()),
+            Self::RngBitGenerator(inner) => SerializedArrayIrOperation::RngBitGenerator(inner.encode(encoder)?),
+            Self::Assert(inner) => {
+                encoder.validate_string(inner.message())?;
+                encoder.validate_records(inner.labels().len())?;
+                for label in inner.labels() {
+                    encoder.validate_string(label)?;
+                }
+                SerializedArrayIrOperation::Assert(inner.clone())
+            }
+            Self::Rematerialize(_) | Self::Call(_) | Self::Guard(_) => {
+                return Err(SerializationError::unsupported(format!("`{}`", self.name())));
+            }
             Self::Cast(inner) => SerializedArrayIrOperation::Cast(inner.encode::<ArrayIrValue<Array>>(encoder)?),
             Self::CustomCall(_)
             | Self::Composite(_)
@@ -1443,8 +1640,8 @@ impl SerializableOperation<ArrayIrValue<Array>> for ArrayIrOperation<Array> {
                     .collect::<Result<Vec<_>, SerializationError>>()?;
                 Self::Dimension(DimensionOperation::decode(wire, &dimension_inputs, decoder)?)
             }
-            SerializedArrayIrOperation::DimensionSize { axis } => {
-                Self::DimensionSize(DimensionSizeOperation::decode(axis, input_types)?)
+            SerializedArrayIrOperation::DimensionSize { axis, input_dimension } => {
+                Self::DimensionSize(DimensionSizeOperation::decode(axis, input_dimension, input_types, decoder)?)
             }
             SerializedArrayIrOperation::DimensionFromScalar { output_type, requires_runtime_assertion } => {
                 Self::DimensionFromScalar(DimensionFromScalarOperation::decode(
@@ -1464,6 +1661,25 @@ impl SerializableOperation<ArrayIrValue<Array>> for ArrayIrOperation<Array> {
                 Self::ReferenceAtomicAddUpdate(ReferenceAtomicAddUpdateOperation::new())
             }
             SerializedArrayIrOperation::ReferenceFreeze => Self::ReferenceFreeze(ReferenceFreezeOperation::new()),
+            SerializedArrayIrOperation::ParallelAllGather(operation) => {
+                let (axis_count, groups) = (operation.axes().names().len(), operation.options().axis_index_groups());
+                validate_decoded_collective(axis_count, groups, operation.mesh(), decoder)?;
+                Self::ParallelAllGather(*operation)
+            }
+            SerializedArrayIrOperation::ParallelSumScatter(operation) => {
+                let (axis_count, groups) = (operation.axes().names().len(), operation.options().axis_index_groups());
+                validate_decoded_collective(axis_count, groups, operation.mesh(), decoder)?;
+                Self::ParallelSumScatter(*operation)
+            }
+            SerializedArrayIrOperation::ParallelAllToAll(operation) => {
+                let (axis_count, groups) = (operation.axes().names().len(), operation.options().axis_index_groups());
+                validate_decoded_collective(axis_count, groups, operation.mesh(), decoder)?;
+                Self::ParallelAllToAll(*operation)
+            }
+            SerializedArrayIrOperation::ParallelRaggedAllToAll(operation) => {
+                validate_decoded_collective(1, operation.axis_index_groups(), operation.mesh(), decoder)?;
+                Self::ParallelRaggedAllToAll(*operation)
+            }
             SerializedArrayIrOperation::Compare(operation) => Self::Compare(operation),
             SerializedArrayIrOperation::Reshape(operation) => {
                 if let Some(sharding) = operation.output_sharding() {
@@ -1493,8 +1709,18 @@ impl SerializableOperation<ArrayIrValue<Array>> for ArrayIrOperation<Array> {
                 decoder.validate_records(operation.strides().len())?;
                 Self::DynamicSlice(operation)
             }
+            SerializedArrayIrOperation::ShardMap(wire) => Self::ShardMap(ShardMapOperation::decode(*wire, decoder)?),
             SerializedArrayIrOperation::Condition => Self::Condition(ConditionOperation::new()),
             SerializedArrayIrOperation::While(operation) => Self::While(operation),
+            SerializedArrayIrOperation::Scan(wire) => Self::Scan(ScanOperation::decode(wire, decoder)?),
+            SerializedArrayIrOperation::LinearCall(operation) => Self::LinearCall(operation),
+            SerializedArrayIrOperation::RngBitGenerator(wire) => {
+                Self::RngBitGenerator(RngBitGeneratorOperation::decode(wire, decoder)?)
+            }
+            SerializedArrayIrOperation::Assert(operation) => {
+                decoder.validate_records(operation.labels().len())?;
+                Self::Assert(operation)
+            }
             SerializedArrayIrOperation::Cast(wire) => {
                 Self::Cast(CastOperation::decode::<ArrayIrValue<Array>>(wire, decoder)?)
             }
@@ -1525,39 +1751,12 @@ impl SemanticKeyOperation<ArrayIrValue<Array>> for ArrayIrOperation<Array> {
                     .collect::<Result<Vec<_>, SerializationError>>()?;
                 ArrayIrOperationKey::Dimension(inner.encode_operation_key(&dimension_inputs, encoder)?)
             }
-            Self::DimensionSize(inner) => encode_preserved(
-                inner
-                    .try_encode(input_types)
-                    .map(|axis| ArrayIrOperationKey::Wire(SerializedArrayIrOperation::DimensionSize { axis })),
-                || Ok(ArrayIrOperationKey::Debug(encode_array_ir_debug(self, input_types, encoder)?)),
-            )?,
-            Self::ParallelAllGather(_)
-            | Self::ParallelSumScatter(_)
-            | Self::ParallelAllToAll(_)
-            | Self::ParallelRaggedAllToAll(_) => {
-                // TODO(eaplatanios): Replace this fallback with a wire record once the wire form covers collective
-                // operations.
-                ArrayIrOperationKey::Debug(encode_array_ir_debug(self, input_types, encoder)?)
-            }
-            Self::ShardMap(_) => {
-                // TODO(eaplatanios): Replace this fallback with a wire record once the wire form covers shard maps.
-                ArrayIrOperationKey::Debug(encode_array_ir_debug(self, input_types, encoder)?)
-            }
-            Self::Scan(_) => {
-                // TODO(eaplatanios): Replace this fallback with a wire record once the wire form covers scans.
-                ArrayIrOperationKey::Debug(encode_array_ir_debug(self, input_types, encoder)?)
-            }
             Self::Rematerialize(_) => {
                 return Err(TypeError::invalid(format!(
                     "`{REMATERIALIZE_OPERATION_NAME}` operations have no semantic key encoding, because the identity \
                      of their residual policies is local to the process",
                 ))
                 .into());
-            }
-            Self::LinearCall(_) | Self::RngBitGenerator(_) | Self::Assert(_) => {
-                // TODO(eaplatanios): Replace this fallback with a wire record once the wire form covers linear calls,
-                // random bit generation, and assertions.
-                ArrayIrOperationKey::Debug(encode_array_ir_debug(self, input_types, encoder)?)
             }
             Self::Call(inner) => ArrayIrOperationKey::Call(inner.encode_key(ArrayIrType::encode, encoder)?),
             Self::Guard(inner) => ArrayIrOperationKey::Guard(inner.encode_key(ArrayIrType::encode, encoder)?),
@@ -1597,7 +1796,8 @@ impl SemanticKeyOperation<ArrayIrValue<Array>> for ArrayIrOperation<Array> {
 /// literals, ordered to match [`ArrayIrOperation`]. [`ArrayIrOperation`] uses [`SerializedArrayIrOperation`]
 /// rather than deriving [`Serialize`] and [`Deserialize`] directly because homogeneous [`ArrayOperation`] and
 /// [`DimensionOperation`] members delegate to [`SerializedArrayOperation`] and [`SerializedDimensionOperation`],
-/// and the cached dimension metadata of [`DimensionSizeOperation`] is rebuilt from the instruction's input types.
+/// and the cached dimension metadata of [`DimensionSizeOperation`] is rebuilt from the instruction's input types
+/// unless the operation declares a dimension that its input refines.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum SerializedArrayIrOperation {
@@ -1606,7 +1806,7 @@ pub enum SerializedArrayIrOperation {
     Iota(SerializedIotaOperation),
     Array(SerializedArrayOperation),
     Dimension(SerializedDimensionOperation),
-    DimensionSize { axis: usize },
+    DimensionSize { axis: usize, input_dimension: Option<SerializedDimension> },
     DimensionFromScalar { output_type: SerializedDimension, requires_runtime_assertion: bool },
     DimensionToScalar,
     ReferenceNew,
@@ -1616,14 +1816,23 @@ pub enum SerializedArrayIrOperation {
     ReferenceAddUpdate,
     ReferenceAtomicAddUpdate,
     ReferenceFreeze,
+    ParallelAllGather(Box<ParallelAllGatherOperation>),
+    ParallelSumScatter(Box<ParallelSumScatterOperation>),
+    ParallelAllToAll(Box<ParallelAllToAllOperation>),
+    ParallelRaggedAllToAll(Box<ParallelRaggedAllToAllOperation>),
     Compare(CompareOperation<ArrayIrType>),
     Reshape(Box<DynamicReshapeOperation>),
     Broadcast(Box<DynamicBroadcastOperation>),
     Pad(PadOperation<ArrayIrType>),
     Concatenate(ConcatenateOperation<ArrayIrType>),
     DynamicSlice(DynamicSliceOperation<ArrayIrType>),
+    ShardMap(Box<SerializedShardMapOperation>),
     Condition,
     While(WhileOperation<ArrayIrType>),
+    Scan(SerializedScanOperation),
+    LinearCall(LinearCallOperation<ArrayIrType>),
+    RngBitGenerator(SerializedRngBitGeneratorOperation),
+    Assert(AssertOperation<ArrayIrType>),
     Cast(SerializedCastOperation<SerializedArrayIrType>),
 }
 
@@ -1640,110 +1849,66 @@ pub enum ArrayIrOperationKey {
     CustomCall(CustomCallOperationKey),
     Composite(CompositeOperationKey<SerializedArrayIrType>),
     LiftedComposite(CompositeOperationKey<SerializedArrayIrType>),
-    Debug(String),
 }
 
-/// Returns the error reported for an operation named `operation_name` whose cached inference metadata its wire record
-/// would not preserve, so that decoding would reconstruct a different operation.
-fn unsupported_cached_inference_metadata(operation_name: &str) -> SerializationError {
-    SerializationError::unsupported(format!("`{operation_name}` cached inference metadata"))
+/// Validates the cumulative transport budgets of the axis names, the participant groups, and the mesh of a collective
+/// operation using `encoder`.
+fn validate_encoded_collective(
+    axis_names: &[impl AsRef<str>],
+    axis_index_groups: Option<&[Vec<usize>]>,
+    mesh: Option<&LogicalMesh>,
+    encoder: &mut SerializationEncoder,
+) -> Result<(), SerializationError> {
+    encoder.validate_records(axis_names.len())?;
+    for axis_name in axis_names {
+        encoder.validate_string(axis_name.as_ref())?;
+    }
+
+    if let Some(axis_index_groups) = axis_index_groups {
+        encoder.validate_records(axis_index_groups.len())?;
+        for group in axis_index_groups {
+            encoder.validate_records(group.len())?;
+        }
+    }
+
+    if let Some(mesh) = mesh {
+        encoder.validate_records(mesh.axes().len())?;
+        for axis in mesh.axes() {
+            encoder.validate_string(axis.name())?;
+        }
+    }
+
+    Ok(())
 }
 
-/// Returns `record` when canonical reconstruction preserves the operation (i.e., `record` is [`Some`]), and otherwise
-/// invokes `fallback` to produce a key record that covers the cached inference metadata.
-fn encode_preserved<R>(
-    record: Option<R>,
-    fallback: impl FnOnce() -> Result<R, SerializationError>,
-) -> Result<R, SerializationError> {
-    if let Some(record) = record {
-        return Ok(record);
-    }
-
-    // TODO(eaplatanios): Replace this fallback with a wire record once the wire form covers cached inference
-    //  metadata that canonical reconstruction does not preserve.
-    fallback()
-}
-
-/// Renders the [`Debug`](std::fmt::Debug) representation of `operation` after registering every input and payload
-/// [`DimensionVariable`](crate::DimensionVariable) in `encoder` and applying
-/// [`SemanticKeyEncoder::canonical_renaming`].
-fn encode_array_debug(
-    operation: &ArrayOperation<Array>,
-    input_types: &[ArrayType],
-    encoder: &mut SemanticKeyEncoder,
-) -> Result<String, SerializationError> {
-    for (_, variable) in input_types.iter().flat_map(Type::identities) {
-        encoder.encoder().identity(variable)?;
-    }
-
-    for variable in operation.defined_type_identities().iter() {
-        encoder.encoder().identity(variable)?;
-    }
-
-    match operation {
-        ArrayOperation::Scan(scan) => {
-            if let Some(variable) = scan.iteration_count().variable() {
-                encoder.encoder().identity(variable)?;
-            }
+/// Validates the cumulative transport budgets of the `axis_count` axis names, the participant groups, and the mesh of
+/// a decoded collective operation using `decoder`.
+fn validate_decoded_collective(
+    axis_count: usize,
+    axis_index_groups: Option<&[Vec<usize>]>,
+    mesh: Option<&LogicalMesh>,
+    decoder: &SerializationDecoder,
+) -> Result<(), SerializationError> {
+    decoder.validate_records(axis_count)?;
+    if let Some(axis_index_groups) = axis_index_groups {
+        decoder.validate_records(axis_index_groups.len())?;
+        for group in axis_index_groups {
+            decoder.validate_records(group.len())?;
         }
-        ArrayOperation::RngBitGenerator(rng) => {
-            for (_, variable) in rng.output_type().identities() {
-                encoder.encoder().identity(variable)?;
-            }
-        }
-        _ => {}
     }
 
-    let renaming = encoder.canonical_renaming();
-    Ok(format!("{:?}", operation.rename_type_identities(&renaming)?))
-}
-
-/// Renders the [`Debug`](std::fmt::Debug) representation of `operation` after registering every input and payload
-/// [`DimensionVariable`](crate::DimensionVariable) in `encoder` and applying
-/// [`SemanticKeyEncoder::canonical_renaming`].
-fn encode_array_ir_debug(
-    operation: &ArrayIrOperation<Array>,
-    input_types: &[ArrayIrType],
-    encoder: &mut SemanticKeyEncoder,
-) -> Result<String, SerializationError> {
-    for (_, variable) in input_types.iter().flat_map(Type::identities) {
-        encoder.encoder().identity(variable)?;
+    if let Some(mesh) = mesh {
+        decoder.validate_records(mesh.axes().len())?;
     }
 
-    for variable in operation.defined_type_identities().iter() {
-        encoder.encoder().identity(variable)?;
-    }
-
-    match operation {
-        ArrayIrOperation::DimensionSize(dimension_size) => {
-            if let Some(variable) = dimension_size.input_dimension().variable() {
-                encoder.encoder().identity(variable)?;
-            }
-            if let Some(variable) = dimension_size.output_type().variable() {
-                encoder.encoder().identity(variable)?;
-            }
-        }
-        ArrayIrOperation::Scan(scan) => {
-            if let Some(variable) = scan.iteration_count().variable() {
-                encoder.encoder().identity(variable)?;
-            }
-        }
-        ArrayIrOperation::RngBitGenerator(rng) => {
-            for (_, variable) in rng.output_type().identities() {
-                encoder.encoder().identity(variable)?;
-            }
-        }
-        _ => {}
-    }
-
-    let renaming = encoder.canonical_renaming();
-    Ok(format!("{:?}", operation.rename_type_identities(&renaming)?))
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
     use std::hash::Hash;
+    use std::num::NonZeroUsize;
 
     use indoc::indoc;
     use pretty_assertions::assert_eq;
@@ -1778,11 +1943,12 @@ mod tests {
         CollectiveOptions, ComparisonDirection, CompositeJvpRule, CompositeKey, CompositeOperation,
         CompositeTransposeOperation, ConcatenateOperation, ConditionOperation, CumulativeKind, CustomRuleDefinition,
         CustomRuleRegistration, DimensionAddOperation, DimensionFromScalarOperation, DimensionMulOperation,
-        DimensionSizeOperation, DotAlgorithm, DotAlgorithmPreset, DotInputPrecision, DotPrecision,
+        DimensionSizeOperation, DotAlgorithm, DotAlgorithmPreset, DotDimensionNumbers, DotInputPrecision, DotPrecision,
         DynamicBroadcastOperation, DynamicReshapeOperation, GatherDimensionNumbers, MulOperation, NamedComposite,
-        ParallelAllGatherOutputVariance, ParallelCastTarget, RandomAlgorithm, ReduceOperation, ReductionKind,
-        RematerializationOptimizationBarrier, RoundingMethod, ScanOperation, ScatterDimensionNumbers,
-        ScatterReductionKind, ShardMapBoundary, SortDirection, Tolerance, WhileOperation, ZeroOperation,
+        ParallelAllGatherOutputVariance, ParallelCastTarget, RaggedDotDimensionNumbers, RandomAlgorithm,
+        ReduceOperation, ReductionKind, RematerializationOptimizationBarrier, RoundingMethod, ScanOperation,
+        ScatterDimensionNumbers, ScatterReductionKind, ShardMapBoundary, SortDirection, Tolerance, WhileOperation,
+        ZeroOperation,
     };
     use crate::parameters::Placeholder;
     use crate::partial::{PartialEvaluationContext, PartialValue, ResidualPolicyReference};
@@ -1948,7 +2114,8 @@ mod tests {
         let f32_2 = ArrayType::new_static(DataType::F32, [2]);
         let f32_2x3 = ArrayType::new_static(DataType::F32, [2, 3]);
         let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
-        let sharding = Sharding::new(mesh, vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let sharding = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let mesh_json = serde_json::json!([{ "name": "x", "size": 2, "type": "Explicit" }]);
         let f32_2_json = serde_json::json!({
             "data_type": "F32",
             "shape": [{ "Static": 2 }],
@@ -2083,6 +2250,168 @@ mod tests {
                         "precision": { "Inputs": { "lhs": "Default", "rhs": "Default" } },
                         "accumulation_type": null,
                         "output_sharding": null,
+                    },
+                }),
+            ),
+            (
+                ArrayOperation::RaggedDot(RaggedDotOperation::new(RaggedDotDimensionNumbers::matmul())),
+                serde_json::json!({
+                    "RaggedDot": {
+                        "dimensions": {
+                            "dot_dimensions": {
+                                "lhs_contracting_dimensions": [1],
+                                "rhs_contracting_dimensions": [1],
+                                "lhs_batching_dimensions": [],
+                                "rhs_batching_dimensions": [],
+                            },
+                            "lhs_ragged_dimension": 0,
+                            "rhs_group_dimension": 0,
+                        },
+                    },
+                }),
+            ),
+            (
+                ArrayOperation::ScaledDot(ScaledDotOperation::new(
+                    DotDimensionNumbers::new(vec![1], vec![0], vec![], vec![]),
+                    DataType::F32,
+                    true,
+                    false,
+                )),
+                serde_json::json!({
+                    "ScaledDot": {
+                        "dimensions": {
+                            "lhs_contracting_dimensions": [1],
+                            "rhs_contracting_dimensions": [0],
+                            "lhs_batching_dimensions": [],
+                            "rhs_batching_dimensions": [],
+                        },
+                        "accumulation_type": "F32",
+                        "has_lhs_scale": true,
+                        "has_rhs_scale": false,
+                    },
+                }),
+            ),
+            (
+                ArrayOperation::AxisIndex(AxisIndexOperation::new("x".to_string()).with_mesh(mesh)),
+                serde_json::json!({ "AxisIndex": { "axis_name": "x", "mesh": mesh_json } }),
+            ),
+            (
+                ArrayOperation::ParallelReduce(
+                    ParallelReduceOperation::grouped(
+                        ReductionKind::Sum,
+                        "x".to_string(),
+                        4,
+                        vec![vec![0, 1], vec![2, 3]],
+                    )
+                    .unwrap(),
+                ),
+                serde_json::json!({
+                    "ParallelReduce": {
+                        "kind": "Sum",
+                        "axis_name": "x",
+                        "axis_size": 4,
+                        "axis_index_groups": [[0, 1], [2, 3]],
+                        "mesh": null,
+                    },
+                }),
+            ),
+            (
+                ArrayOperation::ParallelVary(ParallelVaryOperation::new("x".to_string())),
+                serde_json::json!({ "ParallelVary": { "axis_name": "x" } }),
+            ),
+            (
+                ArrayOperation::ParallelCast(ParallelCastOperation::new("x".to_string(), ParallelCastTarget::Varying)),
+                serde_json::json!({ "ParallelCast": { "axis_name": "x", "target": "Varying" } }),
+            ),
+            (
+                ArrayOperation::ParallelAllGather(ParallelAllGatherOperation::new(
+                    "x",
+                    2,
+                    0,
+                    CollectiveOptions::tiled(),
+                    ParallelAllGatherOutputVariance::Invariant,
+                )),
+                serde_json::json!({
+                    "ParallelAllGather": {
+                        "axes": ["x"],
+                        "axis_size": 2,
+                        "concatenation_axis": 0,
+                        "options": { "mode": "Tiled", "axis_index_groups": null },
+                        "output_variance": "Invariant",
+                        "mesh": null,
+                    },
+                }),
+            ),
+            (
+                ArrayOperation::ParallelSumScatter(ParallelSumScatterOperation::new(
+                    "x",
+                    2,
+                    0,
+                    CollectiveOptions::default(),
+                )),
+                serde_json::json!({
+                    "ParallelSumScatter": {
+                        "axes": ["x"],
+                        "axis_size": 2,
+                        "scatter_axis": 0,
+                        "options": { "mode": "Untiled", "axis_index_groups": null },
+                        "mesh": null,
+                    },
+                }),
+            ),
+            (
+                ArrayOperation::ParallelPermute(ParallelPermuteOperation::new("x", 2, vec![(0, 1), (1, 0)])),
+                serde_json::json!({
+                    "ParallelPermute": {
+                        "axes": ["x"],
+                        "axis_size": 2,
+                        "source_target_pairs": [[0, 1], [1, 0]],
+                        "mesh": null,
+                    },
+                }),
+            ),
+            (
+                ArrayOperation::ParallelBroadcast(ParallelBroadcastOperation::new("x", 2, 1)),
+                serde_json::json!({
+                    "ParallelBroadcast": {
+                        "axes": ["x"],
+                        "axis_size": 2,
+                        "source": { "Static": 1 },
+                        "requires_source_validation": false,
+                        "mesh": null,
+                    },
+                }),
+            ),
+            (
+                ArrayOperation::ParallelAllToAll(ParallelAllToAllOperation::new(
+                    "x",
+                    2,
+                    0,
+                    1,
+                    CollectiveOptions::tiled().with_axis_index_groups(vec![vec![0], vec![1]]),
+                )),
+                serde_json::json!({
+                    "ParallelAllToAll": {
+                        "axes": ["x"],
+                        "axis_size": 2,
+                        "split_axis": 0,
+                        "concatenation_axis": 1,
+                        "options": { "mode": "Tiled", "axis_index_groups": [[0], [1]] },
+                        "mesh": null,
+                    },
+                }),
+            ),
+            (
+                ArrayOperation::ParallelRaggedAllToAll(ParallelRaggedAllToAllOperation::new("x".to_string(), 2)),
+                serde_json::json!({
+                    "ParallelRaggedAllToAll": {
+                        "axis_name": "x",
+                        "axis_size": 2,
+                        "axis_index_groups": null,
+                        "representation": "Logical",
+                        "update_kind": "Overwrite",
+                        "batch_dimension_count": 0,
+                        "mesh": null,
                     },
                 }),
             ),
@@ -2223,11 +2552,63 @@ mod tests {
             ),
             (ArrayOperation::Condition(ConditionOperation::new()), serde_json::json!("Condition")),
             (ArrayOperation::While(WhileOperation::new()), serde_json::json!({ "While": { "iteration_bound": null } })),
+            (
+                ArrayOperation::Scan(
+                    ScanOperation::new(1, Dimension::Static(3))
+                        .with_reverse(true)
+                        .with_unroll(2)
+                        .unwrap()
+                        .with_stacked_axis_shardings(vec![ShardingDimension::sharded(["x"])]),
+                ),
+                serde_json::json!({
+                    "Scan": {
+                        "carry_count": 1,
+                        "iteration_count": { "Static": 3 },
+                        "reverse": true,
+                        "unroll": 2,
+                        "stacked_axis_shardings": [{ "Sharded": ["x"] }],
+                    },
+                }),
+            ),
             (ArrayOperation::StopGradient(StopGradientOperation::new()), serde_json::json!("StopGradient")),
             (ArrayOperation::Tag(TagOperation::new("residual")), serde_json::json!({ "Tag": "residual" })),
             (
+                ArrayOperation::LinearCall(LinearCallOperation::new(2)),
+                serde_json::json!({ "LinearCall": { "residual_count": 2 } }),
+            ),
+            (
+                ArrayOperation::RngBitGenerator(RngBitGeneratorOperation::new(
+                    RandomAlgorithm::Philox,
+                    ArrayType::new_static(DataType::U32, [2]),
+                )),
+                serde_json::json!({
+                    "RngBitGenerator": {
+                        "algorithm": "Philox",
+                        "output_type": {
+                            "data_type": "U32",
+                            "shape": [{ "Static": 2 }],
+                            "layout": null,
+                            "memory": "Device",
+                            "sharding": null,
+                        },
+                    },
+                }),
+            ),
+            (
                 ArrayOperation::Dropout(DropoutOperation::new(0.5, [0])),
                 serde_json::json!({ "Dropout": { "rate": 0.5f64.to_bits(), "broadcast_axes": [0] } }),
+            ),
+            (
+                ArrayOperation::Print(PrintOperation::new("value")),
+                serde_json::json!({ "Print": { "label": "value", "effect_class": "OrderedIo" } }),
+            ),
+            (
+                ArrayOperation::Assert(
+                    AssertOperation::new("failed")
+                        .with_labels(vec!["x".to_string()])
+                        .with_failure_limit(NonZeroUsize::new(3).unwrap()),
+                ),
+                serde_json::json!({ "Assert": { "message": "failed", "labels": ["x"], "failure_limit": 3 } }),
             ),
             (
                 ArrayOperation::Cast(CastOperation::checked(f32_2.clone(), vec![f32_2]).unwrap()),
@@ -2295,6 +2676,16 @@ mod tests {
         let extent = ArrayIrType::Dimension(DimensionType::from(Dimension::Static(4)));
         let six = DimensionType::from(Dimension::Static(6));
         let two = DimensionType::from(Dimension::Static(2));
+        let manual_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let manual_sharding = Sharding::new(manual_mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let manual_sharding_json = serde_json::json!({
+            "mesh": [{ "name": "x", "size": 2, "type": "Manual" }],
+            "dimensions": [{ "Sharded": ["x"] }],
+            "unreduced_axes": [],
+            "unreduced_kind": "Sum",
+            "reduced_axes": [],
+            "varying_manual_axes": [],
+        });
         let f32_2_json = serde_json::json!({
             "data_type": "F32",
             "shape": [{ "Static": 2 }],
@@ -2338,7 +2729,7 @@ mod tests {
             (
                 ArrayIrOperation::DimensionSize(DimensionSizeOperation::new(&f32_2x3, 1).unwrap()),
                 vec![ArrayIrType::Array(f32_2x3.clone())],
-                serde_json::json!({ "DimensionSize": { "axis": 1 } }),
+                serde_json::json!({ "DimensionSize": { "axis": 1, "input_dimension": null } }),
             ),
             (
                 ArrayIrOperation::DimensionFromScalar(DimensionFromScalarOperation::new(DimensionType::from(
@@ -2384,6 +2775,79 @@ mod tests {
                 ArrayIrOperation::ReferenceFreeze(ReferenceFreezeOperation::new()),
                 vec![],
                 serde_json::json!("ReferenceFreeze"),
+            ),
+            (
+                ArrayIrOperation::ParallelAllGather(ParallelAllGatherOperation::new(
+                    "x",
+                    2,
+                    0,
+                    CollectiveOptions::tiled(),
+                    ParallelAllGatherOutputVariance::Invariant,
+                )),
+                vec![],
+                serde_json::json!({
+                    "ParallelAllGather": {
+                        "axes": ["x"],
+                        "axis_size": 2,
+                        "concatenation_axis": 0,
+                        "options": { "mode": "Tiled", "axis_index_groups": null },
+                        "output_variance": "Invariant",
+                        "mesh": null,
+                    },
+                }),
+            ),
+            (
+                ArrayIrOperation::ParallelSumScatter(ParallelSumScatterOperation::new(
+                    "x",
+                    2,
+                    0,
+                    CollectiveOptions::default(),
+                )),
+                vec![],
+                serde_json::json!({
+                    "ParallelSumScatter": {
+                        "axes": ["x"],
+                        "axis_size": 2,
+                        "scatter_axis": 0,
+                        "options": { "mode": "Untiled", "axis_index_groups": null },
+                        "mesh": null,
+                    },
+                }),
+            ),
+            (
+                ArrayIrOperation::ParallelAllToAll(ParallelAllToAllOperation::new(
+                    "x",
+                    2,
+                    0,
+                    1,
+                    CollectiveOptions::tiled().with_axis_index_groups(vec![vec![0], vec![1]]),
+                )),
+                vec![],
+                serde_json::json!({
+                    "ParallelAllToAll": {
+                        "axes": ["x"],
+                        "axis_size": 2,
+                        "split_axis": 0,
+                        "concatenation_axis": 1,
+                        "options": { "mode": "Tiled", "axis_index_groups": [[0], [1]] },
+                        "mesh": null,
+                    },
+                }),
+            ),
+            (
+                ArrayIrOperation::ParallelRaggedAllToAll(ParallelRaggedAllToAllOperation::new("x".to_string(), 2)),
+                vec![],
+                serde_json::json!({
+                    "ParallelRaggedAllToAll": {
+                        "axis_name": "x",
+                        "axis_size": 2,
+                        "axis_index_groups": null,
+                        "representation": "Logical",
+                        "update_kind": "Overwrite",
+                        "batch_dimension_count": 0,
+                        "mesh": null,
+                    },
+                }),
             ),
             (
                 ArrayIrOperation::Compare(CompareOperation::new(ComparisonDirection::Equal)),
@@ -2434,11 +2898,70 @@ mod tests {
                     },
                 }),
             ),
+            (
+                ArrayIrOperation::ShardMap(ShardMapOperation::from_boundary(
+                    ShardMapBoundary::new(
+                        manual_mesh,
+                        vec![manual_sharding.clone()],
+                        vec![manual_sharding],
+                        vec!["x".to_string()],
+                    )
+                    .unwrap(),
+                    [pair.clone()],
+                    [pair.clone()],
+                )),
+                vec![],
+                serde_json::json!({
+                    "ShardMap": {
+                        "mesh": [{ "name": "x", "size": 2, "type": "Manual" }],
+                        "caller_mesh": null,
+                        "input_shardings": [manual_sharding_json],
+                        "output_shardings": [manual_sharding_json],
+                        "manual_axes": ["x"],
+                        "checks_manual_variation": true,
+                        "checks_output_replication": true,
+                        "input_types": [{ "Array": f32_2_json }],
+                        "output_types": [{ "Array": f32_2_json }],
+                        "output_forwarding": [null],
+                    },
+                }),
+            ),
             (ArrayIrOperation::Condition(ConditionOperation::new()), vec![], serde_json::json!("Condition")),
             (
                 ArrayIrOperation::While(WhileOperation::new()),
                 vec![],
                 serde_json::json!({ "While": { "iteration_bound": null } }),
+            ),
+            (
+                ArrayIrOperation::Scan(ScanOperation::new(1, Dimension::Static(3))),
+                vec![],
+                serde_json::json!({
+                    "Scan": {
+                        "carry_count": 1,
+                        "iteration_count": { "Static": 3 },
+                        "reverse": false,
+                        "unroll": 1,
+                        "stacked_axis_shardings": [],
+                    },
+                }),
+            ),
+            (
+                ArrayIrOperation::LinearCall(LinearCallOperation::new(2)),
+                vec![],
+                serde_json::json!({ "LinearCall": { "residual_count": 2 } }),
+            ),
+            (
+                ArrayIrOperation::RngBitGenerator(RngBitGeneratorOperation::new(
+                    RandomAlgorithm::ThreeFry,
+                    ArrayType::new_static(DataType::F32, [2]),
+                )),
+                vec![],
+                serde_json::json!({ "RngBitGenerator": { "algorithm": "ThreeFry", "output_type": f32_2_json } }),
+            ),
+            (
+                ArrayIrOperation::Assert(AssertOperation::new("failed")),
+                vec![],
+                serde_json::json!({ "Assert": { "message": "failed", "labels": [], "failure_limit": null } }),
             ),
             (
                 ArrayIrOperation::Cast(CastOperation::checked(pair.clone(), vec![pair, extent]).unwrap()),
@@ -2596,7 +3119,7 @@ mod tests {
     }
 
     #[test]
-    fn test_array_operation_encode_operation() {
+    fn test_array_operation_encode() {
         let vector_f32 = ArrayType::new_static(DataType::F32, [2]);
         let mut encoder = SerializationEncoder::new();
 
@@ -2634,7 +3157,7 @@ mod tests {
     }
 
     #[test]
-    fn test_array_operation_encode_operation_record_budgets() -> Result<(), SerializationError> {
+    fn test_array_operation_encode_record_budgets() -> Result<(), SerializationError> {
         let mesh = LogicalMesh::new(vec![
             MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap(),
             MeshAxis::new("m", 2, MeshAxisType::Manual).unwrap(),
@@ -2643,14 +3166,29 @@ mod tests {
         .unwrap();
         let target = Sharding::new(mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
         let constraint = Sharding::new(mesh, vec![ShardingDimension::sharded(["a"])]).unwrap();
+        let manual_mesh = LogicalMesh::new(vec![MeshAxis::new("m", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let grouped_reduce =
+            ParallelReduceOperation::grouped(ReductionKind::Sum, "m".to_string(), 4, vec![vec![0, 1], vec![2, 3]])
+                .unwrap();
         for (operation, records) in [
-            (ArrayOperation::<Array>::Transpose(TransposeOperation::new([-1, 0, 1])), 3),
+            (ArrayOperation::<Array>::RaggedDot(RaggedDotOperation::new(RaggedDotDimensionNumbers::matmul())), 2),
+            (ArrayOperation::AxisIndex(AxisIndexOperation::new("m".to_string()).with_mesh(manual_mesh)), 2),
+            (ArrayOperation::ParallelReduce(grouped_reduce), 7),
+            (ArrayOperation::ParallelPermute(ParallelPermuteOperation::new("m", 2, vec![(0, 1), (1, 0)])), 3),
+            (ArrayOperation::Transpose(TransposeOperation::new([-1, 0, 1])), 3),
             (ArrayOperation::Reverse(ReverseOperation::new([-1, 0])), 2),
             (ArrayOperation::BroadcastLike(BroadcastLikeOperation::new(vec![1, 3])), 2),
             (ArrayOperation::UpdateSlice(UpdateSliceOperation::new(vec![1, 2])), 2),
             (ArrayOperation::Reshard(ReshardOperation::new(target)), 5),
             (ArrayOperation::ConstrainSharding(ConstrainShardingOperation::new(constraint)), 5),
+            (
+                ArrayOperation::Scan(
+                    ScanOperation::new(0, 2).with_stacked_axis_shardings(vec![ShardingDimension::sharded(["m"])]),
+                ),
+                2,
+            ),
             (ArrayOperation::Dropout(DropoutOperation::new(-0.0, [0, -1])), 2),
+            (ArrayOperation::Assert(AssertOperation::new("failed").with_labels(vec!["x".to_string()])), 1),
         ] {
             let mut encoder = SerializationEncoder::new();
             encoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - records)?;
@@ -2676,7 +3214,7 @@ mod tests {
     }
 
     #[test]
-    fn test_array_operation_encode_operation_string_budgets() -> Result<(), SerializationError> {
+    fn test_array_operation_encode_string_budgets() -> Result<(), SerializationError> {
         let mut transport = SerializationEncoder::new();
         for key in ["", "residual", &"k".repeat(MAXIMUM_SERIALIZED_STRING_BYTES)] {
             ArrayOperation::<Array>::Tag(TagOperation::new(key)).encode(&[], &mut transport)?;
@@ -2688,9 +3226,17 @@ mod tests {
         let constrain_mesh =
             LogicalMesh::new(vec![MeshAxis::new(&oversized_name, 2, MeshAxisType::Auto).unwrap()]).unwrap();
         for operation in [
-            ArrayOperation::<Array>::Reshard(ReshardOperation::new(Sharding::replicated(reshard_mesh, 0))),
+            ArrayOperation::<Array>::AxisIndex(AxisIndexOperation::new(oversized_name.clone())),
+            ArrayOperation::Reshard(ReshardOperation::new(Sharding::replicated(reshard_mesh, 0))),
             ArrayOperation::ConstrainSharding(ConstrainShardingOperation::new(Sharding::replicated(constrain_mesh, 0))),
+            ArrayOperation::Scan(
+                ScanOperation::new(0, 2)
+                    .with_stacked_axis_shardings(vec![ShardingDimension::sharded([oversized_name.as_str()])]),
+            ),
             ArrayOperation::Tag(TagOperation::new(&oversized_name)),
+            ArrayOperation::Print(PrintOperation::new(&oversized_name)),
+            ArrayOperation::Assert(AssertOperation::new(&oversized_name)),
+            ArrayOperation::Assert(AssertOperation::new("failed").with_labels(vec![oversized_name.clone()])),
         ] {
             assert_eq!(
                 operation.encode(&[], &mut transport),
@@ -2705,7 +3251,7 @@ mod tests {
     }
 
     #[test]
-    fn test_array_operation_decode_operation() {
+    fn test_array_operation_decode() {
         let vector_f32 = ArrayType::new_static(DataType::F32, [2]);
         let matrix_f32 = ArrayType::new_static(DataType::F32, [2, 2]);
         let mut encoder = SerializationEncoder::new();
@@ -2775,7 +3321,7 @@ mod tests {
     }
 
     #[test]
-    fn test_array_operation_decode_operation_zero() {
+    fn test_array_operation_decode_zero() {
         // Static and sharded array types roundtrip without dimension-variable table entries.
         let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
         let sharded_type = ArrayType::new_static(DataType::F32, [4, 2])
@@ -2827,7 +3373,7 @@ mod tests {
     }
 
     #[test]
-    fn test_array_operation_decode_operation_one() {
+    fn test_array_operation_decode_one() {
         let static_operation = ArrayOperation::One(OneOperation::new(ArrayType::new_static(DataType::F64, [2, 3])));
         let wire = static_operation.encode(&[], &mut SerializationEncoder::new()).unwrap();
         let json = serde_json::to_string(&wire).unwrap();
@@ -2865,7 +3411,7 @@ mod tests {
     }
 
     #[test]
-    fn test_array_operation_decode_operation_constant() {
+    fn test_array_operation_decode_constant() {
         // Signed zeros preserve their exact bit patterns across encode/decode roundtrips.
         let negative_zero = ArrayOperation::Constant(ConstantOperation::new(Array::scalar(-0.0f32).unwrap()));
         let positive_zero = ArrayOperation::Constant(ConstantOperation::new(Array::scalar(0.0f32).unwrap()));
@@ -2906,7 +3452,7 @@ mod tests {
     }
 
     #[test]
-    fn test_array_operation_decode_operation_fill_like() {
+    fn test_array_operation_decode_fill_like() {
         // Signed zeros and quiet NaN payloads preserve their exact bit patterns across encode/decode roundtrips.
         let negative_zero = ArrayOperation::FillLike(FillLikeOperation::new(Array::scalar(-0.0f32).unwrap()).unwrap());
         let positive_zero = ArrayOperation::FillLike(FillLikeOperation::new(Array::scalar(0.0f32).unwrap()).unwrap());
@@ -2956,7 +3502,7 @@ mod tests {
     #[test]
     fn test_array_operation_encode_operation_key() {
         // A payload with a wire record uses it as its key record, and the remaining payloads use their dedicated key
-        // records or the canonical `Debug` rendering of the operation.
+        // records.
         let custom_call = CustomCallOperation::new("ffi_kernel", vec![ArrayType::scalar(DataType::F32)])
             .with_attribute("alpha", f32::from_bits(0x7fc0_0002))
             .with_input_layouts([Some(Layout::Strided(StridedLayout::new(vec![])))])
@@ -3006,11 +3552,15 @@ mod tests {
             (
                 ArrayOperation::Scan(ScanOperation::new(0, Dimension::Static(3))),
                 serde_json::json!({
-                    "Debug": concat!(
-                        "Scan(ScanOperation { carry_count: 0, iteration_count: Static(3), reverse: false, unroll: 1, ",
-                        "stacked_axis_shardings: [], marker: PhantomData<fn() -> ",
-                        "ryft_core::arrays::types::arrays::ArrayType> })",
-                    ),
+                    "Wire": {
+                        "Scan": {
+                            "carry_count": 0,
+                            "iteration_count": { "Static": 3 },
+                            "reverse": false,
+                            "unroll": 1,
+                            "stacked_axis_shardings": [],
+                        },
+                    },
                 }),
             ),
         ] {
@@ -3136,7 +3686,7 @@ mod tests {
     }
 
     #[test]
-    fn test_dimension_operation_encode_operation() {
+    fn test_dimension_operation_encode() {
         let bounds = DimensionBounds::non_negative(Some(4)).unwrap();
         let left = DimensionType::new("left", bounds);
         let right = DimensionType::new("right", bounds);
@@ -3176,7 +3726,7 @@ mod tests {
     }
 
     #[test]
-    fn test_dimension_operation_decode_operation() {
+    fn test_dimension_operation_decode() {
         let bounds = DimensionBounds::non_negative(Some(4)).unwrap();
         let left = DimensionType::new("left", bounds);
         let right = DimensionType::new("right", bounds);
@@ -5082,7 +5632,7 @@ mod tests {
     }
 
     #[test]
-    fn test_array_ir_operation_encode_operation() {
+    fn test_array_ir_operation_encode() {
         let mut encoder = SerializationEncoder::new();
 
         // Homogeneous array and dimension members wrap `SerializedArrayOperation` and `SerializedDimensionOperation`,
@@ -5103,7 +5653,7 @@ mod tests {
     }
 
     #[test]
-    fn test_array_ir_operation_decode_operation() {
+    fn test_array_ir_operation_decode() {
         let vector_f32 = ArrayType::new_static(DataType::F32, [2]);
         let mut encoder = SerializationEncoder::new();
         let decoder = SerializationDecoder::new(vec![]);
@@ -5193,7 +5743,7 @@ mod tests {
     }
 
     #[test]
-    fn test_array_ir_operation_decode_operation_dimension_from_scalar() {
+    fn test_array_ir_operation_decode_dimension_from_scalar() {
         // Symbolic output dimensions resolve through the shared variable table, and the runtime check requirement
         // roundtrips whether or not the input type proves the check unnecessary.
         let checked_inputs = [ArrayIrType::Array(ArrayType::scalar(DataType::I64))];
@@ -5270,7 +5820,7 @@ mod tests {
     }
 
     #[test]
-    fn test_array_ir_operation_decode_operation_mixed_runtime_assertions() {
+    fn test_array_ir_operation_decode_mixed_runtime_assertions() {
         let pair = ArrayIrType::Array(ArrayType::new_static(DataType::F32, [2]));
         let scalar = ArrayIrType::Array(ArrayType::scalar(DataType::F32));
         let extent_2 = ArrayIrType::Dimension(DimensionType::from(Dimension::Static(2)));
@@ -5603,7 +6153,7 @@ mod tests {
                 if message == "`composite_transpose` operations have no semantic key encoding",
         ));
 
-        // Variables stored only in `Debug` fallback payloads are registered before `canonical_renaming`.
+        // Variables stored only in payloads are keyed by their positions and not by their diagnostic names.
         let bounds = DimensionBounds::positive(Some(8)).unwrap();
         let var_a = DimensionVariable::new("alpha", bounds);
         let var_b = DimensionVariable::new("beta", bounds);

@@ -44,10 +44,13 @@ use std::fmt::{Debug, Display};
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use crate::arrays::{
     Array, ArrayBatch, ArrayBatchingPolicy, ArrayExtentBatchingPolicy, ArrayIrBatch, ArrayIrBatchingPolicy,
     ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayMemberType, ArrayOperation, ArrayType, DataType, Dimension,
-    DimensionMemberType, DimensionType, DimensionVariable, MAX_DIMENSION_EXTENT, Shape, Sharding, ShardingDimension,
+    DimensionMemberType, DimensionType, DimensionVariable, MAX_DIMENSION_EXTENT, SerializedDimension, Shape, Sharding,
+    ShardingDimension,
 };
 use crate::axes::Axis;
 use crate::batching::{
@@ -94,8 +97,9 @@ use crate::programs::{
     ReferenceDischargeDriver, ReferenceDischargePolicy, ReferenceDischargeRegionBoundary,
     ReferenceDischargeRegionBoundaryInsertion, ReferenceDischargeValue, ReferenceDischargeableOperation,
     ReferenceMemberType, RegionDataFlow, RegionDataFlowBoundary, RegionDataFlowRule, RegionDataFlowSource,
-    RegionDataFlowSources, RegionInterface, RegionLiveness, RegionRef, RegionSlot, Type, TypeError,
-    TypeIdentityPosition, TypeIdentityRenaming, TypeRefinements, Typed, TypedProgram, Value, ValueProjection,
+    RegionDataFlowSources, RegionInterface, RegionLiveness, RegionRef, RegionSlot, SerializationDecoder,
+    SerializationEncoder, SerializationError, Type, TypeError, TypeIdentityPosition, TypeIdentityRenaming,
+    TypeRefinements, Typed, TypedProgram, Value, ValueProjection, deserialize_bounded_records,
 };
 use crate::tracing::{NestedTracingContext, Tracer, TracingContext};
 
@@ -1115,6 +1119,43 @@ impl<T: Type> ScanOperation<T> {
                 return Ok((kept_carries, used_body_inputs));
             }
         }
+    }
+
+    /// Encodes this [`ScanOperation`] into its [`SerializedScanOperation`] wire representation using `encoder`.
+    pub fn encode(&self, encoder: &mut SerializationEncoder) -> Result<SerializedScanOperation, SerializationError> {
+        encoder.validate_records(self.stacked_axis_shardings.len())?;
+        for sharding in &self.stacked_axis_shardings {
+            if let ShardingDimension::Sharded(axis_names) = sharding {
+                encoder.validate_records(axis_names.len())?;
+                for axis_name in axis_names {
+                    encoder.validate_string(axis_name)?;
+                }
+            }
+        }
+
+        Ok(SerializedScanOperation {
+            carry_count: self.carry_count,
+            iteration_count: self.iteration_count.encode(encoder)?,
+            reverse: self.reverse,
+            unroll: self.unroll,
+            stacked_axis_shardings: self.stacked_axis_shardings.clone(),
+        })
+    }
+
+    /// Reconstructs and validates a [`ScanOperation`] from its [`SerializedScanOperation`] wire representation using
+    /// `decoder`.
+    pub fn decode(wire: SerializedScanOperation, decoder: &SerializationDecoder) -> Result<Self, SerializationError> {
+        decoder.validate_records(wire.stacked_axis_shardings.len())?;
+        for sharding in &wire.stacked_axis_shardings {
+            if let ShardingDimension::Sharded(axis_names) = sharding {
+                decoder.validate_records(axis_names.len())?;
+            }
+        }
+
+        Ok(Self::new(wire.carry_count, Dimension::decode(wire.iteration_count, decoder)?)
+            .with_reverse(wire.reverse)
+            .with_unroll(wire.unroll)?
+            .with_stacked_axis_shardings(wire.stacked_axis_shardings))
     }
 }
 
@@ -2875,6 +2916,29 @@ impl From<ScanOperation<ArrayType>> for ScanOperation<ArrayIrType> {
             marker: PhantomData,
         }
     }
+}
+
+/// Wire representation of a [`ScanOperation`]. [`ScanOperation`] uses [`SerializedScanOperation`] instead of deriving
+/// [`Serialize`] and [`Deserialize`] directly because its iteration count may be a symbolic [`DimensionVariable`] that
+/// resolves through the shared [`SerializationEncoder`] and [`SerializationDecoder`] identity table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SerializedScanOperation {
+    /// Number of loop-carried values.
+    carry_count: usize,
+
+    /// Serialized number of iterations.
+    iteration_count: SerializedDimension,
+
+    /// Whether the iterations visit the stacked slices from last to first.
+    reverse: bool,
+
+    /// Number of iterations that lowering unrolls into each step of the lowered loop.
+    unroll: usize,
+
+    /// Shardings of the stacked axis of the stacked outputs, without trailing replicated entries.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    stacked_axis_shardings: Vec<ShardingDimension>,
 }
 
 /// Selection of the iteration count for a structured scan operation.
@@ -6323,6 +6387,55 @@ mod tests {
                 "`{SCAN_OPERATION_NAME}` cannot place the stacked axis of an output with slice type \
                  `f32[3][sharding={{mesh<['n'=2:manual]>, [{{}}]}}]` on `{{'m'}}` (unknown mesh axis name: `m`)",
             ),)),
+        );
+    }
+
+    #[test]
+    fn test_scan_encode() {
+        // The iteration count resolves through the identity table of the encoder. The lowering options and the
+        // placements of the stacked outputs are stored as they are.
+        let count = DimensionVariable::new("count", DimensionBounds::unbounded());
+        let operation = ScanOperation::<ArrayIrType>::new(1, Dimension::Dynamic(count))
+            .with_reverse(true)
+            .with_unroll(4)
+            .unwrap()
+            .with_stacked_axis_shardings(vec![ShardingDimension::sharded(["m"])]);
+        assert_eq!(
+            operation.encode(&mut SerializationEncoder::new()),
+            Ok(SerializedScanOperation {
+                carry_count: 1,
+                iteration_count: SerializedDimension::Dynamic(0),
+                reverse: true,
+                unroll: 4,
+                stacked_axis_shardings: vec![ShardingDimension::sharded(["m"])],
+            }),
+        );
+    }
+
+    #[test]
+    fn test_scan_decode() {
+        let count = DimensionVariable::new("count", DimensionBounds::unbounded());
+        let operation = ScanOperation::<ArrayIrType>::new(1, Dimension::Dynamic(count.clone()))
+            .with_reverse(true)
+            .with_unroll(4)
+            .unwrap()
+            .with_stacked_axis_shardings(vec![ShardingDimension::sharded(["m"])]);
+        let wire = SerializedScanOperation {
+            carry_count: 1,
+            iteration_count: SerializedDimension::Dynamic(0),
+            reverse: true,
+            unroll: 4,
+            stacked_axis_shardings: vec![ShardingDimension::sharded(["m"])],
+        };
+        let decoder = SerializationDecoder::new(vec![count]);
+        assert_eq!(ScanOperation::decode(wire.clone(), &decoder), Ok(operation));
+
+        // Decoding rejects the unroll factor that `with_unroll` rejects.
+        assert_eq!(
+            ScanOperation::<ArrayIrType>::decode(SerializedScanOperation { unroll: 0, ..wire }, &decoder),
+            Err(SerializationError::Program(ProgramError::from(TypeError::invalid(
+                "`scan` unroll factor must be at least 1",
+            )))),
         );
     }
 

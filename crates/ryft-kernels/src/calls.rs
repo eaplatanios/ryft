@@ -1626,8 +1626,8 @@ mod tests {
         CompositeTransposeOperation, ConditionOperation, ConstantOperation, Context, CustomCallAttribute,
         CustomCallOperation, CustomRuleDefinition, CustomRuleRegistration, DIMENSION_DIV_OPERATION_NAME,
         DIMENSION_FROM_SCALAR_OPERATION_NAME, DimensionError, DimensionMulOperation, DimensionValue,
-        GatherDimensionNumbers, GatherMode, GatherOperation, GuardOperation, Layout, MAX_DIMENSION_EXTENT, Memory,
-        MeshAxis, MeshAxisType, NamedComposite, NothingSavable, PRINT_OPERATION_NAME, PrintOperation, Provenance,
+        GUARD_OPERATION_NAME, GatherDimensionNumbers, GatherMode, GatherOperation, GuardOperation, Layout,
+        MAX_DIMENSION_EXTENT, Memory, MeshAxis, MeshAxisType, NamedComposite, NothingSavable, Provenance,
         ProvenanceScope, REFERENCE_READ_OPERATION_NAME, REFERENCE_WRITE_OPERATION_NAME, REMATERIALIZE_OPERATION_NAME,
         ReduceOperation, ReductionKind, ReferenceRead, ReferenceReadOperation, ReferenceWrite, ReferenceWriteOperation,
         RegionId, RematerializeOperation, ReshapeOperation, ResidualPolicyReference, SHARD_MAP_OPERATION_NAME,
@@ -4675,24 +4675,23 @@ mod tests {
 
     #[test]
     fn test_kernel_definition_semantic_key_unsupported_source_features() {
-        // Builds a scalar copy kernel that prints its value with `label` on the way.
-        let definition = |label: &str| {
+        // Builds a scalar copy kernel that guards its value at `boundary` on the way.
+        let definition = |boundary: &str| {
             let operation = copy_definition().operation().clone();
             let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
             let input = builder.add_input(operation.parameters()[0].body_type());
             let output = builder.add_input(operation.parameters()[1].body_type());
             let value = builder.add_instruction(ReferenceReadOperation::new(), vec![], vec![input], None).unwrap()[0];
-            let value = builder
-                .add_instruction(ArrayOperation::Print(PrintOperation::new(label)), vec![], vec![value], None)
-                .unwrap()[0];
+            let guard = GuardOperation::new(boundary, vec![ArrayType::scalar(DataType::I32)]);
+            let value = builder.add_instruction(ArrayOperation::Guard(guard), vec![], vec![value], None).unwrap()[0];
             builder.add_instruction(ReferenceWriteOperation::new(), vec![], vec![output, value], None).unwrap();
             KernelDefinition::new(operation, builder.build(vec![], vec![Placeholder; 2], vec![]).unwrap()).unwrap()
         };
 
-        // The transport schema rejects the print, but the key still encodes it exactly.
+        // The transport schema rejects the guard, but the key still encodes it exactly.
         let error = definition("first").to_source().err().unwrap();
-        assert_eq!(error, KernelSerializationError::Unsupported { feature: format!("`{PRINT_OPERATION_NAME}`") });
-        assert_eq!(error.to_string(), format!("kernel source serialization does not support `{PRINT_OPERATION_NAME}`"));
+        assert_eq!(error, KernelSerializationError::Unsupported { feature: format!("`{GUARD_OPERATION_NAME}`") });
+        assert_eq!(error.to_string(), format!("kernel source serialization does not support `{GUARD_OPERATION_NAME}`"));
         assert_eq!(definition("first").semantic_key().unwrap(), definition("first").semantic_key().unwrap());
         assert_ne!(definition("first").semantic_key().unwrap(), definition("second").semantic_key().unwrap());
     }

@@ -57,6 +57,8 @@ use std::borrow::Cow;
 use std::fmt::Display;
 use std::marker::PhantomData;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::{
@@ -71,7 +73,7 @@ use crate::operations::Capability;
 use crate::partial::PartiallyEvaluatableOperation;
 use crate::programs::{
     EffectClass, EffectClasses, Effects, Operation, OperationFormatter, ProgramError, RegionInterface, Type, TypeError,
-    Value, ValueDomainDispatch, ValueProjection,
+    Value, ValueDomainDispatch, ValueProjection, deserialize_bounded_string,
 };
 
 /// Canonical operation name for [`PrintOperation`].
@@ -102,15 +104,18 @@ pub const PRINT_OPERATION_NAME: &str = "print";
 /// [`Operation`] contract.
 ///
 /// Refer to the documentation of [`Print`] for more information.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, bound = "")]
 pub struct PrintOperation<T: Type> {
     /// Refer to the documentation of [`label`](Self::label) for more information.
+    #[serde(deserialize_with = "deserialize_bounded_string")]
     label: String,
 
     /// Refer to the documentation of [`effect_class`](Self::effect_class) for more information.
     effect_class: EffectClass,
 
     /// [`PhantomData`] marker tying this [`Operation`] to the [`Type`] universe in which it is valid.
+    #[serde(skip)]
     marker: PhantomData<fn() -> T>,
 }
 

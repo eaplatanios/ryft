@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 use std::fmt::Display;
 
+use serde::{Deserialize, Serialize};
+
 use crate::arrays::{
     Array, ArrayBatch, ArrayBatchingPolicy, ArrayExtentBatchingPolicy, ArrayIrType, ArrayType, DataType, Dimension,
     LogicalMesh, Shape, Sharding,
@@ -18,7 +20,9 @@ use crate::operations::sharding::{LockstepDomain, LockstepOperation, LockstepVal
 use crate::partial::{
     PartialEvaluationContext, PartialEvaluationDriver, PartialEvaluationValue, PartiallyEvaluatableOperation,
 };
-use crate::programs::{Operation, OperationFormatter, ProgramError, RegionInterface, TypeError};
+use crate::programs::{
+    Operation, OperationFormatter, ProgramError, RegionInterface, TypeError, deserialize_bounded_string,
+};
 
 /// Canonical operation name for [`AxisIndexOperation`].
 pub const AXIS_INDEX_OPERATION_NAME: &str = "axis_index";
@@ -55,9 +59,11 @@ pub const AXIS_INDEX_OPERATION_NAME: &str = "axis_index";
 /// .unwrap();
 /// assert_eq!(indices.to_f64s(), vec![0.0, 1.0, 2.0]);
 /// ```
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AxisIndexOperation {
     /// Name of the device mesh axis whose per-shard index this [`AxisIndexOperation`] produces.
+    #[serde(deserialize_with = "deserialize_bounded_string")]
     axis_name: String,
 
     /// [`LogicalMesh`] for a checked device coordinate, or `None` when manual variation is not tracked.

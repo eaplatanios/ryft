@@ -2,6 +2,8 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt::Display;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::{
@@ -24,7 +26,7 @@ use crate::operations::sharding::{LockstepDomain, LockstepOperation, LockstepVal
 use crate::partial::PartiallyEvaluatableOperation;
 use crate::programs::{
     MaybeZero, Operation, OperationFormatter, ProgramError, RegionInterface, TypeError, Typed, Value,
-    ValueDomainDispatch,
+    ValueDomainDispatch, deserialize_bounded_string,
 };
 
 /// State along one manual mesh axis that a [`ParallelCastOperation`] moves a value into. Each target has exactly one
@@ -39,7 +41,7 @@ use crate::programs::{
 ///
 /// The fourth transition, from invariant to varying, is [`ParallelVaryOperation`](crate::ParallelVaryOperation),
 /// whose adjoint is a sum of a varying value. [`ParallelCast::parallel_cast`] dispatches to it for invariant inputs.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ParallelCastTarget {
     /// Marks an invariant value as reduced, meaning that its reverse mode cotangent holds per-device summands
     /// (i.e., is unreduced) along the axis.
@@ -75,9 +77,11 @@ pub const PARALLEL_CAST_OPERATION_NAME: &str = "parallel_cast";
 /// [`Unreduced`](ParallelCastTarget::Unreduced) transpose to each other. Placement, local shape, and the state
 /// of every other axis are preserved. Pending reductions on any axis must be sums. Multiple axes use successive
 /// operations. Refer to the documentation of [`ParallelCast`] for more information.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ParallelCastOperation {
     /// Refer to the documentation of [`axis_name`](Self::axis_name) for more information.
+    #[serde(deserialize_with = "deserialize_bounded_string")]
     axis_name: String,
 
     /// Refer to the documentation of [`target`](Self::target) for more information.

@@ -2,6 +2,8 @@ use std::borrow::Cow;
 use std::fmt::Display;
 use std::num::NonZeroUsize;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::{
@@ -64,7 +66,7 @@ use crate::tracing::{Tracer, TracingContext};
 /// is a borrowed value in the frontend and `()` in operation metadata. [`ParallelBroadcastOperation`]
 /// stores only [`ParallelBroadcastSource<()>`], whose dynamic variant marks a second instruction input without
 /// storing its array or tracer in the operation.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ParallelBroadcastSource<V> {
     /// The source's zero-based coordinate along the combined named axis.
     Static(usize),
@@ -151,7 +153,8 @@ pub const PARALLEL_BROADCAST_OPERATION_NAME: &str = "parallel_broadcast";
 /// A matching `batch` level consumes the mapped batch axis of an ordinary broadcast by replacing every batch item with
 /// a copy of the source item, wherever the mapped axis sits, and passes a replicated input through unchanged, as JAX's
 /// batching rule does. A broadcast over a manual mesh axis or over several axes cannot be consumed by a `batch` level.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ParallelBroadcastOperation {
     /// Names of the axes referenced by this collective.
     axes: CollectiveAxes,

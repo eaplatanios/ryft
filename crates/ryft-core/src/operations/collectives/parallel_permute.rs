@@ -2,6 +2,8 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt::Display;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::{
@@ -35,7 +37,7 @@ use crate::operations::sharding::{LockstepDomain, LockstepOperation, LockstepVal
 use crate::partial::{PartialValue, PartiallyEvaluatableOperation};
 use crate::programs::{
     MaybeZero, Operation, OperationFormatter, ProgramError, RegionInterface, Type, TypeError, Typed, Value,
-    ValueDomainDispatch, ValueProjection,
+    ValueDomainDispatch, ValueProjection, deserialize_bounded_records,
 };
 use crate::tracing::{Tracer, TracingContext};
 
@@ -81,7 +83,8 @@ pub const PARALLEL_PERMUTE_OPERATION_NAME: &str = "parallel_permute";
 /// order from per-item slices, with zero slices at untargeted positions, and passes a replicated input through
 /// unchanged when every position is targeted. Unlike JAX's batching rule, which requires a full permutation, partial
 /// permutations are supported. A permutation over a manual mesh axis cannot be consumed by a `batch` level.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ParallelPermuteOperation {
     /// Names of the axes referenced by this collective.
     axes: CollectiveAxes,
@@ -92,6 +95,7 @@ pub struct ParallelPermuteOperation {
 
     /// Pairs of zero-based `(source, target)` coordinates along the named axis. Each pair routes the entire input
     /// array at `source` to the output at `target`.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     source_target_pairs: Vec<(usize, usize)>,
 
     /// Refer to the documentation of [`mesh`](Self::mesh) for more information.

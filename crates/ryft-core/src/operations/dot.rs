@@ -1557,7 +1557,8 @@ impl Display for RaggedDotMode {
 /// For example, [`Self::matmul`] describes `[M, K] × [G, K, N] → [M, N]`, which partitions `M` into `G` groups and
 /// contracts each group with its own `[K, N]` slice of the right-hand side. Refer to [`RaggedDotOperation`] for the
 /// semantics of each mode.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RaggedDotDimensionNumbers {
     /// Underlying generalized dot dimension numbers.
     dot_dimensions: DotDimensionNumbers,
@@ -1897,7 +1898,8 @@ pub const RAGGED_DOT_OPERATION_NAME: &str = "ragged_dot";
 /// Replicated rank-one `group_sizes` stay shared by every item, while mapped rank-one `group_sizes` are broadcast
 /// across the remaining `group_sizes` prefix of the lifted operation. Unlike JAX, which requires every input to be
 /// mapped over axis zero, this also covers replicated inputs and non-leading mapped axes.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RaggedDotOperation {
     /// Ragged dot dimension number specification.
     dimensions: RaggedDotDimensionNumbers,
