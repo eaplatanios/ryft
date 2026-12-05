@@ -464,11 +464,24 @@ impl TypedProgram for CompiledProgram {
     }
 }
 
+/// Format of the optimized program bytes reported by a PJRT executable.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum OptimizedProgramFormat {
+    /// MLIR bytecode.
+    Mlir,
+
+    /// Serialized XLA `HloModuleProto`.
+    Hlo,
+
+    /// Serialized XLA `HloModuleProtoWithConfig`.
+    HloWithConfig,
+}
+
 /// Optimized compiler program returned on explicit inspection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OptimizedProgram {
-    /// PJRT program format (i.e., `mlir`, `hlo`, or `hlo_with_config`).
-    format: &'static str,
+    /// Encoding of the optimized program bytes.
+    format: OptimizedProgramFormat,
 
     /// Optimized program bytes owned by the backend.
     bytes: Vec<u8>,
@@ -478,15 +491,17 @@ impl OptimizedProgram {
     /// Creates an [`OptimizedProgram`] from the program that a PJRT executable reports as its optimized form.
     pub(crate) fn new(program: ryft_pjrt::Program) -> Self {
         match program {
-            ryft_pjrt::Program::Mlir { bytecode } => Self { format: "mlir", bytes: bytecode },
-            ryft_pjrt::Program::Hlo { proto } => Self { format: "hlo", bytes: proto },
-            ryft_pjrt::Program::HloWithConfig { proto } => Self { format: "hlo_with_config", bytes: proto },
+            ryft_pjrt::Program::Mlir { bytecode } => Self { format: OptimizedProgramFormat::Mlir, bytes: bytecode },
+            ryft_pjrt::Program::Hlo { proto } => Self { format: OptimizedProgramFormat::Hlo, bytes: proto },
+            ryft_pjrt::Program::HloWithConfig { proto } => {
+                Self { format: OptimizedProgramFormat::HloWithConfig, bytes: proto }
+            }
         }
     }
 
-    /// Returns the PJRT program format (i.e., `mlir`, `hlo`, or `hlo_with_config`).
+    /// Returns the format of the optimized program bytes.
     #[inline]
-    pub fn format(&self) -> &'static str {
+    pub fn format(&self) -> OptimizedProgramFormat {
         self.format
     }
 
@@ -1439,13 +1454,13 @@ mod tests {
     #[test]
     fn test_optimized_program() {
         let program = OptimizedProgram::new(ryft_pjrt::Program::Mlir { bytecode: vec![1, 2] });
-        assert_eq!(program.format(), "mlir");
+        assert_eq!(program.format(), OptimizedProgramFormat::Mlir);
         assert_eq!(program.bytes(), &[1, 2]);
         let program = OptimizedProgram::new(ryft_pjrt::Program::Hlo { proto: vec![3] });
-        assert_eq!(program.format(), "hlo");
+        assert_eq!(program.format(), OptimizedProgramFormat::Hlo);
         assert_eq!(program.bytes(), &[3]);
         let program = OptimizedProgram::new(ryft_pjrt::Program::HloWithConfig { proto: vec![4] });
-        assert_eq!(program.format(), "hlo_with_config");
+        assert_eq!(program.format(), OptimizedProgramFormat::HloWithConfig);
         assert_eq!(program.bytes(), &[4]);
     }
 

@@ -1109,7 +1109,7 @@ mod tests {
         ReferenceType, Shape, ShardingDimension, Sin, StagedFunction as CoreStagedFunction, StatefulCompilationDomain,
         TiledLayout, Typed, ValueProjection,
     };
-    use ryft_pjrt::protos::OptionValue;
+    use ryft_pjrt::protos::{OptionOverride, OptionValue};
     use ryft_pjrt::{BufferSpecification, Error as PjrtError};
 
     use crate::compilation::functions::{compile, stage};
@@ -1670,7 +1670,7 @@ mod tests {
                 if reason == "the automatic output layout flags do not match the public output count",
         ));
 
-        // Bounded-dynamic reference states must be replicated over a single-process mesh and in executable shardings.
+        // Bounded dynamic reference states must be replicated over a single-process mesh and in executable shardings.
         let dynamic_extent = DimensionVariable::new("n", DimensionBounds::new(1, Some(5)).unwrap());
         let sharded_dynamic_type =
             ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(dynamic_extent.clone())]))
@@ -1744,6 +1744,7 @@ mod tests {
         let auto_split =
             Sharding::new(auto_mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["a"])]).unwrap();
         let auto_replicated = Sharding::replicated(auto_mesh.logical_mesh().clone(), 1);
+        let auto_scalar_replicated = Sharding::replicated(auto_mesh.logical_mesh().clone(), 0);
         let dynamic_auto_invocation = ProgramInvocationMetadata::new(
             PjrtCompilationOptions::default(),
             auto_mesh,
@@ -1758,7 +1759,7 @@ mod tests {
             MlirProgramBoundaryMapping::new(&[dynamic_unsharded.clone()], &[ArrayType::new_static(DataType::F32, [2])]),
             [].into(),
             [false].into(),
-            [auto_split].into(),
+            [auto_split, auto_scalar_replicated].into(),
             OutputDeviceAssignment::Fixed,
             None,
         );
@@ -2459,8 +2460,8 @@ mod tests {
             assert!(session.restore_compiled_program(lowered, &encode(changed)).unwrap().is_none(), "{field}");
         }
 
-        // Invalid compilation option bytes fail, diagnostic writer options are stripped on restore, and code-affecting
-        // option mismatches return `None`.
+        // Invalid compilation option bytes fail, diagnostic writer options are stripped on restore, and mismatches in
+        // options that affect generated code return `None`.
         let mut corrupt_options = decode_envelope(&bytes).0;
         corrupt_options.compilation_options = vec![255];
         assert!(matches!(
@@ -2473,7 +2474,7 @@ mod tests {
         let mut writer_options = diagnostic_writer.compilation_options().unwrap();
         writer_options.environment_option_overrides.insert(
             "xla_dump_to".to_string(),
-            ryft_pjrt::protos::OptionOverride { value: Some(OptionValue::StringField("dump".to_string())) },
+            OptionOverride { value: Some(OptionValue::StringField("dump".to_string())) },
         );
         diagnostic_writer.compilation_options = writer_options.encode_to_vec();
         let restored = session.restore_compiled_program(lowered, &encode(diagnostic_writer)).unwrap().unwrap();
@@ -2483,12 +2484,12 @@ mod tests {
         let mut changed_options = code_affecting_writer.compilation_options().unwrap();
         changed_options.environment_option_overrides.insert(
             "xla_cpu_enable_fast_math".to_string(),
-            ryft_pjrt::protos::OptionOverride { value: Some(OptionValue::BoolField(false)) },
+            OptionOverride { value: Some(OptionValue::BoolField(false)) },
         );
         code_affecting_writer.compilation_options = changed_options.encode_to_vec();
         assert!(session.restore_compiled_program(lowered, &encode(code_affecting_writer)).unwrap().is_none());
 
-        // Live kernel execution facts, runtime providers, and device-assignment arities are checked before loading.
+        // Live kernel execution facts, runtime providers, and device assignment arities are checked before loading.
         let facts = KernelExecutionFacts::from_target(session.target().unwrap(), &mesh).unwrap();
         let mut matching_facts = decode_envelope(&bytes).0;
         matching_facts.invocation.kernel_execution_facts = Some(facts.configuration_key().unwrap());
@@ -2744,8 +2745,7 @@ mod tests {
             ]),
         );
 
-        // Explicit runtime requirements are retained even on effect-free programs, while each declared effect handler
-        // requires a matching ABI version 1 contract.
+        // Each declared effect handler requires a matching ABI version 1 contract.
         for identifier in ["ryft.assert", ORDERED_IO_RUNTIME_IDENTIFIER] {
             for replacement in [None, Some(2)] {
                 let mut metadata = decode_envelope(&bytes).0;
@@ -2863,7 +2863,7 @@ mod tests {
         assert!(matches!(PersistentEnvelope::read(b"RYFTELSE", &bytes), Ok(None)));
         assert_eq!(
             PersistentEnvelope::read(b"RYFTTEST", &bytes[..15]).err(),
-            Some(PersistentEnvelopeError::MissingHeader)
+            Some(PersistentEnvelopeError::MissingHeader),
         );
         assert_eq!(
             PersistentEnvelope::read(b"RYFTTEST", &bytes[..17]).err(),
@@ -2873,7 +2873,7 @@ mod tests {
         oversized[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
         assert_eq!(
             PersistentEnvelope::read(b"RYFTTEST", &oversized).err(),
-            Some(PersistentEnvelopeError::TruncatedRecord)
+            Some(PersistentEnvelopeError::TruncatedRecord),
         );
     }
 

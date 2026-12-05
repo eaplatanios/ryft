@@ -44,7 +44,7 @@ pub use compilation::{
     AdaptiveProfileGuidedStatistics, AnalysisValue, ArrayCompilationTracer, CompilationAnalysis, CompilationError,
     CompilationKey, CompilationOptions, CompiledFunction, CompiledFunctionDispatcher, CompiledProgram, DispatchKey,
     ExecutableFunction, ExtentBucketing, FeedbackDirectedProfile, InputExtentBucketing, LoweredProgram, MemoryAnalysis,
-    OptimizedProgram, ProgramBoundaryPosition, ProgramBoundarySide, ProgramInvocationMetadata,
+    OptimizedProgram, OptimizedProgramFormat, ProgramBoundaryPosition, ProgramBoundarySide, ProgramInvocationMetadata,
     SessionCompilationOptions, StagedFunction, StatefulCompiledFunction, StatefulCompiledFunctionDispatcher, compile,
     compile_statefully, infer_output_types, jit, jit_statefully, stage, with_input_shardings,
 };

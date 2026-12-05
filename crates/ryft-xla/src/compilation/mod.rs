@@ -325,7 +325,9 @@ pub use profiling::{
     AdaptiveProfileGuidedFunction, AdaptiveProfileGuidedOptions, AdaptiveProfileGuidedState,
     AdaptiveProfileGuidedStatistics,
 };
-pub use programs::{CompiledProgram, LoweredProgram, OptimizedProgram, ProgramInvocationMetadata};
+pub use programs::{
+    CompiledProgram, LoweredProgram, OptimizedProgram, OptimizedProgramFormat, ProgramInvocationMetadata,
+};
 
 /// Errors from validating compilation [`CompilationOptions`] and program boundaries, checking executable compatibility,
 /// encoding or restoring compilation artifacts, and interpreting [`CompilationAnalysis`].

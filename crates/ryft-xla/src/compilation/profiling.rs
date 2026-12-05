@@ -192,13 +192,13 @@ pub struct AdaptiveProfileGuidedStatistics {
     executable_replacements: usize,
 
     /// Persisted aggregated profiles restored and installed without new sampling.
-    profile_restore_hits: usize,
+    profile_restoration_hits: usize,
 
     /// Configured persistent profile lookups that found no sidecar.
-    profile_restore_misses: usize,
+    profile_restoration_misses: usize,
 
     /// Persistent profile read, validation, or recompilation failures that fell back to bounded sampling.
-    profile_restore_failures: usize,
+    profile_restoration_failures: usize,
 
     /// Aggregated profiles persisted after a successful replacement.
     profile_persistences: usize,
@@ -258,20 +258,20 @@ impl AdaptiveProfileGuidedStatistics {
 
     /// Returns the persisted aggregated profiles restored and installed without new sampling.
     #[inline]
-    pub fn profile_restore_hits(&self) -> usize {
-        self.profile_restore_hits
+    pub fn profile_restoration_hits(&self) -> usize {
+        self.profile_restoration_hits
     }
 
     /// Returns the configured persistent profile lookups that found no sidecar.
     #[inline]
-    pub fn profile_restore_misses(&self) -> usize {
-        self.profile_restore_misses
+    pub fn profile_restoration_misses(&self) -> usize {
+        self.profile_restoration_misses
     }
 
     /// Returns the persistent profile read, validation, or recompilation failures that fell back to bounded sampling.
     #[inline]
-    pub fn profile_restore_failures(&self) -> usize {
-        self.profile_restore_failures
+    pub fn profile_restoration_failures(&self) -> usize {
+        self.profile_restoration_failures
     }
 
     /// Returns the aggregated profiles persisted after a successful replacement.
@@ -315,14 +315,14 @@ struct AtomicAdaptiveProfileGuidedStatistics {
     /// Counter of [`AdaptiveProfileGuidedStatistics::executable_replacements`].
     executable_replacements: AtomicUsize,
 
-    /// Counter of [`AdaptiveProfileGuidedStatistics::profile_restore_hits`].
-    profile_restore_hits: AtomicUsize,
+    /// Counter of [`AdaptiveProfileGuidedStatistics::profile_restoration_hits`].
+    profile_restoration_hits: AtomicUsize,
 
-    /// Counter of [`AdaptiveProfileGuidedStatistics::profile_restore_misses`].
-    profile_restore_misses: AtomicUsize,
+    /// Counter of [`AdaptiveProfileGuidedStatistics::profile_restoration_misses`].
+    profile_restoration_misses: AtomicUsize,
 
-    /// Counter of [`AdaptiveProfileGuidedStatistics::profile_restore_failures`].
-    profile_restore_failures: AtomicUsize,
+    /// Counter of [`AdaptiveProfileGuidedStatistics::profile_restoration_failures`].
+    profile_restoration_failures: AtomicUsize,
 
     /// Counter of [`AdaptiveProfileGuidedStatistics::profile_persistences`].
     profile_persistences: AtomicUsize,
@@ -344,9 +344,9 @@ impl AtomicAdaptiveProfileGuidedStatistics {
             recompilations: self.recompilations.load(Ordering::Relaxed),
             recompilation_failures: self.recompilation_failures.load(Ordering::Relaxed),
             executable_replacements: self.executable_replacements.load(Ordering::Relaxed),
-            profile_restore_hits: self.profile_restore_hits.load(Ordering::Relaxed),
-            profile_restore_misses: self.profile_restore_misses.load(Ordering::Relaxed),
-            profile_restore_failures: self.profile_restore_failures.load(Ordering::Relaxed),
+            profile_restoration_hits: self.profile_restoration_hits.load(Ordering::Relaxed),
+            profile_restoration_misses: self.profile_restoration_misses.load(Ordering::Relaxed),
+            profile_restoration_failures: self.profile_restoration_failures.load(Ordering::Relaxed),
             profile_persistences: self.profile_persistences.load(Ordering::Relaxed),
             profile_persistence_failures: self.profile_persistence_failures.load(Ordering::Relaxed),
         }
@@ -355,12 +355,11 @@ impl AtomicAdaptiveProfileGuidedStatistics {
 
 // TODO(eaplatanios): Review from here onwards.
 
-/// Executable that performs one bounded adaptive profile-guided recompilation lifecycle at runtime.
-///
-/// Clones share dispatch state. Only a selected profiling call synchronizes its own baseline execution so the XProf
-/// trace is complete. Concurrent calls copy the currently active executable handle and execute without holding the
-/// state or dispatch locks. Recompilation happens at most once and is terminal. It either installs one compatible
-/// executable or records a permanent failure while continuing to serve the baseline.
+/// Executable that performs one bounded adaptive profile-guided recompilation lifecycle at runtime. Clones share
+/// dispatch state. Only a selected profiling call synchronizes its own baseline execution so the XProf trace is
+/// complete. Concurrent calls copy the currently active executable handle and execute without holding the state or
+/// dispatch locks. Recompilation happens at most once and is terminal. It either installs one compatible executable
+/// or records a permanent failure while continuing to serve the baseline.
 pub struct AdaptiveProfileGuidedFunction<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>>
 where
     Input::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
@@ -368,18 +367,6 @@ where
 {
     /// State shared by all clones of this function.
     inner: Arc<AdaptiveProfileGuidedFunctionInner<Input, Output>>,
-}
-
-impl<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>> Clone
-    for AdaptiveProfileGuidedFunction<Input, Output>
-where
-    Input::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-    Output::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-{
-    #[inline]
-    fn clone(&self) -> Self {
-        Self { inner: Arc::clone(&self.inner) }
-    }
 }
 
 impl<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>> AdaptiveProfileGuidedFunction<Input, Output>
@@ -416,7 +403,7 @@ where
                 session,
                 active: RwLock::new(baseline.clone()),
                 baseline,
-                lowered_program,
+                program: lowered_program,
                 options,
                 profile_sidecar_key,
                 state: Mutex::new(AdaptiveProfileGuidedStateMachine::new()),
@@ -586,7 +573,7 @@ where
     /// of the baseline executable.
     fn compile_profile(&self, profile: Vec<u8>) -> Result<ExecutableFunction<Input, Output>, Error> {
         let profile = FeedbackDirectedProfile::new(profile).with_version(self.inner.options.profile_version);
-        let lowered_program = self.inner.lowered_program.clone().with_feedback_directed_profile(profile);
+        let lowered_program = self.inner.program.clone().with_feedback_directed_profile(profile);
         let session = &self.inner.session;
         let program = session.compilation_cache().compile(session, &lowered_program)?;
 
@@ -610,11 +597,11 @@ where
         let profile = match disk_cache.get_auxiliary(ADAPTIVE_PROFILE_CACHE_NAMESPACE, key) {
             Ok(Some(profile)) => profile,
             Ok(None) => {
-                self.inner.statistics.profile_restore_misses.fetch_add(1, Ordering::Relaxed);
+                self.inner.statistics.profile_restoration_misses.fetch_add(1, Ordering::Relaxed);
                 return;
             }
             Err(error) => {
-                self.inner.statistics.profile_restore_failures.fetch_add(1, Ordering::Relaxed);
+                self.inner.statistics.profile_restoration_failures.fetch_add(1, Ordering::Relaxed);
                 self.inner
                     .state
                     .lock()
@@ -637,11 +624,11 @@ where
                 *self.inner.active.write().expect("adaptive executable lock should not be poisoned") = candidate;
                 state.profile_restored();
                 drop(state);
-                self.inner.statistics.profile_restore_hits.fetch_add(1, Ordering::Relaxed);
+                self.inner.statistics.profile_restoration_hits.fetch_add(1, Ordering::Relaxed);
                 self.inner.statistics.executable_replacements.fetch_add(1, Ordering::Relaxed);
             }
             Err(error) => {
-                self.inner.statistics.profile_restore_failures.fetch_add(1, Ordering::Relaxed);
+                self.inner.statistics.profile_restoration_failures.fetch_add(1, Ordering::Relaxed);
                 self.inner
                     .state
                     .lock()
@@ -719,9 +706,58 @@ where
         let key = self.inner.profile_sidecar_key.as_deref()?;
         let session = &self.inner.session;
         let cache = session.compilation_cache();
-        let leader = session.artifact_exchange_leader(&self.inner.lowered_program);
+        let leader = session.artifact_exchange_leader(&self.inner.program);
         AdaptiveProfileExchange::new(cache.artifact_exchange(), cache.artifact_exchange_policy(), key, leader)
     }
+}
+
+impl<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>> Clone
+    for AdaptiveProfileGuidedFunction<Input, Output>
+where
+    Input::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Output::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+{
+    #[inline]
+    fn clone(&self) -> Self {
+        Self { inner: Arc::clone(&self.inner) }
+    }
+}
+
+/// State shared by the clones of an [`AdaptiveProfileGuidedFunction`]. The `active` lock is only ever taken while the
+/// `state` mutex is held, and neither is held while an executable executes or compiles. A call claims its dispatch and
+/// clones the active executable handle under one hold of the `state` mutex, and the single caller that owns
+/// recompilation or restoration replaces the executable and advances the state under one hold as well.
+/// A call therefore always executes the executable that its dispatch names.
+struct AdaptiveProfileGuidedFunctionInner<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>>
+where
+    Input::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+    Output::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
+{
+    /// [`Session`] that executes and recompiles the function.
+    session: Session,
+
+    /// Unprofiled baseline executable, which also defines the invocation contract of every replacement.
+    baseline: ExecutableFunction<Input, Output>,
+
+    /// Executable that calls currently dispatch to, which is the baseline until an optimized executable is installed.
+    active: RwLock<ExecutableFunction<Input, Output>>,
+
+    /// Lowering of the baseline, which recompilation reuses with a feedback-directed profile attached.
+    program: LoweredProgram,
+
+    /// Sampling and aggregation policy.
+    options: AdaptiveProfileGuidedOptions,
+
+    // TODO(eaplatanios): What is "sidecar" here? Is this new terminology that we can (and should?) avoid?
+    /// Key of the persisted aggregated profile, which also addresses it in the artifact exchange, or [`None`] when
+    /// profiles are neither persisted nor exchanged.
+    profile_sidecar_key: Option<Vec<u8>>,
+
+    /// Lifecycle state and collected profiles.
+    state: Mutex<AdaptiveProfileGuidedStateMachine>,
+
+    /// Current [`AtomicAdaptiveProfileGuidedStatistics`].
+    statistics: AtomicAdaptiveProfileGuidedStatistics,
 }
 
 /// Executable that one call of an [`AdaptiveProfileGuidedFunction`] is dispatched to.
@@ -870,43 +906,6 @@ impl AdaptiveProfileGuidedStateMachine {
             *last_failure = Some(format!("persistent adaptive profile restore failed: {reason}"));
         }
     }
-}
-
-/// State shared by the clones of an [`AdaptiveProfileGuidedFunction`].
-///
-/// The `active` lock is only ever taken while the `state` mutex is held, and neither is held while an executable
-/// executes or compiles. A call claims its dispatch and clones the active executable handle under one hold of the
-/// `state` mutex, and the single caller that owns recompilation or restoration replaces the executable and advances
-/// the state under one hold as well. A call therefore always executes the executable that its dispatch names.
-struct AdaptiveProfileGuidedFunctionInner<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>>
-where
-    Input::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-    Output::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
-{
-    /// Domain that executes and recompiles the function.
-    session: Session,
-
-    /// Unprofiled baseline executable, which also defines the invocation contract of every replacement.
-    baseline: ExecutableFunction<Input, Output>,
-
-    /// Executable that calls currently dispatch to, which is the baseline until an optimized executable is installed.
-    active: RwLock<ExecutableFunction<Input, Output>>,
-
-    /// Lowering of the baseline, which recompilation reuses with a feedback-directed profile attached.
-    lowered_program: LoweredProgram,
-
-    /// Sampling and aggregation policy.
-    options: AdaptiveProfileGuidedOptions,
-
-    /// Key of the persisted aggregated profile, which also addresses it in the artifact exchange, or `None` when
-    /// profiles are neither persisted nor exchanged.
-    profile_sidecar_key: Option<Vec<u8>>,
-
-    /// Lifecycle state and collected profiles.
-    state: Mutex<AdaptiveProfileGuidedStateMachine>,
-
-    /// Activity counters.
-    statistics: AtomicAdaptiveProfileGuidedStatistics,
 }
 
 /// Artifact exchange through which the processes of one distributed session converge on one aggregated adaptive

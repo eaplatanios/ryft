@@ -336,8 +336,6 @@ impl Display for CompilationAnalysis {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 impl AnalyzableCompilationDomain for Session {
     type Analysis = CompilationAnalysis;
 
@@ -479,6 +477,7 @@ mod tests {
         );
     }
 
+    // TODO(eaplatanios): What is this?
     #[test]
     fn test_zz_probe() {
         let client = execution_client();
@@ -487,7 +486,7 @@ mod tests {
         let staged = StagedFunction::<Session, Type, Type>::stage(
             |_, _, input| Ok(input.clone() + input),
             Vec::new(),
-            ArrayType::vector(DataType::F32, 4).into(),
+            ArrayType::new_static(DataType::F32, vec![4]).into(),
             CompilationOptions::new(mesh),
         )
         .unwrap();
