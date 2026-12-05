@@ -11,10 +11,8 @@ use crate::compilation::CompilationError;
 use crate::compilation::programs::CompiledProgram;
 use crate::{Error, Session, Type};
 
-// TODO(eaplatanios): Review this module.
-
 /// Typed value of a PJRT cost analysis property that is specific to a plugin.
-#[derive(Clone, Debug, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum AnalysisValue {
     /// Boolean property.
@@ -34,6 +32,7 @@ pub enum AnalysisValue {
 }
 
 impl From<&PjrtValue> for AnalysisValue {
+    #[inline]
     fn from(value: &PjrtValue) -> Self {
         match value {
             PjrtValue::Bool(value) => Self::Boolean(*value),
@@ -46,7 +45,7 @@ impl From<&PjrtValue> for AnalysisValue {
 }
 
 /// Executable and allocator memory statistics reported by PJRT.
-#[derive(Copy, Clone, Debug, Serialize, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct MemoryAnalysis {
     /// Bytes occupied by generated code in device memory.
     device_generated_code_size_in_bytes: usize,
@@ -188,15 +187,14 @@ impl MemoryAnalysis {
     }
 }
 
-/// Typed cost, memory, and executable metadata for one compiled XLA program.
-///
-/// PJRT plugins expose different property sets. Common properties are normalized into optional fields and every raw
-/// property is retained in [`Self::properties`]. Unsupported optional queries remain `None`.
+/// Typed cost, memory, and executable metadata for one compiled XLA program. PJRT plugins expose different property
+/// sets. Common properties are normalized into optional fields and every raw property is retained in
+/// [`Self::properties`]. Unsupported optional queries remain [`None`].
 ///
 /// [`AnalyzableCompilationDomain::analyze`] on a [`Session`] caches both successful analyses and failures on the
 /// corresponding [`CompiledProgram`], so repeated inspection does not issue new backend queries. Optimized compiler
 /// representations are inspected separately through [`CompiledProgram::optimized_program`].
-#[derive(Clone, Debug, Serialize, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct CompilationAnalysis {
     /// Estimated floating-point operation count from the plugin cost analysis, when available.
     floating_point_operations: Option<f64>,
@@ -230,30 +228,46 @@ pub struct CompilationAnalysis {
 }
 
 impl CompilationAnalysis {
-    /// Returns a deterministic JSON representation suitable for machine-readable diagnostics.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CompilationError::EncodingFailed`] if the analysis cannot be encoded as JSON.
-    pub fn to_json(&self) -> Result<String, Error> {
-        serde_json::to_string(self).map_err(|error| {
-            Error::Compilation(CompilationError::EncodingFailed { reason: format!("analysis JSON: {error}") })
-        })
-    }
-
     /// Returns the estimated floating-point operation count from the plugin cost analysis, when available.
+    ///
+    /// The XLA cost analysis sums an estimate for each operation of the optimized program. An elementwise operation
+    /// that is not transcendental (e.g., an addition, a multiplication, or a comparison) adds one unit for each
+    /// output element, and [`Self::transcendental_operations`] counts the transcendental ones instead. Contractions
+    /// and convolutions add two units (one multiplication and one addition) for each multiplication that they
+    /// accumulate. For example, the product of a `4 x 8` matrix with an `8 x 16` matrix adds `2 * 4 * 16 * 8 = 1,024`.
+    /// Operations that only move or reinterpret data (e.g., reshapes, slices, and transpositions) add nothing. XLA
+    /// cannot estimate operations that are opaque to it, such as custom calls, and its estimate for a program that
+    /// contains them is not meaningful. The exact rules belong to the plugin and can change between XLA versions.
     #[inline]
     pub fn floating_point_operations(&self) -> Option<f64> {
         self.floating_point_operations
     }
 
     /// Returns the estimated transcendental operation count from the plugin cost analysis, when available.
+    ///
+    /// The XLA cost analysis counts each output element of an elementwise operation once, either here or in
+    /// [`Self::floating_point_operations`], and never in both. This count receives the operations that evaluate a
+    /// mathematical function instead of basic arithmetic (e.g., exponentials, logarithms, powers, square roots, the
+    /// logistic function, and trigonometric and hyperbolic functions), because each of them can cost several
+    /// floating-point operations. It also receives one unit for each element that a random number generator produces.
+    /// For example, a hyperbolic tangent over an array with 1,024 elements adds 1,024 to this count and nothing to the
+    /// floating-point operation count. The exact set of operations belongs to the plugin and can change between XLA
+    /// versions.
     #[inline]
     pub fn transcendental_operations(&self) -> Option<f64> {
         self.transcendental_operations
     }
 
     /// Returns the estimated number of bytes accessed according to the plugin cost analysis, when available.
+    ///
+    /// The XLA cost analysis sums an estimate for each operation of the optimized program, which by default is the
+    /// size in bytes of its inputs plus the size in bytes of its outputs. For example, adding two `f32` arrays with
+    /// 1,024 elements each adds `3 * 4,096 = 12,288` bytes. A value that several operations consume is therefore
+    /// counted once for each of them, so this estimates memory traffic and not the memory that the executable needs
+    /// (refer to [`Self::memory`] for the latter). Some operations refine the default (e.g., a slice counts only the
+    /// elements that it reads, and parameters and constants count nothing), and XLA cannot estimate operations that
+    /// are opaque to it, such as custom calls. The exact rules belong to the plugin and can change between XLA
+    /// versions.
     #[inline]
     pub fn bytes_accessed(&self) -> Option<f64> {
         self.bytes_accessed
@@ -321,6 +335,8 @@ impl Display for CompilationAnalysis {
         )
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Optimized compiler program returned on explicit inspection.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -468,29 +484,6 @@ mod tests {
         assert_eq!(
             AnalysisValue::from(&PjrtValue::String("fingerprint".to_string())),
             AnalysisValue::String("fingerprint".to_string()),
-        );
-    }
-
-    #[test]
-    fn test_compilation_analysis_to_json() {
-        let analysis = CompilationAnalysis {
-            floating_point_operations: Some(12.0),
-            transcendental_operations: None,
-            bytes_accessed: Some(3.5),
-            memory: None,
-            generated_code_size_in_bytes: Some(64),
-            replica_count: Some(1),
-            partition_count: Some(2),
-            executable_fingerprint: Some("abc".to_string()),
-            compilation_duration: None,
-            properties: BTreeMap::from([("flops".to_string(), AnalysisValue::Integer(12))]),
-        };
-        assert_eq!(
-            analysis.to_json().unwrap(),
-            "{\"floating_point_operations\":12.0,\"transcendental_operations\":null,\"bytes_accessed\":3.5,\
-             \"memory\":null,\"generated_code_size_in_bytes\":64,\"replica_count\":1,\"partition_count\":2,\
-             \"executable_fingerprint\":\"abc\",\"compilation_duration\":null,\
-             \"properties\":{\"flops\":{\"type\":\"integer\",\"value\":12}}}",
         );
     }
 

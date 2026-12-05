@@ -76,7 +76,7 @@ use std::fmt::Display;
 use std::sync::LazyLock;
 
 use ryft_core::macros::check_count;
-use ryft_core::programs::serialization::{SerializationError, deserialize_bounded_records};
+use ryft_core::programs::serialization::deserialize_bounded_records;
 use ryft_core::{
     Array, ArrayIrType, ArrayIrValue, ArrayReferenceTransform, ArraySliceAxis, ArrayType, DataType, EagerContext,
     EffectClass, EffectClasses, Effects, InterpretableOperation, InterpretationDriver, MAX_DIMENSION_EXTENT,
@@ -106,8 +106,8 @@ pub const TILE_LOAD_OPERATION_NAME: &str = "tile_load";
 /// Note that the wire record of a [`TileLoadOperation`] omits its source transforms, which a serialized program stores
 /// with the reference accesses of the instruction and reattaches after decoding. A deserialized [`TileLoadOperation`]
 /// is untrusted until type inference accepts it. Inference rejects a block extent that exceeds the canonical dimension
-/// width, and finalizing a decoded operation without a runtime window check verifies that its input types prove every
-/// window valid.
+/// width, and it rejects an operation without a runtime window check whose input types do not prove every window
+/// valid.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TileLoadOperation {
@@ -203,22 +203,6 @@ impl TileLoadOperation {
     #[inline]
     pub fn requires_runtime_assertion(&self) -> bool {
         self.requires_runtime_assertion
-    }
-
-    /// Verifies after reference transforms are reattached that a decoded [`TileLoadOperation`] without a runtime
-    /// window check has `input_types` that prove every window valid.
-    pub(crate) fn finalize_decoded(self, input_types: &[ArrayIrType]) -> Result<Self, SerializationError> {
-        if !self.requires_runtime_assertion {
-            let rebuilt = self.with_input_types(input_types)?;
-            if rebuilt.requires_runtime_assertion() {
-                return Err(SerializationError::invalid(format!(
-                    "`{TILE_LOAD_OPERATION_NAME}` record without a runtime window check has input types that do not \
-                     prove its windows valid",
-                )));
-            }
-            return Ok(rebuilt);
-        }
-        Ok(self)
     }
 
     /// Returns the type of the source view that the transforms select, for a validated input signature.
@@ -546,8 +530,8 @@ pub const TILE_STORE_OPERATION_NAME: &str = "tile_store";
 /// Note that the wire record of a [`TileStoreOperation`] omits its destination transforms, which a serialized program
 /// stores with the reference accesses of the instruction and reattaches after decoding. A deserialized
 /// [`TileStoreOperation`] is untrusted until type inference accepts it. Inference rejects a block extent that exceeds
-/// the canonical dimension width, and finalizing a decoded operation without a runtime window check verifies that its
-/// input types prove every window valid.
+/// the canonical dimension width, and it rejects an operation without a runtime window check whose input types do not
+/// prove every window valid.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TileStoreOperation {
@@ -642,22 +626,6 @@ impl TileStoreOperation {
     #[inline]
     pub fn requires_runtime_assertion(&self) -> bool {
         self.requires_runtime_assertion
-    }
-
-    /// Verifies after reference transforms are reattached that a decoded [`TileStoreOperation`] without a runtime
-    /// window check has `input_types` that prove every window valid.
-    pub(crate) fn finalize_decoded(self, input_types: &[ArrayIrType]) -> Result<Self, SerializationError> {
-        if !self.requires_runtime_assertion {
-            let rebuilt = self.with_input_types(input_types)?;
-            if rebuilt.requires_runtime_assertion() {
-                return Err(SerializationError::invalid(format!(
-                    "`{TILE_STORE_OPERATION_NAME}` record without a runtime window check has input types that do not \
-                     prove its windows valid",
-                )));
-            }
-            return Ok(rebuilt);
-        }
-        Ok(self)
     }
 
     /// Returns the type of the destination view that the transforms select, for a validated input signature.
@@ -2166,7 +2134,8 @@ mod tests {
         let tile: ArrayIrType = ArrayType::new_static(DataType::F32, [2]).into();
         let transforms = vec![ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic }];
 
-        // Proved `TileLoadOperation` records that it requires no runtime assertion and verifies `input_types`.
+        // A proved `TileLoadOperation` records that it requires no runtime assertion, and type inference rejects a
+        // decoded record whose input types do not prove its windows.
         let load = TileLoadOperation::new(vec![2], BoundaryPolicy::InBounds)
             .unwrap()
             .with_input_types(&[reference.clone(), valid_start.clone(), pad.clone()])
@@ -2174,15 +2143,16 @@ mod tests {
         let load_json = r#"{"block_shape":[2],"boundary_policy":"InBounds","requires_runtime_assertion":false}"#;
         assert_eq!(serde_json::to_string(&load).unwrap(), load_json);
         let decoded = serde_json::from_str::<TileLoadOperation>(load_json).unwrap();
-        assert_eq!(decoded.clone().finalize_decoded(&[reference.clone(), valid_start.clone(), pad.clone()]), Ok(load));
+        assert_eq!(decoded, load);
         assert_eq!(
-            decoded.finalize_decoded(&[reference.clone(), invalid_start.clone(), pad.clone()]),
-            Err(SerializationError::invalid(
-                "`tile_load` record without a runtime window check has input types that do not prove its windows valid",
+            decoded.infer_output_types(&[reference.clone(), invalid_start.clone(), pad.clone()], &[]),
+            Err(TypeError::invalid(
+                "`tile_load` was constructed without a runtime window check but these input types require one",
             )),
         );
 
-        // Proved `TileStoreOperation` records that it requires no runtime assertion and verifies `input_types`.
+        // A proved `TileStoreOperation` records that it requires no runtime assertion, and type inference rejects a
+        // decoded record whose input types do not prove its windows.
         let store = TileStoreOperation::new(vec![2], BoundaryPolicy::InBounds)
             .unwrap()
             .with_input_types(&[reference.clone(), valid_start.clone(), tile.clone()])
@@ -2190,15 +2160,11 @@ mod tests {
         let store_json = r#"{"block_shape":[2],"boundary_policy":"InBounds","requires_runtime_assertion":false}"#;
         assert_eq!(serde_json::to_string(&store).unwrap(), store_json);
         let decoded = serde_json::from_str::<TileStoreOperation>(store_json).unwrap();
+        assert_eq!(decoded, store);
         assert_eq!(
-            decoded.clone().finalize_decoded(&[reference.clone(), valid_start.clone(), tile.clone()]),
-            Ok(store)
-        );
-        assert_eq!(
-            decoded.finalize_decoded(&[reference.clone(), invalid_start, tile.clone()]),
-            Err(SerializationError::invalid(
-                "`tile_store` record without a runtime window check has input types that do not prove its windows \
-                 valid",
+            decoded.infer_output_types(&[reference.clone(), invalid_start, tile.clone()], &[]),
+            Err(TypeError::invalid(
+                "`tile_store` was constructed without a runtime window check but these input types require one",
             )),
         );
 

@@ -992,17 +992,16 @@ mod tests {
             assert_eq!(restored.body().to_string(), candidate.body().to_string());
         }
 
-        // Tampering with the start constant so the window exceeds the source/destination fails `finalize_decoded`.
+        // Tampering with the start constant so that the window exceeds the source fails type inference, which runs
+        // after the transforms are reattached.
         let text = serde_json::to_string(&refined.to_source().unwrap()).unwrap();
         let invalid_load: serde_json::Value =
             serde_json::from_str(&text.replace(r#"{"extent":3}"#, r#"{"extent":4}"#)).unwrap();
         assert_eq!(
             KernelDefinition::from_source(serde_json::from_value(invalid_load).unwrap()).err(),
-            Some(KernelSerializationError::Invalid {
-                message: "`tile_load` record without a runtime window check has input types that do not prove its \
-                          windows valid"
-                    .to_owned(),
-            }),
+            Some(KernelSerializationError::Program(ProgramError::Type(TypeError::invalid(
+                "`tile_load` was constructed without a runtime window check but these input types require one",
+            )))),
         );
     }
 

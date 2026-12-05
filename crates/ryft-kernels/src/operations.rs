@@ -914,24 +914,6 @@ impl<Extension: KernelExtension> SerializableOperation<ArrayIrValue<Array>> for 
             }
         })
     }
-
-    fn finalize_decoded(self, input_types: &[ArrayIrType]) -> Result<Self, SerializationError> {
-        Ok(match self {
-            Self::Portable(operation) => Self::Portable(operation.finalize_decoded(input_types)?),
-            Self::TileLoad(operation) => Self::TileLoad(operation.finalize_decoded(input_types)?),
-            Self::TileStore(operation) => Self::TileStore(operation.finalize_decoded(input_types)?),
-            Self::Call(_)
-            | Self::Scratch(_)
-            | Self::AsyncCopy(_)
-            | Self::Wait(_)
-            | Self::MaskedLoad(_)
-            | Self::MaskedStore(_)
-            | Self::MaskedSwap(_)
-            | Self::MaskedAtomicAddUpdate(_)
-            | Self::WindowMask(_)
-            | Self::Extension(_) => self,
-        })
-    }
 }
 
 /// Semantic key record of [`KernelOperation`] payloads. A payload that has a wire record uses it as its key record,
