@@ -369,7 +369,7 @@ impl<V: Typed<Type: DifferentiableType + Eq + Hash> + Parameter, O, S: CustomRul
 
         let batching = match batching {
             None => None,
-            Some(batching) => Some(CompositeBatchingKey {
+            Some(batching) => Some(Box::new(CompositeBatchingKey {
                 input_types: encode_types(batching.input_types.as_slice())?,
                 output_types: encode_types(batching.output_types.as_slice())?,
                 levels: batching
@@ -392,7 +392,7 @@ impl<V: Typed<Type: DifferentiableType + Eq + Hash> + Parameter, O, S: CustomRul
                         })
                     })
                     .collect::<Result<Vec<_>, SerializationError>>()?,
-            }),
+            })),
         };
 
         Ok(CompositeOperationKey::Retained {
@@ -2050,7 +2050,7 @@ pub enum CompositeOperationKey<T> {
         non_differentiated_count: usize,
 
         /// Batching applied to the call after it was staged, or [`None`] for an unbatched call.
-        batching: Option<CompositeBatchingKey<T>>,
+        batching: Option<Box<CompositeBatchingKey<T>>>,
 
         /// Whether the reference state of the call was discharged.
         discharged: bool,
