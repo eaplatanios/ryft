@@ -41,6 +41,8 @@ use std::fmt::{Debug, Display};
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use serde::{Deserialize, Deserializer, Serialize};
+
 use crate::arrays::{
     Array, ArrayAddressing, ArrayBatch, ArrayBatchingPolicy, ArrayExtentBatchingPolicy, ArrayIrBatch,
     ArrayIrBatchingPolicy, ArrayIrType, ArrayIrValue, ArrayMemberType, ArrayType, DataType, MAX_DIMENSION_EXTENT,
@@ -510,12 +512,15 @@ pub const WHILE_OPERATION_NAME: &str = "while";
 /// The `T` parameter fixes the type universe of the loop in the payload itself. Consequently, one concrete
 /// [`WhileOperation<T>`](WhileOperation) has exactly one [`Operation<Type = T>`](Operation) contract even
 /// though the shared implementation supports homogeneous array and array IR loops.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, bound = "")]
 pub struct WhileOperation<T: Type> {
     /// Optional bound for the number of iterations of the loop.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_iteration_bound")]
     iteration_bound: Option<usize>,
 
     /// [`PhantomData`] marker tying this [`Operation`] to the [`Type`] universe in which it is valid.
+    #[serde(skip)]
     marker: PhantomData<fn() -> T>,
 }
 
@@ -3446,6 +3451,15 @@ fn bounded_while_scalar_type(data_type: DataType, predicate_type: &ArrayType) ->
         .with_varying_manual_axes(sharding.varying_manual_axes().iter().cloned())
         .map_err(|error| TypeError::invalid(error.to_string()))?;
     scalar_type.with_sharding(scalar_sharding).map_err(|error| TypeError::invalid(error.to_string()))
+}
+
+/// Deserializes an optional loop iteration bound while enforcing [`WhileOperation::with_iteration_bound`] invariants.
+fn deserialize_iteration_bound<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<usize>, D::Error> {
+    let iteration_bound = Option::<usize>::deserialize(deserializer)?;
+    WhileOperation::<ArrayType>::new()
+        .with_iteration_bound(iteration_bound)
+        .map(|operation| operation.iteration_bound())
+        .map_err(serde::de::Error::custom)
 }
 
 #[cfg(test)]

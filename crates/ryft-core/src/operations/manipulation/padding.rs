@@ -3,6 +3,8 @@ use std::fmt::Display;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::{
@@ -51,6 +53,7 @@ use crate::partial::PartiallyEvaluatableOperation;
 use crate::programs::{
     EffectClass, EffectClasses, Effects, MaybeZero, Operation, OperationFormatter, OperationProjection, ProgramError,
     ProjectedValue, RegionInterface, Type, TypeError, Typed, Value, ValueDomainDispatch, ValueProjection,
+    deserialize_bounded_records,
 };
 use crate::tracing::{NestedTracingContext, Tracer, TracingContext};
 
@@ -70,7 +73,8 @@ pub const PAD_OPERATION_NAME: &str = "pad";
 /// Live reverse mode differentiation of symbolic input shapes uses the mixed form and linearization, which retains the
 /// runtime extents needed to restore cropped input positions and build the padding-position mask. Homogeneous direct
 /// transposition supports static shapes as symbolic-zero cotangents do not require runtime extents.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "UncheckedPadOperation", bound = "")]
 pub struct PadOperation<T: Type> {
     /// Refer to the documentation of [`Self::edge_padding_low`] for more information.
     edge_padding_low: Vec<i64>,
@@ -86,6 +90,7 @@ pub struct PadOperation<T: Type> {
     requires_runtime_assertion: bool,
 
     /// [`PhantomData`] marker tying this [`Operation`] to the [`Type`] universe in which it is valid.
+    #[serde(skip)]
     marker: PhantomData<fn() -> T>,
 }
 
@@ -2138,6 +2143,41 @@ fn is_effective_identity(
                     Dimension::Dynamic(variable) if variable.bounds().upper().is_some_and(|upper| upper <= 2),
                 )
         })
+}
+
+/// Unvalidated deserialization helper for [`PadOperation`] that enforces [`PadOperation::new`] length invariants.
+/// A separate shadow struct is needed because [`PadOperation::new`] verifies that `edge_padding_low`,
+/// `edge_padding_high`, and `interior_padding` all share one length, which per-field `deserialize_with`
+/// hooks cannot check across fields.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UncheckedPadOperation {
+    /// Signed padding amount at the beginning of each input axis.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    edge_padding_low: Vec<i64>,
+
+    /// Signed padding amount at the end of each input axis.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    edge_padding_high: Vec<i64>,
+
+    /// Interior padding elements inserted between adjacent input elements along each axis.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    interior_padding: Vec<usize>,
+
+    /// Whether execution retains its runtime output-extent assertion.
+    requires_runtime_assertion: bool,
+}
+
+impl<T: Type> TryFrom<UncheckedPadOperation> for PadOperation<T> {
+    type Error = ProgramError;
+
+    #[inline]
+    fn try_from(operation: UncheckedPadOperation) -> Result<Self, Self::Error> {
+        let mut padded =
+            Self::new(operation.edge_padding_low, operation.edge_padding_high, operation.interior_padding)?;
+        padded.requires_runtime_assertion = operation.requires_runtime_assertion;
+        Ok(padded)
+    }
 }
 
 #[cfg(test)]

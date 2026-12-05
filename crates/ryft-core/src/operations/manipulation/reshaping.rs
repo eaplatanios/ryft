@@ -2,6 +2,8 @@ use std::borrow::Cow;
 use std::fmt::Display;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::{
@@ -656,13 +658,16 @@ where
 /// order. Exact dimension types produce static axes while non-exact dimension types retain their variables as dynamic
 /// axes. The operation therefore carries only reshape attributes; it does not duplicate its output shape or encode
 /// shape arithmetic in its payload.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DynamicReshapeOperation {
     /// Refer to the documentation of [`requires_runtime_assertion`](Self::requires_runtime_assertion)
     /// for more information.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     requires_runtime_assertion: bool,
 
     /// Refer to the documentation of [`output_sharding`](Self::output_sharding) for more information.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     output_sharding: Option<Sharding>,
 }
 

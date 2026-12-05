@@ -517,7 +517,10 @@ impl Hash for Tolerance {
     }
 }
 
-/// Unvalidated deserialization helper for [`Tolerance`] that enforces [`Tolerance::new`] invariants.
+/// Unvalidated deserialization helper for [`Tolerance`] that enforces [`Tolerance::new`] invariants. A separate shadow
+/// struct is needed because [`Tolerance::new`] enforces the cross-field invariant that `absolute`, `relative`, and
+/// `units_of_least_precision` are not all zero simultaneously, which per-field `deserialize_with` hooks cannot check
+/// without exposing `#[serde(remote = "Self")]` inherent functions on [`Tolerance`].
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UncheckedTolerance {

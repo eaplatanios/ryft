@@ -1,7 +1,7 @@
 use std::fmt::Display;
 use std::marker::PhantomData;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use ryft_macros::capability;
 
@@ -30,12 +30,13 @@ pub const IOTA_LIKE_OPERATION_NAME: &str = "iota_like";
 /// at execution time, while its element values never affect the result. Refer to [`IotaLike`] for the value-level
 /// contract.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(try_from = "UncheckedIotaLikeOperation", bound = "")]
+#[serde(deny_unknown_fields, bound = "")]
 pub struct IotaLikeOperation<T: Type> {
     /// Dimension of the exemplar along which the produced values increase from `0`.
     dimension: usize,
 
     /// Element [`DataType`] of the produced values.
+    #[serde(deserialize_with = "deserialize_numeric_data_type")]
     data_type: DataType,
 
     /// [`PhantomData`] marker tying this [`Operation`] to the [`Type`] universe in which it is valid.
@@ -274,24 +275,13 @@ where
     }
 }
 
-/// Unvalidated deserialization helper for [`IotaLikeOperation`] that enforces [`IotaLikeOperation::new`] invariants.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UncheckedIotaLikeOperation {
-    /// Dimension along which the produced values increase from `0`.
-    dimension: usize,
-
-    /// Element [`DataType`] of the produced values.
-    data_type: DataType,
-}
-
-impl<T: Type> TryFrom<UncheckedIotaLikeOperation> for IotaLikeOperation<T> {
-    type Error = TypeError;
-
-    #[inline]
-    fn try_from(operation: UncheckedIotaLikeOperation) -> Result<Self, Self::Error> {
-        Self::new(operation.dimension, operation.data_type)
-    }
+/// Deserializes an [`IotaLikeOperation`] element [`DataType`] while enforcing [`IotaLikeOperation::new`]'s numeric
+/// element-type requirement.
+fn deserialize_numeric_data_type<'de, D: Deserializer<'de>>(deserializer: D) -> Result<DataType, D::Error> {
+    let data_type = DataType::deserialize(deserializer)?;
+    IotaLikeOperation::<ArrayType>::new(0, data_type)
+        .map(|operation| operation.data_type())
+        .map_err(serde::de::Error::custom)
 }
 
 #[cfg(test)]

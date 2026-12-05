@@ -257,7 +257,8 @@ impl ScatterDimensionNumbers {
 
 /// Optional bounds handling, index promises, and output placement for [`Scatter::scatter`]. The default promises
 /// in-bounds indices, makes no sortedness or uniqueness promise, and infers output [`Sharding`].
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScatterOptions {
     /// Refer to the documentation of [`mode`](Self::mode) for more information.
     mode: ScatterMode,
@@ -269,6 +270,7 @@ pub struct ScatterOptions {
     unique_indices: bool,
 
     /// Refer to the documentation of [`output_sharding`](Self::output_sharding) for more information.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     output_sharding: Option<Sharding>,
 }
 
@@ -365,7 +367,8 @@ pub const SCATTER_OPERATION_NAME: &str = "scatter";
 
 /// [`Operation`] that writes update windows into a copy of an input at positions named by an integer index input,
 /// combining overlaps with a [`ScatterReductionKind`]. Refer to the documentation of [`Scatter`] for the semantics.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ScatterOperation {
     /// Refer to the documentation of [`dimensions`](Self::dimensions) for more information.
     dimensions: ScatterDimensionNumbers,

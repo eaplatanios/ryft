@@ -101,7 +101,7 @@ use crate::operations::sharding::reshard::Reshard;
 use crate::partial::PartiallyEvaluatableOperation;
 use crate::programs::{
     MaybeZero, Operation, OperationFormatter, OperationProjection, OperationProvider, ProgramError, RegionInterface,
-    TypeError, Typed, Value, ValueDomainDispatch,
+    TypeError, Typed, Value, ValueDomainDispatch, deserialize_bounded_records,
 };
 use crate::tracing::TracingContext;
 
@@ -309,7 +309,8 @@ impl From<UnreducedKind> for ReductionKind {
 /// Represents an N-dimensional axis-collapsing reduction. [`ReduceOperation`] collapses the input array along `axes`
 /// using the reduction described by [`kind`](Self::kind). The output rank is the input rank minus the number of reduced
 /// axes; non-reduced axes keep their relative order.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "UncheckedReduceOperation")]
 pub struct ReduceOperation {
     /// Refer to the documentation of [`Self::axes`].
     axes: Vec<usize>,
@@ -318,6 +319,7 @@ pub struct ReduceOperation {
     kind: ReductionKind,
 
     /// Refer to the documentation of [`Self::with_output_sharding`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     output_sharding: Option<Sharding>,
 }
 
@@ -2372,6 +2374,33 @@ pub trait ReductionOperations<T = <Self as Capability>::Universe>:
 }
 
 impl<T, V: Reduce<T> + ArgMax<T> + ArgMin<T>> ReductionOperations<T> for V {}
+
+/// Unvalidated deserialization helper for [`ReduceOperation`] that enforces [`ReduceOperation::with_output_sharding`]
+/// invariants. A separate shadow struct is needed because [`ReduceOperation::with_output_sharding`] validates
+/// `output_sharding` against `kind` across both fields, which per-field `deserialize_with` hooks cannot observe.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UncheckedReduceOperation {
+    /// Reduced axes.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    axes: Vec<usize>,
+
+    /// Kind of reduction.
+    kind: ReductionKind,
+
+    /// Optional requested output [`Sharding`].
+    #[serde(default)]
+    output_sharding: Option<Sharding>,
+}
+
+impl TryFrom<UncheckedReduceOperation> for ReduceOperation {
+    type Error = TypeError;
+
+    #[inline]
+    fn try_from(operation: UncheckedReduceOperation) -> Result<Self, Self::Error> {
+        Self::new(operation.axes, operation.kind).with_output_sharding(operation.output_sharding)
+    }
+}
 
 #[cfg(test)]
 mod tests {

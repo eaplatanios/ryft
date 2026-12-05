@@ -166,9 +166,8 @@ pub use serialization::{
     MAXIMUM_SERIALIZED_LITERAL_BYTES, MAXIMUM_SERIALIZED_PROVENANCE_DEPTH, MAXIMUM_SERIALIZED_RECORDS,
     MAXIMUM_SERIALIZED_REGION_DEPTH, MAXIMUM_SERIALIZED_STRING_BYTES, SerializableOperation, SerializableValue,
     SerializationDecoder, SerializationEncoder, SerializationError, SerializationMode, SerializedDimensionVariable,
-    SerializedNoReferenceTransform, SerializedProgram, deserialize_bounded_dot_dimensions,
-    deserialize_bounded_literal_bytes, deserialize_bounded_optional_string, deserialize_bounded_records,
-    deserialize_bounded_string, deserialize_bounded_tiles,
+    SerializedProgram, deserialize_bounded_literal_bytes, deserialize_bounded_optional_string,
+    deserialize_bounded_records, deserialize_bounded_string,
 };
 pub use statistics::{AttachedRegionStatistics, ProgramStatistics, RegionStatistics};
 pub use transforms::{RegionContentIdentity, Transform, TransformArtifact, TransformCache};

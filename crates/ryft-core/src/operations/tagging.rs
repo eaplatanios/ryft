@@ -46,6 +46,8 @@ use std::any::TypeId;
 use std::fmt::Display;
 use std::marker::PhantomData;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::{
@@ -60,7 +62,7 @@ use crate::operations::Capability;
 use crate::partial::PartiallyEvaluatableOperation;
 use crate::programs::{
     Operation, OperationFormatter, OperationPayloadProjection, ProgramError, RegionInterface, Type, TypeError, Value,
-    ValueDomainDispatch, ValueProjection,
+    ValueDomainDispatch, ValueProjection, deserialize_bounded_string,
 };
 
 /// Canonical operation name for [`TagOperation`].
@@ -74,12 +76,15 @@ pub const TAG_OPERATION_NAME: &str = "tag";
 /// batched value, so that a batched program still carries the key. Differentiation passes the tangent through unchanged
 /// while re-tagging the primal value so that the tag is visible to instructions that define linearization residuals,
 /// which is exactly what consumers such as key-based rematerialization strategies need.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent, bound = "")]
 pub struct TagOperation<T: Type> {
     /// Refer to the documentation of [`key`](Self::key) for more information.
+    #[serde(deserialize_with = "deserialize_bounded_string")]
     key: String,
 
     /// [`PhantomData`] marker tying this [`Operation`] to the [`Type`] universe in which it is valid.
+    #[serde(skip)]
     marker: PhantomData<fn() -> T>,
 }
 

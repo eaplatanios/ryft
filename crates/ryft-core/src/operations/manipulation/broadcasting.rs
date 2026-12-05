@@ -985,15 +985,19 @@ where
 /// dimension types produce static axes while non-exact dimension types retain their variables as dynamic axes.
 /// `output_axes[input_axis]` names the output axis to which that input axis maps.
 /// Refer to [`DynamicBroadcast`] for information on the underlying array broadcasting semantics.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DynamicBroadcastOperation {
     /// Vector that contains, for each input axis, the output axis to which it maps.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     output_axes: Vec<usize>,
 
     /// Optional requested output [`Sharding`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     output_sharding: Option<Sharding>,
 
     /// Optional requested output [`Layout`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     output_layout: Option<Layout>,
 }
 

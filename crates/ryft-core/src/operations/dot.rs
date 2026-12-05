@@ -916,18 +916,22 @@ pub const DOT_OPERATION_NAME: &str = "dot";
 /// the output is then not necessarily its first axis (refer to [`DotDimensionNumbers::batched`]). Two mapped inputs
 /// must describe the same mapped extent. For dynamic extents, they must share the same
 /// [`DimensionVariable`](crate::DimensionVariable).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DotOperation {
     /// Contracting and batching dimension specification.
     dimensions: DotDimensionNumbers,
 
     /// Precision configuration. Refer to the documentation of [`Self::with_precision`].
+    #[serde(default)]
     precision: DotPrecision,
 
     /// Optional accumulation data type. Refer to the documentation of [`Self::with_accumulation_type`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     accumulation_type: Option<DataType>,
 
     /// Optional requested output [`Sharding`]. Refer to the documentation of [`Self::with_output_sharding`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     output_sharding: Option<Sharding>,
 }
 

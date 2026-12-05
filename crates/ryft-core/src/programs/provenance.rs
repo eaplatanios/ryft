@@ -444,6 +444,11 @@ enum SerializedProvenanceNode {
 }
 
 /// Checked flat-arena wire representation of a [`Provenance`] tree whose edges only reference earlier nodes.
+///
+/// Note that, for serialization, [`Provenance`] uses an explicit flat arena rather than recursively derived
+/// [`Serialize`] and [`Deserialize`] implementations so that [`SerializationMode::Key`] can project out diagnostic
+/// provenance, untrusted deeply nested trees cannot overflow the call stack during deserialization, and shared
+/// Directed Acyclic Graph (DAG) edges cannot expand exponentially.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SerializedProvenance {

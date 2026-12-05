@@ -1059,13 +1059,15 @@ macro_rules! define_elementwise_operation {
     (@attribute_marker [$($documentation:tt)*] $operation:ident, $name:ident,
         $attribute:ident: $attribute_type:ident::$default:ident, $with_attribute:ident) => {
         $($documentation)*
-        #[derive(Clone, PartialEq, Eq, Hash)]
+        #[derive(Clone, PartialEq, Eq, Hash, ::serde::Serialize, ::serde::Deserialize)]
+        #[serde(transparent, bound = "")]
         pub struct $operation<__T: $crate::Type> {
             #[doc = ::std::concat!("The [`", ::std::stringify!($attribute_type), "`](crate::",
                 ::std::stringify!($attribute_type), ") selected for this operation.")]
             $attribute: $crate::operations::$attribute_type,
 
             /// [`PhantomData`](::std::marker::PhantomData) marker tying this operation to its type universe.
+            #[serde(skip)]
             marker: ::std::marker::PhantomData<fn() -> __T>,
         }
 
