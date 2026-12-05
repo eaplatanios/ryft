@@ -70,13 +70,13 @@
 //!     optimized program on explicit inspection.
 //!   - **Profile-Guided Recompilation (i.e., [`profiling`]):** [`ProfileGuidedFunction`], which
 //!     [`CompiledFunction::profile_guided`] creates, mirrors JAX's automatic Profile-Guided Latency Estimator flow
-//!     while keeping its policy (i.e., [`ProfileGuidedOptions`]) and its [`ProfileGuidedPhase`] explicit. One caller
-//!     at a time profiles the baseline executable while other callers keep executing without waiting, compilation runs
-//!     without holding the lifecycle lock, a compatible optimized executable is installed only after compilation
-//!     succeeds, and failure paths are bounded and observable through [`ProfileGuidedStatistics`]. Distributed sessions
-//!     that share compiled artifacts through an artifact exchange also share the aggregated profile of the exchange
-//!     leader of the baseline program, so every process recompiles the same program and can share its optimized
-//!     executable.
+//!     while keeping its policy (i.e., [`ProfileGuidedOptimizationOptions`]) and its
+//!     [`ProfileGuidedOptimizationPhase`] explicit. One caller at a time profiles the baseline executable while other
+//!     callers keep executing without waiting, compilation runs without holding the lifecycle lock, a compatible
+//!     optimized executable is installed only after compilation succeeds, and failure paths are bounded and observable
+//!     through [`ProfileGuidedOptimizationStatistics`]. Distributed sessions that share compiled artifacts through an
+//!     artifact exchange also share the aggregated profile of the exchange leader of the baseline program, so every
+//!     process recompiles the same program and can share its optimized executable.
 //!
 //! # Where Compiled Functions Run
 //!
@@ -323,7 +323,10 @@ pub use keys::{CompilationKey, DispatchKey};
 pub use options::{
     CompilationOptions, ExtentBucketing, FeedbackDirectedProfile, InputExtentBucketing, SessionCompilationOptions,
 };
-pub use profiling::{ProfileGuidedFunction, ProfileGuidedOptions, ProfileGuidedPhase, ProfileGuidedStatistics};
+pub use profiling::{
+    ProfileGuidedFunction, ProfileGuidedOptimizationOptions, ProfileGuidedOptimizationPhase,
+    ProfileGuidedOptimizationStatistics,
+};
 pub use programs::{
     CompiledProgram, LoweredProgram, OptimizedProgram, OptimizedProgramFormat, ProgramInvocationMetadata,
 };

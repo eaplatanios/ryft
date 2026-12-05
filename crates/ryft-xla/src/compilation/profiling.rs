@@ -24,7 +24,7 @@ const PROFILE_EXCHANGE_KEY_PREFIX: &[u8] = b"RYFT-AGGREGATED-PROFILE-EXCHANGE\0"
 
 /// Policy of the profiling and recompilation lifecycle of one [`ProfileGuidedFunction`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct ProfileGuidedOptions {
+pub struct ProfileGuidedOptimizationOptions {
     /// Number of successful profiles to collect before recompiling.
     profile_count: usize,
 
@@ -38,7 +38,7 @@ pub struct ProfileGuidedOptions {
     profile_version: i64,
 }
 
-impl ProfileGuidedOptions {
+impl ProfileGuidedOptimizationOptions {
     /// Creates a policy that collects `profile_count` successful profiles in at most `maximum_profile_attempts`
     /// profiling attempts, with an aggregation percentile of `90` and a profile version of `0`.
     ///
@@ -109,7 +109,7 @@ impl ProfileGuidedOptions {
     }
 }
 
-impl Default for ProfileGuidedOptions {
+impl Default for ProfileGuidedOptimizationOptions {
     #[inline]
     fn default() -> Self {
         Self::new(3, 5).unwrap()
@@ -118,7 +118,7 @@ impl Default for ProfileGuidedOptions {
 
 /// Observable phase of a [`ProfileGuidedFunction`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ProfileGuidedPhase {
+pub enum ProfileGuidedOptimizationPhase {
     /// The baseline remains active while successful profiles are collected.
     Profiling {
         /// Number of successful profiles collected so far.
@@ -167,7 +167,7 @@ pub enum ProfileGuidedPhase {
 
 /// Snapshot of the activity counters of a [`ProfileGuidedFunction`], which are read without taking a lock.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-pub struct ProfileGuidedStatistics {
+pub struct ProfileGuidedOptimizationStatistics {
     /// Total calls of [`ProfileGuidedFunction::execute`].
     executions: u64,
 
@@ -209,7 +209,7 @@ pub struct ProfileGuidedStatistics {
     profile_persistence_failures: u64,
 }
 
-impl ProfileGuidedStatistics {
+impl ProfileGuidedOptimizationStatistics {
     /// Returns the total calls of [`ProfileGuidedFunction::execute`].
     #[inline]
     pub fn executions(&self) -> u64 {
@@ -329,7 +329,7 @@ where
         session: Session,
         baseline: ExecutableFunction<Input, Output>,
         lowered_program: LoweredProgram,
-        options: ProfileGuidedOptions,
+        options: ProfileGuidedOptimizationOptions,
     ) -> Result<Self, Error> {
         let profiled = lowered_program
             .invocation()
@@ -354,12 +354,12 @@ where
         let function = Self {
             state: Arc::new(ProfileGuidedFunctionState {
                 session,
-                lifecycle: Mutex::new(ProfileGuidedLifecycle::new(baseline.clone())),
+                lifecycle: Mutex::new(ProfileGuidedOptimizationLifecycle::new(baseline.clone())),
                 baseline,
                 program: lowered_program,
                 options,
                 profile_key,
-                statistics: ProfileGuidedStatisticsAccumulator::default(),
+                statistics: ProfileGuidedOptimizationStatisticsAccumulator::default(),
             }),
         };
         function.restore_persisted_profile();
@@ -369,25 +369,32 @@ where
 
     /// Returns the immutable profiling and aggregation policy of this function.
     #[inline]
-    pub fn options(&self) -> ProfileGuidedOptions {
+    pub fn options(&self) -> ProfileGuidedOptimizationOptions {
         self.state.options
     }
 
-    /// Returns a snapshot of the current [`ProfileGuidedPhase`].
+    /// Returns a snapshot of the current [`ProfileGuidedOptimizationPhase`].
     #[inline]
-    pub fn phase(&self) -> ProfileGuidedPhase {
+    pub fn phase(&self) -> ProfileGuidedOptimizationPhase {
         self.lifecycle().phase.clone()
     }
 
-    /// Returns a snapshot of the [`ProfileGuidedStatistics`], which takes no lock.
+    /// Returns a snapshot of the [`ProfileGuidedOptimizationStatistics`], which takes no lock.
     #[inline]
-    pub fn statistics(&self) -> ProfileGuidedStatistics {
+    pub fn statistics(&self) -> ProfileGuidedOptimizationStatistics {
         self.state.statistics.snapshot()
     }
 
-    /// Returns the flat output types of the currently active executable. A replacement may place an output that the
-    /// lowering left open differently from the baseline, so these types can change when the optimized executable is
-    /// installed.
+    /// Returns the effective types of the flat public inputs, in argument order. They are those of the baseline
+    /// executable, because every replacement preserves its input types, shardings, and layouts.
+    #[inline]
+    pub fn input_types(&self) -> &[ArrayType] {
+        self.state.baseline.input_types()
+    }
+
+    /// Returns the effective types of the flat public outputs of the currently active executable, in result order.
+    /// A replacement may place an output that the lowering left open differently from the baseline, so these types can
+    /// change when the optimized executable is installed.
     #[inline]
     pub fn output_types(&self) -> Vec<ArrayType> {
         self.lifecycle().active.output_types().to_vec()
@@ -410,15 +417,15 @@ where
         self.state.statistics.executions.fetch_add(1, Ordering::Relaxed);
         let (dispatch, executable) = self.lifecycle().claim_dispatch(self.state.options);
         match dispatch {
-            ProfileGuidedDispatch::ProfiledBaseline => {
+            ProfileGuidedFunctionDispatch::ProfiledBaseline => {
                 self.state.statistics.baseline_executions.fetch_add(1, Ordering::Relaxed);
                 self.profile_baseline(executable, inputs)
             }
-            ProfileGuidedDispatch::Baseline => {
+            ProfileGuidedFunctionDispatch::Baseline => {
                 self.state.statistics.baseline_executions.fetch_add(1, Ordering::Relaxed);
                 executable.execute(&self.state.session, inputs)
             }
-            ProfileGuidedDispatch::Optimized => {
+            ProfileGuidedFunctionDispatch::Optimized => {
                 self.state.statistics.optimized_executions.fetch_add(1, Ordering::Relaxed);
                 executable.execute(&self.state.session, inputs)
             }
@@ -427,8 +434,8 @@ where
 
     // TODO(eaplatanios): Review from here onwards.
 
-    /// Locks and returns the [`ProfileGuidedLifecycle`] of this function.
-    fn lifecycle(&self) -> MutexGuard<'_, ProfileGuidedLifecycle<ExecutableFunction<Input, Output>>> {
+    /// Locks and returns the [`ProfileGuidedOptimizationLifecycle`] of this function.
+    fn lifecycle(&self) -> MutexGuard<'_, ProfileGuidedOptimizationLifecycle<ExecutableFunction<Input, Output>>> {
         self.state.lifecycle.lock().expect("profile-guided lifecycle mutex should not be poisoned")
     }
 
@@ -624,21 +631,21 @@ where
         }
     }
 
-    /// Publishes the reason of a [`ProfileGuidedPhase::Failed`] phase through the profile exchange when this process
-    /// leads it, so that the other processes of a distributed session stop waiting for a profile that will never be
-    /// published. The lifecycle mutex is not held while publishing. A failed publication is appended to the reason.
-    /// Publishing after a profile was already published is harmless, because the first record for a key stays
-    /// authoritative.
+    /// Publishes the reason of a [`ProfileGuidedOptimizationPhase::Failed`] phase through the profile exchange when
+    /// this process leads it, so that the other processes of a distributed session stop waiting for a profile that
+    /// will never be published. The lifecycle mutex is not held while publishing. A failed publication is appended to
+    /// the reason. Publishing after a profile was already published is harmless, because the first record for a key
+    /// stays authoritative.
     fn publish_failure(&self) {
         let Some(exchange) = self.profile_exchange().filter(ProfileExchange::is_leader) else {
             return;
         };
         let reason = match &self.lifecycle().phase {
-            ProfileGuidedPhase::Failed { reason, .. } => reason.clone(),
+            ProfileGuidedOptimizationPhase::Failed { reason, .. } => reason.clone(),
             _ => return,
         };
         if let Err(error) = exchange.publish_failure(&reason)
-            && let ProfileGuidedPhase::Failed { reason, .. } = &mut self.lifecycle().phase
+            && let ProfileGuidedOptimizationPhase::Failed { reason, .. } = &mut self.lifecycle().phase
         {
             reason.push_str(&format!("; notifying the other processes also failed: {error}"));
         }
@@ -687,68 +694,68 @@ where
     program: LoweredProgram,
 
     /// Profiling and aggregation policy.
-    options: ProfileGuidedOptions,
+    options: ProfileGuidedOptimizationOptions,
 
     /// Key of the persisted aggregated profile, which also addresses it in the artifact exchange, or [`None`] when
     /// profiles are neither persisted nor exchanged.
     profile_key: Option<Vec<u8>>,
 
     /// Phase, collected profiles, and active executable.
-    lifecycle: Mutex<ProfileGuidedLifecycle<ExecutableFunction<Input, Output>>>,
+    lifecycle: Mutex<ProfileGuidedOptimizationLifecycle<ExecutableFunction<Input, Output>>>,
 
     /// Activity counters behind [`ProfileGuidedFunction::statistics`].
-    statistics: ProfileGuidedStatisticsAccumulator,
+    statistics: ProfileGuidedOptimizationStatisticsAccumulator,
 }
 
-/// Counters behind [`ProfileGuidedStatistics`], updated with relaxed atomic operations so that recording activity
-/// never takes a lock.
+/// Counters behind [`ProfileGuidedOptimizationStatistics`], updated with relaxed atomic operations so that recording
+/// activity never takes a lock.
 #[derive(Default)]
-struct ProfileGuidedStatisticsAccumulator {
-    /// Counter of [`ProfileGuidedStatistics::executions`].
+struct ProfileGuidedOptimizationStatisticsAccumulator {
+    /// Counter of [`ProfileGuidedOptimizationStatistics::executions`].
     executions: AtomicU64,
 
-    /// Counter of [`ProfileGuidedStatistics::baseline_executions`].
+    /// Counter of [`ProfileGuidedOptimizationStatistics::baseline_executions`].
     baseline_executions: AtomicU64,
 
-    /// Counter of [`ProfileGuidedStatistics::profile_attempts`].
+    /// Counter of [`ProfileGuidedOptimizationStatistics::profile_attempts`].
     profile_attempts: AtomicU64,
 
-    /// Counter of [`ProfileGuidedStatistics::optimized_executions`].
+    /// Counter of [`ProfileGuidedOptimizationStatistics::optimized_executions`].
     optimized_executions: AtomicU64,
 
-    /// Counter of [`ProfileGuidedStatistics::profiling_failures`].
+    /// Counter of [`ProfileGuidedOptimizationStatistics::profiling_failures`].
     profiling_failures: AtomicU64,
 
-    /// Counter of [`ProfileGuidedStatistics::recompilations`].
+    /// Counter of [`ProfileGuidedOptimizationStatistics::recompilations`].
     recompilations: AtomicU64,
 
-    /// Counter of [`ProfileGuidedStatistics::recompilation_failures`].
+    /// Counter of [`ProfileGuidedOptimizationStatistics::recompilation_failures`].
     recompilation_failures: AtomicU64,
 
-    /// Counter of [`ProfileGuidedStatistics::executable_replacements`].
+    /// Counter of [`ProfileGuidedOptimizationStatistics::executable_replacements`].
     executable_replacements: AtomicU64,
 
-    /// Counter of [`ProfileGuidedStatistics::profile_restoration_hits`].
+    /// Counter of [`ProfileGuidedOptimizationStatistics::profile_restoration_hits`].
     profile_restoration_hits: AtomicU64,
 
-    /// Counter of [`ProfileGuidedStatistics::profile_restoration_misses`].
+    /// Counter of [`ProfileGuidedOptimizationStatistics::profile_restoration_misses`].
     profile_restoration_misses: AtomicU64,
 
-    /// Counter of [`ProfileGuidedStatistics::profile_restoration_failures`].
+    /// Counter of [`ProfileGuidedOptimizationStatistics::profile_restoration_failures`].
     profile_restoration_failures: AtomicU64,
 
-    /// Counter of [`ProfileGuidedStatistics::persisted_profiles`].
+    /// Counter of [`ProfileGuidedOptimizationStatistics::persisted_profiles`].
     persisted_profiles: AtomicU64,
 
-    /// Counter of [`ProfileGuidedStatistics::profile_persistence_failures`].
+    /// Counter of [`ProfileGuidedOptimizationStatistics::profile_persistence_failures`].
     profile_persistence_failures: AtomicU64,
 }
 
-impl ProfileGuidedStatisticsAccumulator {
+impl ProfileGuidedOptimizationStatisticsAccumulator {
     /// Returns a snapshot of all counters. Counters are read independently, so the snapshot need not be consistent
     /// across counters that concurrent calls update.
-    fn snapshot(&self) -> ProfileGuidedStatistics {
-        ProfileGuidedStatistics {
+    fn snapshot(&self) -> ProfileGuidedOptimizationStatistics {
+        ProfileGuidedOptimizationStatistics {
             executions: self.executions.load(Ordering::Relaxed),
             baseline_executions: self.baseline_executions.load(Ordering::Relaxed),
             profile_attempts: self.profile_attempts.load(Ordering::Relaxed),
@@ -768,7 +775,7 @@ impl ProfileGuidedStatisticsAccumulator {
 
 /// Executable that one call of a [`ProfileGuidedFunction`] is dispatched to.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum ProfileGuidedDispatch {
+enum ProfileGuidedFunctionDispatch {
     /// The baseline executable, executed under the profiler because this call owns a profiling attempt.
     ProfiledBaseline,
 
@@ -782,9 +789,9 @@ enum ProfileGuidedDispatch {
 /// Lifecycle of a [`ProfileGuidedFunction`], which is its phase together with the profiles collected so far and the
 /// executable that calls are dispatched to. `Executable` is an [`ExecutableFunction`] in production, and the parameter
 /// keeps the lifecycle testable without a compiled function.
-struct ProfileGuidedLifecycle<Executable> {
+struct ProfileGuidedOptimizationLifecycle<Executable> {
     /// Observable phase.
-    phase: ProfileGuidedPhase,
+    phase: ProfileGuidedOptimizationPhase,
 
     /// Successful profiles collected while profiling, which are handed to recompilation or cleared once profiling
     /// stops.
@@ -794,11 +801,11 @@ struct ProfileGuidedLifecycle<Executable> {
     active: Executable,
 }
 
-impl<Executable: Clone> ProfileGuidedLifecycle<Executable> {
+impl<Executable: Clone> ProfileGuidedOptimizationLifecycle<Executable> {
     /// Creates a lifecycle that is profiling `baseline` and has collected no profiles.
     fn new(baseline: Executable) -> Self {
         Self {
-            phase: ProfileGuidedPhase::Profiling {
+            phase: ProfileGuidedOptimizationPhase::Profiling {
                 profiles_collected: 0,
                 profile_attempts: 0,
                 profile_in_flight: false,
@@ -812,18 +819,21 @@ impl<Executable: Clone> ProfileGuidedLifecycle<Executable> {
     /// Selects the dispatch of one call and returns it together with the active executable. A call claims a profiling
     /// attempt, which it then owns, only while no other attempt is in flight and the attempt budget of `options` is not
     /// exhausted. Attempts are counted when they resolve, and at most one is in flight, so the budget check is exact.
-    fn claim_dispatch(&mut self, options: ProfileGuidedOptions) -> (ProfileGuidedDispatch, Executable) {
+    fn claim_dispatch(
+        &mut self,
+        options: ProfileGuidedOptimizationOptions,
+    ) -> (ProfileGuidedFunctionDispatch, Executable) {
         let dispatch = match &mut self.phase {
-            ProfileGuidedPhase::Profiling { profile_attempts, profile_in_flight, .. }
+            ProfileGuidedOptimizationPhase::Profiling { profile_attempts, profile_in_flight, .. }
                 if !*profile_in_flight && *profile_attempts < options.maximum_profile_attempts =>
             {
                 *profile_in_flight = true;
-                ProfileGuidedDispatch::ProfiledBaseline
+                ProfileGuidedFunctionDispatch::ProfiledBaseline
             }
-            ProfileGuidedPhase::Optimized { .. } => ProfileGuidedDispatch::Optimized,
-            ProfileGuidedPhase::Profiling { .. }
-            | ProfileGuidedPhase::Compiling { .. }
-            | ProfileGuidedPhase::Failed { .. } => ProfileGuidedDispatch::Baseline,
+            ProfileGuidedOptimizationPhase::Optimized { .. } => ProfileGuidedFunctionDispatch::Optimized,
+            ProfileGuidedOptimizationPhase::Profiling { .. }
+            | ProfileGuidedOptimizationPhase::Compiling { .. }
+            | ProfileGuidedOptimizationPhase::Failed { .. } => ProfileGuidedFunctionDispatch::Baseline,
         };
         (dispatch, self.active.clone())
     }
@@ -831,7 +841,7 @@ impl<Executable: Clone> ProfileGuidedLifecycle<Executable> {
     /// Releases the in-flight profiling attempt without counting it, because its execution failed for a reason that
     /// says nothing about profiling.
     fn release_profiling_attempt(&mut self) {
-        if let ProfileGuidedPhase::Profiling { profile_in_flight, .. } = &mut self.phase {
+        if let ProfileGuidedOptimizationPhase::Profiling { profile_in_flight, .. } = &mut self.phase {
             *profile_in_flight = false;
         }
     }
@@ -842,20 +852,20 @@ impl<Executable: Clone> ProfileGuidedLifecycle<Executable> {
     fn profile_succeeded(
         &mut self,
         profile: PjrtFeedbackDirectedProfile,
-        options: ProfileGuidedOptions,
+        options: ProfileGuidedOptimizationOptions,
     ) -> Option<Vec<PjrtFeedbackDirectedProfile>> {
-        let ProfileGuidedPhase::Profiling { profile_attempts, .. } = self.phase else {
+        let ProfileGuidedOptimizationPhase::Profiling { profile_attempts, .. } = self.phase else {
             return None;
         };
         let profile_attempts = profile_attempts + 1;
         self.profiles.push(profile);
         let profiles_collected = self.profiles.len();
         if profiles_collected >= options.profile_count {
-            self.phase = ProfileGuidedPhase::Compiling { profiles_collected, profile_attempts };
+            self.phase = ProfileGuidedOptimizationPhase::Compiling { profiles_collected, profile_attempts };
             return Some(std::mem::take(&mut self.profiles));
         }
         if profile_attempts >= options.maximum_profile_attempts {
-            self.phase = ProfileGuidedPhase::Failed {
+            self.phase = ProfileGuidedOptimizationPhase::Failed {
                 profiles_collected,
                 profile_attempts,
                 reason: format!(
@@ -867,7 +877,7 @@ impl<Executable: Clone> ProfileGuidedLifecycle<Executable> {
             self.profiles.clear();
             return None;
         }
-        self.phase = ProfileGuidedPhase::Profiling {
+        self.phase = ProfileGuidedOptimizationPhase::Profiling {
             profiles_collected,
             profile_attempts,
             profile_in_flight: false,
@@ -878,17 +888,17 @@ impl<Executable: Clone> ProfileGuidedLifecycle<Executable> {
 
     /// Records a failed profiling attempt, which stops profiling permanently once the attempt budget of `options` is
     /// exhausted.
-    fn profiling_failed(&mut self, reason: String, options: ProfileGuidedOptions) {
-        let ProfileGuidedPhase::Profiling { profile_attempts, .. } = self.phase else {
+    fn profiling_failed(&mut self, reason: String, options: ProfileGuidedOptimizationOptions) {
+        let ProfileGuidedOptimizationPhase::Profiling { profile_attempts, .. } = self.phase else {
             return;
         };
         let profile_attempts = profile_attempts + 1;
         let profiles_collected = self.profiles.len();
         if profile_attempts >= options.maximum_profile_attempts {
-            self.phase = ProfileGuidedPhase::Failed { profiles_collected, profile_attempts, reason };
+            self.phase = ProfileGuidedOptimizationPhase::Failed { profiles_collected, profile_attempts, reason };
             self.profiles.clear();
         } else {
-            self.phase = ProfileGuidedPhase::Profiling {
+            self.phase = ProfileGuidedOptimizationPhase::Profiling {
                 profiles_collected,
                 profile_attempts,
                 profile_in_flight: false,
@@ -899,31 +909,31 @@ impl<Executable: Clone> ProfileGuidedLifecycle<Executable> {
 
     /// Installs the `optimized` executable that recompilation produced.
     fn compilation_succeeded(&mut self, optimized: Executable) {
-        let ProfileGuidedPhase::Compiling { profiles_collected, profile_attempts } = self.phase else {
+        let ProfileGuidedOptimizationPhase::Compiling { profiles_collected, profile_attempts } = self.phase else {
             return;
         };
-        self.phase = ProfileGuidedPhase::Optimized { profiles_collected, profile_attempts };
+        self.phase = ProfileGuidedOptimizationPhase::Optimized { profiles_collected, profile_attempts };
         self.active = optimized;
     }
 
     /// Records that aggregation, the exchange, or recompilation failed, which stops recompilation permanently.
     fn compilation_failed(&mut self, reason: String) {
-        let ProfileGuidedPhase::Compiling { profiles_collected, profile_attempts } = self.phase else {
+        let ProfileGuidedOptimizationPhase::Compiling { profiles_collected, profile_attempts } = self.phase else {
             return;
         };
-        self.phase = ProfileGuidedPhase::Failed { profiles_collected, profile_attempts, reason };
+        self.phase = ProfileGuidedOptimizationPhase::Failed { profiles_collected, profile_attempts, reason };
     }
 
     /// Installs the `optimized` executable compiled with a persisted profile, without profiling.
     fn profile_restored(&mut self, optimized: Executable) {
-        self.phase = ProfileGuidedPhase::Optimized { profiles_collected: 0, profile_attempts: 0 };
+        self.phase = ProfileGuidedOptimizationPhase::Optimized { profiles_collected: 0, profile_attempts: 0 };
         self.profiles.clear();
         self.active = optimized;
     }
 
     /// Records that restoring a persisted profile failed while profiling continues as a fallback.
     fn profile_restoration_failed(&mut self, reason: String) {
-        if let ProfileGuidedPhase::Profiling { last_failure, .. } = &mut self.phase {
+        if let ProfileGuidedOptimizationPhase::Profiling { last_failure, .. } = &mut self.phase {
             *last_failure = Some(format!("persisted profile restoration failed: {reason}"));
         }
     }
@@ -1049,7 +1059,7 @@ fn validate_profile_guided_platform(platform_name: &str) -> Result<(), Error> {
 fn persistent_profile_key(
     session: &Session,
     lowered_program: &LoweredProgram,
-    options: ProfileGuidedOptions,
+    options: ProfileGuidedOptimizationOptions,
 ) -> Result<Option<Vec<u8>>, Error> {
     let cache = session.compilation_cache();
     let exchange_active = cache.artifact_exchange_policy().timeout().is_some()
@@ -1158,32 +1168,32 @@ mod tests {
     }
 
     #[test]
-    fn test_profile_guided_options_new() {
-        let options = ProfileGuidedOptions::new(2, 3).unwrap();
+    fn test_profile_guided_optimization_options_new() {
+        let options = ProfileGuidedOptimizationOptions::new(2, 3).unwrap();
         assert_eq!(options.profile_count(), 2);
         assert_eq!(options.maximum_profile_attempts(), 3);
         assert_eq!(options.aggregation_percentile(), 90);
         assert_eq!(options.profile_version(), 0);
-        assert_eq!(ProfileGuidedOptions::default(), ProfileGuidedOptions::new(3, 5).unwrap());
+        assert_eq!(ProfileGuidedOptimizationOptions::default(), ProfileGuidedOptimizationOptions::new(3, 5).unwrap());
     }
 
     #[test]
-    fn test_profile_guided_options_new_rejects_unreachable_profiling_policies() {
+    fn test_profile_guided_optimization_options_new_rejects_unreachable_profiling_policies() {
         assert!(matches!(
-            ProfileGuidedOptions::new(0, 1),
+            ProfileGuidedOptimizationOptions::new(0, 1),
             Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
                 if reason == "`profile_count` must be greater than zero",
         ));
         assert!(matches!(
-            ProfileGuidedOptions::new(2, 1),
+            ProfileGuidedOptimizationOptions::new(2, 1),
             Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
                 if reason == "`maximum_profile_attempts` must be at least `profile_count`",
         ));
     }
 
     #[test]
-    fn test_profile_guided_options_with_aggregation_percentile() {
-        let options = ProfileGuidedOptions::new(1, 1).unwrap();
+    fn test_profile_guided_optimization_options_with_aggregation_percentile() {
+        let options = ProfileGuidedOptimizationOptions::new(1, 1).unwrap();
         assert_eq!(options.with_aggregation_percentile(100).unwrap().aggregation_percentile(), 100);
         assert!(matches!(
             options.with_aggregation_percentile(101),
@@ -1193,8 +1203,8 @@ mod tests {
     }
 
     #[test]
-    fn test_profile_guided_options_with_profile_version() {
-        assert_eq!(ProfileGuidedOptions::new(1, 1).unwrap().with_profile_version(7).profile_version(), 7);
+    fn test_profile_guided_optimization_options_with_profile_version() {
+        assert_eq!(ProfileGuidedOptimizationOptions::new(1, 1).unwrap().with_profile_version(7).profile_version(), 7);
     }
 
     #[cfg(feature = "cuda-13")]
@@ -1207,10 +1217,10 @@ mod tests {
         let compiled: CompiledFunction<ArrayType, ArrayType> =
             compile(|input| input.sin().unwrap(), input_type.clone(), &session, CompilationOptions::new(mesh.clone()))
                 .unwrap();
-        let function = compiled.profile_guided(&session, ProfileGuidedOptions::new(2, 4).unwrap()).unwrap();
+        let function = compiled.profile_guided(&session, ProfileGuidedOptimizationOptions::new(2, 4).unwrap()).unwrap();
         assert_eq!(
             function.phase(),
-            ProfileGuidedPhase::Profiling {
+            ProfileGuidedOptimizationPhase::Profiling {
                 profiles_collected: 0,
                 profile_attempts: 0,
                 profile_in_flight: false,
@@ -1236,36 +1246,40 @@ mod tests {
                 assert!((actual - value.sin()).abs() < 1e-5, "got {actual}, expected ~{}", value.sin());
             }
         }
-        assert_eq!(function.phase(), ProfileGuidedPhase::Optimized { profiles_collected: 2, profile_attempts: 2 });
+        assert_eq!(
+            function.phase(),
+            ProfileGuidedOptimizationPhase::Optimized { profiles_collected: 2, profile_attempts: 2 }
+        );
         assert_eq!(
             function.statistics(),
-            ProfileGuidedStatistics {
+            ProfileGuidedOptimizationStatistics {
                 executions: 4,
                 baseline_executions: 2,
                 profile_attempts: 2,
                 optimized_executions: 2,
                 recompilations: 1,
                 executable_replacements: 1,
-                ..ProfileGuidedStatistics::default()
+                ..ProfileGuidedOptimizationStatistics::default()
             },
         );
+        assert_eq!(function.input_types(), compiled.executable().input_types());
         assert_eq!(function.output_types(), vec![input_type]);
     }
 
     #[test]
-    fn test_profile_guided_statistics_accumulator_snapshot() {
-        let statistics = ProfileGuidedStatisticsAccumulator::default();
+    fn test_profile_guided_optimization_statistics_accumulator_snapshot() {
+        let statistics = ProfileGuidedOptimizationStatisticsAccumulator::default();
         statistics.executions.fetch_add(3, Ordering::Relaxed);
         statistics.baseline_executions.fetch_add(2, Ordering::Relaxed);
         statistics.profiling_failures.fetch_add(1, Ordering::Relaxed);
         let snapshot = statistics.snapshot();
         assert_eq!(
             snapshot,
-            ProfileGuidedStatistics {
+            ProfileGuidedOptimizationStatistics {
                 executions: 3,
                 baseline_executions: 2,
                 profiling_failures: 1,
-                ..ProfileGuidedStatistics::default()
+                ..ProfileGuidedOptimizationStatistics::default()
             },
         );
         assert_eq!(snapshot.executions(), 3);
@@ -1275,16 +1289,16 @@ mod tests {
     }
 
     #[test]
-    fn test_profile_guided_lifecycle_claim_dispatch() {
-        let mut lifecycle = ProfileGuidedLifecycle::new("baseline");
-        let options = ProfileGuidedOptions::new(2, 3).unwrap();
+    fn test_profile_guided_optimization_lifecycle_claim_dispatch() {
+        let mut lifecycle = ProfileGuidedOptimizationLifecycle::new("baseline");
+        let options = ProfileGuidedOptimizationOptions::new(2, 3).unwrap();
 
         // Only one call at a time owns a profiling attempt, which is counted only once it resolves.
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedDispatch::ProfiledBaseline, "baseline"));
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedDispatch::Baseline, "baseline"));
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::ProfiledBaseline, "baseline"));
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::Baseline, "baseline"));
         assert_eq!(
             lifecycle.phase,
-            ProfileGuidedPhase::Profiling {
+            ProfileGuidedOptimizationPhase::Profiling {
                 profiles_collected: 0,
                 profile_attempts: 0,
                 profile_in_flight: true,
@@ -1294,32 +1308,32 @@ mod tests {
     }
 
     #[test]
-    fn test_profile_guided_lifecycle_release_profiling_attempt() {
-        let mut lifecycle = ProfileGuidedLifecycle::new("baseline");
-        let options = ProfileGuidedOptions::new(1, 1).unwrap();
+    fn test_profile_guided_optimization_lifecycle_release_profiling_attempt() {
+        let mut lifecycle = ProfileGuidedOptimizationLifecycle::new("baseline");
+        let options = ProfileGuidedOptimizationOptions::new(1, 1).unwrap();
 
         // A released attempt does not consume the budget, so the next call claims a new attempt.
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedDispatch::ProfiledBaseline, "baseline"));
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::ProfiledBaseline, "baseline"));
         lifecycle.release_profiling_attempt();
         assert_eq!(
             lifecycle.phase,
-            ProfileGuidedPhase::Profiling {
+            ProfileGuidedOptimizationPhase::Profiling {
                 profiles_collected: 0,
                 profile_attempts: 0,
                 profile_in_flight: false,
                 last_failure: None,
             },
         );
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedDispatch::ProfiledBaseline, "baseline"));
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::ProfiledBaseline, "baseline"));
     }
 
     #[test]
-    fn test_profile_guided_lifecycle_profile_succeeded() {
-        let mut lifecycle = ProfileGuidedLifecycle::new("baseline");
-        let options = ProfileGuidedOptions::new(2, 3).unwrap();
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedDispatch::ProfiledBaseline, "baseline"));
+    fn test_profile_guided_optimization_lifecycle_profile_succeeded() {
+        let mut lifecycle = ProfileGuidedOptimizationLifecycle::new("baseline");
+        let options = ProfileGuidedOptimizationOptions::new(2, 3).unwrap();
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::ProfiledBaseline, "baseline"));
         assert_eq!(lifecycle.profile_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![1]), options), None);
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedDispatch::ProfiledBaseline, "baseline"));
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::ProfiledBaseline, "baseline"));
         assert_eq!(
             lifecycle.profile_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![2]), options),
             Some(vec![
@@ -1327,22 +1341,25 @@ mod tests {
                 PjrtFeedbackDirectedProfile::from_bytes(vec![2]),
             ]),
         );
-        assert_eq!(lifecycle.phase, ProfileGuidedPhase::Compiling { profiles_collected: 2, profile_attempts: 2 });
+        assert_eq!(
+            lifecycle.phase,
+            ProfileGuidedOptimizationPhase::Compiling { profiles_collected: 2, profile_attempts: 2 }
+        );
         assert_eq!(lifecycle.profiles, Vec::new());
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedDispatch::Baseline, "baseline"));
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::Baseline, "baseline"));
     }
 
     #[test]
-    fn test_profile_guided_lifecycle_profile_succeeded_fails_when_attempts_are_exhausted() {
-        let mut lifecycle = ProfileGuidedLifecycle::new("baseline");
-        let options = ProfileGuidedOptions::new(2, 2).unwrap();
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedDispatch::ProfiledBaseline, "baseline"));
+    fn test_profile_guided_optimization_lifecycle_profile_succeeded_fails_when_attempts_are_exhausted() {
+        let mut lifecycle = ProfileGuidedOptimizationLifecycle::new("baseline");
+        let options = ProfileGuidedOptimizationOptions::new(2, 2).unwrap();
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::ProfiledBaseline, "baseline"));
         lifecycle.profiling_failed("first attempt failed".to_string(), options);
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedDispatch::ProfiledBaseline, "baseline"));
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::ProfiledBaseline, "baseline"));
         assert_eq!(lifecycle.profile_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![1]), options), None);
         assert_eq!(
             lifecycle.phase,
-            ProfileGuidedPhase::Failed {
+            ProfileGuidedOptimizationPhase::Failed {
                 profiles_collected: 1,
                 profile_attempts: 2,
                 reason: "collected 1 successful profile(s), fewer than the required 2 after exhausting 2 attempt(s)"
@@ -1350,22 +1367,22 @@ mod tests {
             },
         );
         assert_eq!(lifecycle.profiles, Vec::new());
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedDispatch::Baseline, "baseline"));
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::Baseline, "baseline"));
     }
 
     #[test]
-    fn test_profile_guided_lifecycle_profiling_failed() {
-        let mut lifecycle = ProfileGuidedLifecycle::new("baseline");
-        let options = ProfileGuidedOptions::new(2, 3).unwrap();
+    fn test_profile_guided_optimization_lifecycle_profiling_failed() {
+        let mut lifecycle = ProfileGuidedOptimizationLifecycle::new("baseline");
+        let options = ProfileGuidedOptimizationOptions::new(2, 3).unwrap();
 
         // A failed attempt is counted and recorded while the budget lasts.
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedDispatch::ProfiledBaseline, "baseline"));
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::ProfiledBaseline, "baseline"));
         assert_eq!(lifecycle.profile_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![1]), options), None);
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedDispatch::ProfiledBaseline, "baseline"));
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::ProfiledBaseline, "baseline"));
         lifecycle.profiling_failed("first failure".to_string(), options);
         assert_eq!(
             lifecycle.phase,
-            ProfileGuidedPhase::Profiling {
+            ProfileGuidedOptimizationPhase::Profiling {
                 profiles_collected: 1,
                 profile_attempts: 2,
                 profile_in_flight: false,
@@ -1374,39 +1391,42 @@ mod tests {
         );
 
         // The failure that exhausts the budget stops profiling and clears the collected profiles.
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedDispatch::ProfiledBaseline, "baseline"));
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::ProfiledBaseline, "baseline"));
         lifecycle.profiling_failed("second failure".to_string(), options);
         assert_eq!(
             lifecycle.phase,
-            ProfileGuidedPhase::Failed {
+            ProfileGuidedOptimizationPhase::Failed {
                 profiles_collected: 1,
                 profile_attempts: 3,
                 reason: "second failure".to_string(),
             },
         );
         assert_eq!(lifecycle.profiles, Vec::new());
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedDispatch::Baseline, "baseline"));
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::Baseline, "baseline"));
     }
 
     #[test]
-    fn test_profile_guided_lifecycle_compilation_succeeded() {
-        let mut lifecycle = ProfileGuidedLifecycle::new("baseline");
-        let options = ProfileGuidedOptions::new(1, 1).unwrap();
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedDispatch::ProfiledBaseline, "baseline"));
+    fn test_profile_guided_optimization_lifecycle_compilation_succeeded() {
+        let mut lifecycle = ProfileGuidedOptimizationLifecycle::new("baseline");
+        let options = ProfileGuidedOptimizationOptions::new(1, 1).unwrap();
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::ProfiledBaseline, "baseline"));
         assert_eq!(
             lifecycle.profile_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![1]), options),
             Some(vec![PjrtFeedbackDirectedProfile::from_bytes(vec![1])]),
         );
         lifecycle.compilation_succeeded("optimized");
-        assert_eq!(lifecycle.phase, ProfileGuidedPhase::Optimized { profiles_collected: 1, profile_attempts: 1 });
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedDispatch::Optimized, "optimized"));
+        assert_eq!(
+            lifecycle.phase,
+            ProfileGuidedOptimizationPhase::Optimized { profiles_collected: 1, profile_attempts: 1 }
+        );
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::Optimized, "optimized"));
     }
 
     #[test]
-    fn test_profile_guided_lifecycle_compilation_failed() {
-        let mut lifecycle = ProfileGuidedLifecycle::new("baseline");
-        let options = ProfileGuidedOptions::new(1, 2).unwrap();
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedDispatch::ProfiledBaseline, "baseline"));
+    fn test_profile_guided_optimization_lifecycle_compilation_failed() {
+        let mut lifecycle = ProfileGuidedOptimizationLifecycle::new("baseline");
+        let options = ProfileGuidedOptimizationOptions::new(1, 2).unwrap();
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::ProfiledBaseline, "baseline"));
         assert_eq!(
             lifecycle.profile_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![1]), options),
             Some(vec![PjrtFeedbackDirectedProfile::from_bytes(vec![1])]),
@@ -1414,33 +1434,36 @@ mod tests {
         lifecycle.compilation_failed("compile failed".to_string());
         assert_eq!(
             lifecycle.phase,
-            ProfileGuidedPhase::Failed {
+            ProfileGuidedOptimizationPhase::Failed {
                 profiles_collected: 1,
                 profile_attempts: 1,
                 reason: "compile failed".to_string(),
             },
         );
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedDispatch::Baseline, "baseline"));
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::Baseline, "baseline"));
     }
 
     #[test]
-    fn test_profile_guided_lifecycle_profile_restored() {
-        let mut lifecycle = ProfileGuidedLifecycle::new("baseline");
+    fn test_profile_guided_optimization_lifecycle_profile_restored() {
+        let mut lifecycle = ProfileGuidedOptimizationLifecycle::new("baseline");
         lifecycle.profile_restored("optimized");
-        assert_eq!(lifecycle.phase, ProfileGuidedPhase::Optimized { profiles_collected: 0, profile_attempts: 0 });
         assert_eq!(
-            lifecycle.claim_dispatch(ProfileGuidedOptions::new(1, 1).unwrap()),
-            (ProfileGuidedDispatch::Optimized, "optimized"),
+            lifecycle.phase,
+            ProfileGuidedOptimizationPhase::Optimized { profiles_collected: 0, profile_attempts: 0 }
+        );
+        assert_eq!(
+            lifecycle.claim_dispatch(ProfileGuidedOptimizationOptions::new(1, 1).unwrap()),
+            (ProfileGuidedFunctionDispatch::Optimized, "optimized"),
         );
     }
 
     #[test]
-    fn test_profile_guided_lifecycle_profile_restoration_failed() {
-        let mut lifecycle = ProfileGuidedLifecycle::new("baseline");
+    fn test_profile_guided_optimization_lifecycle_profile_restoration_failed() {
+        let mut lifecycle = ProfileGuidedOptimizationLifecycle::new("baseline");
         lifecycle.profile_restoration_failed("checksum mismatch".to_string());
         assert_eq!(
             lifecycle.phase,
-            ProfileGuidedPhase::Profiling {
+            ProfileGuidedOptimizationPhase::Profiling {
                 profiles_collected: 0,
                 profile_attempts: 0,
                 profile_in_flight: false,
@@ -1448,8 +1471,8 @@ mod tests {
             },
         );
         assert_eq!(
-            lifecycle.claim_dispatch(ProfileGuidedOptions::new(1, 1).unwrap()),
-            (ProfileGuidedDispatch::ProfiledBaseline, "baseline"),
+            lifecycle.claim_dispatch(ProfileGuidedOptimizationOptions::new(1, 1).unwrap()),
+            (ProfileGuidedFunctionDispatch::ProfiledBaseline, "baseline"),
         );
     }
 
@@ -1665,7 +1688,7 @@ mod tests {
         .unwrap()
         .lowered_program()
         .clone();
-        let options = ProfileGuidedOptions::new(2, 3).unwrap();
+        let options = ProfileGuidedOptimizationOptions::new(2, 3).unwrap();
         let key = |options| persistent_profile_key(&cached_session, &lowered_program, options).unwrap().unwrap();
 
         // Profiles are neither persisted nor exchanged without a disk cache or an active artifact exchange.
@@ -1682,8 +1705,8 @@ mod tests {
         assert_eq!(key(options), expected);
 
         // The attempt budget does not change the aggregated profile, so it does not change the key either.
-        assert_eq!(key(ProfileGuidedOptions::new(2, 5).unwrap()), expected);
-        assert_ne!(key(ProfileGuidedOptions::new(3, 5).unwrap()), expected);
+        assert_eq!(key(ProfileGuidedOptimizationOptions::new(2, 5).unwrap()), expected);
+        assert_ne!(key(ProfileGuidedOptimizationOptions::new(3, 5).unwrap()), expected);
         assert_ne!(key(options.with_aggregation_percentile(50).unwrap()), expected);
         assert_ne!(key(options.with_profile_version(1)), expected);
     }

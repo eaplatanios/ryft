@@ -9,10 +9,11 @@
 //!     the comparison.
 //!   - **`transforms`**: Measures, on one CPU device, the cold and warm calls of a [`jit`] dispatcher whose function
 //!     runs an eager reverse mode gradient, the repeated construction of [`CompiledFunction::gradient`] and
-//!     [`CompiledFunction::jvp`], which retain their derived functions after the first construction, and the cost of
-//!     transforming one shared `call` callee for several distinct outer functions. The latter is split into the
-//!     backend compilation time that the shared compilation cache records and the remaining frontend time, for a
-//!     short and a long callee, so that the frontend cost that grows with the callee is visible.
+//!     [`CompiledFunction::jvp`], which derive, stage, and lower again on every construction while the shared
+//!     compilation cache serves the backend compilation, and the cost of transforming one shared `call` callee for
+//!     several distinct outer functions. The latter is split into the backend compilation time that the shared
+//!     compilation cache records and the remaining frontend time, for a short and a long callee, so that the frontend
+//!     cost that grows with the callee is visible.
 //!   - **`attention`**: Measures the staging, lowering, and compilation times and the synchronized execution time and
 //!     throughput of bf16 scaled dot-product attention, on the CPU or, with the `cuda-13` feature and
 //!     `RYFT_BENCHMARK_PLATFORM=cuda-13`, on a CUDA GPU, where it lowers to cuDNN's fused attention kernel.
@@ -420,9 +421,9 @@ fn jit_eager_gradient(
 /// the measurement as JSON.
 ///
 /// Every outer function stages a `call` of the same callee and appends a different number of `sin` operations, so
-/// the outer functions are distinct specializations that cannot share the derived functions that a
-/// [`CompiledFunction`] retains. Each [`CompiledFunction::jvp`] runs the forward mode rule of the `call` operation
-/// over the callee, and each [`CompiledFunction::gradient`] runs both its forward mode rule and its transposition rule.
+/// the outer functions are distinct specializations whose derived functions are distinct compilations. Each
+/// [`CompiledFunction::jvp`] runs the forward mode rule of the `call` operation over the callee, and each
+/// [`CompiledFunction::gradient`] runs both its forward mode rule and its transposition rule.
 /// The transform cache of the callee region derives its linearizations and transpositions once and serves them to every
 /// later outer function, so the frontend cost that still grows with the callee is the work outside of the retained
 /// artifacts (e.g., replaying the derived programs into each outer function). Every construction is reported with its

@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::fmt::Debug;
 use std::hash::Hash;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use ryft_core::{
     ArrayIrBatchingPolicy, ArrayType, Batch, BatchAxis, BatchAxisSpecification, BatchingError, BatchingTracer,
@@ -18,7 +18,7 @@ use ryft_pjrt::Execution;
 
 use crate::compilation::domains::with_input_shardings;
 use crate::compilation::options::CompilationOptions;
-use crate::compilation::profiling::{ProfileGuidedFunction, ProfileGuidedOptions};
+use crate::compilation::profiling::{ProfileGuidedFunction, ProfileGuidedOptimizationOptions};
 use crate::compilation::programs::CompiledProgram;
 use crate::compilation::{CompilationError, ProgramBoundarySide};
 use crate::execution::{validate_input_type, validate_runtime_outputs};
@@ -845,7 +845,7 @@ impl Session {
         Output::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
     {
         let function = staged.function.lower(self)?.compile(self)?;
-        Ok(CompiledFunction { function, derived: Arc::new(DerivedFunctionSlots::new()) })
+        Ok(CompiledFunction { function })
     }
 
     /// Replaces an executable program while preserving and validating its ownership and complete invocation contract.
@@ -902,13 +902,7 @@ where
     /// Backend-neutral compiled function backed by an XLA executable. Retains the staged source function,
     /// captured runtime buffers, output structure, and compilation options through its lowered metadata.
     function: CoreCompiledFunction<Session, ProgramParameters<Input>, ProgramParameters<Output>>,
-
-    /// Derived transformed functions retained by [`Self::gradient`] and [`Self::jvp`]. Shared across clones
-    /// so a wrapper's clones reuse one retained derivative per transform.
-    derived: Arc<DerivedFunctions<Input, Output>>,
 }
-
-// TODO(eaplatanios): Review from here onwards.
 
 impl<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>> CompiledFunction<Input, Output>
 where
@@ -927,11 +921,12 @@ where
     ///
     ///   - `function`: Fallible closure to trace.
     ///   - `captures`: Runtime arrays to register in the capture table of the source program.
-    ///   - `input_types`: Structured abstract input signature, to which the input sharding overrides of `options`
-    ///     apply.
+    ///   - `input_types`: Structured abstract input signature, to which the input sharding overrides
+    ///     of `options` apply.
     ///   - `session`: Session that lowers and compiles the staged program.
     ///   - `options`: Options retained for lowering and compilation.
     #[track_caller]
+    #[inline]
     pub fn compile<F>(
         function: F,
         captures: Vec<Array>,
@@ -959,37 +954,36 @@ where
         session.compile_staged_function(StagedFunction::stage(function, captures, input_types, options)?)
     }
 
-    /// Returns the flat output [`ArrayType`]s in the order the executor produces them.
+    /// Returns the device mesh recorded in the compiled program's [invocation metadata](CompiledProgram::invocation).
+    #[inline]
+    pub fn mesh(&self) -> &DeviceMesh {
+        self.function.program().invocation().mesh()
+    }
+
+    /// Returns the effective types of the flat public inputs, in argument order. Delegates to
+    /// [`CompiledProgram::input_types`].
+    #[inline]
+    pub fn input_types(&self) -> &[ArrayType] {
+        self.function.program().input_types()
+    }
+
+    /// Returns the effective types of the flat public outputs, in result order. Delegates to
+    /// [`CompiledProgram::output_types`].
     #[inline]
     pub fn output_types(&self) -> &[ArrayType] {
         self.function.program().output_types()
     }
 
-    /// Returns a handle that retains only runtime state and omits staged and lowered transform metadata.
+    /// Returns the parameter structure of the inputs of this function.
     #[inline]
-    pub fn executable(&self) -> ExecutableFunction<Input, Output> {
-        ExecutableFunction { function: self.function.executable().clone() }
+    pub fn input_structure(&self) -> &Input::ParameterStructure {
+        self.function.staged().input_structure()
     }
 
-    /// Returns the staged function this executable was compiled from.
+    /// Returns the parameter structure of the outputs of this function.
     #[inline]
-    pub fn staged(&self) -> StagedFunction<Input, Output> {
-        self.function.staged().clone().into()
-    }
-
-    /// Returns the flat source [`Program`](ryft_core::Program) that produced the compiled artifact. Use it for
-    /// program transforms (e.g., transposition or partial evaluation of the program itself) and for diagnostics such
-    /// as printed IR, instruction counts, and graph rendering. Transforms of values instead call this function through
-    /// [`Self::call`].
-    #[inline]
-    pub fn source_program(&self) -> &ClosedProgram<Value, Constant, Operation, Vec<Constant>, Vec<Constant>> {
-        self.function.source_program()
-    }
-
-    /// Returns the device mesh recorded in the compiled program's [invocation metadata](CompiledProgram::invocation).
-    #[inline]
-    pub fn mesh(&self) -> &DeviceMesh {
-        self.function.program().invocation().mesh()
+    pub fn output_structure(&self) -> &Output::ParameterStructure {
+        self.function.staged().output_structure()
     }
 
     /// Returns the sharding with which the executable receives each flat public input, or [`None`] for an input that
@@ -1014,49 +1008,25 @@ where
         self.function.lowered().lowered_program().unusable_donations()
     }
 
-    /// Calls this compiled function as a `call` operation in the array IR context recovered from `inputs`, exactly
-    /// as [`StagedFunction::call`] calls its retained staged function. Under a [`Session`], the call executes
-    /// through eager dispatch rather than through the retained executable, so use [`ExecutableFunction::execute`] to
-    /// run that executable directly on concrete arrays.
-    ///
-    /// Refer to the documentation of [`StagedFunction::call`] for more information.
+    /// Returns the flat source [`Program`](ryft_core::Program) that produced the compiled artifact. Use it for
+    /// program transforms (e.g., transposition or partial evaluation of the program itself) and for diagnostics such
+    /// as printed IR, instruction counts, and graph rendering. Transforms of values instead call this function through
+    /// [`Self::call`].
     #[inline]
-    pub fn call<L, C, Path>(&self, inputs: Input::To<L>) -> Result<Output::To<L>, ProgramError>
-    where
-        L: CoreValue<Type = ArrayType, Domain = ProjectedContext<C, ArrayType>>,
-        C: Context<Type = Type, Constant = Constant, Operation = Operation>
-            + ContextProjection<ArrayType>
-            + ImportingContext<Session, Path>,
-        C::Value: ValueProjection<ArrayType, Projected = L> + Reshard + ConstrainSharding,
-        Input::Family: ParameterizedFamily<C::Value> + ParameterizedFamily<L>,
-        Output::Family: ParameterizedFamily<C::Value> + ParameterizedFamily<L>,
-    {
-        let context = inputs
-            .parameters()
-            .next()
-            .ok_or(ProgramError::InvalidInputCount { expected: 1, actual: 0 })?
-            .domain();
-        self.call_in_context(context.parent(), inputs)
+    pub fn source_program(&self) -> &ClosedProgram<Value, Constant, Operation, Vec<Constant>, Vec<Constant>> {
+        self.function.source_program()
     }
 
-    /// Calls this compiled function like [`Self::call`] in the provided array IR `context`. Refer to the
-    /// documentation of [`StagedFunction::call_in_context`] for more information.
+    /// Returns the staged function this executable was compiled from.
     #[inline]
-    pub fn call_in_context<C, Path>(
-        &self,
-        context: &C,
-        inputs: Input::To<<C::Value as ValueProjection<ArrayType>>::Projected>,
-    ) -> Result<Output::To<<C::Value as ValueProjection<ArrayType>>::Projected>, ProgramError>
-    where
-        C: Context<Type = Type, Constant = Constant, Operation = Operation> + ImportingContext<Session, Path>,
-        C::Value: ValueProjection<ArrayType, Projected: Parameter> + Reshard + ConstrainSharding,
-        Input::Family:
-            ParameterizedFamily<C::Value> + ParameterizedFamily<<C::Value as ValueProjection<ArrayType>>::Projected>,
-        Output::Family:
-            ParameterizedFamily<C::Value> + ParameterizedFamily<<C::Value as ValueProjection<ArrayType>>::Projected>,
-    {
-        let inputs = lift::<Input, C::Value>(inputs)?;
-        project::<Output, C::Value>(self.function.call_in_context(context, inputs)?)
+    pub fn staged(&self) -> StagedFunction<Input, Output> {
+        self.function.staged().clone().into()
+    }
+
+    /// Returns a handle that retains only runtime state and omits staged and lowered transform metadata.
+    #[inline]
+    pub fn executable(&self) -> ExecutableFunction<Input, Output> {
+        ExecutableFunction { function: self.function.executable().clone() }
     }
 
     /// Consumes this transformable handle and returns its executable, which retains only runtime state.
@@ -1079,7 +1049,7 @@ where
     pub fn profile_guided(
         &self,
         session: &Session,
-        options: ProfileGuidedOptions,
+        options: ProfileGuidedOptimizationOptions,
     ) -> Result<ProfileGuidedFunction<Input, Output>, Error> {
         session.validate_program_owner(self.function.program())?;
         ProfileGuidedFunction::new(
@@ -1090,6 +1060,50 @@ where
         )
     }
 
+    /// Calls this compiled function as a `call` operation in the array IR context recovered from `inputs`, exactly
+    /// as [`StagedFunction::call`] calls its retained staged function. Under a [`Session`], the call executes through
+    /// eager dispatch rather than through the retained executable, so use [`ExecutableFunction::execute`] to run that
+    /// executable directly on concrete arrays. Refer to the documentation of [`StagedFunction::call`] for more
+    /// information.
+    #[inline]
+    pub fn call<L, C, Path>(&self, inputs: Input::To<L>) -> Result<Output::To<L>, ProgramError>
+    where
+        L: CoreValue<Type = ArrayType, Domain = ProjectedContext<C, ArrayType>>,
+        C: Context<Type = Type, Constant = Constant, Operation = Operation>
+            + ContextProjection<ArrayType>
+            + ImportingContext<Session, Path>,
+        C::Value: ValueProjection<ArrayType, Projected = L> + Reshard + ConstrainSharding,
+        Input::Family: ParameterizedFamily<C::Value> + ParameterizedFamily<L>,
+        Output::Family: ParameterizedFamily<C::Value> + ParameterizedFamily<L>,
+    {
+        let context = inputs
+            .parameters()
+            .next()
+            .ok_or(ProgramError::InvalidInputCount { expected: 1, actual: 0 })?
+            .domain();
+        self.call_in_context(context.parent(), inputs)
+    }
+
+    /// Calls this compiled function like [`Self::call`] in the provided array IR `context`. Refer to the documentation
+    /// of [`StagedFunction::call_in_context`] for more information.
+    #[inline]
+    pub fn call_in_context<C, Path>(
+        &self,
+        context: &C,
+        inputs: Input::To<<C::Value as ValueProjection<ArrayType>>::Projected>,
+    ) -> Result<Output::To<<C::Value as ValueProjection<ArrayType>>::Projected>, ProgramError>
+    where
+        C: Context<Type = Type, Constant = Constant, Operation = Operation> + ImportingContext<Session, Path>,
+        C::Value: ValueProjection<ArrayType, Projected: Parameter> + Reshard + ConstrainSharding,
+        Input::Family:
+            ParameterizedFamily<C::Value> + ParameterizedFamily<<C::Value as ValueProjection<ArrayType>>::Projected>,
+        Output::Family:
+            ParameterizedFamily<C::Value> + ParameterizedFamily<<C::Value as ValueProjection<ArrayType>>::Projected>,
+    {
+        let inputs = lift::<Input, C::Value>(inputs)?;
+        project::<Output, C::Value>(self.function.call_in_context(context, inputs)?)
+    }
+
     /// Returns the [`CompilationOptions`] with which functions derived from this one (e.g., its gradient) are compiled.
     /// They keep the options that select how programs lower and compile (i.e., the mesh, the PJRT compilation option
     /// overrides, the kernel compiler binding, the ragged dot lowering strategy, and whether unused inputs are kept)
@@ -1097,8 +1111,8 @@ where
     /// donation flags, input extent bucketing, and feedback-directed profile), which do not apply to a derived
     /// function. `input_shardings` and `output_shardings` are the sharding overrides of the inputs and outputs of the
     /// derived function, which carries the overrides of this function for the inputs and outputs that it shares with
-    /// it (refer to `repeated_boundary_shardings`), so that its executable receives each such input where an execution
-    /// of this function does, rather than gathering it at its entry to split it again at the call of this function.
+    /// it, so that its executable receives each such input where an execution of this function does, rather than
+    /// gathering it at its entry to split it again at the call of this function.
     fn derived_options(
         &self,
         input_shardings: Option<Vec<Sharding>>,
@@ -1121,7 +1135,7 @@ where
     /// Returns the sharding overrides of the inputs and of the outputs of this function, each repeated `count` times,
     /// for a derived function whose inputs and outputs are `count` copies of those of this function with the same
     /// shapes (e.g., `count = 1` for the inputs of its gradient, and `count = 2` for the primals and tangents of its
-    /// JVP, as JAX gives the tangents of a `jit` call the shardings of their primals).
+    /// Jacobian-Vector Product, or JVP).
     fn repeated_boundary_shardings(&self, count: usize) -> (Option<Vec<Sharding>>, Option<Vec<Sharding>>) {
         let options = self.function.staged().options();
         let repeated =
@@ -1141,6 +1155,8 @@ where
         Ok(Input::from_parameters(staged.input_structure().clone(), input_types).map_err(ProgramError::from)?)
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 // Reverse mode differentiation packaged as a function. Mirrors `jax.grad(jax.jit(f))`. The original closure is never
 // traced again. The derived trace calls the retained staged program, which binds a `call` boundary that carries
@@ -1168,12 +1184,10 @@ where
     /// never traced again, the `call` boundary is differentiated by its ordinary rules, and the captures of `self`
     /// enter the new trace through [`ImportingContext`] and become captures of the derived function.
     ///
-    /// The derived function is retained on this wrapper and shared across its clones. Calls with the same underlying
-    /// session and default device mesh reuse the retained function and skip differentiation, staging, and lowering.
-    /// If either differs, a successful derivation replaces the retained function. Its residuals are runtime values,
-    /// so the same function can serve calls with different inputs. Concurrent cold calls may each derive an
-    /// interchangeable gradient. The last one stored fills the slot, and the shared
-    /// [`CompilationCache`](ryft_core::compilation::CompilationCache) deduplicates their backend compilation.
+    /// Every call derives, stages, and lowers the gradient again, so keep the returned function to reuse it. Its
+    /// residuals are runtime values, so one returned function serves calls with different inputs. Repeated calls share
+    /// the transformed programs that the source program caches and the backend compilation that the shared
+    /// [`CompilationCache`](ryft_core::compilation::CompilationCache) deduplicates.
     #[track_caller]
     pub fn gradient(&self, session: &Session) -> Result<CompiledFunction<Input, Input>, Error>
     where
@@ -1191,24 +1205,10 @@ where
                 To<Constant> = ProgramConstants<Input>,
             >,
     {
-        let cached_function = self
-            .derived
-            .gradient
-            .lock()
-            .expect("derived-gradient retention slot mutex poisoned")
-            .as_ref()
-            .filter(|(retained_session, _)| {
-                retained_session.is_same_session(session)
-                    && retained_session.device_mesh().ok() == session.device_mesh().ok()
-            })
-            .map(|(_, function)| function.clone());
-        if let Some(function) = cached_function {
-            return Ok(CompiledFunction { function, derived: Arc::new(DerivedFunctionSlots::new()) });
-        }
         let staged = self.function.staged();
         let input_structure = staged.input_structure().clone();
         let input_signature = self.input_signature()?;
-        let compiled = CompiledFunction::compile(
+        CompiledFunction::compile(
             move |_, _, primals| {
                 let primals = primals.into_parameters().map(ProjectedValue::into_value).collect::<Vec<_>>();
                 let context = primals
@@ -1249,10 +1249,7 @@ where
             input_signature,
             session,
             self.derived_options(self.repeated_boundary_shardings(1).0, None),
-        )?;
-        *self.derived.gradient.lock().expect("derived-gradient retention slot mutex poisoned") =
-            Some((session.clone(), compiled.function.clone()));
-        Ok(compiled)
+        )
     }
 }
 
@@ -1284,11 +1281,9 @@ where
     /// function. The captures of `self` enter the new trace through [`ImportingContext`] and become captures of the
     /// derived function.
     ///
-    /// The derived function is retained on this wrapper and shared across its clones. Calls with the same underlying
-    /// session and default device mesh reuse the retained function and skip differentiation, staging, and lowering.
-    /// If either differs, a successful derivation replaces the retained function. Concurrent cold calls may each
-    /// derive an interchangeable JVP. The last one stored fills the slot, and the shared
-    /// [`CompilationCache`](ryft_core::compilation::CompilationCache) deduplicates their backend compilation.
+    /// Every call derives, stages, and lowers the JVP again, so keep the returned function to reuse it. Repeated calls
+    /// share the transformed programs that the source program caches and the backend compilation that the shared
+    /// [`CompilationCache`](ryft_core::compilation::CompilationCache) deduplicates.
     #[track_caller]
     pub fn jvp(&self, session: &Session) -> Result<CompiledFunction<(Input, Input), (Output, Output)>, Error>
     where
@@ -1312,24 +1307,10 @@ where
                 To<Constant> = ProgramConstants<Output>,
             >,
     {
-        let cached_function = self
-            .derived
-            .jvp
-            .lock()
-            .expect("derived-jvp retention slot mutex poisoned")
-            .as_ref()
-            .filter(|(retained_session, _)| {
-                retained_session.is_same_session(session)
-                    && retained_session.device_mesh().ok() == session.device_mesh().ok()
-            })
-            .map(|(_, function)| function.clone());
-        if let Some(function) = cached_function {
-            return Ok(CompiledFunction { function, derived: Arc::new(DerivedFunctionSlots::new()) });
-        }
         let staged = self.function.staged();
         let input_signature = self.input_signature()?;
         let tangent_signature = input_signature.clone().try_map_parameters(|r#type| r#type.tangent())?;
-        let compiled = CompiledFunction::compile(
+        CompiledFunction::compile(
             move |_, _, (primals, tangents)| {
                 let output_structure = staged.output_structure().clone();
                 let primals = primals.into_parameters().map(ProjectedValue::into_value).collect::<Vec<_>>();
@@ -1375,10 +1356,7 @@ where
                 let (input_shardings, output_shardings) = self.repeated_boundary_shardings(2);
                 self.derived_options(input_shardings, output_shardings)
             },
-        )?;
-        *self.derived.jvp.lock().expect("derived-jvp retention slot mutex poisoned") =
-            Some((session.clone(), compiled.function.clone()));
-        Ok(compiled)
+        )
     }
 }
 
@@ -1585,7 +1563,7 @@ where
     Output::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
 {
     fn clone(&self) -> Self {
-        Self { function: self.function.clone(), derived: Arc::clone(&self.derived) }
+        Self { function: self.function.clone() }
     }
 }
 
@@ -1823,40 +1801,6 @@ type ProgramParameterValues<P, V> = <ProgramParameters<P> as Parameterized<Type>
 /// Tree of captured constants corresponding to one public array parameter tree.
 type ProgramConstants<P> = ProgramParameterValues<P, Constant>;
 
-/// Retention slots for the derived functions of one [`CompiledFunction`] (i.e., the reverse mode gradient and the
-/// forward mode JVP compiled around a call of its retained source program).
-type DerivedFunctions<Input, Output> = DerivedFunctionSlots<
-    CoreCompiledFunction<Session, ProgramParameters<Input>, ProgramParameters<Input>>,
-    CoreCompiledFunction<Session, ProgramParameters<(Input, Input)>, ProgramParameters<(Output, Output)>>,
->;
-
-/// Retention slots, each holding one entry, for functions derived from a [`CompiledFunction`].
-///
-/// Each slot holds the last successfully derived function and a clone of the [`Session`] that produced it. The clone
-/// keeps the shared session state alive for the identity check. A cache hit requires the same session state and
-/// equal default meshes, including when both handles have no mesh. [`Session::with_device_mesh`] can give handles
-/// of the same session different default meshes.
-///
-/// A slot is a retention slot and not a single-flight barrier. Its lock is released before the artifact is derived, so
-/// concurrent cold calls may each derive their own copy and the last insert wins. That is sound because the copies are
-/// interchangeable derivations of the same source program, and it is deliberate because waiting single-flight belongs
-/// exclusively to the shared [`CompilationCache`](ryft_core::compilation::CompilationCache), which still
-/// deduplicates the backend compilation those duplicate derivations request.
-struct DerivedFunctionSlots<Gradient, Jvp> {
-    /// Retained reverse mode gradient function, if any.
-    gradient: Mutex<Option<(Session, Gradient)>>,
-
-    /// Retained forward mode JVP function, if any.
-    jvp: Mutex<Option<(Session, Jvp)>>,
-}
-
-impl<Gradient, Jvp> DerivedFunctionSlots<Gradient, Jvp> {
-    /// Creates empty retention slots.
-    fn new() -> Self {
-        Self { gradient: Mutex::new(None), jvp: Mutex::new(None) }
-    }
-}
-
 /// Batched tracer of one array IR batching level directly inside an XLA compilation trace.
 type CompilationBatchingTracer = BatchingTracer<DomainTracingContext<Session, Value>, ArrayIrBatchingPolicy>;
 
@@ -1994,7 +1938,7 @@ mod tests {
     use ryft_pjrt::{BufferSpecification, BufferType};
 
     use crate::compilation::options::{CompilationOptions, FeedbackDirectedProfile};
-    use crate::compilation::profiling::ProfileGuidedOptions;
+    use crate::compilation::profiling::ProfileGuidedOptimizationOptions;
     use crate::compilation::tests::OutputAssignmentFixture;
     use crate::compilation::{CompilationError, ProgramBoundarySide};
     use crate::lowering::programs::{
@@ -3764,13 +3708,13 @@ mod tests {
 
         // The session must own the executable of the baseline.
         assert!(matches!(
-            compiled.profile_guided(&other_session, ProfileGuidedOptions::default()),
+            compiled.profile_guided(&other_session, ProfileGuidedOptimizationOptions::default()),
             Err(Error::Execution(ExecutionError::ClientMismatch)),
         ));
 
         // Only CUDA and ROCm profiles can guide recompilation.
         assert!(matches!(
-            compiled.profile_guided(&session, ProfileGuidedOptions::default()),
+            compiled.profile_guided(&session, ProfileGuidedOptimizationOptions::default()),
             Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
                 if reason == "profile-guided recompilation requires a CUDA or ROCm PJRT platform, but found `cpu`",
         ));
@@ -3781,7 +3725,7 @@ mod tests {
         let profiled: CompiledFunction<ArrayType, ArrayType> =
             compile(|input| input.sin().unwrap(), input_type, &session, options).unwrap();
         assert!(matches!(
-            profiled.profile_guided(&session, ProfileGuidedOptions::default()),
+            profiled.profile_guided(&session, ProfileGuidedOptimizationOptions::default()),
             Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
                 if reason == "profile-guided recompilation requires an unprofiled baseline",
         ));
@@ -3872,6 +3816,89 @@ mod tests {
     }
 
     #[test]
+    fn test_compiled_function_mesh() {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let input_type = replicated_scalar_type(&mesh, DataType::F32);
+        let compiled: CompiledFunction<ArrayType, ArrayType> =
+            compile(|input| input.sin().unwrap(), input_type, &session, CompilationOptions::new(mesh.clone())).unwrap();
+        assert_eq!(compiled.mesh(), &mesh);
+    }
+
+    #[test]
+    fn test_compiled_function_input_types() {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let input_type = replicated_scalar_type(&mesh, DataType::F32);
+        let unused_type = replicated_scalar_type(&mesh, DataType::I32);
+        let compiled: CompiledFunction<(ArrayType, ArrayType), ArrayType> = compile(
+            |(input, _)| input,
+            (input_type.clone(), unused_type.clone()),
+            &session,
+            CompilationOptions::new(mesh),
+        )
+        .unwrap();
+
+        // The types cover every public input, including the one that the executable never reads.
+        assert_eq!(compiled.input_types(), &[input_type, unused_type]);
+        assert_eq!(compiled.input_types(), compiled.executable().input_types());
+    }
+
+    #[test]
+    fn test_compiled_function_output_types() {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let input_type = replicated_scalar_type(&mesh, DataType::F32);
+        let compiled: CompiledFunction<ArrayType, (ArrayType, ArrayType)> = compile(
+            |input: ArrayCompilationTracer| (input.clone(), input.sin().unwrap()),
+            input_type,
+            &session,
+            CompilationOptions::new(mesh),
+        )
+        .unwrap();
+
+        assert_eq!(compiled.output_types().len(), 2);
+        assert_eq!(compiled.output_types(), compiled.executable().output_types());
+    }
+
+    #[test]
+    fn test_compiled_function_input_structure() {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let input_type = replicated_scalar_type(&mesh, DataType::F32);
+        let compiled: CompiledFunction<(ArrayType, ArrayType), ArrayType> = compile(
+            |(input, _)| input,
+            (input_type.clone(), input_type.clone()),
+            &session,
+            CompilationOptions::new(mesh),
+        )
+        .unwrap();
+
+        assert_eq!(compiled.input_structure(), &(input_type.clone(), input_type).parameter_structure());
+    }
+
+    #[test]
+    fn test_compiled_function_output_structure() {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let input_type = replicated_scalar_type(&mesh, DataType::F32);
+        let compiled: CompiledFunction<ArrayType, (ArrayType, ArrayType)> = compile(
+            |input: ArrayCompilationTracer| (input.clone(), input.sin().unwrap()),
+            input_type.clone(),
+            &session,
+            CompilationOptions::new(mesh),
+        )
+        .unwrap();
+
+        assert_eq!(compiled.output_structure(), &(input_type.clone(), input_type).parameter_structure());
+    }
+
+    #[test]
     fn test_compiled_function_source_program() {
         // After `compile` runs, the returned handle exposes the traced source program, which diagnostics (e.g.,
         // printing the IR) and transform composition through `CompiledFunction::call` build on.
@@ -3890,17 +3917,6 @@ mod tests {
                 let %1:f32[4][sharding={mesh<['x'=1:auto]>, [{}]}] = sin %0
                 in (%1)"},
         );
-    }
-
-    #[test]
-    fn test_compiled_function_mesh() {
-        let client = execution_client();
-        let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap();
-        let input_type = replicated_scalar_type(&mesh, DataType::F32);
-        let compiled: CompiledFunction<ArrayType, ArrayType> =
-            compile(|input| input.sin().unwrap(), input_type, &session, CompilationOptions::new(mesh.clone())).unwrap();
-        assert_eq!(compiled.mesh(), &mesh);
     }
 
     #[test]
@@ -9196,10 +9212,10 @@ mod tests {
     }
 
     #[test]
-    fn test_compiled_function_gradient_retains_derived_function_per_session() {
-        // For `f = |x| x * x`, repeated `f.gradient(&session)` calls with one session must reuse the retained derived
-        // function without deriving it again or querying the compilation cache, while different runtime inputs to
-        // the shared derived function must still produce their own correct gradients, which depend on those inputs.
+    fn test_compiled_function_gradient_shares_backend_compilation_across_calls() {
+        // For `f = |x| x * x`, repeated `f.gradient(&session)` calls with one session derive the gradient again but
+        // share one backend compilation, while different runtime inputs to one derived function must still produce
+        // their own correct gradients, which depend on those inputs.
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
         let engine = Session::builder().client(client).build().unwrap();
@@ -9213,12 +9229,12 @@ mod tests {
         let statistics = engine.compilation_cache().statistics();
         let second = compiled.gradient(&engine).unwrap();
 
-        // The warm call reuses the retained executable and never reaches the shared compilation cache.
+        // The second call finds the program of the first one in the shared compilation cache.
         assert!(std::ptr::eq(first.function.program(), second.function.program()));
-        assert_eq!(engine.compilation_cache().statistics(), statistics);
+        assert_eq!(engine.compilation_cache().statistics().compilations, statistics.compilations);
 
-        // The retained derived function keeps residuals as runtime values. Different primals through the shared
-        // executable produce different, correct gradients, which depend on those primals (i.e., `d(x*x)/dx = 2x`).
+        // The derived function keeps residuals as runtime values. Different primals through one executable produce
+        // different, correct gradients, which depend on those primals (i.e., `d(x*x)/dx = 2x`).
         for point in [3.0f32, -5.0f32] {
             let input = Array::from_host_buffer(
                 &engine,
@@ -9232,14 +9248,10 @@ mod tests {
             assert_eq!(read_first_shard::<f32>(client, &output), vec![2.0 * point]);
         }
 
-        // A different session identity misses, produces a fresh derivative, and replaces the retained slot.
+        // Another session has its own compilation cache, so it compiles its own program.
         let other_engine = Session::builder().client(client).build().unwrap();
         let third = compiled.gradient(&other_engine).unwrap();
         assert!(!std::ptr::eq(first.function.program(), third.function.program()));
-        let other_statistics = other_engine.compilation_cache().statistics();
-        let fourth = compiled.gradient(&other_engine).unwrap();
-        assert!(std::ptr::eq(third.function.program(), fourth.function.program()));
-        assert_eq!(other_engine.compilation_cache().statistics(), other_statistics);
     }
 
     #[test]
@@ -9541,8 +9553,8 @@ mod tests {
     }
 
     #[test]
-    fn test_compiled_function_jvp_retains_derived_function_per_session() {
-        // Mirrors `test_compiled_function_gradient_retains_derived_function_per_domain` for the forward mode
+    fn test_compiled_function_jvp_shares_backend_compilation_across_calls() {
+        // Mirrors `test_compiled_function_gradient_shares_backend_compilation_across_calls` for the forward mode
         // `CompiledFunction::jvp` path.
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
@@ -9558,9 +9570,9 @@ mod tests {
         let second = compiled.jvp(&engine).unwrap();
 
         assert!(std::ptr::eq(first.function.program(), second.function.program()));
-        assert_eq!(engine.compilation_cache().statistics(), statistics);
+        assert_eq!(engine.compilation_cache().statistics().compilations, statistics.compilations);
 
-        // The retained JVP computes `(x * x, 2 * x * t)` for runtime `(x, t)` supplied per call.
+        // The JVP computes `(x * x, 2 * x * t)` for runtime `(x, t)` supplied per call.
         let primal = Array::from_host_buffer(
             &engine,
             input_type.clone(),
