@@ -105,13 +105,13 @@ pub mod builders;
 pub mod effects;
 pub mod identities;
 pub mod instructions;
+pub mod keys;
 pub mod operations;
 #[allow(clippy::module_inception)]
 pub mod programs;
 pub mod provenance;
 pub mod references;
 pub mod regions;
-pub mod semantic_keys;
 pub mod serialization;
 pub mod statistics;
 pub mod transforms;
@@ -129,6 +129,7 @@ pub use identities::{
     TypeIdentitySignature,
 };
 pub use instructions::{Instruction, InstructionId};
+pub use keys::{ProgramKey, SemanticKeyEncoder, SemanticKeyOperation};
 pub use operations::{
     ErasedOperation, MemberOperation, Operation, OperationBoundaryPruning, OperationFoldOutput,
     OperationFoldReplacement, OperationFormatter, OperationPayloadProjection, OperationProjection, OperationProvider,
@@ -163,7 +164,6 @@ pub use regions::{
     RegionDataFlowSource, RegionDataFlowSources, RegionDriver, RegionId, RegionInterface, RegionKey, RegionLiveness,
     RegionRef, RegionReplayMappings, RegionRole, RegionSlot, ReplayRegionDriver,
 };
-pub use semantic_keys::{ProgramKey, SemanticKeyEncoder, SemanticKeyOperation};
 pub use serialization::{
     MAXIMUM_SERIALIZED_LAYOUT_TILES, MAXIMUM_SERIALIZED_LITERAL_BYTES, MAXIMUM_SERIALIZED_PROVENANCE_DEPTH,
     MAXIMUM_SERIALIZED_RECORDS, MAXIMUM_SERIALIZED_REGION_DEPTH, MAXIMUM_SERIALIZED_STRING_BYTES, ProgramDocument,
@@ -183,7 +183,7 @@ pub(crate) use programs::{AttachedRegionLiveness, RegionPruningAnalysis};
 pub(crate) use serialization::{f32_bits, f32_vec_bits, f64_bits, f64_vec_bits, literal_bytes};
 
 /// Represents errors related to [`Program`]s in `ryft-core`.
-#[derive(Clone, Debug, Error, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
 pub enum ProgramError {
     #[error("values used in the same operation must share the same program builder")]
     MismatchedProgramBuilders,

@@ -877,7 +877,10 @@ impl<Extension: KernelExtension> SerializableOperation<ArrayIrValue<Array>> for 
             Self::MaskedSwap(_) => SerializedKernelOperation::MaskedSwap,
             Self::MaskedAtomicAddUpdate(_) => SerializedKernelOperation::MaskedAtomicAddUpdate,
             Self::WindowMask(operation) => {
-                operation.validate_encoded(encoder)?;
+                encoder.validate_records(operation.transforms().len())?;
+                for transform in operation.transforms() {
+                    Self::validate_encoded_transform(transform, encoder)?;
+                }
                 SerializedKernelOperation::WindowMask(operation.clone())
             }
             Self::Extension(operation) => {
@@ -907,7 +910,10 @@ impl<Extension: KernelExtension> SerializableOperation<ArrayIrValue<Array>> for 
                 Self::MaskedAtomicAddUpdate(MaskedAtomicAddUpdateOperation::new())
             }
             SerializedKernelOperation::WindowMask(operation) => {
-                operation.validate_decoded(decoder)?;
+                decoder.validate_records(operation.transforms().len())?;
+                for transform in operation.transforms() {
+                    Self::validate_decoded_transform(transform, decoder)?;
+                }
                 Self::WindowMask(operation)
             }
         })

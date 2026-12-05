@@ -86,6 +86,7 @@ use std::borrow::Cow;
 use std::fmt::{Debug, Display};
 use std::rc::Rc;
 
+use serde::Serialize;
 use thiserror::Error;
 
 use ryft_macros::Parameter;
@@ -123,7 +124,7 @@ use crate::operations::Composite;
 /// [`BatchingError::Program`]. Round trips therefore never nest one error type inside the other, and `?` re-types
 /// errors correctly at both boundaries. Outside of these conversions, a [`BatchingError`] carried by a [`ProgramError`]
 /// can be recovered using [`ProgramError::downcast_custom`].
-#[derive(Error, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
 pub enum BatchingError {
     #[error("encountered an empty batch")]
     EmptyBatch,
@@ -203,7 +204,7 @@ impl From<BatchingError> for ProgramError {
 /// This is the batch axis carried by an [`ArrayBatch`](crate::ArrayBatch) and, during the batching transform, by the
 /// [`Tracer`] metadata. Carrying it on the value itself lets the per-operation batching rules route the mapped batch
 /// axis straight from the value in hand.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Parameter)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Parameter, Serialize)]
 pub struct BatchAxis(Option<Axis>);
 
 impl BatchAxis {
@@ -385,7 +386,7 @@ impl From<usize> for BatchAxisSpecification {
 }
 
 /// Extent of the batch axis introduced at a [`BatchingLevel`].
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 pub enum BatchingLevelExtent<T> {
     /// Host extent that was fixed when the level was created (e.g., by a homogeneous array policy).
     Static(usize),

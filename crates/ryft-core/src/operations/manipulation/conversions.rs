@@ -110,8 +110,9 @@ use crate::partial::{
 };
 use crate::programs::{
     EffectClass, EffectClasses, Effects, MaybeZero, Operation, OperationFoldOutput, OperationFormatter,
-    OperationProvider, ProgramError, RegionInterface, Type, TypeError, TypeIdentityPosition, TypeIdentityRenaming,
-    TypeRefinements, Typed, Value, ValueDomainDispatch,
+    OperationProvider, ProgramError, RegionInterface, SerializableValue, SerializationDecoder, SerializationEncoder,
+    SerializationError, Type, TypeError, TypeIdentityPosition, TypeIdentityRenaming, TypeRefinements, Typed, Value,
+    ValueDomainDispatch, deserialize_bounded_records,
 };
 use crate::tracing::{Tracer, TracingContext};
 
@@ -1448,6 +1449,46 @@ impl<T: Type> CastOperation<T> {
     }
 }
 
+impl<T: Type> CastOperation<T> {
+    /// Encodes this [`CastOperation`] into its [`SerializedCastOperation`] wire representation using `encoder`.
+    /// The [`SerializableValue`] `V` selects the wire representation of the types of the universe `T`.
+    pub(crate) fn encode<V: SerializableValue<Type = T>>(
+        &self,
+        encoder: &mut SerializationEncoder,
+    ) -> Result<SerializedCastOperation<V::TypeWire>, SerializationError> {
+        encoder.validate_records(self.input_types.len())?;
+        Ok(SerializedCastOperation {
+            output_type: V::encode_type(&self.output_type, encoder)?,
+            input_types: self
+                .input_types
+                .iter()
+                .map(|r#type| V::encode_type(r#type, encoder))
+                .collect::<Result<_, _>>()?,
+            checked: self.checked,
+        })
+    }
+
+    /// Reconstructs and validates a [`CastOperation`] from its `wire` representation using `decoder`.
+    /// The [`SerializableValue`] `V` selects the wire representation of the types of the universe `T`.
+    pub(crate) fn decode<V: SerializableValue<Type = T>>(
+        wire: SerializedCastOperation<V::TypeWire>,
+        decoder: &SerializationDecoder,
+    ) -> Result<Self, SerializationError> {
+        decoder.validate_records(wire.input_types.len())?;
+        let output_type = V::decode_type(wire.output_type, decoder)?;
+        let input_types = wire
+            .input_types
+            .into_iter()
+            .map(|r#type| V::decode_type(r#type, decoder))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(if wire.checked {
+            Self::checked(output_type, input_types)?
+        } else {
+            Self::unchecked(output_type, input_types)?
+        })
+    }
+}
+
 impl<T: CastType> Display for CastOperation<T> {
     #[inline]
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1723,6 +1764,24 @@ where
 
         accumulators[0].accumulate(context, contribution)
     }
+}
+
+/// Wire representation of a [`CastOperation`]. [`CastOperation`] uses [`SerializedCastOperation`] rather than deriving
+/// [`Serialize`] and [`Deserialize`] directly because its [`ArrayType`] and [`ArrayIrType`] fields resolve nominal
+/// [`DimensionVariable`]s through the shared [`SerializationEncoder`] and [`SerializationDecoder`] identity table,
+/// and decoding re-runs [`CastOperation::checked`] and [`CastOperation::unchecked`] validation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SerializedCastOperation<W> {
+    /// Declared output type.
+    output_type: W,
+
+    /// Declared input types.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    input_types: Vec<W>,
+
+    /// Whether execution checks the cast at runtime.
+    checked: bool,
 }
 
 /// Infers the output of a [`CastOperation`] for this type family, validating the complete relationship between its
@@ -2435,9 +2494,9 @@ mod tests {
     use crate::arrays::{
         Array, ArrayBatch, ArrayElement, ArrayIrBatch, ArrayIrOperation, ArrayIrValue, ArrayOperation, ArrayReference,
         ArrayType, DataType, Dimension, DimensionBounds, DimensionError, DimensionType, DimensionValue,
-        DimensionVariable, Layout, LogicalMesh, MAX_DIMENSION_EXTENT, Memory, MeshAxis, MeshAxisType, Shape, Sharding,
-        ShardingDimension, ShardingError, StridedLayout, Tile, TileDimension, TiledLayout, UnreducedKind, bf16,
-        f8e4m3fn, f8e5m2, f8e8m0fnu, i4, u2, u4,
+        DimensionVariable, Layout, LogicalMesh, MAX_DIMENSION_EXTENT, Memory, MeshAxis, MeshAxisType,
+        SerializedArrayIrType, SerializedArrayType, Shape, Sharding, ShardingDimension, ShardingError, StridedLayout,
+        Tile, TileDimension, TiledLayout, UnreducedKind, bf16, f8e4m3fn, f8e5m2, f8e8m0fnu, i4, u2, u4,
     };
     use crate::batching::{BatchAxis, BatchedProgram, BatchingTracer, ProgramBatchingOutputAxesPolicy};
     use crate::captures::CaptureReference;
@@ -2455,7 +2514,10 @@ mod tests {
     use crate::operations::dimensions::dimension_from_scalar::DimensionFromScalarOperation;
     use crate::parameters::Placeholder;
     use crate::partial::PartialValue;
-    use crate::programs::{EffectClasses, Effects, EmptyRegionDriver, ProgramBuilder, ReferenceType, Typed};
+    use crate::programs::{
+        EffectClasses, Effects, EmptyRegionDriver, MAXIMUM_SERIALIZED_RECORDS, ProgramBuilder, ReferenceType,
+        SerializedDimensionVariable, Typed,
+    };
     use crate::tests::ProjectedMemberType;
 
     use super::*;
@@ -2489,6 +2551,28 @@ mod tests {
         assert_eq!(operation.data_type(), DataType::U32);
         assert!(operation.bitcast());
         assert_eq!(operation.to_string(), "convert_element_type [data_type=u32, bitcast=true]");
+    }
+
+    #[test]
+    fn test_convert_element_type_operation_serialization() {
+        for bitcast in [false, true] {
+            let operation = ConvertElementTypeOperation::<ArrayType>::new(DataType::BF16, bitcast);
+            let encoded = serde_json::to_value(operation).unwrap();
+            assert_eq!(
+                encoded,
+                serde_json::json!({
+                    "data_type": "BF16",
+                    "bitcast": bitcast,
+                }),
+            );
+            assert_eq!(serde_json::from_value::<ConvertElementTypeOperation<ArrayType>>(encoded).unwrap(), operation);
+        }
+        assert!(
+            serde_json::from_str::<ConvertElementTypeOperation<ArrayType>>(
+                r#"{"data_type":"F32","bitcast":false,"extra":1}"#,
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -3618,6 +3702,26 @@ mod tests {
     }
 
     #[test]
+    fn test_reduce_precision_operation_serialization() {
+        let operation = ReducePrecisionOperation::<ArrayType>::new(8, 7);
+        let encoded = serde_json::to_value(operation).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "exponent_bits": 8,
+                "mantissa_bits": 7,
+            }),
+        );
+        assert_eq!(serde_json::from_value::<ReducePrecisionOperation<ArrayType>>(encoded).unwrap(), operation);
+        assert!(
+            serde_json::from_str::<ReducePrecisionOperation<ArrayType>>(
+                r#"{"exponent_bits":8,"mantissa_bits":7,"extra":1}"#,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn test_reduce_precision_type_inference() {
         // Precision reduction keeps the complete input type and accepts only real floating-point element types.
         let array_operation = ReducePrecisionOperation::<ArrayType>::new(5, 10);
@@ -4245,6 +4349,197 @@ mod tests {
                 .unwrap()
                 .infer_interpreted_output_type(&[ArrayType::new_static(DataType::F32, [3])], &[]),
             Err(ProgramError::Type(TypeError::invalid("dimension 3 does not refine declared dimension 2"))),
+        );
+    }
+
+    #[test]
+    fn test_cast_operation_encode() {
+        // Homogeneous `CastOperation<ArrayType>` preserves nominal `DimensionVariable` sharing across `output_type`
+        // and `input_types`, which both reference the same identity table entry.
+        let rows = DimensionVariable::new("rows", DimensionBounds::positive(Some(8)).unwrap());
+        let dynamic_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(rows.clone())]));
+        let static_type = ArrayType::new_static(DataType::F32, [4]);
+        for checked in [true, false] {
+            let operation = if checked {
+                CastOperation::checked(dynamic_type.clone(), vec![static_type.clone(), dynamic_type.clone()]).unwrap()
+            } else {
+                CastOperation::unchecked(dynamic_type.clone(), vec![static_type.clone(), dynamic_type.clone()]).unwrap()
+            };
+            let mut encoder = SerializationEncoder::new();
+            let wire = operation.encode::<Array>(&mut encoder).unwrap();
+            assert_eq!(
+                serde_json::to_value(&wire).unwrap(),
+                serde_json::json!({
+                    "output_type": {
+                        "data_type": "F32",
+                        "shape": [{ "Dynamic": 0 }],
+                        "layout": null,
+                        "memory": "Device",
+                        "sharding": null,
+                    },
+                    "input_types": [
+                        {
+                            "data_type": "F32",
+                            "shape": [{ "Static": 4 }],
+                            "layout": null,
+                            "memory": "Device",
+                            "sharding": null,
+                        },
+                        {
+                            "data_type": "F32",
+                            "shape": [{ "Dynamic": 0 }],
+                            "layout": null,
+                            "memory": "Device",
+                            "sharding": null,
+                        },
+                    ],
+                    "checked": checked,
+                }),
+            );
+            assert_eq!(encoder.into_variables(), vec![SerializedDimensionVariable::new("rows", 1, Some(8))]);
+        }
+
+        // Mixed `CastOperation<ArrayIrType>` encodes dimension witnesses against the same identity table as arrays.
+        let mixed_cast = CastOperation::checked(
+            ArrayIrType::Array(dynamic_type),
+            vec![ArrayIrType::Array(static_type), ArrayIrType::Dimension(DimensionType::from(rows))],
+        )
+        .unwrap();
+        let mut mixed_encoder = SerializationEncoder::new();
+        let mixed_wire = mixed_cast.encode::<ArrayIrValue<Array>>(&mut mixed_encoder).unwrap();
+        assert_eq!(
+            serde_json::to_value(&mixed_wire).unwrap(),
+            serde_json::json!({
+                "output_type": {
+                    "Array": {
+                        "data_type": "F32",
+                        "shape": [{ "Dynamic": 0 }],
+                        "layout": null,
+                        "memory": "Device",
+                        "sharding": null,
+                    },
+                },
+                "input_types": [
+                    {
+                        "Array": {
+                            "data_type": "F32",
+                            "shape": [{ "Static": 4 }],
+                            "layout": null,
+                            "memory": "Device",
+                            "sharding": null,
+                        },
+                    },
+                    { "Dimension": { "Dynamic": 0 } },
+                ],
+                "checked": true,
+            }),
+        );
+        assert_eq!(mixed_encoder.into_variables(), vec![SerializedDimensionVariable::new("rows", 1, Some(8))]);
+
+        // Record budgets account for `input_types.len()` plus nested shape records.
+        let scalar = ArrayType::scalar(DataType::F32);
+        let scalar_cast = CastOperation::checked(scalar.clone(), vec![scalar]).unwrap();
+        let mut budget_encoder = SerializationEncoder::new();
+        budget_encoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 1).unwrap();
+        scalar_cast.encode::<Array>(&mut budget_encoder).unwrap();
+        assert_eq!(
+            budget_encoder.validate_records(1),
+            Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+    }
+
+    #[test]
+    fn test_cast_operation_decode() {
+        // Every reference to one identity table index decodes to the same `DimensionVariable`.
+        let rows = DimensionVariable::new("rows", DimensionBounds::positive(Some(8)).unwrap());
+        let dynamic_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(rows.clone())]));
+        let static_type = ArrayType::new_static(DataType::F32, [4]);
+        let static_json = serde_json::json!({
+            "data_type": "F32",
+            "shape": [{ "Static": 4 }],
+            "layout": null,
+            "memory": "Device",
+            "sharding": null,
+        });
+        let dynamic_json = serde_json::json!({
+            "data_type": "F32",
+            "shape": [{ "Dynamic": 0 }],
+            "layout": null,
+            "memory": "Device",
+            "sharding": null,
+        });
+        for checked in [true, false] {
+            let wire = serde_json::from_value::<SerializedCastOperation<SerializedArrayType>>(serde_json::json!({
+                "output_type": dynamic_json.clone(),
+                "input_types": [static_json.clone(), dynamic_json.clone()],
+                "checked": checked,
+            }))
+            .unwrap();
+            let expected = if checked {
+                CastOperation::checked(dynamic_type.clone(), vec![static_type.clone(), dynamic_type.clone()]).unwrap()
+            } else {
+                CastOperation::unchecked(dynamic_type.clone(), vec![static_type.clone(), dynamic_type.clone()]).unwrap()
+            };
+            assert_eq!(
+                CastOperation::decode::<Array>(wire, &SerializationDecoder::new(vec![rows.clone()])),
+                Ok(expected),
+            );
+        }
+
+        // Mixed `CastOperation<ArrayIrType>` decodes dimension witnesses through the same identity table.
+        let mixed_wire = serde_json::from_value::<SerializedCastOperation<SerializedArrayIrType>>(serde_json::json!({
+            "output_type": { "Array": dynamic_json },
+            "input_types": [{ "Array": static_json }, { "Dimension": { "Dynamic": 0 } }],
+            "checked": true,
+        }))
+        .unwrap();
+        assert_eq!(
+            CastOperation::decode::<ArrayIrValue<Array>>(mixed_wire, &SerializationDecoder::new(vec![rows.clone()])),
+            Ok(CastOperation::checked(
+                ArrayIrType::Array(dynamic_type),
+                vec![ArrayIrType::Array(static_type), ArrayIrType::Dimension(DimensionType::from(rows))],
+            )
+            .unwrap()),
+        );
+
+        // Empty `input_types` are rejected by the constructor that decode reuses, and unknown fields by serde.
+        assert_eq!(
+            CastOperation::decode::<Array>(
+                SerializedCastOperation {
+                    output_type: ArrayType::scalar(DataType::F32).encode(&mut SerializationEncoder::new()).unwrap(),
+                    input_types: Vec::new(),
+                    checked: true,
+                },
+                &SerializationDecoder::new(Vec::new()),
+            ),
+            Err(SerializationError::Type(TypeError::invalid(format!(
+                "`{CAST_OPERATION_NAME}` requires a declared first input type",
+            )))),
+        );
+        assert!(
+            serde_json::from_str::<SerializedCastOperation<SerializedArrayType>>(concat!(
+                r#"{"output_type":{"data_type":"F32","shape":[],"layout":null,"memory":"Device","sharding":null},"#,
+                r#""input_types":[],"checked":true,"extra":1}"#,
+            ))
+            .is_err()
+        );
+
+        // Record budgets account for `input_types.len()` plus nested shape records.
+        let scalar = ArrayType::scalar(DataType::F32);
+        let scalar_wire = SerializedCastOperation {
+            output_type: scalar.encode(&mut SerializationEncoder::new()).unwrap(),
+            input_types: vec![scalar.encode(&mut SerializationEncoder::new()).unwrap()],
+            checked: true,
+        };
+        let budget_decoder = SerializationDecoder::new(Vec::new());
+        budget_decoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 1).unwrap();
+        assert_eq!(
+            CastOperation::decode::<Array>(scalar_wire, &budget_decoder),
+            Ok(CastOperation::checked(scalar.clone(), vec![scalar]).unwrap()),
+        );
+        assert_eq!(
+            budget_decoder.validate_records(1),
+            Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
     }
 

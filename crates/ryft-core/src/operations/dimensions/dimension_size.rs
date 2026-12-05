@@ -18,7 +18,7 @@ use crate::operations::{Capability, ConstantOperation, DimensionConstant};
 use crate::parameters::Parameter;
 use crate::partial::PartiallyEvaluatableOperation;
 use crate::programs::{
-    Operation, OperationFormatter, ProgramError, ProjectedValue, RegionInterface, Type, TypeError,
+    Operation, OperationFormatter, ProgramError, ProjectedValue, RegionInterface, SerializationError, Type, TypeError,
     TypeIdentityRenaming, Typed, Value, ValueDomainDispatch, ValueProjection,
 };
 use crate::tracing::Tracer;
@@ -84,6 +84,30 @@ impl DimensionSizeOperation {
     #[inline]
     pub fn output_type(&self) -> &DimensionType {
         &self.output_type
+    }
+
+    /// Returns the axis that is the whole wire representation of this [`DimensionSizeOperation`] when canonical
+    /// reconstruction from `input_types` preserves the operation, and returns [`None`] otherwise. The wire omits the
+    /// cached input dimension and output type, which [`Self::decode`] rebuilds from the instruction's array input.
+    pub(crate) fn try_encode(&self, input_types: &[ArrayIrType]) -> Option<usize> {
+        match input_types.first() {
+            Some(ArrayIrType::Array(r#type))
+                if Self::new(r#type, self.axis).is_ok_and(|reconstructed| reconstructed == *self) =>
+            {
+                Some(self.axis)
+            }
+            _ => None,
+        }
+    }
+
+    /// Reconstructs and validates a [`DimensionSizeOperation`] from its serialized `axis` using `input_types`.
+    pub(crate) fn decode(axis: usize, input_types: &[ArrayIrType]) -> Result<Self, SerializationError> {
+        let Some(ArrayIrType::Array(r#type)) = input_types.first() else {
+            return Err(SerializationError::invalid(format!(
+                "`{DIMENSION_SIZE_OPERATION_NAME}` record requires an array input",
+            )));
+        };
+        Ok(Self::new(r#type, axis)?)
     }
 
     /// Validates the provided input [`ArrayIrType`] against this operation's selected declared axis.
@@ -580,6 +604,49 @@ mod tests {
             indoc! {"
                 lambda %0:f32[rows, 3] .
                 in (%0)"},
+        );
+    }
+
+    #[test]
+    fn test_dimension_size_operation_try_encode() {
+        let variable = DimensionVariable::new("extent", DimensionBounds::new(2, Some(8)).unwrap());
+        let input_type =
+            ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(3), Dimension::Dynamic(variable)]));
+        let operation = DimensionSizeOperation::new(&input_type, 1).unwrap();
+
+        // Preserved operations encode only `axis`.
+        assert_eq!(operation.try_encode(&[ArrayIrType::from(input_type)]), Some(1));
+
+        // Missing, non-array, or refined array inputs that do not reconstruct the cached metadata return `None`.
+        assert_eq!(operation.try_encode(&[]), None);
+        assert_eq!(operation.try_encode(&[ArrayIrType::Dimension(DimensionType::from(Dimension::Static(4)))]), None);
+        let refined_input = ArrayIrType::from(ArrayType::new_static(DataType::F32, [3, 5]));
+        assert_eq!(operation.try_encode(&[refined_input]), None);
+    }
+
+    #[test]
+    fn test_dimension_size_operation_decode() {
+        let variable = DimensionVariable::new("extent", DimensionBounds::new(2, Some(8)).unwrap());
+        let input_type =
+            ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(3), Dimension::Dynamic(variable)]));
+        let operation = DimensionSizeOperation::new(&input_type, 1).unwrap();
+        let input_types = [ArrayIrType::from(input_type)];
+
+        // Decoding reconstructs the cached dimension metadata from `input_types`.
+        assert_eq!(DimensionSizeOperation::decode(1, &input_types), Ok(operation));
+
+        // Decoding rejects missing or non-array inputs and out-of-bounds axes.
+        assert_eq!(
+            DimensionSizeOperation::decode(1, &[]),
+            Err(SerializationError::invalid("`dimension_size` record requires an array input")),
+        );
+        assert_eq!(
+            DimensionSizeOperation::decode(1, &[ArrayIrType::Dimension(DimensionType::from(Dimension::Static(4)))]),
+            Err(SerializationError::invalid("`dimension_size` record requires an array input")),
+        );
+        assert_eq!(
+            DimensionSizeOperation::decode(2, &input_types),
+            Err(SerializationError::Type(TypeError::invalid("`dimension_size` axis 2 is out of bounds for rank 2"))),
         );
     }
 

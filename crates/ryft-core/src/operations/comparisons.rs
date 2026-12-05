@@ -822,11 +822,50 @@ mod tests {
     }
 
     #[test]
+    fn test_comparison_direction_serialization() {
+        for (direction, tag) in [
+            (ComparisonDirection::Equal, "Equal"),
+            (ComparisonDirection::NotEqual, "NotEqual"),
+            (ComparisonDirection::LessThan, "LessThan"),
+            (ComparisonDirection::LessThanOrEqual, "LessThanOrEqual"),
+            (ComparisonDirection::GreaterThan, "GreaterThan"),
+            (ComparisonDirection::GreaterThanOrEqual, "GreaterThanOrEqual"),
+        ] {
+            let encoded = serde_json::to_value(direction).unwrap();
+            assert_eq!(encoded, serde_json::json!(tag));
+            assert_eq!(serde_json::from_value::<ComparisonDirection>(encoded).unwrap(), direction);
+        }
+        assert!(serde_json::from_str::<ComparisonDirection>(r#""Unknown""#).is_err());
+    }
+
+    #[test]
     fn test_compare() {
         let operation = CompareOperation::<ArrayType>::new(ComparisonDirection::LessThan);
         assert_eq!(operation.name(), COMPARE_OPERATION_NAME);
         assert_eq!(operation.direction(), ComparisonDirection::LessThan);
         assert_eq!(operation.to_string(), indoc! {"compare [direction=LessThan]"});
+    }
+
+    #[test]
+    fn test_compare_operation_serialization() {
+        for direction in [
+            ComparisonDirection::Equal,
+            ComparisonDirection::NotEqual,
+            ComparisonDirection::LessThan,
+            ComparisonDirection::LessThanOrEqual,
+            ComparisonDirection::GreaterThan,
+            ComparisonDirection::GreaterThanOrEqual,
+        ] {
+            let array_operation = CompareOperation::<ArrayType>::new(direction);
+            let encoded_array = serde_json::to_value(array_operation).unwrap();
+            assert_eq!(encoded_array, serde_json::to_value(direction).unwrap());
+            assert_eq!(serde_json::from_value::<CompareOperation<ArrayType>>(encoded_array).unwrap(), array_operation);
+
+            let ir_operation = CompareOperation::<ArrayIrType>::new(direction);
+            let encoded_ir = serde_json::to_value(ir_operation).unwrap();
+            assert_eq!(encoded_ir, serde_json::to_value(direction).unwrap());
+            assert_eq!(serde_json::from_value::<CompareOperation<ArrayIrType>>(encoded_ir).unwrap(), ir_operation);
+        }
     }
 
     #[test]

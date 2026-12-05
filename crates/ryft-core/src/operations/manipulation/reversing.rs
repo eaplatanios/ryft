@@ -309,6 +309,18 @@ mod tests {
     }
 
     #[test]
+    fn test_reverse_operation_serialization() {
+        for (operation, expected_json) in [
+            (ReverseOperation::default(), serde_json::json!([])),
+            (ReverseOperation::new([-1, 0]), serde_json::json!([-1, 0])),
+        ] {
+            let encoded = serde_json::to_value(&operation).unwrap();
+            assert_eq!(encoded, expected_json);
+            assert_eq!(serde_json::from_value::<ReverseOperation>(encoded).unwrap(), operation);
+        }
+    }
+
+    #[test]
     fn test_reverse_type_inference() {
         let dimension = Dimension::Dynamic(DimensionVariable::new("length", DimensionBounds::unbounded()));
         let input = ArrayType::new(DataType::F32, Shape::new(vec![dimension]));

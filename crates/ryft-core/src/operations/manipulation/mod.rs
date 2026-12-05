@@ -88,22 +88,26 @@ pub mod transposition;
 
 pub use broadcasting::{
     BROADCAST_LIKE_OPERATION_NAME, BROADCAST_OPERATION_NAME, Broadcast, BroadcastLike, BroadcastLikeOperation,
-    BroadcastOperation, DynamicBroadcast, DynamicBroadcastOperation,
+    BroadcastOperation, DynamicBroadcast, DynamicBroadcastOperation, SerializedBroadcastOperation,
 };
 pub use concatenation::{CONCATENATE_OPERATION_NAME, Concatenate, ConcatenateOperation, DynamicConcatenate};
 pub use conversions::{
     CAST_OPERATION_NAME, CONVERT_ELEMENT_TYPE_OPERATION_NAME, Cast, CastOperation, CastType, ConvertElementType,
     ConvertElementTypeOperation, ElementType, REDUCE_PRECISION_OPERATION_NAME, ReducePrecision,
-    ReducePrecisionOperation,
+    ReducePrecisionOperation, SerializedCastOperation,
 };
 pub use diagonal::Diagonal;
 pub use gathering::{
     DynamicGather, GATHER_OPERATION_NAME, Gather, GatherDimensionNumbers, GatherMode, GatherOperation, GatherOptions,
+    SerializedGatherMode, SerializedGatherOperation,
 };
 pub use indexing::{BasicIndex, IndexInteger, IndexMask, IndexSelector, IndexSlice, Indexed, Indexing};
 pub use memory::{TRANSFER_TO_MEMORY_OPERATION_NAME, TransferToMemory, TransferToMemoryOperation};
 pub use padding::{DynamicPad, PAD_OPERATION_NAME, Pad, PadOperation};
-pub use reshaping::{DynamicReshape, DynamicReshapeOperation, RESHAPE_OPERATION_NAME, Reshape, ReshapeOperation};
+pub use reshaping::{
+    DynamicReshape, DynamicReshapeOperation, RESHAPE_OPERATION_NAME, Reshape, ReshapeOperation,
+    SerializedReshapeOperation,
+};
 pub use reversing::{REVERSE_OPERATION_NAME, Reverse, ReverseOperation};
 pub use scattering::{
     DynamicScatter, SCATTER_OPERATION_NAME, Scatter, ScatterDimensionNumbers, ScatterMode, ScatterOperation,
@@ -112,7 +116,8 @@ pub use scattering::{
 pub use slicing::{
     DYNAMIC_SLICE_OPERATION_NAME, DYNAMIC_UPDATE_SLICE_OPERATION_NAME, DynamicSlice, DynamicSliceBounds,
     DynamicSliceOperation, DynamicSliceWithDimensions, DynamicUpdateSlice, DynamicUpdateSliceOperation,
-    SLICE_OPERATION_NAME, Slice, SliceOperation, UPDATE_SLICE_OPERATION_NAME, UpdateSlice, UpdateSliceOperation,
+    SLICE_OPERATION_NAME, SerializedSliceOperation, Slice, SliceOperation, UPDATE_SLICE_OPERATION_NAME, UpdateSlice,
+    UpdateSliceOperation,
 };
 pub use transposition::{Permutation, TRANSPOSE_OPERATION_NAME, Transpose, TransposeOperation};
 

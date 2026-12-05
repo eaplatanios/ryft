@@ -250,7 +250,7 @@ impl_axis_conversions!(usize);
 /// per-value mapping is partial (a replicated input has no such dimension even though a collective over it is still
 /// meaningful) and is supplied at consumption time by the owning transform's rule dispatch (e.g., an
 /// [`ArrayBatch`](crate::ArrayBatch)'s [`batch_axis`](crate::ArrayBatch::batch_axis)).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 pub enum NamedAxis {
     /// Axis bound by an enclosing batching (i.e., vectorization) level.
     Batched {

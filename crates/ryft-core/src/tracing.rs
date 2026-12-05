@@ -72,6 +72,8 @@ use std::cell::RefCell;
 use std::fmt::{Debug, Display};
 use std::rc::Rc;
 
+use serde::Serialize;
+
 use ryft_macros::Parameter;
 
 use crate::arrays::LogicalMesh;
@@ -282,7 +284,7 @@ where
 /// into the context that calls it (e.g., a staged callee or the body of a `rematerialize` call) is traced in the scope
 /// of that context, so that it resolves all of them as it would if it were inlined there. The default scope has no
 /// named axes, no default mesh, no manual axes, and [`CapturePlacement::Preserve`].
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize)]
 pub struct TracingScope {
     /// Named axes in scope, in the order that [`NamedAxes::named_axes`] reports them.
     named_axes: Vec<(String, NamedAxis)>,

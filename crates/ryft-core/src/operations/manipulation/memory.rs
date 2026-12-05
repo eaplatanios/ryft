@@ -365,6 +365,21 @@ mod tests {
     }
 
     #[test]
+    fn test_transfer_to_memory_operation_serialization() {
+        for (destination, expected_json) in [
+            (Memory::Device, serde_json::json!("Device")),
+            (Memory::Host { pinned: false }, serde_json::json!({ "Host": { "pinned": false } })),
+            (PINNED_HOST, serde_json::json!({ "Host": { "pinned": true } })),
+        ] {
+            let operation = TransferToMemoryOperation::new(destination);
+            let encoded = serde_json::to_value(operation).unwrap();
+            assert_eq!(encoded, expected_json);
+            assert_eq!(serde_json::from_value::<TransferToMemoryOperation>(encoded).unwrap(), operation);
+        }
+        assert!(serde_json::from_str::<TransferToMemoryOperation>(r#""Unknown""#).is_err());
+    }
+
+    #[test]
     fn test_transfer_to_memory_type_inference() {
         let operation = TransferToMemoryOperation::new(PINNED_HOST);
         let inferred = operation.infer_output_types(&[ArrayType::new_static(DataType::F64, [2])], &[]).unwrap();

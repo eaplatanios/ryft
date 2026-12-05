@@ -79,13 +79,14 @@ use std::marker::PhantomData;
 use std::num::NonZeroUsize;
 
 use half::{bf16, f16};
+use serde::Serialize;
 
 use ryft_macros::capability;
 
 use crate::arrays::{
     Array, ArrayBatch, ArrayBatchingPolicy, ArrayExtentBatchingPolicy, ArrayIrBatch, ArrayIrBatchingPolicy,
     ArrayIrType, ArrayIrValue, ArrayType, DataType, Dimension, DimensionSource, DimensionType, DimensionValue,
-    DynamicArrayExtentBatchingPolicy, StaticArrayExtentBatchingPolicy,
+    DimensionVariable, DynamicArrayExtentBatchingPolicy, SerializedArrayIrType, StaticArrayExtentBatchingPolicy,
 };
 use crate::axes::Axis;
 use crate::batching::{BatchableOperation, BatchingContext, BatchingDriver, BatchingError, BatchingPolicy};
@@ -127,7 +128,8 @@ use crate::programs::{
     Concretizable, EffectClass, EffectClasses, Effects, MaybeZero, Operation, OperationFormatter,
     OperationPayloadProjection, OperationProvider, ProgramError, ReferenceAccessMode, ReferenceDischargeContext,
     ReferenceDischargeDriver, ReferenceDischargePolicy, ReferenceDischargeValue, ReferenceDischargeableOperation,
-    ReferenceEffect, ReferenceMemberType, RegionInterface, Type, TypeError, TypeIdentity, TypeIdentityRenaming,
+    ReferenceEffect, ReferenceMemberType, RegionInterface, SemanticKeyEncoder, SerializationEncoder,
+    SerializationError, SerializedDimensionVariable, Type, TypeError, TypeIdentity, TypeIdentityRenaming,
     TypeRefinements, Typed, Value, ValueDomainDispatch, ValueProjection,
 };
 
@@ -1730,6 +1732,39 @@ impl<T: Type> GuardOperation<T> {
     }
 }
 
+impl<T: Type<Identity = DimensionVariable>> GuardOperation<T> {
+    /// Encodes this [`GuardOperation`] into its [`GuardOperationKey`] using `encoder`, numbering its declared
+    /// identities in a local table via [`SerializationEncoder::with_local_identities`] and its retained identities
+    /// in the enclosing document table, while rejecting guards with discharged reference anchors.
+    pub(crate) fn encode_key(
+        &self,
+        encode_declared_type: fn(&T, &mut SerializationEncoder) -> Result<SerializedArrayIrType, SerializationError>,
+        encoder: &mut SemanticKeyEncoder,
+    ) -> Result<GuardOperationKey, SerializationError> {
+        let reconstructed = GuardOperation::new(self.boundary(), self.declared_types().to_vec())
+            .with_retained_identities(self.retained_identities().to_vec());
+        if reconstructed != *self {
+            return Err(TypeError::invalid(format!(
+                "`{GUARD_OPERATION_NAME}` operations with discharged reference anchors have no semantic key encoding",
+            ))
+            .into());
+        }
+
+        let encoder = encoder.encoder();
+        let (variables, declared_types) = encoder.with_local_identities(|local_encoder| {
+            self.declared_types().iter().map(|r#type| encode_declared_type(r#type, local_encoder)).collect()
+        })?;
+
+        let retained_identities = self
+            .retained_identities()
+            .iter()
+            .map(|identity| encoder.identity(identity))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(GuardOperationKey { boundary: self.boundary().to_owned(), variables, declared_types, retained_identities })
+    }
+}
+
 impl<T: Type> Display for GuardOperation<T> {
     #[inline]
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2203,6 +2238,25 @@ impl<T: Type, O: Operation<Type = T> + From<GuardOperation<T>>> OperationProvide
         check_count!("input", input_types, request.declared_types.len(), ProgramError);
         Ok(Self::from(request))
     }
+}
+
+/// Semantic key record of a [`GuardOperation`], which has no wire record. [`GuardOperation`] uses [`GuardOperationKey`]
+/// rather than deriving [`Serialize`] directly because its declared identities are locally scoped and must be numbered
+/// independently via [`SerializationEncoder::with_local_identities`], whereas its retained identities reference the
+/// enclosing document's identity table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct GuardOperationKey {
+    /// Diagnostic name of the guarded boundary.
+    boundary: String,
+
+    /// Local identity table of the guard's declared types, in registration order.
+    variables: Vec<SerializedDimensionVariable>,
+
+    /// Declared input types referencing `variables`.
+    declared_types: Vec<SerializedArrayIrType>,
+
+    /// Indices of the retained identities in the enclosing document's identity table.
+    retained_identities: Vec<usize>,
 }
 
 #[cfg(test)]
@@ -4494,6 +4548,112 @@ mod tests {
         let guard = GuardOperation::new("region", declared).retaining(&actual, &[p.to_variable()]).unwrap();
         assert_eq!(guard.retained_identities(), &[]);
         assert_eq!(guard.infer_output_types(&actual, &[]), Ok(vec![ArrayType::new_static(DataType::F32, [3]).into()]));
+    }
+
+    #[test]
+    fn test_guard_operation_encode_key() {
+        let bounds = DimensionBounds::positive(Some(8)).unwrap();
+        let ambient = DimensionVariable::new("ambient", bounds);
+        let retained = DimensionVariable::new("retained", bounds);
+        let local_a = DimensionVariable::new("local_a", bounds);
+        let local_b = DimensionVariable::new("local_b", bounds);
+        let vector = |variable: &DimensionVariable| {
+            ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(variable.clone())]))
+        };
+
+        let guard_a = GuardOperation::new(
+            "region",
+            vec![ArrayIrType::from(vector(&local_a)), DimensionType::from(local_a.clone()).into()],
+        )
+        .with_retained_identities(vec![retained.clone()]);
+        let guard_b = GuardOperation::new(
+            "region",
+            vec![ArrayIrType::from(vector(&local_b)), DimensionType::from(local_b.clone()).into()],
+        )
+        .with_retained_identities(vec![retained.clone()]);
+
+        // `GuardOperation` numbers declared identities in a fresh local table while indexing `retained_identities`
+        // in the enclosing key table.
+        let mut encoder_a = SemanticKeyEncoder::new();
+        assert_eq!(encoder_a.encoder().identity(&ambient), Ok(0));
+        let key_a = guard_a.encode_key(ArrayIrType::encode, &mut encoder_a).unwrap();
+
+        let mut encoder_b = SemanticKeyEncoder::new();
+        assert_eq!(encoder_b.encoder().identity(&ambient), Ok(0));
+        let key_b = guard_b.encode_key(ArrayIrType::encode, &mut encoder_b).unwrap();
+
+        // Alpha-equivalent local declared variables produce identical key records, and the outer table retains only
+        // `[ambient, retained]`.
+        assert_eq!(key_a, key_b);
+        assert_eq!(
+            encoder_a.into_variables(),
+            vec![SerializedDimensionVariable::new("", 1, Some(8)), SerializedDimensionVariable::new("", 1, Some(8))],
+        );
+        assert_eq!(
+            serde_json::to_value(&key_a).unwrap(),
+            serde_json::json!({
+                "boundary": "region",
+                "variables": [{ "name": "", "lower": 1, "upper": 8 }],
+                "declared_types": [
+                    {
+                        "Array": {
+                            "data_type": "F32",
+                            "shape": [{ "Dynamic": 0 }],
+                            "layout": null,
+                            "memory": "Device",
+                            "sharding": null,
+                        }
+                    },
+                    { "Dimension": { "Dynamic": 0 } },
+                ],
+                "retained_identities": [1],
+            }),
+        );
+
+        // Homogeneous `GuardOperation<ArrayType>` uses the caller-supplied declared-type encoder.
+        let array_guard = GuardOperation::new("entry", vec![vector(&local_a)]);
+        let array_key = array_guard
+            .encode_key(
+                |r#type, local_encoder| Ok(SerializedArrayIrType::Array(r#type.encode(local_encoder)?)),
+                &mut SemanticKeyEncoder::new(),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&array_key).unwrap(),
+            serde_json::json!({
+                "boundary": "entry",
+                "variables": [{ "name": "", "lower": 1, "upper": 8 }],
+                "declared_types": [
+                    {
+                        "Array": {
+                            "data_type": "F32",
+                            "shape": [{ "Dynamic": 0 }],
+                            "layout": null,
+                            "memory": "Device",
+                            "sharding": null,
+                        }
+                    },
+                ],
+                "retained_identities": [],
+            }),
+        );
+
+        // Guards with discharged reference anchors cannot be reconstructed from `(boundary, declared_types,
+        // retained_identities)` and have no semantic key.
+        let reference_guard = GuardOperation::new(
+            "region",
+            vec![ArrayIrType::from(ReferenceType::new(vector(&local_a))), ArrayIrType::from(vector(&local_a))],
+        );
+        let discharged = GuardOperation {
+            declared_types: vec![ArrayIrType::from(vector(&local_a)), ArrayIrType::from(vector(&local_a))],
+            ..reference_guard
+        };
+        assert_eq!(
+            discharged.encode_key(ArrayIrType::encode, &mut SemanticKeyEncoder::new()),
+            Err(SerializationError::Type(TypeError::invalid(
+                "`guard` operations with discharged reference anchors have no semantic key encoding",
+            ))),
+        );
     }
 
     #[test]

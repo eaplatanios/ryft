@@ -309,17 +309,20 @@ impl From<UnreducedKind> for ReductionKind {
 /// Represents an N-dimensional axis-collapsing reduction. [`ReduceOperation`] collapses the input array along `axes`
 /// using the reduction described by [`kind`](Self::kind). The output rank is the input rank minus the number of reduced
 /// axes; non-reduced axes keep their relative order.
+///
+/// Note that a deserialized [`ReduceOperation`] is untrusted until type inference accepts it, because inference is what
+/// checks the axes and the requested output sharding against the input type and the reduction kind.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(try_from = "UncheckedReduceOperation")]
+#[serde(deny_unknown_fields)]
 pub struct ReduceOperation {
     /// Refer to the documentation of [`Self::axes`].
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     axes: Vec<usize>,
 
     /// Refer to the documentation of [`Self::kind`].
     kind: ReductionKind,
 
     /// Refer to the documentation of [`Self::with_output_sharding`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     output_sharding: Option<Sharding>,
 }
 
@@ -408,9 +411,17 @@ impl Operation for ReduceOperation {
             return Ok(vec![output]);
         };
 
-        // Only sums and extrema carry a requested output placement (refer to `with_output_sharding`), and the request
-        // must agree with the inferred output in rank and with the input in mesh. Reduced state and manual variation
-        // belong to the input's semantics, so the request can neither ask for reduced axes nor change manual variation.
+        // Deserialization constructs the operation directly, so type inference also validates the reduction kind.
+        if !matches!(self.kind, ReductionKind::Sum | ReductionKind::Max | ReductionKind::Min) {
+            return Err(TypeError::invalid(format!(
+                "`{}` with kind `{}` does not support a requested output sharding \
+                 (only kinds `sum`, `max`, and `min` do)",
+                REDUCE_OPERATION_NAME, self.kind,
+            )));
+        }
+
+        // The request must match the output rank and the input mesh. Reduced state and manual variation belong to
+        // the input's semantics, so the request can neither ask for reduced axes nor change manual variation.
         if output_sharding.rank() != output.rank() {
             return Err(TypeError::invalid(format!(
                 "`{}` output sharding rank ({}) does not match the output rank ({})",
@@ -2375,33 +2386,6 @@ pub trait ReductionOperations<T = <Self as Capability>::Universe>:
 
 impl<T, V: Reduce<T> + ArgMax<T> + ArgMin<T>> ReductionOperations<T> for V {}
 
-/// Unvalidated deserialization helper for [`ReduceOperation`] that enforces [`ReduceOperation::with_output_sharding`]
-/// invariants. A separate shadow struct is needed because [`ReduceOperation::with_output_sharding`] validates
-/// `output_sharding` against `kind` across both fields, which per-field `deserialize_with` hooks cannot observe.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UncheckedReduceOperation {
-    /// Reduced axes.
-    #[serde(deserialize_with = "deserialize_bounded_records")]
-    axes: Vec<usize>,
-
-    /// Kind of reduction.
-    kind: ReductionKind,
-
-    /// Optional requested output [`Sharding`].
-    #[serde(default)]
-    output_sharding: Option<Sharding>,
-}
-
-impl TryFrom<UncheckedReduceOperation> for ReduceOperation {
-    type Error = TypeError;
-
-    #[inline]
-    fn try_from(operation: UncheckedReduceOperation) -> Result<Self, Self::Error> {
-        Self::new(operation.axes, operation.kind).with_output_sharding(operation.output_sharding)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use indoc::indoc;
@@ -2421,7 +2405,10 @@ mod tests {
     };
     use crate::parameters::Placeholder;
     use crate::partial::PartialValue;
-    use crate::programs::{EmptyRegionDriver, MaybeZero, ProgramBuilder, ProgramError, Typed};
+    use crate::programs::{
+        EmptyRegionDriver, MAXIMUM_SERIALIZED_RECORDS, MaybeZero, ProgramBuilder, ProgramError, SerializableOperation,
+        SerializationDecoder, SerializationEncoder, SerializationError, Typed,
+    };
     use crate::tracing::{DomainTracer, Trace, TracingContext};
 
     use super::*;
@@ -2441,6 +2428,25 @@ mod tests {
             assert_eq!(kind.name(), name);
             assert_eq!(kind.to_string(), name);
         }
+    }
+
+    #[test]
+    fn test_reduction_kind_serialization() {
+        for (kind, tag) in [
+            (ReductionKind::Sum, "Sum"),
+            (ReductionKind::Product, "Product"),
+            (ReductionKind::Mean, "Mean"),
+            (ReductionKind::LogSumExp, "LogSumExp"),
+            (ReductionKind::Max, "Max"),
+            (ReductionKind::Min, "Min"),
+            (ReductionKind::Any, "Any"),
+            (ReductionKind::All, "All"),
+        ] {
+            let encoded = serde_json::to_value(kind).unwrap();
+            assert_eq!(encoded, serde_json::json!(tag));
+            assert_eq!(serde_json::from_value::<ReductionKind>(encoded).unwrap(), kind);
+        }
+        assert!(serde_json::from_str::<ReductionKind>(r#""Unknown""#).is_err());
     }
 
     #[test]
@@ -2485,6 +2491,91 @@ mod tests {
                 Ok(ReduceOperation::new(vec![0], kind)),
             );
         }
+    }
+
+    #[test]
+    fn test_reduce_operation_serialization() {
+        // Unsharded reductions charge only their reduced axes against the record budget.
+        let unsharded = ReduceOperation::new(vec![0, 2], ReductionKind::Sum);
+        let encoded_unsharded = serde_json::to_value(&unsharded).unwrap();
+        assert_eq!(encoded_unsharded, serde_json::json!({ "axes": [0, 2], "kind": "Sum", "output_sharding": null }),);
+        assert_eq!(serde_json::from_value::<ReduceOperation>(encoded_unsharded).unwrap(), unsharded);
+
+        let mut encoder = SerializationEncoder::new();
+        encoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 2).unwrap();
+        let operation = ArrayOperation::<Array>::Reduce(unsharded);
+        let wire = operation.encode_operation(&[], &mut encoder).unwrap();
+        assert_eq!(
+            encoder.validate_records(1),
+            Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+        let decoder = SerializationDecoder::new(Vec::new());
+        decoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 2).unwrap();
+        assert_eq!(ArrayOperation::decode_operation(wire, &[], &decoder), Ok(operation));
+        assert_eq!(
+            decoder.validate_records(1),
+            Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+
+        // Sharded `Sum` reductions roundtrip with `output_sharding` and charge both axes and sharding records.
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let sharding = Sharding::new(mesh, vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let sharded = ReduceOperation::new(vec![0], ReductionKind::Sum).with_output_sharding(sharding.clone()).unwrap();
+        let encoded_sharded = serde_json::to_value(&sharded).unwrap();
+        assert_eq!(
+            encoded_sharded,
+            serde_json::json!({
+                "axes": [0],
+                "kind": "Sum",
+                "output_sharding": serde_json::to_value(&sharding).unwrap(),
+            }),
+        );
+        assert_eq!(serde_json::from_value::<ReduceOperation>(encoded_sharded).unwrap(), sharded);
+
+        // `sharding` has 1 mesh axis + 1 dimension + 1 sharded axis name = 3 records, plus 1 reduced axis = 4 records.
+        let mut sharded_encoder = SerializationEncoder::new();
+        sharded_encoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 4).unwrap();
+        let operation = ArrayOperation::<Array>::Reduce(sharded);
+        let wire = operation.encode_operation(&[], &mut sharded_encoder).unwrap();
+        assert_eq!(
+            sharded_encoder.validate_records(1),
+            Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+        let sharded_decoder = SerializationDecoder::new(Vec::new());
+        sharded_decoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 4).unwrap();
+        assert_eq!(ArrayOperation::decode_operation(wire, &[], &sharded_decoder), Ok(operation));
+        assert_eq!(
+            sharded_decoder.validate_records(1),
+            Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+
+        // A deserialized `Mean` reduction with a requested output sharding, which `with_output_sharding` never
+        // constructs, is rejected by type inference.
+        let forged = serde_json::from_value::<ReduceOperation>(serde_json::json!({
+            "axes": [0],
+            "kind": "Mean",
+            "output_sharding": serde_json::to_value(&sharding).unwrap(),
+        }))
+        .unwrap();
+        check_operation_type_inference!(
+            operation = forged,
+            cases = [{
+                input_types = [ArrayType::new_static(DataType::F32, [4, 2])],
+                error = "`reduce` with kind `mean` does not support a requested output sharding (only kinds `sum`, \
+                         `max`, and `min` do)",
+            }],
+        );
+
+        // Unknown fields are rejected during deserialization.
+        assert!(
+            serde_json::from_value::<ReduceOperation>(serde_json::json!({
+                "axes": [0],
+                "kind": "Sum",
+                "output_sharding": null,
+                "extra": true,
+            }))
+            .is_err()
+        );
     }
 
     #[test]
@@ -4486,6 +4577,26 @@ mod tests {
     }
 
     #[test]
+    fn test_arg_max_operation_serialization() {
+        for (operation, expected) in [
+            (ArgMaxOperation::new(1, DataType::I32), serde_json::json!({ "axis": 1, "index_data_type": "I32" })),
+            (ArgMaxOperation::new(0, DataType::U8), serde_json::json!({ "axis": 0, "index_data_type": "U8" })),
+        ] {
+            let encoded = serde_json::to_value(operation).unwrap();
+            assert_eq!(encoded, expected);
+            assert_eq!(serde_json::from_value::<ArgMaxOperation>(encoded).unwrap(), operation);
+        }
+        assert!(
+            serde_json::from_value::<ArgMaxOperation>(serde_json::json!({
+                "axis": 0,
+                "index_data_type": "I32",
+                "extra": true,
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
     fn test_argmax_type_inference() {
         check_operation_type_inference!(
             operation = ArgMaxOperation::new(1, DataType::I32),
@@ -4830,6 +4941,26 @@ mod tests {
         assert_eq!(operation.index_data_type(), DataType::I32);
         assert_eq!(operation.to_string(), "argmin [axis=1, index_data_type=i32]");
         assert_eq!(ArgMinOperation::new(0, DataType::I64).to_string(), "argmin [axis=0, index_data_type=i64]");
+    }
+
+    #[test]
+    fn test_arg_min_operation_serialization() {
+        for (operation, expected) in [
+            (ArgMinOperation::new(1, DataType::I32), serde_json::json!({ "axis": 1, "index_data_type": "I32" })),
+            (ArgMinOperation::new(0, DataType::I64), serde_json::json!({ "axis": 0, "index_data_type": "I64" })),
+        ] {
+            let encoded = serde_json::to_value(operation).unwrap();
+            assert_eq!(encoded, expected);
+            assert_eq!(serde_json::from_value::<ArgMinOperation>(encoded).unwrap(), operation);
+        }
+        assert!(
+            serde_json::from_value::<ArgMinOperation>(serde_json::json!({
+                "axis": 0,
+                "index_data_type": "I32",
+                "extra": true,
+            }))
+            .is_err()
+        );
     }
 
     #[test]

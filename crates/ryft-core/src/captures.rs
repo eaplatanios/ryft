@@ -74,6 +74,8 @@ use std::borrow::Cow;
 use std::fmt::{Debug, Display};
 use std::marker::PhantomData;
 
+use serde::Serialize;
+
 use ryft_macros::Parameter;
 
 use crate::batching::{BatchingContext, BatchingPolicy, BatchingTracer};
@@ -232,7 +234,7 @@ impl<T: Type> CaptureConstant for CaptureReference<T> {
 /// [`TracingScope`](crate::TracingScope) of a trace, which every trace nested in it inherits (refer to
 /// [`CapturePlacementContext::capture_placement`]). [`CapturingContext::capture`] consults the policy
 /// before registering a runtime value in the capture table.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize)]
 pub enum CapturePlacement {
     /// The array keeps its own type, including its sharding. This is the policy of plain traces and eager regions.
     #[default]

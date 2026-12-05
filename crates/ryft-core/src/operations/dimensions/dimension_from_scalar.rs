@@ -109,6 +109,14 @@ impl DimensionFromScalarOperation {
         self.requires_runtime_assertion
     }
 
+    /// Reconstructs a [`DimensionFromScalarOperation`] from its decoded `output_type` and its recorded runtime bounds
+    /// check requirement. The record is untrusted, so the result is only usable after type inference, which rejects a
+    /// missing check for any input type that does not prove it unnecessary.
+    #[inline]
+    pub(crate) fn decode(output_type: DimensionType, requires_runtime_assertion: bool) -> Self {
+        Self { output_type, requires_runtime_assertion }
+    }
+
     /// Validates the provided input [`ArrayType`], which must be a rank-0 integer array that is the same on every
     /// device (i.e., one without manual variation and without unreduced axes).
     fn validate_input_type(&self, input_type: &ArrayType) -> Result<(), TypeError> {

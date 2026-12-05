@@ -1275,6 +1275,22 @@ mod tests {
     }
 
     #[test]
+    fn test_cumulative_kind_serialization() {
+        for (kind, tag) in [
+            (CumulativeKind::Sum, "Sum"),
+            (CumulativeKind::Product, "Product"),
+            (CumulativeKind::LogSumExp, "LogSumExp"),
+            (CumulativeKind::Max, "Max"),
+            (CumulativeKind::Min, "Min"),
+        ] {
+            let encoded = serde_json::to_value(kind).unwrap();
+            assert_eq!(encoded, serde_json::json!(tag));
+            assert_eq!(serde_json::from_value::<CumulativeKind>(encoded).unwrap(), kind);
+        }
+        assert!(serde_json::from_str::<CumulativeKind>(r#""Unknown""#).is_err());
+    }
+
+    #[test]
     fn test_cumulative() {
         let operation = CumulativeOperation::new(1, CumulativeKind::Sum);
         assert_eq!(operation.axis(), 1);
@@ -1301,6 +1317,33 @@ mod tests {
         assert!(operations.contains(&CumulativeOperation::new(1, CumulativeKind::Sum)));
         assert!(operations.contains(&reverse));
         assert!(!operations.contains(&CumulativeOperation::new(1, CumulativeKind::Max)));
+    }
+
+    #[test]
+    fn test_cumulative_operation_serialization() {
+        for (operation, expected) in [
+            (
+                CumulativeOperation::new(1, CumulativeKind::Sum),
+                serde_json::json!({ "axis": 1, "kind": "Sum", "reverse": false }),
+            ),
+            (
+                CumulativeOperation::new(0, CumulativeKind::LogSumExp).with_reverse(true),
+                serde_json::json!({ "axis": 0, "kind": "LogSumExp", "reverse": true }),
+            ),
+        ] {
+            let encoded = serde_json::to_value(&operation).unwrap();
+            assert_eq!(encoded, expected);
+            assert_eq!(serde_json::from_value::<CumulativeOperation>(encoded).unwrap(), operation);
+        }
+        assert!(
+            serde_json::from_value::<CumulativeOperation>(serde_json::json!({
+                "axis": 0,
+                "kind": "Sum",
+                "reverse": false,
+                "extra": true,
+            }))
+            .is_err()
+        );
     }
 
     #[test]

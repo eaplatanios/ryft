@@ -66,8 +66,6 @@ use ryft_core::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::serialization::reference_transform_nested_record_count;
-
 // TODO(eaplatanios): Review this module.
 
 /// Errors encountered when declaring or accessing kernel memory.
@@ -886,24 +884,6 @@ impl WindowMaskOperation {
     pub fn transforms(&self) -> &[ArrayReferenceTransform] {
         &self.transforms
     }
-
-    /// Validates cumulative transport record counts for this [`WindowMaskOperation`] using `encoder`.
-    pub(crate) fn validate_encoded(&self, encoder: &mut SerializationEncoder) -> Result<(), SerializationError> {
-        encoder.validate_records(self.transforms.len())?;
-        for transform in &self.transforms {
-            encoder.validate_records(reference_transform_nested_record_count(transform))?;
-        }
-        Ok(())
-    }
-
-    /// Validates cumulative transport record counts for this decoded [`WindowMaskOperation`] using `decoder`.
-    pub(crate) fn validate_decoded(&self, decoder: &SerializationDecoder) -> Result<(), SerializationError> {
-        decoder.validate_records(self.transforms.len())?;
-        for transform in &self.transforms {
-            decoder.validate_records(reference_transform_nested_record_count(transform))?;
-        }
-        Ok(())
-    }
 }
 
 impl Display for WindowMaskOperation {
@@ -1481,8 +1461,8 @@ mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::{
         ArrayReferenceTransformIndex, ArraySliceAxis, Context, Dimension, DimensionBounds, Layout, LogicalMesh,
-        MAXIMUM_SERIALIZED_RECORDS, Memory, MeshAxis, MeshAxisType, ReferenceError, Shape, Sharding, StridedLayout,
-        UnreducedKind, check_operation_type_inference,
+        MAXIMUM_SERIALIZED_RECORDS, Memory, MeshAxis, MeshAxisType, ReferenceError, SerializableOperation, Shape,
+        Sharding, StridedLayout, UnreducedKind, check_operation_type_inference,
     };
 
     use crate::operations::KernelOperation;
@@ -3128,7 +3108,7 @@ mod tests {
         // The two transforms and one slice axis bring the record count to the limit.
         let mut encoder = SerializationEncoder::new();
         encoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 3)?;
-        viewed.validate_encoded(&mut encoder)?;
+        let wire = <KernelOperation>::WindowMask(viewed.clone()).encode_operation(&[], &mut encoder)?;
         assert_eq!(
             encoder.validate_records(1),
             Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
@@ -3137,7 +3117,10 @@ mod tests {
         let decoded_viewed = serde_json::from_str::<WindowMaskOperation>(&viewed_json)?;
         let decoder = SerializationDecoder::new(Vec::new());
         decoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 3)?;
-        decoded_viewed.validate_decoded(&decoder)?;
+        assert_eq!(
+            <KernelOperation>::decode_operation(wire, &[], &decoder),
+            Ok(<KernelOperation>::WindowMask(viewed.clone())),
+        );
         assert_eq!(
             decoder.validate_records(1),
             Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),

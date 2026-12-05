@@ -4,6 +4,8 @@ use std::fmt::Display;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::{
@@ -62,7 +64,13 @@ pub const CONCATENATE_OPERATION_NAME: &str = "concatenate";
 /// Otherwise, operation-keyed deduplication could merge payloads with different effects and scheduling constraints.
 /// Consequently, converting a proven mixed operation to the homogeneous form and back is a sound one-way loss of
 /// provenness and produces the conservative mixed form.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+///
+/// Note that a deserialized [`ConcatenateOperation`] is untrusted until type inference accepts it. Inference checks the
+/// axis against the input ranks, rejects a homogeneous operation that requires a runtime assertion (which no
+/// constructor produces), and rejects a mixed operation without a runtime assertion whose input types do not prove
+/// its result extent.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, bound = "")]
 pub struct ConcatenateOperation<T: Type> {
     /// Axis along which the inputs are joined.
     axis: usize,
@@ -72,6 +80,7 @@ pub struct ConcatenateOperation<T: Type> {
     requires_runtime_assertion: bool,
 
     /// Type universe that determines the operation's input contract.
+    #[serde(skip)]
     marker: PhantomData<fn() -> T>,
 }
 
@@ -261,6 +270,15 @@ impl Operation for ConcatenateOperation<ArrayType> {
         region_interfaces: &[RegionInterface<ArrayType>],
     ) -> Result<Vec<ArrayType>, TypeError> {
         check_count!("region", region_interfaces, 0, TypeError);
+
+        // The homogeneous form has no runtime assertion and its constructor clears the requirement, so only a forged
+        // record can set it.
+        if self.requires_runtime_assertion {
+            return Err(TypeError::invalid(format!(
+                "`{CONCATENATE_OPERATION_NAME}` over arrays cannot require a runtime assertion",
+            )));
+        }
+
         let Some(input_type) = input_types.first() else {
             return Err(TypeError::invalid(format!(
                 "`{CONCATENATE_OPERATION_NAME}` expects at least one input but got none",
@@ -1568,6 +1586,92 @@ mod tests {
                 in (%2)
             "}
             .trim_end(),
+        );
+    }
+
+    #[test]
+    fn test_concatenate_operation_serialization() {
+        // The homogeneous `ConcatenateOperation<ArrayType>` never requires a runtime assertion, so type inference
+        // rejects a record that claims one, as it does an axis that does not fit the inputs.
+        let array_inputs = [ArrayType::new_static(DataType::F32, [2, 3]), ArrayType::new_static(DataType::F32, [2, 4])];
+        let array_concat = ConcatenateOperation::<ArrayType>::new(1, 2).unwrap();
+        let array_json = serde_json::to_value(&array_concat).unwrap();
+        assert_eq!(array_json, serde_json::json!({ "axis": 1, "requires_runtime_assertion": false }));
+        let decoded = serde_json::from_value::<ConcatenateOperation<ArrayType>>(array_json).unwrap();
+        assert_eq!(decoded, array_concat);
+        let forged = serde_json::from_value::<ConcatenateOperation<ArrayType>>(serde_json::json!({
+            "axis": 1,
+            "requires_runtime_assertion": true,
+        }))
+        .unwrap();
+        assert_eq!(
+            forged.infer_output_types(&array_inputs, &[]),
+            Err(TypeError::invalid("`concatenate` over arrays cannot require a runtime assertion")),
+        );
+        let out_of_bounds = serde_json::from_value::<ConcatenateOperation<ArrayType>>(serde_json::json!({
+            "axis": 2,
+            "requires_runtime_assertion": false,
+        }))
+        .unwrap();
+        assert_eq!(
+            out_of_bounds.infer_output_types(&array_inputs, &[]),
+            Err(TypeError::invalid("`concatenate` axis 2 is out of bounds for inputs of rank 2")),
+        );
+        assert!(
+            serde_json::from_str::<ConcatenateOperation<ArrayType>>(
+                r#"{"axis":0,"requires_runtime_assertion":false,"extra":1}"#,
+            )
+            .is_err()
+        );
+        assert!(serde_json::from_str::<ConcatenateOperation<ArrayType>>(r#"{"axis":0}"#).is_err());
+
+        // Mixed `ConcatenateOperation<ArrayIrType>` proven and conservative roundtrips.
+        let proven_inputs = [
+            ArrayIrType::Array(ArrayType::new_static(DataType::F32, [2])),
+            ArrayIrType::Array(ArrayType::new_static(DataType::F32, [3])),
+            ArrayIrType::Dimension(DimensionType::from(Dimension::Static(5))),
+        ];
+        let proven = ConcatenateOperation::<ArrayIrType>::new(0, &proven_inputs).unwrap();
+        let conservative =
+            ConcatenateOperation::<ArrayIrType>::from(ConcatenateOperation::<ArrayType>::from(proven.clone()));
+        for (operation, expected_json) in [
+            (proven.clone(), serde_json::json!({ "axis": 0, "requires_runtime_assertion": false })),
+            (conservative, serde_json::json!({ "axis": 0, "requires_runtime_assertion": true })),
+        ] {
+            let encoded = serde_json::to_value(&operation).unwrap();
+            assert_eq!(encoded, expected_json);
+            let decoded = serde_json::from_value::<ConcatenateOperation<ArrayIrType>>(encoded).unwrap();
+            assert_eq!(decoded, operation);
+            assert_eq!(
+                decoded.infer_output_types(&proven_inputs, &[]),
+                Ok(vec![ArrayIrType::Array(ArrayType::new_static(DataType::F32, [5]))]),
+            );
+        }
+
+        // A forged record without a runtime assertion decodes, and type inference rejects it for inputs that do not
+        // prove the result extent.
+        let rows = DimensionVariable::new("rows", DimensionBounds::positive(Some(8)).unwrap());
+        let other = DimensionVariable::new("other", DimensionBounds::positive(Some(8)).unwrap());
+        let dynamic_array = ArrayIrType::Array(ArrayType::new(DataType::F32, Shape::new(vec![rows.into()])));
+        let unproven_inputs =
+            [dynamic_array.clone(), dynamic_array, ArrayIrType::Dimension(DimensionType::from(other))];
+        let forged = serde_json::from_value::<ConcatenateOperation<ArrayIrType>>(serde_json::json!({
+            "axis": 0,
+            "requires_runtime_assertion": false,
+        }))
+        .unwrap();
+        assert_eq!(
+            forged.infer_output_types(&unproven_inputs, &[]),
+            Err(TypeError::invalid(
+                "`concatenate` was constructed for an input signature that proves its result extent, but the provided \
+                 input types require a runtime extent check",
+            )),
+        );
+        assert!(
+            serde_json::from_str::<ConcatenateOperation<ArrayIrType>>(
+                r#"{"axis":0,"requires_runtime_assertion":false,"extra":1}"#,
+            )
+            .is_err()
         );
     }
 
