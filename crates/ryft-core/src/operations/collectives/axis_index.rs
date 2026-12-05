@@ -20,9 +20,8 @@ use crate::operations::sharding::{LockstepDomain, LockstepOperation, LockstepVal
 use crate::partial::{
     PartialEvaluationContext, PartialEvaluationDriver, PartialEvaluationValue, PartiallyEvaluatableOperation,
 };
-use crate::programs::{
-    Operation, OperationFormatter, ProgramError, RegionInterface, TypeError, deserialize_bounded_string,
-};
+use crate::programs::serialization::deserialize_bounded_string;
+use crate::programs::{Operation, OperationFormatter, ProgramError, RegionInterface, TypeError};
 
 /// Canonical operation name for [`AxisIndexOperation`].
 pub const AXIS_INDEX_OPERATION_NAME: &str = "axis_index";

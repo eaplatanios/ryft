@@ -91,15 +91,17 @@ use crate::partial::{
     PartialEvaluationContext, PartialEvaluationDriver, PartialEvaluationOutput, PartialEvaluationValue, PartialValue,
     PartiallyEvaluatableOperation, PartitionedProgram, ResidualDemandSplit, ResidualInputSource,
 };
+use crate::programs::serialization::{
+    SerializationDecoder, SerializationEncoder, SerializationError, deserialize_bounded_records,
+};
 use crate::programs::{
     AtomId, AttachedRegions, InputRegionProvenance, MaybeZero, Operation, OperationBoundaryPruning, OperationFormatter,
     OperationProvider, OutputRegionProvenance, Program, ProgramBuilder, ProgramError, ReferenceDischargeContext,
     ReferenceDischargeDriver, ReferenceDischargePolicy, ReferenceDischargeRegionBoundary,
     ReferenceDischargeRegionBoundaryInsertion, ReferenceDischargeValue, ReferenceDischargeableOperation,
     ReferenceMemberType, RegionDataFlow, RegionDataFlowBoundary, RegionDataFlowRule, RegionDataFlowSource,
-    RegionDataFlowSources, RegionInterface, RegionLiveness, RegionRef, RegionSlot, SerializationDecoder,
-    SerializationEncoder, SerializationError, Type, TypeError, TypeIdentityPosition, TypeIdentityRenaming,
-    TypeRefinements, Typed, TypedProgram, Value, ValueProjection, deserialize_bounded_records,
+    RegionDataFlowSources, RegionInterface, RegionLiveness, RegionRef, RegionSlot, Type, TypeError,
+    TypeIdentityPosition, TypeIdentityRenaming, TypeRefinements, Typed, TypedProgram, Value, ValueProjection,
 };
 use crate::tracing::{NestedTracingContext, Tracer, TracingContext};
 

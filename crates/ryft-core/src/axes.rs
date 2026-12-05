@@ -58,7 +58,8 @@ use crate::contexts::{Context, DomainProjection, EagerContext, ProjectedContext}
 use crate::differentiation::{DifferentiationContext, DifferentiationPolicy};
 use crate::parameters::Parameter;
 use crate::partial::PartialEvaluationContext;
-use crate::programs::{Operation, Type, Value, deserialize_bounded_records};
+use crate::programs::serialization::deserialize_bounded_records;
+use crate::programs::{Operation, Type, Value};
 use crate::tracing::{NestedTracingContext, TracingContext};
 
 /// Represents axis-related errors.

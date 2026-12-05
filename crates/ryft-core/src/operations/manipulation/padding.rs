@@ -50,10 +50,10 @@ use crate::operations::manipulation::slicing::{DynamicSliceOperation, SliceOpera
 use crate::operations::manipulation::transposition::Transpose;
 use crate::operations::reductions::{ReduceOperation, ReductionKind};
 use crate::partial::PartiallyEvaluatableOperation;
+use crate::programs::serialization::deserialize_bounded_records;
 use crate::programs::{
     EffectClass, EffectClasses, Effects, MaybeZero, Operation, OperationFormatter, OperationProjection, ProgramError,
     ProjectedValue, RegionInterface, Type, TypeError, Typed, Value, ValueDomainDispatch, ValueProjection,
-    deserialize_bounded_records,
 };
 use crate::tracing::{NestedTracingContext, Tracer, TracingContext};
 
@@ -2187,10 +2187,11 @@ mod tests {
     use crate::operations::manipulation::scattering::SCATTER_OPERATION_NAME;
     use crate::parameters::Placeholder;
     use crate::partial::PartialValue;
-    use crate::programs::{
-        EmptyRegionDriver, MAXIMUM_SERIALIZED_RECORDS, Program, ProgramBuilder, ProgramError, SerializableOperation,
-        SerializationDecoder, SerializationEncoder, SerializationError, Typed, TypedProgram,
+    use crate::programs::serialization::{
+        MAXIMUM_SERIALIZED_RECORDS, SerializableOperation, SerializationDecoder, SerializationEncoder,
+        SerializationError,
     };
+    use crate::programs::{EmptyRegionDriver, Program, ProgramBuilder, ProgramError, Typed, TypedProgram};
 
     use super::*;
 

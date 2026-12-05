@@ -58,9 +58,10 @@ use crate::operations::manipulation::reshaping::Reshape;
 use crate::operations::manipulation::slicing::Slice;
 use crate::operations::manipulation::transposition::{Permutation, Transpose, TransposeOperation};
 use crate::partial::PartiallyEvaluatableOperation;
+use crate::programs::serialization::deserialize_bounded_records;
 use crate::programs::{
     MaybeZero, Operation, OperationFormatter, ProgramError, RegionInterface, TypeError, Typed, Value,
-    ValueDomainDispatch, deserialize_bounded_records,
+    ValueDomainDispatch,
 };
 
 /// Specification of contracting and batching dimensions for a generalized dot product. The contracting dimensions index
@@ -3193,9 +3194,12 @@ mod tests {
     use crate::operations::reductions::Reduce;
     use crate::parameters::Placeholder;
     use crate::partial::PartialValue;
+    use crate::programs::serialization::{
+        MAXIMUM_SERIALIZED_RECORDS, SerializableOperation, SerializationDecoder, SerializationEncoder,
+        SerializationError,
+    };
     use crate::programs::{
-        EmptyRegionDriver, MAXIMUM_SERIALIZED_RECORDS, Operation, ProgramBuilder, ProgramError, SerializableOperation,
-        SerializationDecoder, SerializationEncoder, SerializationError, TypeError, Value, ValueProjection,
+        EmptyRegionDriver, Operation, ProgramBuilder, ProgramError, TypeError, Value, ValueProjection,
     };
     use crate::tracing::{Tracer, TracingContext};
 

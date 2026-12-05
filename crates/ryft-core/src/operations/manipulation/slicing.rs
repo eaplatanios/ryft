@@ -58,11 +58,13 @@ use crate::operations::reductions::{Reduce, ReductionKind};
 use crate::operations::references::{ReferenceAddUpdateOperation, ReferenceReadOperation, ReferenceWriteOperation};
 use crate::operations::sharding::reshard::Reshard;
 use crate::partial::{PartialValue, PartiallyEvaluatableOperation};
+use crate::programs::serialization::{
+    SerializationDecoder, SerializationEncoder, SerializationError, deserialize_bounded_records,
+};
 use crate::programs::{
     Concretizable, EffectClass, EffectClasses, Effects, EmptyRegionDriver, MaybeZero, Operation, OperationFormatter,
-    OperationProjection, OperationProvider, ProgramError, RegionInterface, SerializationDecoder, SerializationEncoder,
-    SerializationError, Type, TypeError, Typed, Value, ValueDomainDispatch, ValueProjection,
-    deserialize_bounded_records,
+    OperationProjection, OperationProvider, ProgramError, RegionInterface, Type, TypeError, Typed, Value,
+    ValueDomainDispatch, ValueProjection,
 };
 use crate::tracing::{NestedTracingContext, Tracer, TracingContext};
 
@@ -4687,10 +4689,12 @@ mod tests {
     use crate::operations::reductions::{Reduce, ReduceOperation, ReductionKind};
     use crate::operations::references::{ReferenceNew, ReferenceRead};
     use crate::parameters::Placeholder;
+    use crate::programs::serialization::{
+        MAXIMUM_SERIALIZED_RECORDS, SerializableOperation, SerializedDimensionVariable,
+    };
     use crate::programs::{
-        EmptyRegionDriver, MAXIMUM_SERIALIZED_RECORDS, ProgramBuilder, ProgramError, ReferenceDischargeContext,
-        ReferenceDischargeValue, ReferenceDischargeableOperation, SerializableOperation, SerializedDimensionVariable,
-        Typed, TypedProgram,
+        EmptyRegionDriver, ProgramBuilder, ProgramError, ReferenceDischargeContext, ReferenceDischargeValue,
+        ReferenceDischargeableOperation, Typed, TypedProgram,
     };
     use crate::tracing::{DomainTracingContext, Trace};
 

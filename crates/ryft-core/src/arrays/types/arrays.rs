@@ -25,11 +25,13 @@ use crate::operations::collectives::PARALLEL_VARY_OPERATION_NAME;
 use crate::operations::manipulation::diagonal::diagonal_layout;
 use crate::operations::{Gather, GatherOptions, Reshape, Slice};
 use crate::parameters::Parameter;
+use crate::programs::serialization::{
+    SerializationDecoder, SerializationEncoder, SerializationError, deserialize_bounded_records,
+};
 use crate::programs::types::type_signature_pairs;
 use crate::programs::{
-    NoReferent, ProgramError, ReferenceMemberType, ReferenceType, SerializationDecoder, SerializationEncoder,
-    SerializationError, Type, TypeError, TypeIdentityClass, TypeIdentityPosition, TypeIdentityRenaming,
-    TypeRefinements, Typed, Value, ValueDirectDispatch, deserialize_bounded_records,
+    NoReferent, ProgramError, ReferenceMemberType, ReferenceType, Type, TypeError, TypeIdentityClass,
+    TypeIdentityPosition, TypeIdentityRenaming, TypeRefinements, Typed, Value, ValueDirectDispatch,
     type_identities_needing_runtime_checks,
 };
 
@@ -1297,7 +1299,9 @@ mod tests {
     use crate::arrays::types::dimensions::{DimensionBounds, DimensionError, DimensionType, DimensionVariable};
     use crate::arrays::types::ir::ArrayIrType;
     use crate::arrays::types::layouts::{StridedLayout, Tile, TileDimension, TiledLayout};
-    use crate::programs::{MAXIMUM_SERIALIZED_LAYOUT_TILES, MAXIMUM_SERIALIZED_RECORDS, SerializedDimensionVariable};
+    use crate::programs::serialization::{
+        MAXIMUM_SERIALIZED_LAYOUT_TILES, MAXIMUM_SERIALIZED_RECORDS, SerializedDimensionVariable,
+    };
 
     use super::*;
 

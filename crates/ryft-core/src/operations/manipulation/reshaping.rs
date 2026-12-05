@@ -31,10 +31,12 @@ use crate::operations::manipulation::transposition::Transpose;
 use crate::partial::{
     PartialEvaluationContext, PartialEvaluationDriver, PartialEvaluationValue, PartiallyEvaluatableOperation,
 };
+use crate::programs::serialization::{
+    SerializationDecoder, SerializationEncoder, SerializationError, deserialize_bounded_records,
+};
 use crate::programs::{
     EffectClass, EffectClasses, Effects, MaybeZero, Operation, OperationFormatter, OperationProjection, ProgramError,
-    RegionInterface, SerializationDecoder, SerializationEncoder, SerializationError, Type, TypeError,
-    TypeIdentityRenaming, Typed, Value, ValueDomainDispatch, ValueProjection, deserialize_bounded_records,
+    RegionInterface, Type, TypeError, TypeIdentityRenaming, Typed, Value, ValueDomainDispatch, ValueProjection,
 };
 use crate::tracing::{Tracer, TracingContext};
 
@@ -1853,10 +1855,12 @@ mod tests {
     use crate::operations::manipulation::transposition::TransposeOperation;
     use crate::parameters::{Parameter, Placeholder};
     use crate::partial::PartialValue;
+    use crate::programs::serialization::{
+        MAXIMUM_SERIALIZED_RECORDS, SerializableOperation, SerializedDimensionVariable,
+    };
     use crate::programs::{
-        AttachedRegions, EmptyRegionDriver, MAXIMUM_SERIALIZED_RECORDS, OperationProvider, Program, ProgramBuilder,
-        ProgramError, Provenance, ProvenanceScope, SerializableOperation, SerializedDimensionVariable, Typed,
-        TypedProgram, ValueDomainDispatch,
+        AttachedRegions, EmptyRegionDriver, OperationProvider, Program, ProgramBuilder, ProgramError, Provenance,
+        ProvenanceScope, Typed, TypedProgram, ValueDomainDispatch,
     };
     use crate::tracing::Trace;
 

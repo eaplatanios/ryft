@@ -24,9 +24,10 @@ use crate::operations::manipulation::broadcasting::BroadcastOperation;
 use crate::operations::reductions::ReductionKind;
 use crate::operations::sharding::{LockstepDomain, LockstepOperation, LockstepValue};
 use crate::partial::PartiallyEvaluatableOperation;
+use crate::programs::serialization::deserialize_bounded_string;
 use crate::programs::{
     MaybeZero, Operation, OperationFormatter, ProgramError, RegionInterface, TypeError, Typed, Value,
-    ValueDomainDispatch, deserialize_bounded_string,
+    ValueDomainDispatch,
 };
 
 /// State along one manual mesh axis that a [`ParallelCastOperation`] moves a value into. Each target has exactly one

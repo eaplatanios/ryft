@@ -3,8 +3,9 @@ use std::fmt::Display;
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 
-use crate::programs::serialization::deserialize_bounded_collection;
-use crate::programs::{MAXIMUM_SERIALIZED_LAYOUT_TILES, deserialize_bounded_records};
+use crate::programs::serialization::{
+    MAXIMUM_SERIALIZED_LAYOUT_TILES, deserialize_bounded_collection, deserialize_bounded_records,
+};
 
 /// Represents [`Layout`]-related errors.
 #[derive(Error, Clone, Debug, PartialEq, Eq, Hash)]
@@ -278,7 +279,7 @@ fn deserialize_bounded_tiles<'de, D: Deserializer<'de>>(deserializer: D) -> Resu
 mod tests {
     use pretty_assertions::assert_eq;
 
-    use crate::programs::MAXIMUM_SERIALIZED_LAYOUT_TILES;
+    use crate::programs::serialization::MAXIMUM_SERIALIZED_LAYOUT_TILES;
 
     use super::{Layout, StridedLayout, Tile, TileDimension, TiledLayout};
 

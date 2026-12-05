@@ -20,9 +20,10 @@ use crate::operations::constants::{
     check_constructor_type_has_no_identity_references, validate_dynamic_constant_dimensions,
 };
 use crate::partial::{PartialEvaluationContext, PartialTracer, PartiallyEvaluatableOperation};
+use crate::programs::serialization::{SerializationDecoder, SerializationEncoder, SerializationError};
 use crate::programs::{
-    Operation, OperationFormatter, OperationProjection, ProgramError, RegionInterface, SerializationDecoder,
-    SerializationEncoder, SerializationError, Type, TypeError, TypeIdentityRenaming, Typed, Value, ValueProjection,
+    Operation, OperationFormatter, OperationProjection, ProgramError, RegionInterface, Type, TypeError,
+    TypeIdentityRenaming, Typed, Value, ValueProjection,
 };
 use crate::tracing::Tracer;
 
@@ -423,7 +424,8 @@ mod tests {
     use crate::macros::{check_operation_partial_evaluation, check_operation_type_inference};
     use crate::parameters::Placeholder;
     use crate::partial::PartialValue;
-    use crate::programs::{EmptyRegionDriver, MaybeZero, Operation, ProgramBuilder, SerializedDimensionVariable};
+    use crate::programs::serialization::SerializedDimensionVariable;
+    use crate::programs::{EmptyRegionDriver, MaybeZero, Operation, ProgramBuilder};
     use crate::tracing::TracingContext;
 
     use super::*;

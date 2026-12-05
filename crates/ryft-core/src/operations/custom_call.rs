@@ -56,11 +56,12 @@ use crate::operations::manipulation::broadcasting::{BroadcastOperation, DynamicB
 use crate::operations::manipulation::transposition::{Transpose, TransposeOperation};
 use crate::parameters::Placeholder;
 use crate::partial::PartiallyEvaluatableOperation;
+use crate::programs::serialization::SerializationError;
 use crate::programs::{
     EffectClass, EffectClasses, Effects, EmptyRegionDriver, MemberOperation, Operation, OperationFormatter,
     OperationPayloadProjection, OperationProjection, ProgramBuilder, ProgramError, RegionInterface, SemanticKeyEncoder,
-    SerializationError, Type, TypeError, TypeIdentityRenaming, TypeRefinements, Typed, Value, ValueDomainDispatch,
-    ValueProjection, f32_bits, f32_vec_bits, f64_bits, f64_vec_bits,
+    Type, TypeError, TypeIdentityRenaming, TypeRefinements, Typed, Value, ValueDomainDispatch, ValueProjection,
+    f32_bits, f32_vec_bits, f64_bits, f64_vec_bits,
 };
 
 /// Typed configuration attribute value carried by a [`CustomCallOperation`] and forwarded to the underlying foreign
@@ -1904,9 +1905,10 @@ mod tests {
     use crate::macros::{check_operation_transposition, check_operation_type_inference};
     use crate::parameters::{Parameter, Placeholder};
     use crate::partial::PartialValue;
+    use crate::programs::serialization::SerializedDimensionVariable;
     use crate::programs::{
-        AttachedRegions, MaybeZero, ProgramBuilder, Provenance, ProvenanceScope, SerializedDimensionVariable,
-        ValueDirectDispatch, ValueDomainDispatch,
+        AttachedRegions, MaybeZero, ProgramBuilder, Provenance, ProvenanceScope, ValueDirectDispatch,
+        ValueDomainDispatch,
     };
     use crate::tests::hash_of;
     use crate::tracing::{DomainTracer, Trace, TracingContext};

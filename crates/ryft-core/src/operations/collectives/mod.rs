@@ -182,10 +182,10 @@ use crate::operations::manipulation::transposition::Transpose;
 use crate::operations::reductions::{Reduce, ReductionKind};
 use crate::operations::sharding::reshard::Reshard;
 use crate::partial::PartialValue;
-use crate::programs::serialization::deserialize_bounded_strings;
+use crate::programs::serialization::{deserialize_bounded_records, deserialize_bounded_strings};
 use crate::programs::{
     MaybeZero, Operation, OperationProjection, ProgramError, RegionInterface, Type, TypeError, TypeRefinements, Typed,
-    Value, ValueProjection, deserialize_bounded_records,
+    Value, ValueProjection,
 };
 use crate::tracing::{Tracer, TracingContext};
 
@@ -1397,7 +1397,7 @@ where
 }
 
 /// Deserializes an optional ordered partition of logical participant indices, with at most
-/// [`MAXIMUM_SERIALIZED_RECORDS`](crate::programs::MAXIMUM_SERIALIZED_RECORDS) groups, each
+/// [`MAXIMUM_SERIALIZED_RECORDS`](crate::programs::serialization::MAXIMUM_SERIALIZED_RECORDS) groups, each
 /// of at most that many participants.
 pub(super) fn deserialize_bounded_axis_index_groups<'de, D: Deserializer<'de>>(
     deserializer: D,
@@ -2058,7 +2058,8 @@ mod tests {
         LockstepDeviceGrid, LockstepDomain, LockstepOperation, LockstepValue, ShardMapBoundary,
     };
     use crate::parameters::Placeholder;
-    use crate::programs::{EffectClasses, EmptyRegionDriver, MAXIMUM_SERIALIZED_RECORDS, Program, ProgramBuilder};
+    use crate::programs::serialization::MAXIMUM_SERIALIZED_RECORDS;
+    use crate::programs::{EffectClasses, EmptyRegionDriver, Program, ProgramBuilder};
     use crate::tests::TestArrayTracingContext;
 
     use super::*;

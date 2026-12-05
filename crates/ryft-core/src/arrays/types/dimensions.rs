@@ -14,11 +14,11 @@ use crate::arrays::sharding::ShardableType;
 use crate::arrays::sharding::shardings::Sharding;
 use crate::axes::Axis;
 use crate::parameters::Parameter;
+use crate::programs::serialization::{SerializationDecoder, SerializationEncoder, SerializationError};
 use crate::programs::types::type_signature_pairs;
 use crate::programs::{
-    ProgramError, SerializationDecoder, SerializationEncoder, SerializationError, Type, TypeError, TypeIdentity,
-    TypeIdentityClass, TypeIdentityKind, TypeIdentityPosition, TypeIdentityRenaming, TypeRefinements,
-    type_identities_needing_runtime_checks,
+    ProgramError, Type, TypeError, TypeIdentity, TypeIdentityClass, TypeIdentityKind, TypeIdentityPosition,
+    TypeIdentityRenaming, TypeRefinements, type_identities_needing_runtime_checks,
 };
 
 /// Largest runtime dimension extent that every supported backend representation can carry. Host values use [`usize`],
@@ -1986,7 +1986,8 @@ mod tests {
     use crate::arrays::operations::DimensionOperation;
     use crate::operations::GuardOperation;
     use crate::parameters::Placeholder;
-    use crate::programs::{Operation, ProgramBuilder, SerializedDimensionVariable};
+    use crate::programs::serialization::SerializedDimensionVariable;
+    use crate::programs::{Operation, ProgramBuilder};
 
     use super::*;
 

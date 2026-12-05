@@ -10,7 +10,7 @@ use ryft_macros::Parameter;
 
 use crate::arrays::sharding::ShardingError;
 use crate::parameters::Parameter;
-use crate::programs::{deserialize_bounded_records, deserialize_bounded_string};
+use crate::programs::serialization::{deserialize_bounded_records, deserialize_bounded_string};
 
 /// [`MeshAxis`] type which controls sharding constraint propagation. Each axis in a [`LogicalMesh`] can be tagged with
 /// a [`MeshAxisType`] that tells the compiler (e.g., Shardy or [GSPMD](https://arxiv.org/abs/2105.04663)) how to treat

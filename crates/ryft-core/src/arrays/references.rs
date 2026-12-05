@@ -24,13 +24,14 @@ use crate::operations::{
     Reshape, ReshapeOperation, Slice, SliceOperation, UpdateSlice, UpdateSliceOperation,
 };
 use crate::parameters::Parameter;
+use crate::programs::serialization::deserialize_bounded_records;
 use crate::programs::{
     BatchableReferenceTransform, BoundReferenceTransform, Concretizable, NoReferenceTransform,
     NoReferenceTransformBinding, NoReferent, Operation, OperationProjection, ProgramError,
     ReadyOrPendingReferenceGuard, Reference, ReferenceAccessDescriptor, ReferenceAccessMode, ReferenceAccessOperation,
     ReferenceAccumulationPolicy, ReferenceDischargePolicy, ReferenceDischargeableType, ReferenceError, ReferenceId,
     ReferenceTransform, ReferenceTransformPath, ReferenceType, ReferenceView, ReferenceViewAnalysis,
-    ReferenceViewOverlap, Type, TypeError, TypeIdentityRenaming, Typed, Value, ValueId, deserialize_bounded_records,
+    ReferenceViewOverlap, Type, TypeError, TypeIdentityRenaming, Typed, Value, ValueId,
 };
 
 /// Error produced by an invalid eager array-reference view operation.

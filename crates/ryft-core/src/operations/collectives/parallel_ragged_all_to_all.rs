@@ -50,11 +50,12 @@ use crate::operations::manipulation::scattering::{
 use crate::operations::manipulation::slicing::{Slice, SliceOperation};
 use crate::operations::sharding::{LockstepDomain, LockstepOperation, LockstepValue};
 use crate::partial::{PartialValue, PartiallyEvaluatableOperation};
+use crate::programs::serialization::deserialize_bounded_string;
 use crate::programs::{
     EmptyRegionDriver, MaybeZero, MemberOperation, Operation, OperationFormatter, OperationPayloadProjection,
     OperationProjection, OperationProvider, ProgramError, ProvenanceScope, RegionInterface, TypeError,
-    TypeIdentityRenaming, Typed, Value, ValueDomainDispatch, ValueProjection, deserialize_bounded_string,
-    infer_projected_operation_output_types, infer_projected_operation_region_input_types,
+    TypeIdentityRenaming, Typed, Value, ValueDomainDispatch, ValueProjection, infer_projected_operation_output_types,
+    infer_projected_operation_region_input_types,
 };
 use crate::tracing::{Tracer, TracingContext};
 

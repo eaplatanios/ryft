@@ -8,8 +8,7 @@ use ryft_macros::Parameter;
 use crate::arrays::sharding::ShardingError;
 use crate::arrays::sharding::meshes::{LogicalMesh, MeshAxisType, render_mesh_axis_name};
 use crate::parameters::Parameter;
-use crate::programs::deserialize_bounded_records;
-use crate::programs::serialization::deserialize_bounded_strings;
+use crate::programs::serialization::{deserialize_bounded_records, deserialize_bounded_strings};
 
 /// Describes how a single dimension of an array/tensor is distributed across [`LogicalMesh`] axes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

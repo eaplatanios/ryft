@@ -60,14 +60,14 @@ use crate::partial::{
     PartiallyEvaluatableOperation, PartitionedProgram, ResidualDemandSplit, ResidualInputSource,
     ResidualPolicyReference,
 };
+use crate::programs::serialization::{SerializationEncoder, SerializationError};
 use crate::programs::{
     AttachedRegions, InputRegionProvenance, Instruction, MaybeZero, Operation, OperationBoundaryPruning,
     OperationFormatter, OperationPayloadProjection, OperationProjection, OperationProvider, OutputRegionProvenance,
     Program, ProgramError, ReferenceDischargeContext, ReferenceDischargeDriver, ReferenceDischargePolicy,
     ReferenceDischargeValue, ReferenceDischargeableOperation, Region, RegionDataFlow, RegionInterface, RegionLiveness,
-    RegionRef, RegionRole, RegionSlot, SemanticKeyEncoder, SerializationEncoder, SerializationError, Transform,
-    TransformArtifact, Type, TypeError, TypeIdentityRenaming, TypeRefinements, Typed, TypedProgram, Value,
-    ValueProjection,
+    RegionRef, RegionRole, RegionSlot, SemanticKeyEncoder, Transform, TransformArtifact, Type, TypeError,
+    TypeIdentityRenaming, TypeRefinements, Typed, TypedProgram, Value, ValueProjection,
 };
 use crate::tracing::{Tracer, TracingContext};
 

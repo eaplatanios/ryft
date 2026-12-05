@@ -38,10 +38,12 @@ use crate::operations::manipulation::scattering::{
 };
 use crate::operations::manipulation::transposition::Transpose;
 use crate::partial::PartiallyEvaluatableOperation;
+use crate::programs::serialization::{
+    SerializationDecoder, SerializationEncoder, SerializationError, deserialize_bounded_records,
+};
 use crate::programs::{
     LiteralIdentity, MaybeZero, Operation, OperationFormatter, OperationProjection, ProgramError, RegionInterface,
-    SerializationDecoder, SerializationEncoder, SerializationError, TypeError, TypeIdentityRenaming, Typed, Value,
-    ValueDomainDispatch, ValueProjection, deserialize_bounded_records,
+    TypeError, TypeIdentityRenaming, Typed, Value, ValueDomainDispatch, ValueProjection,
 };
 use crate::tracing::TracingContext;
 
@@ -2230,10 +2232,10 @@ mod tests {
     use crate::operations::collectives::parallel_vary::ParallelVaryOperation;
     use crate::parameters::{Parameter, Placeholder};
     use crate::partial::PartialValue;
+    use crate::programs::serialization::MAXIMUM_SERIALIZED_RECORDS;
     use crate::programs::{
-        EffectClasses, EmptyRegionDriver, MAXIMUM_SERIALIZED_RECORDS, OperationProvider, Program, ProgramBuilder,
-        ReferenceDischargeContext, ReferenceDischargeValue, ReferenceDischargeableOperation, TypedProgram,
-        ValueDirectDispatch,
+        EffectClasses, EmptyRegionDriver, OperationProvider, Program, ProgramBuilder, ReferenceDischargeContext,
+        ReferenceDischargeValue, ReferenceDischargeableOperation, TypedProgram, ValueDirectDispatch,
     };
     use crate::tests::hash_of;
     use crate::tracing::{DomainTracingContext, Trace, Tracer, TracingContext};

@@ -35,9 +35,10 @@ use crate::operations::manipulation::transposition::Transpose;
 use crate::operations::sharding::reshard::Reshard;
 use crate::operations::sharding::{LockstepDomain, LockstepOperation, LockstepValue};
 use crate::partial::{PartialValue, PartiallyEvaluatableOperation};
+use crate::programs::serialization::deserialize_bounded_records;
 use crate::programs::{
     MaybeZero, Operation, OperationFormatter, ProgramError, RegionInterface, Type, TypeError, Typed, Value,
-    ValueDomainDispatch, ValueProjection, deserialize_bounded_records,
+    ValueDomainDispatch, ValueProjection,
 };
 use crate::tracing::{Tracer, TracingContext};
 

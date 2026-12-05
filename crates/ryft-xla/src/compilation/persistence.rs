@@ -3,10 +3,12 @@ use std::time::Duration;
 use prost::Message;
 use serde::{Deserialize, Serialize};
 
+use ryft_core::programs::serialization::{
+    SerializationDecoder, SerializationEncoder, SerializationError, SerializedDimensionVariable,
+};
 use ryft_core::{
     ArrayType, Device, DeviceMesh, ExternalReferenceBinding, LogicalMesh, ReferenceSource, SemanticKeyEncoder,
-    SerializationDecoder, SerializationEncoder, SerializationError, SerializedArrayType, SerializedDimensionVariable,
-    Sharding,
+    SerializedArrayType, Sharding,
 };
 use ryft_pjrt::protos::CompilationOptions as PjrtCompilationOptions;
 use ryft_pjrt::{BufferType, LoadOptions};

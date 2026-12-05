@@ -48,9 +48,12 @@ use crate::operations::{
     decode_dimension_arithmetic, encode_dimension_arithmetic, encode_dimension_arithmetic_key,
 };
 use crate::partial::{PartialEvaluationContext, PartialEvaluationDriver, PartialEvaluationValue};
+use crate::programs::serialization::{
+    SerializableOperation, SerializationDecoder, SerializationEncoder, SerializationError,
+};
 use crate::programs::{
-    Operation, OperationProjection, ProgramError, SemanticKeyEncoder, SemanticKeyOperation, SerializableOperation,
-    SerializationDecoder, SerializationEncoder, SerializationError, TypeError, Value, ValueProjection,
+    Operation, OperationProjection, ProgramError, SemanticKeyEncoder, SemanticKeyOperation, TypeError, Value,
+    ValueProjection,
 };
 
 /// [`Operation`] family for ordinary staged [`Program`](crate::Program)s over [`Array`]s.
@@ -1593,7 +1596,9 @@ impl SerializableOperation<ArrayIrValue<Array>> for ArrayIrOperation<Array> {
             Self::Condition(_) => SerializedArrayIrOperation::Condition,
             Self::While(inner) => SerializedArrayIrOperation::While(*inner),
             Self::Scan(inner) => SerializedArrayIrOperation::Scan(inner.encode(encoder)?),
+            Self::Rematerialize(_) => return Err(SerializationError::unsupported(format!("`{}`", self.name()))),
             Self::LinearCall(inner) => SerializedArrayIrOperation::LinearCall(inner.clone()),
+            Self::Call(_) => return Err(SerializationError::unsupported(format!("`{}`", self.name()))),
             Self::RngBitGenerator(inner) => SerializedArrayIrOperation::RngBitGenerator(inner.encode(encoder)?),
             Self::Assert(inner) => {
                 encoder.validate_string(inner.message())?;
@@ -1603,9 +1608,7 @@ impl SerializableOperation<ArrayIrValue<Array>> for ArrayIrOperation<Array> {
                 }
                 SerializedArrayIrOperation::Assert(inner.clone())
             }
-            Self::Rematerialize(_) | Self::Call(_) | Self::Guard(_) => {
-                return Err(SerializationError::unsupported(format!("`{}`", self.name())));
-            }
+            Self::Guard(_) => return Err(SerializationError::unsupported(format!("`{}`", self.name()))),
             Self::Cast(inner) => SerializedArrayIrOperation::Cast(inner.encode::<ArrayIrValue<Array>>(encoder)?),
             Self::CustomCall(_)
             | Self::Composite(_)
@@ -1952,10 +1955,12 @@ mod tests {
     };
     use crate::parameters::Placeholder;
     use crate::partial::{PartialEvaluationContext, PartialValue, ResidualPolicyReference};
+    use crate::programs::serialization::{
+        MAXIMUM_SERIALIZED_RECORDS, MAXIMUM_SERIALIZED_STRING_BYTES, SerializedProgram,
+    };
     use crate::programs::{
-        Atom, AtomId, EffectClass, EffectClasses, LiteralIdentity, MAXIMUM_SERIALIZED_RECORDS,
-        MAXIMUM_SERIALIZED_STRING_BYTES, Operation, OperationProjection, Program, ProgramBuilder, ProgramError,
-        ReferenceAccessOperation, ReferenceType, RegionInterface, SerializedProgram, Type, TypeError,
+        Atom, AtomId, EffectClass, EffectClasses, LiteralIdentity, Operation, OperationProjection, Program,
+        ProgramBuilder, ProgramError, ReferenceAccessOperation, ReferenceType, RegionInterface, Type, TypeError,
         TypeIdentityPosition, TypeIdentityRenaming, Typed, TypedProgram, Value, ValueProjection,
     };
     use crate::tests::hash_of;

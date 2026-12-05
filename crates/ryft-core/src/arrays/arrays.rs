@@ -25,10 +25,12 @@ use crate::arrays::types::dimensions::{Dimension, Shape, StaticShape};
 use crate::contexts::EagerContext;
 use crate::operations::ElementType;
 use crate::parameters::Parameter;
+use crate::programs::serialization::{
+    MAXIMUM_SERIALIZED_LITERAL_BYTES, SerializableValue, SerializationDecoder, SerializationEncoder, SerializationError,
+};
 use crate::programs::{
-    Concretizable, LiteralIdentity, MAXIMUM_SERIALIZED_LITERAL_BYTES, ProgramError, SerializableValue,
-    SerializationDecoder, SerializationEncoder, SerializationError, TypeError, Typed, Value, ValueDirectDispatch,
-    ValueProjection, literal_bytes,
+    Concretizable, LiteralIdentity, ProgramError, TypeError, Typed, Value, ValueDirectDispatch, ValueProjection,
+    literal_bytes,
 };
 
 /// Dense multidimensional [`Value`] whose [`Type`](crate::Type) is an [`ArrayType`]. It is the reference array value

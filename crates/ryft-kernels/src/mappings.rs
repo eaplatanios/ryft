@@ -69,14 +69,16 @@
 use std::fmt::Display;
 use std::hash::{Hash, Hasher};
 
+use ryft_core::programs::serialization::{
+    SerializationDecoder, SerializationEncoder, SerializationError, SerializedProgram,
+};
 use ryft_core::{
     Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayReferenceTransform, ArraySliceAxis, Atom, AtomId, Context,
     Dimension, DimensionAddOperation, DimensionDivOperation, DimensionMaxOperation, DimensionMinOperation,
     DimensionMulOperation, DimensionOperation, DimensionPowOperation, DimensionRefinements, DimensionRemOperation,
     DimensionSubOperation, DimensionValue, EagerContext, FlatProgram, MAX_DIMENSION_EXTENT, Operation,
     OperationFoldReplacement, Parameter, Placeholder, Program, ProgramBuilder, ProgramError, ProgramKey,
-    ReferenceViewOverlap, SemanticKeyEncoder, SerializationDecoder, SerializationEncoder, SerializationError,
-    SerializedProgram, Shape, TypeError, Typed, TypedProgram,
+    ReferenceViewOverlap, SemanticKeyEncoder, Shape, TypeError, Typed, TypedProgram,
 };
 use ryft_macros::Parameter;
 use serde::{Deserialize, Serialize};

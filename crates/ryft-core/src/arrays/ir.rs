@@ -16,10 +16,12 @@ use crate::arrays::types::ir::{ArrayIrType, SerializedArrayIrType};
 use crate::contexts::{Context, EagerContext};
 use crate::macros::check_count;
 use crate::parameters::Parameter;
+use crate::programs::serialization::{
+    SerializableValue, SerializationDecoder, SerializationEncoder, SerializationError,
+};
 use crate::programs::{
-    Concretizable, LiteralIdentity, OperationProjection, ProgramError, ReferenceId, ReferenceType, SerializableValue,
-    SerializationDecoder, SerializationEncoder, SerializationError, Type, TypeError, TypeIdentityRenaming, Typed,
-    Value, ValueDirectDispatch, ValueProjection,
+    Concretizable, LiteralIdentity, OperationProjection, ProgramError, ReferenceId, ReferenceType, Type, TypeError,
+    TypeIdentityRenaming, Typed, Value, ValueDirectDispatch, ValueProjection,
 };
 
 /// [`Value`]-level counterpart to [`ArrayIrType`] that is used by [`Program`](crate::Program)s that may contain

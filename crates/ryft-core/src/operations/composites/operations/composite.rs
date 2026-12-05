@@ -43,13 +43,13 @@ use crate::partial::{
     PartialEvaluationContext, PartialEvaluationDriver, PartialEvaluationValue, PartialValue,
     PartiallyEvaluatableOperation,
 };
+use crate::programs::serialization::{SerializationEncoder, SerializationError};
 use crate::programs::{
     AttachedRegions, EffectsSummary, InputRegionProvenance, MaybeZero, Operation, OperationBoundaryPruning,
     OperationFormatter, OperationProvider, OutputRegionProvenance, ProgramBuilder, ProgramError, ReferenceBoundary,
     ReferenceDischargeContext, ReferenceDischargeDriver, ReferenceDischargePolicy, ReferenceDischargeValue,
     ReferenceDischargeableOperation, RegionDataFlow, RegionInterface, RegionLiveness, RegionRef, RegionSlot,
-    SemanticKeyEncoder, SerializationEncoder, SerializationError, Type, TypeError, TypeIdentityRenaming, Typed,
-    TypedProgram, Value,
+    SemanticKeyEncoder, Type, TypeError, TypeIdentityRenaming, Typed, TypedProgram, Value,
 };
 use crate::tracing::{TracingContext, TracingScope};
 

@@ -104,10 +104,9 @@ pub const MAXIMUM_SERIALIZED_REGION_DEPTH: usize = 128;
 /// nesting depth, so untrusted documents cannot be allowed to nest tiles up to the record budget.
 pub const MAXIMUM_SERIALIZED_LAYOUT_TILES: usize = 16;
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Deserializes a sequence of at most [`MAXIMUM_SERIALIZED_RECORDS`] elements without trusting the deserializer's
 /// reported size hint when allocating.
+#[inline]
 pub fn deserialize_bounded_records<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
 ) -> Result<Vec<T>, D::Error> {
@@ -116,19 +115,22 @@ pub fn deserialize_bounded_records<'de, D: Deserializer<'de>, T: Deserialize<'de
 
 /// Deserializes a sequence of at most `LIMIT` elements without trusting the deserializer's reported size hint when
 /// allocating. [`deserialize_bounded_records`] is the instance of this function for [`MAXIMUM_SERIALIZED_RECORDS`].
-pub(crate) fn deserialize_bounded_collection<'de, D: Deserializer<'de>, T: Deserialize<'de>, const LIMIT: usize>(
+#[inline]
+pub fn deserialize_bounded_collection<'de, D: Deserializer<'de>, T: Deserialize<'de>, const LIMIT: usize>(
     deserializer: D,
 ) -> Result<Vec<T>, D::Error> {
     Ok(BoundedCollection::<T, LIMIT>::deserialize(deserializer)?.0)
 }
 
 /// Deserializes a UTF-8 string of at most [`MAXIMUM_SERIALIZED_STRING_BYTES`] bytes.
+#[inline]
 pub fn deserialize_bounded_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
     Ok(BoundedString::deserialize(deserializer)?.0)
 }
 
 /// Deserializes an optional UTF-8 string whose value, when present, has at most [`MAXIMUM_SERIALIZED_STRING_BYTES`]
 /// bytes.
+#[inline]
 pub fn deserialize_bounded_optional_string<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
@@ -137,7 +139,8 @@ pub fn deserialize_bounded_optional_string<'de, D: Deserializer<'de>>(
 
 /// Deserializes a sequence of at most [`MAXIMUM_SERIALIZED_RECORDS`] UTF-8 strings, each of at most
 /// [`MAXIMUM_SERIALIZED_STRING_BYTES`] bytes.
-pub(crate) fn deserialize_bounded_strings<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+#[inline]
+pub fn deserialize_bounded_strings<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
     let strings = BoundedCollection::<BoundedString, MAXIMUM_SERIALIZED_RECORDS>::deserialize(deserializer)?;
     Ok(strings.0.into_iter().map(|value| value.0).collect())
 }
@@ -199,7 +202,7 @@ pub(crate) mod literal_bytes {
         fn visit_str<E: serde::de::Error>(self, digits: &str) -> Result<Self::Value, E> {
             let digits = digits.as_bytes();
             Self::validate_byte_count(digits.len() / 2)?;
-            if digits.len() % 2 != 0 {
+            if !digits.len().is_multiple_of(2) {
                 return Err(E::custom("serialized literal has an odd number of hexadecimal digits"));
             }
             let value = |digit: u8| match digit {
@@ -209,7 +212,7 @@ pub(crate) mod literal_bytes {
                     Err(E::custom("serialized literal contains a character that is not a lowercase hexadecimal digit"))
                 }
             };
-            digits.chunks_exact(2).map(|pair| Ok((value(pair[0])? << 4) | value(pair[1])?)).collect()
+            digits.as_chunks::<2>().0.iter().map(|pair| Ok((value(pair[0])? << 4) | value(pair[1])?)).collect()
         }
 
         fn visit_bytes<E: serde::de::Error>(self, bytes: &[u8]) -> Result<Self::Value, E> {
@@ -291,12 +294,13 @@ pub(crate) mod f64_vec_bits {
     }
 }
 
-/// Wire record for one nominal [`DimensionVariable`] entry in a document's shared identity table.
-///
-/// [`DimensionVariable`] uses this explicit table record rather than deriving [`Serialize`] and [`Deserialize`]
-/// directly because each table slot must mint exactly one shared allocation referenced by index across the document,
-/// semantic keys project out the diagnostic `name`, and bound validation runs in
-/// [`SerializationDecoder::from_variables`] after envelope schema version checks.
+// TODO(eaplatanios): Review from here onwards.
+
+/// Wire record for one nominal [`DimensionVariable`] entry in a document's shared identity table. [`DimensionVariable`]
+/// uses this explicit table record rather than deriving [`Serialize`] and [`Deserialize`] directly because each table
+/// slot must mint exactly one shared allocation referenced by index across the document, semantic keys project out the
+/// diagnostic `name`, and bound validation runs in [`SerializationDecoder::from_variables`] after envelope schema
+/// version checks.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SerializedDimensionVariable {

@@ -81,10 +81,10 @@ use crate::parameters::Placeholder;
 use crate::partial::{
     PartialEvaluationContext, PartialEvaluationDriver, PartialEvaluationValue, PartiallyEvaluatableOperation,
 };
+use crate::programs::serialization::{SerializationDecoder, SerializationEncoder, SerializationError};
 use crate::programs::{
-    MaybeZero, Operation, OperationFormatter, OperationProjection, ProgramBuilder, ProgramError, RegionInterface,
-    SerializationDecoder, SerializationEncoder, SerializationError, Type, TypeError, TypeIdentityRenaming,
-    TypeRefinements, Typed, Value, ValueDomainDispatch, ValueProjection, f64_bits,
+    MaybeZero, Operation, OperationFormatter, OperationProjection, ProgramBuilder, ProgramError, RegionInterface, Type,
+    TypeError, TypeIdentityRenaming, TypeRefinements, Typed, Value, ValueDomainDispatch, ValueProjection, f64_bits,
 };
 use crate::tracing::{Tracer, TracingContext};
 

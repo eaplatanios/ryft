@@ -57,16 +57,18 @@ use std::collections::BTreeSet;
 use std::fmt::Display;
 use std::hash::Hash;
 
+use ryft_core::programs::serialization::{
+    SerializationDecoder, SerializationEncoder, SerializationError, SerializedProgram, deserialize_bounded_records,
+};
 use ryft_core::{
     Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayReferenceTransform, ArraySliceAxis, ArrayType,
     ArrayTypeRefinements, DataType, Dimension, DimensionBounds, DimensionFromScalar, DimensionFromScalarOperation,
     DimensionType, DimensionVariable, EagerContext, EffectClass, EffectClasses, Effects, EffectsSummary, FlatProgram,
     InputRegionProvenance, InstructionId, LogicalMesh, Operation, OperationFormatter, PadOperation, Placeholder,
     ProgramBuilder, ProgramError, ProgramKey, ReferenceAccessDescriptor, ReferenceAccessMode, ReferenceAccessOperation,
-    ReferenceType, RegionInterface, RegionRef, RegionSlot, SemanticKeyEncoder, SerializationDecoder,
-    SerializationEncoder, SerializationError, SerializedArrayType, SerializedDimension, SerializedProgram, Sharding,
-    Tracer, TracingContext, Type, TypeError, TypeIdentityRenaming, TypeRefinements, Typed, TypedProgram,
-    deserialize_bounded_records,
+    ReferenceType, RegionInterface, RegionRef, RegionSlot, SemanticKeyEncoder, SerializedArrayType,
+    SerializedDimension, Sharding, Tracer, TracingContext, Type, TypeError, TypeIdentityRenaming, TypeRefinements,
+    Typed, TypedProgram,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;

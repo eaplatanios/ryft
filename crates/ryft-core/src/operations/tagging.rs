@@ -60,9 +60,10 @@ use crate::interpretation::{InterpretableOperation, InterpretationDriver};
 use crate::macros::{check_count, impl_differentiable_elementwise_operation};
 use crate::operations::Capability;
 use crate::partial::PartiallyEvaluatableOperation;
+use crate::programs::serialization::deserialize_bounded_string;
 use crate::programs::{
     Operation, OperationFormatter, OperationPayloadProjection, ProgramError, RegionInterface, Type, TypeError, Value,
-    ValueDomainDispatch, ValueProjection, deserialize_bounded_string,
+    ValueDomainDispatch, ValueProjection,
 };
 
 /// Canonical operation name for [`TagOperation`].
@@ -257,7 +258,8 @@ mod tests {
     };
     use crate::operations::SinOperation;
     use crate::parameters::Placeholder;
-    use crate::programs::{EffectClasses, EmptyRegionDriver, MAXIMUM_SERIALIZED_STRING_BYTES, ProgramBuilder};
+    use crate::programs::serialization::MAXIMUM_SERIALIZED_STRING_BYTES;
+    use crate::programs::{EffectClasses, EmptyRegionDriver, ProgramBuilder};
     use crate::tracing::{DomainTracer, Trace, Tracer, TracingContext};
 
     use super::*;

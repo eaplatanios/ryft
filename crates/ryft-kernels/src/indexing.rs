@@ -76,12 +76,13 @@ use std::fmt::Display;
 use std::sync::LazyLock;
 
 use ryft_core::macros::check_count;
+use ryft_core::programs::serialization::{SerializationError, deserialize_bounded_records};
 use ryft_core::{
     Array, ArrayIrType, ArrayIrValue, ArrayReferenceTransform, ArraySliceAxis, ArrayType, DataType, EagerContext,
     EffectClass, EffectClasses, Effects, InterpretableOperation, InterpretationDriver, MAX_DIMENSION_EXTENT,
     MeshAxisType, Operation, OperationFormatter, Pad, ProgramError, ReferenceAccessDescriptor, ReferenceAccessMode,
-    ReferenceAccessOperation, ReferenceEffect, ReferenceTransform, RegionInterface, SerializationError, Sharding,
-    ShardingDimension, Slice, TypeError, Typed, UnreducedKind, deserialize_bounded_records, infer_reference_view_type,
+    ReferenceAccessOperation, ReferenceEffect, ReferenceTransform, RegionInterface, Sharding, ShardingDimension, Slice,
+    TypeError, Typed, UnreducedKind, infer_reference_view_type,
 };
 use serde::{Deserialize, Serialize};
 

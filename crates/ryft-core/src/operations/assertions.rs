@@ -124,14 +124,16 @@ use crate::partial::{
     PartialEvaluationContext, PartialEvaluationDriver, PartialEvaluationValue, PartialValue,
     PartiallyEvaluatableOperation,
 };
-use crate::programs::serialization::deserialize_bounded_strings;
+use crate::programs::serialization::{
+    SerializationEncoder, SerializationError, SerializedDimensionVariable, deserialize_bounded_string,
+    deserialize_bounded_strings,
+};
 use crate::programs::{
     Concretizable, EffectClass, EffectClasses, Effects, MaybeZero, Operation, OperationFormatter,
     OperationPayloadProjection, OperationProvider, ProgramError, ReferenceAccessMode, ReferenceDischargeContext,
     ReferenceDischargeDriver, ReferenceDischargePolicy, ReferenceDischargeValue, ReferenceDischargeableOperation,
-    ReferenceEffect, ReferenceMemberType, RegionInterface, SemanticKeyEncoder, SerializationEncoder,
-    SerializationError, SerializedDimensionVariable, Type, TypeError, TypeIdentity, TypeIdentityRenaming,
-    TypeRefinements, Typed, Value, ValueDomainDispatch, ValueProjection, deserialize_bounded_string,
+    ReferenceEffect, ReferenceMemberType, RegionInterface, SemanticKeyEncoder, Type, TypeError, TypeIdentity,
+    TypeIdentityRenaming, TypeRefinements, Typed, Value, ValueDomainDispatch, ValueProjection,
 };
 
 use crate::tracing::{Tracer, TracingContext};

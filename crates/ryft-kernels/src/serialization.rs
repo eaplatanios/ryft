@@ -40,10 +40,12 @@
 //! [`KernelSource`] performs bounded structural decoding only, and [`KernelDefinition::from_source`] rejects any
 //! schema version other than the current one with [`KernelSerializationError::Schema`].
 
-use ryft_core::{
-    Array, ArrayIrValue, ArrayReferenceTransform, Program, ProgramError, ProgramKey, SemanticKeyEncoder,
+use ryft_core::programs::serialization::{
     SerializationDecoder, SerializationEncoder, SerializationError, SerializedDimensionVariable, SerializedProgram,
-    TypeError, deserialize_bounded_records,
+    deserialize_bounded_records,
+};
+use ryft_core::{
+    Array, ArrayIrValue, ArrayReferenceTransform, Program, ProgramError, ProgramKey, SemanticKeyEncoder, TypeError,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
@@ -257,15 +259,15 @@ pub(crate) fn encode_semantic_key<Extension: KernelExtension>(
 mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
+    use ryft_core::programs::serialization::MAXIMUM_SERIALIZED_RECORDS;
     use ryft_core::{
         AddOperation, ArrayIrOperation, ArrayIrType, ArrayOperation, ArrayReferenceTransform,
         ArrayReferenceTransformIndex, ArrayType, BroadcastOperation, ConditionOperation, ConstantOperation, Context,
         DataType, Dimension, DimensionBounds, DimensionValue, DimensionVariable, DynamicBroadcastOperation,
         EffectClass, GatherDimensionNumbers, GatherOperation, GuardOperation, Layout, LogicalMesh,
-        MAX_DIMENSION_EXTENT, MAXIMUM_SERIALIZED_RECORDS, MeshAxis, MeshAxisType, Placeholder, PrintOperation,
-        ProgramBuilder, ReferenceAccessOperation, ReferenceReadOperation, ReferenceSwapOperation,
-        ReferenceWriteOperation, Shape, Sharding, StridedLayout, Tile, TileDimension, TiledLayout, Typed,
-        ZeroOperation, bf16, f8e4m3fn, i4,
+        MAX_DIMENSION_EXTENT, MeshAxis, MeshAxisType, Placeholder, PrintOperation, ProgramBuilder,
+        ReferenceAccessOperation, ReferenceReadOperation, ReferenceSwapOperation, ReferenceWriteOperation, Shape,
+        Sharding, StridedLayout, Tile, TileDimension, TiledLayout, Typed, ZeroOperation, bf16, f8e4m3fn, i4,
     };
     use ryft_macros::kernel;
 

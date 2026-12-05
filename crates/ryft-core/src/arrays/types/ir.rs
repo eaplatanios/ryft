@@ -13,11 +13,11 @@ use crate::arrays::types::dimensions::{
     DimensionTypeRefinements, DimensionVariable, SerializedDimension,
 };
 use crate::parameters::Parameter;
+use crate::programs::serialization::{SerializationDecoder, SerializationEncoder, SerializationError};
 use crate::programs::types::{derive_signature_identity_renaming, type_signature_pairs};
 use crate::programs::{
-    ReferenceMemberType, ReferenceType, SerializationDecoder, SerializationEncoder, SerializationError, Type,
-    TypeError, TypeIdentityClass, TypeIdentityPosition, TypeIdentityRenaming, TypeRefinements,
-    type_identities_needing_runtime_checks,
+    ReferenceMemberType, ReferenceType, Type, TypeError, TypeIdentityClass, TypeIdentityPosition, TypeIdentityRenaming,
+    TypeRefinements, type_identities_needing_runtime_checks,
 };
 
 /// [`Type`] vocabulary of Ryft's array Intermediate Representation (IR), whose values may be ordinary arrays,
@@ -602,7 +602,7 @@ mod tests {
 
     use crate::arrays::types::data::DataType::F32;
     use crate::arrays::types::dimensions::{Dimension, DimensionBounds, DimensionError, Shape};
-    use crate::programs::SerializedDimensionVariable;
+    use crate::programs::serialization::SerializedDimensionVariable;
 
     use super::*;
 

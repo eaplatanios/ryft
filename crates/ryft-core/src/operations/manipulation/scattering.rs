@@ -45,9 +45,10 @@ use crate::operations::manipulation::gathering::{
 use crate::operations::manipulation::reshaping::{DynamicReshape, Reshape};
 use crate::operations::manipulation::transposition::Transpose;
 use crate::partial::PartiallyEvaluatableOperation;
+use crate::programs::serialization::deserialize_bounded_records;
 use crate::programs::{
     MaybeZero, Operation, OperationFormatter, OperationProjection, ProgramError, RegionInterface, TypeError, Typed,
-    Value, ValueDomainDispatch, ValueProjection, deserialize_bounded_records,
+    Value, ValueDomainDispatch, ValueProjection,
 };
 use crate::tracing::{Tracer, TracingContext};
 
@@ -2405,10 +2406,13 @@ mod tests {
     use crate::operations::reductions::{Reduce, ReductionKind};
     use crate::parameters::Placeholder;
     use crate::partial::PartialValue;
+    use crate::programs::serialization::{
+        MAXIMUM_SERIALIZED_RECORDS, SerializableOperation, SerializationDecoder, SerializationEncoder,
+        SerializationError,
+    };
     use crate::programs::{
-        EffectClasses, EmptyRegionDriver, MAXIMUM_SERIALIZED_RECORDS, Program, ProgramBuilder,
-        ReferenceDischargeContext, ReferenceDischargeValue, ReferenceDischargeableOperation, SerializableOperation,
-        SerializationDecoder, SerializationEncoder, SerializationError, TypedProgram,
+        EffectClasses, EmptyRegionDriver, Program, ProgramBuilder, ReferenceDischargeContext, ReferenceDischargeValue,
+        ReferenceDischargeableOperation, TypedProgram,
     };
     use crate::tracing::{DomainTracingContext, Trace};
 

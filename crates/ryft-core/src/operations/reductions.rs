@@ -99,9 +99,10 @@ use crate::operations::manipulation::conversions::{ConvertElementType, ConvertEl
 use crate::operations::manipulation::slicing::Slice;
 use crate::operations::sharding::reshard::Reshard;
 use crate::partial::PartiallyEvaluatableOperation;
+use crate::programs::serialization::deserialize_bounded_records;
 use crate::programs::{
     MaybeZero, Operation, OperationFormatter, OperationProjection, OperationProvider, ProgramError, RegionInterface,
-    TypeError, Typed, Value, ValueDomainDispatch, deserialize_bounded_records,
+    TypeError, Typed, Value, ValueDomainDispatch,
 };
 use crate::tracing::TracingContext;
 
@@ -2405,10 +2406,11 @@ mod tests {
     };
     use crate::parameters::Placeholder;
     use crate::partial::PartialValue;
-    use crate::programs::{
-        EmptyRegionDriver, MAXIMUM_SERIALIZED_RECORDS, MaybeZero, ProgramBuilder, ProgramError, SerializableOperation,
-        SerializationDecoder, SerializationEncoder, SerializationError, Typed,
+    use crate::programs::serialization::{
+        MAXIMUM_SERIALIZED_RECORDS, SerializableOperation, SerializationDecoder, SerializationEncoder,
+        SerializationError,
     };
+    use crate::programs::{EmptyRegionDriver, MaybeZero, ProgramBuilder, ProgramError, Typed};
     use crate::tracing::{DomainTracer, Trace, TracingContext};
 
     use super::*;

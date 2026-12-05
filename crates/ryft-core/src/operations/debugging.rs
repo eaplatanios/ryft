@@ -71,9 +71,10 @@ use crate::interpretation::{InterpretableOperation, InterpretationDriver};
 use crate::macros::{check_count, impl_differentiable_elementwise_operation};
 use crate::operations::Capability;
 use crate::partial::PartiallyEvaluatableOperation;
+use crate::programs::serialization::deserialize_bounded_string;
 use crate::programs::{
     EffectClass, EffectClasses, Effects, Operation, OperationFormatter, ProgramError, RegionInterface, Type, TypeError,
-    Value, ValueDomainDispatch, ValueProjection, deserialize_bounded_string,
+    Value, ValueDomainDispatch, ValueProjection,
 };
 
 /// Canonical operation name for [`PrintOperation`].

@@ -23,9 +23,10 @@ use crate::operations::manipulation::broadcasting::BroadcastOperation;
 use crate::operations::reductions::ReductionKind;
 use crate::operations::sharding::{LockstepDomain, LockstepOperation, LockstepValue};
 use crate::partial::PartiallyEvaluatableOperation;
+use crate::programs::serialization::deserialize_bounded_string;
 use crate::programs::{
     MaybeZero, Operation, OperationFormatter, OperationProvider, ProgramError, RegionInterface, TypeError, Typed,
-    Value, ValueDomainDispatch, ValueProjection, deserialize_bounded_string,
+    Value, ValueDomainDispatch, ValueProjection,
 };
 
 /// Name of [`ParallelVaryOperation`].

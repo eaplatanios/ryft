@@ -336,7 +336,10 @@ use crate::partial::{
     PartialEvaluationContext, PartialEvaluationDriver, PartialEvaluationValue, PartialValue,
     PartiallyEvaluatableOperation, ResidualInputSource,
 };
-use crate::programs::serialization::deserialize_bounded_strings;
+use crate::programs::serialization::{
+    SerializationDecoder, SerializationEncoder, SerializationError, deserialize_bounded_records,
+    deserialize_bounded_strings,
+};
 use crate::programs::{
     AtomId, AttachedRegions, Concretizable, EffectClass, EffectClasses, ErasedOperation, FlatProgram,
     InputRegionProvenance, Instruction, MaybeZero, Operation, OperationBoundaryPruning, OperationFormatter,
@@ -345,9 +348,8 @@ use crate::programs::{
     ReferenceDischargePolicy, ReferenceDischargeRegionBoundary, ReferenceDischargeRegionBoundaryInsertion,
     ReferenceDischargeRegionInput, ReferenceDischargeRegionOutput, ReferenceDischargeValue,
     ReferenceDischargeableOperation, ReferenceRoot, ReferenceType, Region, RegionArena, RegionDataFlow, RegionDriver,
-    RegionInterface, RegionLiveness, RegionRef, RegionReplayMappings, RegionRole, RegionSlot, ReplayRegionDriver,
-    SerializationDecoder, SerializationEncoder, SerializationError, Type, TypeError, Typed, TypedProgram, Value,
-    ValueDirectDispatch, ValueProjection, deserialize_bounded_records,
+    RegionInterface, RegionLiveness, RegionRef, RegionReplayMappings, RegionRole, RegionSlot, ReplayRegionDriver, Type,
+    TypeError, Typed, TypedProgram, Value, ValueDirectDispatch, ValueProjection,
 };
 use crate::tracing::{DomainTracer, DomainTracingContext, Tracer, TracingContext, TracingScope};
 

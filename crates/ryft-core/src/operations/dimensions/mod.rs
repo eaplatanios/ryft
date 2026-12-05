@@ -87,9 +87,9 @@ use crate::arrays::{
 };
 use crate::macros::check_count;
 use crate::parameters::Parameter;
+use crate::programs::serialization::{SerializationDecoder, SerializationEncoder, SerializationError};
 use crate::programs::{
-    EffectClass, Operation, OperationFoldOutput, SemanticKeyEncoder, SerializationDecoder, SerializationEncoder,
-    SerializationError, Type, TypeError, TypeIdentityRenaming,
+    EffectClass, Operation, OperationFoldOutput, SemanticKeyEncoder, Type, TypeError, TypeIdentityRenaming,
 };
 
 pub mod dimension_add;
@@ -379,7 +379,8 @@ mod tests {
     use crate::arrays::{Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, DimensionValue};
     use crate::operations::arithmetic::{Add, Div, Mul, Pow, Rem, SaturatingSub, Sub};
     use crate::operations::extrema::{Max, Min};
-    use crate::programs::{ProgramError, SerializedDimensionVariable};
+    use crate::programs::serialization::SerializedDimensionVariable;
+    use crate::programs::ProgramError;
     use crate::tracing::{Tracer, TracingContext};
 
     use super::*;

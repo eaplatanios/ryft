@@ -17,10 +17,10 @@ use crate::macros::{
 use crate::operations::{Capability, ConstantOperation, DimensionConstant};
 use crate::parameters::Parameter;
 use crate::partial::PartiallyEvaluatableOperation;
+use crate::programs::serialization::{SerializationDecoder, SerializationEncoder, SerializationError};
 use crate::programs::{
-    Operation, OperationFormatter, ProgramError, ProjectedValue, RegionInterface, SerializationDecoder,
-    SerializationEncoder, SerializationError, Type, TypeError, TypeIdentityRenaming, Typed, Value, ValueDomainDispatch,
-    ValueProjection,
+    Operation, OperationFormatter, ProgramError, ProjectedValue, RegionInterface, Type, TypeError,
+    TypeIdentityRenaming, Typed, Value, ValueDomainDispatch, ValueProjection,
 };
 use crate::tracing::Tracer;
 

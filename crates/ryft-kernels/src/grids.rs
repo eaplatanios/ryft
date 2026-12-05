@@ -40,10 +40,12 @@ use std::fmt::Display;
 use std::iter::FusedIterator;
 use std::ops::Index;
 
+use ryft_core::programs::serialization::{
+    SerializationDecoder, SerializationEncoder, SerializationError, deserialize_bounded_optional_string,
+};
 use ryft_core::{
     Axis, AxisError, Dimension, DimensionError, DimensionVariable, MAX_DIMENSION_EXTENT, Parameter, SemanticKeyEncoder,
-    SerializationDecoder, SerializationEncoder, SerializationError, SerializedDimension, TypeError,
-    TypeIdentityRenaming, deserialize_bounded_optional_string,
+    SerializedDimension, TypeError, TypeIdentityRenaming,
 };
 use ryft_macros::Parameter;
 use serde::{Deserialize, Serialize};
@@ -575,7 +577,8 @@ mod tests {
     use std::collections::HashMap;
 
     use pretty_assertions::assert_eq;
-    use ryft_core::{DimensionBounds, MAXIMUM_SERIALIZED_STRING_BYTES};
+    use ryft_core::DimensionBounds;
+    use ryft_core::programs::serialization::MAXIMUM_SERIALIZED_STRING_BYTES;
 
     use super::*;
 

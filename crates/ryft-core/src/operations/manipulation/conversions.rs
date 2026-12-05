@@ -108,11 +108,13 @@ use crate::partial::{
     PartialEvaluationContext, PartialEvaluationDriver, PartialEvaluationValue, PartialValue,
     PartiallyEvaluatableOperation,
 };
+use crate::programs::serialization::{
+    SerializableValue, SerializationDecoder, SerializationEncoder, SerializationError, deserialize_bounded_records,
+};
 use crate::programs::{
     EffectClass, EffectClasses, Effects, MaybeZero, Operation, OperationFoldOutput, OperationFormatter,
-    OperationProvider, ProgramError, RegionInterface, SerializableValue, SerializationDecoder, SerializationEncoder,
-    SerializationError, Type, TypeError, TypeIdentityPosition, TypeIdentityRenaming, TypeRefinements, Typed, Value,
-    ValueDomainDispatch, deserialize_bounded_records,
+    OperationProvider, ProgramError, RegionInterface, Type, TypeError, TypeIdentityPosition, TypeIdentityRenaming,
+    TypeRefinements, Typed, Value, ValueDomainDispatch,
 };
 use crate::tracing::{Tracer, TracingContext};
 
@@ -2514,10 +2516,8 @@ mod tests {
     use crate::operations::dimensions::dimension_from_scalar::DimensionFromScalarOperation;
     use crate::parameters::Placeholder;
     use crate::partial::PartialValue;
-    use crate::programs::{
-        EffectClasses, Effects, EmptyRegionDriver, MAXIMUM_SERIALIZED_RECORDS, ProgramBuilder, ReferenceType,
-        SerializedDimensionVariable, Typed,
-    };
+    use crate::programs::serialization::{MAXIMUM_SERIALIZED_RECORDS, SerializedDimensionVariable};
+    use crate::programs::{EffectClasses, Effects, EmptyRegionDriver, ProgramBuilder, ReferenceType, Typed};
     use crate::tests::ProjectedMemberType;
 
     use super::*;

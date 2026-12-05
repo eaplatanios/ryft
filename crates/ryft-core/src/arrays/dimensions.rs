@@ -12,9 +12,12 @@ use crate::arrays::types::dimensions::{
 };
 use crate::contexts::EagerContext;
 use crate::parameters::Parameter;
+use crate::programs::serialization::{
+    SerializableValue, SerializationDecoder, SerializationEncoder, SerializationError,
+};
 use crate::programs::{
-    Concretizable, LiteralIdentity, ProgramError, SerializableValue, SerializationDecoder, SerializationEncoder,
-    SerializationError, Type, TypeError, TypeIdentityRenaming, Typed, Value, ValueDirectDispatch,
+    Concretizable, LiteralIdentity, ProgramError, Type, TypeError, TypeIdentityRenaming, Typed, Value,
+    ValueDirectDispatch,
 };
 
 /// Checked host representation of a first-class runtime [`Dimension`] value. Its eager domain performs checked host

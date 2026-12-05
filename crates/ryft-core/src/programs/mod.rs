@@ -164,13 +164,6 @@ pub use regions::{
     RegionDataFlowSource, RegionDataFlowSources, RegionDriver, RegionId, RegionInterface, RegionKey, RegionLiveness,
     RegionRef, RegionReplayMappings, RegionRole, RegionSlot, ReplayRegionDriver,
 };
-pub use serialization::{
-    MAXIMUM_SERIALIZED_LAYOUT_TILES, MAXIMUM_SERIALIZED_LITERAL_BYTES, MAXIMUM_SERIALIZED_PROVENANCE_DEPTH,
-    MAXIMUM_SERIALIZED_RECORDS, MAXIMUM_SERIALIZED_REGION_DEPTH, MAXIMUM_SERIALIZED_STRING_BYTES, ProgramDocument,
-    SerializableOperation, SerializableValue, SerializationDecoder, SerializationEncoder, SerializationError,
-    SerializedDimensionVariable, SerializedProgram, deserialize_bounded_optional_string, deserialize_bounded_records,
-    deserialize_bounded_string,
-};
 pub use statistics::{AttachedRegionStatistics, ProgramStatistics, RegionStatistics};
 pub use transforms::{RegionContentIdentity, Transform, TransformArtifact, TransformCache};
 pub use types::{Type, TypeError, TypeRefinements, Typed, TypedProgram, type_identities_needing_runtime_checks};

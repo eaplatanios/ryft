@@ -55,13 +55,15 @@ use std::fmt::Display;
 use std::sync::{LazyLock, Mutex};
 
 use ryft_core::macros::{check_count, check_types};
+use ryft_core::programs::serialization::{
+    SerializationDecoder, SerializationEncoder, SerializationError, deserialize_bounded_records,
+};
 use ryft_core::{
     Add, Array, ArrayAddressing, ArrayIrType, ArrayIrValue, ArrayReference, ArrayReferenceTransform, ArrayType,
     DataType, DimensionVariable, Domain, EagerContext, EffectClasses, Effects, InterpretableOperation,
     InterpretationDriver, Operation, OperationFormatter, ProgramError, ReferenceAccessDescriptor, ReferenceAccessMode,
-    ReferenceAccessOperation, ReferenceEffect, ReferenceTransform, ReferenceType, RegionInterface,
-    SerializationDecoder, SerializationEncoder, SerializationError, SerializedArrayType, ShardingDimension, Type,
-    TypeError, TypeIdentityRenaming, Typed, deserialize_bounded_records, infer_reference_view_type,
+    ReferenceAccessOperation, ReferenceEffect, ReferenceTransform, ReferenceType, RegionInterface, SerializedArrayType,
+    ShardingDimension, Type, TypeError, TypeIdentityRenaming, Typed, infer_reference_view_type,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -1459,10 +1461,11 @@ fn interpret_masked_memory(
 mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
+    use ryft_core::programs::serialization::{MAXIMUM_SERIALIZED_RECORDS, SerializableOperation};
     use ryft_core::{
-        ArrayReferenceTransformIndex, ArraySliceAxis, Context, Dimension, DimensionBounds, Layout, LogicalMesh,
-        MAXIMUM_SERIALIZED_RECORDS, Memory, MeshAxis, MeshAxisType, ReferenceError, SerializableOperation, Shape,
-        Sharding, StridedLayout, UnreducedKind, check_operation_type_inference,
+        ArrayReferenceTransformIndex, ArraySliceAxis, Context, Dimension, DimensionBounds, Layout, LogicalMesh, Memory,
+        MeshAxis, MeshAxisType, ReferenceError, Shape, Sharding, StridedLayout, UnreducedKind,
+        check_operation_type_inference,
     };
 
     use crate::operations::KernelOperation;
