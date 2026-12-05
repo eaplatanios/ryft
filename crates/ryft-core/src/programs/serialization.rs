@@ -284,15 +284,13 @@ pub(crate) mod f64_vec_bits {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Stateful encoder that interns nominal [`DimensionVariable`] identities in occurrence order and enforces transport
 /// resource budgets across everything that it encodes.
 #[derive(Clone, Debug)]
 pub struct SerializationEncoder {
-    /// Whether this encoder produces a portable wire representation, which enforces the resource budgets and keeps
-    /// diagnostic names and provenance. It is `false` only for the encoder that a
-    /// [`SemanticKeyEncoder`](crate::programs::keys::SemanticKeyEncoder) owns.
+    /// Whether this encoder produces a portable wire representation, which enforces the resource
+    /// budgets and keeps diagnostic names and provenance. It is `false` only for the encoder that
+    /// a [`SemanticKeyEncoder`](crate::SemanticKeyEncoder) owns.
     portable: bool,
 
     /// Assigned table index for each registered [`DimensionVariable`].
@@ -337,10 +335,10 @@ impl SerializationEncoder {
         Self { portable: false, ..Self::new() }
     }
 
-    /// Returns this [`SerializationEncoder`] with its record budget replaced by `maximum_records` (e.g., [`usize::MAX`]
-    /// when only trusted readers decode what it encodes). A single collection stays bounded by
+    /// Returns this [`SerializationEncoder`] with its record budget replaced by `maximum_records` (e.g.,
+    /// [`usize::MAX`] when only trusted readers decode what it encodes). A single collection stays bounded by
     /// [`MAXIMUM_SERIALIZED_RECORDS`] whatever the budget is, and a reader needs a decoder with at least the same
-    /// budget (refer to [`SerializationDecoder::with_maximum_records`]).
+    /// budget. Refer to [`SerializationDecoder::with_maximum_records`] for more information.
     #[inline]
     pub fn with_maximum_records(mut self, maximum_records: usize) -> Self {
         self.maximum_records = maximum_records;
@@ -349,7 +347,7 @@ impl SerializationEncoder {
 
     /// Returns this [`SerializationEncoder`] with its literal budget replaced by `maximum_literal_bytes` (e.g.,
     /// [`usize::MAX`] when only trusted readers decode what it encodes). A reader needs a decoder with at least the
-    /// same budget (refer to [`SerializationDecoder::with_maximum_literal_bytes`]).
+    /// same budget. Refer to [`SerializationDecoder::with_maximum_literal_bytes`] for more information.
     #[inline]
     pub fn with_maximum_literal_bytes(mut self, maximum_literal_bytes: usize) -> Self {
         self.maximum_literal_bytes = maximum_literal_bytes;
@@ -369,7 +367,7 @@ impl SerializationEncoder {
         &self.variables
     }
 
-    /// Returns the record budget of this encoder, which [`Self::validate_records`] enforces.
+    /// Returns the record budget of this encoder, which [`Self::reserve_records`] enforces.
     #[inline]
     pub const fn maximum_records(&self) -> usize {
         self.maximum_records
@@ -381,41 +379,21 @@ impl SerializationEncoder {
         self.maximum_literal_bytes
     }
 
-    /// Validates and accumulates the `count` records of one collection against [`Self::maximum_records`]. The
-    /// collection itself must also fit [`MAXIMUM_SERIALIZED_RECORDS`], which parsing enforces for every collection
-    /// whatever the budget of the reader is.
-    pub fn validate_records(&mut self, count: usize) -> Result<(), SerializationError> {
-        if !self.portable {
-            return Ok(());
-        }
-        let maximum_records = self.maximum_records;
-        self.total_records = self
-            .total_records
-            .checked_add(count)
-            .filter(|&total| total <= maximum_records)
-            .ok_or_else(|| SerializationError::unsupported(format!("record count exceeding {maximum_records}")))?;
-        if count > MAXIMUM_SERIALIZED_RECORDS {
-            return Err(SerializationError::unsupported(format!(
-                "collection of more than {MAXIMUM_SERIALIZED_RECORDS} records",
-            )));
-        }
-        Ok(())
-    }
-
     /// Validates that `value` does not exceed [`MAXIMUM_SERIALIZED_STRING_BYTES`].
     pub fn validate_string(&self, value: &str) -> Result<(), SerializationError> {
         if self.portable && value.len() > MAXIMUM_SERIALIZED_STRING_BYTES {
             return Err(SerializationError::unsupported(format!(
-                "string byte length {} exceeding {MAXIMUM_SERIALIZED_STRING_BYTES}",
+                "string byte length {} exceeding {}",
                 value.len(),
+                MAXIMUM_SERIALIZED_STRING_BYTES,
             )));
         }
         Ok(())
     }
 
     /// Validates the tile nesting of `layout` against [`MAXIMUM_SERIALIZED_LAYOUT_TILES`] and charges its nested
-    /// records against the transport budget.
-    pub(crate) fn validate_layout(&mut self, layout: &Layout) -> Result<(), SerializationError> {
+    /// records against [`Self::maximum_records`].
+    pub fn validate_layout(&mut self, layout: &Layout) -> Result<(), SerializationError> {
         if self.portable
             && let Layout::Tiled(layout) = layout
             && layout.tiles().len() > MAXIMUM_SERIALIZED_LAYOUT_TILES
@@ -424,15 +402,40 @@ impl SerializationEncoder {
                 "tiled layout with more than {MAXIMUM_SERIALIZED_LAYOUT_TILES} tiles",
             )));
         }
-        self.validate_records(layout.record_count())
+        self.reserve_records(layout.record_count())
     }
 
-    /// Validates the mesh axis names and charges the nested records of `sharding` against the transport budget.
-    pub(crate) fn validate_sharding(&mut self, sharding: &Sharding) -> Result<(), SerializationError> {
+    /// Validates the mesh axis names of `sharding` against [`MAXIMUM_SERIALIZED_STRING_BYTES`] and charges its nested
+    /// records against [`Self::maximum_records`].
+    pub fn validate_sharding(&mut self, sharding: &Sharding) -> Result<(), SerializationError> {
         for axis in sharding.mesh().axes() {
             self.validate_string(axis.name())?;
         }
-        self.validate_records(sharding.record_count())
+        self.reserve_records(sharding.record_count())
+    }
+
+    /// Reserves the `count` records of one collection against [`Self::maximum_records`]. The
+    /// collection itself must also fit [`MAXIMUM_SERIALIZED_RECORDS`], which parsing enforces for every collection
+    /// whatever the budget of the reader is.
+    pub fn reserve_records(&mut self, count: usize) -> Result<(), SerializationError> {
+        if !self.portable {
+            return Ok(());
+        }
+
+        let maximum_records = self.maximum_records;
+        self.total_records = self
+            .total_records
+            .checked_add(count)
+            .filter(|&total| total <= maximum_records)
+            .ok_or_else(|| SerializationError::unsupported(format!("record count exceeding {maximum_records}")))?;
+
+        if count > MAXIMUM_SERIALIZED_RECORDS {
+            return Err(SerializationError::unsupported(format!(
+                "collection of more than {MAXIMUM_SERIALIZED_RECORDS} records",
+            )));
+        }
+
+        Ok(())
     }
 
     /// Reserves `bytes` of physical literal storage against [`Self::maximum_literal_bytes`].
@@ -440,6 +443,7 @@ impl SerializationEncoder {
         if !self.portable {
             return Ok(());
         }
+
         let maximum_literal_bytes = self.maximum_literal_bytes;
         self.literal_bytes = self
             .literal_bytes
@@ -448,11 +452,12 @@ impl SerializationEncoder {
             .ok_or_else(|| {
                 SerializationError::unsupported(format!("literal storage exceeding {maximum_literal_bytes} bytes"))
             })?;
+
         Ok(())
     }
 
     /// Returns the sequential table index of `variable`, registering it on first encounter. A new variable is encoded
-    /// with [`DimensionVariable::encode`] and counts one record toward [`Self::validate_records`].
+    /// with [`DimensionVariable::encode`] and counts one record toward [`Self::reserve_records`].
     pub fn identity(&mut self, variable: &DimensionVariable) -> Result<usize, SerializationError> {
         if let Some(&index) = self.identities.get(variable) {
             return Ok(index);
@@ -460,18 +465,19 @@ impl SerializationEncoder {
 
         // Charge one record for the new identity table entry and record its sequential index.
         let wire = variable.encode(self)?;
-        self.validate_records(1)?;
+
+        self.reserve_records(1)?;
+
         let index = self.variables.len();
         self.variables.push(wire);
         self.identities.insert(variable.clone(), index);
         Ok(index)
     }
 
-    /// Runs `encode` against a fresh local identity table while keeping this encoder's cumulative budgets, and restores
-    /// the outer identity table before returning.
-    ///
-    /// Operations with locally scoped declared identities (e.g., [`GuardOperation`](crate::operations::GuardOperation))
-    /// use this helper so that their local identities are numbered independently of the enclosing identity table.
+    /// Runs `encode` against a fresh local identity table while keeping this encoder's cumulative budgets, and
+    /// restores the outer identity table before returning. Operations with locally scoped declared identities (e.g.,
+    /// [`GuardOperation`](crate::operations::GuardOperation)) use this helper so that their local identities are
+    /// numbered independently of the enclosing identity table.
     pub fn with_local_identities<T, F>(
         &mut self,
         encode: F,
@@ -502,6 +508,8 @@ impl Default for SerializationEncoder {
         Self::new()
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Stateful decoder that resolves nominal [`DimensionVariable`] table indices and enforces cumulative record and
 /// literal budgets across everything that it decodes.
@@ -542,7 +550,7 @@ impl SerializationDecoder {
     pub fn from_variables(variables: Vec<SerializedDimensionVariable>) -> Result<Self, SerializationError> {
         // Charge the variable table itself against the record budget before reconstructing entries.
         let mut decoder = Self::new(Vec::new());
-        decoder.validate_records(variables.len())?;
+        decoder.reserve_records(variables.len())?;
 
         decoder.variables = variables.into_iter().map(DimensionVariable::decode).collect::<Result<Vec<_>, _>>()?;
         Ok(decoder)
@@ -582,7 +590,7 @@ impl SerializationDecoder {
         &self.variables
     }
 
-    /// Returns the record budget of this decoder, which [`Self::validate_records`] enforces.
+    /// Returns the record budget of this decoder, which [`Self::reserve_records`] enforces.
     #[inline]
     pub const fn maximum_records(&self) -> usize {
         self.maximum_records
@@ -594,8 +602,8 @@ impl SerializationDecoder {
         self.maximum_literal_bytes
     }
 
-    /// Validates and accumulates `count` decoded records against [`Self::maximum_records`].
-    pub fn validate_records(&self, count: usize) -> Result<(), SerializationError> {
+    /// Reserves `count` decoded records against [`Self::maximum_records`].
+    pub fn reserve_records(&self, count: usize) -> Result<(), SerializationError> {
         let total = self
             .total_records
             .get()
@@ -754,7 +762,7 @@ impl<V: SerializableValue, O: SerializableOperation<V>> Program<V, O, Vec<V>, Ve
     pub fn decode(wire: ProgramWire<V, O>, decoder: &SerializationDecoder) -> Result<Self, SerializationError> {
         // Charge the region list against the cumulative record budget and check that the entry index is in bounds
         // before decoding any region payloads.
-        decoder.validate_records(wire.regions.len())?;
+        decoder.reserve_records(wire.regions.len())?;
         if wire.entry >= wire.regions.len() {
             return Err(SerializationError::invalid("entry region is out of bounds"));
         }
@@ -763,10 +771,10 @@ impl<V: SerializableValue, O: SerializableOperation<V>> Program<V, O, Vec<V>, Ve
         let mut depths = Vec::with_capacity(wire.regions.len());
         for (region_index, region) in wire.regions.into_iter().enumerate() {
             // Validate cumulative record counts and check that every region input and output atom index is in bounds.
-            decoder.validate_records(region.atoms.len())?;
-            decoder.validate_records(region.inputs.len())?;
-            decoder.validate_records(region.outputs.len())?;
-            decoder.validate_records(region.instructions.len())?;
+            decoder.reserve_records(region.atoms.len())?;
+            decoder.reserve_records(region.inputs.len())?;
+            decoder.reserve_records(region.outputs.len())?;
+            decoder.reserve_records(region.instructions.len())?;
 
             let atom_count = region.atoms.len();
             let validate_atoms = |indices: &[usize]| -> Result<(), SerializationError> {
@@ -782,9 +790,9 @@ impl<V: SerializableValue, O: SerializableOperation<V>> Program<V, O, Vec<V>, Ve
             // structural references fail fast and cannot exceed the region nesting budget.
             let mut max_child_depth = 0usize;
             for instruction in &region.instructions {
-                decoder.validate_records(instruction.inputs.len())?;
-                decoder.validate_records(instruction.outputs.len())?;
-                decoder.validate_records(instruction.regions.len())?;
+                decoder.reserve_records(instruction.inputs.len())?;
+                decoder.reserve_records(instruction.outputs.len())?;
+                decoder.reserve_records(instruction.regions.len())?;
                 validate_atoms(&instruction.inputs)?;
                 validate_atoms(&instruction.outputs)?;
                 for &attached in &instruction.regions {
@@ -838,7 +846,7 @@ impl<V: SerializableValue, O: SerializableOperation<V>> Program<V, O, Vec<V>, Ve
                         ));
                     }
                     for path in instruction.reference_transforms {
-                        decoder.validate_records(path.transforms.len())?;
+                        decoder.reserve_records(path.transforms.len())?;
                         for transform in &path.transforms {
                             O::validate_decoded_transform(transform, decoder)?;
                         }
@@ -1032,7 +1040,7 @@ where
     Input: Parameterized<V>,
     Output: Parameterized<V>,
 {
-    wire_encoder(encoder).validate_records(program.regions().len())?;
+    wire_encoder(encoder).reserve_records(program.regions().len())?;
     let mut depths = Vec::with_capacity(program.regions().len());
     let regions = program
         .regions()
@@ -1040,10 +1048,10 @@ where
         .enumerate()
         .map(|(region_index, region)| {
             // Account for the region's atom, boundary, and instruction sequences against the record budget.
-            wire_encoder(encoder).validate_records(region.atoms().len())?;
-            wire_encoder(encoder).validate_records(region.input_ids().len())?;
-            wire_encoder(encoder).validate_records(region.output_ids().len())?;
-            wire_encoder(encoder).validate_records(region.instructions().len())?;
+            wire_encoder(encoder).reserve_records(region.atoms().len())?;
+            wire_encoder(encoder).reserve_records(region.input_ids().len())?;
+            wire_encoder(encoder).reserve_records(region.output_ids().len())?;
+            wire_encoder(encoder).reserve_records(region.instructions().len())?;
 
             // Verify that every attached region precedes this one in the arena and enforce the maximum region DAG depth
             // that a portable encoder accepts.
@@ -1085,9 +1093,9 @@ where
                 .instructions()
                 .iter()
                 .map(|instruction| {
-                    wire_encoder(encoder).validate_records(instruction.inputs().len())?;
-                    wire_encoder(encoder).validate_records(instruction.outputs().len())?;
-                    wire_encoder(encoder).validate_records(instruction.regions().len())?;
+                    wire_encoder(encoder).reserve_records(instruction.inputs().len())?;
+                    wire_encoder(encoder).reserve_records(instruction.outputs().len())?;
+                    wire_encoder(encoder).reserve_records(instruction.regions().len())?;
 
                     // Extract the reference transform path of every accessed reference input and charge it
                     // against the record budget.
@@ -1096,7 +1104,7 @@ where
                     let mut reference_transforms = Vec::new();
                     for (input_index, descriptor) in descriptors.iter().enumerate() {
                         let Some(descriptor) = descriptor else { continue };
-                        wire_encoder(encoder).validate_records(descriptor.transforms().len())?;
+                        wire_encoder(encoder).reserve_records(descriptor.transforms().len())?;
                         for transform in descriptor.transforms() {
                             O::validate_encoded_transform(transform, wire_encoder(encoder))?;
                         }
@@ -1899,15 +1907,15 @@ mod tests {
         // The budget can be lowered or raised. A single collection stays bounded by the limit that parsing enforces.
         let mut strict = SerializationEncoder::new().with_maximum_records(3);
         assert_eq!(strict.maximum_records(), 3);
-        assert_eq!(strict.validate_records(3), Ok(()));
-        assert_eq!(strict.validate_records(1), Err(SerializationError::unsupported("record count exceeding 3")));
+        assert_eq!(strict.reserve_records(3), Ok(()));
+        assert_eq!(strict.reserve_records(1), Err(SerializationError::unsupported("record count exceeding 3")));
 
         let mut lenient = SerializationEncoder::new().with_maximum_records(usize::MAX);
         assert_eq!(lenient.maximum_records(), usize::MAX);
-        assert_eq!(lenient.validate_records(MAXIMUM_SERIALIZED_RECORDS), Ok(()));
-        assert_eq!(lenient.validate_records(MAXIMUM_SERIALIZED_RECORDS), Ok(()));
+        assert_eq!(lenient.reserve_records(MAXIMUM_SERIALIZED_RECORDS), Ok(()));
+        assert_eq!(lenient.reserve_records(MAXIMUM_SERIALIZED_RECORDS), Ok(()));
         assert_eq!(
-            lenient.validate_records(MAXIMUM_SERIALIZED_RECORDS + 1),
+            lenient.reserve_records(MAXIMUM_SERIALIZED_RECORDS + 1),
             Err(SerializationError::unsupported(format!(
                 "collection of more than {MAXIMUM_SERIALIZED_RECORDS} records",
             ))),
@@ -1930,23 +1938,23 @@ mod tests {
     }
 
     #[test]
-    fn test_serialization_encoder_validate_records() {
+    fn test_serialization_encoder_reserve_records() {
         // The budget is cumulative and a rejected charge leaves it unchanged.
         let mut encoder = SerializationEncoder::new();
-        assert_eq!(encoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 1), Ok(()));
+        assert_eq!(encoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 1), Ok(()));
         assert_eq!(
-            encoder.validate_records(2),
+            encoder.reserve_records(2),
             Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
-        assert_eq!(encoder.validate_records(1), Ok(()));
+        assert_eq!(encoder.reserve_records(1), Ok(()));
         assert_eq!(
-            encoder.validate_records(usize::MAX),
+            encoder.reserve_records(usize::MAX),
             Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
 
         // A semantic key has no record budget.
         let mut key_encoder = SerializationEncoder::for_semantic_key();
-        assert_eq!(key_encoder.validate_records(MAXIMUM_SERIALIZED_RECORDS + 1), Ok(()));
+        assert_eq!(key_encoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS + 1), Ok(()));
     }
 
     #[test]
@@ -1978,11 +1986,11 @@ mod tests {
         let mut encoder = SerializationEncoder::new();
         assert_eq!(encoder.validate_layout(&nested(MAXIMUM_SERIALIZED_LAYOUT_TILES)), Ok(()));
         assert_eq!(
-            encoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - (1 + 2 * MAXIMUM_SERIALIZED_LAYOUT_TILES)),
+            encoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - (1 + 2 * MAXIMUM_SERIALIZED_LAYOUT_TILES)),
             Ok(()),
         );
         assert_eq!(
-            encoder.validate_records(1),
+            encoder.reserve_records(1),
             Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
         assert_eq!(
@@ -1995,9 +2003,9 @@ mod tests {
         // A strided layout charges one record per stride.
         let mut encoder = SerializationEncoder::new();
         assert_eq!(encoder.validate_layout(&Layout::Strided(StridedLayout::new(vec![8, 4]))), Ok(()));
-        assert_eq!(encoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 2), Ok(()));
+        assert_eq!(encoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 2), Ok(()));
         assert_eq!(
-            encoder.validate_records(1),
+            encoder.reserve_records(1),
             Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
 
@@ -2020,9 +2028,9 @@ mod tests {
         // A sharding charges its mesh axes, its dimensions, and the axes of every sharded dimension.
         let mut encoder = SerializationEncoder::new();
         assert_eq!(encoder.validate_sharding(&sharding("data")), Ok(()));
-        assert_eq!(encoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 5), Ok(()));
+        assert_eq!(encoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 5), Ok(()));
         assert_eq!(
-            encoder.validate_records(1),
+            encoder.reserve_records(1),
             Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
 
@@ -2079,7 +2087,7 @@ mod tests {
                 SerializedDimensionVariable::new("columns", 0, None),
             ],
         );
-        assert_eq!(encoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 2), Ok(()));
+        assert_eq!(encoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 2), Ok(()));
         assert_eq!(encoder.identity(&columns), Ok(1));
         assert_eq!(
             encoder.identity(&DimensionVariable::new("extra", DimensionBounds::unbounded())),
@@ -2148,7 +2156,7 @@ mod tests {
 
         // Local encodings are charged against the budgets of the encoder, and the outer table is restored even when the
         // local encoding fails.
-        assert_eq!(encoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 4), Ok(()));
+        assert_eq!(encoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 4), Ok(()));
         assert_eq!(
             encoder.with_local_identities(|encoder| encoder.identity(&rows)),
             Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
@@ -2187,9 +2195,9 @@ mod tests {
         assert_eq!(decoder.variable(0), Ok(decoded_rows));
 
         // The table itself is charged against the record budget of the decoder.
-        assert_eq!(decoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 1), Ok(()));
+        assert_eq!(decoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 1), Ok(()));
         assert_eq!(
-            decoder.validate_records(1),
+            decoder.reserve_records(1),
             Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
 
@@ -2221,13 +2229,13 @@ mod tests {
     fn test_serialization_decoder_with_maximum_records() {
         let strict = SerializationDecoder::new(Vec::new()).with_maximum_records(3);
         assert_eq!(strict.maximum_records(), 3);
-        assert_eq!(strict.validate_records(3), Ok(()));
-        assert_eq!(strict.validate_records(1), Err(SerializationError::invalid("record count exceeds 3")));
+        assert_eq!(strict.reserve_records(3), Ok(()));
+        assert_eq!(strict.reserve_records(1), Err(SerializationError::invalid("record count exceeds 3")));
 
         let lenient = SerializationDecoder::new(Vec::new()).with_maximum_records(usize::MAX);
         assert_eq!(lenient.maximum_records(), usize::MAX);
-        assert_eq!(lenient.validate_records(MAXIMUM_SERIALIZED_RECORDS), Ok(()));
-        assert_eq!(lenient.validate_records(MAXIMUM_SERIALIZED_RECORDS), Ok(()));
+        assert_eq!(lenient.reserve_records(MAXIMUM_SERIALIZED_RECORDS), Ok(()));
+        assert_eq!(lenient.reserve_records(MAXIMUM_SERIALIZED_RECORDS), Ok(()));
     }
 
     #[test]
@@ -2246,17 +2254,17 @@ mod tests {
     }
 
     #[test]
-    fn test_serialization_decoder_validate_records() {
+    fn test_serialization_decoder_reserve_records() {
         // The budget is cumulative and a rejected charge leaves it unchanged.
         let decoder = SerializationDecoder::new(Vec::new());
-        assert_eq!(decoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 1), Ok(()));
+        assert_eq!(decoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 1), Ok(()));
         assert_eq!(
-            decoder.validate_records(2),
+            decoder.reserve_records(2),
             Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
-        assert_eq!(decoder.validate_records(1), Ok(()));
+        assert_eq!(decoder.reserve_records(1), Ok(()));
         assert_eq!(
-            decoder.validate_records(usize::MAX),
+            decoder.reserve_records(usize::MAX),
             Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
     }
@@ -2582,7 +2590,7 @@ mod tests {
 
         // A program that needs more records than the cumulative budget of its decoder has left.
         let exhausted_decoder = SerializationDecoder::new(Vec::new());
-        assert_eq!(exhausted_decoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 1), Ok(()));
+        assert_eq!(exhausted_decoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 1), Ok(()));
         assert_eq!(
             TestProgram::decode(wire, &exhausted_decoder).unwrap_err(),
             SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}")),

@@ -2089,23 +2089,23 @@ impl ShardMapOperation {
             for axis in mesh.axes() {
                 encoder.validate_string(axis.name())?;
             }
-            encoder.validate_records(mesh.axes().len())?;
+            encoder.reserve_records(mesh.axes().len())?;
         }
 
-        encoder.validate_records(boundary.input_shardings.len())?;
-        encoder.validate_records(boundary.output_shardings.len())?;
+        encoder.reserve_records(boundary.input_shardings.len())?;
+        encoder.reserve_records(boundary.output_shardings.len())?;
         for sharding in boundary.input_shardings.iter().chain(&boundary.output_shardings) {
             encoder.validate_sharding(sharding)?;
         }
 
-        encoder.validate_records(boundary.manual_axes.len())?;
+        encoder.reserve_records(boundary.manual_axes.len())?;
         for axis_name in &boundary.manual_axes {
             encoder.validate_string(axis_name)?;
         }
 
-        encoder.validate_records(self.input_types.len())?;
-        encoder.validate_records(self.output_types.len())?;
-        encoder.validate_records(self.output_forwarding.len())?;
+        encoder.reserve_records(self.input_types.len())?;
+        encoder.reserve_records(self.output_types.len())?;
+        encoder.reserve_records(self.output_forwarding.len())?;
         if encoder.is_portable() {
             let rebuilt = ShardMapBoundary::from_serialized_parts(
                 boundary.mesh.clone(),
@@ -2145,19 +2145,19 @@ impl ShardMapOperation {
         decoder: &SerializationDecoder,
     ) -> Result<Self, SerializationError> {
         for mesh in std::iter::once(&wire.mesh).chain(&wire.caller_mesh) {
-            decoder.validate_records(mesh.axes().len())?;
+            decoder.reserve_records(mesh.axes().len())?;
         }
 
-        decoder.validate_records(wire.input_shardings.len())?;
-        decoder.validate_records(wire.output_shardings.len())?;
+        decoder.reserve_records(wire.input_shardings.len())?;
+        decoder.reserve_records(wire.output_shardings.len())?;
         for sharding in wire.input_shardings.iter().chain(&wire.output_shardings) {
-            decoder.validate_records(sharding.record_count())?;
+            decoder.reserve_records(sharding.record_count())?;
         }
 
-        decoder.validate_records(wire.manual_axes.len())?;
-        decoder.validate_records(wire.input_types.len())?;
-        decoder.validate_records(wire.output_types.len())?;
-        decoder.validate_records(wire.output_forwarding.len())?;
+        decoder.reserve_records(wire.manual_axes.len())?;
+        decoder.reserve_records(wire.input_types.len())?;
+        decoder.reserve_records(wire.output_types.len())?;
+        decoder.reserve_records(wire.output_forwarding.len())?;
         let boundary = ShardMapBoundary::from_serialized_parts(
             wire.mesh,
             wire.caller_mesh,

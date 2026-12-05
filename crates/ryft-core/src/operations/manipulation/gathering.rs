@@ -628,11 +628,11 @@ impl GatherOperation<Array> {
         &self,
         encoder: &mut SerializationEncoder,
     ) -> Result<SerializedGatherOperation, SerializationError> {
-        encoder.validate_records(self.dimensions.offset_dimensions.len())?;
-        encoder.validate_records(self.dimensions.collapsed_slice_dimensions.len())?;
-        encoder.validate_records(self.dimensions.start_index_map.len())?;
-        encoder.validate_records(self.dimensions.batching_dimensions.len())?;
-        encoder.validate_records(self.slice_sizes.len())?;
+        encoder.reserve_records(self.dimensions.offset_dimensions.len())?;
+        encoder.reserve_records(self.dimensions.collapsed_slice_dimensions.len())?;
+        encoder.reserve_records(self.dimensions.start_index_map.len())?;
+        encoder.reserve_records(self.dimensions.batching_dimensions.len())?;
+        encoder.reserve_records(self.slice_sizes.len())?;
         if let Some(sharding) = self.output_sharding() {
             encoder.validate_sharding(sharding)?;
         }
@@ -651,13 +651,13 @@ impl GatherOperation<Array> {
         wire: SerializedGatherOperation,
         decoder: &SerializationDecoder,
     ) -> Result<Self, SerializationError> {
-        decoder.validate_records(wire.dimensions.offset_dimensions.len())?;
-        decoder.validate_records(wire.dimensions.collapsed_slice_dimensions.len())?;
-        decoder.validate_records(wire.dimensions.start_index_map.len())?;
-        decoder.validate_records(wire.dimensions.batching_dimensions.len())?;
-        decoder.validate_records(wire.slice_sizes.len())?;
+        decoder.reserve_records(wire.dimensions.offset_dimensions.len())?;
+        decoder.reserve_records(wire.dimensions.collapsed_slice_dimensions.len())?;
+        decoder.reserve_records(wire.dimensions.start_index_map.len())?;
+        decoder.reserve_records(wire.dimensions.batching_dimensions.len())?;
+        decoder.reserve_records(wire.slice_sizes.len())?;
         if let Some(sharding) = &wire.output_sharding {
-            decoder.validate_records(sharding.record_count())?;
+            decoder.reserve_records(sharding.record_count())?;
         }
         Ok(Self::new(wire.dimensions, wire.slice_sizes)
             .with_mode(GatherMode::decode(wire.mode, decoder)?)
@@ -2723,10 +2723,10 @@ mod tests {
         // Record budgets account for `dimensions`, `slice_sizes`, `output_sharding`, and the fill literal's shape.
         let total_records = 4 + 3 + 4;
         let mut budget_encoder = SerializationEncoder::new();
-        budget_encoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - total_records).unwrap();
+        budget_encoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - total_records).unwrap();
         configured.encode(&mut budget_encoder).unwrap();
         assert_eq!(
-            budget_encoder.validate_records(1),
+            budget_encoder.reserve_records(1),
             Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
     }
@@ -2789,7 +2789,7 @@ mod tests {
         // Record budgets account for `dimensions`, `slice_sizes`, `output_sharding`, and the fill literal's shape.
         let total_records = 4 + 3 + 4;
         let budget_decoder = SerializationDecoder::new(Vec::new());
-        budget_decoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - total_records).unwrap();
+        budget_decoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - total_records).unwrap();
         assert_eq!(
             GatherOperation::decode(
                 serde_json::from_value::<SerializedGatherOperation>(configured_json).unwrap(),
@@ -2798,7 +2798,7 @@ mod tests {
             Ok(configured),
         );
         assert_eq!(
-            budget_decoder.validate_records(1),
+            budget_decoder.reserve_records(1),
             Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
     }

@@ -3428,17 +3428,17 @@ mod tests {
         // All 4 dimension lists charge against the record budget (2 + 2 + 1 + 1 = 6 records).
         let operation = ArrayOperation::<Array>::Dot(DotOperation::new(dimensions.clone()));
         let mut encoder = SerializationEncoder::new();
-        encoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 6).unwrap();
+        encoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 6).unwrap();
         let wire = operation.encode(&[], &mut encoder).unwrap();
         assert_eq!(
-            encoder.validate_records(1),
+            encoder.reserve_records(1),
             Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
         let decoder = SerializationDecoder::new(Vec::new());
-        decoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 6).unwrap();
+        decoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 6).unwrap();
         assert_eq!(ArrayOperation::decode(wire, &[], &decoder), Ok(operation));
         assert_eq!(
-            decoder.validate_records(1),
+            decoder.reserve_records(1),
             Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
 
@@ -4204,18 +4204,18 @@ mod tests {
         // `dimensions` has 1 + 1 + 0 + 0 = 2 records, and `sharding` has 1 mesh axis + 2 dimensions + 1 sharded axis
         // name = 4 records, totaling 6 records.
         let mut encoder = SerializationEncoder::new();
-        encoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 6).unwrap();
+        encoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 6).unwrap();
         let operation = ArrayOperation::<Array>::Dot(configured);
         let wire = operation.encode(&[], &mut encoder).unwrap();
         assert_eq!(
-            encoder.validate_records(1),
+            encoder.reserve_records(1),
             Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
         let decoder = SerializationDecoder::new(Vec::new());
-        decoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 6).unwrap();
+        decoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 6).unwrap();
         assert_eq!(ArrayOperation::decode(wire, &[], &decoder), Ok(operation));
         assert_eq!(
-            decoder.validate_records(1),
+            decoder.reserve_records(1),
             Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
 

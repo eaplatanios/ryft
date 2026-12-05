@@ -261,7 +261,7 @@ impl SerializableOperation<Array> for ArrayOperation<Array> {
             Self::Imaginary(_) => SerializedArrayOperation::Imaginary,
             Self::Conjugate(_) => SerializedArrayOperation::Conjugate,
             Self::Reduce(inner) => {
-                encoder.validate_records(inner.axes().len())?;
+                encoder.reserve_records(inner.axes().len())?;
                 if let Some(sharding) = inner.output_sharding() {
                     encoder.validate_sharding(sharding)?;
                 }
@@ -273,10 +273,10 @@ impl SerializableOperation<Array> for ArrayOperation<Array> {
             Self::Sort(inner) => SerializedArrayOperation::Sort(*inner),
             Self::Dot(inner) => {
                 let dimensions = inner.dimensions();
-                encoder.validate_records(dimensions.lhs_contracting_dimensions().len())?;
-                encoder.validate_records(dimensions.rhs_contracting_dimensions().len())?;
-                encoder.validate_records(dimensions.lhs_batching_dimensions().len())?;
-                encoder.validate_records(dimensions.rhs_batching_dimensions().len())?;
+                encoder.reserve_records(dimensions.lhs_contracting_dimensions().len())?;
+                encoder.reserve_records(dimensions.rhs_contracting_dimensions().len())?;
+                encoder.reserve_records(dimensions.lhs_batching_dimensions().len())?;
+                encoder.reserve_records(dimensions.rhs_batching_dimensions().len())?;
                 if let Some(sharding) = inner.output_sharding() {
                     encoder.validate_sharding(sharding)?;
                 }
@@ -284,18 +284,18 @@ impl SerializableOperation<Array> for ArrayOperation<Array> {
             }
             Self::RaggedDot(inner) => {
                 let dimensions = inner.dimensions().dot_dimensions();
-                encoder.validate_records(dimensions.lhs_contracting_dimensions().len())?;
-                encoder.validate_records(dimensions.rhs_contracting_dimensions().len())?;
-                encoder.validate_records(dimensions.lhs_batching_dimensions().len())?;
-                encoder.validate_records(dimensions.rhs_batching_dimensions().len())?;
+                encoder.reserve_records(dimensions.lhs_contracting_dimensions().len())?;
+                encoder.reserve_records(dimensions.rhs_contracting_dimensions().len())?;
+                encoder.reserve_records(dimensions.lhs_batching_dimensions().len())?;
+                encoder.reserve_records(dimensions.rhs_batching_dimensions().len())?;
                 SerializedArrayOperation::RaggedDot(Box::new(inner.clone()))
             }
             Self::ScaledDot(inner) => {
                 let dimensions = inner.dimensions();
-                encoder.validate_records(dimensions.lhs_contracting_dimensions().len())?;
-                encoder.validate_records(dimensions.rhs_contracting_dimensions().len())?;
-                encoder.validate_records(dimensions.lhs_batching_dimensions().len())?;
-                encoder.validate_records(dimensions.rhs_batching_dimensions().len())?;
+                encoder.reserve_records(dimensions.lhs_contracting_dimensions().len())?;
+                encoder.reserve_records(dimensions.rhs_contracting_dimensions().len())?;
+                encoder.reserve_records(dimensions.lhs_batching_dimensions().len())?;
+                encoder.reserve_records(dimensions.rhs_batching_dimensions().len())?;
                 SerializedArrayOperation::ScaledDot(Box::new(inner.clone()))
             }
             Self::AxisIndex(inner) => {
@@ -326,7 +326,7 @@ impl SerializableOperation<Array> for ArrayOperation<Array> {
             }
             Self::ParallelPermute(inner) => {
                 validate_encoded_collective(inner.axes().names(), None, inner.mesh(), encoder)?;
-                encoder.validate_records(inner.source_target_pairs().len())?;
+                encoder.reserve_records(inner.source_target_pairs().len())?;
                 SerializedArrayOperation::ParallelPermute(Box::new(inner.clone()))
             }
             Self::ParallelBroadcast(inner) => {
@@ -345,34 +345,34 @@ impl SerializableOperation<Array> for ArrayOperation<Array> {
             Self::Compare(inner) => SerializedArrayOperation::Compare(*inner),
             Self::Select(_) => SerializedArrayOperation::Select,
             Self::Transpose(inner) => {
-                encoder.validate_records(inner.permutation().len())?;
+                encoder.reserve_records(inner.permutation().len())?;
                 SerializedArrayOperation::Transpose(inner.clone())
             }
             Self::Reverse(inner) => {
-                encoder.validate_records(inner.axes().len())?;
+                encoder.reserve_records(inner.axes().len())?;
                 SerializedArrayOperation::Reverse(inner.clone())
             }
             Self::Reshape(inner) => SerializedArrayOperation::Reshape(inner.encode(encoder)?),
             Self::Broadcast(inner) => SerializedArrayOperation::Broadcast(inner.encode(encoder)?),
             Self::BroadcastLike(inner) => {
-                encoder.validate_records(inner.output_axes().len())?;
+                encoder.reserve_records(inner.output_axes().len())?;
                 SerializedArrayOperation::BroadcastLike(inner.clone())
             }
             Self::Pad(inner) => {
-                encoder.validate_records(inner.edge_padding_low().len())?;
-                encoder.validate_records(inner.edge_padding_high().len())?;
-                encoder.validate_records(inner.interior_padding().len())?;
+                encoder.reserve_records(inner.edge_padding_low().len())?;
+                encoder.reserve_records(inner.edge_padding_high().len())?;
+                encoder.reserve_records(inner.interior_padding().len())?;
                 SerializedArrayOperation::Pad(inner.clone())
             }
             Self::Concatenate(inner) => SerializedArrayOperation::Concatenate(inner.clone()),
             Self::Gather(inner) => SerializedArrayOperation::Gather(Box::new(inner.encode(encoder)?)),
             Self::Scatter(inner) => {
                 let dimensions = inner.dimensions();
-                encoder.validate_records(dimensions.update_window_dimensions().len())?;
-                encoder.validate_records(dimensions.inserted_window_dimensions().len())?;
-                encoder.validate_records(dimensions.scatter_dimensions_to_operand_dimensions().len())?;
-                encoder.validate_records(dimensions.input_batching_dimensions().len())?;
-                encoder.validate_records(dimensions.scatter_indices_batching_dimensions().len())?;
+                encoder.reserve_records(dimensions.update_window_dimensions().len())?;
+                encoder.reserve_records(dimensions.inserted_window_dimensions().len())?;
+                encoder.reserve_records(dimensions.scatter_dimensions_to_operand_dimensions().len())?;
+                encoder.reserve_records(dimensions.input_batching_dimensions().len())?;
+                encoder.reserve_records(dimensions.scatter_indices_batching_dimensions().len())?;
                 if let Some(sharding) = inner.output_sharding() {
                     encoder.validate_sharding(sharding)?;
                 }
@@ -380,11 +380,11 @@ impl SerializableOperation<Array> for ArrayOperation<Array> {
             }
             Self::Slice(inner) => SerializedArrayOperation::Slice(inner.encode(encoder)?),
             Self::UpdateSlice(inner) => {
-                encoder.validate_records(inner.start_indices().len())?;
+                encoder.reserve_records(inner.start_indices().len())?;
                 SerializedArrayOperation::UpdateSlice(inner.clone())
             }
             Self::DynamicSlice(inner) => {
-                encoder.validate_records(inner.sizes().len())?;
+                encoder.reserve_records(inner.sizes().len())?;
                 SerializedArrayOperation::DynamicSlice(inner.clone())
             }
             Self::DynamicUpdateSlice(inner) => SerializedArrayOperation::DynamicUpdateSlice(*inner),
@@ -416,7 +416,7 @@ impl SerializableOperation<Array> for ArrayOperation<Array> {
             Self::LinearCall(inner) => SerializedArrayOperation::LinearCall(inner.clone()),
             Self::RngBitGenerator(inner) => SerializedArrayOperation::RngBitGenerator(inner.encode(encoder)?),
             Self::Dropout(inner) => {
-                encoder.validate_records(inner.broadcast_axes().len())?;
+                encoder.reserve_records(inner.broadcast_axes().len())?;
                 SerializedArrayOperation::Dropout(inner.clone())
             }
             Self::Print(inner) => {
@@ -425,7 +425,7 @@ impl SerializableOperation<Array> for ArrayOperation<Array> {
             }
             Self::Assert(inner) => {
                 encoder.validate_string(inner.message())?;
-                encoder.validate_records(inner.labels().len())?;
+                encoder.reserve_records(inner.labels().len())?;
                 for label in inner.labels() {
                     encoder.validate_string(label)?;
                 }
@@ -497,9 +497,9 @@ impl SerializableOperation<Array> for ArrayOperation<Array> {
             SerializedArrayOperation::Imaginary => Self::Imaginary(ImaginaryOperation::new()),
             SerializedArrayOperation::Conjugate => Self::Conjugate(ConjugateOperation::new()),
             SerializedArrayOperation::Reduce(operation) => {
-                decoder.validate_records(operation.axes().len())?;
+                decoder.reserve_records(operation.axes().len())?;
                 if let Some(sharding) = operation.output_sharding() {
-                    decoder.validate_records(sharding.record_count())?;
+                    decoder.reserve_records(sharding.record_count())?;
                 }
                 Self::Reduce(*operation)
             }
@@ -509,29 +509,29 @@ impl SerializableOperation<Array> for ArrayOperation<Array> {
             SerializedArrayOperation::Sort(operation) => Self::Sort(operation),
             SerializedArrayOperation::Dot(operation) => {
                 let dimensions = operation.dimensions();
-                decoder.validate_records(dimensions.lhs_contracting_dimensions().len())?;
-                decoder.validate_records(dimensions.rhs_contracting_dimensions().len())?;
-                decoder.validate_records(dimensions.lhs_batching_dimensions().len())?;
-                decoder.validate_records(dimensions.rhs_batching_dimensions().len())?;
+                decoder.reserve_records(dimensions.lhs_contracting_dimensions().len())?;
+                decoder.reserve_records(dimensions.rhs_contracting_dimensions().len())?;
+                decoder.reserve_records(dimensions.lhs_batching_dimensions().len())?;
+                decoder.reserve_records(dimensions.rhs_batching_dimensions().len())?;
                 if let Some(sharding) = operation.output_sharding() {
-                    decoder.validate_records(sharding.record_count())?;
+                    decoder.reserve_records(sharding.record_count())?;
                 }
                 Self::Dot(*operation)
             }
             SerializedArrayOperation::RaggedDot(operation) => {
                 let dimensions = operation.dimensions().dot_dimensions();
-                decoder.validate_records(dimensions.lhs_contracting_dimensions().len())?;
-                decoder.validate_records(dimensions.rhs_contracting_dimensions().len())?;
-                decoder.validate_records(dimensions.lhs_batching_dimensions().len())?;
-                decoder.validate_records(dimensions.rhs_batching_dimensions().len())?;
+                decoder.reserve_records(dimensions.lhs_contracting_dimensions().len())?;
+                decoder.reserve_records(dimensions.rhs_contracting_dimensions().len())?;
+                decoder.reserve_records(dimensions.lhs_batching_dimensions().len())?;
+                decoder.reserve_records(dimensions.rhs_batching_dimensions().len())?;
                 Self::RaggedDot(*operation)
             }
             SerializedArrayOperation::ScaledDot(operation) => {
                 let dimensions = operation.dimensions();
-                decoder.validate_records(dimensions.lhs_contracting_dimensions().len())?;
-                decoder.validate_records(dimensions.rhs_contracting_dimensions().len())?;
-                decoder.validate_records(dimensions.lhs_batching_dimensions().len())?;
-                decoder.validate_records(dimensions.rhs_batching_dimensions().len())?;
+                decoder.reserve_records(dimensions.lhs_contracting_dimensions().len())?;
+                decoder.reserve_records(dimensions.rhs_contracting_dimensions().len())?;
+                decoder.reserve_records(dimensions.lhs_batching_dimensions().len())?;
+                decoder.reserve_records(dimensions.rhs_batching_dimensions().len())?;
                 Self::ScaledDot(*operation)
             }
             SerializedArrayOperation::AxisIndex(operation) => {
@@ -556,7 +556,7 @@ impl SerializableOperation<Array> for ArrayOperation<Array> {
             }
             SerializedArrayOperation::ParallelPermute(operation) => {
                 validate_decoded_collective(operation.axes().names().len(), None, operation.mesh(), decoder)?;
-                decoder.validate_records(operation.source_target_pairs().len())?;
+                decoder.reserve_records(operation.source_target_pairs().len())?;
                 Self::ParallelPermute(*operation)
             }
             SerializedArrayOperation::ParallelBroadcast(operation) => {
@@ -575,48 +575,48 @@ impl SerializableOperation<Array> for ArrayOperation<Array> {
             SerializedArrayOperation::Compare(operation) => Self::Compare(operation),
             SerializedArrayOperation::Select => Self::Select(SelectOperation::new()),
             SerializedArrayOperation::Transpose(operation) => {
-                decoder.validate_records(operation.permutation().len())?;
+                decoder.reserve_records(operation.permutation().len())?;
                 Self::Transpose(operation)
             }
             SerializedArrayOperation::Reverse(operation) => {
-                decoder.validate_records(operation.axes().len())?;
+                decoder.reserve_records(operation.axes().len())?;
                 Self::Reverse(operation)
             }
             SerializedArrayOperation::Reshape(wire) => Self::Reshape(ReshapeOperation::decode(wire, decoder)?),
             SerializedArrayOperation::Broadcast(wire) => Self::Broadcast(BroadcastOperation::decode(wire, decoder)?),
             SerializedArrayOperation::BroadcastLike(operation) => {
-                decoder.validate_records(operation.output_axes().len())?;
+                decoder.reserve_records(operation.output_axes().len())?;
                 Self::BroadcastLike(operation)
             }
             SerializedArrayOperation::Pad(operation) => {
-                decoder.validate_records(operation.edge_padding_low().len())?;
-                decoder.validate_records(operation.edge_padding_high().len())?;
-                decoder.validate_records(operation.interior_padding().len())?;
+                decoder.reserve_records(operation.edge_padding_low().len())?;
+                decoder.reserve_records(operation.edge_padding_high().len())?;
+                decoder.reserve_records(operation.interior_padding().len())?;
                 Self::Pad(operation)
             }
             SerializedArrayOperation::Concatenate(operation) => Self::Concatenate(operation),
             SerializedArrayOperation::Gather(wire) => Self::Gather(GatherOperation::decode(*wire, decoder)?),
             SerializedArrayOperation::Scatter(operation) => {
                 let dimensions = operation.dimensions();
-                decoder.validate_records(dimensions.update_window_dimensions().len())?;
-                decoder.validate_records(dimensions.inserted_window_dimensions().len())?;
-                decoder.validate_records(dimensions.scatter_dimensions_to_operand_dimensions().len())?;
-                decoder.validate_records(dimensions.input_batching_dimensions().len())?;
-                decoder.validate_records(dimensions.scatter_indices_batching_dimensions().len())?;
+                decoder.reserve_records(dimensions.update_window_dimensions().len())?;
+                decoder.reserve_records(dimensions.inserted_window_dimensions().len())?;
+                decoder.reserve_records(dimensions.scatter_dimensions_to_operand_dimensions().len())?;
+                decoder.reserve_records(dimensions.input_batching_dimensions().len())?;
+                decoder.reserve_records(dimensions.scatter_indices_batching_dimensions().len())?;
                 if let Some(sharding) = operation.output_sharding() {
-                    decoder.validate_records(sharding.record_count())?;
+                    decoder.reserve_records(sharding.record_count())?;
                 }
                 Self::Scatter(*operation)
             }
             SerializedArrayOperation::Slice(wire) => Self::Slice(SliceOperation::decode(wire, decoder)?),
             SerializedArrayOperation::UpdateSlice(operation) => {
-                decoder.validate_records(operation.start_indices().len())?;
+                decoder.reserve_records(operation.start_indices().len())?;
                 Self::UpdateSlice(operation)
             }
             SerializedArrayOperation::DynamicSlice(operation) => {
                 // The strides of a homogeneous record are not charged, because type inference rejects a record
                 // that has any.
-                decoder.validate_records(operation.sizes().len())?;
+                decoder.reserve_records(operation.sizes().len())?;
                 Self::DynamicSlice(operation)
             }
             SerializedArrayOperation::DynamicUpdateSlice(operation) => Self::DynamicUpdateSlice(operation),
@@ -624,11 +624,11 @@ impl SerializableOperation<Array> for ArrayOperation<Array> {
             SerializedArrayOperation::ReducePrecision(operation) => Self::ReducePrecision(operation),
             SerializedArrayOperation::TransferToMemory(operation) => Self::TransferToMemory(operation),
             SerializedArrayOperation::Reshard(operation) => {
-                decoder.validate_records(operation.sharding().record_count())?;
+                decoder.reserve_records(operation.sharding().record_count())?;
                 Self::Reshard(*operation)
             }
             SerializedArrayOperation::ConstrainSharding(operation) => {
-                decoder.validate_records(operation.sharding().record_count())?;
+                decoder.reserve_records(operation.sharding().record_count())?;
                 Self::ConstrainSharding(*operation)
             }
             SerializedArrayOperation::Condition => Self::Condition(ConditionOperation::new()),
@@ -641,12 +641,12 @@ impl SerializableOperation<Array> for ArrayOperation<Array> {
                 Self::RngBitGenerator(RngBitGeneratorOperation::decode(wire, decoder)?)
             }
             SerializedArrayOperation::Dropout(operation) => {
-                decoder.validate_records(operation.broadcast_axes().len())?;
+                decoder.reserve_records(operation.broadcast_axes().len())?;
                 Self::Dropout(operation)
             }
             SerializedArrayOperation::Print(operation) => Self::Print(operation),
             SerializedArrayOperation::Assert(operation) => {
-                decoder.validate_records(operation.labels().len())?;
+                decoder.reserve_records(operation.labels().len())?;
                 Self::Assert(operation)
             }
             SerializedArrayOperation::Cast(wire) => Self::Cast(CastOperation::decode::<Array>(wire, decoder)?),
@@ -1491,7 +1491,7 @@ impl SerializableOperation<ArrayIrValue<Array>> for ArrayIrOperation<Array> {
     ) -> Result<(), SerializationError> {
         match transform {
             ArrayReferenceTransform::Index { .. } => Ok(()),
-            ArrayReferenceTransform::Slice { axes } => encoder.validate_records(axes.len()),
+            ArrayReferenceTransform::Slice { axes } => encoder.reserve_records(axes.len()),
         }
     }
 
@@ -1502,7 +1502,7 @@ impl SerializableOperation<ArrayIrValue<Array>> for ArrayIrOperation<Array> {
     ) -> Result<(), SerializationError> {
         match transform {
             ArrayReferenceTransform::Index { .. } => Ok(()),
-            ArrayReferenceTransform::Slice { axes } => decoder.validate_records(axes.len()),
+            ArrayReferenceTransform::Slice { axes } => decoder.reserve_records(axes.len()),
         }
     }
 
@@ -1575,21 +1575,21 @@ impl SerializableOperation<ArrayIrValue<Array>> for ArrayIrOperation<Array> {
                 if let Some(sharding) = inner.output_sharding() {
                     encoder.validate_sharding(sharding)?;
                 }
-                encoder.validate_records(inner.output_axes().len())?;
+                encoder.reserve_records(inner.output_axes().len())?;
                 if let Some(layout) = inner.output_layout() {
-                    encoder.validate_records(layout.record_count())?;
+                    encoder.reserve_records(layout.record_count())?;
                 }
                 SerializedArrayIrOperation::Broadcast(Box::new(inner.clone()))
             }
             Self::Pad(inner) => {
-                encoder.validate_records(inner.edge_padding_low().len())?;
-                encoder.validate_records(inner.edge_padding_high().len())?;
-                encoder.validate_records(inner.interior_padding().len())?;
+                encoder.reserve_records(inner.edge_padding_low().len())?;
+                encoder.reserve_records(inner.edge_padding_high().len())?;
+                encoder.reserve_records(inner.interior_padding().len())?;
                 SerializedArrayIrOperation::Pad(inner.clone())
             }
             Self::Concatenate(inner) => SerializedArrayIrOperation::Concatenate(inner.clone()),
             Self::DynamicSlice(inner) => {
-                encoder.validate_records(inner.strides().len())?;
+                encoder.reserve_records(inner.strides().len())?;
                 SerializedArrayIrOperation::DynamicSlice(inner.clone())
             }
             Self::ShardMap(inner) => SerializedArrayIrOperation::ShardMap(Box::new(inner.encode(encoder)?)),
@@ -1602,7 +1602,7 @@ impl SerializableOperation<ArrayIrValue<Array>> for ArrayIrOperation<Array> {
             Self::RngBitGenerator(inner) => SerializedArrayIrOperation::RngBitGenerator(inner.encode(encoder)?),
             Self::Assert(inner) => {
                 encoder.validate_string(inner.message())?;
-                encoder.validate_records(inner.labels().len())?;
+                encoder.reserve_records(inner.labels().len())?;
                 for label in inner.labels() {
                     encoder.validate_string(label)?;
                 }
@@ -1686,30 +1686,30 @@ impl SerializableOperation<ArrayIrValue<Array>> for ArrayIrOperation<Array> {
             SerializedArrayIrOperation::Compare(operation) => Self::Compare(operation),
             SerializedArrayIrOperation::Reshape(operation) => {
                 if let Some(sharding) = operation.output_sharding() {
-                    decoder.validate_records(sharding.record_count())?;
+                    decoder.reserve_records(sharding.record_count())?;
                 }
                 Self::Reshape(*operation)
             }
             SerializedArrayIrOperation::Broadcast(operation) => {
-                decoder.validate_records(operation.output_axes().len())?;
+                decoder.reserve_records(operation.output_axes().len())?;
                 if let Some(layout) = operation.output_layout() {
-                    decoder.validate_records(layout.record_count())?;
+                    decoder.reserve_records(layout.record_count())?;
                 }
                 if let Some(sharding) = operation.output_sharding() {
-                    decoder.validate_records(sharding.record_count())?;
+                    decoder.reserve_records(sharding.record_count())?;
                 }
                 Self::Broadcast(*operation)
             }
             SerializedArrayIrOperation::Pad(operation) => {
-                decoder.validate_records(operation.edge_padding_low().len())?;
-                decoder.validate_records(operation.edge_padding_high().len())?;
-                decoder.validate_records(operation.interior_padding().len())?;
+                decoder.reserve_records(operation.edge_padding_low().len())?;
+                decoder.reserve_records(operation.edge_padding_high().len())?;
+                decoder.reserve_records(operation.interior_padding().len())?;
                 Self::Pad(operation)
             }
             SerializedArrayIrOperation::Concatenate(operation) => Self::Concatenate(operation),
             SerializedArrayIrOperation::DynamicSlice(operation) => {
                 // The sizes of a mixed record are not charged, because type inference rejects a record that has any.
-                decoder.validate_records(operation.strides().len())?;
+                decoder.reserve_records(operation.strides().len())?;
                 Self::DynamicSlice(operation)
             }
             SerializedArrayIrOperation::ShardMap(wire) => Self::ShardMap(ShardMapOperation::decode(*wire, decoder)?),
@@ -1721,7 +1721,7 @@ impl SerializableOperation<ArrayIrValue<Array>> for ArrayIrOperation<Array> {
                 Self::RngBitGenerator(RngBitGeneratorOperation::decode(wire, decoder)?)
             }
             SerializedArrayIrOperation::Assert(operation) => {
-                decoder.validate_records(operation.labels().len())?;
+                decoder.reserve_records(operation.labels().len())?;
                 Self::Assert(operation)
             }
             SerializedArrayIrOperation::Cast(wire) => {
@@ -1862,20 +1862,20 @@ fn validate_encoded_collective(
     mesh: Option<&LogicalMesh>,
     encoder: &mut SerializationEncoder,
 ) -> Result<(), SerializationError> {
-    encoder.validate_records(axis_names.len())?;
+    encoder.reserve_records(axis_names.len())?;
     for axis_name in axis_names {
         encoder.validate_string(axis_name.as_ref())?;
     }
 
     if let Some(axis_index_groups) = axis_index_groups {
-        encoder.validate_records(axis_index_groups.len())?;
+        encoder.reserve_records(axis_index_groups.len())?;
         for group in axis_index_groups {
-            encoder.validate_records(group.len())?;
+            encoder.reserve_records(group.len())?;
         }
     }
 
     if let Some(mesh) = mesh {
-        encoder.validate_records(mesh.axes().len())?;
+        encoder.reserve_records(mesh.axes().len())?;
         for axis in mesh.axes() {
             encoder.validate_string(axis.name())?;
         }
@@ -1892,16 +1892,16 @@ fn validate_decoded_collective(
     mesh: Option<&LogicalMesh>,
     decoder: &SerializationDecoder,
 ) -> Result<(), SerializationError> {
-    decoder.validate_records(axis_count)?;
+    decoder.reserve_records(axis_count)?;
     if let Some(axis_index_groups) = axis_index_groups {
-        decoder.validate_records(axis_index_groups.len())?;
+        decoder.reserve_records(axis_index_groups.len())?;
         for group in axis_index_groups {
-            decoder.validate_records(group.len())?;
+            decoder.reserve_records(group.len())?;
         }
     }
 
     if let Some(mesh) = mesh {
-        decoder.validate_records(mesh.axes().len())?;
+        decoder.reserve_records(mesh.axes().len())?;
     }
 
     Ok(())
@@ -3151,7 +3151,7 @@ mod tests {
 
         // Enforce cumulative record budgets.
         let mut budget_encoder = SerializationEncoder::new();
-        budget_encoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 1).unwrap();
+        budget_encoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 1).unwrap();
         assert_eq!(
             ArrayOperation::<Array>::Reduce(ReduceOperation::new(vec![0, 1], ReductionKind::Sum))
                 .encode(&[], &mut budget_encoder),
@@ -3194,23 +3194,23 @@ mod tests {
             (ArrayOperation::Assert(AssertOperation::new("failed").with_labels(vec!["x".to_string()])), 1),
         ] {
             let mut encoder = SerializationEncoder::new();
-            encoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - records)?;
+            encoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - records)?;
             let wire = operation.encode(&[], &mut encoder)?;
             assert_eq!(
-                encoder.validate_records(1),
+                encoder.reserve_records(1),
                 Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
             );
 
             let decoder = SerializationDecoder::new(Vec::new());
-            decoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - records)?;
+            decoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - records)?;
             assert_eq!(ArrayOperation::decode(wire, &[], &decoder), Ok(operation.clone()));
             assert_eq!(
-                decoder.validate_records(1),
+                decoder.reserve_records(1),
                 Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
             );
 
             let mut key_encoder = SemanticKeyEncoder::new();
-            key_encoder.encoder().validate_records(MAXIMUM_SERIALIZED_RECORDS)?;
+            key_encoder.encoder().reserve_records(MAXIMUM_SERIALIZED_RECORDS)?;
             operation.encode_operation_key(&[], &mut key_encoder)?;
         }
         Ok(())

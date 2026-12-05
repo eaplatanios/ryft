@@ -96,7 +96,7 @@ impl BroadcastOperation {
         &self,
         encoder: &mut SerializationEncoder,
     ) -> Result<SerializedBroadcastOperation, SerializationError> {
-        encoder.validate_records(self.output_axes.len())?;
+        encoder.reserve_records(self.output_axes.len())?;
         Ok(SerializedBroadcastOperation {
             output_type: Box::new(self.output_type.encode(encoder)?),
             output_axes: self.output_axes.clone(),
@@ -108,7 +108,7 @@ impl BroadcastOperation {
         wire: SerializedBroadcastOperation,
         decoder: &SerializationDecoder,
     ) -> Result<Self, SerializationError> {
-        decoder.validate_records(wire.output_axes.len())?;
+        decoder.reserve_records(wire.output_axes.len())?;
         Ok(Self::new(ArrayType::decode(*wire.output_type, decoder)?, wire.output_axes))
     }
 }
@@ -2481,10 +2481,10 @@ mod tests {
         let static_operation = BroadcastOperation::new(ArrayType::new_static(DataType::F32, [2, 3]), vec![1]);
         let records = static_operation.output_axes().len() + static_operation.output_type().rank();
         let mut budget_encoder = SerializationEncoder::new();
-        budget_encoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - records).unwrap();
+        budget_encoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - records).unwrap();
         static_operation.encode(&mut budget_encoder).unwrap();
         assert_eq!(
-            budget_encoder.validate_records(1),
+            budget_encoder.reserve_records(1),
             Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
     }
@@ -2535,10 +2535,10 @@ mod tests {
         }))
         .unwrap();
         let budget_decoder = SerializationDecoder::new(Vec::new());
-        budget_decoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - records).unwrap();
+        budget_decoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - records).unwrap();
         assert_eq!(BroadcastOperation::decode(static_wire, &budget_decoder), Ok(static_operation));
         assert_eq!(
-            budget_decoder.validate_records(1),
+            budget_decoder.reserve_records(1),
             Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
     }
@@ -4701,19 +4701,19 @@ mod tests {
         let total_records = 1 + 2 + 4;
         let already_used = MAXIMUM_SERIALIZED_RECORDS - total_records;
         let mut encoder = SerializationEncoder::new();
-        encoder.validate_records(already_used).unwrap();
+        encoder.reserve_records(already_used).unwrap();
         let operation = ArrayIrOperation::<Array>::Broadcast(operation);
         let wire = operation.encode(&[], &mut encoder).unwrap();
         assert_eq!(
-            encoder.validate_records(1),
+            encoder.reserve_records(1),
             Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
 
         let decoder = SerializationDecoder::new(Vec::new());
-        decoder.validate_records(already_used).unwrap();
+        decoder.reserve_records(already_used).unwrap();
         assert_eq!(ArrayIrOperation::decode(wire, &[], &decoder), Ok(operation));
         assert_eq!(
-            decoder.validate_records(1),
+            decoder.reserve_records(1),
             Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
     }

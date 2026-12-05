@@ -2058,6 +2058,7 @@ mod tests {
 
     use crate::compilation::options::CompilationOptions;
     use crate::compilation::profile_guided::AdaptiveProfileGuidedOptions;
+    use crate::compilation::tests::OutputAssignmentFixture;
     use crate::compilation::{CompilationError, ProgramBoundarySide};
     use crate::lowering::programs::{
         CallTraversal, ProgramSessionConstants, RegionLoweringExtension, RegionReadAnalysis,
@@ -4441,6 +4442,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_compiled_function_call_reuses_executable_across_output_device_assignments() {
+        let session = Session::builder().client(cpu_client(2)).build().unwrap();
+        let fixture = OutputAssignmentFixture::new(&session);
+        for places_on_device in [true, false] {
+            let function = fixture.shared().compile_staged_function(fixture.stage(places_on_device)).unwrap();
+            let executable = function.executable();
+            for (caller, locally_assigned) in [(fixture.local(), !places_on_device), (fixture.shared(), false)] {
+                let input = OutputAssignmentFixture::upload(caller);
+                let direct = if places_on_device {
+                    input.place(&fixture.device(), None).unwrap()
+                } else {
+                    input.place(&Memory::Device, None).unwrap()
+                };
+                fixture.assert_output(&direct, locally_assigned);
+                fixture.assert_output(&function.call(input.clone()).unwrap(), locally_assigned);
+                fixture.assert_output(&executable.execute(caller, input.clone()).unwrap(), locally_assigned);
+                fixture.assert_output(&executable.execute_async(caller, input).unwrap().into_output(), locally_assigned);
+            }
+        }
+        assert_eq!(session.compilation_cache().statistics().compilations, 1);
+        assert_eq!(session.compilation_cache().program_count(), 1);
     }
 
     #[test]

@@ -3110,22 +3110,22 @@ mod tests {
         ]);
         // The two transforms and one slice axis bring the record count to the limit.
         let mut encoder = SerializationEncoder::new();
-        encoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 3)?;
+        encoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 3)?;
         let wire = <KernelOperation>::WindowMask(viewed.clone()).encode(&[], &mut encoder)?;
         assert_eq!(
-            encoder.validate_records(1),
+            encoder.reserve_records(1),
             Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
         let viewed_json = serde_json::to_string(&viewed)?;
         let decoded_viewed = serde_json::from_str::<WindowMaskOperation>(&viewed_json)?;
         let decoder = SerializationDecoder::new(Vec::new());
-        decoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 3)?;
+        decoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 3)?;
         assert_eq!(
             <KernelOperation>::decode(wire, &[], &decoder),
             Ok(<KernelOperation>::WindowMask(viewed.clone())),
         );
         assert_eq!(
-            decoder.validate_records(1),
+            decoder.reserve_records(1),
             Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
         assert_eq!(decoded_viewed, viewed);

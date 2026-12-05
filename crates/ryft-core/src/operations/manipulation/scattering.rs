@@ -2871,18 +2871,18 @@ mod tests {
         let total_records = 5 + 4;
         let already_used = MAXIMUM_SERIALIZED_RECORDS - total_records;
         let mut encoder = SerializationEncoder::new();
-        encoder.validate_records(already_used).unwrap();
+        encoder.reserve_records(already_used).unwrap();
         let operation = ArrayOperation::<Array>::Scatter(operation);
         let wire = operation.encode(&[], &mut encoder).unwrap();
         assert_eq!(
-            encoder.validate_records(1),
+            encoder.reserve_records(1),
             Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
         let decoder = SerializationDecoder::new(Vec::new());
-        decoder.validate_records(already_used).unwrap();
+        decoder.reserve_records(already_used).unwrap();
         assert_eq!(ArrayOperation::decode(wire, &[], &decoder), Ok(operation));
         assert_eq!(
-            decoder.validate_records(1),
+            decoder.reserve_records(1),
             Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
     }

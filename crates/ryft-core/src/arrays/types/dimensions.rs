@@ -1782,13 +1782,13 @@ impl Shape {
 
     /// Encodes this [`Shape`] into a [`SerializedDimension`] sequence using `encoder`.
     pub fn encode(&self, encoder: &mut SerializationEncoder) -> Result<Vec<SerializedDimension>, SerializationError> {
-        encoder.validate_records(self.dimensions.len())?;
+        encoder.reserve_records(self.dimensions.len())?;
         self.dimensions.iter().map(|dimension| dimension.encode(encoder)).collect()
     }
 
     /// Reconstructs and validates a [`Shape`] from its serialized [`SerializedDimension`] sequence using `decoder`.
     pub fn decode(wire: Vec<SerializedDimension>, decoder: &SerializationDecoder) -> Result<Self, SerializationError> {
-        decoder.validate_records(wire.len())?;
+        decoder.reserve_records(wire.len())?;
         let dimensions = wire
             .into_iter()
             .map(|dimension| Dimension::decode(dimension, decoder))

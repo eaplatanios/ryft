@@ -268,7 +268,7 @@ impl Grid {
         wire: Vec<SerializedGridDimension>,
         decoder: &SerializationDecoder,
     ) -> Result<Self, KernelSerializationError> {
-        decoder.validate_records(wire.len())?;
+        decoder.reserve_records(wire.len())?;
         let dimensions = wire
             .into_iter()
             .map(|dimension| {
@@ -440,7 +440,7 @@ impl Grid {
         &self,
         encoder: &mut SerializationEncoder,
     ) -> Result<Vec<SerializedGridDimension>, SerializationError> {
-        encoder.validate_records(self.dimensions.len())?;
+        encoder.reserve_records(self.dimensions.len())?;
         self.dimensions
             .iter()
             .map(|dimension| {

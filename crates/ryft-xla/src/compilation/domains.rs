@@ -2099,7 +2099,7 @@ mod tests {
         jit, stage,
     };
     use crate::compilation::options::{ExtentBucketing, InputExtentBucketing, SessionCompilationOptions};
-    use crate::compilation::tests::external_reference_read_program;
+    use crate::compilation::tests::{OutputAssignmentFixture, external_reference_read_program};
     use crate::lowering::rules::tests::test_lowering_rules;
     use crate::sessions::tests::{
         boolean_scalar, domain_mesh, f32_scalar, f32_vector, read_first_shard, replicated_scalar_type,
@@ -7137,6 +7137,26 @@ mod tests {
             program_count_before,
             "equivalent repeat compilations should reuse the existing cache entry",
         );
+    }
+
+    #[test]
+    fn test_session_reuse_cached_program_rebinds_output_device_assignment() {
+        let session = Session::builder().client(cpu_client(2)).build().unwrap();
+        let fixture = OutputAssignmentFixture::new(&session);
+        let explicit = fixture.stage(true).into_inner().lower(fixture.shared()).unwrap();
+        let relative = fixture.stage(false).into_inner().lower(fixture.local()).unwrap();
+        assert_eq!(explicit.lowered_program().stable_hlo(), relative.lowered_program().stable_hlo());
+
+        // Both lowerings share one compiled executable in the cache while retaining their own output assignments.
+        let cache = session.compilation_cache();
+        let explicit = cache.compile(fixture.shared(), explicit.lowered_program()).unwrap();
+        let relative = cache.compile(fixture.local(), relative.lowered_program()).unwrap();
+        assert!(!Arc::ptr_eq(&explicit, &relative));
+        assert!(std::ptr::eq(explicit.executable(), relative.executable()));
+        fixture.execute(fixture.local(), &explicit, false);
+        fixture.execute(fixture.local(), &relative, true);
+        assert_eq!(cache.statistics().compilations, 1);
+        assert_eq!(cache.program_count(), 1);
     }
 
     #[test]

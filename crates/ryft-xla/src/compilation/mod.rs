@@ -452,9 +452,93 @@ impl Display for ProgramBoundaryPosition {
 
 #[cfg(test)]
 mod tests {
-    use ryft_core::{ArrayType, FlatProgram, Placeholder, ProgramBuilder, ReferenceReadOperation, ReferenceType};
+    use ryft_core::{
+        ArrayType, CompilationDomain, DataType, Device, FlatProgram, Memory, Place, Placeholder, ProgramBuilder,
+        ReferenceReadOperation, ReferenceType,
+    };
 
-    use crate::{Constant, Operation, Session, Type};
+    use crate::compilation::functions::{StagedFunction, stage};
+    use crate::compilation::options::CompilationOptions;
+    use crate::compilation::programs::CompiledProgram;
+    use crate::sessions::tests::program_array;
+    use crate::{Array, Constant, Operation, Session, Type, Value};
+
+    /// Sessions that share native code on the same device while differing in whether they assign that device locally
+    /// or as a shared mesh.
+    pub(super) struct OutputAssignmentFixture {
+        /// Second addressable device selected by both session handles.
+        device: Device,
+
+        /// Session handle whose default device is [`Self::device`], so outputs without fixed placement are locally
+        /// assigned.
+        local: Session,
+
+        /// Session handle whose explicit device mesh is [`Self::device`], so outputs are shared across processes.
+        shared: Session,
+    }
+
+    impl OutputAssignmentFixture {
+        /// Creates a fixture on the second addressable device of `session`.
+        pub(super) fn new(session: &Session) -> Self {
+            let device = session.addressable_devices().unwrap()[1];
+            let local = session.with_default_device(device).unwrap();
+            let shared = session.with_device_mesh(local.device_mesh().unwrap().clone());
+            Self { device, local, shared }
+        }
+
+        /// Returns the device that both session handles target.
+        pub(super) fn device(&self) -> Device {
+            self.device
+        }
+
+        /// Returns the session handle that assigns [`Self::device`] locally as its default device.
+        pub(super) fn local(&self) -> &Session {
+            &self.local
+        }
+
+        /// Returns the session handle that shares [`Self::device`] as its explicit device mesh.
+        pub(super) fn shared(&self) -> &Session {
+            &self.shared
+        }
+
+        /// Stages a scalar placement that either names [`Self::device`] explicitly or only names device memory. Both
+        /// lower to the same module and commit their output while differing in [`OutputDeviceAssignment`](super::programs::OutputDeviceAssignment).
+        pub(super) fn stage(&self, places_on_device: bool) -> StagedFunction<ArrayType, ArrayType> {
+            let device = self.device;
+            stage::<_, ArrayType, ArrayType>(
+                move |input| {
+                    if places_on_device {
+                        input.place(&device, None).unwrap()
+                    } else {
+                        input.place(&Memory::Device, None).unwrap()
+                    }
+                },
+                ArrayType::scalar(DataType::F32),
+                CompilationOptions::new(self.local.device_mesh().unwrap().clone()),
+            )
+            .unwrap()
+        }
+
+        /// Uploads an uncommitted `4.0f32` scalar through `caller`.
+        pub(super) fn upload(caller: &Session) -> Array {
+            Array::from_host_buffer(caller, ArrayType::scalar(DataType::F32), None, None, 4.0f32.to_ne_bytes()).unwrap()
+        }
+
+        /// Asserts that `output` lives committed on [`Self::device`] with the expected `locally_assigned` flag and
+        /// `4.0f32` value.
+        pub(super) fn assert_output(&self, output: &Array, locally_assigned: bool) {
+            assert_eq!(output.mesh().devices(), &[self.device]);
+            assert!(output.is_committed());
+            assert_eq!(output.is_locally_assigned(), locally_assigned);
+            assert_eq!(output.copy_to_host_bytes().unwrap(), 4.0f32.to_ne_bytes());
+        }
+
+        /// Executes `program` through `caller` on a freshly uploaded scalar and checks the output assignment.
+        pub(super) fn execute(&self, caller: &Session, program: &CompiledProgram, locally_assigned: bool) {
+            let outputs = caller.execute(program, vec![Value::Array(Self::upload(caller))]).unwrap();
+            self.assert_output(program_array(&outputs[0]), locally_assigned);
+        }
+    }
 
     /// Builds a flat program that reads and returns one externally supplied reference.
     pub(super) fn external_reference_read_program(referent_type: ArrayType) -> FlatProgram<Session> {

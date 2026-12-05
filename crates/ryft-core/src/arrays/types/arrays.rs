@@ -732,11 +732,11 @@ impl ArrayType {
     pub fn decode(wire: SerializedArrayType, decoder: &SerializationDecoder) -> Result<Self, SerializationError> {
         let shape = Shape::decode(wire.shape, decoder)?;
         if let Some(layout) = &wire.layout {
-            decoder.validate_records(layout.record_count())?;
+            decoder.reserve_records(layout.record_count())?;
         }
 
         if let Some(sharding) = &wire.sharding {
-            decoder.validate_records(sharding.record_count())?;
+            decoder.reserve_records(sharding.record_count())?;
         }
 
         let r#type = Self::new(wire.data_type, shape)
@@ -2887,18 +2887,18 @@ mod tests {
             let already_used = MAXIMUM_SERIALIZED_RECORDS - r#type.rank() - layout_records;
 
             let mut encoder = SerializationEncoder::new();
-            encoder.validate_records(already_used)?;
+            encoder.reserve_records(already_used)?;
             let wire = r#type.encode(&mut encoder)?;
             assert_eq!(
-                encoder.validate_records(1),
+                encoder.reserve_records(1),
                 Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
             );
 
             let decoder = SerializationDecoder::new(Vec::new());
-            decoder.validate_records(already_used)?;
+            decoder.reserve_records(already_used)?;
             assert_eq!(ArrayType::decode(wire, &decoder)?, r#type);
             assert_eq!(
-                decoder.validate_records(1),
+                decoder.reserve_records(1),
                 Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
             );
         }

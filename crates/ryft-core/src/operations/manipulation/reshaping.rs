@@ -122,7 +122,7 @@ impl ReshapeOperation {
         decoder: &SerializationDecoder,
     ) -> Result<Self, SerializationError> {
         if let Some(sharding) = &wire.output_sharding {
-            decoder.validate_records(sharding.record_count())?;
+            decoder.reserve_records(sharding.record_count())?;
         }
         Ok(Self::new(Shape::decode(wire.input_shape, decoder)?, Shape::decode(wire.output_shape, decoder)?)
             .with_output_sharding(wire.output_sharding.map(|sharding| *sharding)))
@@ -4214,18 +4214,18 @@ mod tests {
         let sharding_records = 5;
         let already_used = MAXIMUM_SERIALIZED_RECORDS - sharding_records;
         let mut encoder = SerializationEncoder::new();
-        encoder.validate_records(already_used).unwrap();
+        encoder.reserve_records(already_used).unwrap();
         let operation = ArrayIrOperation::<Array>::Reshape(proven.clone());
         let wire = operation.encode(&proven_inputs, &mut encoder).unwrap();
         assert_eq!(
-            encoder.validate_records(1),
+            encoder.reserve_records(1),
             Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
         let decoder = SerializationDecoder::new(Vec::new());
-        decoder.validate_records(already_used).unwrap();
+        decoder.reserve_records(already_used).unwrap();
         assert_eq!(ArrayIrOperation::decode(wire, &proven_inputs, &decoder), Ok(operation));
         assert_eq!(
-            decoder.validate_records(1),
+            decoder.reserve_records(1),
             Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
     }

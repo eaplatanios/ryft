@@ -246,7 +246,7 @@ impl Provenance {
     /// node or as the root), which rejects shared Directed Acyclic Graph (DAG) edges whose tree expansion could grow
     /// exponentially relative to the serialized arena size.
     pub fn decode(wire: SerializedProvenance, decoder: &SerializationDecoder) -> Result<Self, SerializationError> {
-        decoder.validate_records(wire.nodes.len())?;
+        decoder.reserve_records(wire.nodes.len())?;
 
         let mut nodes: Vec<Option<(Self, usize)>> = Vec::with_capacity(wire.nodes.len());
         for node in wire.nodes {
@@ -320,7 +320,7 @@ impl Provenance {
             SerializedProvenanceNode::Unknown
         };
 
-        encoder.validate_records(1)?;
+        encoder.reserve_records(1)?;
         let index = nodes.len();
         nodes.push(node);
 

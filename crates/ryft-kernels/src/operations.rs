@@ -846,7 +846,7 @@ impl<Extension: KernelExtension> SerializableOperation<ArrayIrValue<Array>> for 
         transform: &ArrayReferenceTransform,
         encoder: &mut SerializationEncoder,
     ) -> Result<(), SerializationError> {
-        encoder.validate_records(reference_transform_nested_record_count(transform))
+        encoder.reserve_records(reference_transform_nested_record_count(transform))
     }
 
     #[inline]
@@ -854,7 +854,7 @@ impl<Extension: KernelExtension> SerializableOperation<ArrayIrValue<Array>> for 
         transform: &ArrayReferenceTransform,
         decoder: &SerializationDecoder,
     ) -> Result<(), SerializationError> {
-        decoder.validate_records(reference_transform_nested_record_count(transform))
+        decoder.reserve_records(reference_transform_nested_record_count(transform))
     }
 
     fn encode(
@@ -871,11 +871,11 @@ impl<Extension: KernelExtension> SerializableOperation<ArrayIrValue<Array>> for 
             }
             Self::Scratch(operation) => SerializedKernelOperation::Scratch(operation.encode(encoder)?),
             Self::TileLoad(operation) => {
-                encoder.validate_records(operation.block_shape().len())?;
+                encoder.reserve_records(operation.block_shape().len())?;
                 SerializedKernelOperation::TileLoad(operation.clone().with_transforms(Vec::new()))
             }
             Self::TileStore(operation) => {
-                encoder.validate_records(operation.block_shape().len())?;
+                encoder.reserve_records(operation.block_shape().len())?;
                 SerializedKernelOperation::TileStore(operation.clone().with_transforms(Vec::new()))
             }
             Self::AsyncCopy(_) => SerializedKernelOperation::AsyncCopy,
@@ -885,7 +885,7 @@ impl<Extension: KernelExtension> SerializableOperation<ArrayIrValue<Array>> for 
             Self::MaskedSwap(_) => SerializedKernelOperation::MaskedSwap,
             Self::MaskedAtomicAddUpdate(_) => SerializedKernelOperation::MaskedAtomicAddUpdate,
             Self::WindowMask(operation) => {
-                encoder.validate_records(operation.transforms().len())?;
+                encoder.reserve_records(operation.transforms().len())?;
                 for transform in operation.transforms() {
                     Self::validate_encoded_transform(transform, encoder)?;
                 }
@@ -908,11 +908,11 @@ impl<Extension: KernelExtension> SerializableOperation<ArrayIrValue<Array>> for 
             }
             SerializedKernelOperation::Scratch(wire) => Self::Scratch(ScratchOperation::decode(wire, decoder)?),
             SerializedKernelOperation::TileLoad(operation) => {
-                decoder.validate_records(operation.block_shape().len())?;
+                decoder.reserve_records(operation.block_shape().len())?;
                 Self::TileLoad(operation)
             }
             SerializedKernelOperation::TileStore(operation) => {
-                decoder.validate_records(operation.block_shape().len())?;
+                decoder.reserve_records(operation.block_shape().len())?;
                 Self::TileStore(operation)
             }
             SerializedKernelOperation::AsyncCopy => Self::AsyncCopy(AsyncCopyOperation::new()),
@@ -924,7 +924,7 @@ impl<Extension: KernelExtension> SerializableOperation<ArrayIrValue<Array>> for 
                 Self::MaskedAtomicAddUpdate(MaskedAtomicAddUpdateOperation::new())
             }
             SerializedKernelOperation::WindowMask(operation) => {
-                decoder.validate_records(operation.transforms().len())?;
+                decoder.reserve_records(operation.transforms().len())?;
                 for transform in operation.transforms() {
                     Self::validate_decoded_transform(transform, decoder)?;
                 }
@@ -3043,7 +3043,7 @@ pub(crate) mod tests {
 
         // The transform list already counts each transform. The index adds zero records and the slice adds one.
         let mut encoder = SerializationEncoder::new();
-        encoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 1)?;
+        encoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 1)?;
         KernelOperation::<NoKernelExtension>::validate_encoded_transform(&index, &mut encoder)?;
         KernelOperation::<NoKernelExtension>::validate_encoded_transform(&slice, &mut encoder)?;
         assert_eq!(
@@ -3052,7 +3052,7 @@ pub(crate) mod tests {
         );
 
         let decoder = SerializationDecoder::new(Vec::new());
-        decoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 1)?;
+        decoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 1)?;
         KernelOperation::<NoKernelExtension>::validate_decoded_transform(&index, &decoder)?;
         KernelOperation::<NoKernelExtension>::validate_decoded_transform(&slice, &decoder)?;
         assert_eq!(

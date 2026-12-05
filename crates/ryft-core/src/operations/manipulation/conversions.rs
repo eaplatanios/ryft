@@ -1458,7 +1458,7 @@ impl<T: Type> CastOperation<T> {
         &self,
         encoder: &mut SerializationEncoder,
     ) -> Result<SerializedCastOperation<V::TypeWire>, SerializationError> {
-        encoder.validate_records(self.input_types.len())?;
+        encoder.reserve_records(self.input_types.len())?;
         Ok(SerializedCastOperation {
             output_type: V::encode_type(&self.output_type, encoder)?,
             input_types: self
@@ -1476,7 +1476,7 @@ impl<T: Type> CastOperation<T> {
         wire: SerializedCastOperation<V::TypeWire>,
         decoder: &SerializationDecoder,
     ) -> Result<Self, SerializationError> {
-        decoder.validate_records(wire.input_types.len())?;
+        decoder.reserve_records(wire.input_types.len())?;
         let output_type = V::decode_type(wire.output_type, decoder)?;
         let input_types = wire
             .input_types
@@ -4441,10 +4441,10 @@ mod tests {
         let scalar = ArrayType::scalar(DataType::F32);
         let scalar_cast = CastOperation::checked(scalar.clone(), vec![scalar]).unwrap();
         let mut budget_encoder = SerializationEncoder::new();
-        budget_encoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 1).unwrap();
+        budget_encoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 1).unwrap();
         scalar_cast.encode::<Array>(&mut budget_encoder).unwrap();
         assert_eq!(
-            budget_encoder.validate_records(1),
+            budget_encoder.reserve_records(1),
             Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
     }
@@ -4533,13 +4533,13 @@ mod tests {
             checked: true,
         };
         let budget_decoder = SerializationDecoder::new(Vec::new());
-        budget_decoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 1).unwrap();
+        budget_decoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 1).unwrap();
         assert_eq!(
             CastOperation::decode::<Array>(scalar_wire, &budget_decoder),
             Ok(CastOperation::checked(scalar.clone(), vec![scalar]).unwrap()),
         );
         assert_eq!(
-            budget_decoder.validate_records(1),
+            budget_decoder.reserve_records(1),
             Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
     }

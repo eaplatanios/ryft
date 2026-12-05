@@ -1125,10 +1125,10 @@ impl<T: Type> ScanOperation<T> {
 
     /// Encodes this [`ScanOperation`] into its [`SerializedScanOperation`] wire representation using `encoder`.
     pub fn encode(&self, encoder: &mut SerializationEncoder) -> Result<SerializedScanOperation, SerializationError> {
-        encoder.validate_records(self.stacked_axis_shardings.len())?;
+        encoder.reserve_records(self.stacked_axis_shardings.len())?;
         for sharding in &self.stacked_axis_shardings {
             if let ShardingDimension::Sharded(axis_names) = sharding {
-                encoder.validate_records(axis_names.len())?;
+                encoder.reserve_records(axis_names.len())?;
                 for axis_name in axis_names {
                     encoder.validate_string(axis_name)?;
                 }
@@ -1147,10 +1147,10 @@ impl<T: Type> ScanOperation<T> {
     /// Reconstructs and validates a [`ScanOperation`] from its [`SerializedScanOperation`] wire representation using
     /// `decoder`.
     pub fn decode(wire: SerializedScanOperation, decoder: &SerializationDecoder) -> Result<Self, SerializationError> {
-        decoder.validate_records(wire.stacked_axis_shardings.len())?;
+        decoder.reserve_records(wire.stacked_axis_shardings.len())?;
         for sharding in &wire.stacked_axis_shardings {
             if let ShardingDimension::Sharded(axis_names) = sharding {
-                decoder.validate_records(axis_names.len())?;
+                decoder.reserve_records(axis_names.len())?;
             }
         }
 

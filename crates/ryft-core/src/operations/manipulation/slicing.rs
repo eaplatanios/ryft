@@ -145,9 +145,9 @@ impl SliceOperation {
         &self,
         encoder: &mut SerializationEncoder,
     ) -> Result<SerializedSliceOperation, SerializationError> {
-        encoder.validate_records(self.start_indices.len())?;
-        encoder.validate_records(self.limits.len())?;
-        encoder.validate_records(self.strides.len())?;
+        encoder.reserve_records(self.start_indices.len())?;
+        encoder.reserve_records(self.limits.len())?;
+        encoder.reserve_records(self.strides.len())?;
         Ok(SerializedSliceOperation {
             start_indices: self.start_indices.clone(),
             limits: self.limits.iter().map(|limit| limit.encode(encoder)).collect::<Result<_, _>>()?,
@@ -160,8 +160,8 @@ impl SliceOperation {
         wire: SerializedSliceOperation,
         decoder: &SerializationDecoder,
     ) -> Result<Self, SerializationError> {
-        decoder.validate_records(wire.start_indices.len())?;
-        decoder.validate_records(wire.strides.len())?;
+        decoder.reserve_records(wire.start_indices.len())?;
+        decoder.reserve_records(wire.strides.len())?;
         let limits = Shape::decode(wire.limits, decoder)?.dimensions().to_vec();
         Ok(Self::new(wire.start_indices, limits).with_strides(wire.strides)?)
     }
@@ -4815,10 +4815,10 @@ mod tests {
         // Record budgets account for `start_indices`, `limits`, and `strides`.
         let static_slice = SliceOperation::new(vec![0, 1], vec![2usize, 4]);
         let mut budget_encoder = SerializationEncoder::new();
-        budget_encoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 6).unwrap();
+        budget_encoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 6).unwrap();
         static_slice.encode(&mut budget_encoder).unwrap();
         assert_eq!(
-            budget_encoder.validate_records(1),
+            budget_encoder.reserve_records(1),
             Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
     }
@@ -4877,7 +4877,7 @@ mod tests {
 
         // Record budgets account for `start_indices`, `limits`, and `strides`.
         let budget_decoder = SerializationDecoder::new(Vec::new());
-        budget_decoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 6).unwrap();
+        budget_decoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 6).unwrap();
         assert_eq!(
             SliceOperation::decode(
                 SerializedSliceOperation {
@@ -4890,7 +4890,7 @@ mod tests {
             Ok(SliceOperation::new(vec![0, 1], vec![2usize, 4])),
         );
         assert_eq!(
-            budget_decoder.validate_records(1),
+            budget_decoder.reserve_records(1),
             Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
     }
@@ -6647,17 +6647,17 @@ mod tests {
         // Both directions charge the sizes of the homogeneous form against the record budget.
         let operation = ArrayOperation::<Array>::DynamicSlice(DynamicSliceOperation::new(vec![2, 3]));
         let mut encoder = SerializationEncoder::new();
-        encoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 2).unwrap();
+        encoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 2).unwrap();
         let wire = operation.encode(&[], &mut encoder).unwrap();
         assert_eq!(
-            encoder.validate_records(1),
+            encoder.reserve_records(1),
             Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
         let decoder = SerializationDecoder::new(Vec::new());
-        decoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 2).unwrap();
+        decoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 2).unwrap();
         assert_eq!(ArrayOperation::decode(wire, &[], &decoder), Ok(operation));
         assert_eq!(
-            decoder.validate_records(1),
+            decoder.reserve_records(1),
             Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
 
@@ -6665,17 +6665,17 @@ mod tests {
         let stride_count = conservative.strides().len();
         let operation = ArrayIrOperation::<Array>::DynamicSlice(conservative);
         let mut encoder = SerializationEncoder::new();
-        encoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - stride_count).unwrap();
+        encoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - stride_count).unwrap();
         let wire = operation.encode(&[], &mut encoder).unwrap();
         assert_eq!(
-            encoder.validate_records(1),
+            encoder.reserve_records(1),
             Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
         let decoder = SerializationDecoder::new(Vec::new());
-        decoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - stride_count).unwrap();
+        decoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - stride_count).unwrap();
         assert_eq!(ArrayIrOperation::decode(wire, &[], &decoder), Ok(operation));
         assert_eq!(
-            decoder.validate_records(1),
+            decoder.reserve_records(1),
             Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
     }

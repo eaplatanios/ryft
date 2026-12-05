@@ -641,9 +641,9 @@ impl KernelCallOperation {
         decoder: &SerializationDecoder,
     ) -> Result<Self, KernelSerializationError> {
         let grid = Grid::decode(wire.grid, decoder)?;
-        decoder.validate_records(wire.parameters.len())?;
-        decoder.validate_records(wire.coordinates.len())?;
-        decoder.validate_records(wire.prefetch.len())?;
+        decoder.reserve_records(wire.parameters.len())?;
+        decoder.reserve_records(wire.coordinates.len())?;
+        decoder.reserve_records(wire.prefetch.len())?;
         let parameters = wire
             .parameters
             .into_iter()
@@ -1028,13 +1028,13 @@ impl KernelCallOperation {
         encoder: &mut SerializationEncoder,
     ) -> Result<SerializedKernelCallOperation, SerializationError> {
         let grid = self.grid.encode(encoder)?;
-        encoder.validate_records(self.parameters.len())?;
+        encoder.reserve_records(self.parameters.len())?;
         let parameters =
             self.parameters.iter().map(|parameter| parameter.encode(encoder)).collect::<Result<Vec<_>, _>>()?;
-        encoder.validate_records(self.coordinate_types.len())?;
+        encoder.reserve_records(self.coordinate_types.len())?;
         let coordinates =
             self.coordinate_types.iter().map(|r#type| r#type.encode(encoder)).collect::<Result<Vec<_>, _>>()?;
-        encoder.validate_records(self.prefetch_types.len())?;
+        encoder.reserve_records(self.prefetch_types.len())?;
         let prefetch =
             self.prefetch_types.iter().map(|r#type| r#type.encode(encoder)).collect::<Result<Vec<_>, _>>()?;
         Ok(SerializedKernelCallOperation { grid, parameters, coordinates, prefetch })

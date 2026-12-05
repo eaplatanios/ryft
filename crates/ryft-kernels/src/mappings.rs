@@ -226,7 +226,7 @@ impl BlockMapping {
         boundary_policy: BoundaryPolicy,
         decoder: &SerializationDecoder,
     ) -> Result<Self, KernelSerializationError> {
-        decoder.validate_records(block_shape.len())?;
+        decoder.reserve_records(block_shape.len())?;
         let program = Program::<ArrayIrValue<Array>, ArrayIrOperation<Array>, _, _>::decode(program, decoder)?;
         Ok(Self::new(program, block_shape, boundary_policy).map_err(KernelError::from)?)
     }
@@ -807,7 +807,7 @@ impl BlockMapping {
         SerializationError,
     > {
         let program = self.program.encode(encoder)?;
-        encoder.validate_records(self.block_shape.len())?;
+        encoder.reserve_records(self.block_shape.len())?;
         Ok((program, self.block_shape.clone(), self.boundary_policy))
     }
 
