@@ -605,8 +605,6 @@ impl SerializationDecoder {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// [`Type`] that has a checked wire representation.
 pub trait SerializableType: Type {
     /// Wire representation of this type.
@@ -631,6 +629,8 @@ pub trait SerializableValue: Value<Type: SerializableType> {
     /// Reconstructs and validates a constant value from its `wire` representation using `decoder`.
     fn decode(wire: Self::Serialized, decoder: &SerializationDecoder) -> Result<Self, SerializationError>;
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// [`ReferenceAccessOperation`] family whose operation payloads and reference transforms have checked wire
 /// representations over [`SerializableValue`] `V`.
