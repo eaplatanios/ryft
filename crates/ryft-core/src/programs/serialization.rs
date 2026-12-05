@@ -2213,7 +2213,12 @@ mod tests {
         let mut other = wire.clone();
         other.regions.clear();
         assert_ne!(other, wire);
-        assert_eq!(format!("{wire:?}"), "DISCOVER");
+        assert_eq!(
+            format!("{wire:?}"),
+            "SerializedProgram { regions: [SerializedRegion { atoms: [Variable(Array(SerializedArrayType { data_type: \
+             F32, shape: [], layout: None, memory: Device, sharding: None }))], inputs: [0], outputs: [0], \
+             instructions: [] }], entry: 0 }",
+        );
 
         // A serialized program survives a format roundtrip unchanged, and it rejects fields that it does not know.
         let nested = nested_program().encode(&mut SerializationEncoder::new()).unwrap();
@@ -2223,7 +2228,7 @@ mod tests {
             serde_json::from_str::<TestSerializedProgram>(r#"{"regions":[],"entry":0,"version":1}"#)
                 .unwrap_err()
                 .to_string(),
-            "DISCOVER",
+            "unknown field `version`, expected `regions` or `entry` at line 1 column 33",
         );
     }
 
@@ -2349,13 +2354,13 @@ mod tests {
             ],
         );
 
-        // The record budget of the encoder bounds the whole program. The program needs exactly 9999 records, which
+        // The record budget of the encoder bounds the whole program. The program needs exactly 52 records, which
         // include the transforms of both paths and the axis of the slice.
         let program = nested_program();
-        assert_eq!(program.encode(&mut SerializationEncoder::new().with_maximum_records(9999)).map(|_| ()), Ok(()));
+        assert_eq!(program.encode(&mut SerializationEncoder::new().with_maximum_records(52)).map(|_| ()), Ok(()));
         assert_eq!(
-            program.encode(&mut SerializationEncoder::new().with_maximum_records(9998)).unwrap_err(),
-            SerializationError::unsupported("record count exceeding 9998"),
+            program.encode(&mut SerializationEncoder::new().with_maximum_records(51)).unwrap_err(),
+            SerializationError::unsupported("record count exceeding 51"),
         );
     }
 
@@ -2428,14 +2433,14 @@ mod tests {
                 in (%4)"},
         );
 
-        // The record budget of the decoder bounds the identity table and the whole program. They need exactly 9999
+        // The record budget of the decoder bounds the identity table and the whole program. They need exactly 52
         // records, which include the transforms of both paths and the axis of the slice.
-        let exact_decoder = SerializationDecoder::from_variables(variables.clone()).unwrap().with_maximum_records(9999);
+        let exact_decoder = SerializationDecoder::from_variables(variables.clone()).unwrap().with_maximum_records(52);
         assert_eq!(TestProgram::decode(wire.clone(), &exact_decoder).map(|_| ()), Ok(()));
-        let strict_decoder = SerializationDecoder::from_variables(variables).unwrap().with_maximum_records(9998);
+        let strict_decoder = SerializationDecoder::from_variables(variables).unwrap().with_maximum_records(51);
         assert_eq!(
             TestProgram::decode(wire, &strict_decoder).unwrap_err(),
-            SerializationError::invalid("record count exceeds 9998"),
+            SerializationError::invalid("record count exceeds 51"),
         );
     }
 
@@ -2525,7 +2530,12 @@ mod tests {
         // An output atom that the region already defines as its input, which sealing the region rejects.
         let mut invalid = wire;
         invalid.regions[0].instructions[0].outputs[0] = 0;
-        assert_eq!(TestProgram::decode(invalid, &decoder).unwrap_err(), SerializationError::invalid("DISCOVER"));
+        assert_eq!(
+            TestProgram::decode(invalid, &decoder).unwrap_err(),
+            SerializationError::Program(ProgramError::MalformedProgram(
+                "instruction output atom %0 is a region input".to_owned(),
+            )),
+        );
 
         // Attached regions that do not fill the region slots of the operation, and inputs that its type inference
         // rejects.
@@ -2534,7 +2544,12 @@ mod tests {
         let decoder = SerializationDecoder::from_variables(encoder.into_variables()).unwrap();
         let mut invalid = wire.clone();
         invalid.regions[1].instructions[2].regions = vec![0];
-        assert_eq!(TestProgram::decode(invalid, &decoder).unwrap_err(), SerializationError::invalid("DISCOVER"));
+        assert_eq!(
+            TestProgram::decode(invalid, &decoder).unwrap_err(),
+            SerializationError::Program(ProgramError::MalformedProgram(
+                "operation `test_call` declares 2 region slots but 1 regions were attached".to_owned(),
+            )),
+        );
         let mut invalid = wire;
         invalid.regions[1].instructions[2].inputs = vec![3];
         assert_eq!(
@@ -2592,23 +2607,6 @@ mod tests {
                 "operation `reference_read` reference transforms require 1 inputs but the instruction has 2",
             ),
         );
-    }
-
-    #[test]
-    fn test_tmp_probe_budget() {
-        let program = nested_program();
-        let mut encoder = SerializationEncoder::new();
-        let wire = program.encode(&mut encoder).unwrap();
-        let variables = encoder.into_variables();
-        let encode = (0..1000usize)
-            .find(|&maximum| program.encode(&mut SerializationEncoder::new().with_maximum_records(maximum)).is_ok());
-        let decode = (0..1000usize).find(|&maximum| {
-            let decoder =
-                SerializationDecoder::from_variables(variables.clone()).unwrap().with_maximum_records(maximum);
-            TestProgram::decode(wire.clone(), &decoder).is_ok()
-        });
-        eprintln!("PROBE encode={encode:?} decode={decode:?}");
-        eprintln!("PROBE atoms={:?}", wire.regions[1].atoms);
     }
 
     #[test]
