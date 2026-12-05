@@ -827,11 +827,7 @@ impl<Extension: KernelExtension> SerializableOperation<ArrayIrValue<Array>> for 
     ) -> Result<SerializedKernelOperation, SerializationError> {
         let payload = match self {
             Self::Portable(operation) => {
-                SerializedKernelOperationPayload::Portable(<ArrayIrOperation<Array> as SerializableOperation<
-                    ArrayIrValue<Array>,
-                >>::encode_operation(
-                    operation, input_types, encoder
-                )?)
+                SerializedKernelOperationPayload::Portable(operation.encode_operation(input_types, encoder)?)
             }
             Self::Call(operation) => match encoder.mode() {
                 SerializationMode::Transport => {
@@ -883,13 +879,9 @@ impl<Extension: KernelExtension> SerializableOperation<ArrayIrValue<Array>> for 
         decoder: &SerializationDecoder,
     ) -> Result<Self, SerializationError> {
         Ok(match wire.0 {
-            SerializedKernelOperationPayload::Portable(wire) => Self::Portable(
-                <ArrayIrOperation<Array> as SerializableOperation<ArrayIrValue<Array>>>::decode_operation(
-                    wire,
-                    input_types,
-                    decoder,
-                )?,
-            ),
+            SerializedKernelOperationPayload::Portable(wire) => {
+                Self::Portable(ArrayIrOperation::decode_operation(wire, input_types, decoder)?)
+            }
             SerializedKernelOperationPayload::Call(_) | SerializedKernelOperationPayload::Extension(_) => {
                 return Err(SerializationError::invalid("key mode records cannot be decoded"));
             }

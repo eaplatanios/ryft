@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
@@ -105,14 +106,96 @@ impl FeedbackDirectedProfile {
     }
 }
 
-/// Policy on the host for grouping concrete input extents into bounded specializations of retained Just-In-Time (JIT)
-/// compilation dispatchers.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum InputExtentBucketing {
-    /// Rounds each positive axis extent observed on the host up to the next power of two. The resulting dynamic type
-    /// admits extents through that bucket, bounding padding overhead below two times the logical extent while retaining
+/// Rule that groups the extents of one input axis into buckets. Every extent of a bucket shares one compiled
+/// specialization, whose axis is dynamic and bounded by the largest extent of the bucket, so an input below that
+/// bound is padded to it at each call. Refer to [`InputExtentBucketing`] for the axes that a rule applies to.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ExtentBucketing {
+    /// Rounds each extent up to the next power of two, which keeps padding below two times the extent while retaining
     /// only logarithmically many compiled specializations.
     PowerOfTwo,
+
+    /// Rounds each extent up to the next multiple of the given number.
+    MultipleOf(NonZeroUsize),
+
+    /// Rounds each extent up to the smallest of the given boundaries that is at least as large (e.g., the boundaries
+    /// `[128, 512]` hold the extents up to `128` in one bucket and those from `129` to `512` in another). The order of
+    /// the boundaries does not matter, and an extent above all of them has no bucket.
+    Boundaries(Arc<[usize]>),
+}
+
+impl ExtentBucketing {
+    /// Returns the largest extent of the bucket that holds `extent`, or [`None`] when no bucket holds it, which is the
+    /// case for an extent above every boundary and for one whose bucket overflows.
+    pub fn bound(&self, extent: usize) -> Option<usize> {
+        match self {
+            Self::PowerOfTwo => extent.checked_next_power_of_two(),
+            Self::MultipleOf(multiple) => extent.div_ceil(multiple.get()).checked_mul(multiple.get()),
+            Self::Boundaries(boundaries) => boundaries.iter().copied().filter(|boundary| *boundary >= extent).min(),
+        }
+    }
+}
+
+/// Policy on the host for grouping concrete input extents into bounded specializations of retained Just-In-Time (JIT)
+/// compilation dispatchers. It selects the input axes that are bucketed and the [`ExtentBucketing`] rule of each.
+/// An axis that it does not select keeps its exact extent, so calls that differ in it compile separately and none
+/// of them pads it.
+///
+/// An axis is named by the index of its flat public input and by its position in the shape of that input. For example,
+/// the following buckets the batch axis that two inputs share by powers of two and the sequence axis of the first one
+/// by explicit boundaries, and leaves every other axis exact:
+///
+/// ```rust
+/// # use ryft_xla::{ExtentBucketing, InputExtentBucketing};
+/// let bucketing = InputExtentBucketing::new()
+///     .with_axes([(0, 0), (1, 0)], ExtentBucketing::PowerOfTwo)
+///     .with_axes([(0, 1)], ExtentBucketing::Boundaries([128, 512, 2048].into()));
+/// ```
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct InputExtentBucketing {
+    /// Rule of every static axis that [`Self::dimensions`] does not name, or [`None`] to leave those axes exact.
+    default: Option<ExtentBucketing>,
+
+    /// Bucketed dimensions, each as the axes that carry it and its rule.
+    dimensions: Vec<(Vec<(usize, usize)>, ExtentBucketing)>,
+}
+
+impl InputExtentBucketing {
+    /// Creates a policy that buckets no axis until [`Self::with_axes`] selects one.
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a policy that buckets every static axis of every input with `bucketing`. Each axis is bucketed on its
+    /// own, so a function that needs two of them to have the same extent (e.g., to add two inputs) must select them
+    /// together using [`Self::with_axes`].
+    #[inline]
+    pub fn every_axis(bucketing: ExtentBucketing) -> Self {
+        Self { default: Some(bucketing), dimensions: Vec::new() }
+    }
+
+    /// Buckets `axes` with `bucketing` as one dimension. Each axis is the pair of the index of its flat public input
+    /// and its position in the shape of that input. The axes must have the same extent at each call, and their
+    /// specializations share one dimension variable, so the function can rely on them being equal. An axis must be
+    /// static at the call and can belong to only one dimension.
+    #[inline]
+    pub fn with_axes<A: IntoIterator<Item = (usize, usize)>>(mut self, axes: A, bucketing: ExtentBucketing) -> Self {
+        self.dimensions.push((axes.into_iter().collect(), bucketing));
+        self
+    }
+
+    /// Returns the rule of every static axis that no dimension names, or [`None`] when those axes stay exact.
+    #[inline]
+    pub fn default_bucketing(&self) -> Option<&ExtentBucketing> {
+        self.default.as_ref()
+    }
+
+    /// Returns the bucketed dimensions, each as the axes that carry it and its rule.
+    #[inline]
+    pub fn dimensions(&self) -> &[(Vec<(usize, usize)>, ExtentBucketing)] {
+        &self.dimensions
+    }
 }
 
 /// Value together with its canonical encoding, by which it is compared and hashed. The Protobuf messages that
@@ -548,14 +631,14 @@ impl CompilationOptions {
         self
     }
 
-    /// Enables bucketing of the input extents of retained Just-In-Time (JIT) compilation dispatch on the host. Static
-    /// runtime array axes become bounded dynamic axes in the staged signature, with bounds selected by `bucketing`. The
-    /// observed extent remains entirely on the host, participates in dispatch identity only through its bucket, and is
-    /// transported through the existing ABI for bounded inputs. Extents that the program derives from data are
-    /// deliberately unaffected because observing them here would require a device-to-host synchronization and a split
-    /// compilation boundary. Bucketing currently accepts only array inputs on a mesh with a single device, because
-    /// bucketed signatures are dynamic and therefore require disabling the Shardy partitioner, which Ryft does not
-    /// do implicitly for a request over multiple devices.
+    /// Enables bucketing of the input extents of retained Just-In-Time (JIT) compilation dispatch on the host. The
+    /// static runtime array axes that `bucketing` selects become bounded dynamic axes in the staged signature, with
+    /// bounds chosen by their rules, and every other axis keeps its exact extent. The observed extent remains entirely
+    /// on the host, participates in dispatch identity only through its bucket, and is transported through the existing
+    /// ABI for bounded inputs. Extents that the program derives from data are deliberately unaffected because observing
+    /// them here would require a device-to-host synchronization and a split compilation boundary. Bucketing currently
+    /// accepts only array inputs on a mesh with a single device, because bucketed signatures are dynamic and therefore
+    /// require disabling the Shardy partitioner, which Ryft does not do implicitly for a request over multiple devices.
     #[inline]
     pub fn with_input_extent_bucketing(mut self, bucketing: InputExtentBucketing) -> Self {
         self.input_extent_bucketing = Some(bucketing);
@@ -691,8 +774,8 @@ impl CompilationOptions {
 
     /// Returns the optional policy on the host for bucketing the input extents of retained JIT signatures.
     #[inline]
-    pub fn input_extent_bucketing(&self) -> Option<InputExtentBucketing> {
-        self.input_extent_bucketing
+    pub fn input_extent_bucketing(&self) -> Option<&InputExtentBucketing> {
+        self.input_extent_bucketing.as_ref()
     }
 
     /// Returns the per-compilation [`SessionCompilationOptions`] overrides layered over the defaults of the session.
@@ -1295,6 +1378,59 @@ mod tests {
     }
 
     #[test]
+    fn test_extent_bucketing_bound() {
+        assert_eq!(ExtentBucketing::PowerOfTwo.bound(0), Some(1));
+        assert_eq!(ExtentBucketing::PowerOfTwo.bound(3), Some(4));
+        assert_eq!(ExtentBucketing::PowerOfTwo.bound(4), Some(4));
+        assert_eq!(ExtentBucketing::PowerOfTwo.bound(5), Some(8));
+        assert_eq!(ExtentBucketing::PowerOfTwo.bound(usize::MAX), None);
+
+        let multiple = ExtentBucketing::MultipleOf(NonZeroUsize::new(8).unwrap());
+        assert_eq!(multiple.bound(0), Some(0));
+        assert_eq!(multiple.bound(1), Some(8));
+        assert_eq!(multiple.bound(8), Some(8));
+        assert_eq!(multiple.bound(9), Some(16));
+        assert_eq!(multiple.bound(usize::MAX), None);
+
+        // An extent takes the smallest boundary that holds it, whatever the order of the boundaries, and an extent
+        // above all of them has no bucket.
+        let boundaries = ExtentBucketing::Boundaries([512, 128].into());
+        assert_eq!(boundaries.bound(0), Some(128));
+        assert_eq!(boundaries.bound(128), Some(128));
+        assert_eq!(boundaries.bound(129), Some(512));
+        assert_eq!(boundaries.bound(512), Some(512));
+        assert_eq!(boundaries.bound(513), None);
+        assert_eq!(ExtentBucketing::Boundaries([].into()).bound(0), None);
+    }
+
+    #[test]
+    fn test_input_extent_bucketing_new() {
+        let bucketing = InputExtentBucketing::new();
+        assert_eq!(bucketing.default_bucketing(), None);
+        assert_eq!(bucketing.dimensions(), &[]);
+    }
+
+    #[test]
+    fn test_input_extent_bucketing_every_axis() {
+        let bucketing = InputExtentBucketing::every_axis(ExtentBucketing::PowerOfTwo);
+        assert_eq!(bucketing.default_bucketing(), Some(&ExtentBucketing::PowerOfTwo));
+        assert_eq!(bucketing.dimensions(), &[]);
+    }
+
+    #[test]
+    fn test_input_extent_bucketing_with_axes() {
+        let boundaries = ExtentBucketing::Boundaries([128, 512].into());
+        let bucketing = InputExtentBucketing::new()
+            .with_axes([(0, 0), (1, 0)], ExtentBucketing::PowerOfTwo)
+            .with_axes([(0, 1)], boundaries.clone());
+        assert_eq!(bucketing.default_bucketing(), None);
+        assert_eq!(
+            bucketing.dimensions(),
+            &[(vec![(0, 0), (1, 0)], ExtentBucketing::PowerOfTwo), (vec![(0, 1)], boundaries)],
+        );
+    }
+
+    #[test]
     fn test_canonical_new() {
         let mut left = PjrtCompilationOptions::default();
         left.environment_option_overrides.insert("z".to_string(), OptionOverride::default());
@@ -1697,9 +1833,9 @@ mod tests {
 
     #[test]
     fn test_compilation_options_with_input_extent_bucketing() {
-        let options =
-            CompilationOptions::new(device_mesh_2x2()).with_input_extent_bucketing(InputExtentBucketing::PowerOfTwo);
-        assert_eq!(options.input_extent_bucketing(), Some(InputExtentBucketing::PowerOfTwo));
+        let bucketing = InputExtentBucketing::every_axis(ExtentBucketing::PowerOfTwo);
+        let options = CompilationOptions::new(device_mesh_2x2()).with_input_extent_bucketing(bucketing.clone());
+        assert_eq!(options.input_extent_bucketing(), Some(&bucketing));
     }
 
     #[test]
