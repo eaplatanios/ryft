@@ -860,6 +860,21 @@ mod tests {
     }
 
     #[test]
+    fn test_effect_class_serialization() {
+        for (class, json) in [
+            (EffectClass::OrderedAssertion, r#""OrderedAssertion""#),
+            (EffectClass::OrderedIo, r#""OrderedIo""#),
+            (EffectClass::DeviceOrderedIo, r#""DeviceOrderedIo""#),
+            (EffectClass::UnorderedIo, r#""UnorderedIo""#),
+            (EffectClass::OrderedState, r#""OrderedState""#),
+        ] {
+            let encoded = serde_json::to_string(&class).unwrap();
+            assert_eq!(encoded, json);
+            assert_eq!(serde_json::from_str::<EffectClass>(&encoded).unwrap(), class);
+        }
+    }
+
+    #[test]
     fn test_reference_access_mode() {
         let cases = [
             (ReferenceAccessMode::Read, "read", false),

@@ -148,7 +148,7 @@ use std::fmt::{Debug, Display};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::captures::{CaptureConstant, ClosedProgram};
 use crate::contexts::{Context, Domain, StagingContext};
@@ -682,36 +682,30 @@ impl<V: Value, O: Operation<Type = V::Type>> PartialReferenceDischargeResult<V, 
     }
 }
 
-/// Metadata connecting one caller-owned [`Reference`](crate::Reference) to its explicit inputs and outputs after
-/// reference discharge. Reference discharge turns implicit access to a reference into value flow that a reference-free
-/// backend can execute. For example, consider a source function that takes parameter state by reference, updates it,
-/// and returns a public result:
+/// Connects a caller-owned [`Reference`](crate::Reference) to the ordinary inputs and outputs of a discharged program.
+/// Before execution, the invocation layer finds the reference at [`Self::source`] and passes its current value as an
+/// input. If the program may update the reference, discharge appends a hidden output carrying its final value.
+/// After execution, the invocation layer writes the value at [`Self::output_index`] back to the reference.
+///
+/// # Example
+///
+/// A training step accepts `parameters` by reference, updates them, and returns one public result.
+/// The discharged program receives the parameters as an array and returns their updated value alongside the result.
 ///
 /// ```text
-/// train_step(parameters: Reference<Array>, batch: Array) -> Array
+/// Before discharge  train_step(parameters: Reference<Array>, batch: Array) -> Array
+/// After discharge   train_step(parameters: Array, batch: Array) -> (result: Array, updated_parameters: Array)
 /// ```
 ///
-/// Its discharged boundary has the following conceptual shape:
-///
-/// ```text
-/// train_step(parameters: Array, batch: Array) -> (result: Array, updated_parameters: Array)
-/// ```
-///
-/// [`Self::source`] identifies where the caller supplied the original reference. Before execution, the stateful
-/// invocation layer reads the reference's current value into that discharged input. The `updated_parameters` value
-/// is a synthetic writeback output (i.e., it is part of the complete discharged boundary, but the invocation layer
-/// consumes it instead of returning it as part of the source function's public result). It "installs" that value back
-/// into the caller's reference after execution.
-///
-/// In this example there is one public output, so [`Self::output_index`] is `Some(1)`: the absolute index of
-/// `updated_parameters` in the complete output list `[result, updated_parameters]`. A reference that the function only
-/// reads needs no writeback output and therefore has an output index of [`None`].
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+/// Here the source is [`ReferenceSource::Input`] with index `0`. The output index is `Some(1)` because
+/// `updated_parameters` is the second element of `[result, updated_parameters]`. A read-only reference
+/// has an output index of [`None`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ExternalReferenceBinding {
-    /// Refer to the documentation of [`Self::source`].
+    /// Where the caller supplies the reference.
     source: ReferenceSource,
 
-    /// Refer to the documentation of [`Self::output_index`].
+    /// Zero-based index of the final value in the full output list, or [`None`] for a read-only reference.
     output_index: Option<usize>,
 }
 
@@ -744,17 +738,19 @@ impl ExternalReferenceBinding {
     }
 }
 
-/// Source of a [`Reference`](crate::Reference) that is external to a [`Program`].
-#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+/// Location of a caller-owned [`Reference`](crate::Reference) in a program's captures or public arguments.
+/// The two lists have separate zero-based indices. [`Self::flat_input_index`] converts either form to a position in
+/// the program's flat input list, which starts with the captures and ends with the public arguments.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReferenceSource {
-    /// Reference to a capture lifted into the entry boundary before input arguments.
+    /// Reference supplied through a captured value.
     Capture {
         /// Zero-based capture position in the lifted capture prefix.
         index: usize,
     },
 
-    /// Reference input argument after the lifted capture prefix.
+    /// Reference supplied as a public argument.
     Input {
         /// Zero-based input position, excluding lifted captures.
         index: usize,
@@ -6183,7 +6179,7 @@ mod tests {
     }
 
     #[test]
-    fn test_external_reference_binding_accessors_and_serialization() {
+    fn test_external_reference_binding_accessors_and_serialization() -> Result<(), serde_json::Error> {
         let read_only = ExternalReferenceBinding::new(ReferenceSource::Capture { index: 0 }, None);
         let mutated = ExternalReferenceBinding::new(ReferenceSource::Input { index: 2 }, Some(3));
 
@@ -6202,10 +6198,13 @@ mod tests {
             format!("{mutated:?}"),
             "ExternalReferenceBinding { source: Input { index: 2 }, output_index: Some(3) }",
         );
-        assert_eq!(
-            serde_json::to_string(&[read_only, mutated]).unwrap(),
-            r#"[{"source":{"capture":{"index":0}},"output_index":null},{"source":{"input":{"index":2}},"output_index":3}]"#,
+        let encoded = concat!(
+            r#"[{"source":{"capture":{"index":0}},"output_index":null},"#,
+            r#"{"source":{"input":{"index":2}},"output_index":3}]"#,
         );
+        assert_eq!(serde_json::to_string(&[read_only, mutated])?, encoded);
+        assert_eq!(serde_json::from_str::<[ExternalReferenceBinding; 2]>(encoded)?, [read_only, mutated]);
+        Ok(())
     }
 
     #[test]

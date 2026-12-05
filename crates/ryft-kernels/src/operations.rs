@@ -935,8 +935,6 @@ impl<Extension: KernelExtension> SerializableOperation<ArrayIrValue<Array>> for 
 /// Semantic key record of [`KernelOperation`] payloads. A payload that has a wire record uses it as its key record,
 /// portable operations use the key record of their own family, and the remaining variants cover the payloads that
 /// have no wire record.
-// Keep `Portable` inline to mirror `KernelOperation`.
-#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub enum KernelOperationKey {
     /// Wire record of a [`KernelOperation`] that has one and that is not portable.

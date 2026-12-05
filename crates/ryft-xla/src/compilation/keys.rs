@@ -864,8 +864,6 @@ fn normalize_dispatch_signature<T>(
     Ok((DispatchKey::new(kind), input_types))
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 #[cfg(test)]
 mod tests {
     use std::borrow::Borrow;
@@ -881,7 +879,8 @@ mod tests {
         Device, Dimension as CoreDimension, DimensionFromScalar, DimensionType, DynamicBroadcastOperation, Layout,
         LogicalMesh, Memory, MeshAxis, MeshAxisType, MulOperation, PartialEvaluationContext, PartialEvaluationValue,
         PartialTracer, Place, Placeholder, ProgramBuilder, Provenance, ProvenanceScope, ReduceOperation, ReductionKind,
-        ShardingDimension, Sin, StaticShape, TiledLayout, ValueProjection, batch_in_parent, differentiate_in_parent_at,
+        ShardingDimension, Sin, StaticShape, TiledLayout, TypeError, ValueProjection, batch_in_parent,
+        differentiate_in_parent_at,
     };
     use ryft_pjrt::protos::OptionValue;
 
@@ -1069,7 +1068,8 @@ mod tests {
         .unwrap();
         assert_eq!(mixed_options, Some(options.clone().with_input_placements(vec![None, Some(tiled), None].into())));
 
-        // An uncommitted split along an auto axis relocates instead of recording its incidental auto-axis placement.
+        // An uncommitted split along an auto axis relocates instead of recording its incidental placement over auto
+        // mesh axes.
         let one_device_mesh = domain_mesh(cpu_client(1), "x", 1);
         let one_device_session = Session::builder().client(cpu_client(1)).build().unwrap();
         let one_device_split =
@@ -1213,14 +1213,9 @@ mod tests {
             Type::Array(declared_type),
         );
         let incompatible = Value::Array(incompatible);
-        assert_eq!(
-            dispatcher.call((), incompatible.clone()).unwrap_err(),
-            ProgramError::InvalidArgument { message: message.clone() },
-        );
-        assert_eq!(
-            dispatcher.execute((), incompatible).unwrap_err(),
-            Error::from(ProgramError::InvalidArgument { message }),
-        );
+        let expected_error = Error::from(ProgramError::from(TypeError::invalid(message)));
+        assert_eq!(dispatcher.call((), incompatible.clone()).unwrap_err(), expected_error);
+        assert_eq!(dispatcher.execute((), incompatible).unwrap_err(), expected_error);
     }
 
     #[test]
@@ -1254,7 +1249,7 @@ mod tests {
                     Type::Array(input.r#type().into_owned()),
                     Type::Array(declared.clone()),
                 );
-                assert_eq!(admitted.unwrap_err(), Error::from(ProgramError::InvalidArgument { message }));
+                assert_eq!(admitted.unwrap_err(), Error::from(ProgramError::from(TypeError::invalid(message))));
             }
 
             let output = dispatcher.execute((), input).unwrap();
@@ -1380,7 +1375,7 @@ mod tests {
             }
         }
 
-        // Placing an uncommitted input onto the bare device of a one-device mesh commits the output there at every
+        // Placing an uncommitted input onto the bare device of a mesh of one device commits the output there at every
         // entry point alike.
         let mut placement_rows = Vec::new();
         for (mesh_name, mesh) in &meshes[..2] {
@@ -1550,7 +1545,10 @@ mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
         let function: CoreCompiledFunctionDispatcher<Session, (), Type, Type, _> = session.jit_with_options(
-            |(), input| Ok(input.context().bind(AddOperation::new(), Vec::new(), &[input.clone(), input])?.remove(0)),
+            |(), input: CompilationTracer<Session>| {
+                let context = input.context().clone();
+                Ok(context.bind(AddOperation::new(), Vec::new(), &[input.clone(), input])?.remove(0))
+            },
             CompilationOptions::new(mesh.clone())
                 .with_input_extent_bucketing(InputExtentBucketing::every_axis(ExtentBucketing::PowerOfTwo)),
         );
@@ -1590,7 +1588,10 @@ mod tests {
         let bucketing =
             InputExtentBucketing::new().with_axes([(0, 0), (1, 0)], ExtentBucketing::Boundaries([4, 16].into()));
         let function: CoreCompiledFunctionDispatcher<Session, (), (Type, Type), Type, _> = session.jit_with_options(
-            |(), (left, right)| Ok(left.context().bind(AddOperation::new(), Vec::new(), &[left, right])?.remove(0)),
+            |(), (left, right): (CompilationTracer<Session>, CompilationTracer<Session>)| {
+                let context = left.context().clone();
+                Ok(context.bind(AddOperation::new(), Vec::new(), &[left, right])?.remove(0))
+            },
             CompilationOptions::new(mesh.clone()).with_input_extent_bucketing(bucketing),
         );
         let matrix = |rows: usize, value: f32| {
@@ -1829,7 +1830,7 @@ mod tests {
             )],
         );
 
-        // Bucketed keys report carrier, rank, static and variable axis bounds, arity, and variable-sharing changes.
+        // Bucketed keys report carrier, rank, static and variable axis bounds, arity, and changes in variable sharing.
         let single_bucketed = bucketed(
             vec![(0, Some(3))],
             vec![(DataType::F32, vec![BucketedDimensionKey::Variable(0), BucketedDimensionKey::Static(4)])],
@@ -2649,7 +2650,7 @@ mod tests {
         ));
 
         // Exact dispatch admits structural reference types for the stateful call surface that callers opt into,
-        // while bucketed dispatch rejects them because holder state is not part of the array-only bucketing model.
+        // while bucketed dispatch rejects them because bucketing accepts only array inputs.
         let reference_type = ReferenceType::new(ArrayType::scalar(DataType::F32));
         let reference_input_types: Arc<[Type]> = vec![Type::Reference(reference_type.clone())].into();
         assert_eq!(

@@ -8,7 +8,7 @@ use ryft_core::{
     Layout, LogicalMesh, Memory, MeshAxis, MeshAxisType, ReferenceSource, Shape, Sharding, ShardingDimension,
     StridedLayout, Tile, TileDimension, TiledLayout, UnreducedKind,
 };
-use ryft_pjrt::protos::{CompilationOptions as PjrtCompilationOptions, DeviceAssignment};
+use ryft_pjrt::protos::CompilationOptions as PjrtCompilationOptions;
 use ryft_pjrt::{BufferType, LoadOptions};
 
 use crate::compilation::keys::COMPILER_IDENTITY;
@@ -24,13 +24,13 @@ use crate::{
     Error, ORDERED_IO_RUNTIME_IDENTIFIER, RuntimeRequirement, Session, Target, normalize_runtime_requirements,
 };
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Fixed header identifying the executable envelope. Refer to [`PersistentEnvelope`] for more information.
 const PERSISTENT_EXECUTABLE_MAGIC: &[u8; 8] = b"RYFTXL01";
 
 /// Metadata schema version emitted by executable serialization.
 const PERSISTENT_EXECUTABLE_SCHEMA_VERSION: u32 = 1;
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Program input and output types with a shared table of dimension variables. Decoding recreates each variable once
 /// and preserves its diagnostic name.
@@ -66,8 +66,44 @@ impl PersistentArraySignature {
                     }
                 })
                 .collect();
+            let data_type = match r#type.data_type() {
+                DataType::Token => 0,
+                DataType::Boolean => 1,
+                DataType::I1 => 2,
+                DataType::I2 => 3,
+                DataType::I4 => 4,
+                DataType::I8 => 5,
+                DataType::I16 => 6,
+                DataType::I32 => 7,
+                DataType::I64 => 8,
+                DataType::U1 => 9,
+                DataType::U2 => 10,
+                DataType::U4 => 11,
+                DataType::U8 => 12,
+                DataType::U16 => 13,
+                DataType::U32 => 14,
+                DataType::U64 => 15,
+                DataType::F4E2M1FN => 16,
+                DataType::F8E3M4 => 17,
+                DataType::F8E4M3 => 18,
+                DataType::F8E4M3FN => 19,
+                DataType::F8E4M3FNUZ => 20,
+                DataType::F8E4M3B11FNUZ => 21,
+                DataType::F8E5M2 => 22,
+                DataType::F8E5M2FNUZ => 23,
+                DataType::F8E8M0FNU => 24,
+                DataType::BF16 => 25,
+                DataType::F16 => 26,
+                DataType::F32 => 27,
+                DataType::F64 => 28,
+                DataType::C64 => 29,
+                DataType::C128 => 30,
+                DataType::F6E2M3FN => 31,
+                DataType::F6E3M2FN => 32,
+                DataType::Zero => 33,
+            };
             PersistentArrayType {
-                data_type: encode_data_type(r#type.data_type()),
+                data_type,
                 shape,
                 layout: r#type.layout().map(PersistentLayout::from),
                 sharding: r#type.sharding().map(PersistentSharding::from),
@@ -165,7 +201,48 @@ impl PersistentArraySignature {
                 PersistentMemory::Device => Memory::Device,
                 PersistentMemory::Host(pinned) => Memory::Host { pinned },
             };
-            ArrayType::new(decode_data_type(r#type.data_type)?, shape)
+            let data_type = match r#type.data_type {
+                0 => DataType::Token,
+                1 => DataType::Boolean,
+                2 => DataType::I1,
+                3 => DataType::I2,
+                4 => DataType::I4,
+                5 => DataType::I8,
+                6 => DataType::I16,
+                7 => DataType::I32,
+                8 => DataType::I64,
+                9 => DataType::U1,
+                10 => DataType::U2,
+                11 => DataType::U4,
+                12 => DataType::U8,
+                13 => DataType::U16,
+                14 => DataType::U32,
+                15 => DataType::U64,
+                16 => DataType::F4E2M1FN,
+                17 => DataType::F8E3M4,
+                18 => DataType::F8E4M3,
+                19 => DataType::F8E4M3FN,
+                20 => DataType::F8E4M3FNUZ,
+                21 => DataType::F8E4M3B11FNUZ,
+                22 => DataType::F8E5M2,
+                23 => DataType::F8E5M2FNUZ,
+                24 => DataType::F8E8M0FNU,
+                25 => DataType::BF16,
+                26 => DataType::F16,
+                27 => DataType::F32,
+                28 => DataType::F64,
+                29 => DataType::C64,
+                30 => DataType::C128,
+                31 => DataType::F6E2M3FN,
+                32 => DataType::F6E3M2FN,
+                33 => DataType::Zero,
+                value => {
+                    return Err(Error::Compilation(CompilationError::InvalidPersistentExecutable {
+                        reason: format!("unknown data type tag {value}"),
+                    }));
+                }
+            };
+            ArrayType::new(data_type, shape)
                 .with_layout(r#type.layout.map(Layout::try_from).transpose()?)
                 .with_sharding(r#type.sharding.map(Sharding::try_from).transpose()?)
                 .map(|r#type| r#type.with_memory(memory))
@@ -953,10 +1030,30 @@ impl Session {
             .as_ref()
             .and_then(|options| options.device_assignment.as_ref())
         {
-            Some(assignment) => match flatten_requested_device_assignment(assignment) {
-                Some(assignment) => assignment,
-                None => return Ok(None),
-            },
+            Some(assignment) => {
+                let (Ok(replica_count), Ok(computation_count)) =
+                    (usize::try_from(assignment.replica_count), usize::try_from(assignment.computation_count))
+                else {
+                    return Ok(None);
+                };
+                if assignment.computation_devices.len() != computation_count {
+                    return Ok(None);
+                }
+
+                // The proto groups devices by computation. Iterate by replica first to match
+                // `flatten_device_assignment`.
+                let Some(devices) = (0..replica_count)
+                    .flat_map(|replica| {
+                        assignment.computation_devices.iter().map(move |devices| {
+                            devices.replica_device_ids.get(replica).and_then(|device| u64::try_from(*device).ok())
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return Ok(None);
+                };
+                devices
+            }
             None => metadata.device_assignment,
         };
         let device_assignment = executable.device_assignment()?;
@@ -1151,7 +1248,7 @@ struct PersistentCanonicalDimensionVariable {
 /// Stable array type record, using explicit tags rather than Rust enum discriminants.
 #[derive(Serialize, Deserialize)]
 struct PersistentArrayType {
-    /// Stable numeric element type tag defined by [`encode_data_type`].
+    /// Stable numeric element type tag. New types receive fresh tags so existing records decode to the same types.
     data_type: u8,
 
     /// Logical dimensions in array axis order.
@@ -1430,110 +1527,6 @@ struct PersistentDevice {
     process_index: u64,
 }
 
-/// Encodes `data_type` as a stable one-byte code for persistent executables. These codes are persisted, so new data
-/// types must be appended with fresh codes and existing codes must never be renumbered.
-fn encode_data_type(data_type: DataType) -> u8 {
-    match data_type {
-        DataType::Token => 0,
-        DataType::Boolean => 1,
-        DataType::I1 => 2,
-        DataType::I2 => 3,
-        DataType::I4 => 4,
-        DataType::I8 => 5,
-        DataType::I16 => 6,
-        DataType::I32 => 7,
-        DataType::I64 => 8,
-        DataType::U1 => 9,
-        DataType::U2 => 10,
-        DataType::U4 => 11,
-        DataType::U8 => 12,
-        DataType::U16 => 13,
-        DataType::U32 => 14,
-        DataType::U64 => 15,
-        DataType::F4E2M1FN => 16,
-        DataType::F8E3M4 => 17,
-        DataType::F8E4M3 => 18,
-        DataType::F8E4M3FN => 19,
-        DataType::F8E4M3FNUZ => 20,
-        DataType::F8E4M3B11FNUZ => 21,
-        DataType::F8E5M2 => 22,
-        DataType::F8E5M2FNUZ => 23,
-        DataType::F8E8M0FNU => 24,
-        DataType::BF16 => 25,
-        DataType::F16 => 26,
-        DataType::F32 => 27,
-        DataType::F64 => 28,
-        DataType::C64 => 29,
-        DataType::C128 => 30,
-        DataType::F6E2M3FN => 31,
-        DataType::F6E3M2FN => 32,
-        DataType::Zero => 33,
-    }
-}
-
-/// Flattens the device assignment that compilation options request into device identifiers ordered by replica first
-/// and by computation second, which is the order of [`flatten_device_assignment`]. Returns `None` for an assignment
-/// whose counts do not match its devices or that names a negative device identifier.
-fn flatten_requested_device_assignment(assignment: &DeviceAssignment) -> Option<Vec<u64>> {
-    let replica_count = usize::try_from(assignment.replica_count).ok()?;
-    let computation_count = usize::try_from(assignment.computation_count).ok()?;
-    if assignment.computation_devices.len() != computation_count {
-        return None;
-    }
-    (0..replica_count)
-        .flat_map(|replica| {
-            assignment.computation_devices.iter().map(move |devices| {
-                devices.replica_device_ids.get(replica).and_then(|device| u64::try_from(*device).ok())
-            })
-        })
-        .collect()
-}
-
-/// Decodes an explicit persistent element type tag and rejects tags unknown to this schema.
-fn decode_data_type(value: u8) -> Result<DataType, Error> {
-    Ok(match value {
-        0 => DataType::Token,
-        1 => DataType::Boolean,
-        2 => DataType::I1,
-        3 => DataType::I2,
-        4 => DataType::I4,
-        5 => DataType::I8,
-        6 => DataType::I16,
-        7 => DataType::I32,
-        8 => DataType::I64,
-        9 => DataType::U1,
-        10 => DataType::U2,
-        11 => DataType::U4,
-        12 => DataType::U8,
-        13 => DataType::U16,
-        14 => DataType::U32,
-        15 => DataType::U64,
-        16 => DataType::F4E2M1FN,
-        17 => DataType::F8E3M4,
-        18 => DataType::F8E4M3,
-        19 => DataType::F8E4M3FN,
-        20 => DataType::F8E4M3FNUZ,
-        21 => DataType::F8E4M3B11FNUZ,
-        22 => DataType::F8E5M2,
-        23 => DataType::F8E5M2FNUZ,
-        24 => DataType::F8E8M0FNU,
-        25 => DataType::BF16,
-        26 => DataType::F16,
-        27 => DataType::F32,
-        28 => DataType::F64,
-        29 => DataType::C64,
-        30 => DataType::C128,
-        31 => DataType::F6E2M3FN,
-        32 => DataType::F6E3M2FN,
-        33 => DataType::Zero,
-        value => {
-            return Err(Error::Compilation(CompilationError::InvalidPersistentExecutable {
-                reason: format!("unknown data type tag {value}"),
-            }));
-        }
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -1627,6 +1620,61 @@ mod tests {
     /// Encodes a serialized executable envelope from a metadata record and native executable bytes.
     fn encode_envelope(metadata: &PersistentExecutableMetadata, executable: &[u8]) -> Vec<u8> {
         metadata.to_envelope(executable).unwrap()
+    }
+
+    #[test]
+    fn test_persistent_array_signature_round_trips_data_type_tags() -> Result<(), Error> {
+        let data_types = [
+            (DataType::Token, 0),
+            (DataType::Boolean, 1),
+            (DataType::I1, 2),
+            (DataType::I2, 3),
+            (DataType::I4, 4),
+            (DataType::I8, 5),
+            (DataType::I16, 6),
+            (DataType::I32, 7),
+            (DataType::I64, 8),
+            (DataType::U1, 9),
+            (DataType::U2, 10),
+            (DataType::U4, 11),
+            (DataType::U8, 12),
+            (DataType::U16, 13),
+            (DataType::U32, 14),
+            (DataType::U64, 15),
+            (DataType::F4E2M1FN, 16),
+            (DataType::F8E3M4, 17),
+            (DataType::F8E4M3, 18),
+            (DataType::F8E4M3FN, 19),
+            (DataType::F8E4M3FNUZ, 20),
+            (DataType::F8E4M3B11FNUZ, 21),
+            (DataType::F8E5M2, 22),
+            (DataType::F8E5M2FNUZ, 23),
+            (DataType::F8E8M0FNU, 24),
+            (DataType::BF16, 25),
+            (DataType::F16, 26),
+            (DataType::F32, 27),
+            (DataType::F64, 28),
+            (DataType::C64, 29),
+            (DataType::C128, 30),
+            (DataType::F6E2M3FN, 31),
+            (DataType::F6E3M2FN, 32),
+            (DataType::Zero, 33),
+        ];
+        for (data_type, tag) in data_types {
+            let array_type = ArrayType::scalar(data_type);
+            let signature = PersistentArraySignature::encode(std::slice::from_ref(&array_type), &[]);
+            assert_eq!(signature.logical_input_types[0].data_type, tag);
+            assert_eq!(signature.decode()?, (vec![array_type], vec![]));
+        }
+
+        let mut signature = PersistentArraySignature::encode(&[ArrayType::scalar(DataType::F32)], &[]);
+        signature.logical_input_types[0].data_type = 34;
+        assert!(matches!(
+            signature.decode(),
+            Err(Error::Compilation(CompilationError::InvalidPersistentExecutable { reason }))
+                if reason == "unknown data type tag 34",
+        ));
+        Ok(())
     }
 
     #[test]
@@ -2464,7 +2512,8 @@ mod tests {
         ));
 
         let mut zero_space = decode_envelope(&bytes).0;
-        zero_space.signature.logical_input_types[0].data_type = encode_data_type(DataType::Zero);
+        // Tag 33 encodes the zero-space data type in executable metadata.
+        zero_space.signature.logical_input_types[0].data_type = 33;
         let corrupted = corrupt(zero_space);
         assert!(matches!(
             session.restore_compiled_program(&lowered, corrupted.as_slice()),
@@ -2929,58 +2978,6 @@ mod tests {
         assert!(matches!(
             PersistentEnvelope::read(b"RYFTTEST", &oversized),
             Err(PersistentEnvelopeError::TruncatedRecord),
-        ));
-    }
-
-    #[test]
-    fn test_persistent_data_type_codes() {
-        // The persistent executable encoding assigns each data type a stable one-byte code, and so this test pins
-        // every assignment. New data types must be appended with fresh codes and existing codes must never be
-        // renumbered, because persisted executables would otherwise decode to the wrong types.
-        let data_types = [
-            (DataType::Token, 0),
-            (DataType::Boolean, 1),
-            (DataType::I1, 2),
-            (DataType::I2, 3),
-            (DataType::I4, 4),
-            (DataType::I8, 5),
-            (DataType::I16, 6),
-            (DataType::I32, 7),
-            (DataType::I64, 8),
-            (DataType::U1, 9),
-            (DataType::U2, 10),
-            (DataType::U4, 11),
-            (DataType::U8, 12),
-            (DataType::U16, 13),
-            (DataType::U32, 14),
-            (DataType::U64, 15),
-            (DataType::F4E2M1FN, 16),
-            (DataType::F8E3M4, 17),
-            (DataType::F8E4M3, 18),
-            (DataType::F8E4M3FN, 19),
-            (DataType::F8E4M3FNUZ, 20),
-            (DataType::F8E4M3B11FNUZ, 21),
-            (DataType::F8E5M2, 22),
-            (DataType::F8E5M2FNUZ, 23),
-            (DataType::F8E8M0FNU, 24),
-            (DataType::BF16, 25),
-            (DataType::F16, 26),
-            (DataType::F32, 27),
-            (DataType::F64, 28),
-            (DataType::C64, 29),
-            (DataType::C128, 30),
-            (DataType::F6E2M3FN, 31),
-            (DataType::F6E3M2FN, 32),
-            (DataType::Zero, 33),
-        ];
-        for (data_type, code) in data_types {
-            assert_eq!(encode_data_type(data_type), code);
-            assert_eq!(decode_data_type(code).unwrap(), data_type);
-        }
-        assert!(matches!(
-            decode_data_type(34),
-            Err(Error::Compilation(CompilationError::InvalidPersistentExecutable { reason }))
-                if reason == "unknown data type tag 34",
         ));
     }
 }

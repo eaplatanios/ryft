@@ -2263,7 +2263,7 @@ mod tests {
                         let %1:f32[] = custom_call [
                             target=ryft.test.aot,
                             ryft.kernel.schema=1,
-                            ryft.kernel.semantic=\"44d414a7b20d5f43f9dff17e3743b394bd4310a37068ef47f317dd982bbbde49\",
+                            ryft.kernel.semantic=\"59fa821c8e64b747f445acef6a9b04f061cd9982ea99c51b508f59bad87bdfd9\",
                             ryft.kernel.configuration=\"515ef62b84d55eb9cf36a09e7cd9bbbc71b81d00380ee8324af729c3e7766e27\",
                             input_output_alias=0->0,
                         ] %0
@@ -2826,7 +2826,7 @@ mod tests {
                             let %1:f32[3, 2][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}] = custom_call [
                                 target=ryft.test.aot,
                                 ryft.kernel.schema=1,
-                                ryft.kernel.semantic=\"ab95e6e6d7b484fc9b37e306bb3a9017f3eb2b984afce5c236de803a67a226e5\",
+                                ryft.kernel.semantic=\"d85d6a83f3b3ea1d34ca437fedc79e00a287dd92215385d11c00d1663d8ef451\",
                                 ryft.kernel.configuration=\"515ef62b84d55eb9cf36a09e7cd9bbbc71b81d00380ee8324af729c3e7766e27\",
                                 input_output_alias=0->0,
                             ] %0
@@ -2856,7 +2856,7 @@ mod tests {
                             let %1:f32[3, 2][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}] = custom_call [
                                 target=ryft.test.aot,
                                 ryft.kernel.schema=1,
-                                ryft.kernel.semantic=\"ab95e6e6d7b484fc9b37e306bb3a9017f3eb2b984afce5c236de803a67a226e5\",
+                                ryft.kernel.semantic=\"d85d6a83f3b3ea1d34ca437fedc79e00a287dd92215385d11c00d1663d8ef451\",
                                 ryft.kernel.configuration=\"515ef62b84d55eb9cf36a09e7cd9bbbc71b81d00380ee8324af729c3e7766e27\",
                                 input_output_alias=0->0,
                             ] %0
@@ -3962,7 +3962,7 @@ mod tests {
                 custom_call [
                     target=ryft.test.aot,
                     ryft.kernel.schema=1,
-                    ryft.kernel.semantic=\"6c08feef7453807dcbf3c09a6ab7a55cfadea97d062435efcb88122f13bd933c\",
+                    ryft.kernel.semantic=\"df366bd1073543ef8740eb80bd806db9f6b5cdf1967693cf7b6edbf01196cd0d\",
                     ryft.kernel.configuration=\"515ef62b84d55eb9cf36a09e7cd9bbbc71b81d00380ee8324af729c3e7766e27\",
                     input_output_alias=0->0,
                 ]
@@ -4116,7 +4116,7 @@ mod tests {
                 let %1:i32[] = custom_call [
                     target=ryft.test.aot,
                     ryft.kernel.schema=1,
-                    ryft.kernel.semantic=\"6c08feef7453807dcbf3c09a6ab7a55cfadea97d062435efcb88122f13bd933c\",
+                    ryft.kernel.semantic=\"df366bd1073543ef8740eb80bd806db9f6b5cdf1967693cf7b6edbf01196cd0d\",
                     ryft.kernel.configuration=\"515ef62b84d55eb9cf36a09e7cd9bbbc71b81d00380ee8324af729c3e7766e27\",
                     input_output_alias=0->0,
                 ] %0
@@ -4201,7 +4201,7 @@ mod tests {
                         let %1:i32[2][sharding={mesh<['device'=2:manual]>, [{'device'}], varying_manual={'device'}}] = custom_call [
                             target=ryft.test.aot,
                             ryft.kernel.schema=1,
-                            ryft.kernel.semantic=\"f7cc50a3ef48ecb6d57641d539824244179a0ebd191571eaeb72fbbecf87a870\",
+                            ryft.kernel.semantic=\"301ecdb7ca666f3bac68bcd7a7e10ab81445a10e8ec791d9aa59227b0a133c21\",
                             ryft.kernel.configuration=\"515ef62b84d55eb9cf36a09e7cd9bbbc71b81d00380ee8324af729c3e7766e27\",
                             input_output_alias=0->0,
                         ] %0
@@ -4247,7 +4247,7 @@ mod tests {
                             let %1:f32[] = custom_call [
                                 target=ryft.test.aot,
                                 ryft.kernel.schema=1,
-                                ryft.kernel.semantic=\"44d414a7b20d5f43f9dff17e3743b394bd4310a37068ef47f317dd982bbbde49\",
+                                ryft.kernel.semantic=\"59fa821c8e64b747f445acef6a9b04f061cd9982ea99c51b508f59bad87bdfd9\",
                                 ryft.kernel.configuration=\"515ef62b84d55eb9cf36a09e7cd9bbbc71b81d00380ee8324af729c3e7766e27\",
                                 input_output_alias=0->0,
                             ] %0
@@ -4267,7 +4267,7 @@ mod tests {
                             let %1:f32[] = custom_call [
                                 target=ryft.test.aot,
                                 ryft.kernel.schema=1,
-                                ryft.kernel.semantic=\"44d414a7b20d5f43f9dff17e3743b394bd4310a37068ef47f317dd982bbbde49\",
+                                ryft.kernel.semantic=\"59fa821c8e64b747f445acef6a9b04f061cd9982ea99c51b508f59bad87bdfd9\",
                                 ryft.kernel.configuration=\"515ef62b84d55eb9cf36a09e7cd9bbbc71b81d00380ee8324af729c3e7766e27\",
                                 input_output_alias=0->0,
                             ] %0
@@ -4315,7 +4315,7 @@ mod tests {
                                 let %1:f32[] = custom_call [
                                     target=ryft.test.aot,
                                     ryft.kernel.schema=1,
-                                    ryft.kernel.semantic=\"44d414a7b20d5f43f9dff17e3743b394bd4310a37068ef47f317dd982bbbde49\",
+                                    ryft.kernel.semantic=\"59fa821c8e64b747f445acef6a9b04f061cd9982ea99c51b508f59bad87bdfd9\",
                                     ryft.kernel.configuration=\"515ef62b84d55eb9cf36a09e7cd9bbbc71b81d00380ee8324af729c3e7766e27\",
                                     input_output_alias=0->0,
                                 ] %0
@@ -4341,7 +4341,7 @@ mod tests {
                             let %1:f32[] = custom_call [
                                 target=ryft.test.aot,
                                 ryft.kernel.schema=1,
-                                ryft.kernel.semantic=\"44d414a7b20d5f43f9dff17e3743b394bd4310a37068ef47f317dd982bbbde49\",
+                                ryft.kernel.semantic=\"59fa821c8e64b747f445acef6a9b04f061cd9982ea99c51b508f59bad87bdfd9\",
                                 ryft.kernel.configuration=\"515ef62b84d55eb9cf36a09e7cd9bbbc71b81d00380ee8324af729c3e7766e27\",
                                 input_output_alias=0->0,
                             ] %0
@@ -4406,7 +4406,7 @@ mod tests {
                         let %2:f32[] = custom_call [
                             target=ryft.test.aot,
                             ryft.kernel.schema=1,
-                            ryft.kernel.semantic=\"44d414a7b20d5f43f9dff17e3743b394bd4310a37068ef47f317dd982bbbde49\",
+                            ryft.kernel.semantic=\"59fa821c8e64b747f445acef6a9b04f061cd9982ea99c51b508f59bad87bdfd9\",
                             ryft.kernel.configuration=\"515ef62b84d55eb9cf36a09e7cd9bbbc71b81d00380ee8324af729c3e7766e27\",
                             input_output_alias=0->0,
                         ] %1
@@ -4458,7 +4458,7 @@ mod tests {
                     %2:f32[] = custom_call [
                         target=ryft.test.aot,
                         ryft.kernel.schema=1,
-                        ryft.kernel.semantic=\"44d414a7b20d5f43f9dff17e3743b394bd4310a37068ef47f317dd982bbbde49\",
+                        ryft.kernel.semantic=\"59fa821c8e64b747f445acef6a9b04f061cd9982ea99c51b508f59bad87bdfd9\",
                         ryft.kernel.configuration=\"515ef62b84d55eb9cf36a09e7cd9bbbc71b81d00380ee8324af729c3e7766e27\",
                         input_output_alias=0->0,
                     ] %1
@@ -4499,7 +4499,7 @@ mod tests {
                     %2:f32[] = custom_call [
                         target=ryft.test.aot,
                         ryft.kernel.schema=1,
-                        ryft.kernel.semantic=\"44d414a7b20d5f43f9dff17e3743b394bd4310a37068ef47f317dd982bbbde49\",
+                        ryft.kernel.semantic=\"59fa821c8e64b747f445acef6a9b04f061cd9982ea99c51b508f59bad87bdfd9\",
                         ryft.kernel.configuration=\"515ef62b84d55eb9cf36a09e7cd9bbbc71b81d00380ee8324af729c3e7766e27\",
                         input_output_alias=0->0,
                     ] %1
@@ -4615,7 +4615,7 @@ mod tests {
                 let %1:i32[] = custom_call [
                     target=ryft.test.aot,
                     ryft.kernel.schema=1,
-                    ryft.kernel.semantic=\"6c08feef7453807dcbf3c09a6ab7a55cfadea97d062435efcb88122f13bd933c\",
+                    ryft.kernel.semantic=\"df366bd1073543ef8740eb80bd806db9f6b5cdf1967693cf7b6edbf01196cd0d\",
                     ryft.kernel.configuration=\"515ef62b84d55eb9cf36a09e7cd9bbbc71b81d00380ee8324af729c3e7766e27\",
                     input_output_alias=0->0,
                 ] %0

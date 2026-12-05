@@ -111,6 +111,7 @@ pub mod programs;
 pub mod provenance;
 pub mod references;
 pub mod regions;
+pub mod semantic_keys;
 pub mod serialization;
 pub mod statistics;
 pub mod transforms;
@@ -162,12 +163,13 @@ pub use regions::{
     RegionDataFlowSource, RegionDataFlowSources, RegionDriver, RegionId, RegionInterface, RegionKey, RegionLiveness,
     RegionRef, RegionReplayMappings, RegionRole, RegionSlot, ReplayRegionDriver,
 };
+pub use semantic_keys::{ProgramKey, SemanticKeyEncoder, SemanticKeyOperation};
 pub use serialization::{
-    MAXIMUM_SERIALIZED_LITERAL_BYTES, MAXIMUM_SERIALIZED_PROVENANCE_DEPTH, MAXIMUM_SERIALIZED_RECORDS,
-    MAXIMUM_SERIALIZED_REGION_DEPTH, MAXIMUM_SERIALIZED_STRING_BYTES, SerializableOperation, SerializableValue,
-    SerializationDecoder, SerializationEncoder, SerializationError, SerializationMode, SerializedDimensionVariable,
-    SerializedProgram, deserialize_bounded_literal_bytes, deserialize_bounded_optional_string,
-    deserialize_bounded_records, deserialize_bounded_string,
+    MAXIMUM_SERIALIZED_LAYOUT_TILES, MAXIMUM_SERIALIZED_LITERAL_BYTES, MAXIMUM_SERIALIZED_PROVENANCE_DEPTH,
+    MAXIMUM_SERIALIZED_RECORDS, MAXIMUM_SERIALIZED_REGION_DEPTH, MAXIMUM_SERIALIZED_STRING_BYTES, ProgramDocument,
+    SerializableOperation, SerializableValue, SerializationDecoder, SerializationEncoder, SerializationError,
+    SerializedDimensionVariable, SerializedProgram, deserialize_bounded_optional_string, deserialize_bounded_records,
+    deserialize_bounded_string,
 };
 pub use statistics::{AttachedRegionStatistics, ProgramStatistics, RegionStatistics};
 pub use transforms::{RegionContentIdentity, Transform, TransformArtifact, TransformCache};
@@ -178,7 +180,7 @@ pub use values::{
 };
 
 pub(crate) use programs::{AttachedRegionLiveness, RegionPruningAnalysis};
-pub(crate) use serialization::{f32_bits, f32_vec_bits, f64_bits, f64_vec_bits};
+pub(crate) use serialization::{f32_bits, f32_vec_bits, f64_bits, f64_vec_bits, literal_bytes};
 
 /// Represents errors related to [`Program`]s in `ryft-core`.
 #[derive(Clone, Debug, Error, PartialEq, Eq, Hash)]

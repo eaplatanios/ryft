@@ -4739,18 +4739,18 @@ mod tests {
                 r#"{"version":1,"variables":[{"name":"","lower":0,"upper":2},{"name":"","lower":0,"upper":2},"#,
                 r#"{"name":"","lower":0,"upper":2}],"call":{"grid":[{"extent":{"Static":2},"name":null,"#,
                 r#""execution":"Parallel"}],"parameters":[{"type":{"data_type":"F32","shape":[{"Static":2}],"#,
-                r#""layout":null,"memory":"Device"},"access":"WriteOnly","#,
+                r#""layout":null,"memory":"Device","sharding":null},"access":"WriteOnly","#,
                 r#""mapping":{"regions":[{"atoms":[{"Variable":{"Dimension":{"Dynamic":0}}},"#,
                 r#"{"Constant":{"Dimension":{"extent":1}}},{"Variable":{"Dimension":{"Dynamic":1}}}],"inputs":[0],"#,
-                r#""outputs":[2],"instructions":[{"operation":{"Dimension":{"Mul":{"left":{"Dynamic":0},"#,
-                r#""right":{"Static":1}}}},"reference_transforms":[],"inputs":[0,1],"outputs":[2],"regions":[],"#,
+                r#""outputs":[2],"instructions":[{"operation":{"Dimension":{"Wire":{"Mul":{"left":{"Dynamic":0},"#,
+                r#""right":{"Static":1}}}}},"reference_transforms":[],"inputs":[0,1],"outputs":[2],"regions":[],"#,
                 r#""provenance":{"nodes":["Unknown"],"root":0}}]}],"entry":0},"block_shape":[1],"#,
                 r#""boundary_policy":"InBounds"}],"coordinates":[{"Dynamic":2}],"prefetch":[]},"#,
                 r#""body":{"regions":[{"atoms":[{"Variable":{"Reference":{"data_type":"F32","shape":[{"Static":1}],"#,
-                r#""layout":null,"memory":"Device"}}},{"Variable":{"Dimension":{"Dynamic":2}}},"#,
+                r#""layout":null,"memory":"Device","sharding":null}}},{"Variable":{"Dimension":{"Dynamic":2}}},"#,
                 r#"{"Constant":{"Array":{"type":{"data_type":"F32","shape":[{"Static":1}],"layout":null,"#,
-                r#""memory":"Device"},"bytes":[0,0,192,63]}}}],"inputs":[0,1],"outputs":[],"#,
-                r#""instructions":[{"operation":{"Portable":"ReferenceWrite"},"reference_transforms":[{"#,
+                r#""memory":"Device","sharding":null},"bytes":"0000c03f"}}}],"inputs":[0,1],"outputs":[],"#,
+                r#""instructions":[{"operation":{"Portable":{"Wire":"ReferenceWrite"}},"reference_transforms":[{"#,
                 r#""input_index":0,"transforms":[]}],"inputs":[0,2],"outputs":[],"regions":[],"#,
                 r#""provenance":{"nodes":["Unknown"],"root":0}}]}],"entry":0}}"#,
             ),
@@ -4845,7 +4845,7 @@ mod tests {
             keys.push(definition.semantic_key().unwrap());
         }
         assert_ne!(keys[0], keys[1]);
-        assert!(keys[1].contains(r#"{"operation":{"WindowMask":{}},"#));
+        assert!(keys[1].contains(r#"{"operation":{"Wire":{"WindowMask":{"transforms":[]}}},"#));
     }
 
     #[test]

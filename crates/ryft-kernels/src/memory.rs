@@ -3116,10 +3116,11 @@ mod tests {
             }))),
         );
 
-        // `WindowMaskOperation` serializes directly, omitting empty transform lists and enforcing record budgets.
+        // `WindowMaskOperation` serializes directly, always recording its transform list and enforcing record budgets.
         let empty = WindowMaskOperation::new();
-        assert_eq!(serde_json::to_string(&empty)?, "{}");
-        assert_eq!(serde_json::from_str::<WindowMaskOperation>("{}")?, empty);
+        assert_eq!(serde_json::to_string(&empty)?, r#"{"transforms":[]}"#);
+        assert_eq!(serde_json::from_str::<WindowMaskOperation>(r#"{"transforms":[]}"#)?, empty);
+        assert!(serde_json::from_str::<WindowMaskOperation>("{}").is_err());
         let viewed = WindowMaskOperation::new().with_transforms(vec![
             ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic },
             ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(1, 2, 1)] },

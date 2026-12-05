@@ -862,7 +862,7 @@ pub(crate) mod tests {
                     target=ryft.test.deferred_copy,
                     deferred.schema=1,
                     ryft.kernel.schema=1,
-                    ryft.kernel.semantic="6c08feef7453807dcbf3c09a6ab7a55cfadea97d062435efcb88122f13bd933c",
+                    ryft.kernel.semantic="df366bd1073543ef8740eb80bd806db9f6b5cdf1967693cf7b6edbf01196cd0d",
                     ryft.kernel.configuration="9b504f8715e50a1265774108552c85c4822b04e39355818c680592419a1e0f7d",
                     ryft.kernel.provenance="[\"copy_output\"]",
                     input_output_alias=0->0,
@@ -882,7 +882,7 @@ pub(crate) mod tests {
                     target=ryft.test.deferred_copy,
                     deferred.schema=1,
                     ryft.kernel.schema=1,
-                    ryft.kernel.semantic="6c08feef7453807dcbf3c09a6ab7a55cfadea97d062435efcb88122f13bd933c",
+                    ryft.kernel.semantic="df366bd1073543ef8740eb80bd806db9f6b5cdf1967693cf7b6edbf01196cd0d",
                     ryft.kernel.configuration="9b504f8715e50a1265774108552c85c4822b04e39355818c680592419a1e0f7d",
                     input_output_alias=0->0,
                 ]
@@ -1101,7 +1101,7 @@ pub(crate) mod tests {
                     target=ryft.test.deferred_copy,
                     deferred.schema=1,
                     ryft.kernel.schema=1,
-                    ryft.kernel.semantic="6c08feef7453807dcbf3c09a6ab7a55cfadea97d062435efcb88122f13bd933c",
+                    ryft.kernel.semantic="df366bd1073543ef8740eb80bd806db9f6b5cdf1967693cf7b6edbf01196cd0d",
                     ryft.kernel.configuration="9b504f8715e50a1265774108552c85c4822b04e39355818c680592419a1e0f7d",
                     input_output_alias=0->0,
                 ] %0

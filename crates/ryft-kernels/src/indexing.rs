@@ -2204,13 +2204,16 @@ mod tests {
         let pad: ArrayIrType = ArrayType::scalar(DataType::F32).into();
         let tile: ArrayIrType = ArrayType::new_static(DataType::F32, [2]).into();
 
-        // Proved `TileLoadOperation` omits `requires_runtime_assertion` on the wire and verifies `input_types`.
+        // Proved `TileLoadOperation` records that it requires no runtime assertion and verifies `input_types`.
         let load = TileLoadOperation::new(vec![2], BoundaryPolicy::InBounds)
             .unwrap()
             .with_input_types(&[reference.clone(), valid_start.clone(), pad.clone()])
             .unwrap();
         let wire = load.encode(&mut SerializationEncoder::new()).unwrap();
-        assert_eq!(serde_json::to_string(&wire).unwrap(), r#"{"block_shape":[2],"boundary_policy":"InBounds"}"#);
+        assert_eq!(
+            serde_json::to_string(&wire).unwrap(),
+            r#"{"block_shape":[2],"boundary_policy":"InBounds","requires_runtime_assertion":false}"#,
+        );
         let decoded = TileLoadOperation::decode(wire.clone(), &SerializationDecoder::new(Vec::new()))
             .unwrap()
             .finalize_decoded(&[reference.clone(), valid_start.clone(), pad.clone()])
@@ -2227,7 +2230,7 @@ mod tests {
             )),
         );
 
-        // Proved `TileStoreOperation` omits `requires_runtime_assertion` on the wire and verifies `input_types`.
+        // Proved `TileStoreOperation` records that it requires no runtime assertion and verifies `input_types`.
         let store = TileStoreOperation::new(vec![2], BoundaryPolicy::InBounds)
             .unwrap()
             .with_input_types(&[reference.clone(), valid_start.clone(), tile.clone()])

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::programs::serialization::{
     MAXIMUM_SERIALIZED_PROVENANCE_DEPTH, SerializationDecoder, SerializationEncoder, SerializationError,
-    SerializationMode, deserialize_bounded_records, deserialize_bounded_string,
+    deserialize_bounded_records, deserialize_bounded_string,
 };
 
 /// Named provenance scope describing one level of the logical origin of an [`Instruction`](crate::Instruction) (e.g.,
@@ -229,20 +229,102 @@ impl Provenance {
         }
     }
 
-    /// Encodes this [`Provenance`] into its [`SerializedProvenance`] wire representation using `encoder`.
-    /// In [`SerializationMode::Key`], diagnostic provenance is projected to [`Provenance::unknown`]. In
-    /// [`SerializationMode::Transport`], nodes are emitted in child-before-parent order while enforcing
-    /// [`MAXIMUM_SERIALIZED_PROVENANCE_DEPTH`] and string and record budgets.
-    #[inline]
+    /// Encodes this [`Provenance`] into its [`SerializedProvenance`] wire representation using `encoder`. Nodes are
+    /// emitted in child-before-parent order while enforcing [`MAXIMUM_SERIALIZED_PROVENANCE_DEPTH`] and string and
+    /// record budgets. In a semantic key, diagnostic provenance is projected to [`Provenance::unknown`] instead.
     pub fn encode(&self, encoder: &mut SerializationEncoder) -> Result<SerializedProvenance, SerializationError> {
-        SerializedProvenance::encode(self, encoder)
+        if !encoder.is_portable() {
+            return Ok(SerializedProvenance { nodes: vec![SerializedProvenanceNode::Unknown], root: 0 });
+        }
+        let mut nodes = Vec::new();
+        let root = self.encode_node(0, encoder, &mut nodes)?;
+        Ok(SerializedProvenance { nodes, root })
     }
 
     /// Reconstructs and validates a [`Provenance`] from its [`SerializedProvenance`] wire representation using
-    /// `decoder`.
-    #[inline]
+    /// `decoder`. Reconstruction is iterative, and every node may be referenced at most once (i.e., either by a later
+    /// node or as the root), which rejects shared Directed Acyclic Graph (DAG) edges whose tree expansion could grow
+    /// exponentially relative to the serialized arena size.
     pub fn decode(wire: SerializedProvenance, decoder: &SerializationDecoder) -> Result<Self, SerializationError> {
-        wire.decode(decoder)
+        decoder.validate_records(wire.nodes.len())?;
+
+        let mut nodes: Vec<Option<(Self, usize)>> = Vec::with_capacity(wire.nodes.len());
+        for node in wire.nodes {
+            let mut take = |index: usize| {
+                nodes
+                    .get_mut(index)
+                    .ok_or_else(|| SerializationError::invalid("provenance edge must reference an earlier node"))?
+                    .take()
+                    .ok_or_else(|| {
+                        SerializationError::invalid(format!("provenance node {index} is referenced more than once"))
+                    })
+            };
+
+            let (provenance, depth) = match node {
+                SerializedProvenanceNode::Unknown => (Self::unknown(), 0),
+                SerializedProvenanceNode::Scope { name, origin } => {
+                    let (origin, depth) = take(origin)?;
+                    (Self::scope(ProvenanceScope::new(name), origin), depth + 1)
+                }
+                SerializedProvenanceNode::Fused(origins) => {
+                    let origins = origins.into_iter().map(&mut take).collect::<Result<Vec<_>, _>>()?;
+                    let depth = origins.iter().map(|(_, depth)| *depth).max().unwrap_or(0) + 1;
+                    (Self::fused(origins.into_iter().map(|(origin, _)| origin)), depth)
+                }
+            };
+
+            if depth > MAXIMUM_SERIALIZED_PROVENANCE_DEPTH {
+                return Err(SerializationError::invalid(format!(
+                    "provenance nesting exceeds {MAXIMUM_SERIALIZED_PROVENANCE_DEPTH}",
+                )));
+            }
+
+            nodes.push(Some((provenance, depth)));
+        }
+
+        nodes
+            .get_mut(wire.root)
+            .ok_or_else(|| SerializationError::invalid("provenance root is out of bounds"))?
+            .take()
+            .map(|(provenance, _)| provenance)
+            .ok_or_else(|| {
+                SerializationError::invalid(format!("provenance node {} is referenced more than once", wire.root))
+            })
+    }
+
+    /// Appends this [`Provenance`] and its descendants to `nodes` in child-before-parent order while enforcing depth,
+    /// string, and record budgets.
+    fn encode_node(
+        &self,
+        depth: usize,
+        encoder: &mut SerializationEncoder,
+        nodes: &mut Vec<SerializedProvenanceNode>,
+    ) -> Result<usize, SerializationError> {
+        if depth > MAXIMUM_SERIALIZED_PROVENANCE_DEPTH {
+            return Err(SerializationError::unsupported(format!(
+                "provenance nesting deeper than {MAXIMUM_SERIALIZED_PROVENANCE_DEPTH}",
+            )));
+        }
+
+        let node = if let Some((scope, origin)) = self.as_scope() {
+            encoder.validate_string(scope.name())?;
+            let origin = origin.encode_node(depth + 1, encoder, nodes)?;
+            SerializedProvenanceNode::Scope { name: scope.name().to_owned(), origin }
+        } else if let Some(origins) = self.as_fused() {
+            let origins = origins
+                .iter()
+                .map(|origin| origin.encode_node(depth + 1, encoder, nodes))
+                .collect::<Result<Vec<_>, _>>()?;
+            SerializedProvenanceNode::Fused(origins)
+        } else {
+            SerializedProvenanceNode::Unknown
+        };
+
+        encoder.validate_records(1)?;
+        let index = nodes.len();
+        nodes.push(node);
+
+        Ok(index)
     }
 }
 
@@ -261,6 +343,22 @@ impl Display for Provenance {
             Some(node) => node.fmt(formatter),
         }
     }
+}
+
+/// Checked flat-arena wire representation of a [`Provenance`] tree whose edges only reference earlier nodes. Note that,
+/// for serialization, [`Provenance`] uses an explicit flat arena rather than recursively derived [`Serialize`] and
+/// [`Deserialize`] implementations so that semantic keys can project out diagnostic provenance, untrusted deeply nested
+/// trees cannot overflow the call stack during deserialization, and shared Directed Acyclic Graph (DAG) edges cannot
+/// expand exponentially.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SerializedProvenance {
+    /// Provenance nodes in child-before-parent topological order.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    nodes: Vec<SerializedProvenanceNode>,
+
+    /// Zero-based index of the root node in `nodes`.
+    root: usize,
 }
 
 /// Active provenance state owned by a [`Context`](crate::Context) that is a staging boundary (i.e., one that owns the
@@ -443,133 +541,6 @@ enum SerializedProvenanceNode {
     Fused(#[serde(deserialize_with = "deserialize_bounded_records")] Vec<usize>),
 }
 
-/// Checked flat-arena wire representation of a [`Provenance`] tree whose edges only reference earlier nodes.
-///
-/// Note that, for serialization, [`Provenance`] uses an explicit flat arena rather than recursively derived
-/// [`Serialize`] and [`Deserialize`] implementations so that [`SerializationMode::Key`] can project out diagnostic
-/// provenance, untrusted deeply nested trees cannot overflow the call stack during deserialization, and shared
-/// Directed Acyclic Graph (DAG) edges cannot expand exponentially.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SerializedProvenance {
-    /// Provenance nodes in child-before-parent topological order.
-    #[serde(deserialize_with = "deserialize_bounded_records")]
-    nodes: Vec<SerializedProvenanceNode>,
-
-    /// Zero-based index of the root node in `nodes`.
-    root: usize,
-}
-
-impl SerializedProvenance {
-    /// Encodes `provenance` into a [`SerializedProvenance`] arena using `encoder`.
-    pub fn encode(provenance: &Provenance, encoder: &mut SerializationEncoder) -> Result<Self, SerializationError> {
-        if encoder.mode() == SerializationMode::Key {
-            return Ok(Self { nodes: vec![SerializedProvenanceNode::Unknown], root: 0 });
-        }
-        let mut nodes = Vec::new();
-        let root = Self::encode_node(provenance, 0, encoder, &mut nodes)?;
-        Ok(Self { nodes, root })
-    }
-
-    /// Returns the number of nodes recorded in this [`SerializedProvenance`] arena.
-    #[inline]
-    pub fn node_count(&self) -> usize {
-        self.nodes.len()
-    }
-
-    /// Returns the zero-based index of the root node in this [`SerializedProvenance`] arena.
-    #[inline]
-    pub const fn root(&self) -> usize {
-        self.root
-    }
-
-    /// Appends `provenance` and its descendants to `nodes` in child-before-parent order while enforcing depth, string,
-    /// and record budgets.
-    fn encode_node(
-        provenance: &Provenance,
-        depth: usize,
-        encoder: &mut SerializationEncoder,
-        nodes: &mut Vec<SerializedProvenanceNode>,
-    ) -> Result<usize, SerializationError> {
-        if depth > MAXIMUM_SERIALIZED_PROVENANCE_DEPTH {
-            return Err(SerializationError::unsupported(format!(
-                "provenance nesting deeper than {MAXIMUM_SERIALIZED_PROVENANCE_DEPTH}",
-            )));
-        }
-
-        let node = if let Some((scope, origin)) = provenance.as_scope() {
-            encoder.validate_string(scope.name())?;
-            let origin = Self::encode_node(origin, depth + 1, encoder, nodes)?;
-            SerializedProvenanceNode::Scope { name: scope.name().to_owned(), origin }
-        } else if let Some(origins) = provenance.as_fused() {
-            let origins = origins
-                .iter()
-                .map(|origin| Self::encode_node(origin, depth + 1, encoder, nodes))
-                .collect::<Result<Vec<_>, _>>()?;
-            SerializedProvenanceNode::Fused(origins)
-        } else {
-            SerializedProvenanceNode::Unknown
-        };
-
-        encoder.validate_records(1)?;
-        let index = nodes.len();
-        nodes.push(node);
-
-        Ok(index)
-    }
-
-    /// Reconstructs a checked [`Provenance`] iteratively from this [`SerializedProvenance`] arena using `decoder`.
-    /// Every node may be referenced at most once (i.e., either by a later node or as the root), rejecting shared
-    /// Directed Acyclic Graph (DAG) edges whose tree expansion could grow exponentially relative to the serialized
-    /// arena size.
-    pub fn decode(self, decoder: &SerializationDecoder) -> Result<Provenance, SerializationError> {
-        decoder.validate_records(self.nodes.len())?;
-
-        let mut nodes: Vec<Option<(Provenance, usize)>> = Vec::with_capacity(self.nodes.len());
-        for node in self.nodes {
-            let mut take = |index: usize| {
-                nodes
-                    .get_mut(index)
-                    .ok_or_else(|| SerializationError::invalid("provenance edge must reference an earlier node"))?
-                    .take()
-                    .ok_or_else(|| {
-                        SerializationError::invalid(format!("provenance node {index} is referenced more than once"))
-                    })
-            };
-
-            let (provenance, depth) = match node {
-                SerializedProvenanceNode::Unknown => (Provenance::unknown(), 0),
-                SerializedProvenanceNode::Scope { name, origin } => {
-                    let (origin, depth) = take(origin)?;
-                    (Provenance::scope(ProvenanceScope::new(name), origin), depth + 1)
-                }
-                SerializedProvenanceNode::Fused(origins) => {
-                    let origins = origins.into_iter().map(&mut take).collect::<Result<Vec<_>, _>>()?;
-                    let depth = origins.iter().map(|(_, depth)| *depth).max().unwrap_or(0) + 1;
-                    (Provenance::fused(origins.into_iter().map(|(origin, _)| origin)), depth)
-                }
-            };
-
-            if depth > MAXIMUM_SERIALIZED_PROVENANCE_DEPTH {
-                return Err(SerializationError::invalid(format!(
-                    "provenance nesting exceeds {MAXIMUM_SERIALIZED_PROVENANCE_DEPTH}",
-                )));
-            }
-
-            nodes.push(Some((provenance, depth)));
-        }
-
-        nodes
-            .get_mut(self.root)
-            .ok_or_else(|| SerializationError::invalid("provenance root is out of bounds"))?
-            .take()
-            .map(|(provenance, _)| provenance)
-            .ok_or_else(|| {
-                SerializationError::invalid(format!("provenance node {} is referenced more than once", self.root))
-            })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
@@ -577,6 +548,12 @@ mod tests {
     use crate::programs::serialization::MAXIMUM_SERIALIZED_STRING_BYTES;
 
     use super::*;
+
+    /// Transport JSON of the `top(fused(left, right))` provenance tree shared by the encode and decode tests.
+    const PROVENANCE_JSON: &str = concat!(
+        r#"{"nodes":["Unknown",{"Scope":{"name":"left","origin":0}},"Unknown","#,
+        r#"{"Scope":{"name":"right","origin":2}},{"Fused":[1,3]},{"Scope":{"name":"top","origin":4}}],"root":5}"#,
+    );
 
     #[test]
     fn test_provenance_unknown() {
@@ -720,6 +697,128 @@ mod tests {
         set.insert(Provenance::unknown());
         set.insert(Provenance::unknown());
         assert_eq!(set.len(), 2);
+    }
+
+    #[test]
+    fn test_provenance_encode() {
+        let provenance = Provenance::scope(
+            ProvenanceScope::new("top"),
+            Provenance::fused([
+                Provenance::scope(ProvenanceScope::new("left"), Provenance::unknown()),
+                Provenance::scope(ProvenanceScope::new("right"), Provenance::unknown()),
+            ]),
+        );
+
+        // A transport document preserves the complete provenance tree in child-before-parent order.
+        let mut transport_encoder = SerializationEncoder::new();
+        let wire = provenance.encode(&mut transport_encoder).unwrap();
+        assert_eq!(wire.nodes.len(), 6);
+        assert_eq!(wire.root, 5);
+        assert_eq!(serde_json::to_string(&wire).unwrap(), PROVENANCE_JSON);
+
+        // A semantic key projects diagnostic provenance to unknown.
+        let mut key_encoder = SerializationEncoder::for_semantic_key();
+        let key_wire = provenance.encode(&mut key_encoder).unwrap();
+        assert_eq!(serde_json::to_string(&key_wire).unwrap(), r#"{"nodes":["Unknown"],"root":0}"#);
+
+        // A transport document enforces provenance nesting depth and scope name byte limits.
+        let mut deep = Provenance::unknown();
+        for _ in 0..=MAXIMUM_SERIALIZED_PROVENANCE_DEPTH {
+            deep = Provenance::scope(ProvenanceScope::new("level"), deep);
+        }
+        assert_eq!(
+            deep.encode(&mut SerializationEncoder::new()),
+            Err(SerializationError::unsupported(format!(
+                "provenance nesting deeper than {MAXIMUM_SERIALIZED_PROVENANCE_DEPTH}",
+            ))),
+        );
+        assert_eq!(
+            deep.encode(&mut SerializationEncoder::for_semantic_key()),
+            Ok(SerializedProvenance { nodes: vec![SerializedProvenanceNode::Unknown], root: 0 }),
+        );
+
+        let oversized_scope = Provenance::scope(
+            ProvenanceScope::new("x".repeat(MAXIMUM_SERIALIZED_STRING_BYTES + 1)),
+            Provenance::unknown(),
+        );
+        assert_eq!(
+            oversized_scope.encode(&mut SerializationEncoder::new()),
+            Err(SerializationError::unsupported(format!(
+                "string byte length {} exceeding {MAXIMUM_SERIALIZED_STRING_BYTES}",
+                MAXIMUM_SERIALIZED_STRING_BYTES + 1,
+            ))),
+        );
+    }
+
+    #[test]
+    fn test_provenance_decode() {
+        let provenance = Provenance::scope(
+            ProvenanceScope::new("top"),
+            Provenance::fused([
+                Provenance::scope(ProvenanceScope::new("left"), Provenance::unknown()),
+                Provenance::scope(ProvenanceScope::new("right"), Provenance::unknown()),
+            ]),
+        );
+        let wire = serde_json::from_str::<SerializedProvenance>(PROVENANCE_JSON).unwrap();
+        assert_eq!(wire.nodes.len(), 6);
+        assert_eq!(wire.root, 5);
+        assert_eq!(Provenance::decode(wire, &SerializationDecoder::new(Vec::new())), Ok(provenance));
+
+        // The projected semantic key record decodes to unknown provenance.
+        let key_wire = serde_json::from_str::<SerializedProvenance>(r#"{"nodes":["Unknown"],"root":0}"#).unwrap();
+        assert_eq!(Provenance::decode(key_wire, &SerializationDecoder::new(Vec::new())), Ok(Provenance::unknown()));
+    }
+
+    #[test]
+    fn test_provenance_decode_rejects_invalid_arenas() {
+        let decoder = SerializationDecoder::new(Vec::new());
+
+        // Shared node references are rejected to prevent exponential DAG expansion.
+        let shared = SerializedProvenance {
+            nodes: vec![
+                SerializedProvenanceNode::Unknown,
+                SerializedProvenanceNode::Scope { name: "left".to_owned(), origin: 0 },
+                SerializedProvenanceNode::Scope { name: "right".to_owned(), origin: 0 },
+                SerializedProvenanceNode::Fused(vec![1, 2]),
+            ],
+            root: 3,
+        };
+        assert_eq!(
+            Provenance::decode(shared, &decoder),
+            Err(SerializationError::invalid("provenance node 0 is referenced more than once")),
+        );
+
+        // Forward edges and out-of-bounds roots are rejected.
+        let forward_edge = SerializedProvenance {
+            nodes: vec![
+                SerializedProvenanceNode::Scope { name: "scope".to_owned(), origin: 1 },
+                SerializedProvenanceNode::Unknown,
+            ],
+            root: 0,
+        };
+        assert_eq!(
+            Provenance::decode(forward_edge, &decoder),
+            Err(SerializationError::invalid("provenance edge must reference an earlier node")),
+        );
+
+        let invalid_root = SerializedProvenance { nodes: vec![SerializedProvenanceNode::Unknown], root: 5 };
+        assert_eq!(
+            Provenance::decode(invalid_root, &decoder),
+            Err(SerializationError::invalid("provenance root is out of bounds")),
+        );
+
+        // Decoding also enforces the nesting depth budget on untrusted arenas.
+        let mut nodes = vec![SerializedProvenanceNode::Unknown];
+        for origin in 0..=MAXIMUM_SERIALIZED_PROVENANCE_DEPTH {
+            nodes.push(SerializedProvenanceNode::Scope { name: "level".to_owned(), origin });
+        }
+        let deep = SerializedProvenance { root: nodes.len() - 1, nodes };
+        assert_eq!(
+            Provenance::decode(deep, &decoder),
+            Err(SerializationError::invalid(format!(
+                "provenance nesting exceeds {MAXIMUM_SERIALIZED_PROVENANCE_DEPTH}",
+            ))),
+        );
     }
 
     #[test]
@@ -889,106 +988,5 @@ mod tests {
         state.invoke_with_scope(scope.clone(), || {
             assert_eq!(state.current(), Provenance::scope(scope.clone(), Provenance::unknown()));
         });
-    }
-
-    #[test]
-    fn test_provenance_encode_and_decode() {
-        let provenance = Provenance::scope(
-            ProvenanceScope::new("top"),
-            Provenance::fused([
-                Provenance::scope(ProvenanceScope::new("left"), Provenance::unknown()),
-                Provenance::scope(ProvenanceScope::new("right"), Provenance::unknown()),
-            ]),
-        );
-
-        // Transport mode preserves the complete provenance tree.
-        let mut transport_encoder = SerializationEncoder::new(SerializationMode::Transport);
-        let wire = provenance.encode(&mut transport_encoder).unwrap();
-        assert_eq!(wire.node_count(), 6);
-        assert_eq!(wire.root(), 5);
-        let json = serde_json::to_string(&wire).unwrap();
-        let reparsed: SerializedProvenance = serde_json::from_str(&json).unwrap();
-        assert_eq!(reparsed, wire);
-        assert_eq!(Provenance::decode(reparsed, &SerializationDecoder::new(Vec::new())), Ok(provenance.clone()));
-
-        // Key mode projects diagnostic provenance to unknown.
-        let mut key_encoder = SerializationEncoder::new(SerializationMode::Key);
-        let key_wire = provenance.encode(&mut key_encoder).unwrap();
-        assert_eq!(serde_json::to_string(&key_wire).unwrap(), r#"{"nodes":["Unknown"],"root":0}"#);
-        assert_eq!(Provenance::decode(key_wire, &SerializationDecoder::new(Vec::new())), Ok(Provenance::unknown()));
-
-        // Transport mode enforces provenance nesting depth and scope name byte limits.
-        let mut deep = Provenance::unknown();
-        for _ in 0..=MAXIMUM_SERIALIZED_PROVENANCE_DEPTH {
-            deep = Provenance::scope(ProvenanceScope::new("level"), deep);
-        }
-        assert_eq!(
-            deep.encode(&mut SerializationEncoder::new(SerializationMode::Transport)),
-            Err(SerializationError::unsupported(format!(
-                "provenance nesting deeper than {MAXIMUM_SERIALIZED_PROVENANCE_DEPTH}",
-            ))),
-        );
-        assert!(deep.encode(&mut SerializationEncoder::new(SerializationMode::Key)).is_ok());
-
-        let oversized_scope = Provenance::scope(
-            ProvenanceScope::new("x".repeat(MAXIMUM_SERIALIZED_STRING_BYTES + 1)),
-            Provenance::unknown(),
-        );
-        assert!(matches!(
-            oversized_scope.encode(&mut SerializationEncoder::new(SerializationMode::Transport)),
-            Err(SerializationError::Unsupported { .. }),
-        ));
-    }
-
-    #[test]
-    fn test_provenance_decode_invalid() {
-        let decoder = SerializationDecoder::new(Vec::new());
-
-        // Shared node references are rejected to prevent exponential DAG expansion.
-        let shared = SerializedProvenance {
-            nodes: vec![
-                SerializedProvenanceNode::Unknown,
-                SerializedProvenanceNode::Scope { name: "left".to_owned(), origin: 0 },
-                SerializedProvenanceNode::Scope { name: "right".to_owned(), origin: 0 },
-                SerializedProvenanceNode::Fused(vec![1, 2]),
-            ],
-            root: 3,
-        };
-        assert_eq!(
-            Provenance::decode(shared, &decoder),
-            Err(SerializationError::invalid("provenance node 0 is referenced more than once")),
-        );
-
-        // Forward edges and out-of-bounds roots are rejected.
-        let forward_edge = SerializedProvenance {
-            nodes: vec![
-                SerializedProvenanceNode::Scope { name: "scope".to_owned(), origin: 1 },
-                SerializedProvenanceNode::Unknown,
-            ],
-            root: 0,
-        };
-        assert_eq!(
-            Provenance::decode(forward_edge, &decoder),
-            Err(SerializationError::invalid("provenance edge must reference an earlier node")),
-        );
-
-        let invalid_root = SerializedProvenance { nodes: vec![SerializedProvenanceNode::Unknown], root: 5 };
-        assert_eq!(
-            Provenance::decode(invalid_root, &decoder),
-            Err(SerializationError::invalid("provenance root is out of bounds")),
-        );
-
-        // Decoding also enforces the nesting depth budget on untrusted arenas.
-        let mut nodes = vec![SerializedProvenanceNode::Unknown];
-        for origin in 0..=MAXIMUM_SERIALIZED_PROVENANCE_DEPTH {
-            nodes.push(SerializedProvenanceNode::Scope { name: "level".to_owned(), origin });
-        }
-        let deep = SerializedProvenance { root: nodes.len() - 1, nodes };
-        assert_eq!(
-            Provenance::decode(deep, &decoder),
-            Err(SerializationError::invalid(format!(
-                "provenance nesting exceeds {MAXIMUM_SERIALIZED_PROVENANCE_DEPTH}",
-            ))),
-        );
     }
 }

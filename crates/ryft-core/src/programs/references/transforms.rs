@@ -816,6 +816,15 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_no_reference_transform_serialization() {
+        let empty: Vec<NoReferenceTransform<ArrayType, ArrayIrType>> = Vec::new();
+        assert_eq!(serde_json::to_string(&empty).unwrap(), "[]");
+        assert_eq!(serde_json::from_str::<Vec<NoReferenceTransform<ArrayType, ArrayIrType>>>("[]").unwrap(), empty,);
+        assert!(serde_json::from_str::<NoReferenceTransform<ArrayType, ArrayIrType>>("null").is_err());
+        assert!(serde_json::from_str::<NoReferenceTransform<ArrayType, ArrayIrType>>(r#""Never""#).is_err());
+    }
+
+    #[test]
     fn test_infer_reference_view_type() {
         let input = ArrayType::new_static(DataType::F32, [3, 4]);
         let transforms = [index(0, 1), dynamic()];

@@ -416,7 +416,8 @@ mod tests {
                       "data_type": "F32",
                       "shape": [],
                       "layout": null,
-                      "memory": "Device"
+                      "memory": "Device",
+                      "sharding": null
                     },
                     "access": "WriteOnly",
                     "mapping": {
@@ -447,7 +448,8 @@ mod tests {
                             "data_type": "F32",
                             "shape": [],
                             "layout": null,
-                            "memory": "Device"
+                            "memory": "Device",
+                            "sharding": null
                           }
                         }
                       },
@@ -457,7 +459,8 @@ mod tests {
                             "data_type": "F32",
                             "shape": [],
                             "layout": null,
-                            "memory": "Device"
+                            "memory": "Device",
+                            "sharding": null
                           }
                         }
                       }
@@ -476,14 +479,10 @@ mod tests {
                                   "data_type": "F32",
                                   "shape": [],
                                   "layout": null,
-                                  "memory": "Device"
+                                  "memory": "Device",
+                                  "sharding": null
                                 },
-                                "bytes": [
-                                  0,
-                                  0,
-                                  0,
-                                  128
-                                ]
+                                "bytes": "00000080"
                               }
                             }
                           }
