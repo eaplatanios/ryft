@@ -490,7 +490,7 @@ mod tests {
         )
         .unwrap();
         let compiled = staged.lower(&session).unwrap().compile(&session).unwrap();
-        let program = compiled.compiled_program();
+        let program = compiled.executable().compiled_program();
 
         // The first analysis queries the backend and retains its result on the compiled program, and later analyses
         // return that retained result.
@@ -545,7 +545,7 @@ mod tests {
         )
         .unwrap();
         let compiled = staged.lower(&session).unwrap().compile(&session).unwrap();
-        let program = compiled.compiled_program();
+        let program = compiled.executable().compiled_program();
         let analysis = program.analyze().unwrap();
 
         // The CPU plugin implements no cost analysis, so every cost property is absent.
