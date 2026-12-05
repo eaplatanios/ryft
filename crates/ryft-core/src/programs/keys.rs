@@ -18,12 +18,13 @@
 
 use serde::Serialize;
 
+use crate::arrays::SerializedDimensionVariable;
 use crate::parameters::Parameterized;
 use crate::programs::programs::Program;
 use crate::programs::references::ReferenceAccessOperation;
 use crate::programs::serialization::{
     ProgramDocument, SerializableOperation, SerializableValue, SerializationEncoder, SerializationError,
-    SerializedDimensionVariable, encode_program_document,
+    encode_program_document,
 };
 
 /// Stateful encoder for one semantic key. It owns a [`SerializationEncoder`] that numbers nominal

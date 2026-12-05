@@ -2497,8 +2497,9 @@ mod tests {
         Array, ArrayBatch, ArrayElement, ArrayIrBatch, ArrayIrOperation, ArrayIrValue, ArrayOperation, ArrayReference,
         ArrayType, DataType, Dimension, DimensionBounds, DimensionError, DimensionType, DimensionValue,
         DimensionVariable, Layout, LogicalMesh, MAX_DIMENSION_EXTENT, Memory, MeshAxis, MeshAxisType,
-        SerializedArrayIrType, SerializedArrayType, Shape, Sharding, ShardingDimension, ShardingError, StridedLayout,
-        Tile, TileDimension, TiledLayout, UnreducedKind, bf16, f8e4m3fn, f8e5m2, f8e8m0fnu, i4, u2, u4,
+        SerializedArrayIrType, SerializedArrayType, SerializedDimensionVariable, Shape, Sharding, ShardingDimension,
+        ShardingError, StridedLayout, Tile, TileDimension, TiledLayout, UnreducedKind, bf16, f8e4m3fn, f8e5m2,
+        f8e8m0fnu, i4, u2, u4,
     };
     use crate::batching::{BatchAxis, BatchedProgram, BatchingTracer, ProgramBatchingOutputAxesPolicy};
     use crate::captures::CaptureReference;
@@ -2516,7 +2517,7 @@ mod tests {
     use crate::operations::dimensions::dimension_from_scalar::DimensionFromScalarOperation;
     use crate::parameters::Placeholder;
     use crate::partial::PartialValue;
-    use crate::programs::serialization::{MAXIMUM_SERIALIZED_RECORDS, SerializedDimensionVariable};
+    use crate::programs::serialization::MAXIMUM_SERIALIZED_RECORDS;
     use crate::programs::{EffectClasses, Effects, EmptyRegionDriver, ProgramBuilder, ReferenceType, Typed};
     use crate::tests::ProjectedMemberType;
 

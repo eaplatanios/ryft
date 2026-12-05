@@ -86,7 +86,8 @@ use ryft_macros::capability;
 use crate::arrays::{
     Array, ArrayBatch, ArrayBatchingPolicy, ArrayExtentBatchingPolicy, ArrayIrBatch, ArrayIrBatchingPolicy,
     ArrayIrType, ArrayIrValue, ArrayType, DataType, Dimension, DimensionSource, DimensionType, DimensionValue,
-    DimensionVariable, DynamicArrayExtentBatchingPolicy, SerializedArrayIrType, StaticArrayExtentBatchingPolicy,
+    DimensionVariable, DynamicArrayExtentBatchingPolicy, SerializedArrayIrType, SerializedDimensionVariable,
+    StaticArrayExtentBatchingPolicy,
 };
 use crate::axes::Axis;
 use crate::batching::{BatchableOperation, BatchingContext, BatchingDriver, BatchingError, BatchingPolicy};
@@ -125,8 +126,7 @@ use crate::partial::{
     PartiallyEvaluatableOperation,
 };
 use crate::programs::serialization::{
-    SerializationEncoder, SerializationError, SerializedDimensionVariable, deserialize_bounded_string,
-    deserialize_bounded_strings,
+    SerializationEncoder, SerializationError, deserialize_bounded_string, deserialize_bounded_strings,
 };
 use crate::programs::{
     Concretizable, EffectClass, EffectClasses, Effects, MaybeZero, Operation, OperationFormatter,

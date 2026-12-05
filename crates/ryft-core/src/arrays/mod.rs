@@ -64,6 +64,6 @@ pub use types::{
     ArrayIrType, ArrayIrTypeRefinements, ArrayMemberType, ArrayType, ArrayTypeRefinements, DataType, DataTypeError,
     Dimension, DimensionBounds, DimensionError, DimensionMemberType, DimensionRefinements, DimensionType,
     DimensionTypeRefinements, DimensionVariable, Layout, LayoutError, MAX_DIMENSION_EXTENT, Memory,
-    SerializedArrayIrType, SerializedArrayType, SerializedDimension, Shape, StaticShape, StridedLayout, Tile,
-    TileDimension, TiledLayout,
+    SerializedArrayIrType, SerializedArrayType, SerializedDimension, SerializedDimensionVariable, Shape, StaticShape,
+    StridedLayout, Tile, TileDimension, TiledLayout,
 };

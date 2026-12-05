@@ -376,10 +376,11 @@ mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
 
-    use crate::arrays::{Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, DimensionValue};
+    use crate::arrays::{
+        Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, DimensionValue, SerializedDimensionVariable,
+    };
     use crate::operations::arithmetic::{Add, Div, Mul, Pow, Rem, SaturatingSub, Sub};
     use crate::operations::extrema::{Max, Min};
-    use crate::programs::serialization::SerializedDimensionVariable;
     use crate::programs::ProgramError;
     use crate::tracing::{Tracer, TracingContext};
 

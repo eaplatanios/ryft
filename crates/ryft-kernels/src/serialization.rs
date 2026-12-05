@@ -41,11 +41,11 @@
 //! schema version other than the current one with [`KernelSerializationError::Schema`].
 
 use ryft_core::programs::serialization::{
-    SerializationDecoder, SerializationEncoder, SerializationError, SerializedDimensionVariable, SerializedProgram,
-    deserialize_bounded_records,
+    SerializationDecoder, SerializationEncoder, SerializationError, SerializedProgram, deserialize_bounded_records,
 };
 use ryft_core::{
-    Array, ArrayIrValue, ArrayReferenceTransform, Program, ProgramError, ProgramKey, SemanticKeyEncoder, TypeError,
+    Array, ArrayIrValue, ArrayReferenceTransform, Program, ProgramError, ProgramKey, SemanticKeyEncoder,
+    SerializedDimensionVariable, TypeError,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;

@@ -1292,6 +1292,7 @@ mod tests {
 
     use pretty_assertions::assert_eq;
 
+    use crate::arrays::SerializedDimensionVariable;
     use crate::arrays::sharding::ShardingError;
     use crate::arrays::sharding::meshes::{Device, DeviceMesh, LogicalMesh, MeshAxis, MeshAxisType};
     use crate::arrays::sharding::shardings::{Sharding, ShardingDimension};
@@ -1299,9 +1300,7 @@ mod tests {
     use crate::arrays::types::dimensions::{DimensionBounds, DimensionError, DimensionType, DimensionVariable};
     use crate::arrays::types::ir::ArrayIrType;
     use crate::arrays::types::layouts::{StridedLayout, Tile, TileDimension, TiledLayout};
-    use crate::programs::serialization::{
-        MAXIMUM_SERIALIZED_LAYOUT_TILES, MAXIMUM_SERIALIZED_RECORDS, SerializedDimensionVariable,
-    };
+    use crate::programs::serialization::{MAXIMUM_SERIALIZED_LAYOUT_TILES, MAXIMUM_SERIALIZED_RECORDS};
 
     use super::*;
 

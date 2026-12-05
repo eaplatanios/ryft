@@ -1839,7 +1839,7 @@ mod tests {
     use crate::arrays::{
         Array, ArrayIrOperation, ArrayIrValue, ArrayOperation, DataType, DimensionBounds, DimensionOperation,
         DimensionValue, DimensionVariable, DynamicArrayExtentBatchingPolicy, Layout, LogicalMesh, Memory, MeshAxis,
-        MeshAxisType, Sharding, StridedLayout,
+        MeshAxisType, SerializedDimensionVariable, Sharding, StridedLayout,
     };
     use crate::contexts::{EagerContext, ProjectedContext, StagingContext};
     use crate::differentiation::{
@@ -1855,9 +1855,7 @@ mod tests {
     use crate::operations::manipulation::transposition::TransposeOperation;
     use crate::parameters::{Parameter, Placeholder};
     use crate::partial::PartialValue;
-    use crate::programs::serialization::{
-        MAXIMUM_SERIALIZED_RECORDS, SerializableOperation, SerializedDimensionVariable,
-    };
+    use crate::programs::serialization::{MAXIMUM_SERIALIZED_RECORDS, SerializableOperation};
     use crate::programs::{
         AttachedRegions, EmptyRegionDriver, OperationProvider, Program, ProgramBuilder, ProgramError, Provenance,
         ProvenanceScope, Typed, TypedProgram, ValueDomainDispatch,

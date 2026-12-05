@@ -1892,8 +1892,8 @@ mod tests {
     use crate::arrays::{
         Array, ArrayBatch, ArrayBatchingPolicy, ArrayIrBatch, ArrayIrBatchingPolicy, ArrayIrOperation, ArrayIrValue,
         ArrayOperation, DataType, Dimension, DimensionBounds, DimensionError, DimensionType, DimensionValue,
-        DimensionVariable, LogicalMesh, MeshAxis, MeshAxisType, Shape, ShardingDimension, StridedLayout, Tile,
-        TileDimension,
+        DimensionVariable, LogicalMesh, MeshAxis, MeshAxisType, SerializedDimensionVariable, Shape, ShardingDimension,
+        StridedLayout, Tile, TileDimension,
     };
     use crate::batching::{
         BatchAxis, BatchableOperation, BatchedProgram, BatchingContext, BatchingError, BatchingTracer,
@@ -1905,7 +1905,6 @@ mod tests {
     use crate::macros::{check_operation_transposition, check_operation_type_inference};
     use crate::parameters::{Parameter, Placeholder};
     use crate::partial::PartialValue;
-    use crate::programs::serialization::SerializedDimensionVariable;
     use crate::programs::{
         AttachedRegions, MaybeZero, ProgramBuilder, Provenance, ProvenanceScope, ValueDirectDispatch,
         ValueDomainDispatch,

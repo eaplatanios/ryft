@@ -415,7 +415,8 @@ mod tests {
 
     use crate::arrays::{
         Array, ArrayBatchingPolicy, ArrayIrOperation, ArrayIrValue, ArrayOperation, ArrayType, DataType, Dimension,
-        DimensionBounds, DimensionError, DimensionType, DimensionValue, DimensionVariable, Shape, i4, u4,
+        DimensionBounds, DimensionError, DimensionType, DimensionValue, DimensionVariable, SerializedDimensionVariable,
+        Shape, i4, u4,
     };
     use crate::batching::{BatchAxis, BatchingContext};
     use crate::contexts::EagerContext;
@@ -424,7 +425,6 @@ mod tests {
     use crate::macros::{check_operation_partial_evaluation, check_operation_type_inference};
     use crate::parameters::Placeholder;
     use crate::partial::PartialValue;
-    use crate::programs::serialization::SerializedDimensionVariable;
     use crate::programs::{EmptyRegionDriver, MaybeZero, Operation, ProgramBuilder};
     use crate::tracing::TracingContext;
 

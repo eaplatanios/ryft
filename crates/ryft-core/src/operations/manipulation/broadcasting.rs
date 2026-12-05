@@ -2309,8 +2309,8 @@ mod tests {
 
     use crate::arrays::{
         Array, ArrayIrOperation, ArrayIrValue, ArrayOperation, DataType, DimensionBounds, DimensionError,
-        DimensionValue, DimensionVariable, Layout, LogicalMesh, Memory, MeshAxis, MeshAxisType, Sharding,
-        ShardingDimension, StridedLayout, Tile, TileDimension, f8e8m0fnu,
+        DimensionValue, DimensionVariable, Layout, LogicalMesh, Memory, MeshAxis, MeshAxisType,
+        SerializedDimensionVariable, Sharding, ShardingDimension, StridedLayout, Tile, TileDimension, f8e8m0fnu,
     };
     use crate::batching::{BatchAxis, BatchingTracer, batch};
     use crate::contexts::{EagerContext, StagingContext};
@@ -2325,7 +2325,7 @@ mod tests {
     use crate::partial::PartialValue;
     use crate::programs::serialization::{
         MAXIMUM_SERIALIZED_RECORDS, SerializableOperation, SerializationDecoder, SerializationEncoder,
-        SerializationError, SerializedDimensionVariable,
+        SerializationError,
     };
     use crate::programs::{
         AttachedRegions, EffectClasses, EmptyRegionDriver, ProgramBuilder, ProgramError, Provenance, ProvenanceScope,

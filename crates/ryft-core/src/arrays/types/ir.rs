@@ -600,9 +600,9 @@ impl TypeRefinements<ArrayIrType> for ArrayIrTypeRefinements {
 mod tests {
     use pretty_assertions::assert_eq;
 
+    use crate::arrays::SerializedDimensionVariable;
     use crate::arrays::types::data::DataType::F32;
     use crate::arrays::types::dimensions::{Dimension, DimensionBounds, DimensionError, Shape};
-    use crate::programs::serialization::SerializedDimensionVariable;
 
     use super::*;
 

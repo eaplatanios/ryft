@@ -4666,8 +4666,8 @@ mod tests {
     use crate::arrays::{
         Array, ArrayIrBatch, ArrayIrBatchingPolicy, ArrayIrOperation, ArrayIrValue, ArrayOperation, ArrayReference,
         ArrayReferenceDischarge, DataType, DimensionBounds, DimensionType, DimensionValue, DimensionVariable,
-        DynamicArrayExtentBatchingPolicy, Layout, LogicalMesh, Memory, MeshAxis, MeshAxisType, Sharding,
-        ShardingDimension, StridedLayout, f8e8m0fnu, i4,
+        DynamicArrayExtentBatchingPolicy, Layout, LogicalMesh, Memory, MeshAxis, MeshAxisType,
+        SerializedDimensionVariable, Sharding, ShardingDimension, StridedLayout, f8e8m0fnu, i4,
     };
     use crate::axes::{AxisError, NamedAxis};
     use crate::batching::{BatchAxis, BatchingContext, batch};
@@ -4689,9 +4689,7 @@ mod tests {
     use crate::operations::reductions::{Reduce, ReduceOperation, ReductionKind};
     use crate::operations::references::{ReferenceNew, ReferenceRead};
     use crate::parameters::Placeholder;
-    use crate::programs::serialization::{
-        MAXIMUM_SERIALIZED_RECORDS, SerializableOperation, SerializedDimensionVariable,
-    };
+    use crate::programs::serialization::{MAXIMUM_SERIALIZED_RECORDS, SerializableOperation};
     use crate::programs::{
         EmptyRegionDriver, ProgramBuilder, ProgramError, ReferenceDischargeContext, ReferenceDischargeValue,
         ReferenceDischargeableOperation, Typed, TypedProgram,

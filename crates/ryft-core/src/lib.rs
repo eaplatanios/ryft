@@ -35,11 +35,12 @@ pub use arrays::{
     MAX_DIMENSION_EXTENT, Memory, MeshAxis, MeshAxisType, NumericArrayElement, Placement, ProcessIndex,
     RealArrayElement, RealFloatingPointArrayElement, ReductionStateKind, SerializedArray, SerializedArrayIrOperation,
     SerializedArrayIrType, SerializedArrayIrValue, SerializedArrayOperation, SerializedArrayType, SerializedDimension,
-    SerializedDimensionOperation, Shape, ShardableType, Sharding, ShardingDimension, ShardingError,
-    ShardingVisualization, StaticArrayExtentBatchingPolicy, StaticShape, StridedLayout, ThreadedExtentBatchedProgram,
-    Tile, TileDimension, TiledLayout, UnreducedKind, bf16, decode_elements, decode_logical_bytes, encode_elements,
-    encode_logical_bytes, f4e2m1fn, f6e2m3fn, f6e3m2fn, f8e3m4, f8e4m3, f8e4m3b11fnuz, f8e4m3fn, f8e4m3fnuz, f8e5m2,
-    f8e5m2fnuz, f8e8m0fnu, f16, i1, i2, i4, materialize_array_tangent, u1, u2, u4,
+    SerializedDimensionOperation, SerializedDimensionVariable, Shape, ShardableType, Sharding, ShardingDimension,
+    ShardingError, ShardingVisualization, StaticArrayExtentBatchingPolicy, StaticShape, StridedLayout,
+    ThreadedExtentBatchedProgram, Tile, TileDimension, TiledLayout, UnreducedKind, bf16, decode_elements,
+    decode_logical_bytes, encode_elements, encode_logical_bytes, f4e2m1fn, f6e2m3fn, f6e3m2fn, f8e3m4, f8e4m3,
+    f8e4m3b11fnuz, f8e4m3fn, f8e4m3fnuz, f8e5m2, f8e5m2fnuz, f8e8m0fnu, f16, i1, i2, i4, materialize_array_tangent, u1,
+    u2, u4,
 };
 pub use axes::{Axes, Axis, AxisError, MeshContext, NamedAxes, NamedAxis};
 pub use batching::{

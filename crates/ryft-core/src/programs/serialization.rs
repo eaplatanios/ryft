@@ -40,7 +40,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 
-use crate::arrays::{DimensionBounds, DimensionVariable, Layout, MAX_DIMENSION_EXTENT, Sharding};
+use crate::arrays::{DimensionVariable, Layout, SerializedDimensionVariable, Sharding};
 use crate::parameters::{Parameterized, Placeholder};
 use crate::programs::ProgramError;
 use crate::programs::atoms::{Atom, AtomId};
@@ -285,33 +285,6 @@ pub(crate) mod f64_vec_bits {
 
 // TODO(eaplatanios): Review from here onwards.
 
-/// Wire record for one nominal [`DimensionVariable`] entry in a document's shared identity table. [`DimensionVariable`]
-/// uses this explicit table record rather than deriving [`Serialize`] and [`Deserialize`] directly because each table
-/// slot must mint exactly one shared allocation referenced by index across the document, semantic keys project out the
-/// diagnostic `name`, and bound validation runs in [`SerializationDecoder::from_variables`] after envelope schema
-/// version checks.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SerializedDimensionVariable {
-    /// Diagnostic name of the variable, which is empty in semantic keys.
-    #[serde(deserialize_with = "deserialize_bounded_string")]
-    name: String,
-
-    /// Inclusive lower bound of the variable.
-    lower: usize,
-
-    /// Exclusive upper bound of the variable, or [`None`] when unbounded.
-    upper: Option<usize>,
-}
-
-impl SerializedDimensionVariable {
-    /// Creates a new [`SerializedDimensionVariable`] record from its diagnostic `name` and bounds.
-    #[inline]
-    pub fn new<N: Into<String>>(name: N, lower: usize, upper: Option<usize>) -> Self {
-        Self { name: name.into(), lower, upper }
-    }
-}
-
 /// Stateful encoder that interns nominal [`DimensionVariable`] identities in occurrence order and enforces transport
 /// resource budgets across one document.
 #[derive(Clone, Debug)]
@@ -478,41 +451,18 @@ impl SerializationEncoder {
         Ok(())
     }
 
-    /// Returns the sequential table index of `variable`, registering it on first encounter. The diagnostic name is
-    /// validated with [`Self::validate_string`], the bounds are checked against [`MAX_DIMENSION_EXTENT`], and inserting
-    /// a new variable counts one record toward [`Self::validate_records`].
+    /// Returns the sequential table index of `variable`, registering it on first encounter. A new variable is encoded
+    /// with [`DimensionVariable::encode`] and counts one record toward [`Self::validate_records`].
     pub fn identity(&mut self, variable: &DimensionVariable) -> Result<usize, SerializationError> {
         if let Some(&index) = self.identities.get(variable) {
             return Ok(index);
         }
 
-        // Validate the variable's diagnostic name and bound widths for a portable document, or project out the
-        // diagnostic name for a semantic key so that variable naming never affects cache keys.
-        let bounds = variable.bounds();
-        let name = if self.portable {
-            self.validate_string(variable.name())?;
-            if bounds.lower() > MAX_DIMENSION_EXTENT {
-                return Err(SerializationError::unsupported(format!(
-                    "dimension bound {} exceeding backend width",
-                    bounds.lower(),
-                )));
-            }
-            if let Some(upper) = bounds.upper()
-                && (upper < 1 || upper - 1 > MAX_DIMENSION_EXTENT)
-            {
-                return Err(SerializationError::unsupported(format!(
-                    "dimension bound {upper} exceeding backend width"
-                )));
-            }
-            variable.name().to_owned()
-        } else {
-            String::new()
-        };
-
         // Charge one record for the new identity table entry and record its sequential index.
+        let wire = variable.encode(self)?;
         self.validate_records(1)?;
         let index = self.variables.len();
-        self.variables.push(SerializedDimensionVariable::new(name, bounds.lower(), bounds.upper()));
+        self.variables.push(wire);
         self.identities.insert(variable.clone(), index);
         Ok(index)
     }
@@ -587,35 +537,14 @@ impl SerializationDecoder {
         }
     }
 
-    /// Reconstructs one fresh [`DimensionVariable`] per entry in `variables` after validating the table size and
-    /// verifying that every bound is representable within [`MAX_DIMENSION_EXTENT`].
+    /// Reconstructs one fresh [`DimensionVariable`] per entry in `variables` with [`DimensionVariable::decode`], after
+    /// validating the table size. Every reference to the same table index shares the identity reconstructed for it.
     pub fn from_variables(variables: Vec<SerializedDimensionVariable>) -> Result<Self, SerializationError> {
         // Charge the variable table itself against the document record budget before reconstructing entries.
         let mut decoder = Self::new(Vec::new());
         decoder.validate_records(variables.len())?;
 
-        // Validate each entry's bounds against `DimensionBounds::new` and the backend extent limit, then mint one
-        // fresh `DimensionVariable` allocation per table slot so every reference to the same table index shares that
-        // reconstructed identity.
-        decoder.variables = variables
-            .into_iter()
-            .map(|variable| {
-                if variable.lower > MAX_DIMENSION_EXTENT {
-                    return Err(SerializationError::invalid(format!(
-                        "dimension bound {} exceeds backend width",
-                        variable.lower,
-                    )));
-                }
-                let bounds = DimensionBounds::new(variable.lower, variable.upper)
-                    .map_err(|error| SerializationError::invalid(error.to_string()))?;
-                if let Some(upper) = variable.upper
-                    && (upper < 1 || upper - 1 > MAX_DIMENSION_EXTENT)
-                {
-                    return Err(SerializationError::invalid(format!("dimension bound {upper} exceeds backend width")));
-                }
-                Ok(DimensionVariable::new(variable.name, bounds))
-            })
-            .collect::<Result<Vec<_>, SerializationError>>()?;
+        decoder.variables = variables.into_iter().map(DimensionVariable::decode).collect::<Result<Vec<_>, _>>()?;
         Ok(decoder)
     }
 
@@ -1694,8 +1623,8 @@ mod tests {
         builder.build(vec![sum_dimension], vec![Placeholder; 3], vec![Placeholder]).unwrap()
     }
 
-    /// [`Deserializer`] that presents an empty sequence whose size hint is [`usize::MAX`], for testing that bounded
-    /// sequence helpers reject an oversized hint before allocating.
+    /// [`Deserializer`] that presents an empty sequence whose size hint is [`usize::MAX`], for testing that sequence
+    /// helpers do not allocate from an oversized hint.
     struct HugeHintDeserializer;
 
     impl<'de> Deserializer<'de> for HugeHintDeserializer {
@@ -1892,18 +1821,16 @@ mod tests {
 
         // Formats that are not human-readable carry the bytes as a byte string.
         assert_eq!(literal_bytes::deserialize(ByteStringDeserializer(vec![1, 2, 3])), Ok(vec![1, 2, 3]));
+
+        // Parsing does not bound the bytes, because the literal budget belongs to the decoder that reads them next.
         assert_eq!(
             literal_bytes::deserialize(ByteStringDeserializer(vec![0; MAXIMUM_SERIALIZED_LITERAL_BYTES + 1]))
-                .unwrap_err()
-                .to_string(),
-            format!("serialized literal exceeds {MAXIMUM_SERIALIZED_LITERAL_BYTES} bytes"),
+                .map(|bytes| bytes.len()),
+            Ok(MAXIMUM_SERIALIZED_LITERAL_BYTES + 1),
         );
 
-        // A size hint above the limit is rejected before any element is read.
-        assert_eq!(
-            literal_bytes::deserialize(HugeHintDeserializer).unwrap_err().to_string(),
-            format!("serialized literal exceeds {MAXIMUM_SERIALIZED_LITERAL_BYTES} bytes"),
-        );
+        // A size hint allocates nothing by itself.
+        assert_eq!(literal_bytes::deserialize(HugeHintDeserializer), Ok(vec![]));
     }
 
     #[test]
@@ -1955,38 +1882,53 @@ mod tests {
     }
 
     #[test]
-    fn test_serialized_dimension_variable() {
-        let variable = SerializedDimensionVariable::new("batch", 1, Some(9));
-        assert_eq!(variable.name, "batch");
-        assert_eq!(variable.lower, 1);
-        assert_eq!(variable.upper, Some(9));
-        let json = serde_json::to_string(&variable).unwrap();
-        assert_eq!(json, r#"{"name":"batch","lower":1,"upper":9}"#);
-        assert_eq!(serde_json::from_str::<SerializedDimensionVariable>(&json).unwrap(), variable);
-
-        // The diagnostic name is bounded while parsing.
-        let oversized_json =
-            format!(r#"{{"name":"{}","lower":0,"upper":null}}"#, "a".repeat(MAXIMUM_SERIALIZED_STRING_BYTES + 1));
-        assert_eq!(
-            serde_json::from_str::<SerializedDimensionVariable>(&oversized_json).unwrap_err().to_string(),
-            format!(
-                "serialized string exceeds {MAXIMUM_SERIALIZED_STRING_BYTES} bytes at line 1 column {}",
-                MAXIMUM_SERIALIZED_STRING_BYTES + 11,
-            ),
-        );
-    }
-
-    #[test]
     fn test_serialization_encoder() {
         // A transport encoder is portable and a semantic key encoder is not. Both start with an empty identity table.
         let encoder = SerializationEncoder::new();
         assert!(encoder.is_portable());
         assert!(encoder.variables().is_empty());
+        assert_eq!(encoder.maximum_records(), MAXIMUM_SERIALIZED_RECORDS);
+        assert_eq!(encoder.maximum_literal_bytes(), MAXIMUM_SERIALIZED_LITERAL_BYTES);
         assert!(SerializationEncoder::default().is_portable());
 
         let key_encoder = SerializationEncoder::for_semantic_key();
         assert!(!key_encoder.is_portable());
         assert!(key_encoder.variables().is_empty());
+    }
+
+    #[test]
+    fn test_serialization_encoder_with_maximum_records() {
+        // The budget can be lowered or raised. A single collection stays bounded by the limit that parsing enforces.
+        let mut strict = SerializationEncoder::new().with_maximum_records(3);
+        assert_eq!(strict.maximum_records(), 3);
+        assert_eq!(strict.validate_records(3), Ok(()));
+        assert_eq!(strict.validate_records(1), Err(SerializationError::unsupported("record count exceeding 3")));
+
+        let mut lenient = SerializationEncoder::new().with_maximum_records(usize::MAX);
+        assert_eq!(lenient.maximum_records(), usize::MAX);
+        assert_eq!(lenient.validate_records(MAXIMUM_SERIALIZED_RECORDS), Ok(()));
+        assert_eq!(lenient.validate_records(MAXIMUM_SERIALIZED_RECORDS), Ok(()));
+        assert_eq!(
+            lenient.validate_records(MAXIMUM_SERIALIZED_RECORDS + 1),
+            Err(SerializationError::unsupported(format!(
+                "collection of more than {MAXIMUM_SERIALIZED_RECORDS} records",
+            ))),
+        );
+    }
+
+    #[test]
+    fn test_serialization_encoder_with_maximum_literal_bytes() {
+        let mut strict = SerializationEncoder::new().with_maximum_literal_bytes(3);
+        assert_eq!(strict.maximum_literal_bytes(), 3);
+        assert_eq!(strict.reserve_literal_bytes(3), Ok(()));
+        assert_eq!(
+            strict.reserve_literal_bytes(1),
+            Err(SerializationError::unsupported("literal storage exceeding 3 bytes")),
+        );
+
+        let mut lenient = SerializationEncoder::new().with_maximum_literal_bytes(usize::MAX);
+        assert_eq!(lenient.maximum_literal_bytes(), usize::MAX);
+        assert_eq!(lenient.reserve_literal_bytes(MAXIMUM_SERIALIZED_LITERAL_BYTES + 1), Ok(()));
     }
 
     #[test]
@@ -2229,6 +2171,8 @@ mod tests {
         assert_eq!(decoder.variables(), &[rows.clone()]);
         assert_eq!(decoder.variable(0), Ok(rows));
         assert_eq!(decoder.variable(1), Err(SerializationError::invalid("dimension identity 1 is out of bounds")));
+        assert_eq!(decoder.maximum_records(), MAXIMUM_SERIALIZED_RECORDS);
+        assert_eq!(decoder.maximum_literal_bytes(), MAXIMUM_SERIALIZED_LITERAL_BYTES);
     }
 
     #[test]
@@ -2273,6 +2217,34 @@ mod tests {
                     .unwrap();
             assert_eq!(widest.variable(0).unwrap().bounds(), DimensionBounds::new(0, Some(wide)).unwrap());
         }
+    }
+
+    #[test]
+    fn test_serialization_decoder_with_maximum_records() {
+        let strict = SerializationDecoder::new(Vec::new()).with_maximum_records(3);
+        assert_eq!(strict.maximum_records(), 3);
+        assert_eq!(strict.validate_records(3), Ok(()));
+        assert_eq!(strict.validate_records(1), Err(SerializationError::invalid("record count exceeds 3")));
+
+        let lenient = SerializationDecoder::new(Vec::new()).with_maximum_records(usize::MAX);
+        assert_eq!(lenient.maximum_records(), usize::MAX);
+        assert_eq!(lenient.validate_records(MAXIMUM_SERIALIZED_RECORDS), Ok(()));
+        assert_eq!(lenient.validate_records(MAXIMUM_SERIALIZED_RECORDS), Ok(()));
+    }
+
+    #[test]
+    fn test_serialization_decoder_with_maximum_literal_bytes() {
+        let strict = SerializationDecoder::new(Vec::new()).with_maximum_literal_bytes(3);
+        assert_eq!(strict.maximum_literal_bytes(), 3);
+        assert_eq!(strict.reserve_literal_bytes(3), Ok(()));
+        assert_eq!(
+            strict.reserve_literal_bytes(1),
+            Err(SerializationError::invalid("literal storage exceeds 3 bytes")),
+        );
+
+        let lenient = SerializationDecoder::new(Vec::new()).with_maximum_literal_bytes(usize::MAX);
+        assert_eq!(lenient.maximum_literal_bytes(), usize::MAX);
+        assert_eq!(lenient.reserve_literal_bytes(MAXIMUM_SERIALIZED_LITERAL_BYTES + 1), Ok(()));
     }
 
     #[test]
@@ -2478,6 +2450,17 @@ mod tests {
         let json = serde_json::to_string(&wire).unwrap();
         let reparsed: TestSerializedProgram = serde_json::from_str(&json).unwrap();
         assert_eq!(reparsed, wire);
+
+        // The record budgets of the encoder and of the decoder bound the whole document.
+        assert_eq!(
+            program.encode(&mut SerializationEncoder::new().with_maximum_records(1)).unwrap_err(),
+            SerializationError::unsupported("record count exceeding 1"),
+        );
+        let strict_decoder = SerializationDecoder::new(Vec::new()).with_maximum_records(1);
+        assert_eq!(
+            TestProgram::decode(reparsed.clone(), &strict_decoder).unwrap_err(),
+            SerializationError::invalid("record count exceeds 1"),
+        );
 
         // Decoding restores the shared region, the transform paths, the finalized operation, and the provenance.
         let decoder = SerializationDecoder::from_variables(encoder.into_variables()).unwrap();
