@@ -287,4 +287,18 @@ mod tests {
         assert_eq!(literal_hash_of(&dimension), literal_hash_of(&DimensionValue::constant(3).unwrap()));
         assert!(!dimension.literal_eq(&DimensionValue::constant(4).unwrap()));
     }
+
+    #[test]
+    fn test_dimension_value_serialization() {
+        for (extent, json) in [(0usize, r#"{"extent":0}"#), (7usize, r#"{"extent":7}"#)] {
+            let value = DimensionValue::constant(extent).unwrap();
+            let encoded = serde_json::to_string(&value).unwrap();
+            assert_eq!(encoded, json);
+            assert_eq!(serde_json::from_str::<DimensionValue>(&encoded).unwrap(), value);
+        }
+        if let Some(wide) = MAX_DIMENSION_EXTENT.checked_add(1) {
+            assert!(serde_json::from_str::<DimensionValue>(&format!(r#"{{"extent":{wide}}}"#)).is_err());
+        }
+        assert!(serde_json::from_str::<DimensionValue>(r#"{"extent":1,"extra":2}"#).is_err());
+    }
 }

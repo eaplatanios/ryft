@@ -1337,6 +1337,19 @@ mod tests {
     }
 
     #[test]
+    fn test_array_slice_axis_serialization() {
+        for (axis, json) in [
+            (ArraySliceAxis::new(0, 4, 1), r#"{"start":0,"size":4,"stride":1}"#),
+            (ArraySliceAxis::new(2, 3, 5), r#"{"start":2,"size":3,"stride":5}"#),
+        ] {
+            let encoded = serde_json::to_string(&axis).unwrap();
+            assert_eq!(encoded, json);
+            assert_eq!(serde_json::from_str::<ArraySliceAxis>(&encoded).unwrap(), axis);
+        }
+        assert!(serde_json::from_str::<ArraySliceAxis>(r#"{"start":0,"size":1,"stride":1,"extra":0}"#).is_err());
+    }
+
+    #[test]
     fn test_array_index_ranges() {
         let addressing = ArrayAddressing::new(ArrayType::new(
             DataType::F32,

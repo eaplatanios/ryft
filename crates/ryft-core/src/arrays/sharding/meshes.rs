@@ -575,6 +575,19 @@ mod tests {
     }
 
     #[test]
+    fn test_mesh_axis_type_serialization() {
+        for (axis_type, json) in [
+            (MeshAxisType::Auto, r#""Auto""#),
+            (MeshAxisType::Explicit, r#""Explicit""#),
+            (MeshAxisType::Manual, r#""Manual""#),
+        ] {
+            let encoded = serde_json::to_string(&axis_type).unwrap();
+            assert_eq!(encoded, json);
+            assert_eq!(serde_json::from_str::<MeshAxisType>(&encoded).unwrap(), axis_type);
+        }
+    }
+
+    #[test]
     fn test_mesh_axis() {
         let axis = MeshAxis::new("x", 2, MeshAxisType::Auto).unwrap();
         assert_eq!(axis.name, "x");
@@ -594,6 +607,23 @@ mod tests {
             MeshAxis::new("x", 0, MeshAxisType::Auto),
             Err(ShardingError::EmptyMeshAxis { name }) if name == "x",
         ));
+    }
+
+    #[test]
+    fn test_mesh_axis_serialization() {
+        for (axis, json) in [
+            (MeshAxis::new("x", 2, MeshAxisType::Auto).unwrap(), r#"{"name":"x","size":2,"type":"Auto"}"#),
+            (
+                MeshAxis::new("model", 4, MeshAxisType::Explicit).unwrap(),
+                r#"{"name":"model","size":4,"type":"Explicit"}"#,
+            ),
+        ] {
+            let encoded = serde_json::to_string(&axis).unwrap();
+            assert_eq!(encoded, json);
+            assert_eq!(serde_json::from_str::<MeshAxis>(&encoded).unwrap(), axis);
+        }
+        assert!(serde_json::from_str::<MeshAxis>(r#"{"name":"","size":2,"type":"Auto"}"#).is_err());
+        assert!(serde_json::from_str::<MeshAxis>(r#"{"name":"x","size":0,"type":"Auto"}"#).is_err());
     }
 
     #[test]
@@ -776,6 +806,28 @@ mod tests {
             MeshAxis::new("y", 2, MeshAxisType::Auto).unwrap(),
         ]);
         assert!(mixed.unwrap().has_untracked_auto_axes());
+    }
+
+    #[test]
+    fn test_logical_mesh_serialization() {
+        let empty = LogicalMesh::new(Vec::new()).unwrap();
+        assert_eq!(serde_json::to_string(&empty).unwrap(), "[]");
+        assert_eq!(serde_json::from_str::<LogicalMesh>("[]").unwrap(), empty);
+
+        let mesh = LogicalMesh::new(vec![
+            MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap(),
+            MeshAxis::new("y", 4, MeshAxisType::Manual).unwrap(),
+        ])
+        .unwrap();
+        let encoded = serde_json::to_string(&mesh).unwrap();
+        assert_eq!(encoded, r#"[{"name":"x","size":2,"type":"Explicit"},{"name":"y","size":4,"type":"Manual"}]"#);
+        assert_eq!(serde_json::from_str::<LogicalMesh>(&encoded).unwrap(), mesh);
+        assert!(
+            serde_json::from_str::<LogicalMesh>(
+                r#"[{"name":"x","size":2,"type":"Auto"},{"name":"x","size":2,"type":"Auto"}]"#,
+            )
+            .is_err()
+        );
     }
 
     #[test]

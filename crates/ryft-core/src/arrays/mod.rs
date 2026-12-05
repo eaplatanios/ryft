@@ -27,7 +27,6 @@ pub mod ir;
 pub mod macros;
 pub mod operations;
 pub mod references;
-pub mod serialization;
 pub mod sharding;
 pub mod types;
 
@@ -50,12 +49,12 @@ pub use ir::{ArrayIrContext, ArrayIrValue, SerializedArrayIrValue};
 pub use macros::dispatch_on_array_element_type;
 pub use operations::{
     ArrayIrOperation, ArrayIrOperations, ArrayOperation, ArrayOperations, DimensionOperation, DimensionOperations,
+    SerializedArrayIrOperation, SerializedArrayOperation, SerializedDimensionOperation,
 };
 pub use references::{
     ArrayReference, ArrayReferenceAnalysis, ArrayReferenceDischarge, ArrayReferenceTransform,
     ArrayReferenceTransformIndex, ArrayReferenceTransformPath, ArrayReferenceViewError,
 };
-pub use serialization::SerializedArrayIrOperation;
 pub use sharding::{
     Device, DeviceId, DeviceMesh, LogicalMesh, MeshAxis, MeshAxisType, Placement, ProcessIndex, ReductionStateKind,
     ShardableType, Sharding, ShardingDimension, ShardingError, ShardingVisualization, UnreducedKind,
