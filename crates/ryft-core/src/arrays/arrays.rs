@@ -26,7 +26,7 @@ use crate::contexts::EagerContext;
 use crate::operations::ElementType;
 use crate::parameters::Parameter;
 use crate::programs::serialization::{
-    MAXIMUM_SERIALIZED_LITERAL_BYTES, SerializableValue, SerializationDecoder, SerializationEncoder, SerializationError,
+    SerializableValue, SerializationDecoder, SerializationEncoder, SerializationError,
 };
 use crate::programs::{
     Concretizable, LiteralIdentity, ProgramError, TypeError, Typed, Value, ValueDirectDispatch, ValueProjection,
@@ -577,14 +577,16 @@ impl Array {
     }
 
     /// Encodes this [`Array`] into its [`SerializedArray`] wire representation using `encoder`, preserving
-    /// exact logical element bits including signed zeros and NaN payloads. A transport document enforces
-    /// [`MAXIMUM_SERIALIZED_LITERAL_BYTES`] on the physical storage and on the element count of the literal.
+    /// exact logical element bits including signed zeros and NaN payloads. A transport document enforces the literal
+    /// budget of `encoder` (refer to [`SerializationEncoder::maximum_literal_bytes`]) on the physical storage and on
+    /// the element count of the literal.
     pub fn encode(&self, encoder: &mut SerializationEncoder) -> Result<SerializedArray, SerializationError> {
         if encoder.is_portable() {
             let addressing = ArrayAddressing::new(self.r#type().into_owned())?;
-            if addressing.element_count() > MAXIMUM_SERIALIZED_LITERAL_BYTES {
+            if addressing.element_count() > encoder.maximum_literal_bytes() {
                 return Err(SerializationError::unsupported(format!(
-                    "literal storage exceeding {MAXIMUM_SERIALIZED_LITERAL_BYTES} bytes",
+                    "literal storage exceeding {} bytes",
+                    encoder.maximum_literal_bytes(),
                 )));
             }
             encoder.reserve_literal_bytes(addressing.storage_byte_len())?;
@@ -606,9 +608,10 @@ impl Array {
             )));
         }
 
-        if addressing.element_count() > MAXIMUM_SERIALIZED_LITERAL_BYTES {
+        if addressing.element_count() > decoder.maximum_literal_bytes() {
             return Err(SerializationError::invalid(format!(
-                "literal storage exceeds {MAXIMUM_SERIALIZED_LITERAL_BYTES} bytes",
+                "literal storage exceeds {} bytes",
+                decoder.maximum_literal_bytes(),
             )));
         }
 
@@ -1060,7 +1063,7 @@ impl_array_scalar_concretization!(@exact Complex<f64>);
 /// bytes. [`Array`] cannot derive [`Serialize`] and [`Deserialize`] directly because its [`ArrayType`] resolves
 /// symbolic dimensions through a shared identity table, its in-memory buffer may use strided or sub-byte physical
 /// storage whereas the wire representation stores canonical row-major logical bytes, and encoding and decoding
-/// enforce the document's cumulative [`MAXIMUM_SERIALIZED_LITERAL_BYTES`] budget.
+/// enforce the cumulative literal budget of the document (i.e., [`SerializationDecoder::maximum_literal_bytes`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SerializedArray {
@@ -1084,6 +1087,7 @@ mod tests {
     use crate::arrays::types::layouts::{Layout, StridedLayout, Tile, TileDimension, TiledLayout};
     use crate::arrays::types::memories::Memory;
     use crate::contexts::Context;
+    use crate::programs::serialization::MAXIMUM_SERIALIZED_LITERAL_BYTES;
     use crate::tests::literal_hash_of;
 
     use super::*;
@@ -2635,6 +2639,13 @@ mod tests {
                 r#""layout":{"Strided":{"strides":[-4]}},"memory":"Device","sharding":null},"bytes":"000000803412c07f"}"#,
             ),
         );
+
+        // The storage of the literal is charged against the literal budget of the encoder.
+        assert_eq!(
+            array.encode(&mut SerializationEncoder::new().with_maximum_literal_bytes(7)),
+            Err(SerializationError::unsupported("literal storage exceeding 7 bytes")),
+        );
+        assert_eq!(array.encode(&mut SerializationEncoder::new().with_maximum_literal_bytes(8)), Ok(wire));
     }
 
     #[test]
@@ -2671,8 +2682,24 @@ mod tests {
             bytes: vec![1, 2],
         };
         assert_eq!(
-            Array::decode(oversized_wire, &SerializationDecoder::new(vec![])).unwrap_err(),
+            Array::decode(oversized_wire.clone(), &SerializationDecoder::new(vec![])).unwrap_err(),
             SerializationError::invalid(format!("literal storage exceeds {MAXIMUM_SERIALIZED_LITERAL_BYTES} bytes")),
+        );
+
+        // The storage and the element count are checked against the literal budget of the decoder, so a decoder with
+        // a larger budget accepts the same literal and a decoder with a smaller one rejects literals that fit the
+        // default budget.
+        let lenient = SerializationDecoder::new(vec![]).with_maximum_literal_bytes(usize::MAX);
+        assert_eq!(Array::decode(oversized_wire, &lenient).unwrap().logical_bytes(), vec![1, 2]);
+        let vector = Array::from_elements(ArrayType::new_static(DataType::U8, [4]), &[1u8, 2, 3, 4]).unwrap();
+        let vector_wire = vector.encode(&mut SerializationEncoder::new()).unwrap();
+        assert_eq!(
+            Array::decode(vector_wire.clone(), &SerializationDecoder::new(vec![]).with_maximum_literal_bytes(3)),
+            Err(SerializationError::invalid("literal storage exceeds 3 bytes")),
+        );
+        assert_eq!(
+            Array::decode(vector_wire, &SerializationDecoder::new(vec![]).with_maximum_literal_bytes(4)),
+            Ok(vector),
         );
     }
 }

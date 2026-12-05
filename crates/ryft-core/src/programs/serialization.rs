@@ -83,11 +83,17 @@ impl SerializationError {
     }
 }
 
-/// Maximum total physical storage bytes allocated across all decoded literals in one document, including layout holes
-/// and tile padding.
+/// Default budget of a [`SerializationEncoder`] or [`SerializationDecoder`] for the total physical
+/// storage bytes of the literals in one transport document, including layout holes and tile padding. Refer to
+/// [`SerializationEncoder::with_maximum_literal_bytes`] and [`SerializationDecoder::with_maximum_literal_bytes`]
+/// for how to replace it.
 pub const MAXIMUM_SERIALIZED_LITERAL_BYTES: usize = 64 * 1024 * 1024;
 
-/// Maximum number of records permitted in a single transport collection and cumulatively across one transport document.
+/// Maximum number of records permitted in a single collection of a transport document, and default budget of a
+/// [`SerializationEncoder`] or [`SerializationDecoder`] for the records of one whole document. The bound on a single
+/// collection is fixed, because it is enforced while a document is parsed, before any decoder sees it. Refer to
+/// [`SerializationEncoder::with_maximum_records`] and [`SerializationDecoder::with_maximum_records`] for how to
+/// replace the budget of a document.
 pub const MAXIMUM_SERIALIZED_RECORDS: usize = 1_000_000;
 
 /// Maximum UTF-8 byte length permitted for a single serialized string in a transport document.
@@ -145,13 +151,14 @@ pub fn deserialize_bounded_strings<'de, D: Deserializer<'de>>(deserializer: D) -
     Ok(strings.0.into_iter().map(|value| value.0).collect())
 }
 
-/// Serialization helpers for the bytes of one literal, which accept at most [`MAXIMUM_SERIALIZED_LITERAL_BYTES`]
-/// bytes. Human-readable formats carry the bytes as one lowercase hexadecimal string, which is several times smaller
-/// than a sequence of numbers, and every other format carries them as a native byte string.
+/// Serialization helpers for the bytes of one literal. Human-readable formats carry the bytes as one lowercase
+/// hexadecimal string, which is several times smaller than a sequence of numbers, and every other format carries
+/// them as a native byte string. Parsing does not bound the bytes, because it cannot see the literal budget of the
+/// [`SerializationDecoder`](super::SerializationDecoder), which is charged when the literal is decoded. Refer to
+/// [`SerializationDecoder::reserve_literal_bytes`](super::SerializationDecoder::reserve_literal_bytes) for more
+/// information.
 pub(crate) mod literal_bytes {
     use serde::{Deserializer, Serializer};
-
-    use super::MAXIMUM_SERIALIZED_LITERAL_BYTES;
 
     /// Lowercase hexadecimal digits in value order.
     const HEXADECIMAL_DIGITS: &[u8; 16] = b"0123456789abcdef";
@@ -169,8 +176,7 @@ pub(crate) mod literal_bytes {
         serializer.serialize_str(&digits)
     }
 
-    /// Deserializes at most [`MAXIMUM_SERIALIZED_LITERAL_BYTES`] bytes from a hexadecimal string in human-readable
-    /// formats and from a byte string otherwise.
+    /// Deserializes bytes from a hexadecimal string in human-readable formats and from a byte string otherwise.
     pub(crate) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
         if deserializer.is_human_readable() {
             deserializer.deserialize_str(Visitor)
@@ -179,29 +185,18 @@ pub(crate) mod literal_bytes {
         }
     }
 
-    /// Visitor that enforces [`MAXIMUM_SERIALIZED_LITERAL_BYTES`] before copying or decoding any literal bytes.
+    /// Visitor that reads the bytes of one literal.
     struct Visitor;
-
-    impl Visitor {
-        /// Returns the error for a literal of `byte_count` bytes when that exceeds the limit.
-        fn validate_byte_count<E: serde::de::Error>(byte_count: usize) -> Result<(), E> {
-            if byte_count > MAXIMUM_SERIALIZED_LITERAL_BYTES {
-                return Err(E::custom(format!("serialized literal exceeds {MAXIMUM_SERIALIZED_LITERAL_BYTES} bytes")));
-            }
-            Ok(())
-        }
-    }
 
     impl<'de> serde::de::Visitor<'de> for Visitor {
         type Value = Vec<u8>;
 
         fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(formatter, "a literal with at most {MAXIMUM_SERIALIZED_LITERAL_BYTES} bytes")
+            formatter.write_str("the bytes of a literal")
         }
 
         fn visit_str<E: serde::de::Error>(self, digits: &str) -> Result<Self::Value, E> {
             let digits = digits.as_bytes();
-            Self::validate_byte_count(digits.len() / 2)?;
             if !digits.len().is_multiple_of(2) {
                 return Err(E::custom("serialized literal has an odd number of hexadecimal digits"));
             }
@@ -216,24 +211,18 @@ pub(crate) mod literal_bytes {
         }
 
         fn visit_bytes<E: serde::de::Error>(self, bytes: &[u8]) -> Result<Self::Value, E> {
-            Self::validate_byte_count(bytes.len())?;
             Ok(bytes.to_vec())
         }
 
         fn visit_byte_buf<E: serde::de::Error>(self, bytes: Vec<u8>) -> Result<Self::Value, E> {
-            Self::validate_byte_count(bytes.len())?;
             Ok(bytes)
         }
 
         fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut sequence: A) -> Result<Self::Value, A::Error> {
             // Formats without a native byte string present the bytes as a sequence. Start from an empty vector so
             // that an untrusted size hint cannot force a large allocation before any element is read.
-            if let Some(byte_count) = sequence.size_hint() {
-                Self::validate_byte_count(byte_count)?;
-            }
             let mut bytes = Vec::new();
             while let Some(byte) = sequence.next_element()? {
-                Self::validate_byte_count(bytes.len() + 1)?;
                 bytes.push(byte);
             }
             Ok(bytes)
@@ -338,18 +327,33 @@ pub struct SerializationEncoder {
     /// Serialized variable descriptors in table order.
     variables: Vec<SerializedDimensionVariable>,
 
+    /// Record budget of a portable document.
+    maximum_records: usize,
+
     /// Cumulative number of records validated in a portable document.
     total_records: usize,
+
+    /// Literal storage budget of a portable document, in bytes.
+    maximum_literal_bytes: usize,
 
     /// Cumulative physical literal bytes reserved in a portable document.
     literal_bytes: usize,
 }
 
 impl SerializationEncoder {
-    /// Creates a new [`SerializationEncoder`] for a portable transport document, with an empty identity table.
+    /// Creates a new [`SerializationEncoder`] for a portable transport document, with an empty identity table, a
+    /// record budget of [`MAXIMUM_SERIALIZED_RECORDS`], and a literal budget of [`MAXIMUM_SERIALIZED_LITERAL_BYTES`].
     #[inline]
     pub fn new() -> Self {
-        Self { portable: true, identities: HashMap::new(), variables: Vec::new(), total_records: 0, literal_bytes: 0 }
+        Self {
+            portable: true,
+            identities: HashMap::new(),
+            variables: Vec::new(),
+            maximum_records: MAXIMUM_SERIALIZED_RECORDS,
+            total_records: 0,
+            maximum_literal_bytes: MAXIMUM_SERIALIZED_LITERAL_BYTES,
+            literal_bytes: 0,
+        }
     }
 
     /// Creates a new [`SerializationEncoder`] for a semantic key, with an empty identity table. It enforces no resource
@@ -357,6 +361,25 @@ impl SerializationEncoder {
     #[inline]
     pub(crate) fn for_semantic_key() -> Self {
         Self { portable: false, ..Self::new() }
+    }
+
+    /// Returns this [`SerializationEncoder`] with the record budget of its document replaced by `maximum_records`
+    /// (e.g., [`usize::MAX`] for a document that only trusted readers decode). A single collection stays bounded by
+    /// [`MAXIMUM_SERIALIZED_RECORDS`] whatever the budget is, and a reader needs a decoder with at least the same
+    /// budget (refer to [`SerializationDecoder::with_maximum_records`]).
+    #[inline]
+    pub fn with_maximum_records(mut self, maximum_records: usize) -> Self {
+        self.maximum_records = maximum_records;
+        self
+    }
+
+    /// Returns this [`SerializationEncoder`] with the literal budget of its document replaced by
+    /// `maximum_literal_bytes` (e.g., [`usize::MAX`] for a document that only trusted readers decode). A reader needs a
+    /// decoder with at least the same budget (refer to [`SerializationDecoder::with_maximum_literal_bytes`]).
+    #[inline]
+    pub fn with_maximum_literal_bytes(mut self, maximum_literal_bytes: usize) -> Self {
+        self.maximum_literal_bytes = maximum_literal_bytes;
+        self
     }
 
     /// Returns whether this encoder produces a portable transport document. Refer to the documentation of
@@ -372,18 +395,37 @@ impl SerializationEncoder {
         &self.variables
     }
 
-    /// Validates and accumulates `count` records against [`MAXIMUM_SERIALIZED_RECORDS`].
+    /// Returns the record budget of the document of this encoder, which [`Self::validate_records`] enforces.
+    #[inline]
+    pub const fn maximum_records(&self) -> usize {
+        self.maximum_records
+    }
+
+    /// Returns the literal budget of the document of this encoder in bytes, which [`Self::reserve_literal_bytes`]
+    /// enforces.
+    #[inline]
+    pub const fn maximum_literal_bytes(&self) -> usize {
+        self.maximum_literal_bytes
+    }
+
+    /// Validates and accumulates the `count` records of one collection against [`Self::maximum_records`]. The
+    /// collection itself must also fit [`MAXIMUM_SERIALIZED_RECORDS`], which parsing enforces for every collection
+    /// whatever the budget of the reader is.
     pub fn validate_records(&mut self, count: usize) -> Result<(), SerializationError> {
         if !self.portable {
             return Ok(());
         }
+        let maximum_records = self.maximum_records;
         self.total_records = self
             .total_records
             .checked_add(count)
-            .filter(|&total| total <= MAXIMUM_SERIALIZED_RECORDS)
-            .ok_or_else(|| {
-                SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))
-            })?;
+            .filter(|&total| total <= maximum_records)
+            .ok_or_else(|| SerializationError::unsupported(format!("record count exceeding {maximum_records}")))?;
+        if count > MAXIMUM_SERIALIZED_RECORDS {
+            return Err(SerializationError::unsupported(format!(
+                "collection of more than {MAXIMUM_SERIALIZED_RECORDS} records",
+            )));
+        }
         Ok(())
     }
 
@@ -420,19 +462,18 @@ impl SerializationEncoder {
         self.validate_records(sharding.record_count())
     }
 
-    /// Reserves `bytes` of physical literal storage against [`MAXIMUM_SERIALIZED_LITERAL_BYTES`].
+    /// Reserves `bytes` of physical literal storage against [`Self::maximum_literal_bytes`].
     pub fn reserve_literal_bytes(&mut self, bytes: usize) -> Result<(), SerializationError> {
         if !self.portable {
             return Ok(());
         }
+        let maximum_literal_bytes = self.maximum_literal_bytes;
         self.literal_bytes = self
             .literal_bytes
             .checked_add(bytes)
-            .filter(|&total| total <= MAXIMUM_SERIALIZED_LITERAL_BYTES)
+            .filter(|&total| total <= maximum_literal_bytes)
             .ok_or_else(|| {
-                SerializationError::unsupported(format!(
-                    "literal storage exceeding {MAXIMUM_SERIALIZED_LITERAL_BYTES} bytes",
-                ))
+                SerializationError::unsupported(format!("literal storage exceeding {maximum_literal_bytes} bytes"))
             })?;
         Ok(())
     }
@@ -519,18 +560,31 @@ pub struct SerializationDecoder {
     /// Reconstructed nominal [`DimensionVariable`]s in table order.
     variables: Vec<DimensionVariable>,
 
+    /// Record budget of the document.
+    maximum_records: usize,
+
     /// Cumulative records validated while decoding the document.
     total_records: Cell<usize>,
+
+    /// Literal storage budget of the document, in bytes.
+    maximum_literal_bytes: usize,
 
     /// Cumulative physical storage bytes reserved for decoded literals.
     literal_bytes: Cell<usize>,
 }
 
 impl SerializationDecoder {
-    /// Creates a new [`SerializationDecoder`] over existing `variables`, with empty budgets.
+    /// Creates a new [`SerializationDecoder`] over existing `variables`, with nothing charged yet against its record
+    /// budget of [`MAXIMUM_SERIALIZED_RECORDS`] and its literal budget of [`MAXIMUM_SERIALIZED_LITERAL_BYTES`].
     #[inline]
     pub fn new(variables: Vec<DimensionVariable>) -> Self {
-        Self { variables, total_records: Cell::new(0), literal_bytes: Cell::new(0) }
+        Self {
+            variables,
+            maximum_records: MAXIMUM_SERIALIZED_RECORDS,
+            total_records: Cell::new(0),
+            maximum_literal_bytes: MAXIMUM_SERIALIZED_LITERAL_BYTES,
+            literal_bytes: Cell::new(0),
+        }
     }
 
     /// Reconstructs one fresh [`DimensionVariable`] per entry in `variables` after validating the table size and
@@ -565,6 +619,25 @@ impl SerializationDecoder {
         Ok(decoder)
     }
 
+    /// Returns this [`SerializationDecoder`] with the record budget of its document replaced by `maximum_records`.
+    /// Only a reader that trusts the origin of its documents should raise the budget, because it bounds the work
+    /// that decoding one document can cost. A single collection stays bounded by [`MAXIMUM_SERIALIZED_RECORDS`]
+    /// whatever the budget is, because that bound is enforced while the document is parsed.
+    #[inline]
+    pub fn with_maximum_records(mut self, maximum_records: usize) -> Self {
+        self.maximum_records = maximum_records;
+        self
+    }
+
+    /// Returns this [`SerializationDecoder`] with the literal budget of its document replaced by
+    /// `maximum_literal_bytes`. Only a reader that trusts the origin of its documents should raise the budget, because
+    /// it bounds the storage that decoding one document can allocate.
+    #[inline]
+    pub fn with_maximum_literal_bytes(mut self, maximum_literal_bytes: usize) -> Self {
+        self.maximum_literal_bytes = maximum_literal_bytes;
+        self
+    }
+
     /// Returns the reconstructed [`DimensionVariable`] at `index` in the identity table.
     #[inline]
     pub fn variable(&self, index: usize) -> Result<DimensionVariable, SerializationError> {
@@ -580,27 +653,40 @@ impl SerializationDecoder {
         &self.variables
     }
 
-    /// Validates and accumulates `count` decoded records against [`MAXIMUM_SERIALIZED_RECORDS`].
+    /// Returns the record budget of the document of this decoder, which [`Self::validate_records`] enforces.
+    #[inline]
+    pub const fn maximum_records(&self) -> usize {
+        self.maximum_records
+    }
+
+    /// Returns the literal budget of the document of this decoder in bytes, which [`Self::reserve_literal_bytes`]
+    /// enforces.
+    #[inline]
+    pub const fn maximum_literal_bytes(&self) -> usize {
+        self.maximum_literal_bytes
+    }
+
+    /// Validates and accumulates `count` decoded records against [`Self::maximum_records`].
     pub fn validate_records(&self, count: usize) -> Result<(), SerializationError> {
         let total = self
             .total_records
             .get()
             .checked_add(count)
-            .filter(|&total| total <= MAXIMUM_SERIALIZED_RECORDS)
-            .ok_or_else(|| SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}")))?;
+            .filter(|&total| total <= self.maximum_records)
+            .ok_or_else(|| SerializationError::invalid(format!("record count exceeds {}", self.maximum_records)))?;
         self.total_records.set(total);
         Ok(())
     }
 
-    /// Reserves `bytes` of physical literal storage against [`MAXIMUM_SERIALIZED_LITERAL_BYTES`].
+    /// Reserves `bytes` of physical literal storage against [`Self::maximum_literal_bytes`].
     pub fn reserve_literal_bytes(&self, bytes: usize) -> Result<(), SerializationError> {
         let allocated = self
             .literal_bytes
             .get()
             .checked_add(bytes)
-            .filter(|&allocated| allocated <= MAXIMUM_SERIALIZED_LITERAL_BYTES)
+            .filter(|&allocated| allocated <= self.maximum_literal_bytes)
             .ok_or_else(|| {
-                SerializationError::invalid(format!("literal storage exceeds {MAXIMUM_SERIALIZED_LITERAL_BYTES} bytes"))
+                SerializationError::invalid(format!("literal storage exceeds {} bytes", self.maximum_literal_bytes))
             })?;
         self.literal_bytes.set(allocated);
         Ok(())
