@@ -9,7 +9,7 @@ use ryft_macros::capability;
 use crate::arrays::{
     Array, ArrayAddressing, ArrayBatch, ArrayBatchingPolicy, ArrayExtentBatchingPolicy, ArrayIrBatch,
     ArrayIrBatchingPolicy, ArrayIrContext, ArrayIrType, ArrayIrValue, ArrayMemberType, ArrayType, Dimension,
-    DimensionType, DimensionValue, LinearResiduals, Shape, Sharding, ShardingDimension,
+    DimensionType, DimensionValue, LinearResiduals, SerializedDimension, Shape, Sharding, ShardingDimension,
 };
 use crate::axes::{Axes, Axis};
 use crate::batching::{
@@ -33,7 +33,8 @@ use crate::partial::{
 };
 use crate::programs::{
     EffectClass, EffectClasses, Effects, MaybeZero, Operation, OperationFormatter, OperationProjection, ProgramError,
-    RegionInterface, Type, TypeError, TypeIdentityRenaming, Typed, Value, ValueDomainDispatch, ValueProjection,
+    RegionInterface, SerializationDecoder, SerializationEncoder, SerializationError, Type, TypeError,
+    TypeIdentityRenaming, Typed, Value, ValueDomainDispatch, ValueProjection, deserialize_bounded_records,
 };
 use crate::tracing::{Tracer, TracingContext};
 
@@ -96,6 +97,33 @@ impl ReshapeOperation {
     #[inline]
     pub fn output_sharding(&self) -> Option<&Sharding> {
         self.output_sharding.as_ref()
+    }
+
+    /// Encodes this [`ReshapeOperation`] into its [`SerializedReshapeOperation`] wire representation using `encoder`.
+    pub(crate) fn encode(
+        &self,
+        encoder: &mut SerializationEncoder,
+    ) -> Result<SerializedReshapeOperation, SerializationError> {
+        if let Some(sharding) = &self.output_sharding {
+            encoder.validate_sharding(sharding)?;
+        }
+        Ok(SerializedReshapeOperation {
+            input_shape: self.input_shape.encode(encoder)?,
+            output_shape: self.output_shape.encode(encoder)?,
+            output_sharding: self.output_sharding.clone().map(Box::new),
+        })
+    }
+
+    /// Reconstructs and validates a [`ReshapeOperation`] from its `wire` representation using `decoder`.
+    pub(crate) fn decode(
+        wire: SerializedReshapeOperation,
+        decoder: &SerializationDecoder,
+    ) -> Result<Self, SerializationError> {
+        if let Some(sharding) = &wire.output_sharding {
+            decoder.validate_records(sharding.record_count())?;
+        }
+        Ok(Self::new(Shape::decode(wire.input_shape, decoder)?, Shape::decode(wire.output_shape, decoder)?)
+            .with_output_sharding(wire.output_sharding.map(|sharding| *sharding)))
     }
 
     /// Returns the output [`Shape`] of this [`ReshapeOperation`] for an input of shape `input_shape`, which must
@@ -311,6 +339,25 @@ impl_differentiable_operation! {
             }
         }
     },
+}
+
+/// Wire representation of a [`ReshapeOperation`]. [`ReshapeOperation`] uses [`SerializedReshapeOperation`]
+/// rather than deriving [`Serialize`] and [`Deserialize`] directly because its [`Shape`] fields carry symbolic
+/// [`DimensionVariable`](crate::DimensionVariable)s that must resolve through the shared [`SerializationEncoder`]
+/// and [`SerializationDecoder`] identity table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SerializedReshapeOperation {
+    /// Serialized input [`Shape`].
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    input_shape: Vec<SerializedDimension>,
+
+    /// Serialized output [`Shape`].
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    output_shape: Vec<SerializedDimension>,
+
+    /// Optional requested output [`Sharding`].
+    output_sharding: Option<Box<Sharding>>,
 }
 
 /// Reshapes an array without changing its element count, reading and writing elements in logical row-major order.
@@ -663,11 +710,9 @@ where
 pub struct DynamicReshapeOperation {
     /// Refer to the documentation of [`requires_runtime_assertion`](Self::requires_runtime_assertion)
     /// for more information.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     requires_runtime_assertion: bool,
 
     /// Refer to the documentation of [`output_sharding`](Self::output_sharding) for more information.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     output_sharding: Option<Sharding>,
 }
 
@@ -1809,8 +1854,9 @@ mod tests {
     use crate::parameters::{Parameter, Placeholder};
     use crate::partial::PartialValue;
     use crate::programs::{
-        AttachedRegions, EmptyRegionDriver, OperationProvider, Program, ProgramBuilder, ProgramError, Provenance,
-        ProvenanceScope, Typed, TypedProgram, ValueDomainDispatch,
+        AttachedRegions, EmptyRegionDriver, MAXIMUM_SERIALIZED_RECORDS, OperationProvider, Program, ProgramBuilder,
+        ProgramError, Provenance, ProvenanceScope, SerializableOperation, SerializedDimensionVariable, Typed,
+        TypedProgram, ValueDomainDispatch,
     };
     use crate::tracing::Trace;
 
@@ -1973,6 +2019,82 @@ mod tests {
                 reshape [shape=[2, 3], output_sharding={mesh<['x'=2:explicit]>, [{'x'}, {}]}]
             "}
             .trim_end(),
+        );
+    }
+
+    #[test]
+    fn test_reshape_operation_encode() {
+        // Dynamic dimensions shared by both shapes encode as one identity table index.
+        let rows = DimensionVariable::new("rows", DimensionBounds::positive(Some(8)).unwrap());
+        let operation = ReshapeOperation::new(
+            Shape::new(vec![Dimension::Dynamic(rows.clone()), Dimension::Static(6)]),
+            Shape::new(vec![Dimension::Dynamic(rows), Dimension::Static(2), Dimension::Static(3)]),
+        );
+        let mut encoder = SerializationEncoder::new();
+        let wire = operation.encode(&mut encoder).unwrap();
+        assert_eq!(
+            serde_json::to_value(&wire).unwrap(),
+            serde_json::json!({
+                "input_shape": [{ "Dynamic": 0 }, { "Static": 6 }],
+                "output_shape": [{ "Dynamic": 0 }, { "Static": 2 }, { "Static": 3 }],
+                "output_sharding": null,
+            }),
+        );
+        assert_eq!(encoder.into_variables(), vec![SerializedDimensionVariable::new("rows", 1, Some(8))]);
+
+        // Requested output sharding is preserved on encode.
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let sharding =
+            Sharding::new(mesh, vec![ShardingDimension::sharded(["x"]), ShardingDimension::replicated()]).unwrap();
+        let sharded = ReshapeOperation::new(Shape::new(vec![6.into()]), Shape::new(vec![2.into(), 3.into()]))
+            .with_output_sharding(sharding.clone());
+        let sharded_wire = sharded.encode(&mut SerializationEncoder::new()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&sharded_wire).unwrap(),
+            serde_json::json!({
+                "input_shape": [{ "Static": 6 }],
+                "output_shape": [{ "Static": 2 }, { "Static": 3 }],
+                "output_sharding": serde_json::to_value(&sharding).unwrap(),
+            }),
+        );
+    }
+
+    #[test]
+    fn test_reshape_operation_decode() {
+        // Dynamic dimensions resolve through the decoder's identity table.
+        let rows = DimensionVariable::new("rows", DimensionBounds::positive(Some(8)).unwrap());
+        let wire = serde_json::from_value::<SerializedReshapeOperation>(serde_json::json!({
+            "input_shape": [{ "Dynamic": 0 }, { "Static": 6 }],
+            "output_shape": [{ "Dynamic": 0 }, { "Static": 2 }, { "Static": 3 }],
+            "output_sharding": null,
+        }))
+        .unwrap();
+        assert_eq!(
+            ReshapeOperation::decode(wire, &SerializationDecoder::new(vec![rows.clone()])),
+            Ok(ReshapeOperation::new(
+                Shape::new(vec![Dimension::Dynamic(rows.clone()), Dimension::Static(6)]),
+                Shape::new(vec![Dimension::Dynamic(rows), Dimension::Static(2), Dimension::Static(3)]),
+            )),
+        );
+
+        // Requested output sharding is preserved and validated on decode, and unknown fields are rejected by serde.
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let sharding =
+            Sharding::new(mesh, vec![ShardingDimension::sharded(["x"]), ShardingDimension::replicated()]).unwrap();
+        let sharded_wire = serde_json::from_value::<SerializedReshapeOperation>(serde_json::json!({
+            "input_shape": [{ "Static": 6 }],
+            "output_shape": [{ "Static": 2 }, { "Static": 3 }],
+            "output_sharding": serde_json::to_value(&sharding).unwrap(),
+        }))
+        .unwrap();
+        assert_eq!(
+            ReshapeOperation::decode(sharded_wire, &SerializationDecoder::new(Vec::new())),
+            Ok(ReshapeOperation::new(Shape::new(vec![6.into()]), Shape::new(vec![2.into(), 3.into()]))
+                .with_output_sharding(sharding)),
+        );
+        assert!(
+            serde_json::from_str::<SerializedReshapeOperation>(r#"{"input_shape":[],"output_shape":[],"extra":true}"#,)
+                .is_err()
         );
     }
 
@@ -4000,6 +4122,110 @@ mod tests {
         let operation = operation.with_input_types(&exact).unwrap();
         assert!(!operation.requires_runtime_assertion());
         assert_eq!(operation.effects().classes(), EffectClasses::NONE);
+    }
+
+    #[test]
+    fn test_dynamic_reshape_operation_serialization() {
+        let rows = DimensionVariable::new("rows", DimensionBounds::positive(Some(8)).unwrap());
+        let other = DimensionVariable::new("other", DimensionBounds::positive(Some(8)).unwrap());
+        let dynamic_array = ArrayIrType::Array(ArrayType::new(
+            DataType::F32,
+            Shape::new(vec![Dimension::Dynamic(rows.clone()), Dimension::Static(4)]),
+        ));
+        let proven_inputs = [
+            dynamic_array.clone(),
+            ArrayIrType::Dimension(DimensionType::from(rows.clone())),
+            ArrayIrType::Dimension(DimensionType::from(Dimension::Static(2))),
+            ArrayIrType::Dimension(DimensionType::from(Dimension::Static(2))),
+        ];
+        let unproven_inputs = [
+            dynamic_array,
+            ArrayIrType::Dimension(DimensionType::from(other)),
+            ArrayIrType::Dimension(DimensionType::from(Dimension::Static(2))),
+            ArrayIrType::Dimension(DimensionType::from(Dimension::Static(2))),
+        ];
+
+        // Proven and conservative `requires_runtime_assertion` states roundtrip with and without `output_sharding`.
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let sharding = Sharding::new(
+            mesh,
+            vec![ShardingDimension::replicated(), ShardingDimension::sharded(["x"]), ShardingDimension::replicated()],
+        )
+        .unwrap();
+        let conservative = DynamicReshapeOperation::new().with_output_sharding(sharding.clone());
+        let proven = DynamicReshapeOperation::new()
+            .with_output_sharding(sharding.clone())
+            .with_input_types(&proven_inputs)
+            .unwrap();
+        assert!(!proven.requires_runtime_assertion());
+        let proven_output = ArrayIrType::Array(
+            ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(rows), 2.into(), 2.into()]))
+                .with_sharding(sharding.clone())
+                .unwrap(),
+        );
+
+        for (operation, expected_json) in [
+            (
+                proven.clone(),
+                serde_json::json!({
+                    "requires_runtime_assertion": false,
+                    "output_sharding": serde_json::to_value(&sharding).unwrap(),
+                }),
+            ),
+            (
+                conservative,
+                serde_json::json!({
+                    "requires_runtime_assertion": true,
+                    "output_sharding": serde_json::to_value(&sharding).unwrap(),
+                }),
+            ),
+        ] {
+            let encoded = serde_json::to_value(&operation).unwrap();
+            assert_eq!(encoded, expected_json);
+            let decoded = serde_json::from_value::<DynamicReshapeOperation>(encoded).unwrap();
+            assert_eq!(decoded, operation);
+            assert_eq!(decoded.infer_output_types(&proven_inputs, &[]), Ok(vec![proven_output.clone()]));
+        }
+
+        // A forged record without a runtime assertion decodes, and type inference rejects it for inputs that do not
+        // prove equal element counts.
+        let forged = serde_json::from_str::<DynamicReshapeOperation>(
+            r#"{"requires_runtime_assertion":false,"output_sharding":null}"#,
+        )
+        .unwrap();
+        assert!(!forged.requires_runtime_assertion());
+        assert_eq!(
+            forged.infer_output_types(&unproven_inputs, &[]),
+            Err(TypeError::invalid(
+                "`reshape` was constructed without a runtime element-count check but these input types require one",
+            )),
+        );
+        assert!(serde_json::from_str::<DynamicReshapeOperation>("{}").is_err());
+        assert!(
+            serde_json::from_str::<DynamicReshapeOperation>(
+                r#"{"requires_runtime_assertion":false,"output_sharding":null,"extra":true}"#,
+            )
+            .is_err()
+        );
+
+        // The budget includes one mesh axis, three dimensions, and one sharded axis reference.
+        let sharding_records = 5;
+        let already_used = MAXIMUM_SERIALIZED_RECORDS - sharding_records;
+        let mut encoder = SerializationEncoder::new();
+        encoder.validate_records(already_used).unwrap();
+        let operation = ArrayIrOperation::<Array>::Reshape(proven.clone());
+        let wire = operation.encode_operation(&proven_inputs, &mut encoder).unwrap();
+        assert_eq!(
+            encoder.validate_records(1),
+            Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+        let decoder = SerializationDecoder::new(Vec::new());
+        decoder.validate_records(already_used).unwrap();
+        assert_eq!(ArrayIrOperation::decode_operation(wire, &proven_inputs, &decoder), Ok(operation));
+        assert_eq!(
+            decoder.validate_records(1),
+            Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
     }
 
     #[test]

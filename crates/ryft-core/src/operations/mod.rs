@@ -53,7 +53,7 @@ pub use arithmetic::{
 };
 pub use assertions::{
     ASSERT_OPERATION_NAME, ArrayAssertionBatchingPolicy, Assert, AssertOperation, AssertionError, AssertionFailure,
-    AssertionValue, GUARD_OPERATION_NAME, GuardOperation,
+    AssertionValue, GUARD_OPERATION_NAME, GuardOperation, GuardOperationKey,
 };
 pub use attention::{
     AttentionConfiguration, AttentionImplementation, AttentionInputs, AttentionKey, AttentionOperations,
@@ -62,7 +62,10 @@ pub use attention::{
     DOT_PRODUCT_ATTENTION_DIFFERENTIABLE_COMPOSITE_NAME, DifferentiableDotProductAttention, DotProductAttention,
     differentiable_dot_product_attention, dot_product_attention,
 };
-pub use call::{CALL_OPERATION_NAME, CallOperation, CallTypeBindings, RegionPlacementRequests, RequestedPlacement};
+pub use call::{
+    CALL_OPERATION_NAME, CallOperation, CallOperationKey, CallTypeBindings, CallTypeBindingsKey,
+    RegionPlacementRequests, RequestedPlacement,
+};
 pub use collectives::{
     AXIS_INDEX_OPERATION_NAME, AxisIndex, AxisIndexOperation, CollectiveAxes, CollectiveMode, CollectiveOperation,
     CollectiveOperations, CollectiveOptions, HiddenAxes, ManualVariationAlignment, PARALLEL_ALL_GATHER_OPERATION_NAME,
@@ -84,18 +87,19 @@ pub use complex::{
 pub use composites::{
     AccumulatingVjp, BatchedComposite, BroadcastInvariantBatching, BroadcastSensitiveBatching,
     COMPOSITE_OPERATION_NAME, COMPOSITE_TRANSPOSE_OPERATION_NAME, Composite, CompositeAttribute, CompositeBatching,
-    CompositeBody, CompositeCallContext, CompositeConversion, CompositeJvp, CompositeJvpRule, CompositeKey,
-    CompositeOperation, CompositeTransposeOperation, CompositeVjp, CustomRuleDefinition, CustomRuleReference,
-    CustomRuleRegistration, CustomRuleSource, CustomRuleTracer, CustomVjpOperation, DefaultBatching, DefaultJvp,
-    DefaultVjp, ExplicitJvp, ExplicitVjp, JvpComposite, JvpFromPrimal, LiftedCustomRules, NamedComposite,
-    NamedCompositeOperation, SequentialBatching, SymbolicZeroJvp, SymbolicZeroVjp, UnavailableCustomRules,
-    VjpComposite, WeakCustomRuleReference, composite,
+    CompositeBatchingKey, CompositeBatchingLevelKey, CompositeBody, CompositeCallContext, CompositeConversion,
+    CompositeJvp, CompositeJvpRule, CompositeKey, CompositeOperation, CompositeOperationKey,
+    CompositeTransposeOperation, CompositeVjp, CustomRuleDefinition, CustomRuleReference, CustomRuleRegistration,
+    CustomRuleSource, CustomRuleTracer, CustomVjpOperation, DefaultBatching, DefaultJvp, DefaultVjp, ExplicitJvp,
+    ExplicitVjp, JvpComposite, JvpFromPrimal, LiftedCustomRules, NamedComposite, NamedCompositeOperation,
+    SequentialBatching, SymbolicZeroJvp, SymbolicZeroVjp, UnavailableCustomRules, VjpComposite,
+    WeakCustomRuleReference, composite,
 };
 pub use constants::{
     CONSTANT_OPERATION_NAME, Constant, ConstantOperation, ConstantOperations, DimensionConstant, DynamicFill,
     DynamicIota, DynamicOne, DynamicZero, FILL_LIKE_OPERATION_NAME, Fill, FillLike, FillLikeOperation,
     IOTA_LIKE_OPERATION_NAME, IOTA_OPERATION_NAME, Iota, IotaLike, IotaLikeOperation, IotaOperation,
-    ONE_LIKE_OPERATION_NAME, ONE_OPERATION_NAME, One, OneLike, OneLikeOperation, OneOperation,
+    ONE_LIKE_OPERATION_NAME, ONE_OPERATION_NAME, One, OneLike, OneLikeOperation, OneOperation, SerializedIotaOperation,
     ZERO_LIKE_OPERATION_NAME, ZERO_OPERATION_NAME, Zero, ZeroLike, ZeroLikeOperation, ZeroOperation,
 };
 pub use control_flow::scan::scan;
@@ -109,7 +113,7 @@ pub use control_flow::{
 pub use cumulative::{CUMULATIVE_OPERATION_NAME, Cumulative, CumulativeKind, CumulativeOperation, associative_scan};
 pub use custom_call::{
     CUSTOM_CALL_OPERATION_NAME, CustomCall, CustomCallArrayAttribute, CustomCallAttribute, CustomCallBatching,
-    CustomCallInputOutputAlias, CustomCallOperation, CustomCallUnrolling,
+    CustomCallInputOutputAlias, CustomCallOperation, CustomCallOperationKey, CustomCallUnrolling,
 };
 pub use debugging::{PRINT_OPERATION_NAME, Print, PrintOperation};
 pub use differentiation::{
@@ -122,10 +126,13 @@ pub use dimensions::{
     DIMENSION_FROM_SCALAR_OPERATION_NAME, DIMENSION_MAX_OPERATION_NAME, DIMENSION_MIN_OPERATION_NAME,
     DIMENSION_MUL_OPERATION_NAME, DIMENSION_POW_OPERATION_NAME, DIMENSION_REM_OPERATION_NAME,
     DIMENSION_SIZE_OPERATION_NAME, DIMENSION_SUB_OPERATION_NAME, DIMENSION_TO_SCALAR_OPERATION_NAME,
-    DimensionAddOperation, DimensionDivOperation, DimensionFromScalar, DimensionFromScalarOperation, DimensionMax,
-    DimensionMaxOperation, DimensionMin, DimensionMinOperation, DimensionMulOperation, DimensionPow,
-    DimensionPowOperation, DimensionRemOperation, DimensionSize, DimensionSizeOperation, DimensionSubOperation,
-    DimensionToScalar, DimensionToScalarOperation,
+    DimensionAddOperation, DimensionArithmeticKey, DimensionDivOperation, DimensionFromScalar,
+    DimensionFromScalarOperation, DimensionMax, DimensionMaxOperation, DimensionMin, DimensionMinOperation,
+    DimensionMulOperation, DimensionPow, DimensionPowOperation, DimensionRemOperation, DimensionSize,
+    DimensionSizeOperation, DimensionSubOperation, DimensionToScalar, DimensionToScalarOperation,
+};
+pub(crate) use dimensions::{
+    decode_dimension_arithmetic, encode_dimension_arithmetic, encode_dimension_arithmetic_key,
 };
 pub use dot::{
     DOT_OPERATION_NAME, Dot, DotAlgorithm, DotAlgorithmPreset, DotDimensionNumbers, DotInputPrecision, DotOperation,
@@ -162,10 +169,11 @@ pub use manipulation::{
     ManipulationOperations, PAD_OPERATION_NAME, Pad, PadOperation, Permutation, REDUCE_PRECISION_OPERATION_NAME,
     RESHAPE_OPERATION_NAME, REVERSE_OPERATION_NAME, ReducePrecision, ReducePrecisionOperation, Reshape,
     ReshapeOperation, Reverse, ReverseOperation, SCATTER_OPERATION_NAME, SLICE_OPERATION_NAME, Scatter,
-    ScatterDimensionNumbers, ScatterMode, ScatterOperation, ScatterOptions, ScatterReductionKind, Slice,
-    SliceOperation, TRANSFER_TO_MEMORY_OPERATION_NAME, TRANSPOSE_OPERATION_NAME, TransferToMemory,
-    TransferToMemoryOperation, Transpose, TransposeOperation, UPDATE_SLICE_OPERATION_NAME, UpdateSlice,
-    UpdateSliceOperation,
+    ScatterDimensionNumbers, ScatterMode, ScatterOperation, ScatterOptions, ScatterReductionKind,
+    SerializedBroadcastOperation, SerializedCastOperation, SerializedGatherMode, SerializedGatherOperation,
+    SerializedReshapeOperation, SerializedSliceOperation, Slice, SliceOperation, TRANSFER_TO_MEMORY_OPERATION_NAME,
+    TRANSPOSE_OPERATION_NAME, TransferToMemory, TransferToMemoryOperation, Transpose, TransposeOperation,
+    UPDATE_SLICE_OPERATION_NAME, UpdateSlice, UpdateSliceOperation,
 };
 pub use quantization::{
     BlockDequantize, BlockQuantize, BlockQuantizedValue, BlockScaleFormat, BlockScaleRule, BlockScaledDot,
@@ -865,6 +873,36 @@ mod tests {
     }
 
     #[test]
+    fn test_accuracy_serialization() {
+        let negative_zero = Tolerance::new(-0.0, 1e-3, 2).unwrap();
+        let positive_zero = Tolerance::new(0.0, 1e-3, 2).unwrap();
+        for (accuracy, expected) in [
+            (Accuracy::Default, serde_json::json!("Default")),
+            (Accuracy::Highest, serde_json::json!("Highest")),
+            (
+                Accuracy::Tolerance(negative_zero),
+                serde_json::json!({
+                    "Tolerance": {
+                        "absolute": (-0.0f64).to_bits(),
+                        "relative": 1e-3f64.to_bits(),
+                        "units_of_least_precision": 2,
+                    },
+                }),
+            ),
+        ] {
+            let encoded = serde_json::to_value(accuracy).unwrap();
+            assert_eq!(encoded, expected);
+            assert_eq!(serde_json::from_value::<Accuracy>(encoded).unwrap(), accuracy);
+        }
+        assert_ne!(
+            serde_json::from_str::<Accuracy>(&serde_json::to_string(&Accuracy::Tolerance(negative_zero)).unwrap())
+                .unwrap(),
+            Accuracy::Tolerance(positive_zero),
+        );
+        assert!(serde_json::from_str::<Accuracy>(r#""Unknown""#).is_err());
+    }
+
+    #[test]
     fn test_tolerance() {
         let tolerance = Tolerance::new(1e-6, 1e-3, 2).unwrap();
         assert_eq!(tolerance.absolute(), 1e-6);
@@ -953,6 +991,41 @@ mod tests {
                 r#"{"absolute":0,"relative":1,"units_of_least_precision":2,"extra":true}"#,
             )
             .is_err()
+        );
+
+        // Deserialization applies the validation of `Tolerance::new`, so records that it rejects fail to decode with
+        // its messages.
+        assert_eq!(
+            serde_json::from_value::<Tolerance>(serde_json::json!({
+                "absolute": 0.0f64.to_bits(),
+                "relative": 0.0f64.to_bits(),
+                "units_of_least_precision": 0,
+            }))
+            .unwrap_err()
+            .to_string(),
+            "at least one accuracy tolerance must be non-zero",
+        );
+        assert_eq!(
+            serde_json::from_value::<Tolerance>(serde_json::json!({
+                "absolute": (-1.0f64).to_bits(),
+                "relative": 0.0f64.to_bits(),
+                "units_of_least_precision": 0,
+            }))
+            .unwrap_err()
+            .to_string(),
+            "accuracy tolerances must be finite and non-negative but got absolute tolerance -1 and relative \
+             tolerance 0",
+        );
+        assert_eq!(
+            serde_json::from_value::<Tolerance>(serde_json::json!({
+                "absolute": 0.0f64.to_bits(),
+                "relative": f64::NAN.to_bits(),
+                "units_of_least_precision": 0,
+            }))
+            .unwrap_err()
+            .to_string(),
+            "accuracy tolerances must be finite and non-negative but got absolute tolerance 0 and relative \
+             tolerance NaN",
         );
     }
 }

@@ -923,15 +923,12 @@ pub struct DotOperation {
     dimensions: DotDimensionNumbers,
 
     /// Precision configuration. Refer to the documentation of [`Self::with_precision`].
-    #[serde(default)]
     precision: DotPrecision,
 
     /// Optional accumulation data type. Refer to the documentation of [`Self::with_accumulation_type`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     accumulation_type: Option<DataType>,
 
     /// Optional requested output [`Sharding`]. Refer to the documentation of [`Self::with_output_sharding`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     output_sharding: Option<Sharding>,
 }
 
@@ -3195,7 +3192,8 @@ mod tests {
     use crate::parameters::Placeholder;
     use crate::partial::PartialValue;
     use crate::programs::{
-        EmptyRegionDriver, Operation, ProgramBuilder, ProgramError, TypeError, Value, ValueProjection,
+        EmptyRegionDriver, MAXIMUM_SERIALIZED_RECORDS, Operation, ProgramBuilder, ProgramError, SerializableOperation,
+        SerializationDecoder, SerializationEncoder, SerializationError, TypeError, Value, ValueProjection,
     };
     use crate::tracing::{Tracer, TracingContext};
 
@@ -3407,11 +3405,69 @@ mod tests {
     }
 
     #[test]
+    fn test_dot_dimension_numbers_serialization() {
+        let dimensions = DotDimensionNumbers::new(vec![2, 3], vec![1, 2], vec![0], vec![0]);
+        let encoded = serde_json::to_value(&dimensions).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "lhs_contracting_dimensions": [2, 3],
+                "rhs_contracting_dimensions": [1, 2],
+                "lhs_batching_dimensions": [0],
+                "rhs_batching_dimensions": [0],
+            }),
+        );
+        assert_eq!(serde_json::from_value::<DotDimensionNumbers>(encoded).unwrap(), dimensions);
+
+        // All 4 dimension lists charge against the record budget (2 + 2 + 1 + 1 = 6 records).
+        let operation = ArrayOperation::<Array>::Dot(DotOperation::new(dimensions.clone()));
+        let mut encoder = SerializationEncoder::new();
+        encoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 6).unwrap();
+        let wire = operation.encode_operation(&[], &mut encoder).unwrap();
+        assert_eq!(
+            encoder.validate_records(1),
+            Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+        let decoder = SerializationDecoder::new(Vec::new());
+        decoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 6).unwrap();
+        assert_eq!(ArrayOperation::decode_operation(wire, &[], &decoder), Ok(operation));
+        assert_eq!(
+            decoder.validate_records(1),
+            Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+
+        assert!(
+            serde_json::from_value::<DotDimensionNumbers>(serde_json::json!({
+                "lhs_contracting_dimensions": [1],
+                "rhs_contracting_dimensions": [0],
+                "lhs_batching_dimensions": [],
+                "rhs_batching_dimensions": [],
+                "extra": true,
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
     fn test_dot_input_precision_display() {
         assert_eq!(DotInputPrecision::default(), DotInputPrecision::Default);
         assert_eq!(DotInputPrecision::Default.to_string(), "default");
         assert_eq!(DotInputPrecision::High.to_string(), "high");
         assert_eq!(DotInputPrecision::Highest.to_string(), "highest");
+    }
+
+    #[test]
+    fn test_dot_input_precision_serialization() {
+        for (precision, tag) in [
+            (DotInputPrecision::Default, "Default"),
+            (DotInputPrecision::High, "High"),
+            (DotInputPrecision::Highest, "Highest"),
+        ] {
+            let encoded = serde_json::to_value(precision).unwrap();
+            assert_eq!(encoded, serde_json::json!(tag));
+            assert_eq!(serde_json::from_value::<DotInputPrecision>(encoded).unwrap(), precision);
+        }
+        assert!(serde_json::from_str::<DotInputPrecision>(r#""Unknown""#).is_err());
     }
 
     #[test]
@@ -3461,6 +3517,41 @@ mod tests {
             algorithm.with_imprecise_accumulation(true).to_string(),
             "(lhs_precision_type=f8e4m3fn, rhs_precision_type=f8e5m2, accumulation_type=f32, lhs_component_count=1, \
              rhs_component_count=1, primitive_operation_count=1, allow_imprecise_accumulation=true)",
+        );
+    }
+
+    #[test]
+    fn test_dot_algorithm_serialization() {
+        let algorithm = DotAlgorithm::new(DataType::BF16, DataType::F16, DataType::F32)
+            .with_component_counts(2, 3)
+            .with_primitive_operation_count(5)
+            .with_imprecise_accumulation(true);
+        let encoded = serde_json::to_value(algorithm).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "lhs_precision_type": "BF16",
+                "rhs_precision_type": "F16",
+                "accumulation_type": "F32",
+                "lhs_component_count": 2,
+                "rhs_component_count": 3,
+                "primitive_operation_count": 5,
+                "allow_imprecise_accumulation": true,
+            }),
+        );
+        assert_eq!(serde_json::from_value::<DotAlgorithm>(encoded).unwrap(), algorithm);
+        assert!(
+            serde_json::from_value::<DotAlgorithm>(serde_json::json!({
+                "lhs_precision_type": "BF16",
+                "rhs_precision_type": "F16",
+                "accumulation_type": "F32",
+                "lhs_component_count": 1,
+                "rhs_component_count": 1,
+                "primitive_operation_count": 1,
+                "allow_imprecise_accumulation": false,
+                "extra": true,
+            }))
+            .is_err()
         );
     }
 
@@ -3592,6 +3683,32 @@ mod tests {
             assert_eq!(preset.to_string(), name);
         }
         assert_eq!(format!("{:?}", DotAlgorithmPreset::BF16_BF16_F32_X3), "BF16_BF16_F32_X3");
+    }
+
+    #[test]
+    fn test_dot_algorithm_preset_serialization() {
+        for (preset, tag) in [
+            (DotAlgorithmPreset::Any_F8_Any_F8_F32, "Any_F8_Any_F8_F32"),
+            (DotAlgorithmPreset::Any_F8_Any_F8_F32_Fast_Accumulation, "Any_F8_Any_F8_F32_Fast_Accumulation"),
+            (DotAlgorithmPreset::Any_F8_Any_F8_Any, "Any_F8_Any_F8_Any"),
+            (DotAlgorithmPreset::Any_F8_Any_F8_Any_Fast_Accumulation, "Any_F8_Any_F8_Any_Fast_Accumulation"),
+            (DotAlgorithmPreset::F16_F16_F16, "F16_F16_F16"),
+            (DotAlgorithmPreset::F16_F16_F32, "F16_F16_F32"),
+            (DotAlgorithmPreset::BF16_BF16_BF16, "BF16_BF16_BF16"),
+            (DotAlgorithmPreset::BF16_BF16_F32, "BF16_BF16_F32"),
+            (DotAlgorithmPreset::BF16_BF16_F32_X3, "BF16_BF16_F32_X3"),
+            (DotAlgorithmPreset::BF16_BF16_F32_X6, "BF16_BF16_F32_X6"),
+            (DotAlgorithmPreset::BF16_BF16_F32_X9, "BF16_BF16_F32_X9"),
+            (DotAlgorithmPreset::TF32_TF32_F32, "TF32_TF32_F32"),
+            (DotAlgorithmPreset::TF32_TF32_F32_X3, "TF32_TF32_F32_X3"),
+            (DotAlgorithmPreset::F32_F32_F32, "F32_F32_F32"),
+            (DotAlgorithmPreset::F64_F64_F64, "F64_F64_F64"),
+        ] {
+            let encoded = serde_json::to_value(preset).unwrap();
+            assert_eq!(encoded, serde_json::json!(tag));
+            assert_eq!(serde_json::from_value::<DotAlgorithmPreset>(encoded).unwrap(), preset);
+        }
+        assert!(serde_json::from_str::<DotAlgorithmPreset>(r#""Unknown""#).is_err());
     }
 
     #[test]
@@ -4016,6 +4133,97 @@ mod tests {
                 in (%2)
             "}
             .trim_end(),
+        );
+    }
+
+    #[test]
+    fn test_dot_operation_serialization() {
+        // Default `DotOperation` encodes null `accumulation_type` and `output_sharding`, and requires `precision` on
+        // decode.
+        let matmul = DotOperation::matmul();
+        let encoded_matmul = serde_json::to_value(&matmul).unwrap();
+        assert_eq!(
+            encoded_matmul,
+            serde_json::json!({
+                "dimensions": {
+                    "lhs_contracting_dimensions": [1],
+                    "rhs_contracting_dimensions": [0],
+                    "lhs_batching_dimensions": [],
+                    "rhs_batching_dimensions": [],
+                },
+                "precision": { "Inputs": { "lhs": "Default", "rhs": "Default" } },
+                "accumulation_type": null,
+                "output_sharding": null,
+            }),
+        );
+        assert_eq!(serde_json::from_value::<DotOperation>(encoded_matmul).unwrap(), matmul);
+        assert!(
+            serde_json::from_value::<DotOperation>(serde_json::json!({
+                "dimensions": {
+                    "lhs_contracting_dimensions": [1],
+                    "rhs_contracting_dimensions": [0],
+                    "lhs_batching_dimensions": [],
+                    "rhs_batching_dimensions": [],
+                },
+            }))
+            .is_err()
+        );
+
+        // Configured `DotOperation` roundtrips `precision`, `accumulation_type`, and `output_sharding`, and charges
+        // both dimension lists and sharding records against the serialization budget.
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("m", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let sharding =
+            Sharding::new(mesh, vec![ShardingDimension::sharded(["m"]), ShardingDimension::Replicated]).unwrap();
+        let configured = DotOperation::matmul()
+            .with_precision(DotAlgorithmPreset::BF16_BF16_F32)
+            .with_accumulation_type(DataType::F32)
+            .with_output_sharding(sharding.clone());
+        let encoded_configured = serde_json::to_value(&configured).unwrap();
+        assert_eq!(
+            encoded_configured,
+            serde_json::json!({
+                "dimensions": {
+                    "lhs_contracting_dimensions": [1],
+                    "rhs_contracting_dimensions": [0],
+                    "lhs_batching_dimensions": [],
+                    "rhs_batching_dimensions": [],
+                },
+                "precision": { "Preset": "BF16_BF16_F32" },
+                "accumulation_type": "F32",
+                "output_sharding": serde_json::to_value(&sharding).unwrap(),
+            }),
+        );
+        assert_eq!(serde_json::from_value::<DotOperation>(encoded_configured).unwrap(), configured);
+
+        // `dimensions` has 1 + 1 + 0 + 0 = 2 records, and `sharding` has 1 mesh axis + 2 dimensions + 1 sharded axis
+        // name = 4 records, totaling 6 records.
+        let mut encoder = SerializationEncoder::new();
+        encoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 6).unwrap();
+        let operation = ArrayOperation::<Array>::Dot(configured);
+        let wire = operation.encode_operation(&[], &mut encoder).unwrap();
+        assert_eq!(
+            encoder.validate_records(1),
+            Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+        let decoder = SerializationDecoder::new(Vec::new());
+        decoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 6).unwrap();
+        assert_eq!(ArrayOperation::decode_operation(wire, &[], &decoder), Ok(operation));
+        assert_eq!(
+            decoder.validate_records(1),
+            Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+
+        assert!(
+            serde_json::from_value::<DotOperation>(serde_json::json!({
+                "dimensions": {
+                    "lhs_contracting_dimensions": [1],
+                    "rhs_contracting_dimensions": [0],
+                    "lhs_batching_dimensions": [],
+                    "rhs_batching_dimensions": [],
+                },
+                "extra": true,
+            }))
+            .is_err()
         );
     }
 

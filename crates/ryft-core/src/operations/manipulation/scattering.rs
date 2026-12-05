@@ -270,7 +270,6 @@ pub struct ScatterOptions {
     unique_indices: bool,
 
     /// Refer to the documentation of [`output_sharding`](Self::output_sharding) for more information.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     output_sharding: Option<Sharding>,
 }
 
@@ -2407,8 +2406,9 @@ mod tests {
     use crate::parameters::Placeholder;
     use crate::partial::PartialValue;
     use crate::programs::{
-        EffectClasses, EmptyRegionDriver, Program, ProgramBuilder, ReferenceDischargeContext, ReferenceDischargeValue,
-        ReferenceDischargeableOperation, TypedProgram,
+        EffectClasses, EmptyRegionDriver, MAXIMUM_SERIALIZED_RECORDS, Program, ProgramBuilder,
+        ReferenceDischargeContext, ReferenceDischargeValue, ReferenceDischargeableOperation, SerializableOperation,
+        SerializationDecoder, SerializationEncoder, SerializationError, TypedProgram,
     };
     use crate::tracing::{DomainTracingContext, Trace};
 
@@ -2528,6 +2528,20 @@ mod tests {
     }
 
     #[test]
+    fn test_scatter_mode_serialization() {
+        for (mode, tag) in [
+            (ScatterMode::PromiseInBounds, "PromiseInBounds"),
+            (ScatterMode::Clip, "Clip"),
+            (ScatterMode::Drop, "Drop"),
+        ] {
+            let encoded = serde_json::to_value(mode).unwrap();
+            assert_eq!(encoded, serde_json::json!(tag));
+            assert_eq!(serde_json::from_value::<ScatterMode>(encoded).unwrap(), mode);
+        }
+        assert!(serde_json::from_str::<ScatterMode>(r#""Unknown""#).is_err());
+    }
+
+    #[test]
     fn test_scatter_reduction_kind() {
         for (kind, name, debug) in [
             (ScatterReductionKind::Overwrite, "overwrite", "Overwrite"),
@@ -2540,6 +2554,22 @@ mod tests {
             assert_eq!(kind.to_string(), name);
             assert_eq!(format!("{kind:?}"), debug);
         }
+    }
+
+    #[test]
+    fn test_scatter_reduction_kind_serialization() {
+        for (kind, tag) in [
+            (ScatterReductionKind::Overwrite, "Overwrite"),
+            (ScatterReductionKind::Add, "Add"),
+            (ScatterReductionKind::Mul, "Mul"),
+            (ScatterReductionKind::Min, "Min"),
+            (ScatterReductionKind::Max, "Max"),
+        ] {
+            let encoded = serde_json::to_value(kind).unwrap();
+            assert_eq!(encoded, serde_json::json!(tag));
+            assert_eq!(serde_json::from_value::<ScatterReductionKind>(encoded).unwrap(), kind);
+        }
+        assert!(serde_json::from_str::<ScatterReductionKind>(r#""Unknown""#).is_err());
     }
 
     #[test]
@@ -2570,6 +2600,32 @@ mod tests {
         assert_eq!(dimensions.scatter_dimensions_to_operand_dimensions(), &[1]);
         assert_eq!(dimensions.input_batching_dimensions(), &[0]);
         assert_eq!(dimensions.scatter_indices_batching_dimensions(), &[1]);
+    }
+
+    #[test]
+    fn test_scatter_dimension_numbers_serialization() {
+        let dimensions =
+            ScatterDimensionNumbers::new(vec![1, 2], vec![0], vec![0, 2]).with_batching_dimensions(vec![1], vec![0]);
+        let encoded = serde_json::to_value(&dimensions).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "update_window_dimensions": [1, 2],
+                "inserted_window_dimensions": [0],
+                "scatter_dimensions_to_operand_dimensions": [0, 2],
+                "input_batching_dimensions": [1],
+                "scatter_indices_batching_dimensions": [0],
+            }),
+        );
+        assert_eq!(serde_json::from_value::<ScatterDimensionNumbers>(encoded).unwrap(), dimensions);
+        assert!(
+            serde_json::from_str::<ScatterDimensionNumbers>(concat!(
+                r#"{"update_window_dimensions":[],"inserted_window_dimensions":[],"#,
+                r#""scatter_dimensions_to_operand_dimensions":[],"input_batching_dimensions":[],"#,
+                r#""scatter_indices_batching_dimensions":[],"extra":1}"#,
+            ))
+            .is_err()
+        );
     }
 
     #[test]
@@ -2613,6 +2669,48 @@ mod tests {
         let options = ScatterOptions::new().with_output_sharding(sharding.clone());
         assert_eq!(options.output_sharding(), Some(&sharding));
         assert_eq!(options.with_output_sharding(None), ScatterOptions::new());
+    }
+
+    #[test]
+    fn test_scatter_options_serialization() {
+        let defaults = ScatterOptions::new();
+        let defaults_json = serde_json::to_value(&defaults).unwrap();
+        assert_eq!(
+            defaults_json,
+            serde_json::json!({
+                "mode": "PromiseInBounds",
+                "indices_are_sorted": false,
+                "unique_indices": false,
+                "output_sharding": null,
+            }),
+        );
+        assert_eq!(serde_json::from_value::<ScatterOptions>(defaults_json).unwrap(), defaults);
+
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let sharding =
+            Sharding::new(mesh, vec![ShardingDimension::sharded(["x"]), ShardingDimension::replicated()]).unwrap();
+        let configured = ScatterOptions::new()
+            .with_mode(ScatterMode::Drop)
+            .with_indices_are_sorted(true)
+            .with_unique_indices(true)
+            .with_output_sharding(sharding.clone());
+        let configured_json = serde_json::to_value(&configured).unwrap();
+        assert_eq!(
+            configured_json,
+            serde_json::json!({
+                "mode": "Drop",
+                "indices_are_sorted": true,
+                "unique_indices": true,
+                "output_sharding": serde_json::to_value(&sharding).unwrap(),
+            }),
+        );
+        assert_eq!(serde_json::from_value::<ScatterOptions>(configured_json).unwrap(), configured);
+        assert!(
+            serde_json::from_str::<ScatterOptions>(
+                r#"{"mode":"Clip","indices_are_sorted":false,"unique_indices":false,"extra":1}"#,
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -2725,6 +2823,64 @@ mod tests {
         let maximum = ScatterOperation::new(dimensions, ScatterReductionKind::Max);
         assert!(!maximum.is_linear());
         assert!(!maximum.with_unique_indices(true).with_indices_are_sorted(true).is_linear());
+    }
+
+    #[test]
+    fn test_scatter_operation_serialization() {
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let sharding =
+            Sharding::new(mesh, vec![ShardingDimension::sharded(["x"]), ShardingDimension::replicated()]).unwrap();
+        let dimensions =
+            ScatterDimensionNumbers::new(vec![1], vec![0], vec![0]).with_batching_dimensions(vec![2], vec![0]);
+        let operation = ScatterOperation::new(dimensions.clone(), ScatterReductionKind::Add)
+            .with_mode(ScatterMode::Clip)
+            .with_indices_are_sorted(true)
+            .with_unique_indices(true)
+            .with_output_sharding(sharding.clone());
+
+        let encoded = serde_json::to_value(&operation).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "dimensions": serde_json::to_value(&dimensions).unwrap(),
+                "kind": "Add",
+                "options": {
+                    "mode": "Clip",
+                    "indices_are_sorted": true,
+                    "unique_indices": true,
+                    "output_sharding": serde_json::to_value(&sharding).unwrap(),
+                },
+            }),
+        );
+        assert_eq!(serde_json::from_value::<ScatterOperation>(encoded).unwrap(), operation);
+        assert!(
+            serde_json::from_str::<ScatterOperation>(concat!(
+                r#"{"dimensions":{"update_window_dimensions":[],"inserted_window_dimensions":[],"#,
+                r#""scatter_dimensions_to_operand_dimensions":[],"input_batching_dimensions":[],"#,
+                r#""scatter_indices_batching_dimensions":[]},"kind":"Add","#,
+                r#""options":{"mode":"Clip","indices_are_sorted":false,"unique_indices":false},"extra":1}"#,
+            ))
+            .is_err()
+        );
+
+        // Record budgets account for `dimensions` and `output_sharding`.
+        let total_records = 5 + 4;
+        let already_used = MAXIMUM_SERIALIZED_RECORDS - total_records;
+        let mut encoder = SerializationEncoder::new();
+        encoder.validate_records(already_used).unwrap();
+        let operation = ArrayOperation::<Array>::Scatter(operation);
+        let wire = operation.encode_operation(&[], &mut encoder).unwrap();
+        assert_eq!(
+            encoder.validate_records(1),
+            Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+        let decoder = SerializationDecoder::new(Vec::new());
+        decoder.validate_records(already_used).unwrap();
+        assert_eq!(ArrayOperation::decode_operation(wire, &[], &decoder), Ok(operation));
+        assert_eq!(
+            decoder.validate_records(1),
+            Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
     }
 
     #[test]

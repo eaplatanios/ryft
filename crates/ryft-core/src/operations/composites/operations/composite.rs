@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use serde::Serialize;
 
-use crate::arrays::{ArrayIrType, SerializedArrayIrType, ShardingDimension};
+use crate::arrays::{ArrayIrType, ShardingDimension};
 use crate::axes::Axis;
 use crate::batching::{
     BatchAxis, BatchableOperation, BatchedProgram, BatchingContext, BatchingDriver, BatchingError, BatchingLevelExtent,
@@ -333,17 +333,15 @@ impl<V: Typed<Type: DifferentiableType + Eq + Hash> + Parameter, O, S: CustomRul
         }
     }
 
-    /// Encodes this [`CompositeOperation`] into its [`CompositeOperationKey`] using `encoder`, encoding the types
-    /// that the batching of a named composite call records with `encode_type`, and rejecting unnamed retained rules.
-    /// The key of a named composite omits its retained rule closures and the scope in which they were traced. That is
-    /// sound only because no consumer reuses derived state for a program that contains a composite. Kernel
-    /// initialization rejects composites before compilation, and composites have no wire record, so they never reach
-    /// an exported kernel. A consumer that caches state which depends on the rules must extend this key first.
-    pub(crate) fn encode_key(
+    /// Encodes this [`CompositeOperation`] into its [`CompositeOperationKey`] using `encoder`, encoding the types that
+    /// the pending batching of retained rules records with `encode_type`. Retained rules of a definition that is not
+    /// named are rejected, because the identity of such a definition is local to the process. Refer to
+    /// [`CompositeOperationKey`] for what each variant records and why.
+    pub(crate) fn encode_key<W>(
         &self,
-        encode_type: fn(&V::Type, &mut SerializationEncoder) -> Result<SerializedArrayIrType, SerializationError>,
+        encode_type: fn(&V::Type, &mut SerializationEncoder) -> Result<W, SerializationError>,
         encoder: &mut SemanticKeyEncoder,
-    ) -> Result<CompositeOperationKey, SerializationError> {
+    ) -> Result<CompositeOperationKey<W>, SerializationError> {
         let CompositeRules::Retained { rules, batching, discharged, kept_outputs } = &self.rules else {
             return Ok(CompositeOperationKey::Attached {
                 non_differentiated_count: self.non_differentiated_count,
@@ -361,19 +359,19 @@ impl<V: Typed<Type: DifferentiableType + Eq + Hash> + Parameter, O, S: CustomRul
         };
 
         let encoder = encoder.encoder();
+
+        let mut encode_types = |types: &[V::Type]| {
+            types
+                .iter()
+                .map(|r#type| encode_type(r#type, encoder))
+                .collect::<Result<Vec<_>, SerializationError>>()
+        };
+
         let batching = match batching {
             None => None,
             Some(batching) => Some(CompositeBatchingKey {
-                input_types: batching
-                    .input_types
-                    .iter()
-                    .map(|r#type| encode_type(r#type, encoder))
-                    .collect::<Result<Vec<_>, _>>()?,
-                output_types: batching
-                    .output_types
-                    .iter()
-                    .map(|r#type| encode_type(r#type, encoder))
-                    .collect::<Result<Vec<_>, _>>()?,
+                input_types: encode_types(batching.input_types.as_slice())?,
+                output_types: encode_types(batching.output_types.as_slice())?,
                 levels: batching
                     .levels
                     .iter()
@@ -397,13 +395,13 @@ impl<V: Typed<Type: DifferentiableType + Eq + Hash> + Parameter, O, S: CustomRul
             }),
         };
 
-        Ok(CompositeOperationKey::Named {
+        Ok(CompositeOperationKey::Retained {
             key: key.clone(),
+            scope: rules.scope().clone(),
             non_differentiated_count: self.non_differentiated_count,
             batching,
             discharged: *discharged,
             kept_outputs: kept_outputs.clone(),
-            deferred_forward: rules.defers_forward(),
         })
     }
 
@@ -2008,13 +2006,27 @@ where
     }
 }
 
-/// Semantic key record of a [`CompositeOperation`], which has no wire record. [`CompositeOperation`] uses
-/// [`CompositeOperationKey`] rather than deriving [`Serialize`] directly because a key records attached region
-/// metadata and named composite call metadata structurally, and unnamed retained rules, which are local to the
-/// process, have no key at all.
+/// Semantic key record of a [`CompositeOperation`], which has no wire record, over the wire representation `T` of the
+/// types of its family (e.g., [`SerializedArrayType`](crate::SerializedArrayType) for array programs). Its variants
+/// mirror the two representations of the rules of a call, which differ in what a key must record:
+///
+///   - **Attached Rules:** The rules are regions of the call. The key of the enclosing program covers them, and
+///     batching, reference discharge, and output pruning were already applied to them. The key therefore records
+///     only which rule regions the call has.
+///   - **Retained Rules:** The rules are traced on demand, so the enclosing program contains nothing of them. The key
+///     therefore records the identity of their definition and the pending call state that tracing them depends on.
+///     That identity is the [`CompositeKey`] and the [`TracingScope`] of the definition, because
+///     [`NamedComposite`](crate::NamedComposite) requires definitions with equal keys and equal scopes in one
+///     operation family to have bodies and rules that implement one contract. The key relies on that contract
+///     rather than on any property of its consumers, and so it records neither the rule closures nor which rules
+///     the definition has. The operation family is given by the variant of the family key that holds this record.
+///     A definition that is not named has no identity outside its process, so its calls have no key.
+///
+/// Every [`TracingScope`] that tracing a retained rule depends on is recorded, which are the scope of the definition
+/// and the scope of each pending batching level.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub enum CompositeOperationKey {
-    /// [`CompositeOperation`] whose differentiation rules are attached regions on the instruction.
+pub enum CompositeOperationKey<T> {
+    /// [`CompositeOperation`] with attached rules.
     Attached {
         /// Number of leading non-differentiated inputs.
         non_differentiated_count: usize,
@@ -2026,49 +2038,48 @@ pub enum CompositeOperationKey {
         has_vjp_rule: bool,
     },
 
-    /// [`CompositeOperation`] calling a named composite definition, with the call state that the specializations
-    /// of its retained rules depend on.
-    Named {
-        /// Semantic key identifying the named composite definition across processes.
+    /// [`CompositeOperation`] with the retained rules of a named definition.
+    Retained {
+        /// Semantic key of the named definition.
         key: CompositeKey,
 
-        /// Number of leading non-differentiated inputs.
+        /// [`TracingScope`] in which the rules of the definition are traced.
+        scope: TracingScope,
+
+        /// Number of leading non-differentiated inputs, which includes the boundary inputs of the batching levels.
         non_differentiated_count: usize,
 
         /// Batching applied to the call after it was staged, or [`None`] for an unbatched call.
-        batching: Option<CompositeBatchingKey>,
+        batching: Option<CompositeBatchingKey<T>>,
 
         /// Whether the reference state of the call was discharged.
         discharged: bool,
 
         /// Whether each output of the rules is an output of the call, or [`None`] when the call returns all of them.
         kept_outputs: Option<Vec<bool>>,
-
-        /// Whether the definition defers its reverse mode forward rule to the backward pass.
-        deferred_forward: bool,
     },
 }
 
-/// Semantic key record of the batching applied to a [`CompositeOperation`] that calls a named composite definition.
-/// Its types reference the identity table of the enclosing document.
+/// Semantic key record of the batching applied to a [`CompositeOperation`] with retained rules, over the wire
+/// representation `T` of the types of its family. Its types reference the identity table of the enclosing document.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct CompositeBatchingKey {
+pub struct CompositeBatchingKey<T> {
     /// Unbatched types of the inputs of the call, excluding all boundary inputs.
-    input_types: Vec<SerializedArrayIrType>,
+    input_types: Vec<T>,
 
     /// Unbatched types of the outputs of the call.
-    output_types: Vec<SerializedArrayIrType>,
+    output_types: Vec<T>,
 
     /// Batching levels, from the innermost (i.e., the first one applied) to the outermost.
-    levels: Vec<CompositeBatchingLevelKey>,
+    levels: Vec<CompositeBatchingLevelKey<T>>,
 }
 
-/// Semantic key record of one batching level applied to a [`CompositeOperation`] that calls a named composite
-/// definition.
+/// Semantic key record of one batching level applied to a [`CompositeOperation`] with retained rules, over the wire
+/// representation `T` of the types of its family.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct CompositeBatchingLevelKey {
+pub struct CompositeBatchingLevelKey<T> {
     /// Extent of the batch axis introduced at this level.
-    extent: BatchingLevelExtent<SerializedArrayIrType>,
+    extent: BatchingLevelExtent<T>,
 
     /// Name that operations can use to refer to the batch axis, or [`None`] for an anonymous axis.
     axis_name: Option<String>,
@@ -2076,7 +2087,7 @@ pub struct CompositeBatchingLevelKey {
     /// Sharding placement assigned to every newly materialized batch axis.
     axis_sharding: ShardingDimension,
 
-    /// Enclosing [`TracingScope`] in which this level was introduced.
+    /// Enclosing [`TracingScope`] in which this level was introduced, in which the rules are batched at this level.
     scope: TracingScope,
 
     /// Number of policy boundary inputs that batching at this level prepended to the inputs of the call.
@@ -2539,6 +2550,7 @@ mod tests {
         DataType, Dimension, DimensionBounds, DimensionType, DimensionValue, DimensionVariable, Shape,
         ShardingDimension,
     };
+    use crate::axes::NamedAxis;
     use crate::batching::{
         BatchAxis, BatchingContext, BatchingLevel, BatchingLevelExtent, ProgramBatchingOutputAxesPolicy,
         RecursiveBatchingDriver, batch,
@@ -3178,12 +3190,7 @@ mod tests {
         let attached = ArrayComposite::from_rule_regions(CompositeJvpRule::Derived, true)
             .with_non_differentiated_count(1)
             .unwrap();
-        let encode_type: fn(
-            &ArrayType,
-            &mut SerializationEncoder,
-        ) -> Result<SerializedArrayIrType, SerializationError> =
-            |r#type, encoder| Ok(SerializedArrayIrType::Array(r#type.encode(encoder)?));
-        let attached_key = attached.encode_key(encode_type, &mut SemanticKeyEncoder::new()).unwrap();
+        let attached_key = attached.encode_key(ArrayType::encode, &mut SemanticKeyEncoder::new()).unwrap();
         assert_eq!(
             attached_key,
             CompositeOperationKey::Attached {
@@ -3203,39 +3210,59 @@ mod tests {
             }),
         );
 
-        // Calls of named composites key on the definition key and on the call state that the specializations of
-        // their rules depend on.
+        // Calls with retained rules key on the identity of their named definition (i.e., its key and its scope) and
+        // on the pending call state that tracing the rules depends on.
         let traces = Arc::new(AtomicUsize::new(0));
-        let named_registration =
-            CustomRuleRegistration::new(named_cube_definition(CompositeKey::new("ryft.cube", 1), &traces));
+        let key = CompositeKey::new("ryft.cube", 1);
+        let named_registration = CustomRuleRegistration::new(named_cube_definition(key.clone(), &traces));
         let named: ArrayComposite = CompositeOperation::new(named_registration.reference());
-        let named_key = named.encode_key(encode_type, &mut SemanticKeyEncoder::new()).unwrap();
+        let named_key = named.encode_key(ArrayType::encode, &mut SemanticKeyEncoder::new()).unwrap();
         assert_eq!(
             named_key,
-            CompositeOperationKey::Named {
-                key: CompositeKey::new("ryft.cube", 1),
+            CompositeOperationKey::Retained {
+                key: key.clone(),
+                scope: TracingScope::default(),
                 non_differentiated_count: 0,
                 batching: None,
                 discharged: false,
                 kept_outputs: None,
-                deferred_forward: false,
             },
         );
+        let serialized_key = serde_json::json!({ "name": "ryft.cube", "version": 1, "attributes": [] });
+        let serialized_scope = serde_json::json!({
+            "named_axes": [],
+            "default_mesh": null,
+            "manual_axes": [],
+            "capture_placement": "Preserve",
+        });
         assert_eq!(
             serde_json::to_value(&named_key).unwrap(),
             serde_json::json!({
-                "Named": {
-                    "key": {
-                        "name": "ryft.cube",
-                        "version": 1,
-                        "attributes": [],
-                    },
+                "Retained": {
+                    "key": serialized_key,
+                    "scope": serialized_scope,
                     "non_differentiated_count": 0,
                     "batching": null,
                     "discharged": false,
                     "kept_outputs": null,
-                    "deferred_forward": false,
                 }
+            }),
+        );
+
+        // Definitions with equal keys and different scopes are different computations, so their calls key apart.
+        let scope = TracingScope::new(vec![("batch".to_string(), NamedAxis::Batched { size: Some(3) })], None);
+        let scoped_registration =
+            CustomRuleRegistration::new(named_cube_definition(key.clone(), &traces).with_scope(scope.clone()));
+        let scoped: ArrayComposite = CompositeOperation::new(scoped_registration.reference());
+        assert_eq!(
+            scoped.encode_key(ArrayType::encode, &mut SemanticKeyEncoder::new()),
+            Ok(CompositeOperationKey::Retained {
+                key: key.clone(),
+                scope,
+                non_differentiated_count: 0,
+                batching: None,
+                discharged: false,
+                kept_outputs: None,
             }),
         );
 
@@ -3277,15 +3304,58 @@ mod tests {
             },
             marker: PhantomData,
         };
-        let batched_key = batched.encode_key(encode_type, &mut SemanticKeyEncoder::new()).unwrap();
-        assert_ne!(batched_key, named_key);
-        assert_eq!(serde_json::to_value(&batched_key).unwrap(), serde_json::json!({ "PIN": true }));
+        let batched_key = batched.encode_key(ArrayType::encode, &mut SemanticKeyEncoder::new()).unwrap();
+        let serialized_type = |data_type: &str| {
+            serde_json::json!({
+                "data_type": data_type,
+                "shape": [],
+                "sharding": null,
+                "layout": null,
+                "memory": "Device",
+            })
+        };
+        assert_eq!(
+            serde_json::to_value(&batched_key).unwrap(),
+            serde_json::json!({
+                "Retained": {
+                    "key": serialized_key,
+                    "scope": serialized_scope,
+                    "non_differentiated_count": 1,
+                    "batching": {
+                        "input_types": [serialized_type("F64")],
+                        "output_types": [serialized_type("F64")],
+                        "levels": [
+                            {
+                                "extent": { "Static": 3 },
+                                "axis_name": "batch",
+                                "axis_sharding": "Replicated",
+                                "scope": serialized_scope,
+                                "boundary_input_count": 0,
+                                "input_axes": [0],
+                                "output_axes": [null],
+                            },
+                            {
+                                "extent": { "Dynamic": serialized_type("I64") },
+                                "axis_name": null,
+                                "axis_sharding": "Replicated",
+                                "scope": serialized_scope,
+                                "boundary_input_count": 1,
+                                "input_axes": [null],
+                                "output_axes": [0],
+                            },
+                        ],
+                    },
+                    "discharged": true,
+                    "kept_outputs": [true],
+                }
+            }),
+        );
 
         // Unnamed retained rules are local to the process, so their calls have no semantic key.
         let unnamed_registration = TestRegistration::new(TestDefinition::new("unnamed"));
         let unnamed: ArrayComposite = CompositeOperation::new(unnamed_registration.reference());
         assert_eq!(
-            unnamed.encode_key(encode_type, &mut SemanticKeyEncoder::new()),
+            unnamed.encode_key(ArrayType::encode, &mut SemanticKeyEncoder::new()),
             Err(SerializationError::Type(TypeError::invalid(
                 "`composite` operations with retained rules have no semantic key encoding, because the identity of \
                  their rules is local to the process",

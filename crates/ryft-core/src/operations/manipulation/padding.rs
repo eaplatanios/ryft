@@ -73,16 +73,24 @@ pub const PAD_OPERATION_NAME: &str = "pad";
 /// Live reverse mode differentiation of symbolic input shapes uses the mixed form and linearization, which retains the
 /// runtime extents needed to restore cropped input positions and build the padding-position mask. Homogeneous direct
 /// transposition supports static shapes as symbolic-zero cotangents do not require runtime extents.
+///
+/// Note that a deserialized [`PadOperation`] is untrusted until type inference accepts it. Inference checks the length
+/// of each padding vector against the input rank before anything indexes them, rejects a homogeneous operation without
+/// a runtime assertion requirement (which no constructor produces), and rejects a mixed operation without a runtime
+/// assertion whose input types do not prove its output extents.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(try_from = "UncheckedPadOperation", bound = "")]
+#[serde(deny_unknown_fields, bound = "")]
 pub struct PadOperation<T: Type> {
     /// Refer to the documentation of [`Self::edge_padding_low`] for more information.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     edge_padding_low: Vec<i64>,
 
     /// Refer to the documentation of [`Self::edge_padding_high`] for more information.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     edge_padding_high: Vec<i64>,
 
     /// Refer to the documentation of [`Self::interior_padding`] for more information.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     interior_padding: Vec<usize>,
 
     /// Whether the mixed signature needs an execution-time output extent assertion. Initialized conservatively to
@@ -298,6 +306,15 @@ impl Operation for PadOperation<ArrayType> {
     ) -> Result<Vec<ArrayType>, TypeError> {
         check_count!("input", input_types, 2, TypeError);
         check_count!("region", region_interfaces, 0, TypeError);
+
+        // The homogeneous form ignores its runtime assertion requirement and every constructor sets it, so only a
+        // forged record can clear it.
+        if !self.requires_runtime_assertion {
+            return Err(TypeError::invalid(format!(
+                "`{PAD_OPERATION_NAME}` over arrays must keep its runtime assertion requirement",
+            )));
+        }
+
         match input_types[0].pad(
             &input_types[1],
             self.edge_padding_low.as_slice(),
@@ -2145,41 +2162,6 @@ fn is_effective_identity(
         })
 }
 
-/// Unvalidated deserialization helper for [`PadOperation`] that enforces [`PadOperation::new`] length invariants.
-/// A separate shadow struct is needed because [`PadOperation::new`] verifies that `edge_padding_low`,
-/// `edge_padding_high`, and `interior_padding` all share one length, which per-field `deserialize_with`
-/// hooks cannot check across fields.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UncheckedPadOperation {
-    /// Signed padding amount at the beginning of each input axis.
-    #[serde(deserialize_with = "deserialize_bounded_records")]
-    edge_padding_low: Vec<i64>,
-
-    /// Signed padding amount at the end of each input axis.
-    #[serde(deserialize_with = "deserialize_bounded_records")]
-    edge_padding_high: Vec<i64>,
-
-    /// Interior padding elements inserted between adjacent input elements along each axis.
-    #[serde(deserialize_with = "deserialize_bounded_records")]
-    interior_padding: Vec<usize>,
-
-    /// Whether execution retains its runtime output-extent assertion.
-    requires_runtime_assertion: bool,
-}
-
-impl<T: Type> TryFrom<UncheckedPadOperation> for PadOperation<T> {
-    type Error = ProgramError;
-
-    #[inline]
-    fn try_from(operation: UncheckedPadOperation) -> Result<Self, Self::Error> {
-        let mut padded =
-            Self::new(operation.edge_padding_low, operation.edge_padding_high, operation.interior_padding)?;
-        padded.requires_runtime_assertion = operation.requires_runtime_assertion;
-        Ok(padded)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use indoc::indoc;
@@ -2205,7 +2187,10 @@ mod tests {
     use crate::operations::manipulation::scattering::SCATTER_OPERATION_NAME;
     use crate::parameters::Placeholder;
     use crate::partial::PartialValue;
-    use crate::programs::{EmptyRegionDriver, Program, ProgramBuilder, ProgramError, Typed, TypedProgram};
+    use crate::programs::{
+        EmptyRegionDriver, MAXIMUM_SERIALIZED_RECORDS, Program, ProgramBuilder, ProgramError, SerializableOperation,
+        SerializationDecoder, SerializationEncoder, SerializationError, Typed, TypedProgram,
+    };
 
     use super::*;
 
@@ -2301,6 +2286,126 @@ mod tests {
                 in (%2)
             "}
             .trim_end(),
+        );
+    }
+
+    #[test]
+    fn test_pad_operation_serialization() {
+        // Homogeneous `PadOperation<ArrayType>` roundtrip and record budget validation.
+        let array_pad = PadOperation::<ArrayType>::new(vec![1, -1], vec![0, 2], vec![1, 0]).unwrap();
+        let array_pad_json = serde_json::to_value(&array_pad).unwrap();
+        assert_eq!(
+            array_pad_json,
+            serde_json::json!({
+                "edge_padding_low": [1, -1],
+                "edge_padding_high": [0, 2],
+                "interior_padding": [1, 0],
+                "requires_runtime_assertion": true,
+            }),
+        );
+        assert_eq!(serde_json::from_value::<PadOperation<ArrayType>>(array_pad_json).unwrap(), array_pad);
+
+        // The homogeneous payload always keeps its runtime assertion requirement, so type inference rejects a
+        // record that clears it.
+        let forged = serde_json::from_value::<PadOperation<ArrayType>>(serde_json::json!({
+            "edge_padding_low": [1, -1],
+            "edge_padding_high": [0, 2],
+            "interior_padding": [1, 0],
+            "requires_runtime_assertion": false,
+        }))
+        .unwrap();
+        assert_eq!(
+            forged.infer_output_types(
+                &[ArrayType::new_static(DataType::F32, [2, 2]), ArrayType::scalar(DataType::F32)],
+                &[],
+            ),
+            Err(TypeError::invalid("`pad` over arrays must keep its runtime assertion requirement")),
+        );
+
+        let pad_records = array_pad.edge_padding_low().len()
+            + array_pad.edge_padding_high().len()
+            + array_pad.interior_padding().len();
+        let already_used = MAXIMUM_SERIALIZED_RECORDS - pad_records;
+        let operation = ArrayOperation::<Array>::Pad(array_pad.clone());
+        let mut encoder = SerializationEncoder::new();
+        encoder.validate_records(already_used).unwrap();
+        let wire = operation.encode_operation(&[], &mut encoder).unwrap();
+        assert_eq!(
+            encoder.validate_records(1),
+            Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+        let decoder = SerializationDecoder::new(Vec::new());
+        decoder.validate_records(already_used).unwrap();
+        assert_eq!(ArrayOperation::decode_operation(wire, &[], &decoder), Ok(operation));
+        assert_eq!(
+            decoder.validate_records(1),
+            Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+
+        // Mixed `PadOperation<ArrayIrType>` proven and conservative roundtrips.
+        let rows = DimensionVariable::new("rows", DimensionBounds::positive(Some(8)).unwrap());
+        let other = DimensionVariable::new("other", DimensionBounds::positive(Some(8)).unwrap());
+        let dynamic_array = ArrayIrType::Array(ArrayType::new(DataType::F32, Shape::new(vec![rows.clone().into()])));
+        let scalar = ArrayIrType::Array(ArrayType::scalar(DataType::F32));
+        let proven_inputs = [dynamic_array.clone(), scalar.clone(), ArrayIrType::Dimension(DimensionType::from(rows))];
+        let unproven_inputs = [dynamic_array.clone(), scalar, ArrayIrType::Dimension(DimensionType::from(other))];
+
+        let conservative = PadOperation::<ArrayIrType>::new(vec![-1], vec![1], vec![0]).unwrap();
+        let proven = conservative.clone().with_input_types(&proven_inputs).unwrap();
+        assert!(!proven.requires_runtime_assertion());
+
+        for (operation, expected_assertion) in [(&proven, false), (&conservative, true)] {
+            let encoded = serde_json::to_value(operation).unwrap();
+            assert_eq!(
+                encoded,
+                serde_json::json!({
+                    "edge_padding_low": [-1],
+                    "edge_padding_high": [1],
+                    "interior_padding": [0],
+                    "requires_runtime_assertion": expected_assertion,
+                }),
+            );
+            let decoded = serde_json::from_value::<PadOperation<ArrayIrType>>(encoded).unwrap();
+            assert_eq!(&decoded, operation);
+            assert_eq!(decoded.infer_output_types(&proven_inputs, &[]), Ok(vec![dynamic_array.clone()]));
+        }
+
+        // A record whose padding vectors disagree in length decodes, and type inference rejects it against the input
+        // rank. Unknown fields are rejected during deserialization.
+        let mismatched = serde_json::from_value::<PadOperation<ArrayType>>(serde_json::json!({
+            "edge_padding_low": [1, 2],
+            "edge_padding_high": [1],
+            "interior_padding": [0, 0],
+            "requires_runtime_assertion": true,
+        }))
+        .unwrap();
+        assert_eq!(
+            mismatched.infer_output_types(
+                &[ArrayType::new_static(DataType::F32, [2, 2]), ArrayType::scalar(DataType::F32)],
+                &[],
+            ),
+            Err(TypeError::invalid("`pad` `edge_padding_high` has length 1 but input has rank 2")),
+        );
+        assert!(
+            serde_json::from_value::<PadOperation<ArrayType>>(serde_json::json!({
+                "edge_padding_low": [1],
+                "edge_padding_high": [1],
+                "interior_padding": [0],
+                "requires_runtime_assertion": true,
+                "extra": 1,
+            }))
+            .is_err()
+        );
+
+        // A forged mixed record without a runtime assertion decodes, and type inference rejects it for inputs that do
+        // not prove the output extents.
+        let forged =
+            serde_json::from_value::<PadOperation<ArrayIrType>>(serde_json::to_value(&proven).unwrap()).unwrap();
+        assert_eq!(
+            forged.infer_output_types(&unproven_inputs, &[]),
+            Err(TypeError::invalid(
+                "`pad` was constructed without a runtime extent check but these input types require one",
+            )),
         );
     }
 

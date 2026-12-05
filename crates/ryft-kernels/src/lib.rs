@@ -276,9 +276,7 @@ pub use calls::{
 };
 pub use compilation::{KernelCompilationError, KernelCompiler, KernelSchedule, VerifiedKernel};
 pub use grids::{Grid, GridDimension, GridError, GridExecution, GridPoints, SerializedGridDimension};
-pub use indexing::{
-    SerializedTileOperation, TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, TileLoadOperation, TileStoreOperation,
-};
+pub use indexing::{TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, TileLoadOperation, TileStoreOperation};
 pub use initialization::{KernelInitializationError, validate_kernel_initialization};
 pub use interpretation::{
     DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS, DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_STEPS, KernelDebugOptions,

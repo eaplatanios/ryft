@@ -14,7 +14,10 @@ use crate::tracing::TracingContext;
 pub mod composite;
 pub mod composite_transpose;
 
-pub use composite::{COMPOSITE_OPERATION_NAME, CompositeJvpRule, CompositeOperation};
+pub use composite::{
+    COMPOSITE_OPERATION_NAME, CompositeBatchingKey, CompositeBatchingLevelKey, CompositeJvpRule, CompositeOperation,
+    CompositeOperationKey,
+};
 pub use composite_transpose::{COMPOSITE_TRANSPOSE_OPERATION_NAME, CompositeTransposeOperation};
 
 /// Composite call or carrier converted into another family (refer to [`CompositeOperation::into_family`] and

@@ -80,10 +80,17 @@
 //! # }
 //! ```
 
-use crate::arrays::{Dimension, DimensionBounds, DimensionError, DimensionType, DimensionVariable};
+use serde::Serialize;
+
+use crate::arrays::{
+    Dimension, DimensionBounds, DimensionError, DimensionType, DimensionVariable, SerializedDimension,
+};
 use crate::macros::check_count;
 use crate::parameters::Parameter;
-use crate::programs::{Operation, OperationFoldOutput, Type, TypeError, TypeIdentityRenaming};
+use crate::programs::{
+    EffectClass, Operation, OperationFoldOutput, SemanticKeyEncoder, SerializationDecoder, SerializationEncoder,
+    SerializationError, Type, TypeError, TypeIdentityRenaming,
+};
 
 pub mod dimension_add;
 pub mod dimension_div;
@@ -196,6 +203,29 @@ pub trait ArithmeticDimensionOperation: Operation<Type = DimensionType> {
     }
 }
 
+/// Semantic key record of a binary [`ArithmeticDimensionOperation`] whose cached output bounds or assertion effects
+/// differ from canonical reconstruction of the input [`DimensionType`]s, and which therefore has no wire record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DimensionArithmeticKey {
+    /// Canonical name of the operation.
+    operation: &'static str,
+
+    /// Serialized left-hand side input dimension.
+    left: SerializedDimension,
+
+    /// Serialized right-hand side input dimension.
+    right: SerializedDimension,
+
+    /// Inclusive lower bound of the declared output.
+    output_lower: usize,
+
+    /// Exclusive upper bound of the declared output, or [`None`] when unbounded.
+    output_upper: Option<usize>,
+
+    /// Effect classes of the operation in canonical bit order.
+    effects: Vec<EffectClass>,
+}
+
 /// Shared type-identity inference and effect metadata for stateful binary dimension arithmetic operations.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, ryft_macros::Parameter)]
 pub(crate) struct ArithmeticDimensionOperationMetadata {
@@ -271,6 +301,76 @@ impl ArithmeticDimensionOperationMetadata {
     }
 }
 
+/// Encodes the [`DimensionArithmeticKey`] of one binary [`ArithmeticDimensionOperation`] using `encoder`, or returns
+/// [`None`] when `reconstructed` preserves `operation`, in which case the wire record of the operation is its semantic
+/// key record. Refer to the documentation of [`encode_dimension_arithmetic`] for `reconstructed`.
+pub(crate) fn encode_dimension_arithmetic_key<O: ArithmeticDimensionOperation>(
+    operation: &O,
+    reconstructed: Result<O, DimensionError>,
+    encoder: &mut SemanticKeyEncoder,
+) -> Result<Option<DimensionArithmeticKey>, SerializationError> {
+    if is_canonical_dimension_arithmetic(operation, reconstructed) {
+        return Ok(None);
+    }
+    let bounds = operation.output_bounds();
+    Ok(Some(DimensionArithmeticKey {
+        operation: operation.name(),
+        left: operation.left_type().encode(encoder.encoder())?,
+        right: operation.right_type().encode(encoder.encoder())?,
+        output_lower: bounds.lower(),
+        output_upper: bounds.upper(),
+        effects: operation.effects().classes().into_iter().collect(),
+    }))
+}
+
+/// Encodes the left and right input dimensions of one binary [`ArithmeticDimensionOperation`] using `encoder`,
+/// which are the whole wire record of the operation. The operation does not derive [`Serialize`] and [`Deserialize`]
+/// because its [`DimensionType`] inputs resolve symbolic [`DimensionVariable`]s through the shared
+/// [`SerializationEncoder`] and [`SerializationDecoder`] identity table, and because the record compares only
+/// the semantic fields `(left_type, right_type, output_bounds, effects)` rather than the diagnostic `output_name`,
+/// `reconstructed` is `operation` rebuilt from its input [`DimensionType`]s alone, which is what decoding produces.
+/// An operation that it does not preserve (i.e., one whose refined bounds or retained effects differ) has no wire
+/// record, and its semantic key uses a [`DimensionArithmeticKey`] instead.
+pub(crate) fn encode_dimension_arithmetic<O: ArithmeticDimensionOperation>(
+    operation: &O,
+    reconstructed: Result<O, DimensionError>,
+    encoder: &mut SerializationEncoder,
+) -> Result<(SerializedDimension, SerializedDimension), SerializationError> {
+    if !is_canonical_dimension_arithmetic(operation, reconstructed) {
+        return Err(SerializationError::unsupported(format!("`{}` cached inference metadata", operation.name())));
+    }
+    Ok((operation.left_type().encode(encoder)?, operation.right_type().encode(encoder)?))
+}
+
+/// Reconstructs and validates a binary [`ArithmeticDimensionOperation`] from its serialized `left` and `right` input
+/// dimensions using `decoder` and the constructor `build`.
+pub(crate) fn decode_dimension_arithmetic<O>(
+    left: SerializedDimension,
+    right: SerializedDimension,
+    decoder: &SerializationDecoder,
+    build: fn(&DimensionType, &DimensionType) -> Result<O, DimensionError>,
+) -> Result<O, SerializationError> {
+    let left = DimensionType::decode(left, decoder)?;
+    let right = DimensionType::decode(right, decoder)?;
+    Ok(build(&left, &right).map_err(TypeError::from)?)
+}
+
+/// Returns whether `reconstructed`, which is `operation` rebuilt from its input [`DimensionType`]s alone, preserves
+/// `operation`. Only the semantic fields (i.e., `left_type`, `right_type`, `output_bounds`, and `effects`) are compared
+/// rather than the diagnostic `output_name`, because identity renaming keeps the previous name while refinement may
+/// retain wider bounds or assertion effects.
+fn is_canonical_dimension_arithmetic<O: ArithmeticDimensionOperation>(
+    operation: &O,
+    reconstructed: Result<O, DimensionError>,
+) -> bool {
+    reconstructed.is_ok_and(|reconstructed| {
+        reconstructed.left_type() == operation.left_type()
+            && reconstructed.right_type() == operation.right_type()
+            && reconstructed.output_bounds() == operation.output_bounds()
+            && reconstructed.effects() == operation.effects()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use indoc::indoc;
@@ -279,10 +379,25 @@ mod tests {
     use crate::arrays::{Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, DimensionValue};
     use crate::operations::arithmetic::{Add, Div, Mul, Pow, Rem, SaturatingSub, Sub};
     use crate::operations::extrema::{Max, Min};
-    use crate::programs::ProgramError;
+    use crate::programs::{ProgramError, SerializedDimensionVariable};
     use crate::tracing::{Tracer, TracingContext};
 
     use super::*;
+
+    /// Returns a [`DimensionSubOperation`] whose minuend was renamed to a narrower variable after construction, so
+    /// that it retains wider cached output bounds and an assertion effect that canonical reconstruction from its input
+    /// types does not reproduce.
+    fn refined_dimension_sub() -> DimensionSubOperation {
+        let left = DimensionType::new("minuend", DimensionBounds::new(1, Some(9)).unwrap());
+        let right = DimensionType::new("subtrahend", DimensionBounds::new(1, Some(5)).unwrap());
+        let sub = DimensionSubOperation::new(&left, &right).unwrap();
+        let narrowed_left = DimensionType::new("minuend", DimensionBounds::new(5, Some(9)).unwrap());
+        let mut narrowing = TypeIdentityRenaming::new();
+        narrowing
+            .insert(left.variable().unwrap().clone(), narrowed_left.variable().unwrap().clone())
+            .unwrap();
+        sub.rename_type_identities(&narrowing).unwrap()
+    }
 
     #[test]
     fn test_array_ir_dimension_arithmetic() {
@@ -420,5 +535,136 @@ mod tests {
         assert_eq!(renamed.output_name(), metadata.output_name());
         assert_eq!(renamed.output_bounds(), metadata.output_bounds());
         assert_eq!(renamed.requires_runtime_assertion(), metadata.requires_runtime_assertion());
+    }
+
+    #[test]
+    fn test_encode_dimension_arithmetic_key() {
+        // A canonical operation has no key record of its own, because its wire record is its key record.
+        let left = DimensionType::new("left", DimensionBounds::new(2, Some(9)).unwrap());
+        let right = DimensionType::new("right", DimensionBounds::new(1, Some(5)).unwrap());
+        let add = DimensionAddOperation::new(&left, &right).unwrap();
+        assert_eq!(
+            encode_dimension_arithmetic_key(
+                &add,
+                DimensionAddOperation::new(add.left_type(), add.right_type()),
+                &mut SemanticKeyEncoder::new(),
+            ),
+            Ok(None),
+        );
+
+        // An operation that canonical reconstruction does not preserve records its cached output bounds and effects.
+        let refined_sub = refined_dimension_sub();
+        let key = encode_dimension_arithmetic_key(
+            &refined_sub,
+            DimensionSubOperation::new(refined_sub.left_type(), refined_sub.right_type()),
+            &mut SemanticKeyEncoder::new(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            key,
+            DimensionArithmeticKey {
+                operation: DIMENSION_SUB_OPERATION_NAME,
+                left: SerializedDimension::Dynamic(0),
+                right: SerializedDimension::Dynamic(1),
+                output_lower: 0,
+                output_upper: Some(8),
+                effects: vec![EffectClass::OrderedAssertion],
+            },
+        );
+        assert_eq!(
+            serde_json::to_value(&key).unwrap(),
+            serde_json::json!({
+                "operation": "dimension_sub",
+                "left": { "Dynamic": 0 },
+                "right": { "Dynamic": 1 },
+                "output_lower": 0,
+                "output_upper": 8,
+                "effects": ["OrderedAssertion"],
+            }),
+        );
+    }
+
+    #[test]
+    fn test_encode_dimension_arithmetic() {
+        let left = DimensionType::new("left", DimensionBounds::new(2, Some(9)).unwrap());
+        let right = DimensionType::new("right", DimensionBounds::new(1, Some(5)).unwrap());
+        let add = DimensionAddOperation::new(&left, &right).unwrap();
+
+        // A canonical binary dimension arithmetic operation encodes its two input dimensions.
+        let mut encoder = SerializationEncoder::new();
+        assert_eq!(
+            encode_dimension_arithmetic(
+                &add,
+                DimensionAddOperation::new(add.left_type(), add.right_type()),
+                &mut encoder,
+            ),
+            Ok((SerializedDimension::Dynamic(0), SerializedDimension::Dynamic(1))),
+        );
+
+        // Identity renaming retains the original diagnostic `output_name`, yet remains portable because semantic fields
+        // match canonical reconstruction.
+        let renamed_left = DimensionType::new("renamed_left", left.bounds());
+        let mut renaming = TypeIdentityRenaming::new();
+        renaming.insert(left.variable().unwrap().clone(), renamed_left.variable().unwrap().clone()).unwrap();
+        let renamed_add = add.rename_type_identities(&renaming).unwrap();
+        assert_ne!(renamed_add, DimensionAddOperation::new(renamed_add.left_type(), renamed_add.right_type()).unwrap());
+        assert_eq!(
+            encode_dimension_arithmetic(
+                &renamed_add,
+                DimensionAddOperation::new(renamed_add.left_type(), renamed_add.right_type()),
+                &mut SerializationEncoder::new(),
+            ),
+            Ok((SerializedDimension::Dynamic(0), SerializedDimension::Dynamic(1))),
+        );
+
+        // Renaming to a narrower variable leaves wider cached bounds and assertion effects on the operation, which has
+        // no wire record.
+        let refined_sub = refined_dimension_sub();
+        assert_eq!(
+            encode_dimension_arithmetic(
+                &refined_sub,
+                DimensionSubOperation::new(refined_sub.left_type(), refined_sub.right_type()),
+                &mut SerializationEncoder::new(),
+            ),
+            Err(SerializationError::unsupported("`dimension_sub` cached inference metadata")),
+        );
+    }
+
+    #[test]
+    fn test_decode_dimension_arithmetic() {
+        // Decoding rebuilds the operation from its two input dimensions through the constructor.
+        let decoder = SerializationDecoder::from_variables(vec![
+            SerializedDimensionVariable::new("left", 2, Some(9)),
+            SerializedDimensionVariable::new("right", 1, Some(5)),
+        ])
+        .unwrap();
+        let left = DimensionType::from(decoder.variable(0).unwrap());
+        let right = DimensionType::from(decoder.variable(1).unwrap());
+        assert_eq!(
+            decode_dimension_arithmetic(
+                SerializedDimension::Dynamic(0),
+                SerializedDimension::Dynamic(1),
+                &decoder,
+                DimensionAddOperation::new,
+            ),
+            Ok(DimensionAddOperation::new(&left, &right).unwrap()),
+        );
+
+        // Impossible static bounds are rejected during decoding through the constructor.
+        assert_eq!(
+            decode_dimension_arithmetic(
+                SerializedDimension::Static(1),
+                SerializedDimension::Static(3),
+                &SerializationDecoder::new(Vec::new()),
+                DimensionSubOperation::new,
+            ),
+            Err(SerializationError::Type(
+                DimensionError::RequirementViolation {
+                    message: "1 >= 3 is impossible from declared bounds".to_string(),
+                }
+                .into(),
+            )),
+        );
     }
 }

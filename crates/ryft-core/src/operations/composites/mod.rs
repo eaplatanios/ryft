@@ -61,8 +61,9 @@ pub use configurations::{
     SymbolicZeroJvp, SymbolicZeroVjp,
 };
 pub use operations::{
-    COMPOSITE_OPERATION_NAME, COMPOSITE_TRANSPOSE_OPERATION_NAME, CompositeConversion, CompositeJvpRule,
-    CompositeOperation, CompositeOperationKey, CompositeTransposeOperation, NamedCompositeOperation,
+    COMPOSITE_OPERATION_NAME, COMPOSITE_TRANSPOSE_OPERATION_NAME, CompositeBatchingKey, CompositeBatchingLevelKey,
+    CompositeConversion, CompositeJvpRule, CompositeOperation, CompositeOperationKey, CompositeTransposeOperation,
+    NamedCompositeOperation,
 };
 pub use rules::{
     CompositeAttribute, CompositeBody, CompositeKey, CustomRuleDefinition, CustomRuleReference, CustomRuleRegistration,

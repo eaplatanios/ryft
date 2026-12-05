@@ -9,8 +9,8 @@ use ryft_macros::capability;
 use crate::arrays::{
     Array, ArrayBatch, ArrayBatchingPolicy, ArrayExtentBatchingPolicy, ArrayIrBatch, ArrayIrBatchingPolicy,
     ArrayIrContext, ArrayIrType, ArrayIrValue, ArrayMemberType, ArrayReferenceTransform, ArraySliceAxis, ArrayType,
-    DataType, Dimension, DimensionType, DimensionValue, LinearResiduals, MeshAxisType, Shape, Sharding,
-    ShardingDimension, StaticShape,
+    DataType, Dimension, DimensionType, DimensionValue, LinearResiduals, MeshAxisType, SerializedDimension, Shape,
+    Sharding, ShardingDimension, StaticShape,
 };
 use crate::axes::Axis;
 use crate::batching::{
@@ -60,8 +60,9 @@ use crate::operations::sharding::reshard::Reshard;
 use crate::partial::{PartialValue, PartiallyEvaluatableOperation};
 use crate::programs::{
     Concretizable, EffectClass, EffectClasses, Effects, EmptyRegionDriver, MaybeZero, Operation, OperationFormatter,
-    OperationProjection, OperationProvider, ProgramError, RegionInterface, Type, TypeError, Typed, Value,
-    ValueDomainDispatch, ValueProjection, deserialize_bounded_records,
+    OperationProjection, OperationProvider, ProgramError, RegionInterface, SerializationDecoder, SerializationEncoder,
+    SerializationError, Type, TypeError, Typed, Value, ValueDomainDispatch, ValueProjection,
+    deserialize_bounded_records,
 };
 use crate::tracing::{NestedTracingContext, Tracer, TracingContext};
 
@@ -135,6 +136,32 @@ impl SliceOperation {
     #[inline]
     pub fn strides(&self) -> &[usize] {
         self.strides.as_slice()
+    }
+
+    /// Encodes this [`SliceOperation`] into its [`SerializedSliceOperation`] wire representation using `encoder`.
+    pub(crate) fn encode(
+        &self,
+        encoder: &mut SerializationEncoder,
+    ) -> Result<SerializedSliceOperation, SerializationError> {
+        encoder.validate_records(self.start_indices.len())?;
+        encoder.validate_records(self.limits.len())?;
+        encoder.validate_records(self.strides.len())?;
+        Ok(SerializedSliceOperation {
+            start_indices: self.start_indices.clone(),
+            limits: self.limits.iter().map(|limit| limit.encode(encoder)).collect::<Result<_, _>>()?,
+            strides: self.strides.clone(),
+        })
+    }
+
+    /// Reconstructs and validates a [`SliceOperation`] from its `wire` representation using `decoder`.
+    pub(crate) fn decode(
+        wire: SerializedSliceOperation,
+        decoder: &SerializationDecoder,
+    ) -> Result<Self, SerializationError> {
+        decoder.validate_records(wire.start_indices.len())?;
+        decoder.validate_records(wire.strides.len())?;
+        let limits = Shape::decode(wire.limits, decoder)?.dimensions().to_vec();
+        Ok(Self::new(wire.start_indices, limits).with_strides(wire.strides)?)
     }
 
     /// Returns the limits of this [`SliceOperation`] refined against `input_type`. A dynamic limit keeps its axis whole,
@@ -565,6 +592,26 @@ where
             accumulators,
         )
     }
+}
+
+/// Wire representation of a [`SliceOperation`]. [`SliceOperation`] uses [`SerializedSliceOperation`] rather
+/// than deriving [`Serialize`] and [`Deserialize`] directly because its [`Dimension`] limits carry symbolic
+/// [`DimensionVariable`](crate::DimensionVariable)s that must resolve through the shared [`SerializationEncoder`]
+/// and [`SerializationDecoder`] identity table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SerializedSliceOperation {
+    /// First selected index of each axis.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    start_indices: Vec<usize>,
+
+    /// Exclusive limit of each axis.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    limits: Vec<SerializedDimension>,
+
+    /// Distance between consecutive selected indices of each axis.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    strides: Vec<usize>,
 }
 
 /// Represents the ability to extract a (possibly strided) sub-array using static start and stride values and
@@ -1286,7 +1333,7 @@ impl<
 /// Determines how a [`DynamicSliceOperation`] over dimension-valued starts resolves its start coordinates against the
 /// input's logical extents. Dimension starts are non-negative by construction, so no negative-index policy applies to
 /// that form.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DynamicSliceBounds {
     /// Clamp each start so the entire requested window fits. The window itself must fit the input.
     Clamp,
@@ -1306,12 +1353,22 @@ pub const DYNAMIC_SLICE_OPERATION_NAME: &str = "dynamic_slice";
 /// an enclosing reference accumulator without constructing a dense zero gradient. It currently reads and replaces the
 /// complete referent, which may copy storage in eager execution. Value accumulators use the ordinary projected
 /// transpose rule. Refer to [`DynamicSlice`] for more information.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+///
+/// Note that both forms share one wire record, and a deserialized [`DynamicSliceOperation`] is untrusted until type
+/// inference accepts it. The homogeneous form never reads the strides, the bounds policy, or the assertion requirement,
+/// and the mixed form never reads the sizes or the negative-index policy, so inference rejects an operation whose
+/// unread fields differ from what the constructors of its form produce. Inference also checks the sizes and the
+/// strides against the input rank before anything indexes them, rejects a zero stride, and rejects a mixed operation
+/// without a runtime assertion whose input types do not prove its window.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, bound = "")]
 pub struct DynamicSliceOperation<T: Type = ArrayType> {
     /// Refer to the documentation of [`sizes`](DynamicSliceOperation::<ArrayType>::sizes) for more information.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     sizes: Vec<usize>,
 
     /// Refer to the documentation of [`strides`](DynamicSliceOperation::<ArrayIrType>::strides) for more information.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     strides: Vec<usize>,
 
     /// Refer to the documentation of [`bounds`](Self::bounds) for more information.
@@ -1325,6 +1382,7 @@ pub struct DynamicSliceOperation<T: Type = ArrayType> {
     requires_runtime_assertion: bool,
 
     /// [`PhantomData`] marker tying this [`Operation`] to the [`Type`] universe in which it is valid.
+    #[serde(skip)]
     marker: PhantomData<fn() -> T>,
 }
 
@@ -1667,12 +1725,23 @@ impl Operation for DynamicSliceOperation<ArrayType> {
         region_interfaces: &[RegionInterface<ArrayType>],
     ) -> Result<Vec<ArrayType>, TypeError> {
         check_count!("region", region_interfaces, 0, TypeError);
+
+        // The homogeneous form never reads these fields and its constructor leaves them empty, clamping, and cleared,
+        // so only a forged record can change them.
+        if !self.strides.is_empty() || self.bounds != DynamicSliceBounds::Clamp || self.requires_runtime_assertion {
+            return Err(TypeError::invalid(format!(
+                "`{DYNAMIC_SLICE_OPERATION_NAME}` over arrays must have no strides, clamped bounds, and no runtime \
+                 assertion requirement",
+            )));
+        }
+
         if input_types.is_empty() {
             return Err(TypeError::invalid(format!(
                 "`{DYNAMIC_SLICE_OPERATION_NAME}` expects an array input followed by its start index inputs \
                  but got no inputs",
             )));
         }
+
         match input_types[0].dynamic_slice(&input_types[1..], self.sizes.as_slice()) {
             Ok(output_type) => Ok(vec![output_type]),
             Err(ProgramError::Type(error)) => Err(error),
@@ -2201,9 +2270,20 @@ impl Operation for DynamicSliceOperation<ArrayIrType> {
         region_interfaces: &[RegionInterface<ArrayIrType>],
     ) -> Result<Vec<ArrayIrType>, TypeError> {
         check_count!("region", region_interfaces, 0, TypeError);
+
+        // The mixed form takes its sizes as dimension inputs and never reads a negative-index policy, and its
+        // constructor leaves the stored sizes empty and the policy set, so only a forged record can change them.
+        if !self.sizes.is_empty() || !self.allow_negative_indices {
+            return Err(TypeError::invalid(format!(
+                "`{DYNAMIC_SLICE_OPERATION_NAME}` over array IR values must have no stored sizes and must keep its \
+                 negative-index policy",
+            )));
+        }
+
         let Some(input_type) = input_types.first() else {
             return Err(TypeError::invalid(format!("`{DYNAMIC_SLICE_OPERATION_NAME}` expects an array input")));
         };
+
         let input_type = <&ArrayType>::try_from(input_type)?;
         if self.strides.len() != input_type.rank() {
             return Err(TypeError::invalid(format!(
@@ -2213,6 +2293,13 @@ impl Operation for DynamicSliceOperation<ArrayIrType> {
                 input_type.rank(),
             )));
         }
+
+        if let Some(axis) = self.strides.iter().position(|stride| *stride == 0) {
+            return Err(TypeError::invalid(format!(
+                "`{DYNAMIC_SLICE_OPERATION_NAME}` stride must be positive on axis {axis}",
+            )));
+        }
+
         check_count!("input", input_types, 1 + 2 * input_type.rank(), TypeError);
 
         let starts = &input_types[1..1 + input_type.rank()];
@@ -4601,8 +4688,9 @@ mod tests {
     use crate::operations::references::{ReferenceNew, ReferenceRead};
     use crate::parameters::Placeholder;
     use crate::programs::{
-        EmptyRegionDriver, ProgramBuilder, ProgramError, ReferenceDischargeContext, ReferenceDischargeValue,
-        ReferenceDischargeableOperation, Typed, TypedProgram,
+        EmptyRegionDriver, MAXIMUM_SERIALIZED_RECORDS, ProgramBuilder, ProgramError, ReferenceDischargeContext,
+        ReferenceDischargeValue, ReferenceDischargeableOperation, SerializableOperation, SerializedDimensionVariable,
+        Typed, TypedProgram,
     };
     use crate::tracing::{DomainTracingContext, Trace};
 
@@ -4700,6 +4788,108 @@ mod tests {
         assert_eq!(
             strided.infer_output_types(std::slice::from_ref(&vector_type), &[]),
             Ok(vec![ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Static(3)]))]),
+        );
+    }
+
+    #[test]
+    fn test_slice_operation_encode() {
+        // Dynamic limits encode as identity table indices, so the encoder registers the variable they reference.
+        let rows = DimensionVariable::new("rows", DimensionBounds::positive(Some(8)).unwrap());
+        let operation = SliceOperation::new(vec![0, 1], vec![Dimension::Dynamic(rows), Dimension::Static(6)])
+            .with_strides(vec![1, 2])
+            .unwrap();
+        let mut encoder = SerializationEncoder::new();
+        let wire = operation.encode(&mut encoder).unwrap();
+        assert_eq!(
+            serde_json::to_value(&wire).unwrap(),
+            serde_json::json!({
+                "start_indices": [0, 1],
+                "limits": [{ "Dynamic": 0 }, { "Static": 6 }],
+                "strides": [1, 2],
+            }),
+        );
+        assert_eq!(encoder.into_variables(), vec![SerializedDimensionVariable::new("rows", 1, Some(8))]);
+
+        // Record budgets account for `start_indices`, `limits`, and `strides`.
+        let static_slice = SliceOperation::new(vec![0, 1], vec![2usize, 4]);
+        let mut budget_encoder = SerializationEncoder::new();
+        budget_encoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 6).unwrap();
+        static_slice.encode(&mut budget_encoder).unwrap();
+        assert_eq!(
+            budget_encoder.validate_records(1),
+            Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+    }
+
+    #[test]
+    fn test_slice_operation_decode() {
+        // Dynamic limits resolve through the decoder's identity table.
+        let rows = DimensionVariable::new("rows", DimensionBounds::positive(Some(8)).unwrap());
+        let wire = serde_json::from_value::<SerializedSliceOperation>(serde_json::json!({
+            "start_indices": [0, 1],
+            "limits": [{ "Dynamic": 0 }, { "Static": 6 }],
+            "strides": [1, 2],
+        }))
+        .unwrap();
+        assert_eq!(
+            SliceOperation::decode(wire, &SerializationDecoder::new(vec![rows.clone()])),
+            Ok(SliceOperation::new(vec![0, 1], vec![Dimension::Dynamic(rows), Dimension::Static(6)])
+                .with_strides(vec![1, 2])
+                .unwrap()),
+        );
+
+        // Zero strides and mismatched stride lengths are rejected by the constructor that decode reuses, and unknown
+        // fields are rejected by serde.
+        assert_eq!(
+            SliceOperation::decode(
+                SerializedSliceOperation {
+                    start_indices: vec![0],
+                    limits: vec![SerializedDimension::Static(2)],
+                    strides: vec![0],
+                },
+                &SerializationDecoder::new(Vec::new()),
+            ),
+            Err(SerializationError::Program(ProgramError::Type(TypeError::invalid(format!(
+                "`{SLICE_OPERATION_NAME}` strides must be at least 1 but axis 0 has stride 0",
+            ))))),
+        );
+        assert_eq!(
+            SliceOperation::decode(
+                SerializedSliceOperation {
+                    start_indices: vec![0, 1],
+                    limits: vec![SerializedDimension::Static(2), SerializedDimension::Static(3)],
+                    strides: vec![1],
+                },
+                &SerializationDecoder::new(Vec::new()),
+            ),
+            Err(SerializationError::Program(ProgramError::Type(TypeError::invalid(format!(
+                "`{SLICE_OPERATION_NAME}` `strides` has length 1 but `start_indices` has length 2",
+            ))))),
+        );
+        assert!(
+            serde_json::from_str::<SerializedSliceOperation>(
+                r#"{"start_indices":[],"limits":[],"strides":[],"extra":1}"#,
+            )
+            .is_err()
+        );
+
+        // Record budgets account for `start_indices`, `limits`, and `strides`.
+        let budget_decoder = SerializationDecoder::new(Vec::new());
+        budget_decoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 6).unwrap();
+        assert_eq!(
+            SliceOperation::decode(
+                SerializedSliceOperation {
+                    start_indices: vec![0, 1],
+                    limits: vec![SerializedDimension::Static(2), SerializedDimension::Static(4)],
+                    strides: vec![1, 1],
+                },
+                &budget_decoder,
+            ),
+            Ok(SliceOperation::new(vec![0, 1], vec![2usize, 4])),
+        );
+        assert_eq!(
+            budget_decoder.validate_records(1),
+            Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
     }
 
@@ -5595,6 +5785,14 @@ mod tests {
     }
 
     #[test]
+    fn test_update_slice_operation_serialization() {
+        let operation = UpdateSliceOperation::new(vec![1, 2]);
+        let encoded = serde_json::to_value(&operation).unwrap();
+        assert_eq!(encoded, serde_json::json!([1, 2]));
+        assert_eq!(serde_json::from_value::<UpdateSliceOperation>(encoded).unwrap(), operation);
+    }
+
+    #[test]
     fn test_update_slice_type_inference() {
         let operation = UpdateSliceOperation::new(vec![0, 1]);
         // Type inference validates that the update fits and returns the input type, and the type-level (abstract)
@@ -6317,6 +6515,166 @@ mod tests {
                 in (%3)
             "}
             .trim_end(),
+        );
+    }
+
+    #[test]
+    fn test_dynamic_slice_operation_serialization() {
+        // The homogeneous form encodes its sizes and its negative-index policy. The fields that only the mixed form
+        // reads keep the values that the homogeneous constructor produces.
+        for allow_negative_indices in [true, false] {
+            let operation = DynamicSliceOperation::new(vec![2, 3]).with_allow_negative_indices(allow_negative_indices);
+            let encoded = serde_json::to_value(&operation).unwrap();
+            assert_eq!(
+                encoded,
+                serde_json::json!({
+                    "sizes": [2, 3],
+                    "strides": [],
+                    "bounds": "Clamp",
+                    "allow_negative_indices": allow_negative_indices,
+                    "requires_runtime_assertion": false,
+                }),
+            );
+            let decoded = serde_json::from_value::<DynamicSliceOperation>(encoded).unwrap();
+            assert_eq!(decoded, operation);
+        }
+
+        // A homogeneous record that changes a field which only the mixed form reads decodes, and type inference
+        // rejects it because no constructor produces it.
+        for (field, value) in [
+            ("strides", serde_json::json!([1, 1])),
+            ("bounds", serde_json::json!("Checked")),
+            ("requires_runtime_assertion", serde_json::json!(true)),
+        ] {
+            let mut record = serde_json::to_value(DynamicSliceOperation::new(vec![2, 3])).unwrap();
+            record[field] = value;
+            let forged = serde_json::from_value::<DynamicSliceOperation>(record).unwrap();
+            assert_eq!(
+                forged.infer_output_types(
+                    &[
+                        ArrayType::new_static(DataType::F32, [4, 4]),
+                        ArrayType::scalar(DataType::I32),
+                        ArrayType::scalar(DataType::I32),
+                    ],
+                    &[],
+                ),
+                Err(TypeError::invalid(format!(
+                    "`{DYNAMIC_SLICE_OPERATION_NAME}` over arrays must have no strides, clamped bounds, and no \
+                     runtime assertion requirement",
+                ))),
+            );
+        }
+
+        // The mixed form encodes its strides, its bounds policy, and its assertion requirement, both when the input
+        // types prove its window and when they do not.
+        let input_types: Vec<ArrayIrType> = vec![
+            ArrayType::new_static(DataType::F32, [4]).into(),
+            DimensionValue::constant(1).unwrap().r#type().into_owned().into(),
+            DimensionValue::constant(2).unwrap().r#type().into_owned().into(),
+        ];
+        let conservative = DynamicSliceOperation::<ArrayIrType>::from_rank(1).with_strides(vec![2]).unwrap();
+        let proven = conservative.clone().with_input_types(&input_types).unwrap();
+        assert!(!proven.requires_runtime_assertion());
+        for (operation, expected_assertion) in [(&proven, false), (&conservative, true)] {
+            let encoded = serde_json::to_value(operation).unwrap();
+            assert_eq!(
+                encoded,
+                serde_json::json!({
+                    "sizes": [],
+                    "strides": [2],
+                    "bounds": "Checked",
+                    "allow_negative_indices": true,
+                    "requires_runtime_assertion": expected_assertion,
+                }),
+            );
+            let decoded = serde_json::from_value::<DynamicSliceOperation<ArrayIrType>>(encoded).unwrap();
+            assert_eq!(&decoded, operation);
+            assert_eq!(
+                decoded.infer_output_types(&input_types, &[]),
+                Ok(vec![ArrayType::new_static(DataType::F32, [2]).into()]),
+            );
+        }
+        let clamped = conservative.clone().with_bounds(DynamicSliceBounds::Clamp);
+        assert_eq!(serde_json::to_value(&clamped).unwrap()["bounds"], serde_json::json!("Clamp"));
+
+        // A mixed record that changes a field which only the homogeneous form reads decodes, and type inference
+        // rejects it because no constructor produces it.
+        for (field, value) in [("sizes", serde_json::json!([2])), ("allow_negative_indices", serde_json::json!(false))]
+        {
+            let mut record = serde_json::to_value(&conservative).unwrap();
+            record[field] = value;
+            let forged = serde_json::from_value::<DynamicSliceOperation<ArrayIrType>>(record).unwrap();
+            assert_eq!(
+                forged.infer_output_types(&input_types, &[]),
+                Err(TypeError::invalid(format!(
+                    "`{DYNAMIC_SLICE_OPERATION_NAME}` over array IR values must have no stored sizes and must keep \
+                     its negative-index policy",
+                ))),
+            );
+        }
+
+        // A zero stride decodes, and type inference rejects it before any rule divides by it.
+        let mut record = serde_json::to_value(&conservative).unwrap();
+        record["strides"] = serde_json::json!([0]);
+        let forged = serde_json::from_value::<DynamicSliceOperation<ArrayIrType>>(record).unwrap();
+        assert_eq!(
+            forged.infer_output_types(&input_types, &[]),
+            Err(TypeError::invalid(format!("`{DYNAMIC_SLICE_OPERATION_NAME}` stride must be positive on axis 0"))),
+        );
+
+        // A forged mixed record without a runtime assertion decodes, and type inference rejects it for inputs that
+        // do not prove its window.
+        let mut unproven_input_types = input_types.clone();
+        unproven_input_types[1] = DimensionType::new("start", DimensionBounds::new(0, Some(4)).unwrap()).into();
+        let forged =
+            serde_json::from_value::<DynamicSliceOperation<ArrayIrType>>(serde_json::to_value(&proven).unwrap())
+                .unwrap();
+        assert_eq!(
+            forged.infer_output_types(&unproven_input_types, &[]),
+            Err(TypeError::invalid(format!(
+                "`{DYNAMIC_SLICE_OPERATION_NAME}` was constructed without a runtime window check but these input \
+                 types require one",
+            ))),
+        );
+
+        // Unknown fields are rejected during deserialization.
+        let mut record = serde_json::to_value(DynamicSliceOperation::new(vec![1])).unwrap();
+        record["extra"] = serde_json::json!(1);
+        assert!(serde_json::from_value::<DynamicSliceOperation>(record).is_err());
+
+        // Both directions charge the sizes of the homogeneous form against the record budget.
+        let operation = ArrayOperation::<Array>::DynamicSlice(DynamicSliceOperation::new(vec![2, 3]));
+        let mut encoder = SerializationEncoder::new();
+        encoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 2).unwrap();
+        let wire = operation.encode_operation(&[], &mut encoder).unwrap();
+        assert_eq!(
+            encoder.validate_records(1),
+            Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+        let decoder = SerializationDecoder::new(Vec::new());
+        decoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 2).unwrap();
+        assert_eq!(ArrayOperation::decode_operation(wire, &[], &decoder), Ok(operation));
+        assert_eq!(
+            decoder.validate_records(1),
+            Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+
+        // Both directions charge the strides of the mixed form against the record budget.
+        let stride_count = conservative.strides().len();
+        let operation = ArrayIrOperation::<Array>::DynamicSlice(conservative);
+        let mut encoder = SerializationEncoder::new();
+        encoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - stride_count).unwrap();
+        let wire = operation.encode_operation(&[], &mut encoder).unwrap();
+        assert_eq!(
+            encoder.validate_records(1),
+            Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
+        );
+        let decoder = SerializationDecoder::new(Vec::new());
+        decoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - stride_count).unwrap();
+        assert_eq!(ArrayIrOperation::decode_operation(wire, &[], &decoder), Ok(operation));
+        assert_eq!(
+            decoder.validate_records(1),
+            Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
     }
 
@@ -9377,6 +9735,20 @@ mod tests {
                 in (%4)
             "}
             .trim_end(),
+        );
+    }
+
+    #[test]
+    fn test_dynamic_update_slice_operation_serialization() {
+        for allow_negative_indices in [true, false] {
+            let operation = DynamicUpdateSliceOperation::new().with_allow_negative_indices(allow_negative_indices);
+            let encoded = serde_json::to_value(operation).unwrap();
+            assert_eq!(encoded, serde_json::json!({ "allow_negative_indices": allow_negative_indices }));
+            assert_eq!(serde_json::from_value::<DynamicUpdateSliceOperation>(encoded).unwrap(), operation);
+        }
+        assert!(
+            serde_json::from_str::<DynamicUpdateSliceOperation>(r#"{"allow_negative_indices":true,"extra":1}"#)
+                .is_err()
         );
     }
 

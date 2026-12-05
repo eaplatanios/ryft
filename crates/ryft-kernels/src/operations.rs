@@ -48,7 +48,7 @@ use ryft_macros::Operation;
 use serde::{Deserialize, Serialize};
 
 use crate::calls::{KernelCallOperation, KernelCallOperationKey, KernelDefinition};
-use crate::indexing::{SerializedTileOperation, TileLoadOperation, TileStoreOperation};
+use crate::indexing::{TileLoadOperation, TileStoreOperation};
 use crate::memory::{
     AsyncCopyOperation, MaskedAtomicAddUpdateOperation, MaskedLoadOperation, MaskedStoreOperation, MaskedSwapOperation,
     ScratchOperation, SerializedScratchOperation, WaitOperation, WindowMaskOperation,
@@ -808,11 +808,11 @@ pub enum SerializedKernelOperation {
     /// [`ScratchOperation`].
     Scratch(SerializedScratchOperation),
 
-    /// [`TileLoadOperation`].
-    TileLoad(SerializedTileOperation),
+    /// [`TileLoadOperation`], whose source transforms are stored on the enclosing instruction.
+    TileLoad(TileLoadOperation),
 
-    /// [`TileStoreOperation`].
-    TileStore(SerializedTileOperation),
+    /// [`TileStoreOperation`], whose destination transforms are stored on the enclosing instruction.
+    TileStore(TileStoreOperation),
 
     /// [`AsyncCopyOperation`], whose source and destination access paths are stored on the enclosing instruction.
     AsyncCopy,
@@ -868,8 +868,14 @@ impl<Extension: KernelExtension> SerializableOperation<ArrayIrValue<Array>> for 
                 return Err(SerializationError::unsupported(format!("nested `{}`", operation.name())));
             }
             Self::Scratch(operation) => SerializedKernelOperation::Scratch(operation.encode(encoder)?),
-            Self::TileLoad(operation) => SerializedKernelOperation::TileLoad(operation.encode(encoder)?),
-            Self::TileStore(operation) => SerializedKernelOperation::TileStore(operation.encode(encoder)?),
+            Self::TileLoad(operation) => {
+                encoder.validate_records(operation.block_shape().len())?;
+                SerializedKernelOperation::TileLoad(operation.clone().with_transforms(Vec::new()))
+            }
+            Self::TileStore(operation) => {
+                encoder.validate_records(operation.block_shape().len())?;
+                SerializedKernelOperation::TileStore(operation.clone().with_transforms(Vec::new()))
+            }
             Self::AsyncCopy(_) => SerializedKernelOperation::AsyncCopy,
             Self::Wait(_) => SerializedKernelOperation::Wait,
             Self::MaskedLoad(_) => SerializedKernelOperation::MaskedLoad,
@@ -899,8 +905,14 @@ impl<Extension: KernelExtension> SerializableOperation<ArrayIrValue<Array>> for 
                 Self::Portable(ArrayIrOperation::decode_operation(wire, input_types, decoder)?)
             }
             SerializedKernelOperation::Scratch(wire) => Self::Scratch(ScratchOperation::decode(wire, decoder)?),
-            SerializedKernelOperation::TileLoad(wire) => Self::TileLoad(TileLoadOperation::decode(wire, decoder)?),
-            SerializedKernelOperation::TileStore(wire) => Self::TileStore(TileStoreOperation::decode(wire, decoder)?),
+            SerializedKernelOperation::TileLoad(operation) => {
+                decoder.validate_records(operation.block_shape().len())?;
+                Self::TileLoad(operation)
+            }
+            SerializedKernelOperation::TileStore(operation) => {
+                decoder.validate_records(operation.block_shape().len())?;
+                Self::TileStore(operation)
+            }
             SerializedKernelOperation::AsyncCopy => Self::AsyncCopy(AsyncCopyOperation::new()),
             SerializedKernelOperation::Wait => Self::Wait(WaitOperation::new()),
             SerializedKernelOperation::MaskedLoad => Self::MaskedLoad(MaskedLoadOperation::new()),

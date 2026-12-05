@@ -80,9 +80,8 @@ use ryft_core::{
     Array, ArrayIrType, ArrayIrValue, ArrayReferenceTransform, ArraySliceAxis, ArrayType, DataType, EagerContext,
     EffectClass, EffectClasses, Effects, InterpretableOperation, InterpretationDriver, MAX_DIMENSION_EXTENT,
     MeshAxisType, Operation, OperationFormatter, Pad, ProgramError, ReferenceAccessDescriptor, ReferenceAccessMode,
-    ReferenceAccessOperation, ReferenceEffect, ReferenceTransform, RegionInterface, SerializationDecoder,
-    SerializationEncoder, SerializationError, Sharding, ShardingDimension, Slice, TypeError, Typed, UnreducedKind,
-    deserialize_bounded_records, infer_reference_view_type,
+    ReferenceAccessOperation, ReferenceEffect, ReferenceTransform, RegionInterface, SerializationError, Sharding,
+    ShardingDimension, Slice, TypeError, Typed, UnreducedKind, deserialize_bounded_records, infer_reference_view_type,
 };
 use serde::{Deserialize, Serialize};
 
@@ -102,15 +101,24 @@ pub const TILE_LOAD_OPERATION_NAME: &str = "tile_load";
 /// constructed or accessed. Initialization validation conservatively requires the entire source view to be initialized,
 /// because the selection is dynamic. The operation declares an ordered assertion for its window check unless
 /// [`TileLoadOperation::with_input_types`] proves that check unnecessary.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+///
+/// Note that the wire record of a [`TileLoadOperation`] omits its source transforms, which a document stores with the
+/// reference accesses of the instruction and reattaches after decoding. A deserialized [`TileLoadOperation`] is
+/// untrusted until type inference accepts it. Inference rejects a block extent that exceeds the canonical dimension
+/// width, and finalizing a decoded operation without a runtime window check verifies that its input types prove
+/// every window valid.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TileLoadOperation {
     /// Static logical shape of each result tile.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     block_shape: Vec<usize>,
 
     /// Whether coordinates outside the source are rejected or filled explicitly.
     boundary_policy: BoundaryPolicy,
 
     /// Ordered selections applied to the source before selecting the tile window.
+    #[serde(skip)]
     transforms: Vec<ArrayReferenceTransform>,
 
     /// Whether execution must check the window of each axis. Initialized conservatively to `true` and refined by
@@ -133,19 +141,6 @@ impl TileLoadOperation {
             )));
         }
         Ok(Self { block_shape, boundary_policy, transforms: Vec::new(), requires_runtime_assertion: true })
-    }
-
-    /// Reconstructs and validates a [`TileLoadOperation`] from its [`SerializedTileOperation`] wire representation
-    /// using `decoder`. Reference access transforms are reattached afterward and verified by
-    /// [`Self::finalize_decoded`].
-    pub(crate) fn decode(
-        wire: SerializedTileOperation,
-        decoder: &SerializationDecoder,
-    ) -> Result<Self, SerializationError> {
-        decoder.validate_records(wire.block_shape.len())?;
-        let mut operation = Self::new(wire.block_shape, wire.boundary_policy)?;
-        operation.requires_runtime_assertion = wire.requires_runtime_assertion;
-        Ok(operation)
     }
 
     /// Replaces the source selections applied before the tile window.
@@ -207,19 +202,6 @@ impl TileLoadOperation {
     #[inline]
     pub fn requires_runtime_assertion(&self) -> bool {
         self.requires_runtime_assertion
-    }
-
-    /// Encodes this [`TileLoadOperation`] into its [`SerializedTileOperation`] wire representation using `encoder`.
-    pub(crate) fn encode(
-        &self,
-        encoder: &mut SerializationEncoder,
-    ) -> Result<SerializedTileOperation, SerializationError> {
-        encoder.validate_records(self.block_shape.len())?;
-        Ok(SerializedTileOperation {
-            block_shape: self.block_shape.clone(),
-            boundary_policy: self.boundary_policy,
-            requires_runtime_assertion: self.requires_runtime_assertion,
-        })
     }
 
     /// Verifies after reference transforms are reattached that a decoded [`TileLoadOperation`] without a runtime
@@ -284,6 +266,11 @@ impl Operation for TileLoadOperation {
         input_types: &[ArrayIrType],
         region_interfaces: &[RegionInterface<ArrayIrType>],
     ) -> Result<Vec<ArrayIrType>, TypeError> {
+        if self.block_shape.iter().any(|&extent| extent > MAX_DIMENSION_EXTENT) {
+            return Err(TypeError::invalid(format!(
+                "`{TILE_LOAD_OPERATION_NAME}` block shape exceeds the canonical dimension width",
+            )));
+        }
         let rank = self.block_shape.len();
         let binding_count = self.transforms.iter().map(|transform| transform.binding_count()).sum::<usize>();
         check_count!("input", input_types, rank + 2 + binding_count, TypeError);
@@ -554,15 +541,24 @@ pub const TILE_STORE_OPERATION_NAME: &str = "tile_store";
 /// that intersection is empty. No out-of-bounds reference is constructed or accessed. The operation declares an
 /// ordered assertion for its window check unless [`TileStoreOperation::with_input_types`] proves that check
 /// unnecessary.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+///
+/// Note that the wire record of a [`TileStoreOperation`] omits its destination transforms, which a document stores
+/// with the reference accesses of the instruction and reattaches after decoding. A deserialized
+/// [`TileStoreOperation`] is untrusted until type inference accepts it. Inference rejects a block extent that exceeds
+/// the canonical dimension width, and finalizing a decoded operation without a runtime window check verifies that
+/// its input types prove every window valid.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TileStoreOperation {
     /// Static logical shape of each stored tile.
+    #[serde(deserialize_with = "deserialize_bounded_records")]
     block_shape: Vec<usize>,
 
     /// Whether coordinates outside the destination are rejected or clipped.
     boundary_policy: BoundaryPolicy,
 
     /// Ordered selections applied to the destination before selecting the tile window.
+    #[serde(skip)]
     transforms: Vec<ArrayReferenceTransform>,
 
     /// Whether execution must check the window of each axis. Initialized conservatively to `true` and refined by
@@ -585,19 +581,6 @@ impl TileStoreOperation {
             )));
         }
         Ok(Self { block_shape, boundary_policy, transforms: Vec::new(), requires_runtime_assertion: true })
-    }
-
-    /// Reconstructs and validates a [`TileStoreOperation`] from its [`SerializedTileOperation`] wire representation
-    /// using `decoder`. Reference access transforms are reattached afterward and verified by
-    /// [`Self::finalize_decoded`].
-    pub(crate) fn decode(
-        wire: SerializedTileOperation,
-        decoder: &SerializationDecoder,
-    ) -> Result<Self, SerializationError> {
-        decoder.validate_records(wire.block_shape.len())?;
-        let mut operation = Self::new(wire.block_shape, wire.boundary_policy)?;
-        operation.requires_runtime_assertion = wire.requires_runtime_assertion;
-        Ok(operation)
     }
 
     /// Replaces the destination selections applied before the tile window.
@@ -658,19 +641,6 @@ impl TileStoreOperation {
     #[inline]
     pub fn requires_runtime_assertion(&self) -> bool {
         self.requires_runtime_assertion
-    }
-
-    /// Encodes this [`TileStoreOperation`] into its [`SerializedTileOperation`] wire representation using `encoder`.
-    pub(crate) fn encode(
-        &self,
-        encoder: &mut SerializationEncoder,
-    ) -> Result<SerializedTileOperation, SerializationError> {
-        encoder.validate_records(self.block_shape.len())?;
-        Ok(SerializedTileOperation {
-            block_shape: self.block_shape.clone(),
-            boundary_policy: self.boundary_policy,
-            requires_runtime_assertion: self.requires_runtime_assertion,
-        })
     }
 
     /// Verifies after reference transforms are reattached that a decoded [`TileStoreOperation`] without a runtime
@@ -735,6 +705,11 @@ impl Operation for TileStoreOperation {
         input_types: &[ArrayIrType],
         region_interfaces: &[RegionInterface<ArrayIrType>],
     ) -> Result<Vec<ArrayIrType>, TypeError> {
+        if self.block_shape.iter().any(|&extent| extent > MAX_DIMENSION_EXTENT) {
+            return Err(TypeError::invalid(format!(
+                "`{TILE_STORE_OPERATION_NAME}` block shape exceeds the canonical dimension width",
+            )));
+        }
         let rank = self.block_shape.len();
         let binding_count = self.transforms.iter().map(|transform| transform.binding_count()).sum::<usize>();
         check_count!("input", input_types, rank + 2 + binding_count, TypeError);
@@ -994,21 +969,6 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
         target.write(valid_tile)?;
         Ok(vec![])
     }
-}
-
-/// Wire representation shared by [`TileLoadOperation`] and [`TileStoreOperation`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SerializedTileOperation {
-    /// Static shape of the accessed tile.
-    #[serde(deserialize_with = "deserialize_bounded_records")]
-    block_shape: Vec<usize>,
-
-    /// Required handling of a tile that crosses the view boundary.
-    boundary_policy: BoundaryPolicy,
-
-    /// Whether execution retains its runtime window check.
-    requires_runtime_assertion: bool,
 }
 
 #[cfg(test)]
@@ -2197,34 +2157,25 @@ mod tests {
     }
 
     #[test]
-    fn test_tile_operations_encode_and_decode() {
+    fn test_tile_operations_serialization() {
         let reference: ArrayIrType = ReferenceType::new(ArrayType::new_static(DataType::F32, [4])).into();
         let valid_start: ArrayIrType = DimensionType::from(Dimension::Static(2)).into();
         let invalid_start: ArrayIrType = DimensionType::from(Dimension::Static(3)).into();
         let pad: ArrayIrType = ArrayType::scalar(DataType::F32).into();
         let tile: ArrayIrType = ArrayType::new_static(DataType::F32, [2]).into();
+        let transforms = vec![ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic }];
 
         // Proved `TileLoadOperation` records that it requires no runtime assertion and verifies `input_types`.
         let load = TileLoadOperation::new(vec![2], BoundaryPolicy::InBounds)
             .unwrap()
             .with_input_types(&[reference.clone(), valid_start.clone(), pad.clone()])
             .unwrap();
-        let wire = load.encode(&mut SerializationEncoder::new()).unwrap();
+        let load_json = r#"{"block_shape":[2],"boundary_policy":"InBounds","requires_runtime_assertion":false}"#;
+        assert_eq!(serde_json::to_string(&load).unwrap(), load_json);
+        let decoded = serde_json::from_str::<TileLoadOperation>(load_json).unwrap();
+        assert_eq!(decoded.clone().finalize_decoded(&[reference.clone(), valid_start.clone(), pad.clone()]), Ok(load));
         assert_eq!(
-            serde_json::to_string(&wire).unwrap(),
-            r#"{"block_shape":[2],"boundary_policy":"InBounds","requires_runtime_assertion":false}"#,
-        );
-        let decoded = TileLoadOperation::decode(wire.clone(), &SerializationDecoder::new(Vec::new()))
-            .unwrap()
-            .finalize_decoded(&[reference.clone(), valid_start.clone(), pad.clone()])
-            .unwrap();
-        assert_eq!(decoded, load);
-        assert_eq!(
-            TileLoadOperation::decode(wire, &SerializationDecoder::new(Vec::new())).unwrap().finalize_decoded(&[
-                reference.clone(),
-                invalid_start.clone(),
-                pad
-            ]),
+            decoded.finalize_decoded(&[reference.clone(), invalid_start.clone(), pad.clone()]),
             Err(SerializationError::invalid(
                 "`tile_load` record without a runtime window check has input types that do not prove its windows valid",
             )),
@@ -2235,20 +2186,46 @@ mod tests {
             .unwrap()
             .with_input_types(&[reference.clone(), valid_start.clone(), tile.clone()])
             .unwrap();
-        let wire = store.encode(&mut SerializationEncoder::new()).unwrap();
-        let decoded = TileStoreOperation::decode(wire.clone(), &SerializationDecoder::new(Vec::new()))
-            .unwrap()
-            .finalize_decoded(&[reference.clone(), valid_start, tile.clone()])
-            .unwrap();
-        assert_eq!(decoded, store);
+        let store_json = r#"{"block_shape":[2],"boundary_policy":"InBounds","requires_runtime_assertion":false}"#;
+        assert_eq!(serde_json::to_string(&store).unwrap(), store_json);
+        let decoded = serde_json::from_str::<TileStoreOperation>(store_json).unwrap();
         assert_eq!(
-            TileStoreOperation::decode(wire, &SerializationDecoder::new(Vec::new()))
-                .unwrap()
-                .finalize_decoded(&[reference, invalid_start, tile]),
+            decoded.clone().finalize_decoded(&[reference.clone(), valid_start.clone(), tile.clone()]),
+            Ok(store)
+        );
+        assert_eq!(
+            decoded.finalize_decoded(&[reference.clone(), invalid_start, tile.clone()]),
             Err(SerializationError::invalid(
                 "`tile_store` record without a runtime window check has input types that do not prove its windows \
                  valid",
             )),
+        );
+
+        // The record omits the transforms, which a document stores with the reference accesses of the instruction.
+        let masked_json = r#"{"block_shape":[2],"boundary_policy":"Masked","requires_runtime_assertion":true}"#;
+        let load = TileLoadOperation::new(vec![2], BoundaryPolicy::Masked).unwrap();
+        assert_eq!(serde_json::to_string(&load.clone().with_transforms(transforms.clone())).unwrap(), masked_json);
+        assert_eq!(serde_json::from_str::<TileLoadOperation>(masked_json).unwrap(), load);
+        let store = TileStoreOperation::new(vec![2], BoundaryPolicy::Masked).unwrap();
+        assert_eq!(serde_json::to_string(&store.clone().with_transforms(transforms)).unwrap(), masked_json);
+        assert_eq!(serde_json::from_str::<TileStoreOperation>(masked_json).unwrap(), store);
+
+        // A record with a block extent that no constructor accepts decodes, and type inference rejects it.
+        let oversized_json = format!(
+            r#"{{"block_shape":[{}],"boundary_policy":"Masked","requires_runtime_assertion":true}}"#,
+            MAX_DIMENSION_EXTENT + 1,
+        );
+        assert_eq!(
+            serde_json::from_str::<TileLoadOperation>(&oversized_json)
+                .unwrap()
+                .infer_output_types(&[reference.clone(), valid_start.clone(), pad], &[]),
+            Err(TypeError::invalid("`tile_load` block shape exceeds the canonical dimension width")),
+        );
+        assert_eq!(
+            serde_json::from_str::<TileStoreOperation>(&oversized_json)
+                .unwrap()
+                .infer_output_types(&[reference, valid_start, tile], &[]),
+            Err(TypeError::invalid("`tile_store` block shape exceeds the canonical dimension width")),
         );
     }
 }

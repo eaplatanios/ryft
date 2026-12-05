@@ -23,6 +23,8 @@ use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use serde::Serialize;
+
 use crate::arrays::{
     Array, ArrayBatch, ArrayBatchingPolicy, ArrayIrBatch, ArrayIrBatchingPolicy, ArrayIrType, ArrayIrValue,
     ArrayMemberType, ArrayType, DeviceMesh, LogicalMesh, MeshAxisType, Sharding, ShardingDimension, UnreducedKind,
@@ -63,8 +65,9 @@ use crate::programs::{
     OperationFormatter, OperationPayloadProjection, OperationProjection, OperationProvider, OutputRegionProvenance,
     Program, ProgramError, ReferenceDischargeContext, ReferenceDischargeDriver, ReferenceDischargePolicy,
     ReferenceDischargeValue, ReferenceDischargeableOperation, Region, RegionDataFlow, RegionInterface, RegionLiveness,
-    RegionRef, RegionRole, RegionSlot, Transform, TransformArtifact, Type, TypeError, TypeIdentityRenaming,
-    TypeRefinements, Typed, TypedProgram, Value, ValueProjection,
+    RegionRef, RegionRole, RegionSlot, SemanticKeyEncoder, SerializationEncoder, SerializationError, Transform,
+    TransformArtifact, Type, TypeError, TypeIdentityRenaming, TypeRefinements, Typed, TypedProgram, Value,
+    ValueProjection,
 };
 use crate::tracing::{Tracer, TracingContext};
 
@@ -534,6 +537,50 @@ impl<T: Type> CallOperation<T> {
     #[inline]
     pub fn function_mesh(&self) -> Option<&DeviceMesh> {
         self.function_mesh.as_ref()
+    }
+
+    /// Encodes this [`CallOperation`] into its [`CallOperationKey`] using `encoder`, encoding the types of its result
+    /// declarations with `encode_type`. Refer to [`CallOperationKey`] for what the key covers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SerializationError::Unsupported`] for a call that records a device mesh, because such a call names
+    /// the device assignment of one runtime, which a semantic key cannot depend on.
+    pub(crate) fn encode_key<W>(
+        &self,
+        encode_type: fn(&T, &mut SerializationEncoder) -> Result<W, SerializationError>,
+        encoder: &mut SemanticKeyEncoder,
+    ) -> Result<CallOperationKey<W>, SerializationError> {
+        if self.mesh.is_some() || self.function_mesh.is_some() {
+            return Err(SerializationError::unsupported(format!("`{CALL_OPERATION_NAME}`")));
+        }
+
+        let encoder = encoder.encoder();
+
+        let mut encode_types = |types: &[T]| {
+            types
+                .iter()
+                .map(|r#type| encode_type(r#type, encoder))
+                .collect::<Result<Vec<_>, SerializationError>>()
+        };
+
+        let output_types = match &self.output_types {
+            None => None,
+            Some(types) => Some(CallTypeBindingsKey {
+                inputs: encode_types(types.inputs.as_ref())?,
+                outputs: encode_types(types.outputs.as_ref())?,
+            }),
+        };
+
+        Ok(CallOperationKey {
+            capture_count: self.capture_count,
+            output_types,
+            input_shardings: self.input_shardings.as_deref().map(<[Option<Sharding>]>::to_vec),
+            output_shardings: self.output_shardings.as_deref().map(<[Option<Sharding>]>::to_vec),
+            keeps_input_placements: self.keeps_input_placements,
+            prunes_unused_inputs: self.prunes_unused_inputs,
+            derived_input_shardings: self.derived_input_shardings.as_deref().map(<[Option<Sharding>]>::to_vec),
+        })
     }
 
     /// Checks that the lexical capture namespace is a valid prefix of this callee's actual boundary.
@@ -3565,6 +3612,48 @@ enum CallSplitKind {
     ResidualDemand(Vec<bool>),
 }
 
+/// Semantic key record of a [`CallOperation`], which has no wire record, over the wire representation `T` of the
+/// types of its family. The callee is not part of the record. It is a region of the instruction that applies the call,
+/// so the key of the enclosing program covers it. The record has no device meshes, because a call that records one
+/// names the device assignment of one runtime and has no key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CallOperationKey<T> {
+    /// Number of leading callee inputs that form its lifted lexical capture prefix.
+    capture_count: usize,
+
+    /// Result declarations of the call, or [`None`] for a call that has none.
+    output_types: Option<CallTypeBindingsKey<T>>,
+
+    /// Sharding override of each callee input, by position, or [`None`] when no callee input has one.
+    input_shardings: Option<Vec<Option<Sharding>>>,
+
+    /// Sharding override of each callee output, by position, or [`None`] when no callee output has one.
+    output_shardings: Option<Vec<Option<Sharding>>>,
+
+    /// Whether the call leaves each input without a sharding override placed as it is.
+    keeps_input_placements: bool,
+
+    /// Whether the compiled calling convention of the callee can omit public inputs that it never reads.
+    prunes_unused_inputs: bool,
+
+    /// Effective boundary sharding of each callee input without a sharding override, by position, for a call that a
+    /// program transform derived from another call, or [`None`] for a call of a compiled function.
+    derived_input_shardings: Option<Vec<Option<Sharding>>>,
+}
+
+/// Semantic key record of the [`CallTypeBindings`] of a [`CallOperation`], over the wire representation `T` of the
+/// types of its family. Its types reference the identity table of the enclosing document. The formal identities of
+/// the callee are entries of that table like any other identity, so the key does not depend on their diagnostic names
+/// and a result that forwards a formal identity references the entry of that identity.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CallTypeBindingsKey<T> {
+    /// Formal input types of the callee.
+    inputs: Vec<T>,
+
+    /// Caller result types.
+    outputs: Vec<T>,
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
@@ -4658,6 +4747,91 @@ mod tests {
 
         // A call that records no mesh names no devices and never asks about its callee.
         assert_eq!(CallOperation::<ArrayIrType>::new(0).names_devices(|| unreachable!()), None);
+    }
+
+    #[test]
+    fn test_call_operation_encode_key() {
+        // A plain call keys on its capture prefix and has no declarations or boundary.
+        let plain = CallOperation::<ArrayIrType>::new(1);
+        let plain_key = plain.encode_key(ArrayIrType::encode, &mut SemanticKeyEncoder::new()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&plain_key).unwrap(),
+            serde_json::json!({
+                "capture_count": 1,
+                "output_types": null,
+                "input_shardings": null,
+                "output_shardings": null,
+                "keeps_input_placements": false,
+                "prunes_unused_inputs": false,
+                "derived_input_shardings": null,
+            }),
+        );
+
+        // Result declarations reference the identity table of the encoder, in which a forwarded result shares the
+        // entry of the formal identity that it forwards. The diagnostic names of the identities do not affect the key.
+        let bounds = DimensionBounds::positive(Some(8)).unwrap();
+        let declared = |formal_name: &str, local_name: &str| {
+            let formal = ArrayIrType::Dimension(DimensionType::new(formal_name, bounds));
+            let local = ArrayIrType::Dimension(DimensionType::new(local_name, bounds));
+            CallOperation::<ArrayIrType>::new(0)
+                .with_callee_type_signature(&[formal.clone()], &[formal, local])
+                .unwrap()
+                .encode_key(ArrayIrType::encode, &mut SemanticKeyEncoder::new())
+                .unwrap()
+        };
+        let declared_key = declared("alpha", "local");
+        assert_eq!(declared_key, declared("beta", "other"));
+        assert_eq!(
+            serde_json::to_value(&declared_key).unwrap(),
+            serde_json::json!({
+                "capture_count": 0,
+                "output_types": {
+                    "inputs": [{ "Dimension": { "Dynamic": 0 } }],
+                    "outputs": [{ "Dimension": { "Dynamic": 0 } }, { "Dimension": { "Dynamic": 1 } }],
+                },
+                "input_shardings": null,
+                "output_shardings": null,
+                "keeps_input_placements": false,
+                "prunes_unused_inputs": false,
+                "derived_input_shardings": null,
+            }),
+        );
+
+        // The boundary of a call that names no devices is part of its key.
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let device_mesh = DeviceMesh::new(mesh.clone(), vec![Device::new(0, 0), Device::new(1, 0)]).unwrap();
+        let replicated = Sharding::replicated(mesh, 1);
+        let bounded = CallOperation::<ArrayIrType>::new(0)
+            .with_boundary(Some(&device_mesh), vec![None, Some(replicated.clone())], vec![Some(replicated.clone())])
+            .without_mesh()
+            .with_kept_input_placements()
+            .with_pruned_unused_inputs()
+            .with_derived_input_shardings(vec![Some(replicated.clone())]);
+        let serialized_sharding = serde_json::to_value(&replicated).unwrap();
+        assert_eq!(
+            serde_json::to_value(bounded.encode_key(ArrayIrType::encode, &mut SemanticKeyEncoder::new()).unwrap())
+                .unwrap(),
+            serde_json::json!({
+                "capture_count": 0,
+                "output_types": null,
+                "input_shardings": [null, serialized_sharding],
+                "output_shardings": [serialized_sharding],
+                "keeps_input_placements": true,
+                "prunes_unused_inputs": true,
+                "derived_input_shardings": [serialized_sharding],
+            }),
+        );
+
+        // A call that records a device mesh names the device assignment of one runtime, so it has no key.
+        for call in [
+            CallOperation::<ArrayIrType>::new(0).with_boundary(Some(&device_mesh), vec![], vec![]),
+            CallOperation::<ArrayIrType>::new(0).with_function_mesh(&device_mesh),
+        ] {
+            assert_eq!(
+                call.encode_key(ArrayIrType::encode, &mut SemanticKeyEncoder::new()),
+                Err(SerializationError::unsupported("`call`")),
+            );
+        }
     }
 
     #[test]
