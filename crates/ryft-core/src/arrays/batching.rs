@@ -5067,9 +5067,10 @@ mod tests {
             let replicated_type = ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Static(3)]))
                 .with_sharding(Sharding::replicated(mesh.clone(), 1))
                 .unwrap();
-            let replicated = ArrayIrBatch::replicated(ArrayIrValue::Array(
-                Array::from_elements::<f64>(replicated_type, &[1.0, 2.0, 3.0])?,
-            ));
+            let replicated = ArrayIrBatch::replicated(ArrayIrValue::Array(Array::from_elements::<f64>(
+                replicated_type,
+                &[1.0, 2.0, 3.0],
+            )?));
             let sharded_context = BatchingContext::<_, ArrayIrBatchingPolicy>::new(
                 ArrayIrEagerContext::new(),
                 ArrayIrValue::Dimension(DimensionValue::constant(2)?),

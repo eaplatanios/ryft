@@ -1482,13 +1482,12 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
     ///
     /// This is an encoding of cache identity, not a round-trip executable serialization format, and it covers every
     /// valid definition rather than only the transport subset. Features that [`KernelDefinition::to_source`] rejects
-    /// are encoded through key-only records. Nested kernel calls, custom calls, attached composites, gathers,
-    /// scatters, the shardings of distributed array types, requested output shardings, sharding changes and
-    /// constraints, and dropout are encoded structurally, and a registered extension provides its exact versioned
-    /// payload through [`KernelExtension::semantic_key`]. Shardings keep their mesh axis names, which are semantic.
-    /// Operations without a wire record are transitionally encoded by their diagnostic renderings after canonical
-    /// identity renaming. Definitions whose identity is local to the process return an error instead of inheriting it
-    /// from diagnostic formatting.
+    /// are encoded through key-only records. Nested kernel calls, custom calls, attached and named composites, and
+    /// guards are encoded structurally, and a registered extension provides its exact versioned payload through
+    /// [`KernelExtension::semantic_key`]. Shardings keep their mesh axis names, which are semantic. Operations without
+    /// a wire record are transitionally encoded by their diagnostic renderings after canonical identity renaming.
+    /// Definitions whose identity is local to the process return an error instead of inheriting it from diagnostic
+    /// formatting.
     ///
     /// # Errors
     ///
@@ -4168,7 +4167,7 @@ mod tests {
         // Separately constructed equal requests share a key.
         let key = definition(reduce().with_output_sharding(replicated.clone()).unwrap()).semantic_key().unwrap();
         assert_eq!(definition(reduce().with_output_sharding(replicated.clone()).unwrap()).semantic_key().unwrap(), key);
-        assert!(key.contains(r#"{"KeyOnly":{"OutputSharding":{"operation":{"Reduce":{"axes":[0],"kind":"Sum"}},"#));
+        assert!(key.contains(r#"{"Reduce":{"axes":[0],"kind":"Sum","output_sharding":"#));
 
         // The absence of a request and distinct requests have distinct keys.
         let distinct = [
@@ -4775,7 +4774,7 @@ mod tests {
             keys.push(definition.semantic_key().unwrap());
         }
         assert_ne!(keys[0], keys[1]);
-        assert!(keys[1].contains(r#"{"operation":"WindowMask","#));
+        assert!(keys[1].contains(r#"{"operation":{"WindowMask":{}},"#));
     }
 
     #[test]

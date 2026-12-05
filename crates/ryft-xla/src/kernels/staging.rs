@@ -2826,7 +2826,7 @@ mod tests {
                             let %1:f32[3, 2][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}] = custom_call [
                                 target=ryft.test.aot,
                                 ryft.kernel.schema=1,
-                                ryft.kernel.semantic=\"46fba91f71d93b6a6a4cd31768a916ec016e12e5a00f70c83f50931df007af46\",
+                                ryft.kernel.semantic=\"ab95e6e6d7b484fc9b37e306bb3a9017f3eb2b984afce5c236de803a67a226e5\",
                                 ryft.kernel.configuration=\"515ef62b84d55eb9cf36a09e7cd9bbbc71b81d00380ee8324af729c3e7766e27\",
                                 input_output_alias=0->0,
                             ] %0
@@ -2856,7 +2856,7 @@ mod tests {
                             let %1:f32[3, 2][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}] = custom_call [
                                 target=ryft.test.aot,
                                 ryft.kernel.schema=1,
-                                ryft.kernel.semantic=\"46fba91f71d93b6a6a4cd31768a916ec016e12e5a00f70c83f50931df007af46\",
+                                ryft.kernel.semantic=\"ab95e6e6d7b484fc9b37e306bb3a9017f3eb2b984afce5c236de803a67a226e5\",
                                 ryft.kernel.configuration=\"515ef62b84d55eb9cf36a09e7cd9bbbc71b81d00380ee8324af729c3e7766e27\",
                                 input_output_alias=0->0,
                             ] %0

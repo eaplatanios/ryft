@@ -1,6 +1,8 @@
 use std::fmt::Display;
 use std::marker::PhantomData;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_macros::capability;
 
 use crate::arrays::{
@@ -27,7 +29,8 @@ pub const IOTA_LIKE_OPERATION_NAME: &str = "iota_like";
 /// only known when the program runs. The exemplar stays an input, so the extents of its dynamic dimensions are read
 /// at execution time, while its element values never affect the result. Refer to [`IotaLike`] for the value-level
 /// contract.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "UncheckedIotaLikeOperation", bound = "")]
 pub struct IotaLikeOperation<T: Type> {
     /// Dimension of the exemplar along which the produced values increase from `0`.
     dimension: usize,
@@ -36,6 +39,7 @@ pub struct IotaLikeOperation<T: Type> {
     data_type: DataType,
 
     /// [`PhantomData`] marker tying this [`Operation`] to the [`Type`] universe in which it is valid.
+    #[serde(skip)]
     marker: PhantomData<fn() -> T>,
 }
 
@@ -267,6 +271,26 @@ where
         };
         check_count!("output", outputs, 1, ProgramError);
         Ok(outputs.remove(0))
+    }
+}
+
+/// Unvalidated deserialization helper for [`IotaLikeOperation`] that enforces [`IotaLikeOperation::new`] invariants.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UncheckedIotaLikeOperation {
+    /// Dimension along which the produced values increase from `0`.
+    dimension: usize,
+
+    /// Element [`DataType`] of the produced values.
+    data_type: DataType,
+}
+
+impl<T: Type> TryFrom<UncheckedIotaLikeOperation> for IotaLikeOperation<T> {
+    type Error = TypeError;
+
+    #[inline]
+    fn try_from(operation: UncheckedIotaLikeOperation) -> Result<Self, Self::Error> {
+        Self::new(operation.dimension, operation.data_type)
     }
 }
 

@@ -24,16 +24,16 @@
 //!   - Portable operations delegate to [`SerializedArrayIrOperation`](ryft_core::SerializedArrayIrOperation), while
 //!     kernel memory and tile operations use their colocated wire records and revalidate omitted runtime window checks
 //!     against the reconstructed input types.
-//!   - Distributed metadata, dynamically shaped arrays with explicit layouts, nested kernel calls, kernel extensions,
-//!     and valid definitions that exceed the transport record, string, depth, or literal budgets fail with
+//!   - Runtime device placements, dynamically shaped arrays with explicit layouts, nested kernel calls, kernel
+//!     extensions, and valid definitions that exceed the transport record, string, depth, or literal budgets fail with
 //!     [`KernelSerializationError::Unsupported`].
 //!
 //! # Semantic Keys and Schema Version
 //!
 //! [`KernelDefinition::semantic_key`] encodes the same envelope in [`SerializationMode::Key`], which projects out
 //! diagnostic provenance, nominal variable names, and grid axis names, ignores transport size budgets, and admits
-//! key-only structural records for nested kernel calls, kernel extensions, shardings, gathers, scatters, custom calls,
-//! composites, dropout, and guards that [`KernelDefinition::from_source`] never accepts.
+//! key-only structural records for nested kernel calls, kernel extensions, custom calls, composites, and guards that
+//! [`KernelDefinition::from_source`] never accepts.
 //!
 //! Every [`KernelSource`] records its schema version, which is independent of [`KERNEL_KEY_VERSION`]. Deserializing a
 //! [`KernelSource`] performs bounded structural decoding only, and [`KernelDefinition::from_source`] rejects any
@@ -131,10 +131,10 @@ impl KernelDefinition {
     /// # Errors
     ///
     /// Returns [`KernelSerializationError::Unsupported`] when the definition uses a feature outside the transport
-    /// schema (e.g., distributed array metadata, an operation outside the portable subset, a nested kernel call, or
-    /// more records, string bytes, nesting depth, or literal bytes than the document budget admits), and
-    /// [`KernelSerializationError::Program`] when canonical metadata such as literal addressing or reference access
-    /// descriptors cannot be computed.
+    /// schema (e.g., an operation outside the portable subset, a dynamically shaped array with an explicit layout, a
+    /// nested kernel call, or more records, string bytes, nesting depth, or literal bytes than the document budget
+    /// admits), and [`KernelSerializationError::Program`] when canonical metadata such as literal addressing or
+    /// reference access descriptors cannot be computed.
     pub fn to_source(&self) -> Result<KernelSource, KernelSerializationError> {
         Ok(KernelSource { document: SerializedKernelDefinition::encode(self, SerializationMode::Transport)? })
     }
@@ -248,9 +248,8 @@ mod tests {
         DataType, Dimension, DimensionBounds, DimensionValue, DimensionVariable, DynamicBroadcastOperation,
         EffectClass, GatherDimensionNumbers, GatherOperation, Layout, LogicalMesh, MAX_DIMENSION_EXTENT,
         MAXIMUM_SERIALIZED_RECORDS, MeshAxis, MeshAxisType, Placeholder, PrintOperation, ProgramBuilder,
-        ReferenceAccessOperation, ReferenceReadOperation, ReferenceSwapOperation, ReferenceWriteOperation,
-        SerializedArrayType, Shape, Sharding, StridedLayout, Tile, TileDimension, TiledLayout, Typed, ZeroOperation,
-        bf16, f8e4m3fn, i4,
+        ReferenceAccessOperation, ReferenceReadOperation, ReferenceSwapOperation, ReferenceWriteOperation, Shape,
+        Sharding, StridedLayout, Tile, TileDimension, TiledLayout, Typed, ZeroOperation, bf16, f8e4m3fn, i4,
     };
     use ryft_macros::kernel;
 
@@ -456,20 +455,18 @@ mod tests {
                         "operation": {
                           "Portable": {
                             "ArrayConstant": {
-                              "Array": {
-                                "type": {
-                                  "data_type": "F32",
-                                  "shape": [],
-                                  "layout": null,
-                                  "memory": "Device"
-                                },
-                                "bytes": [
-                                  0,
-                                  0,
-                                  0,
-                                  128
-                                ]
-                              }
+                              "type": {
+                                "data_type": "F32",
+                                "shape": [],
+                                "layout": null,
+                                "memory": "Device"
+                              },
+                              "bytes": [
+                                0,
+                                0,
+                                0,
+                                128
+                              ]
                             }
                           }
                         },
@@ -575,7 +572,8 @@ mod tests {
     fn test_kernel_definition_to_source_invalid_array_types() {
         let read = |definition: &KernelDefinition, layout: Vec<isize>| {
             let mut document = serde_json::to_value(definition).unwrap();
-            document["call"]["parameters"][0]["type"]["layout"] = serde_json::json!({ "Strided": layout });
+            document["call"]["parameters"][0]["type"]["layout"] =
+                serde_json::json!({ "Strided": { "strides": layout } });
             KernelDefinition::from_source(serde_json::from_value(document).unwrap()).map(|_| ())
         };
         let whole = |r#type: ArrayType| {
@@ -833,11 +831,12 @@ mod tests {
     }
 
     #[test]
-    fn test_kernel_definition_from_source_key_only_records() {
-        // Key-only operation records (`Print`, `Gather`, `Extension`) and key-only sharding fields are never accepted
-        // by `KernelSource` deserialization.
+    fn test_kernel_definition_from_source_key_only_records_and_sharded_roundtrip() {
+        // `GatherOperation` and sharded body values roundtrip through `to_source`, forged sharded parameter types are
+        // rejected by `KernelParameter::new`, and key-only operation records (`Print` and `Extension`) are rejected by
+        // `KernelSource` deserialization.
         let gather = GatherOperation::new(GatherDimensionNumbers::new(vec![], vec![0], vec![0]), vec![1]);
-        let call = KernelCallOperation::new(
+        let gather_call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
             vec![
                 whole_array_parameter(ArrayType::new_static(DataType::F32, [2]), KernelParameterAccess::ReadOnly)
@@ -849,7 +848,7 @@ mod tests {
             ],
         )
         .unwrap();
-        let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+        let gather_definition: KernelDefinition = KernelDefinition::trace(gather_call, |(references, _)| {
             let context = references[0].context();
             let input = context.bind(ReferenceReadOperation::new(), vec![], &[references[0].clone()])?.remove(0);
             let indices = context.bind(ReferenceReadOperation::new(), vec![], &[references[1].clone()])?.remove(0);
@@ -858,11 +857,52 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert_eq!(
-            definition.to_source().err(),
-            Some(KernelSerializationError::Unsupported { feature: "`gather`".to_owned() }),
-        );
-        let key_document = SerializedKernelDefinition::encode(&definition, SerializationMode::Key).unwrap();
+        let decoded_gather = roundtrip(&gather_definition);
+        assert_eq!(decoded_gather.semantic_key().unwrap(), gather_definition.semantic_key().unwrap());
+
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let sharding = Sharding::replicated(mesh, 1);
+        let sharded_type = ArrayType::new_static(DataType::F32, [2]).with_sharding(sharding.clone()).unwrap();
+        let mut sharded_body = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+        let sharded_const =
+            sharded_body.add_constant(ArrayIrValue::Array(Array::from_elements(sharded_type, &[1.0f32, 2.0]).unwrap()));
+        sharded_body
+            .add_instruction(ArrayOperation::Add(AddOperation::new()), vec![], vec![sharded_const, sharded_const], None)
+            .unwrap();
+        let sharded_body_definition = KernelDefinition::new(
+            KernelCallOperation::new(Grid::new(vec![]).unwrap(), vec![]).unwrap(),
+            sharded_body.build(vec![], vec![], vec![]).unwrap(),
+        )
+        .unwrap();
+        let decoded_sharded_body = roundtrip(&sharded_body_definition);
+        assert_eq!(decoded_sharded_body.semantic_key().unwrap(), sharded_body_definition.semantic_key().unwrap());
+
+        let mut forged_sharded_param = serde_json::to_value(&gather_definition).unwrap();
+        forged_sharded_param["call"]["parameters"][0]["type"]["sharding"] = serde_json::to_value(&sharding).unwrap();
+        assert!(matches!(
+            KernelDefinition::from_source(serde_json::from_value(forged_sharded_param).unwrap()),
+            Err(KernelSerializationError::Kernel(_)),
+        ));
+
+        let scalar = ArrayType::scalar(DataType::F32);
+        let print_call = KernelCallOperation::new(
+            Grid::new(vec![]).unwrap(),
+            vec![
+                whole_array_parameter(scalar.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+                whole_array_parameter(scalar, KernelParameterAccess::WriteOnly).unwrap(),
+            ],
+        )
+        .unwrap();
+        let print_definition: KernelDefinition = KernelDefinition::trace(print_call, |(references, _)| {
+            let context = references[0].context();
+            let input = context.bind(ReferenceReadOperation::new(), vec![], &[references[0].clone()])?.remove(0);
+            let printed =
+                context.bind(ArrayOperation::Print(PrintOperation::new("value")), vec![], &[input])?.remove(0);
+            context.bind(ReferenceWriteOperation::new(), vec![], &[references[1].clone(), printed])?;
+            Ok(())
+        })
+        .unwrap();
+        let key_document = SerializedKernelDefinition::encode(&print_definition, SerializationMode::Key).unwrap();
         let error = serde_json::from_value::<KernelSource>(serde_json::to_value(&key_document).unwrap()).unwrap_err();
         assert!(error.to_string().contains("unknown variant `KeyOnly`"));
 
@@ -883,14 +923,6 @@ mod tests {
         let ext_document = SerializedKernelDefinition::encode(&ext_definition, SerializationMode::Key).unwrap();
         let error = serde_json::from_value::<KernelSource>(serde_json::to_value(&ext_document).unwrap()).unwrap_err();
         assert!(error.to_string().contains("unknown variant `Extension`"));
-
-        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
-        let sharded_type =
-            ArrayType::new_static(DataType::F32, [2]).with_sharding(Sharding::replicated(mesh, 1)).unwrap();
-        let sharded_wire = sharded_type.encode(&mut SerializationEncoder::new(SerializationMode::Key)).unwrap();
-        let error =
-            serde_json::from_value::<SerializedArrayType>(serde_json::to_value(&sharded_wire).unwrap()).unwrap_err();
-        assert!(error.to_string().starts_with("unknown field `sharding`"));
     }
 
     #[test]
@@ -1199,7 +1231,7 @@ mod tests {
 
         let mut document = serde_json::to_value(&dynamic_definition).unwrap();
         document["body"]["regions"][0]["atoms"][2]["Variable"]["Array"]["layout"] =
-            serde_json::json!({ "Strided": [4] });
+            serde_json::json!({ "Strided": { "strides": [4] } });
         assert_eq!(
             KernelDefinition::from_source(serde_json::from_value(document).unwrap()).map(|_| ()),
             Err(KernelSerializationError::Unsupported {

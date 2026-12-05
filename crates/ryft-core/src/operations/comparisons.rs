@@ -155,12 +155,14 @@ pub const COMPARE_OPERATION_NAME: &str = "compare";
 /// instantiations compare scalar element types and arrays, respectively. The [`ArrayIrType`] instantiation accepts
 /// two dimension inputs and produces a rank-zero Boolean array. It does not accept array-member inputs. Refer to
 /// [`Compare`] for the corresponding value-level semantics.
-#[derive(Debug, PartialEq, Eq, Hash)]
+#[derive(Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent, bound = "")]
 pub struct CompareOperation<T: Type> {
     /// [`ComparisonDirection`] used by this [`CompareOperation`].
     direction: ComparisonDirection,
 
     /// [`PhantomData`] marker tying this [`Operation`] to the [`Type`] universe in which it is valid.
+    #[serde(skip)]
     marker: PhantomData<T>,
 }
 

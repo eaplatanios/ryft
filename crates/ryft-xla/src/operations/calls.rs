@@ -127,7 +127,7 @@ use ryft_mlir::{
     SymbolVisibility, Type as MlirType, TypeAndAttributes, Value as MlirValue, ValueAndAttributes, ValueRef,
 };
 
-use crate::compilation::placements::commits_public_outputs;
+use crate::compilation::domains::commits_public_outputs;
 use crate::execution::{validate_committed_input_devices, validate_input_clients, validate_input_reduction};
 use crate::lowering::contexts::{PrivateFunctionBody, PrivateFunctionProgram, ProgramLoweringContext};
 use crate::lowering::programs::{

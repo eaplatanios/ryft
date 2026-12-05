@@ -8,11 +8,11 @@ use ryft_core::{
 };
 use serde::Serialize;
 
+use crate::compilation::domains::apply_shardings;
 use crate::compilation::options::{CompilationOptions, InputExtentBucketing, PjrtCompilationOptionsExtension};
 use crate::compilation::persistence::{
     PersistentArraySignature, PersistentCanonicalArraySignature, PersistentInvocation,
 };
-use crate::compilation::placements::apply_shardings;
 use crate::compilation::programs::LoweredProgram;
 use crate::compilation::{CompilationError, ProgramBoundarySide};
 use crate::sessions::targets::TargetIdentity;

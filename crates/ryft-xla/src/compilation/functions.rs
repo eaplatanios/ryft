@@ -18,8 +18,8 @@ use ryft_core::{
 };
 use ryft_pjrt::Execution;
 
+use crate::compilation::domains::with_input_shardings;
 use crate::compilation::options::CompilationOptions;
-use crate::compilation::placements::with_input_shardings;
 use crate::compilation::profile_guided::{AdaptiveProfileGuidedFunction, AdaptiveProfileGuidedOptions};
 use crate::compilation::programs::CompiledProgram;
 use crate::compilation::{CompilationError, ProgramBoundarySide};

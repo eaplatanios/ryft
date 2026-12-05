@@ -38,10 +38,10 @@
 //!     and output boundaries, and lowers to StableHLO and Shardy MLIR as a [`LoweredProgram`]. Compilation builds a
 //!     [`CompiledProgram`] through PJRT, retaining the shared [`ProgramInvocationMetadata`] contract, and integrates
 //!     compilation keys, executable reuse validation, persistent caching, and multi-process artifact exchange.
-//!   - **Boundary placement rules ([`placements`] and [`options`]).** [`options`] configures compilation via
+//!   - **Boundary placement rules and options ([`domains`] and [`options`]).** [`options`] configures compilation via
 //!     [`CompilationOptions`], [`SessionCompilationOptions`], [`InputExtentBucketing`], and
-//!     [`FeedbackDirectedProfile`]. [`placements`] defines where inputs, captures, session constants, and outputs of an
-//!     executable live and when executions commit their outputs. [`with_input_shardings`] applies input sharding
+//!     [`FeedbackDirectedProfile`]. [`domains`] also defines where inputs, captures, session constants, and outputs of
+//!     an executable live and when executions commit their outputs. [`with_input_shardings`] applies input sharding
 //!     overrides to input types before staging, lowering places captured arrays and validates placement requests
 //!     against the compilation mesh, and compilation recovers compiler-chosen placements for outputs that lowering left
 //!     open over auto mesh axes.
@@ -311,11 +311,11 @@ pub mod functions;
 pub mod keys;
 pub mod options;
 pub mod persistence;
-pub mod placements;
 pub mod profile_guided;
 pub mod programs;
 
 pub use analysis::{AnalysisValue, CompilationAnalysis, MemoryAnalysis, OptimizedProgram};
+pub use domains::with_input_shardings;
 pub use functions::{
     CompileTracer, CompiledFunction, CompiledFunctionDispatcher, ExecutableFunction, StagedFunction,
     StatefulCompileTracer, StatefulCompiledFunction, StatefulCompiledFunctionDispatcher, StatefulValue, compile,
@@ -323,7 +323,6 @@ pub use functions::{
 };
 pub use keys::{CompilationKey, DispatchKey};
 pub use options::{CompilationOptions, FeedbackDirectedProfile, InputExtentBucketing, SessionCompilationOptions};
-pub use placements::with_input_shardings;
 pub use profile_guided::{
     AdaptiveProfileGuidedFunction, AdaptiveProfileGuidedOptions, AdaptiveProfileGuidedState,
     AdaptiveProfileGuidedStatistics,
