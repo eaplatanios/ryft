@@ -2061,7 +2061,7 @@ pub enum CompositeOperationKey<T> {
 }
 
 /// Semantic key record of the batching applied to a [`CompositeOperation`] with retained rules, over the wire
-/// representation `T` of the types of its family. Its types reference the identity table of the enclosing document.
+/// representation `T` of the types of its family. Its types reference the enclosing identity table.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CompositeBatchingKey<T> {
     /// Unbatched types of the inputs of the call, excluding all boundary inputs.

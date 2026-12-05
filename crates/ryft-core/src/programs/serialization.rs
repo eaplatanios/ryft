@@ -1,26 +1,27 @@
 //! Checked, format-independent serialization infrastructure for [`Program`]s, [`Type`]s, [`Value`]s, and
 //! [`Operation`](crate::Operation)s. This module provides the shared wire vocabulary, resource budgets, nominal
-//! [`DimensionVariable`] identity tables, and region arena encoding and decoding used by Ryft's transport documents.
-//! Value and operation families participate by implementing [`SerializableValue`] and [`SerializableOperation`]
-//! alongside their canonical definitions.
+//! [`DimensionVariable`] identity tables, and region arena encoding and decoding of Ryft's wire representations. Value
+//! and operation families participate by implementing [`SerializableValue`] and [`SerializableOperation`] alongside
+//! their canonical definitions.
 //!
-//! [`SerializationEncoder`] produces a portable document that can be sent across processes and reconstructed through
-//! [`SerializationDecoder`]. It preserves diagnostic metadata such as [`Provenance`] and nominal variable names,
-//! enforces the record, string, literal, provenance depth, and region depth budgets, and rejects features outside the
-//! portable schema with [`SerializationError::Unsupported`]. Every wire record that it produces can be decoded.
-//! Deterministic cache keys are a separate, one-way encoding that is built by the
+//! [`SerializationEncoder`] produces a portable wire representation that can be sent across processes and reconstructed
+//! through [`SerializationDecoder`]. It preserves diagnostic metadata such as [`Provenance`] and nominal variable
+//! names, enforces the record, string, literal, provenance depth, and region depth budgets, and rejects features
+//! outside the portable schema with [`SerializationError::Unsupported`]. Every wire record that it produces can be
+//! decoded. Deterministic cache keys are a separate, one-way encoding that is built by the
 //! [`keys`](crate::programs::keys) module on top of the same wire records.
 //!
 //! # Untrusted Input Validation
 //!
-//! Decoding treats wire data as untrusted input. It trusts no index, size, or type that a document states, and it
+//! Decoding treats wire data as untrusted input. It trusts no index, size, or type that the wire data states, and it
 //! derives again every fact that sealing a [`Program`] relies on.
 //!
-//!   - Bounded `serde` helpers stop at the element, string byte, and literal byte limits while parsing, so that one
-//!     oversized field fails before it is materialized. The cumulative record budget is charged after parsing, as
-//!     each payload is decoded.
-//!   - Nominal [`DimensionVariable`] bounds and static extents are checked against [`MAX_DIMENSION_EXTENT`], and each
-//!     entry in the identity table mints one fresh variable shared across all occurrences of its index.
+//!   - Bounded `serde` helpers stop at the element and string byte limits while parsing, so that one oversized
+//!     collection or string fails before it is materialized. The cumulative record and literal budgets are charged
+//!     after parsing, as each payload is decoded.
+//!   - Nominal [`DimensionVariable`] bounds and static extents are checked against
+//!     [`MAX_DIMENSION_EXTENT`](crate::MAX_DIMENSION_EXTENT), and each entry in the identity table mints one fresh
+//!     variable shared across all occurrences of its index.
 //!   - [`Program::decode`] validates region indices, topological attachment order, region Directed Acyclic
 //!     Graph (DAG) nesting depth, atom indices, reference access transform descriptors, attached [`RegionInterface`]s,
 //!     and inferred instruction output types before sealing the arena through [`Program::new`].
@@ -84,22 +85,22 @@ impl SerializationError {
 }
 
 /// Default budget of a [`SerializationEncoder`] or [`SerializationDecoder`] for the total physical
-/// storage bytes of the literals in one transport document, including layout holes and tile padding. Refer to
+/// storage bytes of the literals that it encodes or decodes, including layout holes and tile padding. Refer to
 /// [`SerializationEncoder::with_maximum_literal_bytes`] and [`SerializationDecoder::with_maximum_literal_bytes`]
 /// for how to replace it.
 pub const MAXIMUM_SERIALIZED_LITERAL_BYTES: usize = 64 * 1024 * 1024;
 
-/// Maximum number of records permitted in a single collection of a transport document, and default budget of a
-/// [`SerializationEncoder`] or [`SerializationDecoder`] for the records of one whole document. The bound on a single
-/// collection is fixed, because it is enforced while a document is parsed, before any decoder sees it. Refer to
-/// [`SerializationEncoder::with_maximum_records`] and [`SerializationDecoder::with_maximum_records`] for how to
-/// replace the budget of a document.
+/// Maximum number of records permitted in a single serialized collection, and default budget of a
+/// [`SerializationEncoder`] or [`SerializationDecoder`] for all the records that it encodes or decodes. The bound on a
+/// single collection is fixed, because it is enforced while wire data is parsed, before any decoder sees it. Refer to
+/// [`SerializationEncoder::with_maximum_records`] and [`SerializationDecoder::with_maximum_records`] for how to replace
+/// the cumulative budget.
 pub const MAXIMUM_SERIALIZED_RECORDS: usize = 1_000_000;
 
-/// Maximum UTF-8 byte length permitted for a single serialized string in a transport document.
+/// Maximum UTF-8 byte length permitted for a single string in a portable wire representation.
 pub const MAXIMUM_SERIALIZED_STRING_BYTES: usize = 64 * 1024;
 
-/// Maximum nesting depth permitted for diagnostic [`Provenance`] trees in a transport document.
+/// Maximum nesting depth permitted for diagnostic [`Provenance`] trees in a portable wire representation.
 pub const MAXIMUM_SERIALIZED_PROVENANCE_DEPTH: usize = 128;
 
 /// Maximum nesting depth permitted for attached [`Region`]s in a [`Program`] Directed Acyclic Graph (DAG).
@@ -107,7 +108,7 @@ pub const MAXIMUM_SERIALIZED_REGION_DEPTH: usize = 128;
 
 /// Maximum number of nested [`Tile`](crate::Tile)s permitted in a serialized [`TiledLayout`](crate::TiledLayout). Every
 /// nested tile can add a physical dimension, and addressing a tiled array costs time that grows with the cube of the
-/// nesting depth, so untrusted documents cannot be allowed to nest tiles up to the record budget.
+/// nesting depth, so untrusted input cannot be allowed to nest tiles up to the record budget.
 pub const MAXIMUM_SERIALIZED_LAYOUT_TILES: usize = 16;
 
 /// Deserializes a sequence of at most [`MAXIMUM_SERIALIZED_RECORDS`] elements without trusting the deserializer's
@@ -286,10 +287,10 @@ pub(crate) mod f64_vec_bits {
 // TODO(eaplatanios): Review from here onwards.
 
 /// Stateful encoder that interns nominal [`DimensionVariable`] identities in occurrence order and enforces transport
-/// resource budgets across one document.
+/// resource budgets across everything that it encodes.
 #[derive(Clone, Debug)]
 pub struct SerializationEncoder {
-    /// Whether this encoder produces a portable transport document, which enforces the resource budgets and keeps
+    /// Whether this encoder produces a portable wire representation, which enforces the resource budgets and keeps
     /// diagnostic names and provenance. It is `false` only for the encoder that a
     /// [`SemanticKeyEncoder`](crate::programs::keys::SemanticKeyEncoder) owns.
     portable: bool,
@@ -300,22 +301,22 @@ pub struct SerializationEncoder {
     /// Serialized variable descriptors in table order.
     variables: Vec<SerializedDimensionVariable>,
 
-    /// Record budget of a portable document.
+    /// Record budget of a portable encoder.
     maximum_records: usize,
 
-    /// Cumulative number of records validated in a portable document.
+    /// Cumulative number of records validated by a portable encoder.
     total_records: usize,
 
-    /// Literal storage budget of a portable document, in bytes.
+    /// Literal storage budget of a portable encoder, in bytes.
     maximum_literal_bytes: usize,
 
-    /// Cumulative physical literal bytes reserved in a portable document.
+    /// Cumulative physical literal bytes reserved by a portable encoder.
     literal_bytes: usize,
 }
 
 impl SerializationEncoder {
-    /// Creates a new [`SerializationEncoder`] for a portable transport document, with an empty identity table, a
-    /// record budget of [`MAXIMUM_SERIALIZED_RECORDS`], and a literal budget of [`MAXIMUM_SERIALIZED_LITERAL_BYTES`].
+    /// Creates a new portable [`SerializationEncoder`], with an empty identity table, a record budget of
+    /// [`MAXIMUM_SERIALIZED_RECORDS`], and a literal budget of [`MAXIMUM_SERIALIZED_LITERAL_BYTES`].
     #[inline]
     pub fn new() -> Self {
         Self {
@@ -336,8 +337,8 @@ impl SerializationEncoder {
         Self { portable: false, ..Self::new() }
     }
 
-    /// Returns this [`SerializationEncoder`] with the record budget of its document replaced by `maximum_records`
-    /// (e.g., [`usize::MAX`] for a document that only trusted readers decode). A single collection stays bounded by
+    /// Returns this [`SerializationEncoder`] with its record budget replaced by `maximum_records` (e.g., [`usize::MAX`]
+    /// when only trusted readers decode what it encodes). A single collection stays bounded by
     /// [`MAXIMUM_SERIALIZED_RECORDS`] whatever the budget is, and a reader needs a decoder with at least the same
     /// budget (refer to [`SerializationDecoder::with_maximum_records`]).
     #[inline]
@@ -346,16 +347,16 @@ impl SerializationEncoder {
         self
     }
 
-    /// Returns this [`SerializationEncoder`] with the literal budget of its document replaced by
-    /// `maximum_literal_bytes` (e.g., [`usize::MAX`] for a document that only trusted readers decode). A reader needs a
-    /// decoder with at least the same budget (refer to [`SerializationDecoder::with_maximum_literal_bytes`]).
+    /// Returns this [`SerializationEncoder`] with its literal budget replaced by `maximum_literal_bytes` (e.g.,
+    /// [`usize::MAX`] when only trusted readers decode what it encodes). A reader needs a decoder with at least the
+    /// same budget (refer to [`SerializationDecoder::with_maximum_literal_bytes`]).
     #[inline]
     pub fn with_maximum_literal_bytes(mut self, maximum_literal_bytes: usize) -> Self {
         self.maximum_literal_bytes = maximum_literal_bytes;
         self
     }
 
-    /// Returns whether this encoder produces a portable transport document. Refer to the documentation of
+    /// Returns whether this encoder produces a portable wire representation. Refer to the documentation of
     /// [`Self::for_semantic_key`] for what the other kind of encoder skips.
     #[inline]
     pub(crate) const fn is_portable(&self) -> bool {
@@ -368,14 +369,13 @@ impl SerializationEncoder {
         &self.variables
     }
 
-    /// Returns the record budget of the document of this encoder, which [`Self::validate_records`] enforces.
+    /// Returns the record budget of this encoder, which [`Self::validate_records`] enforces.
     #[inline]
     pub const fn maximum_records(&self) -> usize {
         self.maximum_records
     }
 
-    /// Returns the literal budget of the document of this encoder in bytes, which [`Self::reserve_literal_bytes`]
-    /// enforces.
+    /// Returns the literal budget of this encoder in bytes, which [`Self::reserve_literal_bytes`] enforces.
     #[inline]
     pub const fn maximum_literal_bytes(&self) -> usize {
         self.maximum_literal_bytes
@@ -471,7 +471,7 @@ impl SerializationEncoder {
     /// the outer identity table before returning.
     ///
     /// Operations with locally scoped declared identities (e.g., [`GuardOperation`](crate::operations::GuardOperation))
-    /// use this helper so that their local identities are numbered independently of the surrounding document.
+    /// use this helper so that their local identities are numbered independently of the enclosing identity table.
     pub fn with_local_identities<T, F>(
         &mut self,
         encode: F,
@@ -479,8 +479,8 @@ impl SerializationEncoder {
     where
         F: FnOnce(&mut Self) -> Result<T, SerializationError>,
     {
-        // Swap out the document-level identity tables while keeping `total_records` and `literal_bytes` active so local
-        // encodings still count toward the enclosing document's budgets, then restore the outer tables unconditionally.
+        // Swap out the outer identity tables while keeping `total_records` and `literal_bytes` active so local
+        // encodings still count toward the budgets of this encoder, then restore the outer tables unconditionally.
         let identities = std::mem::take(&mut self.identities);
         let variables = std::mem::take(&mut self.variables);
         let result = encode(self);
@@ -504,19 +504,19 @@ impl Default for SerializationEncoder {
 }
 
 /// Stateful decoder that resolves nominal [`DimensionVariable`] table indices and enforces cumulative record and
-/// literal budgets across one document.
+/// literal budgets across everything that it decodes.
 #[derive(Debug)]
 pub struct SerializationDecoder {
     /// Reconstructed nominal [`DimensionVariable`]s in table order.
     variables: Vec<DimensionVariable>,
 
-    /// Record budget of the document.
+    /// Record budget of this decoder.
     maximum_records: usize,
 
-    /// Cumulative records validated while decoding the document.
+    /// Cumulative records validated by this decoder.
     total_records: Cell<usize>,
 
-    /// Literal storage budget of the document, in bytes.
+    /// Literal storage budget of this decoder, in bytes.
     maximum_literal_bytes: usize,
 
     /// Cumulative physical storage bytes reserved for decoded literals.
@@ -540,7 +540,7 @@ impl SerializationDecoder {
     /// Reconstructs one fresh [`DimensionVariable`] per entry in `variables` with [`DimensionVariable::decode`], after
     /// validating the table size. Every reference to the same table index shares the identity reconstructed for it.
     pub fn from_variables(variables: Vec<SerializedDimensionVariable>) -> Result<Self, SerializationError> {
-        // Charge the variable table itself against the document record budget before reconstructing entries.
+        // Charge the variable table itself against the record budget before reconstructing entries.
         let mut decoder = Self::new(Vec::new());
         decoder.validate_records(variables.len())?;
 
@@ -548,19 +548,19 @@ impl SerializationDecoder {
         Ok(decoder)
     }
 
-    /// Returns this [`SerializationDecoder`] with the record budget of its document replaced by `maximum_records`.
-    /// Only a reader that trusts the origin of its documents should raise the budget, because it bounds the work
-    /// that decoding one document can cost. A single collection stays bounded by [`MAXIMUM_SERIALIZED_RECORDS`]
-    /// whatever the budget is, because that bound is enforced while the document is parsed.
+    /// Returns this [`SerializationDecoder`] with its record budget replaced by `maximum_records`. Only a reader that
+    /// trusts the origin of its input should raise the budget, because it bounds the work that decoding can cost. A
+    /// single collection stays bounded by [`MAXIMUM_SERIALIZED_RECORDS`] whatever the budget is, because that bound is
+    /// enforced while the input is parsed.
     #[inline]
     pub fn with_maximum_records(mut self, maximum_records: usize) -> Self {
         self.maximum_records = maximum_records;
         self
     }
 
-    /// Returns this [`SerializationDecoder`] with the literal budget of its document replaced by
-    /// `maximum_literal_bytes`. Only a reader that trusts the origin of its documents should raise the budget, because
-    /// it bounds the storage that decoding one document can allocate.
+    /// Returns this [`SerializationDecoder`] with its literal budget replaced by `maximum_literal_bytes`. Only a reader
+    /// that trusts the origin of its input should raise the budget, because it bounds the storage that decoding can
+    /// allocate.
     #[inline]
     pub fn with_maximum_literal_bytes(mut self, maximum_literal_bytes: usize) -> Self {
         self.maximum_literal_bytes = maximum_literal_bytes;
@@ -582,14 +582,13 @@ impl SerializationDecoder {
         &self.variables
     }
 
-    /// Returns the record budget of the document of this decoder, which [`Self::validate_records`] enforces.
+    /// Returns the record budget of this decoder, which [`Self::validate_records`] enforces.
     #[inline]
     pub const fn maximum_records(&self) -> usize {
         self.maximum_records
     }
 
-    /// Returns the literal budget of the document of this decoder in bytes, which [`Self::reserve_literal_bytes`]
-    /// enforces.
+    /// Returns the literal budget of this decoder in bytes, which [`Self::reserve_literal_bytes`] enforces.
     #[inline]
     pub const fn maximum_literal_bytes(&self) -> usize {
         self.maximum_literal_bytes
@@ -698,16 +697,16 @@ pub trait SerializableOperation<V: SerializableValue>:
     }
 }
 
-/// Document that holds a [`Program`]'s shared [`Region`] arena and entry region index, generic over its records. `T`
-/// is the record of a [`Type`], `C` the record of a stored constant, `O` the record of an operation payload, and `R`
-/// the record of a reference access transform.
+/// Serialized form of a [`Program`], which holds its shared [`Region`] arena and entry region index and is generic over
+/// its records. `T` is the record of a [`Type`], `C` the record of a stored constant, `O` the record of an operation
+/// payload, and `R` the record of a reference access transform.
 ///
-/// A transport document is the [`SerializedProgram`] instance of this type, which holds the wire records of a value
-/// and operation family, and is produced by [`Program::encode`] and consumed by [`Program::decode`]. A semantic key is
-/// the [`ProgramKey`](crate::programs::keys::ProgramKey) instance, which holds key records in the operation
+/// The wire representation of a program is the [`ProgramWire`] instance of this type, which holds the wire records of a
+/// value and operation family, and is produced by [`Program::encode`] and consumed by [`Program::decode`]. A semantic
+/// key is the [`ProgramKey`](crate::programs::keys::ProgramKey) instance, which holds key records in the operation
 /// position and is never decoded.
 ///
-/// [`Program`] uses this document rather than deriving [`Serialize`] and [`Deserialize`] directly so that encoding and
+/// [`Program`] uses this type rather than deriving [`Serialize`] and [`Deserialize`] directly so that encoding and
 /// decoding thread [`SerializationEncoder`] and [`SerializationDecoder`] identity and budget state across the
 /// topological [`RegionArena`] Directed Acyclic Graph (DAG), detach canonical reference access transform paths onto
 /// instructions, and re-run full region interface and instruction type inference before sealing via [`Program::new`].
@@ -716,7 +715,7 @@ pub trait SerializableOperation<V: SerializableValue>:
     deny_unknown_fields,
     bound(deserialize = "T: Deserialize<'de>, C: Deserialize<'de>, O: Deserialize<'de>, R: Deserialize<'de>")
 )]
-pub struct ProgramDocument<T, C, O, R> {
+pub struct SerializedProgram<T, C, O, R> {
     /// Serialized [`Region`] arena in topological order, with every attached region before the regions that attach it.
     #[serde(deserialize_with = "deserialize_bounded_records")]
     regions: Vec<SerializedRegion<T, C, O, R>>,
@@ -726,8 +725,8 @@ pub struct ProgramDocument<T, C, O, R> {
 }
 
 /// Wire representation of a [`Program`] over the [`SerializableValue`] family `V` and the [`SerializableOperation`]
-/// family `O`. Refer to the documentation of [`ProgramDocument`] for more information.
-pub type SerializedProgram<V, O> = ProgramDocument<
+/// family `O`. Refer to the documentation of [`SerializedProgram`] for more information.
+pub type ProgramWire<V, O> = SerializedProgram<
     <V as SerializableValue>::TypeWire,
     <V as SerializableValue>::Wire,
     <O as SerializableOperation<V>>::Wire,
@@ -737,10 +736,9 @@ pub type SerializedProgram<V, O> = ProgramDocument<
 impl<V: SerializableValue, O: SerializableOperation<V>, Input: Parameterized<V>, Output: Parameterized<V>>
     Program<V, O, Input, Output>
 {
-    /// Encodes this [`Program`] into its [`SerializedProgram`] wire representation using `encoder`, preserving region
-    /// sharing and arena order.
-    pub fn encode(&self, encoder: &mut SerializationEncoder) -> Result<SerializedProgram<V, O>, SerializationError> {
-        encode_program_document(
+    /// Encodes this [`Program`] into its [`ProgramWire`] using `encoder`, preserving region sharing and arena order.
+    pub fn encode(&self, encoder: &mut SerializationEncoder) -> Result<ProgramWire<V, O>, SerializationError> {
+        encode_program(
             self,
             encoder,
             |encoder| encoder,
@@ -753,7 +751,7 @@ impl<V: SerializableValue, O: SerializableOperation<V>> Program<V, O, Vec<V>, Ve
     /// Validates and reconstructs a flat [`Program`] from its `wire` representation using `decoder`. Every region is
     /// decoded and type-checked in arena order, so that each one can inspect the interfaces of the regions attached to
     /// it, and the arena is then sealed through [`Program::new`].
-    pub fn decode(wire: SerializedProgram<V, O>, decoder: &SerializationDecoder) -> Result<Self, SerializationError> {
+    pub fn decode(wire: ProgramWire<V, O>, decoder: &SerializationDecoder) -> Result<Self, SerializationError> {
         // Charge the region list against the cumulative record budget and check that the entry index is in bounds
         // before decoding any region payloads.
         decoder.validate_records(wire.regions.len())?;
@@ -1018,16 +1016,16 @@ impl<V: SerializableValue, O: SerializableOperation<V>> Program<V, O, Vec<V>, Ve
     }
 }
 
-/// Encodes `program` into a [`ProgramDocument`] whose operation records are produced by `encode_operation`, preserving
-/// region sharing and arena order. The walk is shared by transport documents and semantic keys, which differ only in
-/// the operation record and in the encoder `E` that produces it, so `wire_encoder` returns the [`SerializationEncoder`]
-/// that encodes every other record.
-pub(crate) fn encode_program_document<V, O, Input, Output, E, K>(
+/// Encodes `program` into a [`SerializedProgram`] whose operation records are produced by `encode_operation`,
+/// preserving region sharing and arena order. The walk is shared by wire representations and semantic keys, which
+/// differ only in the operation record and in the encoder `E` that produces it, so `wire_encoder` returns the
+/// [`SerializationEncoder`] that encodes every other record.
+pub(crate) fn encode_program<V, O, Input, Output, E, K>(
     program: &Program<V, O, Input, Output>,
     encoder: &mut E,
     wire_encoder: fn(&mut E) -> &mut SerializationEncoder,
     encode_operation: impl Fn(&O, &[V::Type], &mut E) -> Result<K, SerializationError>,
-) -> Result<ProgramDocument<V::TypeWire, V::Wire, K, O::Transform>, SerializationError>
+) -> Result<SerializedProgram<V::TypeWire, V::Wire, K, O::Transform>, SerializationError>
 where
     V: SerializableValue,
     O: SerializableOperation<V>,
@@ -1047,8 +1045,8 @@ where
             wire_encoder(encoder).validate_records(region.output_ids().len())?;
             wire_encoder(encoder).validate_records(region.instructions().len())?;
 
-            // Verify that every attached region precedes this one in the arena and enforce the maximum region DAG
-            // depth of a portable document.
+            // Verify that every attached region precedes this one in the arena and enforce the maximum region DAG depth
+            // that a portable encoder accepts.
             let mut max_child_depth = 0usize;
             for instruction in region.instructions() {
                 for attached in instruction.regions() {
@@ -1135,10 +1133,10 @@ where
         })
         .collect::<Result<Vec<_>, SerializationError>>()?;
 
-    Ok(ProgramDocument { regions, entry: program.entry().index() })
+    Ok(SerializedProgram { regions, entry: program.entry().index() })
 }
 
-/// Record of one [`Region`] inside a [`ProgramDocument`].
+/// Record of one [`Region`] inside a [`SerializedProgram`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     deny_unknown_fields,
@@ -1192,7 +1190,7 @@ struct SerializedInstruction<O, R> {
     #[serde(deserialize_with = "deserialize_bounded_records")]
     outputs: Vec<usize>,
 
-    /// Indices of the attached regions in [`ProgramDocument::regions`].
+    /// Indices of the attached regions in [`SerializedProgram::regions`].
     #[serde(deserialize_with = "deserialize_bounded_records")]
     regions: Vec<usize>,
 
@@ -1305,8 +1303,8 @@ mod tests {
 
     use crate::arrays::{
         Array, ArrayIrType, ArrayIrValue, ArrayReferenceTransform, ArrayReferenceTransformIndex, ArrayType, DataType,
-        DimensionType, LogicalMesh, MeshAxis, MeshAxisType, SerializedArrayIrType, SerializedDimension,
-        ShardingDimension, StridedLayout, Tile, TileDimension, TiledLayout,
+        DimensionBounds, DimensionType, LogicalMesh, MAX_DIMENSION_EXTENT, MeshAxis, MeshAxisType,
+        SerializedArrayIrType, SerializedDimension, ShardingDimension, StridedLayout, Tile, TileDimension, TiledLayout,
     };
     use crate::operations::{AddOperation, DimensionAddOperation, ReferenceReadOperation, ReferenceWriteOperation};
     use crate::programs::builders::ProgramBuilder;
@@ -1318,8 +1316,8 @@ mod tests {
 
     use super::*;
 
-    /// Compact operation fixture over [`ArrayIrValue<Array>`] used to test [`SerializedProgram`] independently of the
-    /// full operation-family codecs.
+    /// Compact operation fixture over [`ArrayIrValue<Array>`] used to test [`ProgramWire`] independently of the full
+    /// operation-family codecs.
     #[derive(Clone, Debug, PartialEq, Eq)]
     enum TestSerializableOperation {
         /// Elementwise array addition.
@@ -1556,7 +1554,7 @@ mod tests {
     type TestProgram =
         Program<ArrayIrValue<Array>, TestSerializableOperation, Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>;
 
-    type TestSerializedProgram = SerializedProgram<ArrayIrValue<Array>, TestSerializableOperation>;
+    type TestProgramWire = ProgramWire<ArrayIrValue<Array>, TestSerializableOperation>;
 
     /// Builds a [`TestProgram`] with a callee region that is attached twice, symbolic dimension arithmetic that mints a
     /// fresh identity, reference accesses with transform paths, an operation that is finalized during decoding, and
@@ -1933,7 +1931,7 @@ mod tests {
 
     #[test]
     fn test_serialization_encoder_validate_records() {
-        // The budget is cumulative across one document and a rejected charge leaves it unchanged.
+        // The budget is cumulative and a rejected charge leaves it unchanged.
         let mut encoder = SerializationEncoder::new();
         assert_eq!(encoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 1), Ok(()));
         assert_eq!(
@@ -2028,7 +2026,7 @@ mod tests {
             Err(SerializationError::unsupported(format!("record count exceeding {MAXIMUM_SERIALIZED_RECORDS}"))),
         );
 
-        // Mesh axis names are bounded like every other string of a transport document.
+        // Mesh axis names are bounded like every other string that a portable encoder accepts.
         let oversized_name = "x".repeat(MAXIMUM_SERIALIZED_STRING_BYTES + 1);
         assert_eq!(
             SerializationEncoder::new().validate_sharding(&sharding(&oversized_name)),
@@ -2042,7 +2040,7 @@ mod tests {
 
     #[test]
     fn test_serialization_encoder_reserve_literal_bytes() {
-        // The budget is cumulative across one document and a rejected reservation leaves it unchanged.
+        // The budget is cumulative and a rejected reservation leaves it unchanged.
         let mut encoder = SerializationEncoder::new();
         assert_eq!(encoder.reserve_literal_bytes(MAXIMUM_SERIALIZED_LITERAL_BYTES - 1), Ok(()));
         assert_eq!(
@@ -2089,7 +2087,7 @@ mod tests {
         );
         assert_eq!(encoder.variables().len(), 2);
 
-        // A transport document rejects names beyond the string budget and bounds beyond the backend width.
+        // A portable encoder rejects names beyond the string budget and bounds beyond the backend width.
         let mut encoder = SerializationEncoder::new();
         let oversized =
             DimensionVariable::new("x".repeat(MAXIMUM_SERIALIZED_STRING_BYTES + 1), DimensionBounds::unbounded());
@@ -2115,7 +2113,7 @@ mod tests {
             );
         }
 
-        // A semantic key projects out the diagnostic name and skips the checks of a transport document.
+        // A semantic key projects out the diagnostic name and skips the checks of a portable encoder.
         let mut key_encoder = SerializationEncoder::for_semantic_key();
         assert_eq!(key_encoder.identity(&rows), Ok(0));
         assert_eq!(key_encoder.identity(&oversized), Ok(1));
@@ -2148,8 +2146,8 @@ mod tests {
         assert_eq!(encoder.variables(), &[SerializedDimensionVariable::new("rows", 1, Some(8))]);
         assert_eq!(encoder.identity(&local), Ok(1));
 
-        // Local encodings are charged against the budgets of the enclosing document, and the outer table is restored
-        // even when the local encoding fails.
+        // Local encodings are charged against the budgets of the encoder, and the outer table is restored even when the
+        // local encoding fails.
         assert_eq!(encoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 4), Ok(()));
         assert_eq!(
             encoder.with_local_identities(|encoder| encoder.identity(&rows)),
@@ -2188,7 +2186,7 @@ mod tests {
         assert_eq!(decoded_rows.bounds(), rows.bounds());
         assert_eq!(decoder.variable(0), Ok(decoded_rows));
 
-        // The table itself is charged against the record budget of the document.
+        // The table itself is charged against the record budget of the decoder.
         assert_eq!(decoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 1), Ok(()));
         assert_eq!(
             decoder.validate_records(1),
@@ -2249,7 +2247,7 @@ mod tests {
 
     #[test]
     fn test_serialization_decoder_validate_records() {
-        // The budget is cumulative across one document and a rejected charge leaves it unchanged.
+        // The budget is cumulative and a rejected charge leaves it unchanged.
         let decoder = SerializationDecoder::new(Vec::new());
         assert_eq!(decoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 1), Ok(()));
         assert_eq!(
@@ -2265,7 +2263,7 @@ mod tests {
 
     #[test]
     fn test_serialization_decoder_reserve_literal_bytes() {
-        // The budget is cumulative across one document and a rejected reservation leaves it unchanged.
+        // The budget is cumulative and a rejected reservation leaves it unchanged.
         let decoder = SerializationDecoder::new(Vec::new());
         assert_eq!(decoder.reserve_literal_bytes(MAXIMUM_SERIALIZED_LITERAL_BYTES - 1), Ok(()));
         assert_eq!(
@@ -2408,7 +2406,7 @@ mod tests {
 
     #[test]
     fn test_program_encode_region_depth_limit() {
-        // Nest callees until the region depth reaches the limit, which a transport document still accepts.
+        // Nest callees until the region depth reaches the limit, which a portable encoder still accepts.
         let scalar = ArrayIrType::Array(ArrayType::scalar(DataType::F32));
         let mut builder = ProgramBuilder::<ArrayIrValue<Array>, TestSerializableOperation>::new();
         let input = builder.add_input(scalar.clone());
@@ -2446,12 +2444,12 @@ mod tests {
         let mut encoder = SerializationEncoder::new();
         let wire = program.encode(&mut encoder).unwrap();
 
-        // The document survives a format roundtrip unchanged.
+        // The wire representation survives a format roundtrip unchanged.
         let json = serde_json::to_string(&wire).unwrap();
-        let reparsed: TestSerializedProgram = serde_json::from_str(&json).unwrap();
+        let reparsed: TestProgramWire = serde_json::from_str(&json).unwrap();
         assert_eq!(reparsed, wire);
 
-        // The record budgets of the encoder and of the decoder bound the whole document.
+        // The record budgets of the encoder and of the decoder bound the whole program.
         assert_eq!(
             program.encode(&mut SerializationEncoder::new().with_maximum_records(1)).unwrap_err(),
             SerializationError::unsupported("record count exceeding 1"),
@@ -2582,7 +2580,7 @@ mod tests {
             ),
         );
 
-        // A document that needs more records than the cumulative budget of its decoder has left.
+        // A program that needs more records than the cumulative budget of its decoder has left.
         let exhausted_decoder = SerializationDecoder::new(Vec::new());
         assert_eq!(exhausted_decoder.validate_records(MAXIMUM_SERIALIZED_RECORDS - 1), Ok(()));
         assert_eq!(
@@ -2760,7 +2758,7 @@ mod tests {
                 }],
             });
         }
-        let wire: TestSerializedProgram = ProgramDocument { regions, entry: depth_count - 1 };
+        let wire: TestProgramWire = SerializedProgram { regions, entry: depth_count - 1 };
         assert_eq!(
             TestProgram::decode(wire, &SerializationDecoder::new(Vec::new())).unwrap_err(),
             SerializationError::invalid(format!("region nesting exceeds {MAXIMUM_SERIALIZED_REGION_DEPTH}")),

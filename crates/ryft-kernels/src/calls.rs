@@ -44,13 +44,13 @@
 //! # Semantic Keys
 //!
 //! [`KernelDefinition::semantic_key`] encodes the call and body of a definition into the same wire records as its
-//! portable source document (refer to [`serialization`](crate::serialization)), projects out what is not semantic
-//! (i.e., diagnostic provenance, nominal dimension names, and grid axis names), and serializes the result canonically
-//! after a header that carries [`KERNEL_KEY_VERSION`]. The key numbers nominal dimension identities in occurrence
-//! order, retains exact constant bytes and floating-point bits, and rejects operations whose identity is local to the
-//! process. It covers every valid definition, including features outside the transport schema, which key-only records
-//! encode. Execution integrations combine it with the complete configuration key of a compiler adapter before reusing
-//! compiled work.
+//! portable source (refer to [`serialization`](crate::serialization)), projects out what is not semantic (i.e.,
+//! diagnostic provenance, nominal dimension names, and grid axis names), and serializes the result canonically after a
+//! header that carries [`KERNEL_KEY_VERSION`]. The key numbers nominal dimension identities in occurrence order,
+//! retains exact constant bytes and floating-point bits, and rejects operations whose identity is local to the process.
+//! It covers every valid definition, including features outside the transport schema, which key-only records encode.
+//! Execution integrations combine it with the complete configuration key of a compiler adapter before reusing compiled
+//! work.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -58,7 +58,7 @@ use std::fmt::Display;
 use std::hash::Hash;
 
 use ryft_core::programs::serialization::{
-    SerializationDecoder, SerializationEncoder, SerializationError, SerializedProgram, deserialize_bounded_records,
+    ProgramWire, SerializationDecoder, SerializationEncoder, SerializationError, deserialize_bounded_records,
 };
 use ryft_core::{
     Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayReferenceTransform, ArraySliceAxis, ArrayType,
@@ -1548,7 +1548,7 @@ pub struct SerializedKernelParameter {
     access: KernelParameterAccess,
 
     /// Serialized block mapping program from grid coordinates and scalar prefetches to element starts.
-    mapping: SerializedProgram<ArrayIrValue<Array>, ArrayIrOperation<Array>>,
+    mapping: ProgramWire<ArrayIrValue<Array>, ArrayIrOperation<Array>>,
 
     /// Static shape of the block that each program accesses.
     #[serde(deserialize_with = "deserialize_bounded_records")]
@@ -4945,8 +4945,8 @@ mod tests {
         // declare the same identity.
         assert_eq!(key(true, [0, 0]), key(false, [0, 0]));
 
-        // The retained identities of the guards belong to the whole document, so retaining the same coordinate in
-        // both guards differs from retaining a different coordinate in each.
+        // The retained identities of the guards belong to the whole key, so retaining the same coordinate in both
+        // guards differs from retaining a different coordinate in each.
         assert_ne!(key(false, [0, 0]), key(false, [0, 1]));
     }
 

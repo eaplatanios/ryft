@@ -366,7 +366,7 @@ mod tests {
             assert_eq!(serde_json::from_str::<TiledLayout>(json)?, layout);
         }
 
-        // Tile nesting is bounded so that untrusted documents cannot request deeply nested addressing.
+        // Tile nesting is bounded so that untrusted input cannot request deeply nested addressing.
         let nested =
             |tile_count: usize| TiledLayout::new(vec![0], vec![Tile::new(vec![TileDimension::Sized(1)]); tile_count]);
         let largest = nested(MAXIMUM_SERIALIZED_LAYOUT_TILES);

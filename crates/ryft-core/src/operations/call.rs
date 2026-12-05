@@ -3642,9 +3642,9 @@ pub struct CallOperationKey<T> {
 }
 
 /// Semantic key record of the [`CallTypeBindings`] of a [`CallOperation`], over the wire representation `T` of the
-/// types of its family. Its types reference the identity table of the enclosing document. The formal identities of
-/// the callee are entries of that table like any other identity, so the key does not depend on their diagnostic names
-/// and a result that forwards a formal identity references the entry of that identity.
+/// types of its family. Its types reference the enclosing identity table. The formal identities of the callee are
+/// entries of that table like any other identity, so the key does not depend on their diagnostic names and a result
+/// that forwards a formal identity references the entry of that identity.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CallTypeBindingsKey<T> {
     /// Formal input types of the callee.

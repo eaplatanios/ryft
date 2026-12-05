@@ -122,9 +122,9 @@ struct LogicalMeshPayload {
 }
 
 /// Table of interned [`LogicalMesh`] payloads. The table holds weak handles, so it never keeps a mesh alive, and it
-/// removes the entries of dropped meshes whenever it has doubled in size since it last did so. Its size therefore
-/// stays proportional to the number of live meshes, even when a process decodes many distinct meshes from untrusted
-/// documents and drops them again.
+/// removes the entries of dropped meshes whenever it has doubled in size since it last did so. Its size therefore stays
+/// proportional to the number of live meshes, even when a process decodes many distinct meshes from untrusted input and
+/// drops them again.
 struct LogicalMeshInterner {
     /// Weak handles to the payloads of the interned meshes, some of which may have been dropped.
     meshes: HashMap<LogicalMeshKey, Weak<LogicalMeshPayload>>,

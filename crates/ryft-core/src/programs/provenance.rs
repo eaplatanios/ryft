@@ -709,7 +709,7 @@ mod tests {
             ]),
         );
 
-        // A transport document preserves the complete provenance tree in child-before-parent order.
+        // A wire representation preserves the complete provenance tree in child-before-parent order.
         let mut transport_encoder = SerializationEncoder::new();
         let wire = provenance.encode(&mut transport_encoder).unwrap();
         assert_eq!(wire.nodes.len(), 6);
@@ -721,7 +721,7 @@ mod tests {
         let key_wire = provenance.encode(&mut key_encoder).unwrap();
         assert_eq!(serde_json::to_string(&key_wire).unwrap(), r#"{"nodes":["Unknown"],"root":0}"#);
 
-        // A transport document enforces provenance nesting depth and scope name byte limits.
+        // A portable encoder enforces provenance nesting depth and scope name byte limits.
         let mut deep = Provenance::unknown();
         for _ in 0..=MAXIMUM_SERIALIZED_PROVENANCE_DEPTH {
             deep = Provenance::scope(ProvenanceScope::new("level"), deep);

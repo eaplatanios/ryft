@@ -770,10 +770,6 @@ impl Session {
         mesh: Option<&DeviceMesh>,
         compilation_options: PjrtCompilationOptions,
     ) -> Result<Option<CompiledProgram>, Error> {
-        let invalid = |reason: String| Error::Compilation(CompilationError::InvalidPersistentExecutable { reason });
-        let to_usize =
-            |value: u64| usize::try_from(value).map_err(|_| invalid(format!("value {value} does not fit in `usize`")));
-
         let target = self.target()?;
         let identity = metadata.identity;
         let Some(invocation) = metadata.invocation.decode(
@@ -787,13 +783,22 @@ impl Session {
         else {
             return Ok(None);
         };
-        let replica_count = to_usize(metadata.replica_count)?;
-        let partition_count = to_usize(metadata.partition_count)?;
+        let replica_count =
+            usize::try_from(metadata.replica_count).map_err(|_| CompilationError::InvalidPersistentExecutable {
+                reason: format!("value {} does not fit in `usize`", metadata.replica_count),
+            })?;
+        let partition_count =
+            usize::try_from(metadata.partition_count).map_err(|_| CompilationError::InvalidPersistentExecutable {
+                reason: format!("value {} does not fit in `usize`", metadata.partition_count),
+            })?;
         let device_count = invocation.mesh().device_count();
         if replica_count.checked_mul(partition_count) != Some(device_count)
             || metadata.device_assignment.len() != device_count
         {
-            return Err(invalid("device assignment does not match executable mesh".into()));
+            return Err(CompilationError::InvalidPersistentExecutable {
+                reason: "device assignment does not match executable mesh".into(),
+            }
+            .into());
         }
 
         // Register before deserialization because loading an executable may resolve its custom-call target. The
@@ -811,7 +816,10 @@ impl Session {
                 .ordered_io_output_index()
                 .is_some_and(|index| output_element_types[index] != BufferType::Token)
         {
-            return Err(invalid("effect signature does not match executable outputs".into()));
+            return Err(CompilationError::InvalidPersistentExecutable {
+                reason: "effect signature does not match executable outputs".into(),
+            }
+            .into());
         }
         // PJRT assigns the devices of the options that it loads with. Options without an assignment (i.e., those of
         // portable executables) leave the assignment to PJRT, which assigns the devices that the writer recorded.
@@ -903,22 +911,23 @@ impl PersistentExecutableMetadata {
     /// Reads the metadata record and the serialized executable from the envelope `bytes`. Returns `None` for an
     /// envelope of another format or schema.
     fn from_envelope(bytes: &[u8]) -> Result<Option<(Self, &[u8])>, Error> {
-        let invalid = |reason: String| Error::Compilation(CompilationError::InvalidPersistentExecutable { reason });
-        let envelope = match PersistentEnvelope::read(PERSISTENT_EXECUTABLE_MAGIC, bytes) {
-            Ok(Some(envelope)) => envelope,
-            Ok(None) => return Ok(None),
-            Err(PersistentEnvelopeError::MissingHeader) => {
-                return Err(invalid("missing persistent executable header".into()));
+        let Some(envelope) = PersistentEnvelope::read(PERSISTENT_EXECUTABLE_MAGIC, bytes).map_err(|error| {
+            CompilationError::InvalidPersistentExecutable {
+                reason: match error {
+                    PersistentEnvelopeError::MissingHeader => "missing persistent executable header".into(),
+                    PersistentEnvelopeError::UnrepresentableRecordLength { length } => {
+                        format!("value {length} does not fit in `usize`")
+                    }
+                    PersistentEnvelopeError::TruncatedRecord => "persistent executable metadata is truncated".into(),
+                },
             }
-            Err(PersistentEnvelopeError::UnrepresentableRecordLength { length }) => {
-                return Err(invalid(format!("value {length} does not fit in `usize`")));
-            }
-            Err(PersistentEnvelopeError::TruncatedRecord) => {
-                return Err(invalid("persistent executable metadata is truncated".into()));
-            }
+        })?
+        else {
+            return Ok(None);
         };
-        let metadata: Self = serde_json::from_slice(envelope.record())
-            .map_err(|error| invalid(format!("failed to decode metadata: {error}")))?;
+        let metadata: Self = serde_json::from_slice(envelope.record()).map_err(|error| {
+            CompilationError::InvalidPersistentExecutable { reason: format!("failed to decode metadata: {error}") }
+        })?;
         if metadata.schema_version != PERSISTENT_EXECUTABLE_SCHEMA_VERSION {
             return Ok(None);
         }

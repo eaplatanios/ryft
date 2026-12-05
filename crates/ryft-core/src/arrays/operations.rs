@@ -392,7 +392,7 @@ impl SerializableOperation<Array> for ArrayOperation<Array> {
             Self::ReducePrecision(inner) => SerializedArrayOperation::ReducePrecision(*inner),
             Self::TransferToMemory(inner) => SerializedArrayOperation::TransferToMemory(*inner),
             Self::Place(_) => {
-                // A placement names the device assignment of one runtime, which neither a transport document nor a
+                // A placement names the device assignment of one runtime, which neither a wire representation nor a
                 // semantic key can depend on.
                 return Err(SerializationError::unsupported(format!("`{}`", self.name())));
             }
@@ -1955,9 +1955,7 @@ mod tests {
     };
     use crate::parameters::Placeholder;
     use crate::partial::{PartialEvaluationContext, PartialValue, ResidualPolicyReference};
-    use crate::programs::serialization::{
-        MAXIMUM_SERIALIZED_RECORDS, MAXIMUM_SERIALIZED_STRING_BYTES, SerializedProgram,
-    };
+    use crate::programs::serialization::{MAXIMUM_SERIALIZED_RECORDS, MAXIMUM_SERIALIZED_STRING_BYTES, ProgramWire};
     use crate::programs::{
         Atom, AtomId, EffectClass, EffectClasses, LiteralIdentity, Operation, OperationProjection, Program,
         ProgramBuilder, ProgramError, ReferenceAccessOperation, ReferenceType, RegionInterface, Type, TypeError,
@@ -5691,7 +5689,7 @@ mod tests {
             assert_eq!(ArrayIrOperation::decode(wire, &input_types, &SerializationDecoder::new(vec![])), Ok(operation),);
         }
 
-        // Verify a full `SerializedProgram` roundtrip with reference transforms.
+        // Verify a full `ProgramWire` roundtrip with reference transforms.
         let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
         let reference = builder.add_input(ArrayIrType::Reference(ReferenceType::new(vector_f32)));
         let constant = builder.add_constant(ArrayIrValue::Array(Array::scalar(3.0f32).unwrap()));
@@ -5727,7 +5725,7 @@ mod tests {
         let mut program_encoder = SerializationEncoder::new();
         let wire_program = program.encode(&mut program_encoder).unwrap();
         let program_json = serde_json::to_string(&wire_program).unwrap();
-        let reparsed: SerializedProgram<ArrayIrValue<Array>, ArrayIrOperation<Array>> =
+        let reparsed: ProgramWire<ArrayIrValue<Array>, ArrayIrOperation<Array>> =
             serde_json::from_str(&program_json).unwrap();
         let program_decoder = SerializationDecoder::from_variables(program_encoder.into_variables()).unwrap();
         let decoded_program =

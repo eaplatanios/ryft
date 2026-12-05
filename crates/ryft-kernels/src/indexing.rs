@@ -103,11 +103,11 @@ pub const TILE_LOAD_OPERATION_NAME: &str = "tile_load";
 /// because the selection is dynamic. The operation declares an ordered assertion for its window check unless
 /// [`TileLoadOperation::with_input_types`] proves that check unnecessary.
 ///
-/// Note that the wire record of a [`TileLoadOperation`] omits its source transforms, which a document stores with the
-/// reference accesses of the instruction and reattaches after decoding. A deserialized [`TileLoadOperation`] is
-/// untrusted until type inference accepts it. Inference rejects a block extent that exceeds the canonical dimension
-/// width, and finalizing a decoded operation without a runtime window check verifies that its input types prove
-/// every window valid.
+/// Note that the wire record of a [`TileLoadOperation`] omits its source transforms, which a serialized program stores
+/// with the reference accesses of the instruction and reattaches after decoding. A deserialized [`TileLoadOperation`]
+/// is untrusted until type inference accepts it. Inference rejects a block extent that exceeds the canonical dimension
+/// width, and finalizing a decoded operation without a runtime window check verifies that its input types prove every
+/// window valid.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TileLoadOperation {
@@ -543,11 +543,11 @@ pub const TILE_STORE_OPERATION_NAME: &str = "tile_store";
 /// ordered assertion for its window check unless [`TileStoreOperation::with_input_types`] proves that check
 /// unnecessary.
 ///
-/// Note that the wire record of a [`TileStoreOperation`] omits its destination transforms, which a document stores
-/// with the reference accesses of the instruction and reattaches after decoding. A deserialized
+/// Note that the wire record of a [`TileStoreOperation`] omits its destination transforms, which a serialized program
+/// stores with the reference accesses of the instruction and reattaches after decoding. A deserialized
 /// [`TileStoreOperation`] is untrusted until type inference accepts it. Inference rejects a block extent that exceeds
-/// the canonical dimension width, and finalizing a decoded operation without a runtime window check verifies that
-/// its input types prove every window valid.
+/// the canonical dimension width, and finalizing a decoded operation without a runtime window check verifies that its
+/// input types prove every window valid.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TileStoreOperation {
@@ -2202,7 +2202,8 @@ mod tests {
             )),
         );
 
-        // The record omits the transforms, which a document stores with the reference accesses of the instruction.
+        // The record omits the transforms, which a serialized program stores with the reference accesses of the
+        // instruction.
         let masked_json = r#"{"block_shape":[2],"boundary_policy":"Masked","requires_runtime_assertion":true}"#;
         let load = TileLoadOperation::new(vec![2], BoundaryPolicy::Masked).unwrap();
         assert_eq!(serde_json::to_string(&load.clone().with_transforms(transforms.clone())).unwrap(), masked_json);

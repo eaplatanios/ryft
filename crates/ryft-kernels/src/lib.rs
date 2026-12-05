@@ -237,7 +237,7 @@
 //!   - [`KernelDefinition::semantic_key`] returns a versioned structural key of a definition, which excludes compiler
 //!     options and schedules, so caches can combine it with the configuration key of a compiler.
 //!   - [`KernelDefinition::to_source`] and [`KernelDefinition::from_source`] convert a definition to and from a
-//!     versioned [`KernelSource`] document, and decoding validates the reconstructed definition again.
+//!     versioned [`KernelSource`], and decoding validates the reconstructed definition again.
 //!   - [`KernelDefinition::interpret_with_options`] and [`KernelDefinition::interpret_with_trace`] interpret a
 //!     definition under explicit [`KernelDebugOptions`] (e.g., `NaN`, `Inf`, and grid coordinate filters)
 //!     and record the operations and reference accesses of every step. [`KernelDefinition::interpret_interleavings`]

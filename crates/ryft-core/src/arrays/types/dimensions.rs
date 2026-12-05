@@ -284,10 +284,10 @@ impl DimensionVariable {
     }
 
     /// Encodes this [`DimensionVariable`] into its [`SerializedDimensionVariable`] wire representation using `encoder`.
-    /// A portable document keeps the diagnostic name, which must fit the string budget of `encoder`, and requires
-    /// bounds that fit within [`MAX_DIMENSION_EXTENT`]. A semantic key drops the name, so that the naming of a variable
-    /// never affects the key. The occurrences of a variable go through [`SerializationEncoder::identity`], which calls
-    /// this function once for each variable of a document.
+    /// A portable encoder keeps the diagnostic name, which must fit the string budget of `encoder`, and requires bounds
+    /// that fit within [`MAX_DIMENSION_EXTENT`]. A semantic key drops the name, so that the naming of a variable never
+    /// affects the key. The occurrences of a variable go through [`SerializationEncoder::identity`], which calls this
+    /// function once for each variable.
     pub fn encode(&self, encoder: &SerializationEncoder) -> Result<SerializedDimensionVariable, SerializationError> {
         let bounds = self.bounds();
         if !encoder.is_portable() {
@@ -313,8 +313,8 @@ impl DimensionVariable {
 
     /// Reconstructs and validates a fresh [`DimensionVariable`] from its [`SerializedDimensionVariable`] wire
     /// representation. The bounds must be valid [`DimensionBounds`] that fit within [`MAX_DIMENSION_EXTENT`]. Every
-    /// call creates a new identity, so [`SerializationDecoder::from_variables`] calls this function once for each
-    /// entry of a document's identity table and shares the result between the occurrences of that entry.
+    /// call creates a new identity, so [`SerializationDecoder::from_variables`] calls this function once for each entry
+    /// of an identity table and shares the result between the occurrences of that entry.
     pub fn decode(wire: SerializedDimensionVariable) -> Result<Self, SerializationError> {
         if wire.lower > MAX_DIMENSION_EXTENT {
             return Err(SerializationError::invalid(format!("dimension bound {} exceeds backend width", wire.lower)));
@@ -374,8 +374,8 @@ impl TypeIdentity for DimensionVariable {
     }
 }
 
-/// Wire representation of one [`DimensionVariable`], which is one entry of the identity table that a document shares
-/// between its types. [`DimensionVariable`] uses [`SerializedDimensionVariable`] instead of deriving [`Serialize`] and
+/// Wire representation of one [`DimensionVariable`], which is one entry of the identity table that serialized types
+/// share. [`DimensionVariable`] uses [`SerializedDimensionVariable`] instead of deriving [`Serialize`] and
 /// [`Deserialize`] directly because it compares by allocation identity. Each table entry must decode to exactly one
 /// variable that its occurrences refer to by index (refer to [`SerializedDimension::Dynamic`]), and semantic keys drop
 /// the diagnostic name.
@@ -751,8 +751,8 @@ impl Dimension {
         }
     }
 
-    /// Encodes this [`Dimension`] into its [`SerializedDimension`] wire representation using `encoder`.
-    /// In a transport document, static extents exceeding [`MAX_DIMENSION_EXTENT`] are rejected with
+    /// Encodes this [`Dimension`] into its [`SerializedDimension`] wire representation using `encoder`. With a portable
+    /// encoder, static extents exceeding [`MAX_DIMENSION_EXTENT`] are rejected with
     /// [`SerializationError::Unsupported`].
     pub fn encode(&self, encoder: &mut SerializationEncoder) -> Result<SerializedDimension, SerializationError> {
         match self {
@@ -2156,7 +2156,7 @@ mod tests {
 
     #[test]
     fn test_dimension_variable_encode() {
-        // A portable document keeps the diagnostic name, and a semantic key drops it.
+        // A portable encoder keeps the diagnostic name, and a semantic key drops it.
         let variable = DimensionVariable::new("rows", DimensionBounds::new(1, Some(8)).unwrap());
         let key_encoder = SerializationEncoder::for_semantic_key();
         assert_eq!(
@@ -2501,7 +2501,7 @@ mod tests {
         assert_eq!(serde_json::to_string(&wire_dynamic).unwrap(), r#"{"Dynamic":0}"#);
         assert_eq!(encoder.into_variables(), vec![SerializedDimensionVariable::new("rows", 1, Some(8))]);
 
-        // Transport documents reject extents beyond the backend width, while semantic keys record them verbatim.
+        // Portable encoders reject extents beyond the backend width, while semantic keys record them verbatim.
         if let Some(wide) = MAX_DIMENSION_EXTENT.checked_add(1) {
             assert_eq!(
                 Dimension::Static(wide).encode(&mut SerializationEncoder::new()),

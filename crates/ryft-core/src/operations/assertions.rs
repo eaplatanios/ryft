@@ -1741,8 +1741,8 @@ impl<T: Type> GuardOperation<T> {
 
 impl<T: Type<Identity = DimensionVariable>> GuardOperation<T> {
     /// Encodes this [`GuardOperation`] into its [`GuardOperationKey`] using `encoder`, numbering its declared
-    /// identities in a local table via [`SerializationEncoder::with_local_identities`] and its retained identities
-    /// in the enclosing document table, while rejecting guards with discharged reference anchors.
+    /// identities in a local table via [`SerializationEncoder::with_local_identities`] and its retained identities in
+    /// the enclosing table, while rejecting guards with discharged reference anchors.
     pub(crate) fn encode_key(
         &self,
         encode_declared_type: fn(&T, &mut SerializationEncoder) -> Result<SerializedArrayIrType, SerializationError>,
@@ -2250,7 +2250,7 @@ impl<T: Type, O: Operation<Type = T> + From<GuardOperation<T>>> OperationProvide
 /// Semantic key record of a [`GuardOperation`], which has no wire record. [`GuardOperation`] uses [`GuardOperationKey`]
 /// rather than deriving [`Serialize`] directly because its declared identities are locally scoped and must be numbered
 /// independently via [`SerializationEncoder::with_local_identities`], whereas its retained identities reference the
-/// enclosing document's identity table.
+/// enclosing identity table.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct GuardOperationKey {
     /// Diagnostic name of the guarded boundary.
@@ -2262,7 +2262,7 @@ pub struct GuardOperationKey {
     /// Declared input types referencing `variables`.
     declared_types: Vec<SerializedArrayIrType>,
 
-    /// Indices of the retained identities in the enclosing document's identity table.
+    /// Indices of the retained identities in the enclosing identity table.
     retained_identities: Vec<usize>,
 }
 

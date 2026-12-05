@@ -4,14 +4,14 @@
 //! programs with equal keys can share derived state, such as a compiled kernel, across processes. A key is therefore
 //! a one-way encoding. It is serialized and hashed, and it is never decoded.
 //!
-//! Keys reuse the wire records of the [`serialization`](crate::programs::serialization) module for every construct
-//! that has one, so that a field added to a wire record is part of the key without further work. They differ from
-//! a transport document in three ways:
+//! Keys reuse the wire records of the [`serialization`](crate::programs::serialization) module for every construct that
+//! has one, so that a field added to a wire record is part of the key without further work. They differ from a portable
+//! wire representation in three ways:
 //!
 //!   - Diagnostic metadata is projected out. Nominal [`DimensionVariable`](crate::DimensionVariable)s are numbered in
 //!     first-occurrence order and lose their names, and [`Provenance`](crate::programs::provenance::Provenance) is
 //!     replaced by an unknown origin.
-//!   - The resource budgets of transport documents are not enforced, because a key is produced from a trusted in-memory
+//!   - The resource budgets of a portable encoder are not enforced, because a key is produced from a trusted in-memory
 //!     program and is not parsed back.
 //!   - Operations that have no wire record can still have a key record. [`SemanticKeyOperation`] is the extension point
 //!     through which an operation family supplies those records.
@@ -23,8 +23,8 @@ use crate::parameters::Parameterized;
 use crate::programs::programs::Program;
 use crate::programs::references::ReferenceAccessOperation;
 use crate::programs::serialization::{
-    ProgramDocument, SerializableOperation, SerializableValue, SerializationEncoder, SerializationError,
-    encode_program_document,
+    SerializableOperation, SerializableValue, SerializationEncoder, SerializationError, SerializedProgram,
+    encode_program,
 };
 
 /// Stateful encoder for one semantic key. It owns a [`SerializationEncoder`] that numbers nominal
@@ -33,7 +33,7 @@ use crate::programs::serialization::{
 /// so that all records of one key share one identity table.
 #[derive(Clone, Debug)]
 pub struct SemanticKeyEncoder {
-    /// Wire encoder that produces the records that keys share with transport documents.
+    /// Wire encoder that produces the records that keys share with wire representations.
     encoder: SerializationEncoder,
 }
 
@@ -81,8 +81,9 @@ pub trait SemanticKeyOperation<V: SerializableValue>: SerializableOperation<V> {
 }
 
 /// Semantic key of a [`Program`] over the [`SerializableValue`] family `V` and the [`SemanticKeyOperation`] family `O`.
-/// It is the [`ProgramDocument`] that a transport document also uses, with key records in the operation position.
-pub type ProgramKey<V, O> = ProgramDocument<
+/// It is a [`SerializedProgram`], as a [`ProgramWire`](crate::programs::serialization::ProgramWire) is, with key
+/// records in the operation position.
+pub type ProgramKey<V, O> = SerializedProgram<
     <V as SerializableValue>::TypeWire,
     <V as SerializableValue>::Wire,
     <O as SemanticKeyOperation<V>>::Key,
@@ -100,7 +101,7 @@ impl<V: SerializableValue, O: SemanticKeyOperation<V>, Input: Parameterized<V>, 
         &self,
         encoder: &mut SemanticKeyEncoder,
     ) -> Result<ProgramKey<V, O>, SerializationError> {
-        encode_program_document(self, encoder, SemanticKeyEncoder::encoder, O::encode_operation_key)
+        encode_program(self, encoder, SemanticKeyEncoder::encoder, O::encode_operation_key)
     }
 }
 
@@ -183,7 +184,7 @@ mod tests {
         let longer_key = doubling_program("extent", "outer", 2).encode_semantic_key(&mut SemanticKeyEncoder::new());
         assert_ne!(key, longer_key.unwrap());
 
-        // A key uses the document layout of the wire form, with key records in the operation position.
+        // A key uses the layout of the wire form, with key records in the operation position.
         assert_eq!(
             serde_json::to_string_pretty(&key).unwrap(),
             indoc! {r#"

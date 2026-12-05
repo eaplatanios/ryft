@@ -69,9 +69,7 @@
 use std::fmt::Display;
 use std::hash::{Hash, Hasher};
 
-use ryft_core::programs::serialization::{
-    SerializationDecoder, SerializationEncoder, SerializationError, SerializedProgram,
-};
+use ryft_core::programs::serialization::{ProgramWire, SerializationDecoder, SerializationEncoder, SerializationError};
 use ryft_core::{
     Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayReferenceTransform, ArraySliceAxis, Atom, AtomId, Context,
     Dimension, DimensionAddOperation, DimensionDivOperation, DimensionMaxOperation, DimensionMinOperation,
@@ -223,7 +221,7 @@ impl BlockMapping {
     /// Reconstructs and validates a [`BlockMapping`] from its serialized `program`, `block_shape`, and
     /// `boundary_policy` using `decoder`.
     pub(crate) fn decode(
-        program: SerializedProgram<ArrayIrValue<Array>, ArrayIrOperation<Array>>,
+        program: ProgramWire<ArrayIrValue<Array>, ArrayIrOperation<Array>>,
         block_shape: Vec<usize>,
         boundary_policy: BoundaryPolicy,
         decoder: &SerializationDecoder,
@@ -805,7 +803,7 @@ impl BlockMapping {
         &self,
         encoder: &mut SerializationEncoder,
     ) -> Result<
-        (SerializedProgram<ArrayIrValue<Array>, ArrayIrOperation<Array>>, Vec<usize>, BoundaryPolicy),
+        (ProgramWire<ArrayIrValue<Array>, ArrayIrOperation<Array>>, Vec<usize>, BoundaryPolicy),
         SerializationError,
     > {
         let program = self.program.encode(encoder)?;

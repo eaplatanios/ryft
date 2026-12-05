@@ -698,8 +698,8 @@ impl ArrayType {
         Ok(Some(sharding.clone()))
     }
 
-    /// Encodes this [`ArrayType`] into its [`SerializedArrayType`] wire representation using `encoder`. A transport
-    /// document validates the explicit layout of a dynamically shaped type at the lower bounds of its dynamic extents,
+    /// Encodes this [`ArrayType`] into its [`SerializedArrayType`] wire representation using `encoder`. A portable
+    /// encoder validates the explicit layout of a dynamically shaped type at the lower bounds of its dynamic extents,
     /// as [`Self::validate_layout`] does.
     pub fn encode(&self, encoder: &mut SerializationEncoder) -> Result<SerializedArrayType, SerializationError> {
         let sharding = self.sharding();
@@ -2739,8 +2739,8 @@ mod tests {
         }
         assert_eq!(encoder.into_variables(), vec![SerializedDimensionVariable::new("extent", 1, Some(8))]);
 
-        // Dynamic shapes with explicit layouts encode identically into transport documents and semantic keys.
-        // A transport document validates the layout at the lower bounds of the dynamic extents.
+        // Dynamic shapes with explicit layouts encode identically into wire representations and semantic keys. A
+        // portable encoder validates the layout at the lower bounds of the dynamic extents.
         let dynamic = ArrayType::new(F32, Shape::new(vec![Dimension::Dynamic(extent)]));
         let dynamic_with_layout = dynamic.clone().with_layout(Layout::Strided(StridedLayout::new(vec![4])));
         for mut encoder in [SerializationEncoder::new(), SerializationEncoder::for_semantic_key()] {
@@ -2759,7 +2759,7 @@ mod tests {
             Err(SerializationError::Type(TypeError::invalid("strided layout rank 2 does not match array rank 1"))),
         );
 
-        // Sharded array types encode identically into transport documents and semantic keys.
+        // Sharded array types encode identically into wire representations and semantic keys.
         let mesh = LogicalMesh::new(vec![
             MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap(),
             MeshAxis::new("y", 2, MeshAxisType::Explicit).unwrap(),

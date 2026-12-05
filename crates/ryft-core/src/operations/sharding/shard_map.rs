@@ -2078,7 +2078,7 @@ impl ShardMapOperation {
     }
 
     /// Encodes this [`ShardMapOperation`] into its [`SerializedShardMapOperation`] wire representation using `encoder`.
-    /// In a transport document, a boundary that [`Self::decode`] would not rebuild as it is (e.g., one whose shardings
+    /// With a portable encoder, a boundary that [`Self::decode`] would not rebuild as it is (e.g., one whose shardings
     /// a transform rule derived without normalizing them) is rejected with [`SerializationError::Unsupported`].
     pub fn encode(
         &self,

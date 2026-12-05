@@ -1,26 +1,26 @@
 //! Contains checked, format independent serialization of portable kernel source.
 //!
-//! This module turns a [`KernelDefinition`] into a versioned transport document and back, so that a kernel can be
-//! stored, cached, or sent to another process and reconstructed there exactly. [`KernelDefinition::to_source`]
-//! encodes a definition as an opaque [`KernelSource`] document, and [`KernelDefinition::from_source`] validates and
-//! reconstructs one. Both report a typed [`KernelSerializationError`]. The [`Serialize`] and [`Deserialize`]
-//! implementations of [`KernelDefinition`] are thin wrappers over these functions that convert the error into a
-//! `serde` error message, so a [`KernelSource`] can be written in any `serde` format and decoded separately when the
-//! caller needs the typed error.
+//! This module turns a [`KernelDefinition`] into a versioned wire representation and back, so that a kernel can be
+//! stored, cached, or sent to another process and reconstructed there exactly. [`KernelDefinition::to_source`] encodes
+//! a definition as an opaque [`KernelSource`], and [`KernelDefinition::from_source`] validates and reconstructs one.
+//! Both report a typed [`KernelSerializationError`]. The [`Serialize`] and [`Deserialize`] implementations of
+//! [`KernelDefinition`] are thin wrappers over these functions that convert the error into a `serde` error message, so
+//! a [`KernelSource`] can be written in any `serde` format and decoded separately when the caller needs the typed
+//! error.
 //!
-//! # Document Model
+//! # Source Model
 //!
 //! A [`KernelSource`] wraps the shared serialization infrastructure of `ryft-core` (i.e., [`SerializationEncoder`],
-//! [`SerializationDecoder`], [`SerializedDimensionVariable`], and [`SerializedProgram`]) together with the colocated
-//! wire representations of [`Grid`](crate::grids::Grid), [`BlockMapping`](crate::mappings::BlockMapping),
+//! [`SerializationDecoder`], [`SerializedDimensionVariable`], and [`ProgramWire`]) together with the colocated wire
+//! representations of [`Grid`](crate::grids::Grid), [`BlockMapping`](crate::mappings::BlockMapping),
 //! [`KernelParameter`](crate::calls::KernelParameter), [`KernelCallOperation`], and [`KernelOperation`].
 //!
 //!   - Each nominal [`DimensionVariable`](ryft_core::DimensionVariable) is recorded once with its bounds in a shared
 //!     identity table spanning the call metadata, every parameter mapping program, and every region of the body.
 //!     Symbolic dimensions index that table directly and reconstruct one fresh variable per entry.
-//!   - Mapping programs serialize as [`SerializedProgram`]s over [`ArrayIrOperation`](ryft_core::ArrayIrOperation),
-//!     and the kernel body serializes as a [`SerializedProgram`] over [`KernelOperation`], preserving shared region
-//!     edges, exact literal bytes, instruction provenance, and canonical reference access transform paths.
+//!   - Mapping programs serialize as [`ProgramWire`]s over [`ArrayIrOperation`](ryft_core::ArrayIrOperation), and the
+//!     kernel body serializes as a [`ProgramWire`] over [`KernelOperation`], preserving shared region edges, exact
+//!     literal bytes, instruction provenance, and canonical reference access transform paths.
 //!   - Portable operations delegate to [`SerializedArrayIrOperation`](ryft_core::SerializedArrayIrOperation), while
 //!     kernel memory and tile operations use their colocated wire records and revalidate omitted runtime window checks
 //!     against the reconstructed input types.
@@ -41,7 +41,7 @@
 //! schema version other than the current one with [`KernelSerializationError::Schema`].
 
 use ryft_core::programs::serialization::{
-    SerializationDecoder, SerializationEncoder, SerializationError, SerializedProgram, deserialize_bounded_records,
+    ProgramWire, SerializationDecoder, SerializationEncoder, SerializationError, deserialize_bounded_records,
 };
 use ryft_core::{
     Array, ArrayIrValue, ArrayReferenceTransform, Program, ProgramError, ProgramKey, SemanticKeyEncoder,
@@ -61,7 +61,7 @@ use crate::operations::{KernelExtension, KernelOperation, NoKernelExtension};
 /// Errors admitting or reconstructing a portable serialized kernel.
 ///
 /// Lower-level [`SerializationError`]s from `ryft-core` convert into the corresponding schema, unsupported feature,
-/// invalid document, or [`ProgramError`] variants of this enum.
+/// invalid source, or [`ProgramError`] variants of this enum.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum KernelSerializationError {
     #[error("unsupported kernel source schema version {version}")]
@@ -99,24 +99,24 @@ pub(crate) fn reference_transform_nested_record_count(transform: &ArrayReference
     }
 }
 
-/// Version of the encoding of [`KernelSource`] documents, which is independent of [`KERNEL_KEY_VERSION`]. The version
-/// stays at 1 until the first release of `ryft-kernels`, and after that release every incompatible change to the
-/// produced records increments it.
+/// Version of the encoding of a [`KernelSource`], which is independent of [`KERNEL_KEY_VERSION`]. The version stays at
+/// 1 until the first release of `ryft-kernels`, and after that release every incompatible change to the produced
+/// records increments it.
 const KERNEL_SOURCE_VERSION: u32 = 1;
 
-/// Versioned transport and semantic-key document of one [`KernelDefinition`].
+/// Versioned wire representation of one [`KernelDefinition`].
 ///
 /// A source is produced by [`KernelDefinition::to_source`] and consumed by [`KernelDefinition::from_source`].
 /// Deserializing a source performs only bounded structural decoding (i.e., checking record shapes and collection size
 /// budgets), while [`KernelDefinition::from_source`] validates the schema version, resolves indices, reconstructs
-/// programs, and reports a typed [`KernelSerializationError`] for every rejected document.
+/// programs, and reports a typed [`KernelSerializationError`] for every rejected source.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, bound(serialize = "", deserialize = ""))]
 pub struct KernelSource<Extension: KernelExtension = NoKernelExtension> {
-    /// Schema version that the document was written with.
+    /// Schema version that the source was written with.
     version: u32,
 
-    /// Canonical identity table of every nominal [`DimensionVariable`](ryft_core::DimensionVariable) in the document.
+    /// Canonical identity table of every nominal [`DimensionVariable`](ryft_core::DimensionVariable) in the source.
     #[serde(deserialize_with = "deserialize_bounded_records")]
     variables: Vec<SerializedDimensionVariable>,
 
@@ -124,7 +124,7 @@ pub struct KernelSource<Extension: KernelExtension = NoKernelExtension> {
     call: SerializedKernelCallOperation,
 
     /// Serialized kernel body program.
-    body: SerializedProgram<ArrayIrValue<Array>, KernelOperation<Extension>>,
+    body: ProgramWire<ArrayIrValue<Array>, KernelOperation<Extension>>,
 }
 
 impl<Extension: KernelExtension> KernelSource<Extension> {
@@ -157,24 +157,24 @@ impl<Extension: KernelExtension> std::fmt::Debug for KernelSource<Extension> {
 }
 
 impl KernelDefinition {
-    /// Encodes this definition as a versioned [`KernelSource`] document.
+    /// Encodes this definition as a versioned [`KernelSource`].
     ///
-    /// The document preserves the call metadata, the exact body program, its shared region edges, literal data bits,
-    /// and diagnostic provenance, and it records each nominal dimension identity once. The [`Serialize`]
-    /// implementation of [`KernelDefinition`] serializes this document directly.
+    /// The source preserves the call metadata, the exact body program, its shared region edges, literal data bits, and
+    /// diagnostic provenance, and it records each nominal dimension identity once. The [`Serialize`] implementation of
+    /// [`KernelDefinition`] serializes this source directly.
     ///
     /// # Errors
     ///
     /// Returns [`KernelSerializationError::Unsupported`] when the definition uses a feature outside the transport
     /// schema (e.g., an operation outside the portable subset, a dynamically shaped array with an explicit layout, a
-    /// nested kernel call, or more records, string bytes, nesting depth, or literal bytes than the document budget
-    /// admits), and [`KernelSerializationError::Program`] when canonical metadata such as literal addressing or
+    /// nested kernel call, or more records, string bytes, nesting depth, or literal bytes than the transport budgets
+    /// admit), and [`KernelSerializationError::Program`] when canonical metadata such as literal addressing or
     /// reference access descriptors cannot be computed.
     pub fn to_source(&self) -> Result<KernelSource, KernelSerializationError> {
         Ok(KernelSource::encode(self)?)
     }
 
-    /// Reconstructs and validates the definition described by a [`KernelSource`] document.
+    /// Reconstructs and validates the definition described by a [`KernelSource`].
     ///
     /// Decoding checks the schema version first, then reconstructs every dimension identity, type, literal, and
     /// operation through its canonical constructor, and finally revalidates the region graph and the kernel boundary
@@ -183,7 +183,7 @@ impl KernelDefinition {
     ///
     /// # Errors
     ///
-    /// Returns [`KernelSerializationError::Schema`] when the document has a different schema version,
+    /// Returns [`KernelSerializationError::Schema`] when the source has a different schema version,
     /// [`KernelSerializationError::Invalid`] when it is internally inconsistent (e.g., an index is out of bounds, an
     /// instruction output signature disagrees with type inference, or a literal exceeds its allocation budget),
     /// [`KernelSerializationError::Unsupported`] when it describes a payload outside the transport schema, and
@@ -206,12 +206,12 @@ impl<'de> Deserialize<'de> for KernelDefinition {
     }
 }
 
-/// Semantic key document of one [`KernelDefinition`]. It has the envelope of a [`KernelSource`] with key records in
-/// place of wire records, so that one identity table spans the call record, every mapping program, and the body.
+/// Semantic key of one [`KernelDefinition`]. It has the envelope of a [`KernelSource`] with key records in place of
+/// wire records, so that one identity table spans the call record, every mapping program, and the body.
 #[derive(Serialize)]
 #[serde(bound(serialize = ""))]
 struct KernelKey<Extension: KernelExtension> {
-    /// Schema version of the envelope, which is that of [`KernelSource`] documents.
+    /// Schema version of the envelope, which is that of a [`KernelSource`].
     version: u32,
 
     /// Canonical identity table of every nominal [`DimensionVariable`](ryft_core::DimensionVariable) in the key, which
@@ -226,7 +226,7 @@ struct KernelKey<Extension: KernelExtension> {
 }
 
 impl<Extension: KernelExtension> KernelKey<Extension> {
-    /// Encodes the semantic key document of `definition` using a single shared [`SemanticKeyEncoder`].
+    /// Encodes the semantic key of `definition` using a single shared [`SemanticKeyEncoder`].
     fn encode(definition: &KernelDefinition<Extension>) -> Result<Self, SerializationError> {
         let mut encoder = SemanticKeyEncoder::new();
         let call = definition.operation().encode_key(&mut encoder)?;
@@ -237,7 +237,7 @@ impl<Extension: KernelExtension> KernelKey<Extension> {
 
 /// Encodes the [`KernelDefinition::semantic_key`] of `definition`, which consists of the header
 /// `kernel key {KERNEL_KEY_VERSION}` and a line break followed by the compact JSON serialization of the [`KernelKey`]
-/// document of `definition`.
+/// of `definition`.
 ///
 /// # Errors
 ///
@@ -247,12 +247,12 @@ impl<Extension: KernelExtension> KernelKey<Extension> {
 pub(crate) fn encode_semantic_key<Extension: KernelExtension>(
     definition: &KernelDefinition<Extension>,
 ) -> Result<String, TypeError> {
-    let document = KernelKey::encode(definition).map_err(|error| match error {
+    let key = KernelKey::encode(definition).map_err(|error| match error {
         SerializationError::Type(error) | SerializationError::Program(ProgramError::Type(error)) => error,
         error => TypeError::invalid(error.to_string()),
     })?;
-    let document = serde_json::to_string(&document).map_err(|error| TypeError::invalid(error.to_string()))?;
-    Ok(format!("kernel key {KERNEL_KEY_VERSION}\n{document}"))
+    let key = serde_json::to_string(&key).map_err(|error| TypeError::invalid(error.to_string()))?;
+    Ok(format!("kernel key {KERNEL_KEY_VERSION}\n{key}"))
 }
 
 #[cfg(test)]
@@ -590,10 +590,9 @@ mod tests {
     #[test]
     fn test_kernel_definition_to_source_invalid_array_types() {
         let read = |definition: &KernelDefinition, layout: Vec<isize>| {
-            let mut document = serde_json::to_value(definition).unwrap();
-            document["call"]["parameters"][0]["type"]["layout"] =
-                serde_json::json!({ "Strided": { "strides": layout } });
-            KernelDefinition::from_source(serde_json::from_value(document).unwrap()).map(|_| ())
+            let mut source = serde_json::to_value(definition).unwrap();
+            source["call"]["parameters"][0]["type"]["layout"] = serde_json::json!({ "Strided": { "strides": layout } });
+            KernelDefinition::from_source(serde_json::from_value(source).unwrap()).map(|_| ())
         };
         let whole = |r#type: ArrayType| {
             parameter_definition(whole_array_parameter(r#type, KernelParameterAccess::ReadOnly).unwrap())
@@ -643,11 +642,11 @@ mod tests {
         assert_eq!(definition(wide, false).to_source().map(|_| ()), Err(error.clone()));
         assert_eq!(definition(wide, true).to_source().map(|_| ()), Err(error));
 
-        let mut document = serde_json::to_value(definition(1, false)).unwrap();
-        document["body"]["regions"][0]["instructions"][0]["operation"]["Portable"]["Array"]["Zero"]["shape"][0] =
+        let mut source = serde_json::to_value(definition(1, false)).unwrap();
+        source["body"]["regions"][0]["instructions"][0]["operation"]["Portable"]["Array"]["Zero"]["shape"][0] =
             serde_json::json!({ "Static": wide });
         assert_eq!(
-            KernelDefinition::from_source(serde_json::from_value(document).unwrap()).map(|_| ()),
+            KernelDefinition::from_source(serde_json::from_value(source).unwrap()).map(|_| ()),
             Err(KernelSerializationError::Invalid {
                 message: format!("dimension extent {wide} exceeds backend width"),
             }),
@@ -852,8 +851,8 @@ mod tests {
     #[test]
     fn test_kernel_definition_from_source_key_only_records_and_sharded_roundtrip() {
         // `GatherOperation` and sharded body values roundtrip through `to_source`, forged sharded parameter types are
-        // rejected by `KernelParameter::new`, and semantic key documents, whose operation records are key records, are
-        // rejected by `KernelSource` deserialization.
+        // rejected by `KernelParameter::new`, and semantic keys, whose operation records are key records, are rejected
+        // by `KernelSource` deserialization.
         let gather = GatherOperation::new(GatherDimensionNumbers::new(vec![], vec![0], vec![0]), vec![1]);
         let gather_call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
@@ -1249,13 +1248,13 @@ mod tests {
         assert_eq!(variable.name(), "programs");
         assert_eq!(variable.bounds(), DimensionBounds::new(2, Some(3)).unwrap());
 
-        // A layout that a document adds to a dynamically shaped atom decodes as part of its type, which type inference
+        // A layout that a source adds to a dynamically shaped atom decodes as part of its type, which type inference
         // then finds to differ from the output type of the operation that defines the atom.
-        let mut document = serde_json::to_value(&dynamic_definition).unwrap();
-        document["body"]["regions"][0]["atoms"][2]["Variable"]["Array"]["layout"] =
+        let mut source = serde_json::to_value(&dynamic_definition).unwrap();
+        source["body"]["regions"][0]["atoms"][2]["Variable"]["Array"]["layout"] =
             serde_json::json!({ "Strided": { "strides": [4] } });
         assert_eq!(
-            KernelDefinition::from_source(serde_json::from_value(document).unwrap()).map(|_| ()),
+            KernelDefinition::from_source(serde_json::from_value(source).unwrap()).map(|_| ()),
             Err(KernelSerializationError::Invalid {
                 message: "operation `broadcast` output 0 has type `f32[program_0]` but the instruction output atom \
                           has type `f32[program_0][layout=strided{4}]`"

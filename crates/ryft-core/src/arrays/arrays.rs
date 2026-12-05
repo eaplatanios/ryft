@@ -576,10 +576,10 @@ impl Array {
         output
     }
 
-    /// Encodes this [`Array`] into its [`SerializedArray`] wire representation using `encoder`, preserving
-    /// exact logical element bits including signed zeros and NaN payloads. A transport document enforces the literal
-    /// budget of `encoder` (refer to [`SerializationEncoder::maximum_literal_bytes`]) on the physical storage and on
-    /// the element count of the literal.
+    /// Encodes this [`Array`] into its [`SerializedArray`] wire representation using `encoder`, preserving exact
+    /// logical element bits including signed zeros and NaN payloads. A portable `encoder` enforces its literal budget
+    /// (refer to [`SerializationEncoder::maximum_literal_bytes`]) on the physical storage and on the element count of
+    /// the literal.
     pub fn encode(&self, encoder: &mut SerializationEncoder) -> Result<SerializedArray, SerializationError> {
         if encoder.is_portable() {
             let addressing = ArrayAddressing::new(self.r#type().into_owned())?;
@@ -1062,8 +1062,8 @@ impl_array_scalar_concretization!(@exact Complex<f64>);
 /// Checked wire representation of a literal [`Array`], storing its [`SerializedArrayType`] and exact logical element
 /// bytes. [`Array`] cannot derive [`Serialize`] and [`Deserialize`] directly because its [`ArrayType`] resolves
 /// symbolic dimensions through a shared identity table, its in-memory buffer may use strided or sub-byte physical
-/// storage whereas the wire representation stores canonical row-major logical bytes, and encoding and decoding
-/// enforce the cumulative literal budget of the document (i.e., [`SerializationDecoder::maximum_literal_bytes`]).
+/// storage whereas the wire representation stores canonical row-major logical bytes, and encoding and decoding enforce
+/// a cumulative literal budget (i.e., [`SerializationDecoder::maximum_literal_bytes`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SerializedArray {

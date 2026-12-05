@@ -761,7 +761,7 @@ mod tests {
         let dimension_wire = dimension_value.encode(&mut encoder).unwrap();
         assert_eq!(serde_json::to_string(&dimension_wire).unwrap(), r#"{"Dimension":{"extent":3}}"#);
 
-        // Reference constants are rejected in both transport documents and semantic keys with the canonical
+        // Reference constants are rejected in both wire representations and semantic keys with the canonical
         // `TypeError`.
         let reference = ArrayIrValue::Reference(ArrayReference::new(Array::scalar(1.0f32).unwrap()));
         for mut encoder in [SerializationEncoder::new(), SerializationEncoder::for_semantic_key()] {
