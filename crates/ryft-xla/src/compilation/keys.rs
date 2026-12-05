@@ -2,11 +2,12 @@ use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, LazyLock};
 
+use serde::Serialize;
+
 use ryft_core::{
     ArrayType, DeviceMesh, Dimension, DimensionBounds, DimensionValue, DimensionVariable, DispatchInputs,
     DispatchKeyDifference, ProgramError, ReferenceType, RegionKey, Shape, Sharding, Typed,
 };
-use serde::Serialize;
 
 use crate::compilation::domains::apply_shardings;
 use crate::compilation::options::{CompilationOptions, InputExtentBucketing, PjrtCompilationOptionsExtension};
@@ -18,9 +19,7 @@ use crate::compilation::{CompilationError, ProgramBoundarySide};
 use crate::sessions::targets::TargetIdentity;
 use crate::{Constant, Error, Operation, Type, Value};
 
-// TODO(eaplatanios): Review this module.
-
-/// Schema used by canonical compilation keys.
+/// Version of the schema used by canonical compilation keys.
 const PERSISTENT_KEY_SCHEMA_VERSION: u32 = 1;
 
 /// Build identity shared by lowering, cache keys, and executable compatibility validation.
@@ -32,6 +31,8 @@ pub(crate) static COMPILER_IDENTITY: LazyLock<String> = LazyLock::new(|| {
         ryft_xla_sys::JAX_COMMIT,
     )
 });
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Opaque key of a retained `jit` specialization, derived by [`Session`](crate::Session).
 ///
@@ -686,92 +687,93 @@ fn normalize_dispatch_signature<T>(
             }
         }
     }
-    let bucketed = bucketing
-        .map(|bucketing| bucket_dispatch_signature(inputs.iter_mut().map(|(r#type, _)| r#type), options, bucketing))
-        .transpose()?;
+    // Bucket the effective input types in place and number dimension variables by first occurrence.
+    let bucketed = if let Some(bucketing) = bucketing {
+        if options.mesh().devices().len() > 1 {
+            return Err(Error::Compilation(CompilationError::InvalidOptions {
+                reason: "input-extent bucketing is unsupported on multi-device meshes because bucketed dynamic \
+                         signatures require disabling the Shardy partitioner"
+                    .to_string(),
+            }));
+        }
+        let mut variables = Vec::<DimensionVariable>::new();
+        let mut bucketed_input_types = Vec::with_capacity(inputs.len());
+        for (input_index, (r#type, _)) in inputs.iter_mut().enumerate() {
+            let array_type = match r#type {
+                Type::Array(array_type) => array_type,
+                Type::Dimension(_) => {
+                    return Err(Error::Compilation(CompilationError::InvalidOptions {
+                        reason: format!(
+                            "input-extent bucketing only supports array inputs, but input {input_index} has first-class \
+                             dimension type `{type}`",
+                        ),
+                    }));
+                }
+                Type::Reference(_) => {
+                    return Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi {
+                        reason: format!(
+                            "external reference input {input_index} does not support input-extent bucketing"
+                        ),
+                    }));
+                }
+            };
+            let dimensions = array_type
+                .shape()
+                .dimensions()
+                .iter()
+                .enumerate()
+                .map(|(axis, dimension)| match dimension {
+                    Dimension::Static(extent) => {
+                        let bound = match bucketing {
+                            InputExtentBucketing::PowerOfTwo => extent.checked_next_power_of_two(),
+                        }
+                        .and_then(|bound| bound.checked_add(1))
+                        .ok_or_else(|| ProgramError::InvalidArgument {
+                            message: format!(
+                                "cannot select a finite input-extent bucket for input {input_index} axis {axis} with \
+                                 extent {extent}",
+                            ),
+                        })?;
+                        let bounds = DimensionBounds::new(0, Some(bound))?;
+                        Ok(Dimension::Dynamic(DimensionVariable::new(
+                            format!("input_{input_index}_axis_{axis}"),
+                            bounds,
+                        )))
+                    }
+                    Dimension::Dynamic(variable) => Ok(Dimension::Dynamic(variable.clone())),
+                })
+                .collect::<Result<Vec<_>, ProgramError>>()?;
+            *array_type = array_type.clone().with_shape(Shape::new(dimensions));
+            bucketed_input_types.push(BucketedArrayTypeKey {
+                carrier: array_type.clone().with_shape(Shape::new(Vec::new())),
+                dimensions: array_type
+                    .shape()
+                    .dimensions()
+                    .iter()
+                    .map(|dimension| match dimension {
+                        Dimension::Static(extent) => BucketedDimensionKey::Static(*extent),
+                        Dimension::Dynamic(variable) => {
+                            let index =
+                                variables.iter().position(|existing| existing == variable).unwrap_or_else(|| {
+                                    variables.push(variable.clone());
+                                    variables.len() - 1
+                                });
+                            BucketedDimensionKey::Variable(index)
+                        }
+                    })
+                    .collect(),
+            });
+        }
+        let variables =
+            variables.iter().map(|variable| (variable.bounds().lower(), variable.bounds().upper())).collect();
+        Some(BucketedDispatchSignature { variables, input_types: bucketed_input_types })
+    } else {
+        None
+    };
     // The projection retains the exact length, so collecting allocates the shared type slice directly.
     let input_types: Arc<[_]> = inputs.into_iter().map(|(r#type, _)| r#type).collect();
     let kind = bucketed.map_or_else(|| DispatchKeyKind::Exact(input_types.clone()), DispatchKeyKind::Bucketed);
     Ok((DispatchKey::new(kind), input_types))
-}
-
-/// Buckets the effective input types in place and numbers dimension variables by first occurrence across the inputs.
-fn bucket_dispatch_signature<'t>(
-    input_types: impl ExactSizeIterator<Item = &'t mut Type>,
-    options: &CompilationOptions,
-    bucketing: InputExtentBucketing,
-) -> Result<BucketedDispatchSignature, Error> {
-    if options.mesh().devices().len() > 1 {
-        return Err(Error::Compilation(CompilationError::InvalidOptions {
-            reason: "input-extent bucketing is unsupported on multi-device meshes because bucketed dynamic \
-                     signatures require disabling the Shardy partitioner"
-                .to_string(),
-        }));
-    }
-    let mut variables = Vec::<DimensionVariable>::new();
-    let mut bucketed_input_types = Vec::with_capacity(input_types.len());
-    for (input_index, r#type) in input_types.enumerate() {
-        let array_type = match r#type {
-            Type::Array(array_type) => array_type,
-            Type::Dimension(_) => {
-                return Err(Error::Compilation(CompilationError::InvalidOptions {
-                    reason: format!(
-                        "input-extent bucketing only supports array inputs, but input {input_index} has first-class \
-                         dimension type `{type}`",
-                    ),
-                }));
-            }
-            Type::Reference(_) => {
-                return Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi {
-                    reason: format!("external reference input {input_index} does not support input-extent bucketing"),
-                }));
-            }
-        };
-        let dimensions = array_type
-            .shape()
-            .dimensions()
-            .iter()
-            .enumerate()
-            .map(|(axis, dimension)| match dimension {
-                Dimension::Static(extent) => {
-                    let bound = match bucketing {
-                        InputExtentBucketing::PowerOfTwo => extent.checked_next_power_of_two(),
-                    }
-                    .and_then(|bound| bound.checked_add(1))
-                    .ok_or_else(|| ProgramError::InvalidArgument {
-                        message: format!(
-                            "cannot select a finite input-extent bucket for input {input_index} axis {axis} with \
-                             extent {extent}",
-                        ),
-                    })?;
-                    let bounds = DimensionBounds::new(0, Some(bound))?;
-                    Ok(Dimension::Dynamic(DimensionVariable::new(format!("input_{input_index}_axis_{axis}"), bounds)))
-                }
-                Dimension::Dynamic(variable) => Ok(Dimension::Dynamic(variable.clone())),
-            })
-            .collect::<Result<Vec<_>, ProgramError>>()?;
-        *array_type = array_type.clone().with_shape(Shape::new(dimensions));
-        bucketed_input_types.push(BucketedArrayTypeKey {
-            carrier: array_type.clone().with_shape(Shape::new(Vec::new())),
-            dimensions: array_type
-                .shape()
-                .dimensions()
-                .iter()
-                .map(|dimension| match dimension {
-                    Dimension::Static(extent) => BucketedDimensionKey::Static(*extent),
-                    Dimension::Dynamic(variable) => {
-                        let index = variables.iter().position(|existing| existing == variable).unwrap_or_else(|| {
-                            variables.push(variable.clone());
-                            variables.len() - 1
-                        });
-                        BucketedDimensionKey::Variable(index)
-                    }
-                })
-                .collect(),
-        });
-    }
-    let variables = variables.iter().map(|variable| (variable.bounds().lower(), variable.bounds().upper())).collect();
-    Ok(BucketedDispatchSignature { variables, input_types: bucketed_input_types })
 }
 
 #[cfg(test)]
