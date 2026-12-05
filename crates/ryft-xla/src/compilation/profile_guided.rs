@@ -1011,22 +1011,20 @@ fn validate_adaptive_profile_guided_platform(platform_name: &str) -> Result<(), 
 }
 
 /// Returns the key under which the aggregated profile of `lowered_program` is persisted and exchanged, or `None` when
-/// the compilation cache of `session` has neither a disk cache nor an artifact exchange, or no persistent key for the
-/// program. The key combines the persistent key of the baseline program with the sampling and aggregation policy of
-/// `options`.
+/// the compilation cache of `session` has neither a disk cache nor an active artifact exchange. The key combines the
+/// persistent key of the baseline program with the sampling and aggregation policy of `options`.
 fn adaptive_profile_sidecar_key(
     session: &Session,
     lowered_program: &LoweredProgram,
     options: AdaptiveProfileGuidedOptions,
 ) -> Result<Option<Vec<u8>>, Error> {
     let cache = session.compilation_cache();
-    if cache.disk_cache().is_none() && cache.artifact_exchange().is_none() {
+    let exchange_active = cache.artifact_exchange_policy().timeout().is_some()
+        && cache.artifact_exchange().is_some_and(|exchange| exchange.process_count() != 1);
+    if cache.disk_cache().is_none() && !exchange_active {
         return Ok(None);
     }
-    let compilation_key = session.compilation_key(lowered_program)?;
-    let Some(baseline_key) = session.persistent_cache_key(&compilation_key) else {
-        return Ok(None);
-    };
+    let baseline_key = lowered_program.persistent_compilation_key()?;
     let baseline_key_length = u64::try_from(baseline_key.len()).map_err(|_| Error::SizeLimitExceeded {
         message: "baseline persistent key length does not fit in `u64`".to_string(),
     })?;

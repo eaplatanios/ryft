@@ -2,9 +2,10 @@ use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
 use std::time::Duration;
 
+use serde::Serialize;
+
 use ryft_core::{AnalyzableCompilationDomain, ExecutableFunction, Parameterized};
 use ryft_pjrt::Value as PjrtValue;
-use serde::Serialize;
 
 use crate::compilation::CompilationError;
 use crate::compilation::programs::CompiledProgram;

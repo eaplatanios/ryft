@@ -126,7 +126,7 @@ use crate::arrays::host::{HostUploadWorkers, ValueComparison, validate_mesh_devi
 use crate::arrays::placement::place_operation_bindings;
 use crate::arrays::retained::SessionConstant;
 use crate::arrays::statistics::ArrayTracker;
-use crate::compilation::keys::{EagerDispatchKey, EagerDispatchKeyView, EagerDispatchQuery};
+use crate::compilation::keys::{EagerDispatchKey, EagerDispatchQuery};
 use crate::compilation::programs::EagerDispatch;
 use crate::lowering::programs::{
     CallTraversal, ProgramSessionConstants, RegionLoweringExtension, RegionPlacementRequestsExtension,
@@ -2272,18 +2272,15 @@ impl Context for Session {
                 })
                 .or_else(|| captures.iter().find(|capture| capture.is_committed()).map(RetainedArray::mesh))
         });
-        let query = EagerDispatchQuery::new(
-            &operation,
-            region_keys.as_slice(),
-            inputs,
-            // This is the mesh that the program runs on when it does not have to fall back to the mesh that
-            // `Self::device_mesh_for` derives from the devices of the client, and it must stay in agreement with the
-            // mesh that a miss selects below. The fallbacks depend only on the operation and the client, which the key
-            // already covers, and leaving them out keeps cache hits free of device queries.
-            input_mesh.or(self.default_mesh.mesh()),
-        );
 
-        let compiled = match self.state.eager_dispatch_cache.get(&query as &dyn EagerDispatchKeyView) {
+        // This is the mesh that the program runs on when it does not have to fall back to the mesh that
+        // `Self::device_mesh_for` derives from the devices of the client, and it must stay in agreement with the mesh
+        // that a miss selects below. The fallbacks depend only on the operation and the client, which the key already
+        // covers, and leaving them out keeps cache hits free of device queries.
+        let key_mesh = input_mesh.or(self.default_mesh.mesh());
+        let query = EagerDispatchQuery::new(&operation, region_keys.as_slice(), inputs, key_mesh);
+
+        let compiled = match query.lookup(&self.state.eager_dispatch_cache) {
             Some(compiled) => {
                 // Call preparation already admitted its inputs.
                 if !is_call {
@@ -2292,10 +2289,7 @@ impl Context for Session {
                 compiled
             }
             None => {
-                // The query borrows `region_keys`, so the key takes them only after its last use of the query.
-                let key_inputs = (0..inputs.len()).map(|index| query.input(index).into_owned()).collect();
-                let key_mesh = query.mesh().cloned();
-                let key = EagerDispatchKey::new(operation.clone(), region_keys.into(), key_inputs, key_mesh);
+                let key = EagerDispatchKey::new(operation.clone(), region_keys.into(), inputs, key_mesh.cloned());
                 let entry = self
                     .state
                     .eager_dispatch_cache

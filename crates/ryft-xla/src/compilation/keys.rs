@@ -6,7 +6,7 @@ use serde::Serialize;
 
 use ryft_core::{
     ArrayType, DeviceMesh, Dimension, DimensionBounds, DimensionValue, DimensionVariable, DispatchInputs,
-    DispatchKeyDifference, ProgramError, ReferenceType, RegionKey, Shape, Sharding, Typed,
+    DispatchKeyDifference, ProgramError, ReferenceType, RegionKey, Shape, Sharding, SpecializationCache, Typed,
 };
 
 use crate::compilation::domains::apply_shardings;
@@ -295,128 +295,102 @@ struct BucketedDispatchSignature {
     input_types: Vec<BucketedArrayTypeKey>,
 }
 
-/// Exact process-local compilation key for an XLA lowering, together with the persistent key that addresses its
-/// executable across processes and runs. This key carries the complete StableHLO computation and the executable
-/// contract retained by [`LoweredProgram`]. Equal keys share a native executable. Each invocation retains its own
-/// device assignment and dimension identities. Dynamic dimensions are numbered by first occurrence, so diagnostic
-/// variable names do not affect identity. Compilation options, shardings, the outputs that executions commit, target
+/// Exact process-local compilation key for an XLA lowering. This key carries the complete StableHLO computation and
+/// the executable contract retained by [`LoweredProgram`]. Equal keys share a native executable. Each invocation
+/// retains its own device assignment and dimension identities. Dynamic dimensions are numbered by first occurrence,
+/// so diagnostic variable names do not affect identity. Compilation options, shardings, committed outputs, target
 /// facts, runtime requirements, and effect metadata remain part of the key. This complete compilation identity is
 /// distinct from a [`DispatchKey`], which selects a retained specialization.
 ///
-/// Keys compare and hash by their exact bytes only, because the compilation cache of a session rejects a cached
-/// program whose invocation contract does not match the requesting lowering, so that an in-memory hit must be exact.
-/// The persistent bytes, which the disk cache and the artifact exchange use, encode the same contract without what
-/// does not change generated code, which is the debug locations of the module, the debug options and compiler option
-/// overrides that only write diagnostics, name local paths, or set the device count of the host platform, and the
-/// same flags in `XLA_FLAGS`. Lowerings that differ only in those therefore share one persistent entry, whose
-/// executable keeps the debug metadata of the lowering that first wrote it. On the platforms whose executables do not
-/// depend on which devices of the same kinds they run on, the persistent bytes also identify the devices of the mesh
-/// and of the device assignment by their positions, so that lowerings for other devices of the same kinds, with the
-/// same logical mesh and the same pattern of processes over positions, share one persistent entry, which loading
-/// binds to the devices of each requesting lowering.
-#[derive(Clone, Debug)]
-pub struct CompilationKey {
-    /// Complete canonical compilation contract, compared and hashed without reducing it to a fingerprint.
-    exact_bytes: Arc<[u8]>,
-
-    /// Canonical compilation contract without debug locations and diagnostic options, which addresses the executable
-    /// in persistent caches and artifact exchanges. It holds the digest of the module without debug locations in
-    /// place of the module text.
-    persistent_bytes: Arc<[u8]>,
-}
+/// The session's in-memory cache requires an exact match of the invocation contract. Disk caching and artifact
+/// exchange use [`LoweredProgram::persistent_compilation_key`] to identify executables across processes and runs.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CompilationKey(Arc<[u8]>);
 
 impl CompilationKey {
     /// Returns the complete canonical compilation contract, compared and hashed without reducing it to a fingerprint.
     #[inline]
-    pub fn exact_bytes(&self) -> &[u8] {
-        &self.exact_bytes
-    }
-
-    /// Returns the canonical compilation contract that addresses the executable in persistent caches and artifact
-    /// exchanges.
-    #[inline]
-    pub fn persistent_bytes(&self) -> &[u8] {
-        &self.persistent_bytes
-    }
-}
-
-impl PartialEq for CompilationKey {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        self.exact_bytes == other.exact_bytes
-    }
-}
-
-impl Eq for CompilationKey {}
-
-impl Hash for CompilationKey {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.exact_bytes.hash(state);
+    pub fn bytes(&self) -> &[u8] {
+        &self.0
     }
 }
 
 impl LoweredProgram {
-    /// Encodes the complete compilation contract as a deterministic cache key, with its persistent encoding.
+    /// Encodes the complete compilation contract as a deterministic in-memory cache key.
     ///
     /// # Errors
     ///
-    /// Returns [`ProgramError::UnsupportedOperation`] for a program without a target identity (refer to
-    /// [`LoweredProgram::required_identity`]), and [`CompilationError::EncodingFailed`] when the key cannot be encoded.
+    /// Returns [`ProgramError::UnsupportedOperation`] for a program without a target identity,
+    /// and [`CompilationError::EncodingFailed`] when the key cannot be encoded.
     pub fn compilation_key(&self) -> Result<CompilationKey, Error> {
-        let invocation = self.invocation();
         let identity = self.required_identity()?;
+        let compilation_options = self.invocation().pjrt_compilation_options().encode_canonical();
+        let bytes = self.compute_compilation_key(identity, self.stable_hlo(), compilation_options.as_slice(), false)?;
+        Ok(CompilationKey(bytes.into()))
+    }
 
-        let encode = |module: &str, compilation_options: &[u8], positional_devices: bool| -> Result<Arc<[u8]>, Error> {
-            let key = PersistentKey {
-                schema_version: PERSISTENT_KEY_SCHEMA_VERSION,
-                module,
-                compilation_options,
-                signature: PersistentArraySignature::encode(
-                    invocation.logical_input_types(),
-                    invocation.logical_output_types(),
-                )
-                .into_canonical(),
-                invocation: PersistentInvocation::encode(invocation, positional_devices)?,
-                identity,
-            };
-
-            let bytes = serde_json::to_vec(&key).map_err(|error| {
-                Error::Compilation(CompilationError::EncodingFailed {
-                    reason: format!("persistent compilation key: {error}"),
-                })
-            })?;
-
-            Ok(bytes.into())
-        };
-
-        let compilation_options = invocation.pjrt_compilation_options().encode_canonical();
-        let exact_bytes = encode(self.stable_hlo(), compilation_options.as_slice(), false)?;
+    /// Encodes the compilation contract that addresses executables on disk and in artifact exchanges. The key uses
+    /// the digest of the module without debug locations and canonicalizes diagnostic-only compiler options and flags.
+    /// Lowerings that differ only in diagnostics share one entry whose executable carries the debug metadata of the
+    /// lowering that wrote it. Where executables can run on other devices of the same kinds, the key identifies the
+    /// mesh and device assignment by position. Loading binds the executable to the requesting devices.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProgramError::UnsupportedOperation`] for a program without a target identity,
+    /// and [`CompilationError::EncodingFailed`] when the key cannot be encoded.
+    pub fn persistent_compilation_key(&self) -> Result<Vec<u8>, Error> {
+        let identity = self.required_identity()?;
         let positional_devices = identity.identifies_devices_by_position();
-        let persistent_compilation_options =
-            invocation.pjrt_compilation_options().encode_persistent(positional_devices);
+        let compilation_options = self.invocation().pjrt_compilation_options().encode_persistent(positional_devices);
         let location_free_digest = hex::encode(self.digest());
-        let persistent_bytes =
-            encode(&location_free_digest, persistent_compilation_options.as_slice(), positional_devices)?;
+        self.compute_compilation_key(
+            identity,
+            &location_free_digest,
+            compilation_options.as_slice(),
+            positional_devices,
+        )
+    }
 
-        Ok(CompilationKey { exact_bytes, persistent_bytes })
+    /// Encodes the shared wire record for the selected module representation, options, and device identity policy.
+    fn compute_compilation_key(
+        &self,
+        identity: &TargetIdentity,
+        module: &str,
+        compilation_options: &[u8],
+        positional_devices: bool,
+    ) -> Result<Vec<u8>, Error> {
+        let invocation = self.invocation();
+        let key = PersistentKey {
+            schema_version: PERSISTENT_KEY_SCHEMA_VERSION,
+            module,
+            compilation_options,
+            signature: PersistentArraySignature::encode(
+                invocation.logical_input_types(),
+                invocation.logical_output_types(),
+            )
+            .into_canonical(),
+            invocation: PersistentInvocation::encode(invocation, positional_devices)?,
+            identity,
+        };
+        serde_json::to_vec(&key).map_err(|error| {
+            Error::Compilation(CompilationError::EncodingFailed {
+                reason: format!("persistent compilation key: {error}"),
+            })
+        })
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Key of the eager dispatch cache of a [`Session`](crate::Session), which maps one eager operation application
 /// directly to its compiled program so that a repeated application skips tracing, lowering, and the construction of
-/// compilation keys, like the per-primitive `(primitive, params)` cache that JAX keeps in front of its dispatch path.
-///
-/// The key must capture everything that the eager lowering reads besides the session itself, whose client, and thus
-/// [`Target`](crate::Target), is fixed. That is the operation including all of its attributes, the contents of every
-/// attached region (e.g., of `condition`, `while`, `scan`, `call`, or `shard_map` operations), the runtime type of
-/// every array input including its sharding, the extent of every dimension input, because eager binding bakes dimension
-/// inputs into the traced program as constants, and the device mesh that the lowering compiles against. The default
-/// compilation options of the session are immutable, so they are not part of the key. Attached regions are keyed by
-/// their contents, as [`RegionKey`] describes, so applications whose closures are traced afresh on every call still hit
-/// the cache when they trace to the same regions. Instruction provenance is not part of a [`RegionKey`], so
+/// compilation keys. The key must capture everything that the eager lowering reads besides the session itself, whose
+/// client, and thus [`Target`](crate::Target), is fixed. That is the operation including all of its attributes, the
+/// contents of every attached region (e.g., of `condition`, `while`, `scan`, `call`, or `shard_map` operations), the
+/// runtime type of every array input including its sharding, the extent of every dimension input, because eager binding
+/// bakes dimension inputs into the traced program as constants, and the device mesh that the lowering compiles against.
+/// The default compilation options of the session are immutable, so they are not part of the key. Attached regions are
+/// keyed by their contents, as [`RegionKey`] describes, so applications whose closures are traced afresh on every call
+/// still hit the cache when they trace to the same regions. Instruction provenance is not part of a [`RegionKey`], so
 /// applications that differ only in provenance share one compiled program, whose debug locations are those of the first
 /// application.
 ///
@@ -442,20 +416,23 @@ pub(crate) struct EagerDispatchKey {
 }
 
 impl EagerDispatchKey {
-    /// Creates the owned key of one eager operation application.
+    /// Creates the owned key of one eager operation application after a borrowed lookup misses.
+    /// `inputs` contains only arrays and dimensions admitted by the caller.
+    #[inline]
     pub(crate) fn new(
         operation: Operation,
         regions: Arc<[RegionKey<Constant, Operation>]>,
-        inputs: Arc<[EagerDispatchInput]>,
+        inputs: &[Value],
         mesh: Option<DeviceMesh>,
     ) -> Self {
+        let inputs = inputs.iter().map(|input| EagerDispatchInputRef::for_value(input).into_owned()).collect();
         Self { operation, regions, inputs, mesh }
     }
 }
 
 /// One input of an [`EagerDispatchKey`].
 #[derive(Clone)]
-pub(crate) enum EagerDispatchInput {
+enum EagerDispatchInput {
     /// Array input, keyed by its runtime [`ArrayType`], including its sharding, and by its runtime placement, which
     /// also covers the auto mesh axes that its type never records.
     Array(ArrayType, Sharding),
@@ -466,7 +443,7 @@ pub(crate) enum EagerDispatchInput {
 
 /// Borrowed form of one [`EagerDispatchInput`], which owned keys and borrowed queries compare and hash alike.
 #[derive(PartialEq, Eq, Hash)]
-pub(crate) enum EagerDispatchInputRef<'o> {
+enum EagerDispatchInputRef<'o> {
     /// Array input, keyed by its runtime [`ArrayType`], including its sharding, and by its runtime placement.
     Array(Cow<'o, ArrayType>, &'o Sharding),
 
@@ -474,9 +451,18 @@ pub(crate) enum EagerDispatchInputRef<'o> {
     Dimension(&'o DimensionValue),
 }
 
-impl EagerDispatchInputRef<'_> {
+impl<'o> EagerDispatchInputRef<'o> {
+    /// Returns the key input for an admitted eager array or dimension value.
+    fn for_value(input: &'o Value) -> Self {
+        match input {
+            Value::Array(array) => Self::Array(array.r#type(), array.sharding()),
+            Value::Dimension(dimension) => Self::Dimension(dimension.value()),
+            Value::Reference(_) => unreachable!("reference inputs are rejected before the dispatch cache lookup"),
+        }
+    }
+
     /// Returns the owned [`EagerDispatchInput`] that this reference borrows from or describes.
-    pub(crate) fn into_owned(self) -> EagerDispatchInput {
+    fn into_owned(self) -> EagerDispatchInput {
         match self {
             Self::Array(r#type, sharding) => EagerDispatchInput::Array(r#type.into_owned(), sharding.clone()),
             Self::Dimension(dimension) => EagerDispatchInput::Dimension(dimension.clone()),
@@ -484,10 +470,12 @@ impl EagerDispatchInputRef<'_> {
     }
 }
 
+// TODO(eaplatanios): Review from here onwards.
+
 /// Common view of an owned [`EagerDispatchKey`] and a borrowed [`EagerDispatchQuery`]. Both forms are compared
 /// and hashed through `dyn EagerDispatchKeyView`, so that equal keys and queries hash alike and an owned key can be
 /// [borrowed](std::borrow::Borrow) as a view for lookups in the eager dispatch cache.
-pub(crate) trait EagerDispatchKeyView {
+trait EagerDispatchKeyView {
     /// Returns the applied operation.
     fn operation(&self) -> &Operation;
 
@@ -599,6 +587,14 @@ impl<'o> EagerDispatchQuery<'o> {
     ) -> Self {
         Self { operation, regions, inputs, mesh }
     }
+
+    /// Returns the cached artifact for this query using its borrowed key view.
+    pub(crate) fn lookup<Artifact: Clone>(
+        &self,
+        cache: &SpecializationCache<EagerDispatchKey, Artifact>,
+    ) -> Option<Artifact> {
+        cache.get(self as &dyn EagerDispatchKeyView)
+    }
 }
 
 impl EagerDispatchKeyView for EagerDispatchQuery<'_> {
@@ -615,11 +611,7 @@ impl EagerDispatchKeyView for EagerDispatchQuery<'_> {
     }
 
     fn input(&self, index: usize) -> EagerDispatchInputRef<'_> {
-        match &self.inputs[index] {
-            Value::Array(array) => EagerDispatchInputRef::Array(array.r#type(), array.sharding()),
-            Value::Dimension(dimension) => EagerDispatchInputRef::Dimension(dimension.value()),
-            Value::Reference(_) => unreachable!("reference inputs are rejected before the dispatch cache lookup"),
-        }
+        EagerDispatchInputRef::for_value(&self.inputs[index])
     }
 
     fn mesh(&self) -> Option<&DeviceMesh> {
@@ -1412,18 +1404,15 @@ mod tests {
             .into_inner();
         let compiled: CompiledFunction<Session, Type, Type> =
             staged.lower(&session).unwrap().compile(&session).unwrap();
-        let key = session.compilation_key(compiled.lowered().lowered_program()).unwrap();
+        let lowered = compiled.lowered().lowered_program();
+        let key = session.compilation_key(lowered).unwrap();
         let independent_session = Session::builder().client(client).build().unwrap();
-        let repeated = independent_session.compilation_key(compiled.lowered().lowered_program()).unwrap();
+        let repeated = independent_session.compilation_key(lowered).unwrap();
 
         assert_eq!(key, repeated);
-        assert_eq!(session.persistent_cache_key(&key), Some(key.persistent_bytes.to_vec()));
 
-        // The exact key holds the module, and the persistent key holds the digest of the module without locations.
-        let persistent: serde_json::Value = serde_json::from_slice(&key.persistent_bytes).unwrap();
-        let module = compiled.lowered().lowered_program().stable_hlo();
-        assert_eq!(persistent["module"], hex::encode(Sha256::digest(module)));
-        let decoded: serde_json::Value = serde_json::from_slice(&key.exact_bytes).unwrap();
+        let module = lowered.stable_hlo();
+        let decoded: serde_json::Value = serde_json::from_slice(key.bytes()).unwrap();
         assert_eq!(decoded["schema_version"], PERSISTENT_KEY_SCHEMA_VERSION);
         assert_eq!(decoded["invocation"]["runtime_requirements"], serde_json::json!([]));
         let identity = &decoded["identity"];
@@ -1434,10 +1423,30 @@ mod tests {
         assert!(decoded["compilation_options"].as_array().is_some_and(|bytes| !bytes.is_empty()));
         assert_eq!(decoded["module"], module);
         assert!(module.contains("stablehlo.sine"));
+
+        // Existing disk entries and profile sidecars use the original version-one record, byte for byte.
+        let invocation = lowered.invocation();
+        let identity = lowered.required_identity().unwrap();
+        let positional_devices = identity.identifies_devices_by_position();
+        let expected = serde_json::to_vec(&PersistentKey {
+            schema_version: 1,
+            module: &hex::encode(Sha256::digest(module)),
+            compilation_options: &invocation.pjrt_compilation_options().encode_persistent(positional_devices),
+            signature: PersistentArraySignature::encode(
+                invocation.logical_input_types(),
+                invocation.logical_output_types(),
+            )
+            .into_canonical(),
+            invocation: PersistentInvocation::encode(invocation, positional_devices).unwrap(),
+            identity,
+        })
+        .unwrap();
+        assert_eq!(lowered.persistent_compilation_key().unwrap(), expected);
+        assert_eq!(session.persistent_cache_key(lowered).unwrap(), Some(expected));
     }
 
     #[test]
-    fn test_lowered_program_compilation_key_ignores_provenance_in_persistent_bytes() {
+    fn test_lowered_program_persistent_compilation_key_ignores_provenance() {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
@@ -1474,12 +1483,13 @@ mod tests {
         let second_key = session.compilation_key(&second).unwrap();
         assert_ne!(first_key, second_key);
         assert_ne!(first_key, unscoped_key);
-        assert_eq!(first_key.persistent_bytes(), second_key.persistent_bytes());
-        assert_eq!(first_key.persistent_bytes(), unscoped_key.persistent_bytes());
+        let persistent = first.persistent_compilation_key().unwrap();
+        assert_eq!(persistent, second.persistent_compilation_key().unwrap());
+        assert_eq!(persistent, unscoped.persistent_compilation_key().unwrap());
     }
 
     #[test]
-    fn test_lowered_program_compilation_key_identifies_devices_by_position_in_persistent_bytes() {
+    fn test_lowered_program_persistent_compilation_key_identifies_devices_by_position() {
         let client = cpu_client(4);
         let devices = client
             .addressable_devices()
@@ -1488,7 +1498,7 @@ mod tests {
             .map(|device| Device::from_pjrt(device).unwrap())
             .collect::<Vec<_>>();
         let session = Session::builder().client(client).build().unwrap();
-        let key = |axis: &str, devices: &[Device]| {
+        let lower = |axis: &str, devices: &[Device]| {
             let axis = MeshAxis::new(axis, devices.len(), MeshAxisType::Explicit).unwrap();
             let mesh = DeviceMesh::new(LogicalMesh::new(vec![axis]).unwrap(), devices.to_vec()).unwrap();
             let array_type = ArrayType::new_static(DataType::F32, [4])
@@ -1500,20 +1510,20 @@ mod tests {
             let program = builder
                 .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
                 .unwrap();
-            let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh)).unwrap();
-            session.compilation_key(&lowered).unwrap()
+            session.lower_program(&program, 0, &CompilationOptions::new(mesh)).unwrap()
         };
-        let first = key("x", &devices[..2]);
-        let second = key("x", &devices[2..]);
+        let first = lower("x", &devices[..2]);
+        let second = lower("x", &devices[2..]);
 
         // The exact keys name the devices, so the in-memory cache keeps one executable per pair of devices, while the
         // persistent keys of CPU executables name positions, so the disk cache and the artifact exchange share one.
-        assert_ne!(first, second);
-        assert_eq!(first.persistent_bytes(), second.persistent_bytes());
+        assert_ne!(first.compilation_key().unwrap(), second.compilation_key().unwrap());
+        let persistent = first.persistent_compilation_key().unwrap();
+        assert_eq!(persistent, second.persistent_compilation_key().unwrap());
 
         // Another logical mesh or another device count changes the persistent key.
-        assert_ne!(first.persistent_bytes(), key("y", &devices[2..]).persistent_bytes());
-        assert_ne!(first.persistent_bytes(), key("x", &devices[..3]).persistent_bytes());
+        assert_ne!(persistent, lower("y", &devices[2..]).persistent_compilation_key().unwrap());
+        assert_ne!(persistent, lower("x", &devices[..3]).persistent_compilation_key().unwrap());
     }
 
     #[test]
@@ -1609,13 +1619,8 @@ mod tests {
             Value::Array(f32_vector(&session, &mesh, &[1.0, 2.0])),
             Value::Dimension(Dimension::new(DimensionValue::constant(2).unwrap(), session.clone())),
         ];
-        let query = EagerDispatchQuery { operation: &operation, regions: &[], inputs: &inputs, mesh: Some(&mesh) };
-        let key = EagerDispatchKey {
-            operation: operation.clone(),
-            inputs: (0..inputs.len()).map(|index| query.input(index).into_owned()).collect(),
-            mesh: Some(mesh.clone()),
-            regions: Arc::new([]),
-        };
+        let query = EagerDispatchQuery::new(&operation, &[], &inputs, Some(&mesh));
+        let key = EagerDispatchKey::new(operation.clone(), Arc::new([]), &inputs, Some(mesh.clone()));
         let query_hash = hash_of(&query as &dyn EagerDispatchKeyView);
 
         // Owned keys borrow as views that equal, and hash like, the queries that they were built from.
@@ -1633,6 +1638,13 @@ mod tests {
         assert!(borrowed_key != &other_inputs_query as &dyn EagerDispatchKeyView);
         let meshless_query = EagerDispatchQuery { mesh: None, ..query };
         assert!(borrowed_key != &meshless_query as &dyn EagerDispatchKeyView);
+
+        let cache = SpecializationCache::new(1);
+        assert_eq!(query.lookup(&cache), None);
+        cache.get_or_try_insert_with(key, || Ok::<_, Error>(1)).unwrap();
+        assert_eq!(query.lookup(&cache), Some(1));
+        assert_eq!(other_inputs_query.lookup(&cache), None);
+        assert_eq!(meshless_query.lookup(&cache), None);
     }
 
     #[test]

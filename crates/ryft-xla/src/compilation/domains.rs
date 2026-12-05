@@ -1777,8 +1777,8 @@ impl CompilationCacheDomain for Session {
     }
 
     #[inline]
-    fn persistent_cache_key(&self, key: &Self::CacheKey) -> Option<Vec<u8>> {
-        Some(key.persistent_bytes().to_vec())
+    fn persistent_cache_key(&self, program: &Self::LoweredProgram) -> Result<Option<Vec<u8>>, Self::Error> {
+        program.persistent_compilation_key().map(Some)
     }
 
     #[inline]
