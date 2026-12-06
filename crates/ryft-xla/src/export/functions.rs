@@ -1247,6 +1247,7 @@ impl Session {
             None,
         );
         self.client().resolve_shardy_debug_options(&mut compilation_options);
+        self.resolve_artifact_sharing_options(&mut compilation_options);
         let invocation = ProgramInvocationMetadata::new(
             compilation_options,
             mesh.clone(),

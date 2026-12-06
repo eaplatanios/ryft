@@ -3,8 +3,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use ryft_core::{
-    ArrayType, CompilationArtifactExchange, CompilationArtifactExchangeError, CompilationArtifactExchangePolicy,
-    CompilationCacheDomain, Device, Parameterized, ParameterizedFamily, ProgramError,
+    ArrayType, CompilationArtifactExchange, CompilationArtifactExchangeError, CompilationCacheDomain, Device,
+    Parameterized, ParameterizedFamily, ProgramError,
 };
 use ryft_pjrt::extensions::profiler::FeedbackDirectedProfile as PjrtFeedbackDirectedProfile;
 use ryft_pjrt::protos::{ProfileDeviceType, ProfileOptions};
@@ -22,6 +22,9 @@ const PROFILE_CACHE_NAMESPACE: &str = "xla-aggregated-profile-v1";
 /// persistent keys of the profiles and the suffixes of the records follow.
 const PROFILE_EXCHANGE_KEY_PREFIX: &[u8] = b"RYFT-AGGREGATED-PROFILE-EXCHANGE\0";
 
+/// Default value for  [`ProfileGuidedOptimizationOptions::agreement_timeout`].
+const DEFAULT_AGREEMENT_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+
 /// Policy of the profiling and recompilation lifecycle of one [`ProfileGuidedFunction`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct ProfileGuidedOptimizationOptions {
@@ -34,13 +37,18 @@ pub struct ProfileGuidedOptimizationOptions {
     /// Percentile in `0..=100` at which OpenXLA aggregates the instruction costs of the collected profiles.
     aggregation_percentile: u8,
 
+    /// Maximum time that a process of a program that spans several processes waits for a record of another process in
+    /// the agreement among them.
+    agreement_timeout: Duration,
+
     /// Profile version forwarded in the PJRT compilation options of the recompilation.
     profile_version: i64,
 }
 
 impl ProfileGuidedOptimizationOptions {
     /// Creates a policy that collects `profile_count` successful profiles in at most `maximum_profile_attempts`
-    /// profiling attempts, with an aggregation percentile of `90` and a profile version of `0`.
+    /// profiling attempts, with an aggregation percentile of `90`, an agreement timeout of 20 minutes, and a profile
+    /// version of `0`.
     ///
     /// # Errors
     ///
@@ -59,7 +67,13 @@ impl ProfileGuidedOptimizationOptions {
             }));
         }
 
-        Ok(Self { profile_count, maximum_profile_attempts, aggregation_percentile: 90, profile_version: 0 })
+        Ok(Self {
+            profile_count,
+            maximum_profile_attempts,
+            aggregation_percentile: 90,
+            agreement_timeout: DEFAULT_AGREEMENT_TIMEOUT,
+            profile_version: 0,
+        })
     }
 
     /// Sets the `percentile` at which OpenXLA aggregates instruction costs.
@@ -75,6 +89,15 @@ impl ProfileGuidedOptimizationOptions {
         }
         self.aggregation_percentile = percentile;
         Ok(self)
+    }
+
+    /// Sets the maximum time that a process of a program that spans several processes waits for a record of another
+    /// process in the agreement among them. The timeout does not change the aggregated profile, so it is not part of
+    /// the key under which that profile is persisted.
+    #[inline]
+    pub fn with_agreement_timeout(mut self, timeout: Duration) -> Self {
+        self.agreement_timeout = timeout;
+        self
     }
 
     /// Sets the profile version forwarded in PJRT compilation options.
@@ -100,6 +123,13 @@ impl ProfileGuidedOptimizationOptions {
     #[inline]
     pub fn aggregation_percentile(&self) -> u8 {
         self.aggregation_percentile
+    }
+
+    /// Returns the maximum time that a process of a program that spans several processes waits for a record of another
+    /// process in the agreement among them.
+    #[inline]
+    pub fn agreement_timeout(&self) -> Duration {
+        self.agreement_timeout
     }
 
     /// Returns the XLA profile version forwarded at recompilation.
@@ -330,23 +360,24 @@ impl ProfileGuidedOptimizationStatistics {
 ///
 /// When the mesh of the program includes devices of several processes, a call in which one process executes the
 /// baseline and another executes the optimized executable can hang, because the profile can reorder the collectives
-/// of the program. These processes therefore agree on one switch through the artifact exchange of the compilation
-/// cache of the session, which must be active, and they must call [`Self::execute`] the same number of times in the
-/// same order, as every program with collectives across processes already requires. Every process profiles the same
-/// calls and aggregates its own profiles into its contribution without compiling. Profiling in every process keeps
-/// the measurement conditions of all processes equal, and the merged profile then reflects how every process observes
-/// each collective rather than how one of them does. Every call from call `profile_count` onwards (counting from zero)
-/// is a checkpoint until the processes decide. At a checkpoint, every other process publishes its contribution, and
-/// the lowest process, which is the leader, collects them and proposes to keep the baseline while any process still
-/// needs profiles, to stop when a contribution is missing or a process failed, or to switch to the executable compiled
-/// with the merge of all contributions at the aggregation percentile. A leader that restored a persisted profile
-/// proposes it right away. On a proposal to switch, every process compiles with the proposed profile and every other
-/// process votes, and the leader decides to switch only when every process compiled successfully. So either all
-/// processes switch at the same call or all keep executing the baseline. Every wait is bounded by the timeout of the
-/// artifact exchange policy, or by twice that timeout for a wait that includes a collection by the leader, and a
-/// process that waited in vain stops. A process that may have voted to switch but cannot read the decision executes
-/// nothing and returns an error, and its next call reads the decision again. The leader persists the merged profile
-/// after the switch, and the other processes never use their own persisted profiles.
+/// of the program. These processes therefore agree on one switch through an artifact exchange, which is that of the
+/// compilation cache of the session when it has one, whatever its sharing policy, and otherwise one of the distributed
+/// runtime of the session. They must call [`Self::execute`] the same number of times in the same order, as every
+/// program with collectives across processes already requires. Every process profiles the same calls and aggregates its
+/// own profiles into its contribution without compiling. Profiling in every process keeps the measurement conditions of
+/// all processes equal, and the merged profile then reflects how every process observes each collective rather than how
+/// one of them does. Every call from call `profile_count` onwards (counting from zero) is a checkpoint until the
+/// processes decide. At a checkpoint, every other process publishes its contribution, and the lowest process, which is
+/// the leader, collects them and proposes to keep the baseline while any process still needs profiles, to stop when a
+/// contribution is missing or a process failed, or to switch to the executable compiled with the merge of all
+/// contributions at the aggregation percentile. A leader that restored a persisted profile proposes it right away.
+/// On a proposal to switch, every process compiles with the proposed profile and every other process votes, and the
+/// leader decides to switch only when every process compiled successfully. So either all processes switch at the same
+/// call or all keep executing the baseline. Every wait is bounded by
+/// [`ProfileGuidedOptimizationOptions::agreement_timeout`], or by twice that timeout for a wait that includes a
+/// collection by the leader, and a process that waited in vain stops. A process that may have voted to switch but
+/// cannot read the decision executes nothing and returns an error, and its next call reads the decision again. The
+/// leader persists the merged profile after the switch, and the other processes never use their own persisted profiles.
 pub struct ProfileGuidedFunction<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>>
 where
     Input::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
@@ -369,8 +400,9 @@ where
     ///
     /// Returns an error when `lowered_program` already carries a feedback-directed profile, when the platform of
     /// `session` is neither CUDA nor ROCm, when the client has no profiler extension, when the mesh of
-    /// `lowered_program` includes devices of several processes but the compilation cache of `session` has no active
-    /// artifact exchange, or when the persistent key of the profile cannot be computed.
+    /// `lowered_program` includes devices of several processes but neither the compilation cache of `session` has an
+    /// artifact exchange of several processes nor `session` has a distributed runtime, or when the persistent key of
+    /// the profile cannot be computed.
     pub(crate) fn new(
         session: Session,
         baseline: ExecutableFunction<Input, Output>,
@@ -400,11 +432,13 @@ where
             lowered_program.invocation().mesh().devices().iter().map(Device::process_index).collect::<Vec<_>>();
         processes.sort_unstable();
         processes.dedup();
+        let spans_processes = processes.len() > 1;
         let cache = session.compilation_cache();
+        let runtime_exchange = runtime_agreement_exchange(&session, spans_processes);
 
-        validate_profile_guided_exchange(cache.artifact_exchange(), cache.artifact_exchange_policy(), processes.len())?;
+        validate_profile_guided_exchange(cache.artifact_exchange().or(runtime_exchange.as_deref()), processes.len())?;
 
-        let profile_key = persistent_profile_key(&session, &lowered_program, options)?;
+        let profile_key = persistent_profile_key(&session, &lowered_program, options, spans_processes)?;
         let function = Self {
             state: Arc::new(ProfileGuidedFunctionState {
                 session,
@@ -414,6 +448,7 @@ where
                 options,
                 profile_key,
                 processes,
+                runtime_exchange,
                 checkpoint: Mutex::new(0),
                 statistics: ProfileGuidedOptimizationStatisticsAccumulator::default(),
             }),
@@ -882,18 +917,22 @@ where
     }
 
     /// Returns the agreement among the processes of the program through the artifact exchange of the compilation cache
-    /// of the session, or [`None`] when the program has devices of a single process or the exchange is not active.
+    /// of the session or, when the cache has none, through that of the distributed runtime of the session. Returns
+    /// [`None`] when the program has devices of a single process, which [`Self::new`] ensures for every program
+    /// without an exchange of several processes.
     fn agreement(&self) -> Option<ProfileGuidedOptimizationAgreement<'_>> {
         if self.state.processes.len() < 2 {
             return None;
         }
         let session = &self.state.session;
-        let cache = session.compilation_cache();
-        let exchange = cache.artifact_exchange().filter(|exchange| exchange.process_count() != 1)?;
-        let timeout = cache.artifact_exchange_policy().timeout()?;
+        let exchange = session
+            .compilation_cache()
+            .artifact_exchange()
+            .or(self.state.runtime_exchange.as_deref())
+            .filter(|exchange| exchange.process_count() != 1)?;
         Some(ProfileGuidedOptimizationAgreement::new(
             exchange,
-            timeout,
+            self.state.options.agreement_timeout,
             self.state.profile_key.as_deref()?,
             session.artifact_exchange_leader(&self.state.program),
             &self.state.processes,
@@ -943,6 +982,10 @@ where
     /// Sorted indices of the processes that own devices of the mesh of the program. More than one process makes them
     /// agree on the switch to the optimized executable.
     processes: Vec<usize>,
+
+    /// Artifact exchange of the distributed runtime of the session, which carries the records of the agreement among
+    /// processes when the compilation cache of the session has no artifact exchange, and [`None`] otherwise.
+    runtime_exchange: Option<Arc<dyn CompilationArtifactExchange>>,
 
     /// Index of the next call for the agreement among processes, whose mutex serializes the checkpoints of concurrent
     /// calls until the processes decide.
@@ -1362,7 +1405,7 @@ struct ProfileGuidedOptimizationAgreement<'o> {
     /// Indices of the other processes of the mesh, which contribute profiles and vote.
     followers: Vec<usize>,
 
-    /// Maximum time of every wait, which is the timeout of the artifact exchange policy.
+    /// Maximum time of every wait, which is [`ProfileGuidedOptimizationOptions::agreement_timeout`].
     timeout: Duration,
 }
 
@@ -1550,20 +1593,32 @@ fn validate_profile_guided_platform(platform_name: &str) -> Result<(), Error> {
     }
 }
 
+/// Returns a new artifact exchange of the distributed runtime of `session` for the agreement among the processes of a
+/// program, or [`None`] when the program does not span processes (i.e., when `spans_processes` is `false`), when the
+/// compilation cache of `session` has an artifact exchange, whose sharing policy does not matter to the agreement, or
+/// when `session` has no distributed runtime.
+fn runtime_agreement_exchange(
+    session: &Session,
+    spans_processes: bool,
+) -> Option<Arc<dyn CompilationArtifactExchange>> {
+    if !spans_processes || session.compilation_cache().artifact_exchange().is_some() {
+        return None;
+    }
+    session.distributed_runtime().map(|runtime| runtime.new_compilation_artifact_exchange())
+}
+
 /// Validates that a program whose mesh includes devices of `process_count` processes can use profile-guided
-/// optimization with the artifact exchange `exchange` under `policy`. A program that spans several processes requires
-/// an active exchange (i.e., an exchange of several processes and a policy that enables it), through which its
-/// processes agree on the switch to the optimized executable.
+/// optimization with the artifact exchange `exchange`, which is that of the compilation cache of the session or, when
+/// the cache has none, that of its distributed runtime. A program that spans several processes requires an exchange
+/// of several processes, through which its processes agree on the switch to the optimized executable.
 fn validate_profile_guided_exchange(
     exchange: Option<&dyn CompilationArtifactExchange>,
-    policy: CompilationArtifactExchangePolicy,
     process_count: usize,
 ) -> Result<(), Error> {
-    let exchange_active = policy.timeout().is_some() && exchange.is_some_and(|exchange| exchange.process_count() != 1);
-    if process_count > 1 && !exchange_active {
+    if process_count > 1 && !exchange.is_some_and(|exchange| exchange.process_count() != 1) {
         return Err(Error::Compilation(CompilationError::InvalidOptions {
-            reason: "profile-guided optimization of a program that spans processes requires a compilation artifact \
-                     exchange"
+            reason: "profile-guided optimization of a program that spans processes requires an artifact exchange of \
+                     those processes, either in the compilation cache of the session or through its distributed runtime"
                 .to_string(),
         }));
     }
@@ -1571,18 +1626,17 @@ fn validate_profile_guided_exchange(
 }
 
 /// Returns the key under which the aggregated profile of `lowered_program` is persisted and exchanged, or [`None`]
-/// when the compilation cache of `session` has neither a disk cache nor an active artifact exchange. The key combines
+/// when the compilation cache of `session` has no disk cache and the program does not span processes (i.e., when
+/// `spans_processes` is `false`), so that no agreement among processes needs the key. The key combines
 /// the persistent key of the baseline program with the parts of `options` that determine the aggregated profile,
 /// which are the number of profiles, the aggregation percentile, and the profile version.
 fn persistent_profile_key(
     session: &Session,
     lowered_program: &LoweredProgram,
     options: ProfileGuidedOptimizationOptions,
+    spans_processes: bool,
 ) -> Result<Option<Vec<u8>>, Error> {
-    let cache = session.compilation_cache();
-    let exchange_active = cache.artifact_exchange_policy().timeout().is_some()
-        && cache.artifact_exchange().is_some_and(|exchange| exchange.process_count() != 1);
-    if cache.disk_cache().is_none() && !exchange_active {
+    if session.compilation_cache().disk_cache().is_none() && !spans_processes {
         return Ok(None);
     }
     let prefix = b"RYFT-AGGREGATED-PROFILE\0";
@@ -1602,17 +1656,16 @@ mod tests {
     use std::collections::HashMap;
 
     use pretty_assertions::assert_eq;
+    use ryft_core::{CompilationArtifactExchangePolicy, CompilationCache, DiskCache, Sin};
     #[cfg(feature = "cuda-13")]
     use ryft_core::{
-        CompilationCache, DataType, DeviceMesh, Dot, DotDimensionNumbers, LogicalMesh, MeshAxis, MeshAxisType,
-        ParallelReduce, ReductionKind, ShardMapOptions, Sharding, ShardingDimension, shard_map,
+        DataType, DeviceMesh, Dot, DotDimensionNumbers, LogicalMesh, MeshAxis, MeshAxisType, ParallelReduce,
+        ReductionKind, ShardMapOptions, Sharding, ShardingDimension, shard_map,
     };
-    use ryft_core::{DiskCache, Sin};
     #[cfg(feature = "cuda-13")]
     use ryft_pjrt::Client;
     use ryft_pjrt::{KeyValueStore, load_cpu_plugin};
 
-    use crate::DistributedRuntime;
     #[cfg(feature = "cuda-13")]
     use crate::FromPjrt;
     use crate::compilation::functions::stage;
@@ -1628,6 +1681,7 @@ mod tests {
     use crate::tests::cpu_client;
     #[cfg(feature = "cuda-13")]
     use crate::tests::{cuda_client, values_to_bytes};
+    use crate::{DistributedRuntime, Platform};
 
     use super::*;
 
@@ -1695,20 +1749,22 @@ mod tests {
     }
 
     /// Executes a profile-guided function six times on this rank of the two-rank CUDA job of `runtime`, asserting the
-    /// outputs and the phase in `expected_phases` after every call and `expected_statistics` at the end. The session
-    /// shares compiled artifacts and the records of the agreement through an artifact exchange of `runtime` whose
-    /// waits last at most `timeout`. The function performs three independent all-reduces along `x` with different
-    /// sizes and reductions, one of which follows two matrix products, so the latency hiding scheduler is free to order
-    /// them differently in the baseline and the optimized executable. Ranks that executed different executables for
-    /// one call would issue the collectives in different orders, and would then hang or exchange the wrong values.
+    /// outputs and the phase in `expected_phases` after every call, and `expected_statistics` and
+    /// `expected_compilations` compilations of this rank at the end. The session takes part in the job of `runtime`
+    /// without sharing compiled artifacts, as in JAX, so every rank compiles every program itself and the records of
+    /// the agreement go through an artifact exchange of `runtime`. The function performs three independent all-reduces
+    /// along `x` with different sizes and reductions, one of which follows two matrix products, so the latency hiding
+    /// scheduler is free to order them differently in the baseline and the optimized executable. Ranks that executed
+    /// different executables for one call would issue the collectives in different orders, and would then hang or
+    /// exchange the wrong values.
     #[cfg(feature = "cuda-13")]
     fn execute_profile_guided_function_on_cuda_rank(
         runtime: &DistributedRuntime,
         client: &'static Client<'static>,
-        timeout: Duration,
         options: ProfileGuidedOptimizationOptions,
         expected_phases: [ProfileGuidedOptimizationPhase; 6],
         expected_statistics: ProfileGuidedOptimizationStatistics,
+        expected_compilations: u64,
     ) {
         let devices = client
             .devices()
@@ -1716,13 +1772,7 @@ mod tests {
             .iter()
             .map(|device| Device::from_pjrt(device).unwrap())
             .collect::<Vec<_>>();
-        let exchange = runtime.new_compilation_artifact_exchange();
-        let policy = CompilationArtifactExchangePolicy::PreferSharing { timeout };
-        let session = Session::builder()
-            .client(client)
-            .compilation_cache(CompilationCache::new().with_artifact_exchange(exchange, policy))
-            .build()
-            .unwrap();
+        let session = Session::builder().client(client).distributed_runtime(runtime.clone()).build().unwrap();
         let manual_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
         let mesh = DeviceMesh::new(manual_mesh.clone(), devices).unwrap();
         let sharded = Sharding::new(manual_mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
@@ -1800,6 +1850,20 @@ mod tests {
             assert_eq!(&function.phase(), expected_phase, "call {call}");
         }
         assert_eq!(function.statistics(), expected_statistics);
+
+        // Nothing went through the artifact exchange of the compilation cache.
+        let statistics = session.compilation_cache().statistics();
+        eprintln!("rank {} compilation cache statistics: {statistics:?}", client.process_index().unwrap());
+        assert_eq!(
+            (
+                statistics.compilations,
+                statistics.exchange_publishes,
+                statistics.exchange_waits,
+                statistics.exchange_hits,
+                statistics.exchange_timeouts,
+            ),
+            (expected_compilations, 0, 0, 0, 0),
+        );
     }
 
     #[test]
@@ -1808,6 +1872,7 @@ mod tests {
         assert_eq!(options.profile_count(), 2);
         assert_eq!(options.maximum_profile_attempts(), 3);
         assert_eq!(options.aggregation_percentile(), 90);
+        assert_eq!(options.agreement_timeout(), Duration::from_secs(20 * 60));
         assert_eq!(options.profile_version(), 0);
         assert_eq!(ProfileGuidedOptimizationOptions::default(), ProfileGuidedOptimizationOptions::new(3, 5).unwrap());
     }
@@ -1835,6 +1900,14 @@ mod tests {
             Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
                 if reason == "`percentile` must be in `0..=100`",
         ));
+    }
+
+    #[test]
+    fn test_profile_guided_optimization_options_with_agreement_timeout() {
+        let options = ProfileGuidedOptimizationOptions::new(1, 1).unwrap();
+        let shortened = options.with_agreement_timeout(Duration::from_secs(5));
+        assert_eq!(shortened.agreement_timeout(), Duration::from_secs(5));
+        assert_ne!(shortened, options);
     }
 
     #[test]
@@ -1927,8 +2000,7 @@ mod tests {
             execute_profile_guided_function_on_cuda_rank(
                 runtime,
                 client,
-                Duration::from_secs(60),
-                ProfileGuidedOptimizationOptions::new(2, 4).unwrap(),
+                ProfileGuidedOptimizationOptions::new(2, 4).unwrap().with_agreement_timeout(Duration::from_secs(60)),
                 [profiling(1), compiling(2), optimized(2), optimized(2), optimized(2), optimized(2)],
                 ProfileGuidedOptimizationStatistics {
                     executions: 6,
@@ -1939,6 +2011,7 @@ mod tests {
                     executable_replacements: 1,
                     ..ProfileGuidedOptimizationStatistics::default()
                 },
+                2,
             );
         });
     }
@@ -1962,7 +2035,8 @@ mod tests {
     fn test_profile_guided_function_execute_aborts_cuda_process_helper() {
         run_as_cuda_rank(|runtime, client| {
             let rank = client.process_index().unwrap();
-            let options = ProfileGuidedOptimizationOptions::new(2, 4).unwrap();
+            let options =
+                ProfileGuidedOptimizationOptions::new(2, 4).unwrap().with_agreement_timeout(Duration::from_secs(5));
             let profiling = |profiles| ProfileGuidedOptimizationPhase::Profiling {
                 profiles_collected: profiles,
                 profile_attempts: profiles,
@@ -1983,7 +2057,6 @@ mod tests {
             execute_profile_guided_function_on_cuda_rank(
                 runtime,
                 client,
-                Duration::from_secs(5),
                 [options, options.with_aggregation_percentile(50).unwrap()][rank],
                 [profiling(1), compiling, failed.clone(), failed.clone(), failed.clone(), failed],
                 ProfileGuidedOptimizationStatistics {
@@ -1993,6 +2066,7 @@ mod tests {
                     recompilation_failures: 1,
                     ..ProfileGuidedOptimizationStatistics::default()
                 },
+                1,
             );
         });
     }
@@ -2616,6 +2690,20 @@ mod tests {
         let runtime = DistributedRuntime::initialize(&load_cpu_plugin().unwrap(), &address, 2, process_index).unwrap();
         let exchange = runtime.new_compilation_artifact_exchange();
         let timeout = Duration::from_secs(10);
+
+        // Without an artifact exchange in the compilation cache, the agreement of a program that spans processes uses
+        // an exchange of the distributed runtime of the session. An exchange in the cache takes precedence, even when
+        // its policy shares nothing.
+        let session = Session::builder().platform(Platform::Cpu).distributed_runtime(runtime.clone()).build().unwrap();
+        let runtime_exchange = runtime_agreement_exchange(&session, true).unwrap();
+        assert_eq!((runtime_exchange.process_index(), runtime_exchange.process_count()), (process_index, 2));
+        assert!(runtime_agreement_exchange(&session, false).is_none());
+        let cache = CompilationCache::new()
+            .with_artifact_exchange(Arc::clone(&exchange), CompilationArtifactExchangePolicy::Disabled);
+        let cached_session = Session::builder().client(session.client()).compilation_cache(cache).build().unwrap();
+        assert!(runtime_agreement_exchange(&cached_session, true).is_none());
+        let unconnected_session = Session::builder().client(session.client()).build().unwrap();
+        assert!(runtime_agreement_exchange(&unconnected_session, true).is_none());
         let agreement = ProfileGuidedOptimizationAgreement::new(exchange.as_ref(), timeout, b"profile", 0, &[0, 1]);
         let candidate = ProfileGuidedOptimizationRecord::Candidate { profile: vec![1, 2, 3] };
 
@@ -2665,20 +2753,18 @@ mod tests {
         let records = Arc::default();
         let exchange = TestExchange::new(0, 2, Arc::clone(&records));
         let single = TestExchange::new(0, 1, records);
-        let prefer = CompilationArtifactExchangePolicy::PreferSharing { timeout: Duration::from_secs(1) };
-        let disabled = CompilationArtifactExchangePolicy::Disabled;
 
-        // A program of one process needs no exchange, and a program that spans processes needs an active one.
-        assert_eq!(validate_profile_guided_exchange(None, disabled, 1), Ok(()));
-        assert_eq!(validate_profile_guided_exchange(Some(&exchange), prefer, 2), Ok(()));
+        // A program of one process needs no exchange, and a program that spans processes needs one of several
+        // processes, whatever the sharing policy of the compilation cache.
+        assert_eq!(validate_profile_guided_exchange(None, 1), Ok(()));
+        assert_eq!(validate_profile_guided_exchange(Some(&exchange), 2), Ok(()));
         let missing = Err(Error::Compilation(CompilationError::InvalidOptions {
-            reason: "profile-guided optimization of a program that spans processes requires a compilation artifact \
-                     exchange"
+            reason: "profile-guided optimization of a program that spans processes requires an artifact exchange of \
+                     those processes, either in the compilation cache of the session or through its distributed runtime"
                 .to_string(),
         }));
-        assert_eq!(validate_profile_guided_exchange(None, prefer, 2), missing);
-        assert_eq!(validate_profile_guided_exchange(Some(&exchange), disabled, 2), missing);
-        assert_eq!(validate_profile_guided_exchange(Some(&single), prefer, 2), missing);
+        assert_eq!(validate_profile_guided_exchange(None, 2), missing);
+        assert_eq!(validate_profile_guided_exchange(Some(&single), 2), missing);
     }
 
     #[test]
@@ -2704,10 +2790,10 @@ mod tests {
         .lowered_program()
         .clone();
         let options = ProfileGuidedOptimizationOptions::new(2, 3).unwrap();
-        let key = |options| persistent_profile_key(&cached_session, &lowered_program, options).unwrap().unwrap();
+        let key = |options| persistent_profile_key(&cached_session, &lowered_program, options, false).unwrap().unwrap();
 
-        // Profiles are neither persisted nor exchanged without a disk cache or an active artifact exchange.
-        assert_eq!(persistent_profile_key(&session, &lowered_program, options).unwrap(), None);
+        // Profiles are neither persisted nor agreed on without a disk cache or a program that spans processes.
+        assert_eq!(persistent_profile_key(&session, &lowered_program, options, false).unwrap(), None);
 
         // The key follows the persistent key of the baseline program with the options that determine the profile.
         let baseline_key = lowered_program.persistent_compilation_key().unwrap();
@@ -2719,8 +2805,13 @@ mod tests {
         expected.extend_from_slice(&0i64.to_le_bytes());
         assert_eq!(key(options), expected);
 
-        // The attempt budget does not change the aggregated profile, so it does not change the key either.
+        // The processes of a program that spans processes need the key for their agreement, whatever the cache.
+        assert_eq!(persistent_profile_key(&session, &lowered_program, options, true).unwrap(), Some(expected.clone()));
+
+        // The attempt budget and the agreement timeout do not change the aggregated profile, so they do not change the
+        // key either.
         assert_eq!(key(ProfileGuidedOptimizationOptions::new(2, 5).unwrap()), expected);
+        assert_eq!(key(options.with_agreement_timeout(Duration::from_secs(1))), expected);
         assert_ne!(key(ProfileGuidedOptimizationOptions::new(3, 5).unwrap()), expected);
         assert_ne!(key(options.with_aggregation_percentile(50).unwrap()), expected);
         assert_ne!(key(options.with_profile_version(1)), expected);

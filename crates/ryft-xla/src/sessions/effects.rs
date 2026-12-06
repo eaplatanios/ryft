@@ -48,8 +48,8 @@ impl EffectScope {
     ///
     /// # Errors
     ///
-    /// Returns [`ExecutionError::ScopeDeviceMismatch`] if the device IDs or their order differ from the chain's
-    /// current list. Returns [`ExecutionError::ScopeNeedsRecovery`] for an ordered reservation after an ordered
+    /// Returns [`ExecutionError::EffectScopeDeviceMismatch`] if the device IDs or their order differ from the chain's
+    /// current list. Returns [`ExecutionError::EffectScopeNeedsRecovery`] for an ordered reservation after an ordered
     /// failure has been recorded and before it is [acknowledged](Self::acknowledge). Returns
     /// [`ExecutionError::ReentrantDispatch`] from within a managed effect callback.
     pub(super) fn reserve(&self, devices: Option<&[DeviceId]>) -> Result<EffectReservation, Error> {
@@ -57,13 +57,13 @@ impl EffectScope {
 
         let mut state = self.state.lock().expect("effect scope mutex poisoned");
         if devices.is_some() && self.work.lock().failures.values().any(|(ordered, _)| *ordered) {
-            return Err(ExecutionError::ScopeNeedsRecovery.into());
+            return Err(ExecutionError::EffectScopeNeedsRecovery.into());
         }
 
         if let Some(devices) = devices {
             match state.devices.as_deref() {
                 Some(previous) if previous != devices => {
-                    return Err(ExecutionError::ScopeDeviceMismatch {
+                    return Err(ExecutionError::EffectScopeDeviceMismatch {
                         expected: previous.to_vec(),
                         actual: devices.to_vec(),
                     }
@@ -556,7 +556,7 @@ mod tests {
         let ordered = session.reserve_effects(Some(&[mesh.devices()[0].id()])).unwrap();
         let ordered_submission = Arc::clone(&ordered.submission);
         ordered.publish(Ok(None), &ExecutionFence::new(Vec::new()));
-        let execution = session.execute_compiled_async(&program, vec![input]).unwrap();
+        let execution = session.execute_program_async(&program, vec![input]).unwrap();
         assert!(execution.output().is_empty());
 
         // The execution made the second reservation of the scope and left the ordered tail in place.
@@ -591,7 +591,7 @@ mod tests {
         let device_storage = scope.state.lock().unwrap().devices.as_ref().unwrap().as_ptr();
         assert!(matches!(
             scope.reserve(Some(&[1, 0])),
-            Err(Error::Execution(ExecutionError::ScopeDeviceMismatch { expected, actual }))
+            Err(Error::Execution(ExecutionError::EffectScopeDeviceMismatch { expected, actual }))
                 if expected == vec![0, 1] && actual == vec![1, 0],
         ));
 
@@ -666,7 +666,7 @@ mod tests {
         tail.publish(Ok(None), &ready);
         failed.publish(Err(Arc::from("ordered effect failed")), &ready);
         assert!(matches!(scope.acknowledge(), Err(Error::Execution(ExecutionError::PrematureAcknowledgment))));
-        assert!(matches!(scope.reserve(Some(&[0])), Err(Error::Execution(ExecutionError::ScopeNeedsRecovery))));
+        assert!(matches!(scope.reserve(Some(&[0])), Err(Error::Execution(ExecutionError::EffectScopeNeedsRecovery))));
 
         assert!(matches!(
             scope.barrier(),

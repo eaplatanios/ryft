@@ -1700,8 +1700,6 @@ fn element_offset(index: &[usize], dimensions: &[i64]) -> Result<usize, FfiError
     })
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 #[cfg(test)]
 mod tests {
     use indoc::indoc;
@@ -1746,7 +1744,7 @@ mod tests {
         program: &CompiledProgram,
         inputs: Vec<Array>,
     ) -> Result<Vec<Array>, Error> {
-        let (outputs, fence) = session.execute_compiled_async(program, inputs)?.into_parts();
+        let (outputs, fence) = session.execute_program_async(program, inputs)?.into_parts();
         fence.block_until_ready()?;
         Ok(outputs)
     }

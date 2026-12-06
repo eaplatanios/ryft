@@ -21,7 +21,7 @@ use crate::compilation::options::CompilationOptions;
 use crate::compilation::profiling::{ProfileGuidedFunction, ProfileGuidedOptimizationOptions};
 use crate::compilation::programs::CompiledProgram;
 use crate::compilation::{CompilationError, ProgramBoundarySide};
-use crate::execution::{validate_input_type, validate_runtime_outputs};
+use crate::execution::{validate_input_type, validate_output_types};
 use crate::{Array, Constant, Error, ExecutionError, Operation, Session, Type, Value};
 
 /// Tracer exposed by the public XLA compilation facade over arrays.
@@ -791,10 +791,10 @@ where
             .map(ValueProjection::<ArrayType>::into_projected)
             .collect::<Result<Vec<_>, _>>()
             .map_err(ProgramError::from)?;
-        let execution = session.execute_compiled_async(self.function.compiled_program(), inputs)?;
+        let execution = session.execute_program_async(self.function.compiled_program(), inputs)?;
         let (flat_outputs, fence) = execution.into_parts();
 
-        validate_runtime_outputs(self.function.compiled_program().output_types(), flat_outputs.as_slice())?;
+        validate_output_types(self.function.compiled_program().output_types(), flat_outputs.as_slice())?;
 
         let outputs = ProgramParameterValues::<Output, Value>::from_parameters(
             self.function.output_structure().clone(),
@@ -1037,16 +1037,17 @@ where
     /// its executions as `options` specify, and then recompiles its lowering once with the aggregated profile, after
     /// which it executes the optimized executable. Like the handle of [`Self::executable`], the returned handle retains
     /// only runtime state. When the mesh of this function includes devices of several processes, these processes agree
-    /// through the artifact exchange of the compilation cache of `session` on one profile and on the call at which they
-    /// all switch to the optimized executable.
+    /// on one profile and on the call at which they all switch to the optimized executable, through the artifact
+    /// exchange of the compilation cache of `session` or, when the cache has none, through the distributed runtime
+    /// of `session`.
     ///
     /// # Errors
     ///
     /// Returns an error when the client of `session` does not own the executable of this function, when this function
-    /// was compiled with a feedback-directed profile, when the platform of `session` is neither CUDA nor ROCm, when the
-    /// client has no profiler extension, when the mesh of this function includes devices of several processes but the
-    /// compilation cache of `session` has no active artifact exchange, or when the persistent key of the profile cannot
-    /// be computed.
+    /// was compiled with a feedback-directed profile, when the platform of `session` is neither CUDA nor ROCm, when
+    /// the client has no profiler extension, when the mesh of this function includes devices of several processes but
+    /// neither the compilation cache of `session` has an artifact exchange of several processes nor `session` has
+    /// a distributed runtime, or when the persistent key of the profile cannot be computed.
     #[inline]
     pub fn profile_guided(
         &self,
@@ -3419,7 +3420,7 @@ mod tests {
 
         assert!(matches!(
             executable.execute(&other_session, input),
-            Err(Error::Execution(ExecutionError::ClientMismatch)),
+            Err(Error::Execution(ExecutionError::ExecutableClientMismatch)),
         ));
     }
 
@@ -3516,7 +3517,7 @@ mod tests {
 
         assert!(matches!(
             executable.execute_async(&other_session, input),
-            Err(Error::Execution(ExecutionError::ClientMismatch)),
+            Err(Error::Execution(ExecutionError::ExecutableClientMismatch)),
         ));
     }
 
@@ -3697,14 +3698,14 @@ mod tests {
                 &executable,
                 Arc::new(other_executable.function.compiled_program().clone())
             ),
-            Err(Error::Execution(ExecutionError::ClientMismatch)),
+            Err(Error::Execution(ExecutionError::ExecutableClientMismatch)),
         ));
         assert!(matches!(
             other_session.replace_executable_program(
                 &executable,
                 Arc::new(other_executable.function.compiled_program().clone()),
             ),
-            Err(Error::Execution(ExecutionError::ClientMismatch)),
+            Err(Error::Execution(ExecutionError::ExecutableClientMismatch)),
         ));
     }
 
@@ -4929,7 +4930,7 @@ mod tests {
         // The session must own the executable of the baseline.
         assert!(matches!(
             compiled.profile_guided(&other_session, ProfileGuidedOptimizationOptions::default()),
-            Err(Error::Execution(ExecutionError::ClientMismatch)),
+            Err(Error::Execution(ExecutionError::ExecutableClientMismatch)),
         ));
 
         // Only CUDA and ROCm profiles can guide recompilation.

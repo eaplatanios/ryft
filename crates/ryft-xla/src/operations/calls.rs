@@ -457,7 +457,7 @@ impl<'o> PreparedEagerCall<'o> {
                     (None, Type::Dimension(_) | Type::Reference(_)) => continue,
                 };
 
-                validate_input_reduction(array, &expected, index, call.capture_count())?;
+                validate_input_reduction(array.sharding(), &expected, index, call.capture_count())?;
             }
         }
 

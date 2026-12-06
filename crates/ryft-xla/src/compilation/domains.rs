@@ -4,15 +4,15 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ryft_core::{
-    ArrayOperation, ArrayType, CALL_OPERATION_NAME, CallOperation, CapturePlacement, CompilationCacheDomain,
-    CompilationDomain, Device, DeviceMesh, Dimension, DimensionFromScalarOperation, DimensionVariable, DispatchInputs,
-    DispatchKeyDifference, ExternalReferenceBinding, FlatProgram, LogicalMesh, Operation as CoreOperation,
-    OperationPayloadProjection, PLACE_OPERATION_NAME, Parameterized, PlaceOperation, PlacementRequest, ProgramError,
-    SHARD_MAP_OPERATION_NAME, Sharding, ShardingDimension, ShardingError, StagedProgram, Type as CoreType, TypeError,
-    Typed, TypedProgram,
+    ArrayOperation, ArrayType, CALL_OPERATION_NAME, CallOperation, CapturePlacement, CompilationArtifactExchangePolicy,
+    CompilationCacheDomain, CompilationDomain, Device, DeviceMesh, Dimension, DimensionFromScalarOperation,
+    DimensionVariable, DispatchInputs, DispatchKeyDifference, ExternalReferenceBinding, FlatProgram, LogicalMesh,
+    Operation as CoreOperation, OperationPayloadProjection, PLACE_OPERATION_NAME, Parameterized, PlaceOperation,
+    PlacementRequest, ProgramError, SHARD_MAP_OPERATION_NAME, Sharding, ShardingDimension, ShardingError,
+    StagedProgram, Type as CoreType, TypeError, Typed, TypedProgram,
 };
 use ryft_pjrt::Program as PjrtProgram;
-use ryft_pjrt::protos::OpShardingType;
+use ryft_pjrt::protos::{CompilationOptions as PjrtCompilationOptions, OpShardingType, OptionOverride, OptionValue};
 
 use crate::arrays::host::validate_mesh_devices;
 use crate::arrays::retained::SessionConstant;
@@ -23,7 +23,7 @@ use crate::compilation::programs::{
     RemoteEagerOutputs, SessionConstantBinding,
 };
 use crate::compilation::{CompilationError, ProgramBoundaryPosition, ProgramBoundarySide};
-use crate::execution::validate_capture_reduction;
+use crate::execution::validate_input_reduction;
 use crate::kernels::{KERNEL_SCHEMA_ATTRIBUTE, select_kernels};
 use crate::lowering::programs::{
     CallTraversal, OutputShardingSource, ProgramLoweringAnalysisExtension, ProgramSessionConstants,
@@ -167,7 +167,7 @@ impl Session {
 
                     let expected = array.sharding().without_auto_reduction_axes();
 
-                    validate_capture_reduction(array.sharding(), &expected, index, capture_count)?;
+                    validate_input_reduction(array.sharding(), &expected, index, capture_count)?;
 
                     let sharding = capture_sharding(
                         &format!("capture #{index}"),
@@ -257,7 +257,7 @@ impl Session {
     pub(crate) fn compile_program(&self, program: &LoweredProgram) -> Result<CompiledProgram, Error> {
         program.required_identity()?;
         let invocation = program.invocation();
-        self.ensure_runtime_requirements(invocation.runtime_requirements())?;
+        self.runtimes().ensure(invocation.runtime_requirements())?;
 
         let pjrt_program = PjrtProgram::Mlir { bytecode: program.stable_hlo().as_bytes().to_vec() };
         let compilation_start = Instant::now();
@@ -394,6 +394,20 @@ impl Session {
         }?;
 
         Ok((dispatch, constants))
+    }
+
+    /// Adds the PJRT compilation option overrides that sharing compiled artifacts through the compilation cache of this
+    /// session requires to `options`. `Lowering calls this before it derives the keys of a program, so that the keys
+    /// cover these overrides.
+    pub(crate) fn resolve_artifact_sharing_options(&self, options: &mut PjrtCompilationOptions) {
+        let cache = self.compilation_cache();
+        let platform = self.client().platform_name();
+        disable_sharded_auto_tuning_for_artifact_sharing(
+            options,
+            platform.as_deref().unwrap_or_default(),
+            cache.artifact_exchange().map(|exchange| exchange.process_count()),
+            cache.artifact_exchange_policy(),
+        );
     }
 
     /// Resolves `target_platforms` into a non-empty deduplicated list of case-sensitive PJRT platform names, preserving
@@ -644,6 +658,7 @@ impl Session {
         );
 
         self.client().resolve_shardy_debug_options(&mut compilation_options);
+        self.resolve_artifact_sharing_options(&mut compilation_options);
 
         // The program is already pruned, and its boundary is the one that the phases above resolved.
         let lowered_capture_count = inputs.capture_count();
@@ -1388,7 +1403,7 @@ impl Session {
                     let input = binding.input();
                     input.validate_client(self.client())?;
                     let expected = input.sharding().without_auto_reduction_axes();
-                    validate_capture_reduction(input.sharding(), &expected, index, lowered_capture_count)?;
+                    validate_input_reduction(input.sharding(), &expected, index, lowered_capture_count)?;
                     let description = format!("retained array #{constant_index}");
                     Some(capture_sharding(&description, &binding.source().r#type(), input.sharding(), mesh)?)
                 } else {
@@ -2072,6 +2087,33 @@ fn validate_even_sharding(
     Ok(())
 }
 
+/// Name of the XLA option that splits the auto-tuning of a GPU compilation among the processes that compile it.
+const SHARDED_AUTO_TUNING_OPTION: &str = "xla_gpu_shard_autotuning";
+
+/// Turns sharded auto-tuning off in `options` when the compilation cache shares compiled artifacts between processes
+/// (i.e., when its artifact exchange spans `exchange_process_count` processes, more than one, and `policy` is not
+/// [`CompilationArtifactExchangePolicy::Disabled`]) and `platform` is CUDA or ROCm, unless `options` already sets that
+/// option. With sharded auto-tuning, which XLA enables by default, every process auto-tunes a share of the fusions of a
+/// module and waits during its compilation for the results of the other processes, which they only produce when they
+/// compile the same module. When compiled artifacts are shared, only the leader compiles while the other processes wait
+/// for its artifact, so the leader would wait for them until their exchange timeout. The leader therefore auto-tunes
+/// every fusion itself.
+fn disable_sharded_auto_tuning_for_artifact_sharing(
+    options: &mut PjrtCompilationOptions,
+    platform: &str,
+    exchange_process_count: Option<usize>,
+    policy: CompilationArtifactExchangePolicy,
+) {
+    let shares_artifacts = policy.timeout().is_some() && exchange_process_count.is_some_and(|count| count > 1);
+    let auto_tunes_on_gpu = platform.eq_ignore_ascii_case("cuda") || platform.eq_ignore_ascii_case("rocm");
+    if shares_artifacts && auto_tunes_on_gpu {
+        options
+            .environment_option_overrides
+            .entry(SHARDED_AUTO_TUNING_OPTION.to_string())
+            .or_insert(OptionOverride { value: Some(OptionValue::BoolField(false)) });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -2107,6 +2149,8 @@ mod tests {
 
     #[cfg(feature = "mps")]
     use ryft_core::ConstrainShardingOperation;
+    #[cfg(feature = "cuda-13")]
+    use ryft_core::{Dot, DotDimensionNumbers, ParallelReduce};
 
     use crate::compilation::functions::{
         ArrayCompilationTracer, CompiledFunction, CompiledFunctionDispatcher, StagedFunction, StatefulCompiledFunction,
@@ -2127,6 +2171,8 @@ mod tests {
         LoweringRuleContext, PlacementOptions, ThroughSession,
     };
 
+    #[cfg(feature = "cuda-13")]
+    use crate::distributed::tests::{run_as_cuda_rank, run_cuda_rank_pair};
     #[cfg(feature = "mps")]
     use crate::tests::mps_client;
 
@@ -2862,8 +2908,7 @@ mod tests {
                 RetainedArray::new(capture),
             ))))
         };
-        let missing_shard =
-            Error::Execution(ExecutionError::MissingArrayShardForDevice { array_index: 0, device_id: 0 });
+        let missing_shard = Error::Execution(ExecutionError::MissingInputShard { index: 0, device_id: 0 });
         assert_eq!(executed(&foreign, 1), Err(foreign_error(&foreign)));
         assert_eq!(executed(&empty, 1), Err(missing_shard.clone()));
         let nothing = Ok((Shape::new(vec![Dimension::Static(0), Dimension::Static(4)]), Vec::new()));
@@ -7351,6 +7396,73 @@ mod tests {
     }
 
     #[test]
+    fn test_disable_sharded_auto_tuning_for_artifact_sharing() {
+        let prefer = CompilationArtifactExchangePolicy::PreferSharing { timeout: Duration::from_secs(1) };
+        let require = CompilationArtifactExchangePolicy::RequireSharing { timeout: Duration::from_secs(1) };
+        let disabled = CompilationArtifactExchangePolicy::Disabled;
+        let resolve = |mut options: PjrtCompilationOptions, platform, exchange_process_count, policy| {
+            disable_sharded_auto_tuning_for_artifact_sharing(&mut options, platform, exchange_process_count, policy);
+            options
+        };
+        let with_sharded_auto_tuning = |enabled| {
+            let mut options = PjrtCompilationOptions::default();
+            options.environment_option_overrides.insert(
+                SHARDED_AUTO_TUNING_OPTION.to_string(),
+                OptionOverride { value: Some(OptionValue::BoolField(enabled)) },
+            );
+            options
+        };
+        let default = PjrtCompilationOptions::default();
+
+        // Sharing compiled artifacts between processes on a GPU turns sharded auto-tuning off.
+        assert_eq!(resolve(default.clone(), "cuda", Some(2), prefer), with_sharded_auto_tuning(false));
+        assert_eq!(resolve(default.clone(), "ROCm", Some(3), require), with_sharded_auto_tuning(false));
+
+        // Sessions that do not share compiled artifacts between processes, and other platforms, keep their options.
+        assert_eq!(resolve(default.clone(), "cuda", Some(2), disabled), default);
+        assert_eq!(resolve(default.clone(), "cuda", Some(1), require), default);
+        assert_eq!(resolve(default.clone(), "cuda", None, require), default);
+        assert_eq!(resolve(default.clone(), "cpu", Some(2), require), default);
+
+        // A value that the caller set wins.
+        assert_eq!(resolve(with_sharded_auto_tuning(true), "cuda", Some(2), require), with_sharded_auto_tuning(true));
+    }
+
+    #[test]
+    fn test_session_resolve_artifact_sharing_options() {
+        // Lowering for a CPU session that shares compiled artifacts leaves the options of its programs unchanged.
+        struct UnusedExchange;
+
+        impl CompilationArtifactExchange for UnusedExchange {
+            fn process_index(&self) -> usize {
+                0
+            }
+
+            fn process_count(&self) -> usize {
+                2
+            }
+
+            fn publish(&self, _: &[u8], _: &[u8]) -> Result<(), CompilationArtifactExchangeError> {
+                Ok(())
+            }
+
+            fn receive(&self, _: &[u8], _: Duration) -> Result<Option<Vec<u8>>, CompilationArtifactExchangeError> {
+                Ok(None)
+            }
+        }
+
+        let policy = CompilationArtifactExchangePolicy::RequireSharing { timeout: Duration::from_secs(1) };
+        let session = Session::builder()
+            .client(cpu_client(1))
+            .compilation_cache(CompilationCache::new().with_artifact_exchange(Arc::new(UnusedExchange), policy))
+            .build()
+            .unwrap();
+        let mut options = PjrtCompilationOptions::default();
+        session.resolve_artifact_sharing_options(&mut options);
+        assert_eq!(options, PjrtCompilationOptions::default());
+    }
+
+    #[test]
     fn test_with_input_shardings() {
         let logical_mesh = LogicalMesh::new(vec![
             MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap(),
@@ -7522,5 +7634,88 @@ mod tests {
         assert!(commits_public_outputs(&multi_device, true, false));
         assert!(commits_public_outputs(&multi_device, false, true));
         assert!(commits_public_outputs(&multi_device, true, true));
+    }
+
+    // Worker of `test_session_shares_compiled_artifacts_on_two_cuda_processes`, which returns immediately unless that
+    // test launched it as one of its two ranks. Both ranks compile one program with a matrix product over a mesh of
+    // both of them, through a compilation cache that requires sharing compiled artifacts. Rank 0 leads the compilation
+    // and publishes its executable, which rank 1 receives well within the exchange timeout. With sharded auto-tuning,
+    // rank 0 would instead wait during its compilation for the auto-tuning results of rank 1, which compiles nothing.
+    #[cfg(feature = "cuda-13")]
+    #[test]
+    #[ignore = "entry point of a process of a multi-process test"]
+    fn test_session_shares_compiled_artifacts_cuda_process_helper() {
+        run_as_cuda_rank(|runtime, client| {
+            let rank = client.process_index().unwrap();
+            let devices = client
+                .devices()
+                .unwrap()
+                .iter()
+                .map(|device| Device::from_pjrt(device).unwrap())
+                .collect::<Vec<_>>();
+            let policy = CompilationArtifactExchangePolicy::RequireSharing { timeout: Duration::from_secs(60) };
+            let cache =
+                CompilationCache::new().with_artifact_exchange(runtime.new_compilation_artifact_exchange(), policy);
+            let session = Session::builder().client(client).compilation_cache(cache).build().unwrap();
+            let manual_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+            let mesh = DeviceMesh::new(manual_mesh.clone(), devices).unwrap();
+            let sharded_rows = Sharding::new(
+                manual_mesh.clone(),
+                vec![ShardingDimension::sharded(["x"]), ShardingDimension::replicated()],
+            )
+            .unwrap();
+            let size = 256usize;
+            let input_type =
+                ArrayType::new_static(DataType::F32, [2 * size, size]).with_sharding(sharded_rows.clone()).unwrap();
+            let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
+                |matrix| {
+                    shard_map(
+                        |matrix| {
+                            let product = matrix.dot(&matrix, &DotDimensionNumbers::matmul())?;
+                            Ok(product.parallel_reduce(ReductionKind::Sum, "x")?)
+                        },
+                        matrix,
+                        manual_mesh.clone(),
+                        sharded_rows.clone(),
+                        sharded_rows.clone(),
+                        ShardMapOptions::new(),
+                    )
+                    .unwrap()
+                },
+                input_type.clone(),
+                &session,
+                CompilationOptions::new(mesh.clone()),
+            )
+            .unwrap();
+
+            // Every element of the block of rank `r` is `r + 1`, so the square of that block has the elements
+            // `(r + 1)^2 * size` and their sum over both ranks is `5 * size`.
+            let values = (0..2 * size * size).map(|index| (index / (size * size) + 1) as f32).collect::<Vec<_>>();
+            let input = Array::from_host_buffer(&session, input_type, mesh, None, values_to_bytes::<f32>(&values));
+            let output = compiled.call(input.unwrap()).unwrap();
+            assert!(read_first_shard::<f32>(client, &output) == vec![5.0 * size as f32; size * size]);
+
+            let statistics = session.compilation_cache().statistics();
+            eprintln!("rank {rank} compilation cache statistics: {statistics:?}");
+            if rank == 0 {
+                assert_eq!(
+                    (statistics.compilations, statistics.exchange_publishes, statistics.exchange_timeouts),
+                    (1, 1, 0),
+                );
+            } else {
+                assert_eq!(
+                    (statistics.compilations, statistics.exchange_hits, statistics.exchange_timeouts),
+                    (0, 1, 0),
+                );
+            }
+        });
+    }
+
+    #[cfg(feature = "cuda-13")]
+    #[test]
+    #[ignore = "requires one CUDA GPU with NCCL multi-rank support and CUDA MPS"]
+    fn test_session_shares_compiled_artifacts_on_two_cuda_processes() {
+        // Without the override of sharded auto-tuning, rank 1 fails after its exchange timeout and rank 0 hangs.
+        run_cuda_rank_pair("compilation::domains::tests::test_session_shares_compiled_artifacts_cuda_process_helper");
     }
 }

@@ -1164,7 +1164,7 @@ impl RemoteEagerOutputs {
         let mut fences = Vec::new();
         for (index, (input, sharding)) in inputs.iter().zip(&self.logical_input_shardings).enumerate() {
             if let Some(sharding) = sharding {
-                validate_input_reduction(input, sharding, index, self.capture_count)?;
+                validate_input_reduction(input.sharding(), sharding, index, self.capture_count)?;
                 fences.extend(input.execution_fence().cloned());
             }
         }
@@ -1352,6 +1352,54 @@ mod tests {
                     .to_string(),
             })),
         );
+    }
+
+    #[test]
+    fn test_compiled_program_with_platform_index_rejects_shared_metadata() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let staged = stage::<ArrayType, ArrayType, _>(
+            |input| input.sin().unwrap(),
+            ArrayType::new_static(DataType::F32, [4]),
+            CompilationOptions::new(mesh),
+        )
+        .unwrap();
+        let platforms = ["cuda".to_string(), "cpu".to_string()];
+        let lowered = session.lower_staged_program(staged.staged_program(), Some(&platforms)).unwrap();
+        let compiled = session.compile_program(&lowered).unwrap();
+
+        // The index is uploaded into the execution metadata of one program, so a program whose metadata is shared with
+        // a clone cannot take one.
+        let shared = compiled.clone();
+        assert!(matches!(
+            shared.with_platform_index(&session, 1),
+            Err(Error::Compilation(CompilationError::IncompatibleExecutable { reason }))
+                if reason == "the execution metadata of a shared compiled program cannot take a platform index",
+        ));
+    }
+
+    #[test]
+    fn test_compiled_program_with_platform_index_rejects_executables_without_platform_index() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let staged = stage::<ArrayType, ArrayType, _>(
+            |input| input.sin().unwrap(),
+            ArrayType::new_static(DataType::F32, [4]),
+            CompilationOptions::new(mesh),
+        )
+        .unwrap();
+        let lowered = session.lower_staged_program(staged.staged_program(), None).unwrap();
+        let compiled = session.compile_program(&lowered).unwrap();
+
+        // The executable of a module lowered for a single platform takes no platform index.
+        assert_eq!(compiled.invocation().boundary_mapping().platform_index_input_index(), None);
+        assert!(matches!(
+            compiled.with_platform_index(&session, 0),
+            Err(Error::Compilation(CompilationError::IncompatibleExecutable { reason }))
+                if reason == "the executable takes no platform index",
+        ));
     }
 
     #[test]

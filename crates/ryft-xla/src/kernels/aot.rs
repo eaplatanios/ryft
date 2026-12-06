@@ -417,7 +417,7 @@ impl LoadedKernel {
     /// Submits ordinary array inputs and returns the existing execution handle that carries the completion.
     /// Pending uploads, input retention, aliases, and device failures use XLA's canonical invocation path.
     pub fn call(&self, inputs: Vec<Array>) -> Result<Execution<Vec<Array>>, KernelAotError> {
-        Ok(self.session.execute_compiled_async(&self.program, inputs)?)
+        Ok(self.session.execute_program_async(&self.program, inputs)?)
     }
 }
 

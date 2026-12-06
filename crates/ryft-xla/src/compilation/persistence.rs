@@ -9,7 +9,7 @@ use ryft_core::{
     SerializedArrayType, SerializedDimensionVariable, Sharding,
 };
 use ryft_pjrt::protos::CompilationOptions as PjrtCompilationOptions;
-use ryft_pjrt::{BufferType, LoadOptions};
+use ryft_pjrt::{BufferType, DeviceAssignment, LoadOptions};
 
 use crate::compilation::keys::COMPILER_IDENTITY;
 use crate::compilation::options::PjrtCompilationOptionsExtension;
@@ -17,7 +17,6 @@ use crate::compilation::programs::{
     CompiledProgram, LoweredProgram, OutputDeviceAssignment, ProgramInvocationMetadata,
 };
 use crate::compilation::{CompilationError, ProgramBoundarySide};
-use crate::execution::flatten_device_assignment;
 use crate::lowering::programs::MlirProgramBoundaryMapping;
 use crate::sessions::targets::TargetIdentity;
 use crate::{
@@ -803,7 +802,7 @@ impl Session {
 
         // Register before deserialization because loading an executable may resolve its custom-call target. The
         // persisted requirements are authoritative on cache hits, where the source program is no longer available.
-        self.ensure_runtime_requirements(invocation.runtime_requirements())?;
+        self.runtimes().ensure(invocation.runtime_requirements())?;
         let executable = self.client().deserialize_and_load_executable(
             executable_bytes,
             Some(invocation.pjrt_compilation_options()),
@@ -1092,6 +1091,17 @@ pub(crate) fn decode_automatic_layouts(
     }
 
     Ok(if flags.contains(&true) { flags } else { Vec::new() })
+}
+
+/// Returns the device IDs of `assignment` ordered by replica first and by computation partition second.
+fn flatten_device_assignment(assignment: &DeviceAssignment) -> Result<Vec<u64>, Error> {
+    let mut devices = Vec::with_capacity(assignment.replica_count() * assignment.computation_count());
+    for replica in 0..assignment.replica_count() {
+        for partition in 0..assignment.computation_count() {
+            devices.push(assignment.device_id(replica, partition)? as u64);
+        }
+    }
+    Ok(devices)
 }
 
 #[cfg(test)]

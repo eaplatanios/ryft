@@ -317,11 +317,11 @@ mod tests {
 
         // Errors with value equality compare and hash by value.
         let array = Error::from(ArrayError::MissingDefaultDevice);
-        let execution = Error::from(ExecutionError::ClientMismatch);
+        let execution = Error::from(ExecutionError::ExecutableClientMismatch);
         assert_eq!(array, Error::from(ArrayError::MissingDefaultDevice));
         assert_eq!(hash(&array), hash(&Error::from(ArrayError::MissingDefaultDevice)));
-        assert_eq!(execution, Error::from(ExecutionError::ClientMismatch));
-        assert_eq!(hash(&execution), hash(&Error::from(ExecutionError::ClientMismatch)));
+        assert_eq!(execution, Error::from(ExecutionError::ExecutableClientMismatch));
+        assert_eq!(hash(&execution), hash(&Error::from(ExecutionError::ExecutableClientMismatch)));
         assert_ne!(array, execution);
         assert_ne!(
             Error::from(ExecutionError::DonationFlagCountMismatch { expected_count: 1, actual_count: 2 }),

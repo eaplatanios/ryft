@@ -75,9 +75,10 @@
 //!     callers keep executing without waiting, compilation runs without holding the lifecycle lock, a compatible
 //!     optimized executable is installed only after compilation succeeds, and failure paths are bounded and observable
 //!     through [`ProfileGuidedOptimizationStatistics`]. When the mesh of a program includes devices of several
-//!     processes, every one of them profiles, and they agree through the artifact exchange of the compilation cache
-//!     on the merge of their profiles and on one call at which all of them switch to the optimized executable, or all
-//!     keep the baseline, because processes that executed different executables for one call could hang.
+//!     processes, every one of them profiles, and they agree through an artifact exchange (i.e., that of the
+//!     compilation cache or that of the distributed runtime of the session) on the merge of their profiles and on one
+//!     call at which all of them switch to the optimized executable, or all keep the baseline, because processes that
+//!     executed different executables for one call could hang.
 //!
 //! # Where Compiled Functions Run
 //!

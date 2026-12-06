@@ -2876,7 +2876,10 @@ impl SessionBuilder {
     /// With [`Self::client`], the session uses the client of the caller, which must have been created through
     /// `runtime` for its process, and only the devices are taken from `runtime`. Sharing compiled programs between the
     /// processes remains a choice of [`Self::compilation_cache`], which takes the exchange of `runtime` (refer to
-    /// [`DistributedRuntime::new_compilation_artifact_exchange`]).
+    /// [`DistributedRuntime::new_compilation_artifact_exchange`]). Without it, every process compiles every program
+    /// itself. On CUDA and ROCm, a cache that shares compiled programs also turns the sharded autotuning of XLA off
+    /// (i.e., the option `xla_gpu_shard_autotuning`, unless the compilation options set it), because with it the
+    /// compiling process would wait for the autotuning results of processes that wait for its program instead.
     ///
     /// # Errors
     ///

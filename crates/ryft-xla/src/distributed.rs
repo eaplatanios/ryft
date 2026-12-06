@@ -273,6 +273,11 @@ impl DistributedRuntime {
     /// and logical topology, so a follower whose compatibility properties differ from those of its leader never
     /// observes an announcement for its key. Its compatibility validation then times out, and the configured
     /// exchange policy decides whether it compiles locally.
+    ///
+    /// The sharded auto-tuning of XLA on CUDA and ROCm makes every process that compiles a program wait for
+    /// the auto-tuning results of the other processes, which they only produce when they compile it too. A
+    /// [`Session`](crate::Session) whose compilation cache shares compiled artifacts therefore turns sharded
+    /// auto-tuning off, unless its compilation options set the option `xla_gpu_shard_autotuning`.
     #[inline]
     pub fn new_compilation_artifact_exchange(&self) -> Arc<dyn CompilationArtifactExchange> {
         Arc::new(DistributedCompilationArtifactExchange {
