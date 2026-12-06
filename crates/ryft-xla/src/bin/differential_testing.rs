@@ -25,7 +25,10 @@ use ryft_core::{
 };
 use ryft_pjrt::protos::{CompilationOptions as PjrtCompilationOptions, ExecutableCompilationOptions, Precision};
 use ryft_pjrt::{BufferType, Client, ClientOptions, CpuClientOptions, Program, load_cpu_plugin};
-use ryft_xla::{Array, ArrayTracer, ExecutionArguments, FromPjrt, LoweringError, Session, TracedProgram, Type, trace};
+use ryft_xla::{
+    Array, ArrayTracer, ExecutionArguments, FromPjrt, LoweringError, ProgramLoweringExtension, ProgramLoweringOptions,
+    Session, TracedProgram, Type, trace,
+};
 
 // TODO(eaplatanios): Review this module.
 

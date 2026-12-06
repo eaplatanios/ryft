@@ -22,7 +22,7 @@ use ryft_core::{
     TracingContext, Typed, ValueProjection, ZeroLike, composite, differentiate_at, rematerialize, saved_residuals,
     scan,
 };
-use ryft_xla::{ArrayTracer, Session, TracedProgram, trace};
+use ryft_xla::{ArrayTracer, ProgramLoweringExtension, ProgramLoweringOptions, Session, TracedProgram, trace};
 
 use super::{DifferentialObservation, SCHEMA};
 
@@ -263,7 +263,7 @@ macro_rules! observe {
 macro_rules! stablehlo {
     // Traces the output and gradients over the input types and returns them as one flat list of arrays.
     ($function:ident, ($($input:ident),+), $seed:ident $(,)?) => {{
-        let traced: TracedProgram<_, Vec<ArrayType>> = trace(
+        let traced: TracedProgram<($(stablehlo!(@type $input)),+, ArrayType), Vec<ArrayType>> = trace(
             move |($($input),+, $seed)| {
                 // The closure inputs are inferred from the input types, so their projection is named explicitly.
                 $(let $input = ArrayTracer::into_value($input);)+
@@ -276,6 +276,11 @@ macro_rules! stablehlo {
         )?;
         traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?
     }};
+
+    // Names the type of the input `$input`, so that the input structure of the traced program can be spelled out.
+    (@type $input:ident) => {
+        ArrayType
+    };
 }
 
 /// Emits the observations and StableHLO module of the rematerialized functions `$core` and `$staged` of `(x, w)`,

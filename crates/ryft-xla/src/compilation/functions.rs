@@ -4,15 +4,15 @@ use std::hash::Hash;
 use std::sync::Arc;
 
 use ryft_core::{
-    ArrayIrBatchingPolicy, ArrayType, Batch, BatchAxis, BatchAxisSpecification, BatchingError, BatchingTracer,
-    CallOperation, CapturePlacementContext, ClosedProgram, CompilationTracer, Compile,
-    CompiledFunction as CoreCompiledFunction, CompiledFunctionDispatcher as CoreCompiledFunctionDispatcher,
-    ConstrainSharding, Context, ContextProjection, DeviceMesh, DifferentiableType, Dimension, DimensionValue,
-    DispatchMissExplanation, DispatcherStatistics, DomainTracingContext, ExecutableFunction as CoreExecutableFunction,
-    ForwardModeDifferentiate, ImportingContext, MeshAxisType, MeshContext, NamedAxes, Parameter, Parameterized,
-    ParameterizedFamily, ProgramError, ProjectedContext, ProjectedValue, Reshard, ReverseModeDifferentiate, Sharding,
-    ShardingDimension, StagedFunction as CoreStagedFunction, StagedProgram, StatefulExecution, TypeError, Typed,
-    Value as CoreValue, ValueProjection,
+    ArrayIrBatchingPolicy, ArrayType, BatchAxis, BatchAxisSpecification, BatchingError, BatchingTracer, CallOperation,
+    CapturePlacementContext, ClosedProgram, CompilationTracer, Compile, CompiledFunction as CoreCompiledFunction,
+    CompiledFunctionDispatcher as CoreCompiledFunctionDispatcher, ConstrainSharding, Context, ContextProjection,
+    DeviceMesh, DifferentiableType, DifferentiationTracer, Dimension, DimensionValue, DispatchMissExplanation,
+    DispatcherStatistics, DomainTracingContext, ExecutableFunction as CoreExecutableFunction, ImportingContext,
+    LinearizationTracer, MeshAxisType, MeshContext, NamedAxes, Parameter, Parameterized, ParameterizedFamily,
+    ProgramError, ProjectedContext, ProjectedValue, Reshard, Sharding, ShardingDimension,
+    StagedFunction as CoreStagedFunction, StagedProgram, StatefulExecution, TypeError, Typed, Value as CoreValue,
+    ValueProjection, batch_in_parent, differentiate_in_parent_at,
 };
 use ryft_pjrt::Execution;
 
@@ -480,7 +480,6 @@ where
     ///   - `input_types`: Structured abstract input signature, to which the input sharding overrides
     ///     of `options` apply.
     ///   - `options`: Options retained for lowering and compilation.
-    #[track_caller]
     pub fn stage<F>(
         function: F,
         captures: Vec<Array>,
@@ -925,7 +924,6 @@ where
     ///     of `options` apply.
     ///   - `session`: Session that lowers and compiles the staged program.
     ///   - `options`: Options retained for lowering and compilation.
-    #[track_caller]
     #[inline]
     pub fn compile<F>(
         function: F,
@@ -1143,10 +1141,13 @@ where
         (options.input_shardings().map(repeated), options.output_shardings().map(repeated))
     }
 
-    /// Returns the input types of this function in its input structure, from which functions derived from this one
-    /// (e.g., its gradient) are traced.
+    /// Returns the input signature used to trace a derived function. At least one array leaf is required to select
+    /// the parent transform context.
     fn input_signature(&self) -> Result<Input, Error> {
         let staged = self.function.staged();
+        if staged.input_types().is_empty() {
+            return Err(ProgramError::InvalidInputCount { expected: 1, actual: 0 }.into());
+        }
         let input_types = staged
             .input_types()
             .iter()
@@ -1163,101 +1164,61 @@ where
         + ParameterizedFamily<Type>
         + ParameterizedFamily<Constant>
         + ParameterizedFamily<CompilationTracer<Session>>,
-    Input::ParameterStructure: Debug + Hash + PartialEq,
+    Input::ParameterStructure: Hash,
     Output::Family: ParameterizedFamily<ArrayType>
         + ParameterizedFamily<Type>
         + ParameterizedFamily<Constant>
         + ParameterizedFamily<CompilationTracer<Session>>,
 {
-    /// Returns a new compiled function that computes the forward mode Jacobian-Vector Product (JVP) of `self`. This
-    /// function mirrors JAX's `jax.jvp(f, primals, tangents)` packaged into one compiled function. The returned
-    /// function takes `(primals, tangents)` and returns `(primal_outputs, tangent_outputs)`.
+    /// Compiles the forward mode Jacobian-Vector Product (JVP) of this function. It takes `(primals, tangents)` and
+    /// returns `(primal_outputs, tangent_outputs)`, as in JAX's `jax.jvp`. Each tangent leaf has the tangent type of
+    /// the corresponding primal.
     ///
-    /// This function is a thin adapter over the [`ryft_core`] differentiation builder. It stages a compilation that
-    /// applies [`jvp`](ForwardModeDifferentiate::jvp) to a call of this function and compiles the result through the
-    /// ordinary lifecycle. The ordinary JVP rule of the `call` operation therefore builds the tangent call boundary
-    /// over the array IR program, and array tracers are projected only at the boundary of the returned function. The
-    /// captures of `self` enter the new trace through [`ImportingContext`] and become captures of the derived function.
+    /// The derived function applies [`differentiate_in_parent_at`] to [`Self::call`]. The call retains the staged
+    /// program and imports its captures into the new trace. Both the primal and tangent boundaries inherit the
+    /// corresponding sharding overrides of this function.
     ///
-    /// Every call derives, stages, and lowers the JVP again, so keep the returned function to reuse it. Repeated calls
-    /// share the transformed programs that the source program caches and the backend compilation that the shared
-    /// [`CompilationCache`](ryft_core::CompilationCache) deduplicates.
-    #[track_caller]
+    /// Each invocation stages and lowers a JVP. Keep the returned function to execute it on new values. Repeated
+    /// invocations share the source program's transform cache and the session's compilation cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if there are no input leaves or if deriving or compiling the JVP fails.
     pub fn jvp(&self, session: &Session) -> Result<CompiledFunction<(Input, Input), (Output, Output)>, Error>
     where
-        Input::Family: ParameterizedFamily<ArrayCompilationTracer, To = Input::To<ArrayCompilationTracer>>,
+        Input::Family: ParameterizedFamily<ArrayCompilationTracer, To = Input::To<ArrayCompilationTracer>>
+            + ParameterizedFamily<CompilationDifferentiationTracer>
+            + ParameterizedFamily<ArrayCompilationDifferentiationTracer>,
         Input::To<ArrayCompilationTracer>: Parameterized<
                 ArrayCompilationTracer,
-                Family = Input::Family,
-                ParameterStructure = Input::ParameterStructure,
+                To<ArrayCompilationDifferentiationTracer> = Input::To<ArrayCompilationDifferentiationTracer>,
             >,
-        Output::Family: ParameterizedFamily<ArrayCompilationTracer, To = Output::To<ArrayCompilationTracer>>,
-        Output::To<ArrayCompilationTracer>: Parameterized<
-                ArrayCompilationTracer,
-                Family = Output::Family,
-                ParameterStructure = Output::ParameterStructure,
-                To<ArrayType> = Output,
-                To<Constant> = Output::To<Constant>,
+        Output::Family: ParameterizedFamily<ArrayCompilationTracer, To = Output::To<ArrayCompilationTracer>>
+            + ParameterizedFamily<CompilationDifferentiationTracer>
+            + ParameterizedFamily<ArrayCompilationDifferentiationTracer>,
+        Output::To<ArrayCompilationDifferentiationTracer>: Parameterized<
+                ArrayCompilationDifferentiationTracer,
+                To<ArrayCompilationTracer> = Output::To<ArrayCompilationTracer>,
             >,
+        Output::To<ArrayCompilationTracer>:
+            Parameterized<ArrayCompilationTracer, To<ArrayType> = Output, To<Constant> = Output::To<Constant>>,
         ProgramParameterValues<Output, CompilationTracer<Session>>: Parameterized<
                 CompilationTracer<Session>,
                 To<Type> = ProgramParameters<Output>,
                 To<Constant> = ProgramConstants<Output>,
             >,
     {
-        // Forward mode differentiation packaged as a function. This function mirrors JAX's  `jax.jvp(jax.jit(f))`. The
-        // derived trace calls the retained staged program, which binds a `call` boundary that carries the sharding
-        // overrides of the function. Forward mode differentiation rewrites the boundary through the ordinary JVP rule
-        // for `call`.
-        let staged = self.function.staged();
         let input_signature = self.input_signature()?;
         let tangent_signature = input_signature.clone().try_map_parameters(|r#type| r#type.tangent())?;
-        CompiledFunction::compile(
-            move |_, _, (primals, tangents)| {
-                let output_structure = staged.output_structure().clone();
-                let primals = primals.into_parameters().map(ProjectedValue::into_value).collect::<Vec<_>>();
-                let tangents = tangents.into_parameters().map(ProjectedValue::into_value).collect::<Vec<_>>();
-                let context = primals
-                    .first()
-                    .ok_or(ProgramError::InvalidInputCount { expected: 1, actual: 0 })?
-                    .context()
-                    .clone();
-                let (primal_outputs, tangent_outputs) = context.jvp(
-                    move |inputs, ()| {
-                        // The call imports the captures of this function into the trace, where they become captures of
-                        // the derived function.
-                        let context = inputs
-                            .first()
-                            .ok_or(ProgramError::InvalidInputCount { expected: 1, actual: 0 })?
-                            .context()
-                            .clone();
-                        staged.staged_program().call_in_context(&context, inputs)
-                    },
-                    primals,
-                    tangents,
-                    (),
-                )?;
-                let primal_outputs = primal_outputs
-                    .into_iter()
-                    .map(|value| ValueProjection::<ArrayType>::into_projected(value).map_err(ProgramError::from))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let tangent_outputs = tangent_outputs
-                    .into_iter()
-                    .map(|value| ValueProjection::<ArrayType>::into_projected(value).map_err(ProgramError::from))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let primal_tree = Output::To::<_>::from_parameters(output_structure.clone(), primal_outputs)
-                    .map_err(ProgramError::from)?;
-                let tangent_tree =
-                    Output::To::<_>::from_parameters(output_structure, tangent_outputs).map_err(ProgramError::from)?;
-                Ok((primal_tree, tangent_tree))
+        let (input_shardings, output_shardings) = self.repeated_boundary_shardings(2);
+        CompiledFunction::<(Input, Input), (Output, Output)>::compile(
+            |_, _, (primals, tangents)| {
+                Ok(differentiate_in_parent_at(primals).jvp(tangents, |inputs| self.call(inputs))?)
             },
             Vec::new(),
             (input_signature, tangent_signature),
             session,
-            {
-                let (input_shardings, output_shardings) = self.repeated_boundary_shardings(2);
-                self.derived_options(input_shardings, output_shardings)
-            },
+            self.derived_options(input_shardings, output_shardings),
         )
     }
 }
@@ -1268,34 +1229,32 @@ where
         + ParameterizedFamily<Type>
         + ParameterizedFamily<Constant>
         + ParameterizedFamily<CompilationTracer<Session>>,
-    Input::ParameterStructure: Debug + Hash + PartialEq,
+    Input::ParameterStructure: Hash,
 {
-    /// Returns a new compiled function that computes the reverse mode gradient of `self` with respect to its inputs.
-    /// This function mirrors JAX's `jax.grad(jax.jit(f))`.
+    /// Compiles the reverse mode gradient of this function with respect to all its input leaves. The function must
+    /// return one real, differentiable rank-0 array. The gradient has the same tree structure as the inputs.
     ///
-    /// `self` must produce a single rank-0 output. The `Output = ArrayType` bound of this function requires a single
-    /// output, and seeding the pullback rejects outputs of any other rank. The returned compiled function has the input
-    /// structure of `self`, and each of its output leaves holds the partial derivative with respect to the
-    /// corresponding input leaf.
+    /// The derived function applies [`differentiate_in_parent_at`] to [`Self::call`], so differentiation uses the
+    /// retained staged program and imports its captures into the new trace. Its inputs retain this function's input
+    /// sharding overrides. The scalar output's sharding override applies to the original call inside the gradient.
     ///
-    /// This function is a thin adapter over the [`ryft_core`] differentiation builder. It stages a compilation that
-    /// applies [`vjp`](ReverseModeDifferentiate::vjp) to a call of this function, seeds and applies the resulting
-    /// pullback, and compiles the result through the ordinary lifecycle. The original closure is therefore never traced
-    /// again, the `call` boundary is differentiated by its ordinary rules, and the captures of `self` enter the new
-    /// trace through [`ImportingContext`] and become captures of the derived function.
+    /// Each invocation stages and lowers a gradient. Keep the returned function to execute it on new inputs, with
+    /// residuals computed at execution time. Repeated invocations share the source program's transform cache and the
+    /// session's compilation cache.
     ///
-    /// Every call derives, stages, and lowers the gradient again, so keep the returned function to reuse it. Its
-    /// residuals are runtime values, so one returned function serves calls with different inputs. Repeated calls share
-    /// the transformed programs that the source program caches and the backend compilation that the shared
-    /// [`CompilationCache`](ryft_core::CompilationCache) deduplicates.
-    #[track_caller]
+    /// # Errors
+    ///
+    /// Returns an error if there are no input leaves, the output cannot seed a real scalar gradient, or deriving or
+    /// compiling the gradient fails.
     pub fn gradient(&self, session: &Session) -> Result<CompiledFunction<Input, Input>, Error>
     where
-        Input::Family: ParameterizedFamily<ArrayCompilationTracer, To = Input::To<ArrayCompilationTracer>>,
+        Input::Family: ParameterizedFamily<ArrayCompilationTracer>
+            + ParameterizedFamily<CompilationLinearizationTracer>
+            + ParameterizedFamily<ArrayCompilationLinearizationTracer>,
         Input::To<ArrayCompilationTracer>: Parameterized<
                 ArrayCompilationTracer,
-                Family = Input::Family,
-                ParameterStructure = Input::ParameterStructure,
+                To<ArrayCompilationTracer> = Input::To<ArrayCompilationTracer>,
+                To<ArrayCompilationLinearizationTracer> = Input::To<ArrayCompilationLinearizationTracer>,
                 To<ArrayType> = Input,
                 To<Constant> = Input::To<Constant>,
             >,
@@ -1305,64 +1264,16 @@ where
                 To<Constant> = ProgramConstants<Input>,
             >,
     {
-        // Reverse mode differentiation packaged as a function. This mirrors JAX's `jax.grad(jax.jit(f))`. The original
-        // closure is never traced again. The derived trace calls the retained staged program, which binds a `call`
-        // boundary that carries the sharding overrides of the function. Reverse mode differentiation rewrites the
-        // boundary through the ordinary JVP and transpose rules for `call`.
-        let staged = self.function.staged();
-        let input_structure = staged.input_structure().clone();
-        let input_signature = self.input_signature()?;
-        CompiledFunction::compile(
-            move |_, _, primals| {
-                let primals = primals.into_parameters().map(ProjectedValue::into_value).collect::<Vec<_>>();
-                let context = primals
-                    .first()
-                    .ok_or(ProgramError::InvalidInputCount { expected: 1, actual: 0 })?
-                    .context()
-                    .clone();
-                let (output, pullback) = context.vjp(
-                    move |inputs, ()| {
-                        // The call imports the captures of this function into the trace, where they become captures of
-                        // the derived function.
-                        let context = inputs
-                            .first()
-                            .ok_or(ProgramError::InvalidInputCount { expected: 1, actual: 0 })?
-                            .context()
-                            .clone();
-                        let mut outputs = staged.staged_program().call_in_context(&context, inputs)?;
-                        if outputs.len() != 1 {
-                            return Err(ProgramError::InvalidOutputCount { expected: 1, actual: outputs.len() });
-                        }
-                        Ok(outputs.remove(0))
-                    },
-                    primals,
-                    (),
-                )?;
-                let output = ValueProjection::<ArrayType>::into_projected(output).map_err(ProgramError::from)?;
-                let seed = ProjectedContext::<_, ArrayType>::new(context).gradient_seed(&output, false)?.into_value();
-                let gradients = pullback.apply_materialized(seed)?;
-                let gradients = gradients
-                    .into_iter()
-                    .map(|value| ValueProjection::<ArrayType>::into_projected(value).map_err(ProgramError::from))
-                    .collect::<Result<Vec<_>, _>>()?;
-                Input::To::<ArrayCompilationTracer>::from_parameters(input_structure, gradients)
-                    .map_err(ProgramError::from)
-                    .map_err(Into::into)
-            },
+        CompiledFunction::<Input, Input>::compile(
+            |_, _, primals| Ok(differentiate_in_parent_at(primals).gradient(|inputs| self.call(inputs))?),
             Vec::new(),
-            input_signature,
+            self.input_signature()?,
             session,
             self.derived_options(self.repeated_boundary_shardings(1).0, None),
         )
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
-// Batching packaged as a function. Mirrors `jax.jit(jax.vmap(f))` for a static batch extent. The derived trace calls
-// the retained staged function through `call_in_context` under `batch`, which rewrites the resulting `call`
-// boundary, which carries the sharding overrides of the function (refer to `Session::call_operation`), through its
-// ordinary batching rule.
 impl<Input: Parameterized<ArrayType, To<ArrayType> = Input>, Output: Parameterized<ArrayType>>
     CompiledFunction<Input, Output>
 where
@@ -1372,7 +1283,12 @@ where
         + ParameterizedFamily<BatchAxis>
         + ParameterizedFamily<ArrayCompilationTracer>
         + ParameterizedFamily<CompilationTracer<Session>>
-        + ParameterizedFamily<CompilationBatchingTracer>,
+        + ParameterizedFamily<CompilationBatchingTracer>
+        + ParameterizedFamily<ArrayCompilationBatchingTracer>,
+    Input::To<ArrayCompilationTracer>: Parameterized<
+            ArrayCompilationTracer,
+            To<ArrayCompilationBatchingTracer> = Input::To<ArrayCompilationBatchingTracer>,
+        >,
     Input::ParameterStructure: Hash,
     Output::Family: ParameterizedFamily<ArrayType>
         + ParameterizedFamily<Type>
@@ -1380,39 +1296,37 @@ where
         + ParameterizedFamily<BatchAxis>
         + ParameterizedFamily<ArrayCompilationTracer>
         + ParameterizedFamily<CompilationTracer<Session>>
-        + ParameterizedFamily<CompilationBatchingTracer>,
+        + ParameterizedFamily<CompilationBatchingTracer>
+        + ParameterizedFamily<ArrayCompilationBatchingTracer>,
     Output::To<ArrayCompilationTracer>:
         Parameterized<ArrayCompilationTracer, To<ArrayType> = Output, To<Constant> = Output::To<Constant>>,
+    Output::To<ArrayCompilationBatchingTracer>:
+        Parameterized<ArrayCompilationBatchingTracer, To<ArrayCompilationTracer> = Output::To<ArrayCompilationTracer>>,
     ProgramParameterValues<Output, CompilationTracer<Session>>: Parameterized<
             CompilationTracer<Session>,
             To<Type> = ProgramParameters<Output>,
             To<Constant> = ProgramConstants<Output>,
         >,
 {
-    /// Returns a new compiled function that runs `self` once over a whole batch of `batch_axis.extent()` items instead
-    /// of once per item. Mirrors `jax.jit(jax.vmap(f))`. The returned function stages [`batch`](ryft_core::batch)
-    /// around a call of this function and compiles the result, so the batched function is ordinary staged source that
-    /// composes with further transforms and compilations, and this function's captures become its captures, which
-    /// do not vary across the batch.
+    /// Compiles a function that applies `self` over a batch with the static extent of `batch_axis`. The derived
+    /// function uses [`batch_in_parent`] to batch [`Self::call`] in the enclosing array IR trace. Its captures are
+    /// shared across batch items, and the compiled result composes with further transforms.
     ///
-    /// The arguments follow [`batch`](ryft_core::batch). `input_batch_axes` and `output_batch_axes` are broadcast into
-    /// the input and output structures of this function. A mapped input leaf gains a batch axis of the requested extent
-    /// at its position, while a replicated input leaf keeps its type. `batch_axis` must carry an explicit static
-    /// extent, which also drives batches whose inputs are all replicated. Its placement specifies how to shard the
-    /// new axis of mapped input and output leaves. For example, `ShardingDimension::sharded(["data"])` splits the
-    /// batch items across an explicit `data` mesh axis. Array types cannot record splits along automatic mesh axes,
-    /// so such a request can leave the batch dimension replicated or fail when batching a per-item sharding override.
-    /// The new axis is replicated across the mesh when no placement is specified. Its axis name, if any, is
-    /// visible to the function, so that collectives and [`AxisIndex`](ryft_core::AxisIndex) reads inside it can
-    /// address the batch. Runtime batch extents are available by calling [`batch`](ryft_core::batch) directly inside a
-    /// function that is staged with an explicit extent input, and [`batch_in_parent`](ryft_core::batch_in_parent)
-    /// batches calls of this function over [`Array`] leaves without compiling a batched function.
+    /// The input and output axis specifications broadcast over their respective parameter structures. Each mapped
+    /// input gains a batch axis at its specified position. A replicated input keeps its type, and the explicit extent
+    /// also drives batches whose inputs are all replicated. The batch axis name is visible to collectives and
+    /// [`AxisIndex`](ryft_core::AxisIndex) inside the call.
+    ///
+    /// Input and output sharding overrides apply per item. The new axis of a mapped leaf uses the placement in
+    /// `batch_axis`, which defaults to replication. For example, `ShardingDimension::sharded(["data"])` splits the
+    /// batch across an explicit `data` mesh axis. Array types cannot record splits along automatic mesh axes, so such
+    /// a request can leave the batch axis replicated or fail when batching a per-item sharding override. To supply a
+    /// runtime extent, call [`batch_in_parent`] directly inside a function staged with an explicit extent input.
     ///
     /// # Errors
     ///
     /// Returns an error when `batch_axis` has no extent, when this function has no inputs, when the batch axes do not
     /// fit the input or output structures, or when batching or compiling the function fails.
-    #[track_caller]
     pub fn batch<InputBatchAxes: Parameterized<BatchAxis>, OutputBatchAxes: Parameterized<BatchAxis>>(
         &self,
         session: &Session,
@@ -1423,45 +1337,42 @@ where
         let extent = *batch_axis.extent().ok_or_else(|| ProgramError::InvalidArgument {
             message: "compiled function batching requires an explicit static batch extent".to_string(),
         })?;
-        let axis_name = batch_axis.name().map(str::to_string);
-        let sharding = batch_axis.sharding().cloned();
-        let staged = self.function.staged().clone();
-        let input_structure = staged.input_structure().clone();
-        let output_structure = staged.output_structure().clone();
-        let input_types = self.input_signature()?;
-        let input_batch_axes = input_batch_axes
-            .broadcast_to_parameter_structure::<Input::To<BatchAxis>>(input_structure.clone())
+
+        let input_axes = input_batch_axes
+            .broadcast_to_parameter_structure::<Input::To<BatchAxis>>(self.input_structure().clone())
             .map_err(ProgramError::from)?
             .into_parameters()
             .collect::<Vec<_>>();
-        let output_batch_axes = output_batch_axes
-            .broadcast_to_parameter_structure::<Output::To<BatchAxis>>(output_structure.clone())
+        let output_axes = output_batch_axes
+            .broadcast_to_parameter_structure::<Output::To<BatchAxis>>(self.output_structure().clone())
             .map_err(ProgramError::from)?
             .into_parameters()
             .collect::<Vec<_>>();
 
         // Insert the batch axis into the type of every mapped input leaf with the requested placement, normalizing it
         // against the batched rank as `batch` does for its inputs. The requested placement is first validated against
-        // the placement with which this function receives the item (refer to `CallOperation::declared_input_sharding`),
-        // whatever the item type records, so that a request that no placement can satisfy (e.g., one that names a mesh
-        // axis that the mesh of this function lacks, or one that the placement of the item already uses) is rejected
-        // with the error of `Sharding::batched`, as it is for an item type that records a sharding. An item type that
-        // records no sharding is then refined by that placement (refer to `CallOperation::boundary_input_type`), as the
-        // batching rule of a call of this function refines it, so that the batch axis keeps its placement. A valid
-        // placement that no type can record (i.e., along an auto mesh axis) leaves the item type as it is.
-        let batch_sharding = sharding.clone().unwrap_or_else(ShardingDimension::replicated);
-        let mesh = staged.options().mesh().logical_mesh().clone();
-        let batched_input_types = input_types
+        // the placement with which this function receives the item, whatever the item type records, so that a request
+        // that no placement can satisfy (e.g., one that names a mesh axis that the mesh of this function lacks, or one
+        // that the placement of the item already uses) is rejected with the error of `Sharding::batched`, as it is for
+        // an item type that records a sharding. An item type that records no sharding is then refined by that
+        // placement, as the batching rule of a call of this function refines it, so that the batch axis keeps its
+        // placement. A valid placement that no type can record (i.e., along an auto mesh axis) leaves the item type
+        // as it is.
+        let options = self.function.staged().options();
+        let batch_sharding = batch_axis.sharding().cloned().unwrap_or_else(ShardingDimension::replicated);
+        let mesh = options.mesh().logical_mesh();
+        let batched_input_types = self
+            .input_signature()?
             .into_parameters()
-            .zip(&input_batch_axes)
-            .map(|(r#type, batch_axis)| match batch_axis.axis() {
+            .zip(&input_axes)
+            .map(|(r#type, input_axis)| match input_axis.axis() {
                 None => Ok(r#type),
                 Some(axis) => {
                     let position = axis.normalize(r#type.rank() + 1).map_err(ProgramError::from)?;
                     let dimension = Dimension::Static(extent);
-                    let refined = match &sharding {
+                    let refined = match batch_axis.sharding() {
                         Some(_) => {
-                            let boundary = CallOperation::declared_input_sharding(&r#type, &mesh);
+                            let boundary = CallOperation::declared_input_sharding(&r#type, mesh);
                             match boundary.batched(position, batch_sharding.clone())?.references_auto_axis() {
                                 true => None,
                                 false => CallOperation::boundary_input_type(&r#type, &boundary),
@@ -1475,11 +1386,10 @@ where
             .collect::<Result<Vec<_>, BatchingError>>()
             .map_err(ProgramError::from)?;
         let batched_input_types =
-            Input::from_parameters(input_structure.clone(), batched_input_types).map_err(ProgramError::from)?;
+            Input::from_parameters(self.input_structure().clone(), batched_input_types).map_err(ProgramError::from)?;
 
         // The sharding overrides of this function apply to each batch item, as an explicit placement does under
         // batching, and the batch dimension of a mapped input or output takes the placement of the batch axis.
-        let options = staged.options();
         let batched = |shardings: Option<&[Sharding]>, axes: &[BatchAxis]| {
             shardings
                 .map(|shardings| {
@@ -1500,53 +1410,29 @@ where
                 })
                 .transpose()
         };
-        let input_shardings = batched(options.input_shardings(), &input_batch_axes)?;
-        let output_shardings = batched(options.output_shardings(), &output_batch_axes)?;
+
+        let input_shardings = batched(options.input_shardings(), &input_axes)?;
+        let output_shardings = batched(options.output_shardings(), &output_axes)?;
 
         CompiledFunction::<Input, Output>::compile(
             move |_, _, inputs| {
-                let inputs = inputs.into_parameters().map(ProjectedValue::into_value).collect::<Vec<_>>();
-                let context =
-                    inputs.first().ok_or(ProgramError::InvalidInputCount { expected: 1, actual: 0 })?.context().clone();
-
-                // An explicit first-class extent also defines the batch when every input is replicated.
-                let extent = context.lift(Constant::Dimension(DimensionValue::constant(extent)?))?;
-                let batch_axis = match axis_name {
-                    Some(axis_name) => BatchAxisSpecification::named(axis_name).with_extent(extent),
-                    None => BatchAxisSpecification::default().with_extent(extent),
-                };
-                let batch_axis = match sharding {
-                    Some(sharding) => batch_axis.with_sharding(sharding),
-                    None => batch_axis,
-                };
-                let outputs = context
-                    .batch(
-                        |inputs: Vec<CompilationBatchingTracer>| {
-                            let context = inputs
-                                .first()
-                                .ok_or(ProgramError::InvalidInputCount { expected: 1, actual: 0 })?
-                                .context()
-                                .clone();
-                            let inputs = ProgramParameterValues::<Input, CompilationBatchingTracer>::from_parameters(
-                                input_structure,
-                                inputs,
-                            )?;
-                            let outputs =
-                                staged.call_in_context::<CompilationBatchingTracer, _, _>(&context, inputs)?;
-                            Ok(outputs.into_parameters().collect::<Vec<CompilationBatchingTracer>>())
-                        },
-                        inputs,
-                        input_batch_axes,
-                        output_batch_axes,
-                        batch_axis,
-                    )
-                    .map_err(ProgramError::from)?;
-                let outputs = outputs
-                    .into_iter()
-                    .map(|value| ValueProjection::<ArrayType>::into_projected(value).map_err(ProgramError::from))
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(Output::To::<ArrayCompilationTracer>::from_parameters(output_structure, outputs)
-                    .map_err(ProgramError::from)?)
+                let context = inputs
+                    .parameters()
+                    .next()
+                    .ok_or(ProgramError::InvalidInputCount { expected: 1, actual: 0 })?
+                    .domain();
+                let extent = context.parent().lift(Constant::Dimension(DimensionValue::constant(extent)?))?;
+                let mut specification = batch_axis.name().map(BatchAxisSpecification::named).unwrap_or_default();
+                if let Some(sharding) = batch_axis.sharding() {
+                    specification = specification.with_sharding(sharding.clone());
+                }
+                Ok(batch_in_parent(
+                    |inputs| self.call(inputs),
+                    inputs,
+                    input_batch_axes,
+                    output_batch_axes,
+                    specification.with_extent(extent),
+                )?)
             },
             Vec::new(),
             batched_input_types,
@@ -1561,14 +1447,13 @@ where
     Input::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
     Output::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
 {
+    #[inline]
     fn clone(&self) -> Self {
         Self { function: self.function.clone() }
     }
 }
 
 /// Traces `function` against `input_types` and returns the abstract output type tree, without lowering or compiling.
-/// Mirrors `jax.eval_shape`.
-#[track_caller]
 pub fn infer_output_types<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>, F>(
     function: F,
     input_types: Input,
@@ -1617,14 +1502,12 @@ where
 }
 
 /// Traces `function` into a staged program and returns a [`StagedFunction`] handle, without compiling a PJRT
-/// executable.
-///
-/// This is the counterpart of [`compile`] that only stages. Use it for functions that are composed into larger programs
-/// or transforms through [`StagedFunction::call`] rather than executed directly, so that no executable is built for
-/// them. Compile the staged handle later with [`Session::compile_staged_function`] when direct execution is needed.
-/// `options` are applied to the abstract input signature before tracing and retained for subsequent lowering and
-/// compilation. Use [`StagedFunction::stage`] when the function is fallible or has explicit captures.
-#[track_caller]
+/// executable. This is the counterpart of [`compile`] that only stages. Use it for functions that are composed into
+/// larger programs or transforms through [`StagedFunction::call`] rather than executed directly, so that no executable
+/// is built for them. Compile the staged handle later with [`Session::compile_staged_function`] when direct execution
+/// is needed. `options` are applied to the abstract input signature before tracing and retained for subsequent lowering
+/// and compilation. Use [`StagedFunction::stage`] when the function is fallible or has explicit captures.
+#[inline]
 pub fn stage<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>, F>(
     function: F,
     input_types: Input,
@@ -1655,8 +1538,7 @@ where
 }
 
 /// Compiles one explicit abstract signature of `function` and returns a [`CompiledFunction`] that executes that
-/// specialization on subsequent calls. Use [`jit`] when runtime calls should select and retain specializations in
-/// the style of `jax.jit`.
+/// specialization on subsequent calls. Use [`jit`] when runtime calls should select and retain specializations.
 ///
 /// Where each entry point of the result runs, and whether it commits its outputs, is stated in
 /// [Where Compiled Functions Run](self#where-compiled-functions-run). Use [`CompiledFunction::compile`] when the
@@ -1666,7 +1548,7 @@ where
 /// captures as captures of the new program (refer to [`StagedFunction::call`]). The resulting program is then
 /// compiled and executed against `session`. Its [`CompilationCache`](ryft_core::compilation::CompilationCache)
 /// structurally shares equivalent lowerings even when they originate at different Rust call sites.
-#[track_caller]
+#[inline]
 pub fn compile<Input: Parameterized<ArrayType>, Output: Parameterized<ArrayType>, F>(
     function: F,
     input_types: Input,
@@ -1699,6 +1581,7 @@ where
 
 /// Compiles one heterogeneous signature of `function` for stateful invocation. Use
 /// [`StatefulCompiledFunction::compile`] when the function has explicit captures.
+#[inline]
 pub fn compile_statefully<Input, Output, F>(
     function: F,
     input_types: Input,
@@ -1718,14 +1601,14 @@ where
     StatefulCompiledFunction::compile(move |_, _, inputs| function(inputs), Vec::new(), input_types, session, options)
 }
 
-/// Constructs a retained dispatcher for `function` with the provided `options`. Execute it on concrete arrays through
-/// [`CompiledFunctionDispatcher::execute`], and call it from traces and transforms through
-/// [`CompiledFunctionDispatcher::call`]. Every entry point of the dispatcher runs, and commits its outputs, as the same
-/// entry point of a function compiled for the mesh of `options` does (refer to
-/// [Where Compiled Functions Run](self#where-compiled-functions-run)).
+/// Constructs a retained dispatcher for `function` with the provided `options`. Execute it on concrete
+/// arrays through [`CompiledFunctionDispatcher::execute`], and call it from traces and transforms through
+/// [`CompiledFunctionDispatcher::call`]. Every entry point of the dispatcher runs, and commits its outputs,
+/// as the same entry point of a function compiled for the mesh of `options` does. Refer to
+/// [Where Compiled Functions Run](self#where-compiled-functions-run) for more information.
 ///
-/// `function` is fallible so that it can reject its inputs while it is traced, and an infallible function returns its
-/// outputs wrapped in [`Ok`].
+/// `function` is fallible so that it can reject its inputs while it is traced, and an infallible function
+/// returns its outputs wrapped in [`Ok`].
 pub fn jit<Static, Input, Output, F>(
     function: F,
     session: &Session,
@@ -1763,10 +1646,9 @@ where
     CompiledFunctionDispatcher { function: session.jit_with_options(function, options) }
 }
 
-/// Constructs a retained stateful dispatcher for a heterogeneous XLA `function` with the provided `options`.
-///
-/// `function` is fallible so that it can reject its inputs while it is traced, and an infallible function returns its
-/// outputs wrapped in [`Ok`].
+/// Constructs a retained stateful dispatcher for a heterogeneous XLA `function` with the provided `options`. `function`
+/// is fallible so that it can reject its inputs while it is traced, and an infallible function returns its outputs
+/// wrapped in [`Ok`].
 pub fn jit_statefully<Static, Input, Output, F>(
     function: F,
     session: &Session,
@@ -1800,8 +1682,23 @@ type ProgramParameterValues<P, V> = <ProgramParameters<P> as Parameterized<Type>
 /// Tree of captured constants corresponding to one public array parameter tree.
 type ProgramConstants<P> = ProgramParameterValues<P, Constant>;
 
+/// Tracer passed to a JVP inside the XLA compilation trace.
+type CompilationDifferentiationTracer = DifferentiationTracer<DomainTracingContext<Session, Value>>;
+
+/// Array projection of the differentiation tracer for a compiled function.
+type ArrayCompilationDifferentiationTracer = ProjectedValue<ArrayType, CompilationDifferentiationTracer>;
+
+/// Tracer passed to a reverse mode linearization inside the XLA compilation trace.
+type CompilationLinearizationTracer = LinearizationTracer<DomainTracingContext<Session, Value>>;
+
+/// Array projection of the linearization tracer for a compiled function.
+type ArrayCompilationLinearizationTracer = ProjectedValue<ArrayType, CompilationLinearizationTracer>;
+
 /// Batched tracer of one array IR batching level directly inside an XLA compilation trace.
 type CompilationBatchingTracer = BatchingTracer<DomainTracingContext<Session, Value>, ArrayIrBatchingPolicy>;
+
+/// Array projection of the batching tracer for a compiled function.
+type ArrayCompilationBatchingTracer = ProjectedValue<ArrayType, CompilationBatchingTracer>;
 
 /// Projects one tree of array IR values of any context (e.g., runtime [`Value`]s or [`CompilationTracer`]s) to the
 /// tree of their `ArrayType` projections.
@@ -1876,7 +1773,7 @@ where
                 }
 
                 // The constraint names only the auto mesh axes of `sharding`, because lowering merges it with the
-                // explicit placement that the type now tracks (refer to `ConstrainShardingOperation::lowered_sharding`).
+                // explicit placement that the type now tracks.
                 let is_auto = |axis: &&String| sharding.mesh().axis_type(axis) == Some(MeshAxisType::Auto);
                 let dimensions = sharding
                     .dimensions()
@@ -8767,6 +8664,38 @@ mod tests {
         assert_eq!(gradient.function.staged().options().ragged_dot_lowering_strategy(), Some(strategy));
         assert_eq!(jvp.function.staged().options().ragged_dot_lowering_strategy(), Some(strategy));
         assert_eq!(batched.function.staged().options().ragged_dot_lowering_strategy(), Some(strategy));
+    }
+
+    #[test]
+    fn test_compiled_function_derived_functions_require_an_input_leaf() -> Result<(), Error> {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build()?;
+        let capture = Array::from_host_buffer(
+            &session,
+            ArrayType::scalar(DataType::F32),
+            mesh.clone(),
+            None,
+            7f32.to_ne_bytes(),
+        )?;
+        let function = CompiledFunction::<(), ArrayType>::compile(
+            |_, mut captures, ()| Ok(captures.remove(0)),
+            vec![capture],
+            (),
+            &session,
+            CompilationOptions::new(mesh),
+        )?;
+
+        let expected = Err(Error::from(ProgramError::InvalidInputCount { expected: 1, actual: 0 }));
+        assert_eq!(function.jvp(&session).map(drop), expected);
+        assert_eq!(function.gradient(&session).map(drop), expected);
+        assert_eq!(
+            function
+                .batch(&session, (), BatchAxis::new(0), BatchAxisSpecification::default().with_extent(2))
+                .map(drop),
+            expected,
+        );
+        Ok(())
     }
 
     #[test]

@@ -1084,14 +1084,23 @@ mod tests {
     use std::collections::HashMap;
 
     use pretty_assertions::assert_eq;
+    #[cfg(feature = "cuda-13")]
+    use ryft_core::{
+        DataType, Device, DeviceMesh, Dot, DotDimensionNumbers, LogicalMesh, MeshAxis, MeshAxisType, ParallelReduce,
+        ReductionKind, ShardMapOptions, Sharding, ShardingDimension, shard_map,
+    };
     use ryft_core::{DiskCache, Sin};
     use ryft_pjrt::{KeyValueStore, load_cpu_plugin};
 
     use crate::DistributedRuntime;
+    #[cfg(feature = "cuda-13")]
+    use crate::FromPjrt;
     use crate::compilation::functions::stage;
     #[cfg(feature = "cuda-13")]
     use crate::compilation::functions::{CompiledFunction, compile};
     use crate::compilation::options::CompilationOptions;
+    #[cfg(feature = "cuda-13")]
+    use crate::distributed::tests::{run_as_cuda_rank, run_cuda_rank_pair};
     use crate::distributed::tests::{run_cpu_processes, test_process};
     #[cfg(feature = "cuda-13")]
     use crate::sessions::tests::read_first_shard;
@@ -1264,6 +1273,154 @@ mod tests {
         );
         assert_eq!(function.input_types(), compiled.executable().input_types());
         assert_eq!(function.output_types(), vec![input_type]);
+    }
+
+    // Worker of `test_profile_guided_function_execute_on_two_cuda_processes`, which returns immediately unless that
+    // test launched it as one of its two ranks. Each rank profiles and recompiles on its own, because the session has
+    // no artifact exchange, and rank 0 switches to its optimized executable after its first call while rank 1 switches
+    // after its third, so the second and third calls execute the optimized executable on rank 0 and the baseline on
+    // rank 1. The function performs three independent all-reduces along `x` with different sizes and reductions, one
+    // of which follows two matrix products, so the latency hiding scheduler is free to order them differently in the
+    // two executables. Ranks that issued the collectives in different orders would hang or exchange the wrong values.
+    #[cfg(feature = "cuda-13")]
+    #[test]
+    #[ignore = "entry point of a process of a multi-process test"]
+    fn test_profile_guided_function_execute_cuda_process_helper() {
+        run_as_cuda_rank(|client| {
+            let rank = client.process_index().unwrap();
+            let devices = client
+                .devices()
+                .unwrap()
+                .iter()
+                .map(|device| Device::from_pjrt(device).unwrap())
+                .collect::<Vec<_>>();
+            let session = Session::builder().client(client).build().unwrap();
+            let manual_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+            let mesh = DeviceMesh::new(manual_mesh.clone(), devices).unwrap();
+            let sharded = Sharding::new(manual_mesh.clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+            let sharded_rows = Sharding::new(
+                manual_mesh.clone(),
+                vec![ShardingDimension::sharded(["x"]), ShardingDimension::replicated()],
+            )
+            .unwrap();
+            let shardings = (sharded_rows.clone(), sharded.clone(), sharded.clone());
+            let (matrix_size, small_size, medium_size) = (384usize, 8usize, 65536usize);
+            let vector_type =
+                |size: usize| ArrayType::new_static(DataType::F32, [2 * size]).with_sharding(sharded.clone()).unwrap();
+            let input_types = (
+                ArrayType::new_static(DataType::F32, [2 * matrix_size, matrix_size])
+                    .with_sharding(sharded_rows)
+                    .unwrap(),
+                vector_type(small_size),
+                vector_type(medium_size),
+            );
+            let compiled: CompiledFunction<(ArrayType, ArrayType, ArrayType), (ArrayType, ArrayType, ArrayType)> =
+                compile(
+                    |inputs| {
+                        shard_map(
+                            |(matrix, small, medium)| {
+                                let product = matrix.dot(&matrix, &DotDimensionNumbers::matmul())?;
+                                let product = product.dot(&matrix, &DotDimensionNumbers::matmul())?;
+                                Ok((
+                                    product.parallel_reduce(ReductionKind::Sum, "x")?,
+                                    small.parallel_reduce(ReductionKind::Max, "x")?,
+                                    (medium.clone() + medium).parallel_reduce(ReductionKind::Min, "x")?,
+                                ))
+                            },
+                            inputs,
+                            manual_mesh.clone(),
+                            shardings.clone(),
+                            shardings.clone(),
+                            ShardMapOptions::new(),
+                        )
+                        .unwrap()
+                    },
+                    input_types.clone(),
+                    &session,
+                    CompilationOptions::new(mesh.clone()),
+                )
+                .unwrap();
+            let (profile_count, maximum_profile_attempts) = [(1, 2), (3, 6)][rank];
+            let options = ProfileGuidedOptimizationOptions::new(profile_count, maximum_profile_attempts).unwrap();
+            let function = compiled.profile_guided(&session, options).unwrap();
+
+            // Every element of the matrix block of rank `r` is `r + 1`, so the cube of each block has the elements
+            // `(r + 1)^3 * 384^2` and their sum is `9 * 384^2`. Element `i` of the small input is `7i % 11`, element
+            // `i` of the medium input is `13i % 17`, and rank `r` holds the elements `r * size + j` of each of them.
+            let matrix_values = (0..2 * matrix_size * matrix_size)
+                .map(|index| (index / (matrix_size * matrix_size) + 1) as f32)
+                .collect::<Vec<_>>();
+            let small_values = (0..2 * small_size).map(|index| (7 * index % 11) as f32).collect::<Vec<_>>();
+            let medium_values = (0..2 * medium_size).map(|index| (13 * index % 17) as f32).collect::<Vec<_>>();
+            let input = |r#type: ArrayType, values: &[f32]| {
+                Array::from_host_buffer(&session, r#type, mesh.clone(), None, values_to_bytes::<f32>(values)).unwrap()
+            };
+            let inputs = (
+                input(input_types.0.clone(), &matrix_values),
+                input(input_types.1.clone(), &small_values),
+                input(input_types.2.clone(), &medium_values),
+            );
+            let expected_product = vec![9.0 * (matrix_size * matrix_size) as f32; matrix_size * matrix_size];
+            let expected_small = (0..small_size)
+                .map(|index| small_values[index].max(small_values[small_size + index]))
+                .collect::<Vec<_>>();
+            let expected_medium = (0..medium_size)
+                .map(|index| 2.0 * medium_values[index].min(medium_values[medium_size + index]))
+                .collect::<Vec<_>>();
+
+            // Rank 0 recompiles during its first call and rank 1 during its third, and every call of either rank
+            // returns the same outputs, whichever executable each rank executes.
+            let profiling = |profiles| ProfileGuidedOptimizationPhase::Profiling {
+                profiles_collected: profiles,
+                profile_attempts: profiles,
+                profile_in_flight: false,
+                last_failure: None,
+            };
+            let optimized = |profiles| ProfileGuidedOptimizationPhase::Optimized {
+                profiles_collected: profiles,
+                profile_attempts: profiles,
+            };
+            let expected_phases = [
+                [optimized(1), optimized(1), optimized(1), optimized(1), optimized(1), optimized(1)],
+                [profiling(1), profiling(2), optimized(3), optimized(3), optimized(3), optimized(3)],
+            ];
+            for (call, expected_phase) in expected_phases[rank].iter().enumerate() {
+                let (product, small, medium) = function.execute(inputs.clone()).unwrap();
+                assert!(read_first_shard::<f32>(client, &product) == expected_product, "call {call}");
+                assert_eq!(read_first_shard::<f32>(client, &small), expected_small, "call {call}");
+                assert!(read_first_shard::<f32>(client, &medium) == expected_medium, "call {call}");
+                assert_eq!(&function.phase(), expected_phase, "call {call}");
+            }
+            let expected_statistics = [
+                ProfileGuidedOptimizationStatistics {
+                    executions: 6,
+                    baseline_executions: 1,
+                    profile_attempts: 1,
+                    optimized_executions: 5,
+                    recompilations: 1,
+                    executable_replacements: 1,
+                    ..ProfileGuidedOptimizationStatistics::default()
+                },
+                ProfileGuidedOptimizationStatistics {
+                    executions: 6,
+                    baseline_executions: 3,
+                    profile_attempts: 3,
+                    optimized_executions: 3,
+                    recompilations: 1,
+                    executable_replacements: 1,
+                    ..ProfileGuidedOptimizationStatistics::default()
+                },
+            ];
+            assert_eq!(function.statistics(), expected_statistics[rank]);
+        });
+    }
+
+    #[cfg(feature = "cuda-13")]
+    #[test]
+    #[ignore = "requires one CUDA GPU with NCCL multi-rank support and CUDA MPS"]
+    fn test_profile_guided_function_execute_on_two_cuda_processes() {
+        // The ranks execute different executables of one program for some calls, which communicate through NCCL.
+        run_cuda_rank_pair("compilation::profiling::tests::test_profile_guided_function_execute_cuda_process_helper");
     }
 
     #[test]

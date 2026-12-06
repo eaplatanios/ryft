@@ -12,7 +12,7 @@ use ryft_core::{
     ShardMapOptions, Sharding, ShardingDimension, TypeError, Typed, Value, ValueProjection, batch, shard_map,
 };
 use ryft_pjrt::{ClientOptions, CpuClientOptions, load_cpu_plugin};
-use ryft_xla::{ArrayTracer, FromPjrt, TracedProgram, trace};
+use ryft_xla::{ArrayTracer, FromPjrt, ProgramLoweringExtension, ProgramLoweringOptions, TracedProgram, trace};
 
 use super::{DifferentialObservation, SCHEMA, execute_collective_inputs};
 

@@ -378,7 +378,7 @@ fn jit_eager_gradient(
             Ok(input.domain().differentiate_at(input).gradient(|value| Mul::mul(&value, &value))?)
         },
         &session,
-        mesh.clone(),
+        CompilationOptions::new(mesh.clone()),
     );
     session.compilation_cache().clear_statistics();
     let input = |value: f32| Array::from_host_buffer(&session, r#type.clone(), mesh.clone(), None, value.to_ne_bytes());
@@ -446,7 +446,7 @@ fn shared_callee_transforms(
         },
         r#type.clone(),
         session,
-        mesh.clone(),
+        CompilationOptions::new(mesh.clone()),
     )?;
 
     let mut outers = Vec::with_capacity(CALLEE_OUTER_SPECIALIZATIONS);
@@ -462,7 +462,7 @@ fn shared_callee_transforms(
             },
             r#type.clone(),
             session,
-            mesh.clone(),
+            CompilationOptions::new(mesh.clone()),
         )?;
 
         // The callee must stay behind a `call` boundary for the measurement to be meaningful, so the outer program
@@ -528,14 +528,14 @@ fn transforms(arguments: &Arguments) -> Result<(), Box<dyn std::error::Error>> {
         |x| x.sin().unwrap().reduce(&[0, 1], ReductionKind::Sum).unwrap(),
         r#type.clone(),
         &session,
-        mesh.clone(),
+        CompilationOptions::new(mesh.clone()),
     )?;
     let gradient_construction = repeated_construction(&session, arguments.iterations, || compiled.gradient(&session))?;
 
     // Repeated forward mode construction of the JVP of `cos(sin(x))` over an `f32[4, 4]` input.
     let session = Session::builder().client(client).build()?;
     let compiled: CompiledFunction<ArrayType, ArrayType> =
-        compile(|x| x.sin().unwrap().cos().unwrap(), r#type, &session, mesh.clone())?;
+        compile(|x| x.sin().unwrap().cos().unwrap(), r#type, &session, CompilationOptions::new(mesh.clone()))?;
     let jvp_construction = repeated_construction(&session, arguments.iterations, || compiled.jvp(&session))?;
 
     // Transformations of a short and a long shared callee, whose difference isolates the frontend cost that grows with
@@ -756,7 +756,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dispatcher: CompiledFunctionDispatcher<(), ArrayType, ArrayType, _> = jit(
         |(), input: ArrayCompilationTracer| Ok((input.clone() * input.clone() + input).sin()?),
         &session,
-        mesh.clone(),
+        CompilationOptions::new(mesh.clone()),
     );
     dispatcher.execute((), input.clone())?.block_until_ready()?;
     let cold_dispatch_statistics = dispatcher.statistics();
