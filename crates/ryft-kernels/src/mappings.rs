@@ -457,8 +457,6 @@ impl BlockMapping {
         Ok(BlockWindow { starts, valid_transform: ArrayReferenceTransform::Slice { axes }, requires_mask })
     }
 
-    // TODO(eaplatanios): Review from here onwards.
-
     /// Binds trailing static dimension parameters to canonical constants, leaving earlier grid coordinates as inputs.
     /// Every bound value is checked against the bounds of its parameter, and parameters that share one identity must
     /// receive equal values. A bound parameter cannot share its identity with a remaining grid input, because that
@@ -499,6 +497,7 @@ impl BlockMapping {
         for (input, r#type) in self.program.input_ids().iter().zip(input_types).take(remaining) {
             atoms[input.index()] = Some(builder.add_input(r#type));
         }
+
         let mut bindings = DimensionRefinements::default();
         for (offset, (formal, value)) in self.program.input_types().iter().skip(remaining).zip(values).enumerate() {
             let ArrayIrType::Dimension(formal) = formal else { unreachable!() };
@@ -512,12 +511,15 @@ impl BlockMapping {
                     });
                 }
             }
+
             let value = DimensionValue::new(formal.clone(), value.extent())
                 .map_err(TypeError::from)
                 .map_err(ProgramError::from)?;
+
             if let Some(variable) = formal.variable() {
                 bindings.record_declared_extent(variable, value.extent()).map_err(ProgramError::from)?;
             }
+
             let input = self.program.input_ids()[position].index();
             constants[input] = Some(ArrayIrValue::Dimension(value));
         }
@@ -536,6 +538,7 @@ impl BlockMapping {
                 }
                 continue;
             }
+
             let input_types = instruction
                 .inputs()
                 .iter()
@@ -554,9 +557,11 @@ impl BlockMapping {
                     r#type
                 })
                 .collect::<Vec<_>>();
+
             let ArrayIrOperation::Dimension(operation) = instruction.operation() else {
                 unreachable!("validated mapping instructions are dimension operations");
             };
+
             // A constant has no inputs and so always folds above, and saturating subtraction is total and stores no
             // input metadata, so neither needs to be rebuilt.
             let operation = ArrayIrOperation::<Array>::Dimension(match operation {
@@ -586,9 +591,12 @@ impl BlockMapping {
                     DimensionPowOperation::new(&input_types[0], &input_types[1]).map_err(ProgramError::from)?.into()
                 }
             });
+
             let ir_input_types = input_types.into_iter().map(ArrayIrType::Dimension).collect::<Vec<_>>();
+
             operation.validate_region_interfaces(&[])?;
             let output_types = operation.infer_output_types(&ir_input_types, &[]).map_err(ProgramError::from)?;
+
             if let Some(replacements) = operation
                 .resolve_fold::<ArrayIrValue<Array>>(&ir_input_types, &[], &output_types)
                 .map_err(ProgramError::from)?
@@ -607,6 +615,7 @@ impl BlockMapping {
                 }
                 continue;
             }
+
             let inputs = instruction
                 .inputs()
                 .iter()
@@ -620,8 +629,10 @@ impl BlockMapping {
                     })
                 })
                 .collect::<Vec<_>>();
+
             let outputs =
                 builder.add_instruction_or_fold(operation, vec![], inputs, Some(instruction.provenance().clone()))?;
+
             for (output, atom) in instruction.outputs().iter().zip(outputs) {
                 atoms[output.index()] = Some(atom);
                 match &builder.atoms()[atom.index()] {
@@ -641,6 +652,7 @@ impl BlockMapping {
                 }
             }
         }
+
         let outputs = self
             .program
             .output_ids()
@@ -655,17 +667,19 @@ impl BlockMapping {
                 })
             })
             .collect();
+
         let program =
             builder.build(outputs, vec![Placeholder; remaining], vec![Placeholder; self.block_shape.len()])?;
+
         Self::new(program, self.block_shape.clone(), self.boundary_policy)
     }
 
     /// Returns whether the window checks of [`Self::evaluate`] pass for every coordinate admitted by both
-    /// `grid_extents` and the leading mapping input types, every binding admitted by any remaining mapping input types,
-    /// and every full array of shape `array_shape`.
+    /// `grid_extents` and the leading mapping input types, every binding admitted by any remaining mapping input
+    /// types, and every full array of shape `array_shape`.
     ///
-    /// [`KernelCallOperation::specialize_grid`](crate::calls::KernelCallOperation::specialize_grid) replaces dynamic
-    /// grid extents with static ones without rewriting the mapping programs, so [`Self::has_total_windows`] alone still
+    /// [`KernelCallOperation::specialize_grid`](crate::KernelCallOperation::specialize_grid) replaces dynamic grid
+    /// extents with static ones without rewriting the mapping programs, so [`Self::has_total_windows`] alone still
     /// observes the wider unspecialized input bounds. When that check does not suffice, this function tightens the
     /// leading `grid_extents.len()` inputs with the coordinate bounds implied by `grid_extents` and propagates
     /// inclusive extent ranges forward through total dimension instructions (i.e., instructions whose operations have
@@ -676,9 +690,11 @@ impl BlockMapping {
         if self.has_total_windows(array_shape) {
             return true;
         }
+
         if grid_extents.len() > self.program.input_ids().len() || array_shape.rank() != self.block_shape.len() {
             return false;
         }
+
         if array_shape.dimensions().iter().any(|extent| {
             let maximum = match extent {
                 Dimension::Static(extent) => Some(*extent),
@@ -688,15 +704,18 @@ impl BlockMapping {
         }) {
             return false;
         }
+
         let mut grid_maximums = Vec::with_capacity(grid_extents.len());
         for extent in grid_extents {
             let maximum_extent = match extent {
                 Dimension::Static(extent) => Some(*extent),
                 Dimension::Dynamic(variable) => variable.bounds().upper().and_then(|upper| upper.checked_sub(1)),
             };
+
             if maximum_extent == Some(0) {
                 return true;
             }
+
             grid_maximums.push(maximum_extent.map(|extent| (extent - 1).min(MAX_DIMENSION_EXTENT)));
         }
 
@@ -706,10 +725,12 @@ impl BlockMapping {
                 ranges[index] = Some((value.extent(), value.extent()));
             }
         }
+
         for (axis, &input) in self.program.input_ids().iter().enumerate() {
             let ArrayIrType::Dimension(input_type) = self.program.atoms()[input.index()].r#type().into_owned() else {
                 unreachable!("validated mapping inputs are dimensions");
             };
+
             let lower = input_type.bounds().lower();
             let maximum = match (input_type.maximum_extent(), grid_maximums.get(axis).copied().flatten()) {
                 (Some(declared), Some(grid)) => Some(declared.min(grid)),
@@ -717,6 +738,7 @@ impl BlockMapping {
                 (None, Some(grid)) => Some(grid),
                 (None, None) => None,
             };
+
             if let Some(maximum) = maximum
                 && lower <= maximum
             {
@@ -729,10 +751,12 @@ impl BlockMapping {
             if !effects.classes().is_empty() || effects.has_reference_effects() || instruction.outputs().len() != 1 {
                 continue;
             }
+
             let output = instruction.outputs()[0].index();
             let ArrayIrOperation::Dimension(operation) = instruction.operation() else {
                 unreachable!("validated mapping instructions are dimension operations");
             };
+
             let inferred = match operation {
                 DimensionOperation::Constant(constant) => {
                     let extent = constant.value().extent();
@@ -803,15 +827,18 @@ impl BlockMapping {
                     )
                 }
             };
+
             if let Some((lower, maximum)) = inferred {
                 let ArrayIrType::Dimension(output_type) = self.program.atoms()[output].r#type().into_owned() else {
                     unreachable!("validated mapping atoms are dimensions");
                 };
+
                 let lower = lower.max(output_type.bounds().lower());
                 let maximum = match output_type.maximum_extent() {
                     Some(declared) => maximum.min(declared),
                     None => maximum,
                 };
+
                 if lower <= maximum {
                     ranges[output] = Some((lower, maximum));
                 }
@@ -840,15 +867,18 @@ impl BlockMapping {
         if output_count != block_shape.len() {
             return Err(BlockMappingError::OutputCountMismatch { expected: block_shape.len(), actual: output_count });
         }
+
         for (axis, &extent) in block_shape.iter().enumerate() {
             DimensionValue::constant(extent)
                 .map_err(|source| BlockMappingError::InvalidBlockExtent { axis, source })?;
         }
+
         Ok(())
     }
 
     /// Encodes the semantic key of the program of this [`BlockMapping`] using `encoder`, together with its block shape
     /// and boundary policy.
+    #[inline]
     pub(crate) fn encode_key(
         &self,
         encoder: &mut SemanticKeyEncoder,
@@ -942,6 +972,7 @@ impl BlockWindow {
     }
 
     /// Returns the extents of the valid intersection with the full array along each axis.
+    #[inline]
     pub fn valid_shape(&self) -> Vec<usize> {
         self.valid_axes().iter().map(|axis| axis.size()).collect()
     }
@@ -960,17 +991,22 @@ impl BlockWindow {
         if left.iter().chain(right).any(|axis| axis.size() == 0) {
             return ReferenceViewOverlap::Disjoint;
         }
+
         if left.len() != right.len() {
             return ReferenceViewOverlap::MayOverlap;
         }
+
         if left.iter().zip(right).any(|(left, right)| {
             left.start() + left.size() <= right.start() || right.start() + right.size() <= left.start()
         }) {
             return ReferenceViewOverlap::Disjoint;
         }
+
         if left == right { ReferenceViewOverlap::Same } else { ReferenceViewOverlap::MayOverlap }
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 #[cfg(test)]
 mod tests {
@@ -980,6 +1016,7 @@ mod tests {
 
     use indoc::indoc;
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         ArrayType, ConstantOperation, DataType, DimensionBounds, DimensionType, DimensionVariable, EffectClass,
         EffectClasses, ParameterError, ReferenceType, RegionId, SaturatingSubOperation, ZERO_OPERATION_NAME,
