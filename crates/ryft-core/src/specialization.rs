@@ -416,6 +416,18 @@ impl<Key: Clone + Eq + Hash, Artifact: Clone> SpecializationCache<Key, Artifact>
             .collect()
     }
 
+    /// Returns clones of the artifacts retained in this [`SpecializationCache`] from most to least recently used,
+    /// without refreshing their recency or counting hits.
+    #[inline]
+    pub fn artifacts(&self) -> Vec<Artifact> {
+        self.entries
+            .lock()
+            .expect("specialization cache mutex is poisoned")
+            .iter()
+            .map(|(_, artifact)| artifact.clone())
+            .collect()
+    }
+
     /// Returns a clone of the artifact retained for a key equal to `key`, refreshing its recency and counting a hit,
     /// or [`None`] without counting anything. `key` may be any borrowed form of `Key` (e.g., a view over the caller's
     /// arguments), which lets hot paths look up an artifact without first building an owned key. Its [`Hash`] and
@@ -637,6 +649,21 @@ mod tests {
         // Zero capacity is clamped to one so that a producer's work is never discarded immediately.
         let clamped_cache = SpecializationCache::<u32, &'static str>::new(0);
         assert_eq!(clamped_cache.capacity(), 1);
+    }
+
+    #[test]
+    fn test_specialization_cache_artifacts() {
+        let cache = SpecializationCache::<u32, &'static str>::new(2);
+        assert_eq!(cache.artifacts(), Vec::<&'static str>::new());
+        expect_vacant_producer(cache.try_entry(1)).insert("one");
+        expect_vacant_producer(cache.try_entry(2)).insert("two");
+        assert_eq!(cache.artifacts(), vec!["two", "one"]);
+
+        // Reading the artifacts neither refreshes their recency nor counts hits, so the order and the statistics
+        // stay as the two productions left them.
+        assert_eq!(cache.artifacts(), vec!["two", "one"]);
+        assert_eq!(cache.keys(), vec![2, 1]);
+        assert_eq!(cache.statistics().hits, 0);
     }
 
     #[test]

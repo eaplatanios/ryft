@@ -1403,6 +1403,14 @@ where
         self.state.executable_specializations.len()
     }
 
+    /// Returns the executable specializations currently retained by this dispatcher, from most to least recently used.
+    /// A backend uses this function to report state that it keeps in their compiled programs (e.g., the progress of
+    /// their recompilation). Reading them neither refreshes their recency nor counts as a dispatch.
+    #[inline]
+    pub fn executable_specializations(&self) -> Vec<ExecutableFunction<C, Input, Output>> {
+        self.state.executable_specializations.artifacts()
+    }
+
     /// Returns the maximum number of specializations retained in each of this dispatcher's two caches.
     #[inline]
     pub fn cache_capacity(&self) -> usize {
@@ -3776,6 +3784,29 @@ mod tests {
         assert_eq!(inferred.domain(), Some(&domain));
         inferred.clear_cache();
         assert_eq!(clone.domain(), Some(&domain));
+    }
+
+    #[test]
+    fn test_compiled_function_dispatcher_executable_specializations() {
+        let domain = TestDomain::new();
+        let function: CompiledFunctionDispatcher<TestDomain, bool, ArrayType, ArrayType, _> =
+            domain.jit(|negate, input: CompilationTracer<TestDomain>| {
+                Ok(if negate { input.unary(NegOperation::new()) } else { input })
+            });
+        assert_eq!(function.executable_specializations().len(), 0);
+
+        // The retained specializations are returned from most to least recently used, and each of them executes on its
+        // own like the dispatch that produced it.
+        assert_eq!(function.execute(true, Array::scalar(2.0).unwrap()), Ok(Array::scalar(-2.0).unwrap()));
+        assert_eq!(function.execute(false, Array::scalar(2.0).unwrap()), Ok(Array::scalar(2.0).unwrap()));
+        let specializations = function.executable_specializations();
+        assert_eq!(specializations.len(), 2);
+        assert_eq!(specializations[0].execute(&domain, Array::scalar(3.0).unwrap()), Ok(Array::scalar(3.0).unwrap()));
+        assert_eq!(specializations[1].execute(&domain, Array::scalar(3.0).unwrap()), Ok(Array::scalar(-3.0).unwrap()));
+
+        // Reading them is not a dispatch.
+        let statistics = function.statistics();
+        assert_eq!((statistics.dispatch_hits, statistics.dispatch_misses), (0, 2));
     }
 
     #[test]

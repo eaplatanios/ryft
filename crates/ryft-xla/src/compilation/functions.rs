@@ -18,7 +18,10 @@ use ryft_pjrt::Execution;
 
 use crate::compilation::domains::with_input_shardings;
 use crate::compilation::options::CompilationOptions;
-use crate::compilation::profiling::{ProfileGuidedFunction, ProfileGuidedOptimizationOptions};
+use crate::compilation::profiling::{
+    ProfileGuidedFunction, ProfileGuidedOptimizationOptions, ProfileGuidedOptimizationPhase,
+    ProfileGuidedOptimizationStatistics,
+};
 use crate::compilation::programs::CompiledProgram;
 use crate::compilation::{CompilationError, ProgramBoundarySide};
 use crate::execution::{validate_input_type, validate_output_types};
@@ -42,6 +45,11 @@ pub type ArrayCompilationTracer = ProjectedValue<ArrayType, CompilationTracer<Se
 /// specialization. Both kinds of specialization stage the output sharding overrides of the dispatcher's
 /// [`CompilationOptions`], and calls bring their inputs to the input sharding overrides first, so that
 /// calls and executions agree on the placement of values at the boundary.
+///
+/// When the options of the dispatcher have a profile-guided optimization policy (refer to
+/// [`CompilationOptions::with_profile_guided_optimization`]), which [`jit`] takes from its session when they have
+/// none, [`Self::execute`] also optimizes each executable specialization with profiles of its own executions, which
+/// [`Self::profile_guided_specializations`] reports.
 pub struct CompiledFunctionDispatcher<
     Static: Clone + Debug + Eq + Hash,
     Input: Parameterized<ArrayType>,
@@ -78,6 +86,24 @@ where
     #[inline]
     pub fn statistics(&self) -> DispatcherStatistics {
         self.function.statistics()
+    }
+
+    /// Returns a snapshot of the [`ProfileGuidedOptimizationPhase`] and of the [`ProfileGuidedOptimizationStatistics`]
+    /// of each executable specialization that this dispatcher retains and that optimizes itself with profiles of its
+    /// own executions, from the most to the least recently used specialization. Only a dispatcher whose options have
+    /// a policy, which [`jit`] takes from its session when they have none, has such specializations. A specialization
+    /// that the dispatcher evicts or invalidates takes its lifecycle with it, so compiling it again starts a new one,
+    /// which restores the persisted profile of the specialization when the disk cache of the session holds it.
+    #[inline]
+    pub fn profile_guided_specializations(
+        &self,
+    ) -> Vec<(ProfileGuidedOptimizationPhase, ProfileGuidedOptimizationStatistics)> {
+        self.function
+            .executable_specializations()
+            .iter()
+            .filter_map(|executable| executable.compiled_program().profile_guidance())
+            .map(|guidance| (guidance.phase(), guidance.statistics()))
+            .collect()
     }
 }
 
@@ -430,6 +456,7 @@ where
         Output::To<CompilationTracer<Session>>:
             Parameterized<CompilationTracer<Session>, To<Type> = Output, To<Constant> = Output::To<Constant>>,
     {
+        reject_profile_guided_optimization(options.profile_guided_optimization())?;
         let input_types = with_input_shardings(input_types, options.input_shardings())?;
         let output_shardings = options.output_shardings().map(<[Sharding]>::to_vec);
         let staged = CoreStagedFunction::<Session, Input, Output>::stage(
@@ -667,6 +694,12 @@ where
     Input::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
     Output::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
 {
+    /// Returns the [`CompiledProgram`] that this executable executes.
+    #[inline]
+    pub fn compiled_program(&self) -> &CompiledProgram {
+        self.function.compiled_program()
+    }
+
     /// Returns the device mesh this executable runs against.
     #[inline]
     pub fn mesh(&self) -> &DeviceMesh {
@@ -832,6 +865,11 @@ where
 
 impl Session {
     /// Lowers and compiles a staged XLA function using the options that it retained when it was staged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompilationError::InvalidOptions`] when those options have a profile-guided optimization policy,
+    /// which only the functions of [`jit`] follow, in addition to the errors of lowering and of compilation.
     #[inline]
     pub fn compile_staged_function<Input, Output>(
         &self,
@@ -843,11 +881,13 @@ impl Session {
         Output: Parameterized<ArrayType>,
         Output::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
     {
+        reject_profile_guided_optimization(staged.staged_program().options().profile_guided_optimization())?;
         let function = staged.function.lower(self)?.compile(self)?;
         Ok(CompiledFunction { function })
     }
 
     /// Replaces an executable program while preserving and validating its ownership and complete invocation contract.
+    #[inline]
     pub(super) fn replace_executable_program<Input, Output>(
         &self,
         executable: &ExecutableFunction<Input, Output>,
@@ -859,16 +899,25 @@ impl Session {
         Output: Parameterized<ArrayType>,
         Output::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
     {
-        let current = executable.function.compiled_program();
+        self.validate_program_replacement(executable.function.compiled_program(), &program)?;
+        Ok(ExecutableFunction { function: executable.function.with_compiled_program(program) })
+    }
 
+    /// Validates that `replacement` can execute in place of `current`, which requires that this session owns both
+    /// programs and that `replacement` preserves the complete invocation contract and the output layouts of `current`.
+    pub(super) fn validate_program_replacement(
+        &self,
+        current: &CompiledProgram,
+        replacement: &CompiledProgram,
+    ) -> Result<(), Error> {
         self.validate_program_owner(current)?;
-        self.validate_program_owner(&program)?;
-        current.invocation().validate_replacement(program.invocation())?;
+        self.validate_program_owner(replacement)?;
+        current.invocation().validate_replacement(replacement.invocation())?;
 
         if current
             .output_types()
             .iter()
-            .zip(program.output_types())
+            .zip(replacement.output_types())
             .any(|(current, new)| current.layout() != new.layout())
         {
             return Err(CompilationError::IncompatibleExecutable {
@@ -877,7 +926,7 @@ impl Session {
             .into());
         }
 
-        Ok(ExecutableFunction { function: executable.function.with_compiled_program(program) })
+        Ok(())
     }
 }
 
@@ -1039,7 +1088,8 @@ where
     /// only runtime state. When the mesh of this function includes devices of several processes, these processes agree
     /// on one profile and on the call at which they all switch to the optimized executable, through the artifact
     /// exchange of the compilation cache of `session` or, when the cache has none, through the distributed runtime
-    /// of `session`.
+    /// of `session`. The functions that [`jit`] creates follow such a lifecycle on their own when their options have
+    /// a policy.
     ///
     /// # Errors
     ///
@@ -1614,6 +1664,10 @@ where
 ///
 /// `function` is fallible so that it can reject its inputs while it is traced, and an infallible function
 /// returns its outputs wrapped in [`Ok`].
+///
+/// When `options` have a profile-guided optimization policy, executions of the dispatcher optimize each of its
+/// executable specializations with profiles of their own executions. Options without a policy take the policy of
+/// `session`, if any.
 pub fn jit<Static, Input, Output, F>(
     function: F,
     session: &Session,
@@ -1648,12 +1702,20 @@ where
         let outputs = function(static_parameters, project::<Input, CompilationTracer<Session>>(inputs)?)?;
         place(lift::<Output, CompilationTracer<Session>>(outputs)?, output_shardings.as_deref())
     };
+
+    // Lowering reads the policy of the options, so the policy of the session reaches it through them.
+    let options = match (options.profile_guided_optimization(), session.profile_guided_optimization()) {
+        (None, Some(policy)) => options.with_profile_guided_optimization(policy),
+        _ => options,
+    };
+
     CompiledFunctionDispatcher { function: session.jit_with_options(function, options) }
 }
 
 /// Constructs a retained stateful dispatcher for a heterogeneous XLA `function` with the provided `options`. `function`
 /// is fallible so that it can reject its inputs while it is traced, and an infallible function returns its outputs
-/// wrapped in [`Ok`].
+/// wrapped in [`Ok`]. Tracing a specialization fails with [`CompilationError::InvalidOptions`] when `options` have
+/// a profile-guided optimization policy, which only the functions of [`jit`] follow.
 pub fn jit_statefully<Static, Input, Output, F>(
     function: F,
     session: &Session,
@@ -1673,9 +1735,16 @@ where
     F: Fn(Static, Input::To<CompilationTracer<Session>>) -> Result<Output::To<CompilationTracer<Session>>, Error>,
 {
     let output_shardings = options.output_shardings().map(<[Sharding]>::to_vec);
-    let function =
-        move |static_parameters, inputs| place(function(static_parameters, inputs)?, output_shardings.as_deref());
-    StatefulCompiledFunctionDispatcher { function: session.jit_with_options(function, options) }
+    let policy = options.profile_guided_optimization();
+    StatefulCompiledFunctionDispatcher {
+        function: session.jit_with_options(
+            move |static_parameters, inputs| {
+                reject_profile_guided_optimization(policy)?;
+                place(function(static_parameters, inputs)?, output_shardings.as_deref())
+            },
+            options,
+        ),
+    }
 }
 
 /// Internal reparameterization of one public array parameter tree into the production array IR type family.
@@ -1805,6 +1874,19 @@ where
     Ok(P::from_parameters(structure, outputs).map_err(ProgramError::from)?)
 }
 
+/// Rejects `policy`, which is the profile-guided optimization policy of the options of a function that follows none.
+/// Only the executable specializations of the functions of [`jit`] follow a policy.
+fn reject_profile_guided_optimization(policy: Option<ProfileGuidedOptimizationOptions>) -> Result<(), Error> {
+    match policy {
+        Some(_) => Err(Error::Compilation(CompilationError::InvalidOptions {
+            reason: "only the functions of `jit` follow the profile-guided optimization policy of their options; use \
+                     `CompiledFunction::profile_guided` for a function of `compile`"
+                .to_string(),
+        })),
+        None => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1843,8 +1925,8 @@ mod tests {
     };
     use crate::lowering::rules::LoweringRules;
     use crate::sessions::tests::{
-        domain_mesh, read_first_shard, read_sharded_f32_array, replicated_scalar_type, replicated_vector_type,
-        two_device_mesh,
+        SkipProfileGuidedClientValidation, domain_mesh, read_first_shard, read_sharded_f32_array,
+        replicated_scalar_type, replicated_vector_type, two_device_mesh,
     };
     use crate::tests::{
         assert_send_sync, cpu_client, execution_client, other_cpu_client, values_from_bytes, values_to_bytes,
@@ -1990,6 +2072,99 @@ mod tests {
             (0, 1, 0, 1),
         );
         assert_eq!((statistics.traces, statistics.lowerings, statistics.compilation_requests), (2, 1, 1));
+    }
+
+    #[test]
+    fn test_compiled_function_dispatcher_profile_guided_specializations() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder()
+            .client(client)
+            .profile_guided_optimization(ProfileGuidedOptimizationOptions::new(1, 2).unwrap())
+            .without_profile_guided_client_validation()
+            .build()
+            .unwrap();
+        let function: CompiledFunctionDispatcher<(), ArrayType, ArrayType, _> = jit(
+            |(), x: ArrayCompilationTracer| Ok::<_, Error>(x.sin()?),
+            &session,
+            CompilationOptions::new(mesh.clone()),
+        );
+        let input = |session: &Session, values: &[f32]| {
+            Array::from_host_buffer(
+                session,
+                replicated_vector_type(&mesh, values.len()),
+                mesh.clone(),
+                None,
+                values_to_bytes::<f32>(values).as_slice(),
+            )
+            .unwrap()
+        };
+        assert_eq!(function.profile_guided_specializations(), vec![]);
+
+        // Every executable specialization follows its own lifecycle. The CPU client cannot profile, so the two attempts
+        // of the policy fail and every execution executes the baseline of its specialization.
+        for _ in 0..3 {
+            let output = function.execute((), input(&session, &[0.5])).unwrap();
+            assert!((read_first_shard::<f32>(client, &output)[0] - 0.5f32.sin()).abs() < 1e-5);
+        }
+        function.execute((), input(&session, &[0.5, 1.0])).unwrap();
+
+        // A call inside a compiled function becomes part of that function, so it executes no specialization.
+        let caller = compile::<ArrayType, ArrayType, _>(
+            |x| function.call((), x).unwrap(),
+            replicated_vector_type(&mesh, 1),
+            &session,
+            CompilationOptions::new(mesh.clone()),
+        )
+        .unwrap();
+        caller.executable().execute(&session, input(&session, &[0.5])).unwrap();
+
+        // The specializations are reported from the most to the least recently used one.
+        let specializations = function.profile_guided_specializations();
+        let [(recent_phase, recent_statistics), (phase, statistics)] = specializations.as_slice() else {
+            panic!("expected two profile-guided specializations");
+        };
+        assert!(matches!(
+            recent_phase,
+            ProfileGuidedOptimizationPhase::Profiling {
+                profiles_collected: 0,
+                profile_attempts: 1,
+                profile_in_flight: false,
+                last_failure: Some(_),
+            },
+        ));
+        assert_eq!((recent_statistics.executions(), recent_statistics.baseline_executions()), (1, 1));
+        assert_eq!((recent_statistics.profile_attempts(), recent_statistics.profiling_failures()), (1, 1));
+        assert!(matches!(
+            phase,
+            ProfileGuidedOptimizationPhase::Failed { profiles_collected: 0, profile_attempts: 2, .. },
+        ));
+        assert_eq!((statistics.executions(), statistics.baseline_executions()), (3, 3));
+        assert_eq!((statistics.profile_attempts(), statistics.profiling_failures()), (2, 2));
+
+        // The policy of the options of a dispatcher replaces that of its session.
+        let function: CompiledFunctionDispatcher<(), ArrayType, ArrayType, _> = jit(
+            |(), x: ArrayCompilationTracer| Ok::<_, Error>(x.sin()?),
+            &session,
+            CompilationOptions::new(mesh.clone())
+                .with_profile_guided_optimization(ProfileGuidedOptimizationOptions::new(1, 1).unwrap()),
+        );
+        function.execute((), input(&session, &[0.5])).unwrap();
+        assert!(matches!(
+            function.profile_guided_specializations().as_slice(),
+            [(ProfileGuidedOptimizationPhase::Failed { profiles_collected: 0, profile_attempts: 1, .. }, _)],
+        ));
+
+        // The specializations of a dispatcher follow no lifecycle when neither its options nor its session have a
+        // policy.
+        let session = Session::builder().client(client).build().unwrap();
+        let function: CompiledFunctionDispatcher<(), ArrayType, ArrayType, _> = jit(
+            |(), x: ArrayCompilationTracer| Ok::<_, Error>(x.sin()?),
+            &session,
+            CompilationOptions::new(mesh.clone()),
+        );
+        function.execute((), input(&session, &[0.5])).unwrap();
+        assert_eq!(function.profile_guided_specializations(), vec![]);
     }
 
     #[test]
@@ -2940,6 +3115,21 @@ mod tests {
             CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
+
+        // A stateful function follows no profile-guided optimization policy.
+        assert!(matches!(
+            StatefulCompiledFunction::<Type, Type>::compile(
+                |_, _, input| Ok(input),
+                Vec::new(),
+                Type::Array(array_type.clone()),
+                &session,
+                CompilationOptions::new(mesh.clone())
+                    .with_profile_guided_optimization(ProfileGuidedOptimizationOptions::default()),
+            ),
+            Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
+                if reason.starts_with("only the functions of `jit` follow the profile-guided optimization policy"),
+        ));
+
         let update =
             Array::from_host_buffer(&session, array_type, mesh, None, 2.0f32.to_ne_bytes().as_slice()).unwrap();
         let output = compiled.execute_statefully_and_wait(&session, Value::Array(update)).unwrap();
@@ -3650,6 +3840,20 @@ mod tests {
             read_first_shard::<f32>(client, &direct.executable().execute(&session, make_input()).unwrap());
         assert_eq!(staged_output, direct_output);
         assert!((staged_output[0] - input_value.sin()).abs() < 1e-6);
+
+        // Only the functions of `jit` follow a profile-guided optimization policy.
+        let staged: StagedFunction<ArrayType, ArrayType> = stage(
+            |x| x.sin().unwrap(),
+            input_type.clone(),
+            CompilationOptions::new(mesh.clone())
+                .with_profile_guided_optimization(ProfileGuidedOptimizationOptions::default()),
+        )
+        .unwrap();
+        assert!(matches!(
+            session.compile_staged_function(staged),
+            Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
+                if reason.starts_with("only the functions of `jit` follow the profile-guided optimization policy"),
+        ));
     }
 
     #[test]
@@ -12350,5 +12554,17 @@ mod tests {
             .unwrap();
         let Value::Array(output) = output else { panic!("stateful public output must be an array") };
         assert_eq!(read_first_shard::<f32>(client, &output), vec![7.0]);
+
+        // A stateful dispatcher follows no profile-guided optimization policy, which tracing a specialization rejects.
+        let function = jit_statefully::<(), Type, Type, _>(
+            |(), reference| Ok(reference.read()?),
+            &session,
+            CompilationOptions::new(mesh).with_profile_guided_optimization(ProfileGuidedOptimizationOptions::default()),
+        );
+        assert!(matches!(
+            function.execute_statefully_and_wait((), Value::Reference(Reference::new(reference, session.clone()))),
+            Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
+                if reason.starts_with("only the functions of `jit` follow the profile-guided optimization policy"),
+        ));
     }
 }

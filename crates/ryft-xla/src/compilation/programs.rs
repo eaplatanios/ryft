@@ -16,6 +16,7 @@ use crate::compilation::CompilationError;
 use crate::compilation::analysis::CompilationAnalysis;
 use crate::compilation::keys::canonical_boundary_types;
 use crate::compilation::options::FeedbackDirectedProfile;
+use crate::compilation::profiling::{ProfileGuidedOptimizationOptions, ProfileGuidedProgram};
 use crate::execution::{ProgramExecutionMetadata, validate_input_reduction};
 use crate::lowering::programs::{MlirProgram, MlirProgramBoundaryMapping};
 use crate::sessions::targets::TargetIdentity;
@@ -44,19 +45,30 @@ pub struct LoweredProgram {
     /// Identity of the target and of the compiler that this program was lowered for, or [`None`] for a program that
     /// is lowered for a device of another process.
     target_identity: Option<Arc<TargetIdentity>>,
+
+    /// Profile-guided optimization policy of the options of the staged program that this program was lowered from,
+    /// if any. Refer to [`Self::profile_guided_optimization`] for more information.
+    profile_guided_optimization: Option<ProfileGuidedOptimizationOptions>,
 }
 
 impl LoweredProgram {
     /// Combines the MLIR `program` that lowering produced with its invocation contract and with the bindings of its
     /// session constants to the arrays that execution passes as captures. The result has no target identity until
-    /// [`Self::with_target_identity`] adds one.
+    /// [`Self::with_target_identity`] adds one, and no profile-guided optimization policy until
+    /// [`Self::with_profile_guided_optimization`] adds one.
     #[inline]
     pub(crate) fn new(
         program: MlirProgram,
         invocation_metadata: ProgramInvocationMetadata,
         session_constants: Arc<[SessionConstantBinding]>,
     ) -> Self {
-        Self { program: Arc::new(program), invocation_metadata, session_constants, target_identity: None }
+        Self {
+            program: Arc::new(program),
+            invocation_metadata,
+            session_constants,
+            target_identity: None,
+            profile_guided_optimization: None,
+        }
     }
 
     /// Returns this lowering with an opaque feedback-directed profile installed in its exact PJRT compilation options.
@@ -71,6 +83,17 @@ impl LoweredProgram {
             .get_or_insert_with(ExecutableCompilationOptions::default)
             .fdo_profile = profile.bytes().to_vec();
         self.invocation_metadata.pjrt_compilation_options.profile_version = profile.version();
+        self
+    }
+
+    /// Returns this program with `options` as its profile-guided optimization policy, which leaves its cache key
+    /// unchanged. Refer to [`Self::profile_guided_optimization`] for more information.
+    #[inline]
+    pub(crate) fn with_profile_guided_optimization(
+        mut self,
+        options: Option<ProfileGuidedOptimizationOptions>,
+    ) -> Self {
+        self.profile_guided_optimization = options;
         self
     }
 
@@ -154,6 +177,26 @@ impl LoweredProgram {
         self.target_identity.as_deref()
     }
 
+    /// Returns whether the PJRT compilation options of this lowering carry a feedback-directed profile.
+    /// Refer to [`Self::with_feedback_directed_profile`] for more information.
+    #[inline]
+    pub(crate) fn has_feedback_directed_profile(&self) -> bool {
+        self.invocation_metadata
+            .pjrt_compilation_options
+            .executable_build_options
+            .as_ref()
+            .is_some_and(|build_options| !build_options.fdo_profile.is_empty())
+    }
+
+    /// Returns the policy with which the session that compiles this program for a function gives the compiled program
+    /// its own profiling and recompilation lifecycle, if any. Lowering copies it from the options of the staged
+    /// program. It is not part of the PJRT compilation options, so it is not part of any cache key. Refer to
+    /// [`CompilationOptions::with_profile_guided_optimization`](crate::CompilationOptions) for more information.
+    #[inline]
+    pub fn profile_guided_optimization(&self) -> Option<ProfileGuidedOptimizationOptions> {
+        self.profile_guided_optimization
+    }
+
     /// Returns the identity of the target and of the compiler that this program was lowered for, which compiling it
     /// and reusing or restoring its executable need.
     ///
@@ -231,6 +274,10 @@ pub struct CompiledProgram {
     /// Execution metadata that does not depend on runtime values, computed once when the program is compiled
     /// or loaded.
     execution_metadata: Arc<ProgramExecutionMetadata>,
+
+    /// Profiling and recompilation lifecycle that executions of this handle follow, if any. Refer to
+    /// [`Self::profile_guidance`] for more information.
+    profile_guidance: Option<ProfileGuidedProgram>,
 }
 
 impl CompiledProgram {
@@ -286,6 +333,7 @@ impl CompiledProgram {
             compilation_duration,
             compilation_analysis: Arc::new(OnceLock::new()),
             execution_metadata: Arc::new(execution_metadata),
+            profile_guidance: None,
         })
     }
 
@@ -342,6 +390,15 @@ impl CompiledProgram {
             })?;
         self.execution_metadata = Arc::new(metadata.with_platform_index(session.client(), platform_index)?);
         Ok(self)
+    }
+
+    /// Returns a handle of this program whose executions follow `profile_guidance`, which must be the lifecycle of
+    /// this program, so that it is the baseline that the lifecycle profiles. Refer to [`Self::profile_guidance`] for
+    /// more information.
+    #[inline]
+    pub(crate) fn with_profile_guidance(mut self, profile_guidance: ProfileGuidedProgram) -> Self {
+        self.profile_guidance = Some(profile_guidance);
+        self
     }
 
     /// Returns the loaded PJRT executable.
@@ -403,12 +460,6 @@ impl CompiledProgram {
         &self.target_identity
     }
 
-    /// Returns the execution metadata that was derived once when this program was compiled or loaded.
-    #[inline]
-    pub(crate) fn execution_metadata(&self) -> &ProgramExecutionMetadata {
-        &self.execution_metadata
-    }
-
     /// Returns the wall-clock duration of the PJRT compilation request, if retained by the artifact.
     #[inline]
     pub fn compilation_duration(&self) -> Option<Duration> {
@@ -419,6 +470,26 @@ impl CompiledProgram {
     #[inline]
     pub fn compilation_analysis(&self) -> &Arc<OnceLock<Result<CompilationAnalysis, Error>>> {
         &self.compilation_analysis
+    }
+
+    /// Returns the execution metadata that was derived once when this program was compiled or loaded.
+    #[inline]
+    pub(crate) fn execution_metadata(&self) -> &ProgramExecutionMetadata {
+        &self.execution_metadata
+    }
+
+    /// Returns the profiling and recompilation lifecycle that executions of this handle follow, if any. Only the
+    /// [`CompilationDomain::execute`](ryft_core::CompilationDomain::execute) of the session follows it, by executing
+    /// the program that the lifecycle selects (i.e., the executable of this handle while it is the baseline, and the
+    /// one that was recompiled with the aggregated profile afterwards) in place of the executable of this handle. Every
+    /// other description and execution of this handle is of its own executable. The lifecycle executes and recompiles
+    /// through the session handle that created it, whichever handle is asked to execute this one. Only the handles that
+    /// the session returns for the executable specializations of a dispatcher and the handle inside a
+    /// [`ProfileGuidedFunction`](crate::ProfileGuidedFunction) carry a lifecycle. The programs in the
+    /// compilation cache and the ones that a lifecycle executes never do.
+    #[inline]
+    pub(crate) fn profile_guidance(&self) -> Option<&ProfileGuidedProgram> {
+        self.profile_guidance.as_ref()
     }
 
     /// Returns the backend's optimized program.
@@ -1193,7 +1264,7 @@ mod tests {
     use crate::lowering::programs::MlirProgramBoundaryMapping;
     use crate::sessions::tests::{domain_mesh, two_device_mesh};
     use crate::tests::{cpu_client, device_mesh_2x2, execution_client};
-    use crate::{Array, CompilationOptions, Error, Session, StagedFunction};
+    use crate::{Array, CompilationOptions, Error, ProfileGuidedOptimizationOptions, Session, StagedFunction};
 
     use super::*;
 
@@ -1304,6 +1375,35 @@ mod tests {
     }
 
     #[test]
+    fn test_lowered_program_has_feedback_directed_profile() {
+        let client = cpu_client(2);
+        let mesh = two_device_mesh(client, MeshAxisType::Auto);
+        let session = Session::builder().client(client).build().unwrap();
+        let (lowered, _) = lower_auto_axis_function(&session, &mesh);
+        let lowered = lowered.lowered_program();
+        assert!(!lowered.has_feedback_directed_profile());
+        let profile = FeedbackDirectedProfile::new(vec![1, 2, 3, 4]);
+        assert!(lowered.clone().with_feedback_directed_profile(profile).has_feedback_directed_profile());
+    }
+
+    #[test]
+    fn test_lowered_program_with_profile_guided_optimization() {
+        let client = cpu_client(2);
+        let mesh = two_device_mesh(client, MeshAxisType::Auto);
+        let session = Session::builder().client(client).build().unwrap();
+        let (lowered, _) = lower_auto_axis_function(&session, &mesh);
+        let lowered = lowered.lowered_program();
+        assert_eq!(lowered.profile_guided_optimization(), None);
+
+        // The policy is not part of the compilation key, so it does not change which executable the program reuses.
+        let policy = ProfileGuidedOptimizationOptions::new(2, 3).unwrap();
+        let guided = lowered.clone().with_profile_guided_optimization(Some(policy));
+        assert_eq!(guided.profile_guided_optimization(), Some(policy));
+        assert_eq!(guided.compilation_key().unwrap(), lowered.compilation_key().unwrap());
+        assert_eq!(guided.with_profile_guided_optimization(None).profile_guided_optimization(), None);
+    }
+
+    #[test]
     fn test_lowered_program_input_shardings() {
         let client = cpu_client(2);
         let mesh = two_device_mesh(client, MeshAxisType::Auto);
@@ -1400,6 +1500,26 @@ mod tests {
             Err(Error::Compilation(CompilationError::IncompatibleExecutable { reason }))
                 if reason == "the executable takes no platform index",
         ));
+    }
+
+    #[test]
+    fn test_compiled_program_with_profile_guidance() {
+        let client = cpu_client(2);
+        let mesh = two_device_mesh(client, MeshAxisType::Auto);
+        let session = Session::builder().client(client).build().unwrap();
+        let (lowered, _) = lower_auto_axis_function(&session, &mesh);
+        let lowered = lowered.lowered_program();
+        let compiled = session.compilation_cache().compile(&session, lowered).unwrap();
+        let options = ProfileGuidedOptimizationOptions::new(2, 3).unwrap();
+        let guidance =
+            ProfileGuidedProgram::new(session.clone(), Arc::clone(&compiled), lowered.clone(), options).unwrap();
+
+        // Only the handle that was given the lifecycle carries it, and clones of that handle share it.
+        assert!(compiled.profile_guidance().is_none());
+        let guided = compiled.as_ref().clone().with_profile_guidance(guidance);
+        assert_eq!(guided.profile_guidance().map(ProfileGuidedProgram::options), Some(options));
+        assert_eq!(guided.clone().profile_guidance().map(ProfileGuidedProgram::options), Some(options));
+        assert!(std::ptr::eq(guided.executable(), compiled.executable()));
     }
 
     #[test]

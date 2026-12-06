@@ -18,6 +18,7 @@ use crate::arrays::host::validate_mesh_devices;
 use crate::arrays::retained::SessionConstant;
 use crate::compilation::keys::{CompilationKey, DispatchKey};
 use crate::compilation::options::{ClientShardyExtension, CompilationOptions, PjrtCompilationOptionsExtension};
+use crate::compilation::profiling::{ProfileGuidedProgram, validate_profile_guided_client};
 use crate::compilation::programs::{
     CompiledProgram, EagerDispatch, LoweredProgram, OutputDeviceAssignment, ProgramInvocationMetadata,
     RemoteEagerOutputs, SessionConstantBinding,
@@ -190,7 +191,8 @@ impl Session {
 
         let lowered_program = self
             .lower_pruned_program_invocation(&pruned_program, capture_count, options.as_ref(), &target_platforms, true)?
-            .with_target_identity(self.target()?)?;
+            .with_target_identity(self.target()?)?
+            .with_profile_guided_optimization(options.profile_guided_optimization());
 
         // A compiled function accepts exactly the inputs that its declared input types describe, so the public input
         // types of its executable are those types, which lowering never changes. Reference inputs become array-typed
@@ -1767,12 +1769,33 @@ impl CompilationDomain for Session {
             .map(|binding| Ok(Value::Array(binding.input().to_array(self)?)))
             .collect::<Result<Vec<_>, Error>>()?;
         let compiled = self.compilation_cache().compile(self, program)?;
+
+        // A lowering with a profile-guided optimization policy gets its own profiling and recompilation lifecycle over
+        // the executable of the cache, which keeps the plain program. A program with reference states executes through
+        // the stateful call surface, which does not follow a lifecycle, and a lowering that already carries a profile
+        // keeps the profile that its caller chose.
+        let compiled = match program.profile_guided_optimization() {
+            Some(options) if !compiled.requires_stateful_call() && !program.has_feedback_directed_profile() => {
+                // A session with a policy of its own validated its client when it was built.
+                if self.profile_guided_optimization().is_none() {
+                    validate_profile_guided_client(self.client())?;
+                }
+                let guidance =
+                    ProfileGuidedProgram::new(self.clone(), Arc::clone(&compiled), program.clone(), options)?;
+                Arc::new(compiled.as_ref().clone().with_profile_guidance(guidance))
+            }
+            _ => compiled,
+        };
+
         Ok((compiled, session_arrays))
     }
 
     #[inline]
     fn execute(&self, program: &CompiledProgram, inputs: Vec<Value>) -> Result<Vec<Value>, Self::Error> {
-        self.execute_stateless(program, inputs).map(|(outputs, _)| outputs)
+        match program.profile_guidance() {
+            Some(guidance) => guidance.execute(inputs),
+            None => self.execute_stateless(program, inputs).map(|(outputs, _)| outputs),
+        }
     }
 }
 
@@ -2156,19 +2179,21 @@ mod tests {
         ArrayCompilationTracer, CompiledFunction, CompiledFunctionDispatcher, StagedFunction, StatefulCompiledFunction,
         compile, jit, stage,
     };
-    use crate::compilation::options::{ExtentBucketing, InputExtentBucketing, SessionCompilationOptions};
+    use crate::compilation::options::{
+        ExtentBucketing, FeedbackDirectedProfile, InputExtentBucketing, SessionCompilationOptions,
+    };
     use crate::compilation::tests::{OutputAssignmentFixture, external_reference_read_program};
     use crate::lowering::rules::tests::test_lowering_rules;
     use crate::sessions::tests::{
-        boolean_scalar, domain_mesh, f32_scalar, f32_vector, read_first_shard, replicated_scalar_type,
-        replicated_vector_type, two_device_mesh,
+        SkipProfileGuidedClientValidation, boolean_scalar, domain_mesh, f32_scalar, f32_vector, read_first_shard,
+        replicated_scalar_type, replicated_vector_type, two_device_mesh,
     };
     use crate::tests::{
         cpu_client, execution_client, other_cpu_client, session_with_remote_devices, values_from_bytes, values_to_bytes,
     };
     use crate::{
         Array, ArrayError, CompositeReplacement, ExportOptions, ExportedCallOperation, FromPjrt, LoweringRule,
-        LoweringRuleContext, PlacementOptions, ThroughSession,
+        LoweringRuleContext, PlacementOptions, ProfileGuidedOptimizationOptions, ThroughSession,
     };
 
     #[cfg(feature = "cuda-13")]
@@ -7196,6 +7221,114 @@ mod tests {
             program_count_before,
             "equivalent repeat compilations should reuse the existing cache entry",
         );
+    }
+
+    #[test]
+    fn test_session_compile_with_profile_guided_optimization() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let policy = ProfileGuidedOptimizationOptions::new(1, 2).unwrap();
+        let session = Session::builder()
+            .client(client)
+            .profile_guided_optimization(ProfileGuidedOptimizationOptions::new(3, 4).unwrap())
+            .without_profile_guided_client_validation()
+            .build()
+            .unwrap();
+        let lower = |session: &Session, options: CompilationOptions| {
+            stage::<ArrayType, ArrayType, _>(|x| x.sin().unwrap(), replicated_vector_type(&mesh, 2), options)
+                .unwrap()
+                .into_inner()
+                .lower(session)
+                .unwrap()
+                .lowered_program()
+                .clone()
+        };
+
+        // A lowering carries the policy of its options, and compiling it returns a program with its own lifecycle
+        // over the executable of the compilation cache, which keeps the plain program.
+        let guided_options = CompilationOptions::new(mesh.clone()).with_profile_guided_optimization(policy);
+        let lowered = lower(&session, guided_options.clone());
+        assert_eq!(lowered.profile_guided_optimization(), Some(policy));
+        let (compiled, _) = CompilationDomain::compile(&session, &lowered).unwrap();
+        let cached = session.compilation_cache().compile(&session, &lowered).unwrap();
+        assert!(cached.profile_guidance().is_none());
+        assert_eq!(compiled.profile_guidance().map(ProfileGuidedProgram::options), Some(policy));
+        assert!(std::ptr::eq(compiled.executable(), cached.executable()));
+
+        // Only the options of a function supply a policy, so the policy of the session alone starts no lifecycle.
+        let lowered = lower(&session, CompilationOptions::new(mesh.clone()));
+        assert_eq!(lowered.profile_guided_optimization(), None);
+        let (compiled, _) = CompilationDomain::compile(&session, &lowered).unwrap();
+        assert!(compiled.profile_guidance().is_none());
+
+        // A lowering that already carries a profile keeps the program that was compiled with that profile.
+        let profile = FeedbackDirectedProfile::new(vec![1, 2, 3]);
+        let lowered = lower(&session, guided_options.clone().with_feedback_directed_profile(profile));
+        assert_eq!(lowered.profile_guided_optimization(), Some(policy));
+        let (compiled, _) = CompilationDomain::compile(&session, &lowered).unwrap();
+        assert!(compiled.profile_guidance().is_none());
+
+        // A program that binds external references executes through the stateful call surface, which follows no
+        // lifecycle.
+        let program = external_reference_read_program(replicated_vector_type(&mesh, 2));
+        let lowered = session
+            .lower_program(&program, 0, &CompilationOptions::new(mesh.clone()))
+            .unwrap()
+            .with_profile_guided_optimization(Some(policy));
+        let (compiled, _) = CompilationDomain::compile(&session, &lowered).unwrap();
+        assert!(compiled.profile_guidance().is_none());
+
+        // A session without a policy has not validated its client, so compiling validates it.
+        let session = Session::builder().client(client).build().unwrap();
+        let lowered = lower(&session, guided_options);
+        assert!(matches!(
+            CompilationDomain::compile(&session, &lowered),
+            Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
+                if reason == "profile-guided optimization requires a CUDA or ROCm PJRT platform, but found `cpu`",
+        ));
+    }
+
+    #[test]
+    fn test_session_execute_follows_profile_guidance() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let policy = ProfileGuidedOptimizationOptions::new(1, 2).unwrap();
+        let session = Session::builder()
+            .client(client)
+            .profile_guided_optimization(policy)
+            .without_profile_guided_client_validation()
+            .build()
+            .unwrap();
+        let lowered = stage::<ArrayType, ArrayType, _>(
+            |x| x.sin().unwrap(),
+            replicated_vector_type(&mesh, 2),
+            CompilationOptions::new(mesh.clone()).with_profile_guided_optimization(policy),
+        )
+        .unwrap()
+        .into_inner()
+        .lower(&session)
+        .unwrap()
+        .lowered_program()
+        .clone();
+        let compiled = session.compilation_cache().compile(&session, &lowered).unwrap();
+        let (dispatched, _) = CompilationDomain::compile(&session, &lowered).unwrap();
+        let guidance = dispatched.profile_guidance().unwrap();
+        let execute = |program: &CompiledProgram| {
+            let outputs =
+                session.execute(program, vec![Value::Array(f32_vector(&session, &mesh, &[0.5, 1.0]))]).unwrap();
+            let [Value::Array(output)] = outputs.as_slice() else { panic!("expected one array output") };
+            let output = output.copy_to_host().unwrap().elements::<f32>().unwrap();
+            assert!((output[0] - 0.5f32.sin()).abs() < 1e-5 && (output[1] - 1.0f32.sin()).abs() < 1e-5);
+        };
+
+        // Only executions of the handle that carries the lifecycle go through it. The CPU client cannot profile, so
+        // they execute the baseline.
+        execute(&dispatched);
+        execute(&dispatched);
+        execute(&compiled);
+        let statistics = guidance.statistics();
+        assert_eq!((statistics.executions(), statistics.baseline_executions()), (2, 2));
+        assert_eq!((statistics.profile_attempts(), statistics.profiling_failures()), (2, 2));
     }
 
     #[test]

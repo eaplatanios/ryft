@@ -78,7 +78,11 @@
 //!     processes, every one of them profiles, and they agree through an artifact exchange (i.e., that of the
 //!     compilation cache or that of the distributed runtime of the session) on the merge of their profiles and on one
 //!     call at which all of them switch to the optimized executable, or all keep the baseline, because processes that
-//!     executed different executables for one call could hang.
+//!     executed different executables for one call could hang. Every executable specialization of a function that
+//!     [`jit`] creates follows the same lifecycle on its own when the options of the function have a policy (i.e.,
+//!     through [`CompilationOptions::with_profile_guided_optimization`]), which [`jit`] takes from the session when
+//!     they have none (i.e., one set using
+//!     [`SessionBuilder::profile_guided_optimization`](crate::SessionBuilder::profile_guided_optimization)).
 //!
 //! # Where Compiled Functions Run
 //!

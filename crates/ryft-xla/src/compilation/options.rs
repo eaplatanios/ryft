@@ -14,7 +14,7 @@ use ryft_pjrt::protos::{
 };
 use ryft_pjrt::{Client, Error as PjrtError, Program};
 
-use crate::{Error, KernelCompilerBinding, RaggedDotLoweringStrategy};
+use crate::{Error, KernelCompilerBinding, ProfileGuidedOptimizationOptions, RaggedDotLoweringStrategy};
 
 /// Names of the XLA flags, without their leading `--`, that persistent compilation keys exclude both from the
 /// environment option overrides of the compilation options and from `XLA_FLAGS`. They only write diagnostics, name
@@ -493,6 +493,10 @@ pub struct CompilationOptions {
     /// Optional opaque feedback-directed optimization profile forwarded to XLA.
     feedback_directed_profile: Option<FeedbackDirectedProfile>,
 
+    /// Optional policy with which the executable specializations of a retained dispatcher optimize themselves with
+    /// profiles of their own executions. Refer to [`Self::with_profile_guided_optimization`] for more information.
+    profile_guided_optimization: Option<ProfileGuidedOptimizationOptions>,
+
     /// Optional policy on the host for bucketing the input extents of retained Just-In-Time (JIT)
     /// compilation signatures.
     input_extent_bucketing: Option<InputExtentBucketing>,
@@ -520,6 +524,7 @@ impl CompilationOptions {
             donation_flags: None,
             keep_unused: false,
             feedback_directed_profile: None,
+            profile_guided_optimization: None,
             input_extent_bucketing: None,
             session_options: SessionCompilationOptions::new(),
         }
@@ -628,6 +633,27 @@ impl CompilationOptions {
     #[inline]
     pub fn with_feedback_directed_profile(mut self, profile: FeedbackDirectedProfile) -> Self {
         self.feedback_directed_profile = Some(profile);
+        self
+    }
+
+    /// Sets the policy with which every executable specialization of a function that [`jit`](crate::jit) creates with
+    /// these options profiles its own executions, recompiles itself with the aggregated profile, and then executes the
+    /// optimized executable. The policy replaces that of the session, which such a function follows when its options
+    /// have none. Refer to
+    /// [`SessionBuilder::profile_guided_optimization`](crate::SessionBuilder::profile_guided_optimization) for the
+    /// lifecycle and for the executions that follow it. The policy is not part of the cache key of a compilation,
+    /// so functions with and without one share their baseline executables.
+    ///
+    /// Only the functions of [`jit`](crate::jit) follow a policy. [`compile`](crate::compile),
+    /// [`compile_statefully`](crate::compile_statefully), and [`jit_statefully`](crate::jit_statefully) reject
+    /// options that have one with [`CompilationError::InvalidOptions`](crate::CompilationError::InvalidOptions),
+    /// and [`CompiledFunction::profile_guided`](crate::CompiledFunction::profile_guided) gives a function of
+    /// [`compile`](crate::compile) the same lifecycle. In a session without a policy, compiling a specialization
+    /// fails when the client of the session cannot profile, which requires a CUDA or ROCm platform and the PJRT
+    /// profiler extension.
+    #[inline]
+    pub fn with_profile_guided_optimization(mut self, options: ProfileGuidedOptimizationOptions) -> Self {
+        self.profile_guided_optimization = Some(options);
         self
     }
 
@@ -772,6 +798,12 @@ impl CompilationOptions {
         self.feedback_directed_profile.as_ref()
     }
 
+    /// Returns the optional policy of [`Self::with_profile_guided_optimization`].
+    #[inline]
+    pub fn profile_guided_optimization(&self) -> Option<ProfileGuidedOptimizationOptions> {
+        self.profile_guided_optimization
+    }
+
     /// Returns the optional policy on the host for bucketing the input extents of retained JIT signatures.
     #[inline]
     pub fn input_extent_bucketing(&self) -> Option<&InputExtentBucketing> {
@@ -826,6 +858,7 @@ impl Hash for CompilationOptions {
         self.donation_flags.hash(state);
         self.keep_unused.hash(state);
         self.feedback_directed_profile.hash(state);
+        self.profile_guided_optimization.hash(state);
         self.input_extent_bucketing.hash(state);
         self.session_options.hash(state);
     }
@@ -1741,6 +1774,7 @@ mod tests {
         assert_eq!(options.donation_flags(), None);
         assert!(!options.keep_unused());
         assert_eq!(options.feedback_directed_profile(), None);
+        assert_eq!(options.profile_guided_optimization(), None);
         assert_eq!(options.input_extent_bucketing(), None);
         assert_eq!(options.session_compilation_options(), &SessionCompilationOptions::new());
         assert_eq!(options.pjrt_compilation_options(), None);
@@ -1829,6 +1863,16 @@ mod tests {
         let profile = FeedbackDirectedProfile::new(vec![1, 2, 3]);
         let options = CompilationOptions::new(device_mesh_2x2()).with_feedback_directed_profile(profile.clone());
         assert_eq!(options.feedback_directed_profile(), Some(&profile));
+    }
+
+    #[test]
+    fn test_compilation_options_with_profile_guided_optimization() {
+        let policy = ProfileGuidedOptimizationOptions::new(2, 3).unwrap();
+        let options = CompilationOptions::new(device_mesh_2x2());
+        let guided = options.clone().with_profile_guided_optimization(policy);
+        assert_eq!(guided.profile_guided_optimization(), Some(policy));
+        assert_ne!(guided, options);
+        assert_eq!(hash_of(&guided), hash_of(&options.with_profile_guided_optimization(policy)));
     }
 
     #[test]
