@@ -463,8 +463,6 @@ impl Grid {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 impl Display for Grid {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("[")?;
@@ -553,6 +551,7 @@ impl Iterator for GridPoints {
 }
 
 impl ExactSizeIterator for GridPoints {}
+
 impl FusedIterator for GridPoints {}
 
 /// Wire representation of one [`GridAxis`] in a serialized [`Grid`].
@@ -575,6 +574,7 @@ mod tests {
     use std::collections::HashMap;
 
     use pretty_assertions::assert_eq;
+
     use ryft_core::DimensionBounds;
     use ryft_core::programs::serialization::MAXIMUM_SERIALIZED_STRING_BYTES;
 
