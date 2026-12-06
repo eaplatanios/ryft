@@ -33,12 +33,13 @@
 //! [`BoundaryPolicy::Masked`], the window is clipped to the accessed view, so a tile load fills result elements beyond
 //! its edge with the exact encoding of the padding value even when the clipped window is empty, whereas a tile store
 //! writes only the clipped prefix of the tile value and leaves storage untouched when the clipped window is empty.
-//! Under either policy, only the valid clipped reference view is constructed and accessed, so no out-of-bounds
-//! reference is ever created or accessed, and a window limit beyond the canonical dimension width fails. Such a failure
-//! is observable even when a loaded tile is unused or a clipped store window is empty, so each operation declares an
-//! ordered assertion unless [`TileLoadOperation::with_input_types`] or [`TileStoreOperation::with_input_types`] proves
-//! from the bounds of the start types that every window is valid. Initialization validation conservatively requires the
-//! entire source view of a tile load to be initialized, because the selected window is dynamic.
+//! Both policies require the view extent and the exclusive window limit on each axis to fit [`MAX_DIMENSION_EXTENT`].
+//! Eager loads and stores validate every axis before reading or writing the clipped view. They wrap the same
+//! [`BlockMappingError`](crate::mappings::BlockMappingError) as mapping evaluation in [`ProgramError::custom`].
+//! A failure is observable even when a loaded tile is unused or a clipped store window is empty. Each operation
+//! declares an ordered assertion unless [`TileLoadOperation::with_input_types`] or
+//! [`TileStoreOperation::with_input_types`] proves that every window is valid. Initialization validation conservatively
+//! requires the entire source view of a tile load to be initialized, because the selected window is dynamic.
 //!
 //! # Authoring
 //!
@@ -78,15 +79,15 @@ use std::sync::LazyLock;
 use ryft_core::macros::check_count;
 use ryft_core::programs::serialization::deserialize_bounded_records;
 use ryft_core::{
-    Array, ArrayIrType, ArrayIrValue, ArrayReferenceTransform, ArraySliceAxis, ArrayType, DataType, EagerContext,
-    EffectClass, EffectClasses, Effects, InterpretableOperation, InterpretationDriver, MAX_DIMENSION_EXTENT,
-    MeshAxisType, Operation, OperationFormatter, Pad, ProgramError, ReferenceAccessDescriptor, ReferenceAccessMode,
+    Array, ArrayIrType, ArrayIrValue, ArrayReferenceTransform, ArrayType, DataType, EagerContext, EffectClass,
+    EffectClasses, Effects, InterpretableOperation, InterpretationDriver, MAX_DIMENSION_EXTENT, MeshAxisType,
+    Operation, OperationFormatter, Pad, ProgramError, ReferenceAccessDescriptor, ReferenceAccessMode,
     ReferenceAccessOperation, ReferenceEffect, ReferenceTransform, RegionInterface, Sharding, ShardingDimension, Slice,
     TypeError, Typed, UnreducedKind, infer_reference_view_type,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::mappings::{BlockMappingError, BoundaryPolicy};
+use crate::mappings::BoundaryPolicy;
 
 // TODO(eaplatanios): Review this module.
 
@@ -154,12 +155,12 @@ impl TileLoadOperation {
     /// Returns this [`TileLoadOperation`] with its runtime window check requirement recomputed from the provided input
     /// types, after validating the complete input signature.
     ///
-    /// The window of an axis is proved valid when the largest start that its dimension type admits plus the tile
-    /// extent fits [`MAX_DIMENSION_EXTENT`] and, under [`BoundaryPolicy::InBounds`], also the extent of the source view
-    /// along that axis. When every axis is proved, the returned operation is free of [`EffectClass::OrderedAssertion`].
-    /// Otherwise, it retains that effect, because its execution can fail. For example, a masked tile of extent 2
-    /// whose start has type `dimension<i * 2 ∈ [0, 3)>` is proved for every source, while an in-bounds tile of extent
-    /// 1 at the constant start 4 of an `f32[4]` source is not.
+    /// The source extent and the largest possible window limit on each axis must fit [`MAX_DIMENSION_EXTENT`]. Under
+    /// [`BoundaryPolicy::InBounds`], that limit must also fit the source extent. When the bounds of the start types
+    /// prove these conditions on every axis, the returned operation is free of [`EffectClass::OrderedAssertion`].
+    /// For example, a masked tile of extent 2 whose start has type `dimension<i * 2 ∈ [0, 3)>` is proved valid for
+    /// any representable source extent. An in-bounds tile of extent 1 at the constant start 4 of an `f32[4]` source
+    /// retains the check.
     ///
     /// An operation without the check rejects subsequent type inference requests that would require it, rather than
     /// silently changing its effects. Calling this function again recomputes the requirement for a different
@@ -172,7 +173,12 @@ impl TileLoadOperation {
         self.requires_runtime_assertion = true;
         self.infer_output_types(input_types, &[])?;
         let source = self.source_type(input_types)?;
-        self.requires_runtime_assertion = !self.has_valid_windows(&input_types[1..self.block_shape.len() + 1], &source);
+        self.requires_runtime_assertion = !has_valid_windows(
+            self.boundary_policy,
+            &input_types[1..self.block_shape.len() + 1],
+            &self.block_shape,
+            &source,
+        );
         Ok(self)
     }
 
@@ -218,18 +224,6 @@ impl TileLoadOperation {
             &input_types[self.block_shape.len() + 2..].iter().collect::<Vec<_>>(),
             ReferenceAccessMode::Read,
         )
-    }
-
-    /// Returns whether the dimension types `starts` prove that the window of every axis is valid in the static
-    /// `source` view, using only their bounds. Refer to [`Self::with_input_types`] for the rule.
-    fn has_valid_windows(&self, starts: &[ArrayIrType], source: &ArrayType) -> bool {
-        let shape = source.static_shape().unwrap();
-        starts.iter().zip(&self.block_shape).zip(shape.dimensions()).all(|((start, &block), &extent)| {
-            let ArrayIrType::Dimension(start) = start else { unreachable!() };
-            start.maximum_extent().and_then(|maximum| maximum.checked_add(block)).is_some_and(|limit| {
-                limit <= MAX_DIMENSION_EXTENT && (self.boundary_policy == BoundaryPolicy::Masked || limit <= extent)
-            })
-        })
     }
 }
 
@@ -307,7 +301,9 @@ impl Operation for TileLoadOperation {
                 other.memory(),
             )));
         }
-        if !self.requires_runtime_assertion && !self.has_valid_windows(&input_types[1..rank + 1], &source) {
+        if !self.requires_runtime_assertion
+            && !has_valid_windows(self.boundary_policy, &input_types[1..rank + 1], &self.block_shape, &source)
+        {
             return Err(TypeError::invalid(format!(
                 "`{TILE_LOAD_OPERATION_NAME}` was constructed without a runtime window check but these input types \
                  require one",
@@ -476,24 +472,16 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
         let shape = source_type.referent().static_shape().unwrap();
         let mut axes = Vec::with_capacity(self.block_shape.len());
         let mut padding = Vec::with_capacity(self.block_shape.len());
-        for ((start, &block), &extent) in inputs[1..rank + 1].iter().zip(&self.block_shape).zip(shape.dimensions()) {
+        for (axis, ((start, &block), &extent)) in
+            inputs[1..rank + 1].iter().zip(&self.block_shape).zip(shape.dimensions()).enumerate()
+        {
             let ArrayIrValue::Dimension(start) = start else { unreachable!() };
-            let start = start.extent();
-            let limit = start.checked_add(block).filter(|&limit| limit <= MAX_DIMENSION_EXTENT).ok_or_else(|| {
-                TypeError::invalid(format!(
-                    "`{TILE_LOAD_OPERATION_NAME}` window limit exceeds the canonical dimension width",
-                ))
-            })?;
-            if self.boundary_policy == BoundaryPolicy::InBounds && limit > extent {
-                return Err(TypeError::invalid(format!(
-                    "`{TILE_LOAD_OPERATION_NAME}` in-bounds window exceeds the source extent",
-                ))
-                .into());
-            }
-            let valid_start = start.min(extent);
-            let valid_size = limit.min(extent).saturating_sub(valid_start);
-            axes.push(ArraySliceAxis::new(valid_start, valid_size, 1));
-            padding.push((block - valid_size) as i64);
+            let slice = self
+                .boundary_policy
+                .window_axis(axis, start.extent(), block, extent)
+                .map_err(ProgramError::custom)?;
+            padding.push((block - slice.size()) as i64);
+            axes.push(slice);
         }
         let selected = source.with_transform(ArrayReferenceTransform::Slice { axes })?.read()?;
         let unsharded_selected = Array::new_unchecked(
@@ -578,10 +566,10 @@ impl TileStoreOperation {
     /// Returns this [`TileStoreOperation`] with its runtime window check requirement recomputed from the provided
     /// input types, after validating the complete input signature.
     ///
-    /// The window of an axis is proved valid when the largest start that its dimension type admits plus the tile
-    /// extent fits [`MAX_DIMENSION_EXTENT`] and, under [`BoundaryPolicy::InBounds`], also the extent of the
-    /// destination view along that axis. When every axis is proved, the returned operation is free of
-    /// [`EffectClass::OrderedAssertion`]. Otherwise, it retains that effect, because its execution can fail.
+    /// The destination extent and the largest possible window limit on each axis must fit [`MAX_DIMENSION_EXTENT`].
+    /// Under [`BoundaryPolicy::InBounds`], that limit must also fit the destination extent. When the bounds of the
+    /// start types prove these conditions on every axis, the returned operation is free of
+    /// [`EffectClass::OrderedAssertion`]. Otherwise, it retains that effect because its execution can fail.
     ///
     /// An operation without the check rejects subsequent type inference requests that would require it, rather than
     /// silently changing its effects. Calling this function again recomputes the requirement for a different
@@ -594,8 +582,12 @@ impl TileStoreOperation {
         self.requires_runtime_assertion = true;
         self.infer_output_types(input_types, &[])?;
         let destination = self.destination_type(input_types)?;
-        self.requires_runtime_assertion =
-            !self.has_valid_windows(&input_types[1..self.block_shape.len() + 1], &destination);
+        self.requires_runtime_assertion = !has_valid_windows(
+            self.boundary_policy,
+            &input_types[1..self.block_shape.len() + 1],
+            &self.block_shape,
+            &destination,
+        );
         Ok(self)
     }
 
@@ -641,18 +633,6 @@ impl TileStoreOperation {
             &input_types[self.block_shape.len() + 2..].iter().collect::<Vec<_>>(),
             ReferenceAccessMode::Write,
         )
-    }
-
-    /// Returns whether the dimension types `starts` prove that the window of every axis is valid in the static
-    /// `destination` view, using only their bounds. Refer to [`Self::with_input_types`] for the rule.
-    fn has_valid_windows(&self, starts: &[ArrayIrType], destination: &ArrayType) -> bool {
-        let shape = destination.static_shape().unwrap();
-        starts.iter().zip(&self.block_shape).zip(shape.dimensions()).all(|((start, &block), &extent)| {
-            let ArrayIrType::Dimension(start) = start else { unreachable!() };
-            start.maximum_extent().and_then(|maximum| maximum.checked_add(block)).is_some_and(|limit| {
-                limit <= MAX_DIMENSION_EXTENT && (self.boundary_policy == BoundaryPolicy::Masked || limit <= extent)
-            })
-        })
     }
 }
 
@@ -730,7 +710,9 @@ impl Operation for TileStoreOperation {
                 tile.memory(),
             )));
         }
-        if !self.requires_runtime_assertion && !self.has_valid_windows(&input_types[1..rank + 1], &destination) {
+        if !self.requires_runtime_assertion
+            && !has_valid_windows(self.boundary_policy, &input_types[1..rank + 1], &self.block_shape, &destination)
+        {
             return Err(TypeError::invalid(format!(
                 "`{TILE_STORE_OPERATION_NAME}` was constructed without a runtime window check but these input types \
                  require one",
@@ -907,18 +889,12 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
             inputs[1..rank + 1].iter().zip(&self.block_shape).zip(shape.dimensions()).enumerate()
         {
             let ArrayIrValue::Dimension(start) = start else { unreachable!() };
-            let start = start.extent();
-            let limit = start
-                .checked_add(block)
-                .filter(|&limit| limit <= MAX_DIMENSION_EXTENT)
-                .ok_or_else(|| ProgramError::custom(BlockMappingError::Overflow { boundary: "window limit", axis }))?;
-            if self.boundary_policy == BoundaryPolicy::InBounds && limit > extent {
-                return Err(ProgramError::custom(BlockMappingError::OutOfBounds { axis, start, limit, extent }));
-            }
-            let valid_start = start.min(extent);
-            let valid_size = limit.min(extent).saturating_sub(valid_start);
-            axes.push(ArraySliceAxis::new(valid_start, valid_size, 1));
-            valid_sizes.push(valid_size);
+            let slice = self
+                .boundary_policy
+                .window_axis(axis, start.extent(), block, extent)
+                .map_err(ProgramError::custom)?;
+            valid_sizes.push(slice.size());
+            axes.push(slice);
         }
         if valid_sizes.contains(&0) {
             return Ok(vec![]);
@@ -940,23 +916,46 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
     }
 }
 
+/// Returns whether the upper bounds of a validated tile operation's start types prove every window valid.
+/// Each limit increases with its start, so checking the largest admitted start on an axis covers smaller starts.
+fn has_valid_windows(
+    boundary: BoundaryPolicy,
+    starts: &[ArrayIrType],
+    block_shape: &[usize],
+    view: &ArrayType,
+) -> bool {
+    let shape = view.static_shape().unwrap();
+    starts
+        .iter()
+        .zip(block_shape)
+        .zip(shape.dimensions())
+        .enumerate()
+        .all(|(axis, ((start, &block), &extent))| {
+            let ArrayIrType::Dimension(start) = start else { unreachable!() };
+            start
+                .maximum_extent()
+                .is_some_and(|maximum| boundary.window_axis(axis, maximum, block, extent).is_ok())
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
     use ryft_core::{
-        AddOperation, ArrayIrOperation, ArrayOperation, ArrayReference, ArrayReferenceTransformIndex,
-        BroadcastOperation, ConcatenateOperation, Context, Dimension, DimensionBounds, DimensionType, DimensionValue,
-        DotOperation, GatherDimensionNumbers, GatherMode, GatherOperation, InstructionId, Layout, LogicalMesh, Memory,
-        MeshAxis, Placeholder, ProgramBuilder, ReferenceReadOperation, ReferenceRoot, ReferenceType,
-        ReferenceWriteOperation, ScatterDimensionNumbers, ScatterMode, ScatterOperation, ScatterReductionKind,
-        SelectOperation, StridedLayout, check_operation_type_inference,
+        AddOperation, ArrayIrOperation, ArrayOperation, ArrayReference, ArrayReferenceTransformIndex, ArraySliceAxis,
+        BroadcastOperation, ConcatenateOperation, Context, Dimension, DimensionBounds, DimensionError, DimensionType,
+        DimensionValue, DotOperation, GatherDimensionNumbers, GatherMode, GatherOperation, InstructionId, Layout,
+        LogicalMesh, Memory, MeshAxis, Placeholder, ProgramBuilder, ReferenceReadOperation, ReferenceRoot,
+        ReferenceType, ReferenceWriteOperation, ScatterDimensionNumbers, ScatterMode, ScatterOperation,
+        ScatterReductionKind, SelectOperation, StridedLayout, check_operation_type_inference,
     };
 
     use crate::authoring::{tiled_call, whole_array_parameter};
     use crate::calls::{KernelCallOperation, KernelDefinition, KernelError};
     use crate::grids::Grid;
     use crate::initialization::{KernelInitializationError, validate_kernel_initialization};
+    use crate::mappings::BlockMappingError;
     use crate::operations::KernelOperation;
     use crate::validation::KernelParameterAccess;
 
@@ -1508,17 +1507,17 @@ mod tests {
             let in_bounds = tile_load_definition(1, BoundaryPolicy::InBounds, 4, refined);
             assert_eq!(
                 in_bounds.interpret(vec![source.clone()], 1),
-                Err(ProgramError::Type(TypeError::invalid(format!(
-                    "`{TILE_LOAD_OPERATION_NAME}` in-bounds window exceeds the source extent",
-                )))),
+                Err(ProgramError::custom(BlockMappingError::OutOfBounds { axis: 0, start: 4, limit: 5, extent: 4 })),
             );
             assert!(in_bounds.effects().classes().contains(EffectClass::OrderedAssertion));
             let masked = tile_load_definition(1, BoundaryPolicy::Masked, MAX_DIMENSION_EXTENT, refined);
             assert_eq!(
                 masked.interpret(vec![source.clone()], 1),
-                Err(ProgramError::Type(TypeError::invalid(format!(
-                    "`{TILE_LOAD_OPERATION_NAME}` window limit exceeds the canonical dimension width",
-                )))),
+                Err(ProgramError::custom(BlockMappingError::WindowLimitOverflow {
+                    axis: 0,
+                    start: MAX_DIMENSION_EXTENT,
+                    block_extent: 1,
+                })),
             );
             assert!(masked.effects().classes().contains(EffectClass::OrderedAssertion));
         }
@@ -1617,11 +1616,31 @@ mod tests {
         );
         assert_eq!(
             context.bind(TileLoadOperation::new(vec![2, 2], BoundaryPolicy::InBounds).unwrap(), vec![], &inputs),
-            Err(ProgramError::Type(TypeError::invalid(format!(
-                "`{TILE_LOAD_OPERATION_NAME}` in-bounds window exceeds the source extent",
-            )))),
+            Err(ProgramError::custom(BlockMappingError::OutOfBounds { axis: 0, start: 1, limit: 3, extent: 2 })),
         );
         assert_eq!(source.read().unwrap().elements::<i32>().unwrap(), vec![1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn test_tile_load_operation_interpretation_rejects_oversized_view_extent() -> Result<(), ProgramError> {
+        let Some(extent) = MAX_DIMENSION_EXTENT.checked_add(1) else { return Ok(()) };
+        // The empty first axis lets us exercise the second axis's width without allocating any elements.
+        let source = ArrayReference::new(Array::new(ArrayType::new_static(DataType::I32, [0, extent]), vec![])?);
+        let start = ArrayIrValue::Dimension(DimensionValue::constant(0)?);
+        let inputs = [ArrayIrValue::Reference(source), start.clone(), start, ArrayIrValue::Array(Array::scalar(0i32)?)];
+        let operation = TileLoadOperation::new(vec![0, 1], BoundaryPolicy::Masked)?
+            .with_input_types(&inputs.iter().map(|value| value.r#type().into_owned()).collect::<Vec<_>>())?;
+        assert!(operation.requires_runtime_assertion());
+
+        let context = EagerContext::<ArrayIrValue<Array>, KernelOperation>::new();
+        assert_eq!(
+            context.bind(operation, vec![], &inputs),
+            Err(ProgramError::custom(BlockMappingError::InvalidArrayExtent {
+                axis: 1,
+                source: DimensionError::ExtentExceedsBackendWidth { value: extent, maximum: MAX_DIMENSION_EXTENT },
+            })),
+        );
+        Ok(())
     }
 
     #[test]
@@ -2011,70 +2030,75 @@ mod tests {
     }
 
     #[test]
-    fn test_tile_store_operation_interpretation() {
+    fn test_tile_store_operation_interpretation() -> Result<(), ProgramError> {
         let context = EagerContext::<ArrayIrValue<Array>, KernelOperation>::new();
-        let destination = ArrayReference::new(
-            Array::from_elements(ArrayType::new_static(DataType::I32, [2, 3]), &[1i32, 2, 3, 4, 5, 6]).unwrap(),
-        );
-        let tile = Array::from_elements(ArrayType::new_static(DataType::I32, [2, 2]), &[10i32, 20, 30, 40]).unwrap();
+        let original = Array::from_elements(ArrayType::new_static(DataType::I32, [2, 3]), &[1i32, 2, 3, 4, 5, 6])?;
+        let destination = ArrayReference::new(original.clone());
+        let tile = Array::from_elements(ArrayType::new_static(DataType::I32, [2, 2]), &[10i32, 20, 30, 40])?;
         let inputs = vec![
             ArrayIrValue::Reference(destination.clone()),
-            ArrayIrValue::Dimension(DimensionValue::constant(1).unwrap()),
-            ArrayIrValue::Dimension(DimensionValue::constant(2).unwrap()),
+            ArrayIrValue::Dimension(DimensionValue::constant(1)?),
+            ArrayIrValue::Dimension(DimensionValue::constant(2)?),
             ArrayIrValue::Array(tile.clone()),
         ];
         assert_eq!(
-            context.bind(TileStoreOperation::new(vec![2, 2], BoundaryPolicy::Masked).unwrap(), vec![], &inputs),
-            Ok(vec![]),
-        );
-        assert_eq!(
-            destination.read(),
-            Ok(Array::from_elements(ArrayType::new_static(DataType::I32, [2, 3]), &[1i32, 2, 3, 4, 5, 10]).unwrap()),
-        );
-        assert_eq!(
-            context.bind(TileStoreOperation::new(vec![2, 2], BoundaryPolicy::InBounds).unwrap(), vec![], &inputs),
+            context.bind(TileStoreOperation::new(vec![2, 2], BoundaryPolicy::InBounds)?, vec![], &inputs),
             Err(ProgramError::custom(BlockMappingError::OutOfBounds { axis: 0, start: 1, limit: 3, extent: 2 })),
         );
-
-        // Fully out-of-bounds masked stores clip to an empty intersection and leave storage untouched.
+        assert_eq!(destination.read(), Ok(original));
         assert_eq!(
-            context.bind(
-                TileStoreOperation::new(vec![2, 2], BoundaryPolicy::Masked).unwrap(),
-                vec![],
-                &[
-                    ArrayIrValue::Reference(destination.clone()),
-                    ArrayIrValue::Dimension(DimensionValue::constant(2).unwrap()),
-                    ArrayIrValue::Dimension(DimensionValue::constant(0).unwrap()),
-                    ArrayIrValue::Array(tile),
-                ],
-            ),
+            context.bind(TileStoreOperation::new(vec![2, 2], BoundaryPolicy::Masked)?, vec![], &inputs),
             Ok(vec![]),
         );
         assert_eq!(
             destination.read(),
-            Ok(Array::from_elements(ArrayType::new_static(DataType::I32, [2, 3]), &[1i32, 2, 3, 4, 5, 10]).unwrap()),
+            Ok(Array::from_elements(ArrayType::new_static(DataType::I32, [2, 3]), &[1i32, 2, 3, 4, 5, 10])?),
+        );
+
+        // A masked store with an empty first axis still checks the window limit on the second axis.
+        let masked = TileStoreOperation::new(vec![2, 2], BoundaryPolicy::Masked)?;
+        let mut inputs = [
+            ArrayIrValue::Reference(destination.clone()),
+            ArrayIrValue::Dimension(DimensionValue::constant(2)?),
+            ArrayIrValue::Dimension(DimensionValue::constant(MAX_DIMENSION_EXTENT)?),
+            ArrayIrValue::Array(tile),
+        ];
+        assert_eq!(
+            context.bind(masked.clone(), vec![], &inputs),
+            Err(ProgramError::custom(BlockMappingError::WindowLimitOverflow {
+                axis: 1,
+                start: MAX_DIMENSION_EXTENT,
+                block_extent: 2,
+            })),
+        );
+        inputs[2] = ArrayIrValue::Dimension(DimensionValue::constant(0)?);
+        assert_eq!(context.bind(masked, vec![], &inputs), Ok(vec![]));
+        assert_eq!(
+            destination.read(),
+            Ok(Array::from_elements(ArrayType::new_static(DataType::I32, [2, 3]), &[1i32, 2, 3, 4, 5, 10])?),
         );
 
         // Strided destination views preserve their physical layout across masked tile stores.
         let strided_type =
             ArrayType::new_static(DataType::I32, [2, 2]).with_layout(Layout::Strided(StridedLayout::new(vec![4, 8])));
-        let strided = ArrayReference::new(Array::from_elements(strided_type.clone(), &[1i32, 2, 3, 4]).unwrap());
+        let strided = ArrayReference::new(Array::from_elements(strided_type.clone(), &[1i32, 2, 3, 4])?);
         assert_eq!(
             context.bind(
-                TileStoreOperation::new(vec![2], BoundaryPolicy::Masked).unwrap().with_transforms(vec![
+                TileStoreOperation::new(vec![2], BoundaryPolicy::Masked)?.with_transforms(vec![
                     ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Dynamic },
                 ]),
                 vec![],
                 &[
                     ArrayIrValue::Reference(strided.clone()),
-                    ArrayIrValue::Dimension(DimensionValue::constant(1).unwrap()),
-                    ArrayIrValue::Array(Array::vector(vec![70i32, 80]).unwrap()),
-                    ArrayIrValue::Array(Array::scalar(1i32).unwrap()),
+                    ArrayIrValue::Dimension(DimensionValue::constant(1)?),
+                    ArrayIrValue::Array(Array::vector(vec![70i32, 80])?),
+                    ArrayIrValue::Array(Array::scalar(1i32)?),
                 ],
             ),
             Ok(vec![]),
         );
-        assert_eq!(strided.read(), Ok(Array::from_elements(strided_type, &[1i32, 2, 3, 70]).unwrap()));
+        assert_eq!(strided.read(), Ok(Array::from_elements(strided_type, &[1i32, 2, 3, 70])?));
+        Ok(())
     }
 
     #[test]

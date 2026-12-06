@@ -1035,12 +1035,12 @@ mod tests {
         ArraySliceAxis, AssertOperation, AssertionError, BroadcastLikeOperation, ConditionOperation, Context,
         DimensionBounds, DimensionMulOperation, DimensionType, DotAlgorithm, DotAlgorithmPreset, DotInputPrecision,
         DotOperation, DotPrecision, FillLikeOperation, IotaLikeOperation, IotaOperation, Placeholder, ProgramBuilder,
-        ReferenceRead, ReferenceReadOperation, ReferenceWrite, ReferenceWriteOperation, TypeError,
+        ReferenceRead, ReferenceReadOperation, ReferenceWrite, ReferenceWriteOperation,
     };
     use ryft_kernels::{
-        Grid, GridAxis, KernelCallOperation, KernelDefinition, KernelParameterAccess, MappingExpression,
-        ParameterWindow, accumulate, mapped_call, masked_load_or, masked_store, masked_swap, whole_array_parameter,
-        window_mask,
+        BlockMappingError, Grid, GridAxis, KernelCallOperation, KernelDefinition, KernelParameterAccess,
+        MappingExpression, ParameterWindow, accumulate, mapped_call, masked_load_or, masked_store, masked_swap,
+        whole_array_parameter, window_mask,
     };
 
     use super::*;
@@ -1458,9 +1458,7 @@ mod tests {
         let definition = tile_load_definition(BoundaryPolicy::InBounds, 3, vec![]);
         assert_eq!(
             definition.interpret(vec![source], 1),
-            Err(ProgramError::Type(TypeError::invalid(format!(
-                "`{TILE_LOAD_OPERATION_NAME}` in-bounds window exceeds the source extent",
-            )))),
+            Err(ProgramError::custom(BlockMappingError::OutOfBounds { axis: 0, start: 3, limit: 5, extent: 4 })),
         );
         assert_eq!(rejection(&definition), (TILE_LOAD_OPERATION_NAME, IN_BOUNDS_REASON.to_owned()));
     }
@@ -1489,9 +1487,7 @@ mod tests {
         let definition = tile_load_definition(BoundaryPolicy::InBounds, 2, slice());
         assert_eq!(
             definition.interpret(vec![source.clone()], 1),
-            Err(ProgramError::Type(TypeError::invalid(format!(
-                "`{TILE_LOAD_OPERATION_NAME}` in-bounds window exceeds the source extent",
-            )))),
+            Err(ProgramError::custom(BlockMappingError::OutOfBounds { axis: 0, start: 2, limit: 4, extent: 3 })),
         );
         assert_eq!(rejection(&definition), (TILE_LOAD_OPERATION_NAME, IN_BOUNDS_REASON.to_owned()));
 
@@ -1505,9 +1501,11 @@ mod tests {
         let definition = tile_load_definition(BoundaryPolicy::Masked, MAX_DIMENSION_EXTENT - 1, vec![]);
         assert_eq!(
             definition.interpret(vec![source], 1),
-            Err(ProgramError::Type(TypeError::invalid(format!(
-                "`{TILE_LOAD_OPERATION_NAME}` window limit exceeds the canonical dimension width",
-            )))),
+            Err(ProgramError::custom(BlockMappingError::WindowLimitOverflow {
+                axis: 0,
+                start: MAX_DIMENSION_EXTENT - 1,
+                block_extent: 2,
+            })),
         );
         assert_eq!(
             rejection(&definition),

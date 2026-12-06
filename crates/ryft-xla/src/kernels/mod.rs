@@ -505,8 +505,9 @@ pub(crate) mod tests {
         ReferenceWrite, Sharding, ShardingError, TiledLayout, Tracer, TracingContext,
     };
     use ryft_kernels::{
-        BlockMapping, BoundaryPolicy, Grid, GridAxis, GridExecution, KernelCallOperation, KernelCompilationError,
-        KernelOperation as PortableKernelOperation, KernelParameter, KernelParameterAccess,
+        BlockMapping, BlockMappingError, BoundaryPolicy, Grid, GridAxis, GridExecution, KernelCallOperation,
+        KernelCompilationError, KernelError, KernelOperation as PortableKernelOperation, KernelParameter,
+        KernelParameterAccess,
     };
 
     use crate::lowering::programs::{ProgramLoweringExtension, ProgramLoweringOptions};
@@ -769,12 +770,10 @@ pub(crate) mod tests {
 
     #[test]
     fn test_error_from_kernel_error() {
-        let error = crate::Error::from(ryft_kernels::KernelError::ParameterRank { array_rank: 3, block_rank: 2 });
-        assert_eq!(error.to_string(), "kernel parameter has array rank 3 but block rank 2");
-        assert_eq!(
-            error.downcast_custom::<ryft_kernels::KernelError>(),
-            Some(&ryft_kernels::KernelError::ParameterRank { array_rank: 3, block_rank: 2 }),
-        );
+        let kernel_error = KernelError::Mapping(BlockMappingError::RankMismatch { block_rank: 2, array_rank: 3 });
+        let error = crate::Error::from(kernel_error.clone());
+        assert_eq!(error.to_string(), "block shape has rank 2 but the array has rank 3");
+        assert_eq!(error.downcast_custom::<KernelError>(), Some(&kernel_error));
     }
 
     #[test]

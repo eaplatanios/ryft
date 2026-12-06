@@ -380,10 +380,12 @@ pub enum ParameterWindow {
 ///
 /// Returns [`KernelError::Type`] when a whole array window has a type without a static shape, when an expression
 /// references a grid axis or prefetch value that does not exist, or when a constant block index times its block
-/// extent overflows, [`KernelError::ParameterRank`] when a window's block rank differs from its parameter's array
-/// rank, [`KernelError::Mapping`] when the number of indices or starts of a window differs from its block rank,
-/// [`KernelError::Program`] when a dimension operation rejects its inputs, and the errors of [`BlockMapping::new`],
-/// [`KernelParameter::new`], and [`KernelCallOperation::new_with_prefetch`].
+/// extent overflows. [`KernelError::Mapping`] carries [`BlockMappingError::RankMismatch`] when a window's block rank
+/// differs from its parameter's array rank, [`BlockMappingError::OutputCountMismatch`] when the number of indices or
+/// starts differs from the block rank, or [`BlockMappingError::InvalidBlockExtent`] when a block extent exceeds
+/// [`MAX_DIMENSION_EXTENT`]. A dimension operation that rejects its inputs returns [`KernelError::Program`].
+/// Propagates the errors of [`BlockMapping::new`], [`KernelParameter::new`], and
+/// [`KernelCallOperation::new_with_prefetch`].
 pub fn mapped_call(
     grid: Grid,
     parameters: Vec<(ArrayType, KernelParameterAccess, ParameterWindow)>,
@@ -428,13 +430,7 @@ pub fn mapped_call(
                     (shape.dimensions().to_vec(), BoundaryPolicy::InBounds, starts)
                 }
                 ParameterWindow::BlockIndices { block_shape, boundary, indices } => {
-                    if r#type.rank() != block_shape.len() {
-                        return Err(KernelError::ParameterRank {
-                            array_rank: r#type.rank(),
-                            block_rank: block_shape.len(),
-                        });
-                    }
-                    validate_window_rank(&block_shape, &indices)?;
+                    validate_window_shape(r#type.rank(), &block_shape, indices.len())?;
                     let starts = indices
                         .iter()
                         .zip(&block_shape)
@@ -461,13 +457,7 @@ pub fn mapped_call(
                     (block_shape, boundary, starts)
                 }
                 ParameterWindow::ElementStarts { block_shape, boundary, starts } => {
-                    if r#type.rank() != block_shape.len() {
-                        return Err(KernelError::ParameterRank {
-                            array_rank: r#type.rank(),
-                            block_rank: block_shape.len(),
-                        });
-                    }
-                    validate_window_rank(&block_shape, &starts)?;
+                    validate_window_shape(r#type.rank(), &block_shape, starts.len())?;
                     let starts = starts
                         .iter()
                         .map(|start| lower_mapping_expression(&mut builder, &inputs, grid_rank, start))
@@ -1266,18 +1256,17 @@ pub fn shape_div_ceil(extent: usize, divisor: usize) -> Result<usize, KernelErro
     Ok(extent.div_ceil(divisor))
 }
 
-/// Validates that a window has one block index or element start per block axis, with the error that
-/// [`BlockMapping::new`] reports for a mapping whose outputs differ from its block rank.
-fn validate_window_rank(block_shape: &[usize], expressions: &[MappingExpression]) -> Result<(), KernelError> {
-    if expressions.len() != block_shape.len() {
-        return Err(BlockMappingError::RankMismatch {
-            boundary: "output",
-            expected: block_shape.len(),
-            actual: expressions.len(),
-        }
-        .into());
+/// Validates the block rank, output count, and extents before lowering any index or start expressions.
+fn validate_window_shape(
+    array_rank: usize,
+    block_shape: &[usize],
+    expression_count: usize,
+) -> Result<(), BlockMappingError> {
+    let block_rank = block_shape.len();
+    if block_rank != array_rank {
+        return Err(BlockMappingError::RankMismatch { block_rank, array_rank });
     }
-    Ok(())
+    BlockMapping::validate_block_shape(block_shape, expression_count)
 }
 
 /// Lowers `expression` into `builder`, whose inputs `inputs` are the grid coordinates followed by the prefetched
@@ -2094,8 +2083,7 @@ mod tests {
                 "kernel mapping expression references scalar prefetch 0, but the call has 0 scalar prefetch values",
             ))),
         );
-        // A mismatch between the parameter's array rank and `block_shape.len()` is reported as `ParameterRank`
-        // before checking `indices.len() == block_shape.len()`.
+        // Both window forms validate the block rank before counting the expressions that select its starts.
         assert_eq!(
             mapped_call(
                 grid(),
@@ -2110,7 +2098,7 @@ mod tests {
                 )],
                 vec![],
             ),
-            Err(KernelError::ParameterRank { array_rank: 1, block_rank: 2 }),
+            Err(KernelError::Mapping(BlockMappingError::RankMismatch { block_rank: 2, array_rank: 1 })),
         );
         assert_eq!(
             mapped_call(
@@ -2126,7 +2114,7 @@ mod tests {
                 )],
                 vec![],
             ),
-            Err(KernelError::ParameterRank { array_rank: 1, block_rank: 2 }),
+            Err(KernelError::Mapping(BlockMappingError::RankMismatch { block_rank: 2, array_rank: 1 })),
         );
         assert_eq!(
             mapped_call(
@@ -2138,7 +2126,7 @@ mod tests {
                 )],
                 vec![],
             ),
-            Err(KernelError::Mapping(BlockMappingError::RankMismatch { boundary: "output", expected: 1, actual: 2 })),
+            Err(KernelError::Mapping(BlockMappingError::OutputCountMismatch { expected: 1, actual: 2 })),
         );
         let dynamic = ArrayType::new(
             DataType::I32,
@@ -2150,6 +2138,31 @@ mod tests {
                 "kernel parameter 0 with a whole array window requires a static shape",
             ))),
         );
+    }
+
+    #[test]
+    fn test_mapped_call_rejects_oversized_block_extent() -> Result<(), KernelError> {
+        if let Some(extent) = MAX_DIMENSION_EXTENT.checked_add(1) {
+            // The declared extent must be diagnosed before it is used to scale the grid coordinate.
+            let grid = Grid::new(vec![GridAxis::parallel(2)])?;
+            let window = ParameterWindow::BlockIndices {
+                block_shape: vec![1, extent],
+                boundary: BoundaryPolicy::Masked,
+                indices: vec![MappingExpression::Constant(0), MappingExpression::GridCoordinate(0)],
+            };
+            assert_eq!(
+                mapped_call(
+                    grid,
+                    vec![(ArrayType::new_static(DataType::I32, [2, 4]), KernelParameterAccess::ReadOnly, window)],
+                    vec![],
+                ),
+                Err(KernelError::Mapping(BlockMappingError::InvalidBlockExtent {
+                    axis: 1,
+                    source: DimensionError::ExtentExceedsBackendWidth { value: extent, maximum: MAX_DIMENSION_EXTENT },
+                })),
+            );
+        }
+        Ok(())
     }
 
     #[test]

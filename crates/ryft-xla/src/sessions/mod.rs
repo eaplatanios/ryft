@@ -127,6 +127,7 @@ use crate::arrays::placement::place_operation_bindings;
 use crate::arrays::retained::SessionConstant;
 use crate::arrays::statistics::ArrayTracker;
 use crate::compilation::keys::{EagerDispatchKey, EagerDispatchQuery};
+use crate::compilation::profiling::validate_profile_guided_client;
 use crate::compilation::programs::EagerDispatch;
 use crate::lowering::programs::{
     CallTraversal, ProgramSessionConstants, RegionLoweringExtension, RegionPlacementRequestsExtension,
@@ -142,7 +143,8 @@ use crate::sessions::synchronization::{SessionWorkTracker, WorkReservation};
 use crate::{
     Array, ArrayError, ArrayShard, ArrayStatistics, ArrayTypeExtension, CompilationOptions, CompositeReplacement,
     Constant, Dimension, DistributedRuntime, Error, FromPjrt, LiveArray, Operation, PRINT_CUSTOM_CALL_TARGET,
-    PrintSink, ProgramLoweringOperation, RetainedArray, SessionCompilationOptions, Type, Value,
+    PrintSink, ProfileGuidedOptimizationOptions, ProgramLoweringOperation, RetainedArray, SessionCompilationOptions,
+    Type, Value,
 };
 
 pub mod effects;
@@ -325,6 +327,8 @@ impl Session {
             lowering_rules: LoweringRules::default(),
             value_comparison: true,
             remote_devices: Vec::new(),
+            profile_guided_optimization: None,
+            profile_guided_client_validation: true,
         }
     }
 
@@ -1002,6 +1006,14 @@ impl Session {
     #[inline]
     pub(crate) fn host_padding_byte_limit(&self) -> usize {
         self.state.host_padding_byte_limit
+    }
+
+    /// Returns the policy with which the functions that [`jit`](crate::jit) creates in this session optimize
+    /// themselves with profiles of their own executions, or [`None`] if they do not. Refer to
+    /// [`SessionBuilder::profile_guided_optimization`] for more information.
+    #[inline]
+    pub fn profile_guided_optimization(&self) -> Option<ProfileGuidedOptimizationOptions> {
+        self.state.profile_guided_optimization
     }
 
     /// Returns the [`LoweringRule`]s that everything that this session lowers uses.
@@ -2705,6 +2717,10 @@ struct SessionState {
     /// Refer to [`SessionBuilder::host_padding_byte_limit`] for more information.
     host_padding_byte_limit: usize,
 
+    /// Policy of the profile-guided optimization of the functions that [`jit`](crate::jit) creates in the session,
+    /// if any. Refer to [`SessionBuilder::profile_guided_optimization`] for more information.
+    profile_guided_optimization: Option<ProfileGuidedOptimizationOptions>,
+
     /// [`LoweringRule`]s that everything that the session lowers uses, which are the built-in rules unless
     /// [`SessionBuilder::lowering_rule`] or [`SessionBuilder::named_composite_lowering_rule`] registered others.
     lowering_rules: LoweringRules,
@@ -2815,6 +2831,16 @@ pub struct SessionBuilder {
     /// [`Self::distributed_runtime`]. No public function sets them, so that the processes of a job cannot declare
     /// different devices. The tests of this crate declare them to stand for several processes without a job.
     remote_devices: Vec<Device>,
+
+    /// Policy of the profile-guided optimization of the functions that [`jit`](crate::jit) creates in the session,
+    /// if the caller supplied one. Refer to [`Self::profile_guided_optimization`] for more information.
+    profile_guided_optimization: Option<ProfileGuidedOptimizationOptions>,
+
+    /// Whether [`Self::build`] validates that the client of the session can profile when
+    /// [`Self::profile_guided_optimization`] supplied a policy. No public function turns the validation off, so that
+    /// a policy never silently does nothing. The tests of this crate turn it off to follow the lifecycle of a function
+    /// on a CPU client, which cannot profile.
+    profile_guided_client_validation: bool,
 }
 
 impl SessionBuilder {
@@ -3117,6 +3143,40 @@ impl SessionBuilder {
         self
     }
 
+    /// Makes every function that [`jit`](crate::jit) creates in the session optimize itself with profiles of its own
+    /// executions, as [`CompiledFunction::profile_guided`](crate::CompiledFunction::profile_guided) does for one
+    /// compiled function and as JAX does for every `jax.jit` function under `jax_enable_pgle`. Each executable
+    /// specialization that such a function compiles gets its own lifecycle with the policy `options`. Its first
+    /// executions run under the profiler and wait for their own completion, the execution that collects the last
+    /// required profile recompiles the specialization with the aggregated profile before it returns, and the later
+    /// executions run the optimized executable. Refer to [`ProfileGuidedFunction`](crate::ProfileGuidedFunction) for
+    /// the lifecycle, including the persisted profiles that it restores and the agreement among the processes of a
+    /// program whose mesh includes devices of several of them. By default, a session has no policy.
+    ///
+    /// [`jit`](crate::jit) gives the policy to the options of its function when they have none, so a function with
+    /// a policy of its own (i.e., through [`CompilationOptions::with_profile_guided_optimization`]) follows that one
+    /// in every session. Only [`CompiledFunctionDispatcher::execute`](crate::CompiledFunctionDispatcher::execute)
+    /// follows a policy. The following keep their behavior:
+    ///
+    ///   - Functions that [`compile`](crate::compile) creates, which optimize themselves only through
+    ///     [`CompiledFunction::profile_guided`](crate::CompiledFunction::profile_guided).
+    ///   - Functions that bind external references (e.g., the ones that [`jit_statefully`](crate::jit_statefully)
+    ///     creates).
+    ///   - Calls of a function inside a trace or a transform (e.g.,
+    ///     [`CompiledFunctionDispatcher::call`](crate::CompiledFunctionDispatcher::call)), which become part of the
+    ///     enclosing program, and operations that the session applies eagerly.
+    ///   - Functions whose compilation options already carry a profile (i.e., through
+    ///     [`CompilationOptions::with_feedback_directed_profile`]).
+    ///
+    /// [`Self::build`] fails if the client of the session cannot profile, which requires a CUDA or ROCm platform and
+    /// the PJRT profiler extension, so a program that also runs on other platforms supplies a policy only on the ones
+    /// that can profile.
+    #[inline]
+    pub fn profile_guided_optimization(mut self, options: ProfileGuidedOptimizationOptions) -> Self {
+        self.profile_guided_optimization = Some(options);
+        self
+    }
+
     /// Builds a [`Session`] with a fresh effect scope.
     ///
     /// # Errors
@@ -3154,6 +3214,10 @@ impl SessionBuilder {
                 .into());
             }
         };
+
+        if self.profile_guided_optimization.is_some() && self.profile_guided_client_validation {
+            validate_profile_guided_client(client)?;
+        }
 
         let compilation_cache = match self.disk_cache {
             None => self.compilation_cache,
@@ -3226,6 +3290,7 @@ impl SessionBuilder {
                 array_tracker: Arc::new(ArrayTracker::new(self.live_array_tracking)),
                 host_upload_workers: HostUploadWorkers::default(),
                 host_padding_byte_limit: self.host_padding_byte_limit,
+                profile_guided_optimization: self.profile_guided_optimization,
                 lowering_rules: self.lowering_rules,
                 value_comparison: ValueComparisonState {
                     enabled: self.value_comparison,
@@ -3506,8 +3571,9 @@ pub(crate) mod tests {
         values_from_bytes, values_to_bytes,
     };
     use crate::{
-        ArrayCompilationTracer, CompiledFunction, CompiledFunctionDispatcher, Dimension, ExecutionError, FromPjrt,
-        LoweringError, LoweringRuleContext, PlacementOptions, PrintCapture, Reference, compile, jit,
+        ArrayCompilationTracer, CompilationError, CompiledFunction, CompiledFunctionDispatcher, Dimension,
+        ExecutionError, FromPjrt, LoweringError, LoweringRuleContext, PlacementOptions, PrintCapture, Reference,
+        compile, jit,
     };
 
     use super::*;
@@ -3546,6 +3612,22 @@ pub(crate) mod tests {
     impl DeclareRemoteDevices for SessionBuilder {
         fn remote_devices<D: IntoIterator<Item = Device>>(mut self, devices: D) -> Self {
             self.remote_devices = devices.into_iter().collect();
+            self
+        }
+    }
+
+    /// Profile-guided optimization on a [`SessionBuilder`] whose client cannot profile, for tests that follow the
+    /// lifecycle of a function on a CPU client, where every profiling attempt fails and the function keeps executing
+    /// its baseline. Sessions outside of these tests are built only with clients that can profile.
+    pub(crate) trait SkipProfileGuidedClientValidation {
+        /// Makes [`SessionBuilder::build`] accept a policy of [`SessionBuilder::profile_guided_optimization`] without
+        /// validating that the client of the session can profile.
+        fn without_profile_guided_client_validation(self) -> Self;
+    }
+
+    impl SkipProfileGuidedClientValidation for SessionBuilder {
+        fn without_profile_guided_client_validation(mut self) -> Self {
+            self.profile_guided_client_validation = false;
             self
         }
     }
@@ -9099,6 +9181,29 @@ pub(crate) mod tests {
             assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![1.0, 2.0]);
             assert_eq!(session.cached_program_count(), program_count, "{limit:?}");
         }
+    }
+
+    #[test]
+    fn test_session_builder_profile_guided_optimization() {
+        let client = cpu_client(1);
+        let options = ProfileGuidedOptimizationOptions::new(2, 3).unwrap();
+
+        // A session has no policy by default.
+        assert_eq!(Session::builder().client(client).build().unwrap().profile_guided_optimization(), None);
+
+        // The client of a session with a policy must be able to profile, which a CPU client is not.
+        assert!(matches!(
+            Session::builder().client(client).profile_guided_optimization(options).build(),
+            Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
+                if reason == "profile-guided optimization requires a CUDA or ROCm PJRT platform, but found `cpu`",
+        ));
+        let session = Session::builder()
+            .client(client)
+            .profile_guided_optimization(options)
+            .without_profile_guided_client_validation()
+            .build()
+            .unwrap();
+        assert_eq!(session.profile_guided_optimization(), Some(options));
     }
 
     #[test]

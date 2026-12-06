@@ -267,7 +267,7 @@ mod tests {
     use crate::grids::{Grid, GridAxis, GridExecution};
     use crate::indexing::{TileLoadOperation, TileStoreOperation};
     use crate::interpretation::DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS;
-    use crate::mappings::BoundaryPolicy;
+    use crate::mappings::{BlockMappingError, BoundaryPolicy};
     use crate::memory::{
         AsyncCopyOperation, MaskedAtomicAddUpdateOperation, MaskedLoadOperation, MaskedStoreOperation,
         MaskedSwapOperation, ScratchOperation, WaitOperation, WindowMaskOperation,
@@ -378,9 +378,10 @@ mod tests {
                 .to_string(),
             "encountered malformed program: missing entry region",
         );
+        let kernel = KernelError::Mapping(BlockMappingError::RankMismatch { block_rank: 1, array_rank: 2 });
         assert_eq!(
-            KernelSerializationError::Kernel(KernelError::ParameterRank { array_rank: 2, block_rank: 1 }).to_string(),
-            "kernel parameter has array rank 2 but block rank 1",
+            KernelSerializationError::from(kernel).to_string(),
+            "block shape has rank 1 but the array has rank 2",
         );
     }
 

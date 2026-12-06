@@ -104,9 +104,6 @@ pub enum KernelError {
     #[error("kernel body instruction {instruction} applies `{operation}`, which kernel bodies do not support")]
     UnsupportedOperation { operation: &'static str, instruction: InstructionId },
 
-    #[error("kernel parameter has array rank {array_rank} but block rank {block_rank}")]
-    ParameterRank { array_rank: usize, block_rank: usize },
-
     #[error("kernel parameter {parameter} mapping takes {actual} inputs but the call requires {expected}")]
     MappingInputCount {
         parameter: usize,
@@ -177,15 +174,14 @@ impl KernelParameter {
     ///
     /// # Errors
     ///
-    /// Returns [`KernelError::ParameterRank`] when the block rank of `mapping` differs from the rank of `type`, and
-    /// [`KernelError::Type`] when `type` has a non-physical element data type, a dynamic shape, or a sharding, or when
-    /// the slice or padding type rules reject the block.
+    /// Returns [`KernelError::Mapping`] with [`BlockMappingError::RankMismatch`] when the block rank of `mapping`
+    /// differs from the rank of `type`. Returns [`KernelError::Type`] when `type` has a non-physical element data type,
+    /// a dynamic shape, or a sharding, or when the slice or padding type rules reject the block.
     pub fn new(r#type: ArrayType, access: KernelParameterAccess, mapping: BlockMapping) -> Result<Self, KernelError> {
-        if r#type.rank() != mapping.block_shape().len() {
-            return Err(KernelError::ParameterRank {
-                array_rank: r#type.rank(),
-                block_rank: mapping.block_shape().len(),
-            });
+        let block_rank = mapping.rank();
+        let array_rank = r#type.rank();
+        if block_rank != array_rank {
+            return Err(BlockMappingError::RankMismatch { block_rank, array_rank }.into());
         }
         if matches!(r#type.data_type(), DataType::Token | DataType::Zero) {
             return Err(TypeError::invalid(format!(
@@ -1879,22 +1875,18 @@ mod tests {
         assert_eq!(KernelError::Type(r#type.clone()).to_string(), r#type.to_string());
         let grid = GridError::Axis(AxisError::EmptyAxisName);
         assert_eq!(KernelError::Grid(grid.clone()).to_string(), grid.to_string());
-        let mapping = BlockMappingError::UnsupportedOperation { operation: REFERENCE_READ_OPERATION_NAME };
+        let instruction = InstructionId::new(RegionId::new(0), 1);
+        let mapping = BlockMappingError::UnsupportedOperation { operation: REFERENCE_READ_OPERATION_NAME, instruction };
         assert_eq!(KernelError::Mapping(mapping.clone()).to_string(), mapping.to_string());
         let validation = KernelValidationError::UndeclaredReferenceParameter { input_index: 0 };
         assert_eq!(KernelError::Validation(validation.clone()).to_string(), validation.to_string());
 
-        let instruction = InstructionId::new(RegionId::new(0), 1);
         assert_eq!(
             KernelError::UnsupportedOperation { operation: SHARD_MAP_OPERATION_NAME, instruction }.to_string(),
             format!(
                 "kernel body instruction ^0[1] applies `{SHARD_MAP_OPERATION_NAME}`, which kernel bodies do not \
                  support",
             ),
-        );
-        assert_eq!(
-            KernelError::ParameterRank { array_rank: 1, block_rank: 0 }.to_string(),
-            "kernel parameter has array rank 1 but block rank 0",
         );
         assert_eq!(
             KernelError::MappingInputCount { parameter: 0, expected: 1, actual: 0 }.to_string(),
@@ -1916,14 +1908,14 @@ mod tests {
     fn test_kernel_parameter_new() {
         let parameter = parameter(KernelParameterAccess::ReadOnly);
         assert_eq!(parameter.r#type().as_ref(), &ArrayType::scalar(DataType::I32));
-        let error = KernelParameter::new(
-            ArrayType::new_static(DataType::I32, [2]),
-            KernelParameterAccess::ReadOnly,
-            scalar_mapping(),
-        )
-        .unwrap_err();
-        assert_eq!(error, KernelError::ParameterRank { array_rank: 1, block_rank: 0 });
-        assert_eq!(error.to_string(), "kernel parameter has array rank 1 but block rank 0");
+        assert_eq!(
+            KernelParameter::new(
+                ArrayType::new_static(DataType::I32, [2]),
+                KernelParameterAccess::ReadOnly,
+                scalar_mapping(),
+            ),
+            Err(KernelError::Mapping(BlockMappingError::RankMismatch { block_rank: 0, array_rank: 1 })),
+        );
     }
 
     #[test]
@@ -2148,7 +2140,7 @@ mod tests {
 
         assert_eq!(
             original.with_type(ArrayType::scalar(DataType::F32)),
-            Err(KernelError::ParameterRank { array_rank: 0, block_rank: 1 }),
+            Err(KernelError::Mapping(BlockMappingError::RankMismatch { block_rank: 1, array_rank: 0 })),
         );
     }
 
@@ -2183,7 +2175,7 @@ mod tests {
 
         assert_eq!(
             original.with_mapping(scalar_mapping()),
-            Err(KernelError::ParameterRank { array_rank: 1, block_rank: 0 }),
+            Err(KernelError::Mapping(BlockMappingError::RankMismatch { block_rank: 0, array_rank: 1 })),
         );
     }
 
@@ -3161,7 +3153,7 @@ mod tests {
             (
                 BoundaryPolicy::Masked,
                 MAX_DIMENSION_EXTENT,
-                BlockMappingError::Overflow { boundary: "window limit", axis: 0 },
+                BlockMappingError::WindowLimitOverflow { axis: 0, start: MAX_DIMENSION_EXTENT, block_extent: 1 },
             ),
         ] {
             let operation = mapped_call(
