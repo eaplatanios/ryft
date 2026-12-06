@@ -1,7 +1,7 @@
 //! Block mappings, which select the window of a full array that each program of a kernel call accesses.
 //!
-//! Every [`KernelParameter`](crate::calls::KernelParameter) of a kernel call owns a [`BlockMapping`], which consists of
-//! a pure dimension program (i.e., an ordinary Ryft [`FlatProgram`] over dimension values), a static block shape, and
+//! Every [`KernelParameter`](crate::KernelParameter) of a kernel call owns a [`BlockMapping`], which consists of a
+//! pure dimension program (i.e., an ordinary Ryft [`FlatProgram`] over dimension values), a static block shape, and
 //! a [`BoundaryPolicy`]. The inputs of the program are the grid coordinates of one program followed by the scalar
 //! prefetched dimensions of the call, and its outputs are one element start per block axis (i.e., element offsets,
 //! not tile numbers). The window of that program starts at those element starts and has the block shape as its
@@ -9,46 +9,46 @@
 //!
 //! [`BlockMapping::new`] admits only dimension values and dimension operations without attached regions, including
 //! dimension requirements. A mapping therefore contains no arrays, references, or control flow, and it can have no
-//! reference or device effect. Its arithmetic is the checked dimension arithmetic of `ryft-core`, so overflow
-//! is reported as an error instead of wrapping.
+//! reference or device effect. Its arithmetic is the checked dimension arithmetic of `ryft-core`, so overflow is
+//! reported as an error instead of wrapping.
 //!
 //! # Boundaries and Evaluation
 //!
-//! A window may extend past the end of its full array (e.g., the last tile of an extent that the block extent does
-//! not divide). [`BoundaryPolicy::InBounds`] requires every window to lie within the full array, and
+//! A window may extend past the end of its full array (e.g., the last tile of an extent that the block
+//! extent does not divide). [`BoundaryPolicy::InBounds`] requires every window to lie within the full array, and
 //! [`BoundaryPolicy::Masked`] admits such windows but requires consumers to mask the invalid coordinates before any
 //! memory access. [`BlockMapping::evaluate`] interprets a mapping for concrete inputs and a concrete full array shape
 //! and returns a [`BlockWindow`], which holds the original element starts, the slice that selects the valid
 //! intersection with the full array, and whether the window requires a mask. It rejects an out-of-bounds window under
 //! [`BoundaryPolicy::InBounds`], so that policy is checked whenever a window is evaluated rather than proved when the
 //! mapping is constructed. [`BlockMapping::has_total_windows`] proves from the bounds of the mapping output types that
-//! these checks pass for every binding, which lets a kernel call that cannot fail them declare no assertion of its
-//! own. [`BlockWindow::overlap`] compares the valid intersections of two windows.
+//! these checks pass for every binding, which lets a kernel call that cannot fail them declare no assertion of its own.
+//! [`BlockWindow::overlap`] compares the valid intersections of two windows.
 //!
 //! # Separable Tiling
 //!
-//! [`BlockMapping::tiling_axes`] recognizes mappings whose windows tile the full array separably, which lets
-//! consumers reason about every grid point at once instead of evaluating the mapping at each one. It recognizes a
-//! mapping only when every instruction is a dimension constant or a dimension multiplication that contributes to one of
-//! the mapping outputs, and when every output has one of the following forms.
+//! [`BlockMapping::tiling_axes`] recognizes mappings whose windows tile the full array separably, which lets consumers
+//! reason about every grid point at once instead of evaluating the mapping at each one. It recognizes a mapping only
+//! when every instruction is a dimension constant or a dimension multiplication that contributes to one of the mapping
+//! outputs, and when every output has one of the following forms:
 //!
 //!   - A constant zero start, along which the mapping does not tile.
-//!   - An input itself, when the block extent of that axis is 1.
+//!   - An input itself, when the block extent of that axis is `1`.
 //!   - The product of an input and a positive constant equal to the block extent of that axis, in either input order.
 //!
-//! Any other form, including an unused instruction, leaves the whole mapping unrecognized. This includes a nonzero
+//! Any other form, including an unused instruction, leaves the whole mapping unrecognized. This includes a non-zero
 //! constant start (e.g., a specialized prefetched block index), because consumers rely on a start along an axis that
 //! does not tile being zero (e.g., to treat such a window as covering its array from the beginning). The proof
-//! describes indexing only, so callers still check concrete bounds, repeated or unused grid axes, coverage, and access
-//! policy.
+//! describes indexing only, so callers still check concrete bounds, repeated or unused grid axes, coverage,
+//! and access policy.
 //!
 //! Each recognized output identifies a mapping input or a constant zero start. Before prefetch specialization, that
-//! input can supply either a grid coordinate or a prefetched value. After specialization, only grid coordinates
-//! remain as inputs. Several block axes may use the same input. For example, diagonal element starts `(i, i)` with
-//! blocks of one element give `Some(vec![Some(0), Some(0)])`, although the windows cover only the diagonal.
-//! [`validate_kernel_initialization`](crate::initialization::validate_kernel_initialization) qualifies a parameter
-//! without enumerating the grid only when its mapping is recognized and each selected grid coordinate occurs once.
-//! Otherwise it evaluates the mapping at every grid point, subject to the `maximum_programs` bound.
+//! input can supply either a grid coordinate or a prefetched value. After specialization, only grid coordinates remain
+//! as inputs. Several block axes may use the same input. For example, diagonal element starts `(i, i)` with blocks of
+//! one element give `Some(vec![Some(0), Some(0)])`, although the windows cover only the diagonal.
+//! [`validate_kernel_initialization`](crate::validate_kernel_initialization) qualifies a parameter without enumerating
+//! the grid only when its mapping is recognized and each selected grid coordinate occurs once. Otherwise, it evaluates
+//! the mapping at every grid point, subject to the `maximum_programs` bound.
 //!
 //! # Specialization and Identity
 //!
@@ -59,14 +59,17 @@
 //! dead constant atoms, and requires a runtime assertion only where a failure remains possible (e.g., a start
 //! `prefetch * 128` becomes a constant start).
 //!
-//! Two mappings are equal when their programs have the same region content identity and their block shapes and
-//! boundary policies agree. Programs do not implement equality, and region content identity lets mappings key caches
-//! without comparing program bodies. Every content changing construction mints a new identity and every content
-//! preserving copy keeps it, so equality is exact for clones and conservative otherwise. Mappings built from separately
-//! constructed but equal programs compare unequal, which affects only caching and never correctness.
+//! Two mappings are equal when their programs have the same region content identity and their block shapes and boundary
+//! policies agree. Programs do not implement equality, and region content identity lets mappings key caches without
+//! comparing program bodies. Every content changing construction mints a new identity and every content preserving copy
+//! keeps it, so equality is exact for clones and conservative otherwise. Mappings built from separately constructed but
+//! equal programs compare unequal, which affects only caching and never correctness.
 
 use std::fmt::Display;
 use std::hash::{Hash, Hasher};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use ryft_core::programs::serialization::{
     SerializationDecoder, SerializationEncoder, SerializationError, SerializedProgram,
@@ -80,13 +83,11 @@ use ryft_core::{
     ReferenceViewOverlap, SemanticKeyEncoder, Shape, TypeError, Typed, TypedProgram,
 };
 use ryft_macros::Parameter;
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
 
 use crate::calls::KernelError;
 use crate::serialization::KernelSerializationError;
 
-// TODO(eaplatanios): Review this module.
+// TODO(eaplatanios): Review from here onwards.
 
 /// Invalid mapping program, index arithmetic, or full array window.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
@@ -101,37 +102,16 @@ pub enum BlockMappingError {
     UnsupportedOperation { operation: &'static str },
 
     #[error("block mapping {boundary} has rank {actual}, but the block shape has rank {expected}")]
-    RankMismatch {
-        /// Mapping output or full array shape being checked.
-        boundary: &'static str,
-
-        expected: usize,
-        actual: usize,
-    },
+    RankMismatch { boundary: &'static str, expected: usize, actual: usize },
 
     #[error("block mapping specialization value count {values} exceeds the mapping input count {inputs}")]
     SpecializationValueCount { inputs: usize, values: usize },
 
     #[error("block mapping {boundary} at axis {axis} exceeds the maximum dimension extent {MAX_DIMENSION_EXTENT}")]
-    Overflow {
-        /// Block shape, full array shape, or window limit being checked.
-        boundary: &'static str,
-
-        axis: usize,
-    },
+    Overflow { boundary: &'static str, axis: usize },
 
     #[error("block mapping selects `{start}..{limit}` outside extent {extent} on array axis {axis}")]
-    OutOfBounds {
-        axis: usize,
-
-        /// Inclusive window start.
-        start: usize,
-
-        /// Exclusive window limit.
-        limit: usize,
-
-        extent: usize,
-    },
+    OutOfBounds { axis: usize, start: usize, limit: usize, extent: usize },
 }
 
 /// Required handling of a window that crosses a full array boundary.
@@ -593,7 +573,15 @@ impl BlockMapping {
             let inputs = instruction
                 .inputs()
                 .iter()
-                .map(|&input| materialize(&mut builder, &mut atoms, &constants, input))
+                .map(|input| {
+                    let index = input.index();
+                    *atoms[index].get_or_insert_with(|| {
+                        let value = constants[index]
+                            .clone()
+                            .unwrap_or_else(|| unreachable!("unmapped mapping atoms are constants"));
+                        builder.add_constant(value)
+                    })
+                })
                 .collect::<Vec<_>>();
             let outputs =
                 builder.add_instruction_or_fold(operation, vec![], inputs, Some(instruction.provenance().clone()))?;
@@ -620,7 +608,15 @@ impl BlockMapping {
             .program
             .output_ids()
             .iter()
-            .map(|&output| materialize(&mut builder, &mut atoms, &constants, output))
+            .map(|output| {
+                let index = output.index();
+                *atoms[index].get_or_insert_with(|| {
+                    let value = constants[index]
+                        .clone()
+                        .unwrap_or_else(|| unreachable!("unmapped mapping atoms are constants"));
+                    builder.add_constant(value)
+                })
+            })
             .collect();
         let program =
             builder.build(outputs, vec![Placeholder; remaining], vec![Placeholder; self.block_shape.len()])?;
@@ -755,14 +751,14 @@ impl BlockMapping {
                                 } else if left_lower == 1 {
                                     1
                                 } else {
-                                    checked_dimension_pow(left_lower, right_lower)?
+                                    left_lower.checked_pow(u32::try_from(right_lower).ok()?)?
                                 };
                                 let maximum = if right_maximum == 0 || left_maximum == 1 {
                                     1
                                 } else if left_maximum == 0 {
                                     usize::from(right_lower == 0)
                                 } else {
-                                    checked_dimension_pow(left_maximum, right_maximum)?
+                                    left_maximum.checked_pow(u32::try_from(right_maximum).ok()?)?
                                 };
                                 (maximum <= MAX_DIMENSION_EXTENT).then_some((lower, maximum))
                             }
@@ -910,31 +906,6 @@ impl BlockWindow {
             return ReferenceViewOverlap::Disjoint;
         }
         if left == right { ReferenceViewOverlap::Same } else { ReferenceViewOverlap::MayOverlap }
-    }
-}
-
-/// Returns the atom of `builder` that holds the source mapping atom `atom` during [`BlockMapping::specialize`], adding
-/// its constant value to `builder` on first use. Every source atom without an atom in `builder` has a constant value.
-fn materialize(
-    builder: &mut ProgramBuilder<ArrayIrValue<Array>, ArrayIrOperation<Array>>,
-    atoms: &mut [Option<AtomId>],
-    constants: &[Option<ArrayIrValue<Array>>],
-    atom: AtomId,
-) -> AtomId {
-    *atoms[atom.index()].get_or_insert_with(|| {
-        let value = constants[atom.index()].clone();
-        builder.add_constant(value.unwrap_or_else(|| unreachable!("unmapped mapping atoms are constants")))
-    })
-}
-
-/// Computes `base` raised to `exponent` without narrowing `exponent` before handling `0` and `1` bases.
-fn checked_dimension_pow(base: usize, exponent: usize) -> Option<usize> {
-    if exponent == 0 {
-        Some(1)
-    } else if base <= 1 {
-        Some(base)
-    } else {
-        u32::try_from(exponent).ok().and_then(|exponent| base.checked_pow(exponent))
     }
 }
 
@@ -1317,7 +1288,7 @@ mod tests {
         let values = [8, 0].map(|extent| DimensionValue::constant(extent).unwrap());
         assert_eq!(mapping.specialize(&values).unwrap().tiling_axes(), Some(vec![Some(0), None]));
 
-        // A nonzero block index folds to a nonzero constant start, which the proof does not describe.
+        // A non-zero block index folds to a non-zero constant start, which the proof does not describe.
         let values = [8, 2].map(|extent| DimensionValue::constant(extent).unwrap());
         assert_eq!(mapping.specialize(&values).unwrap().tiling_axes(), None);
     }
