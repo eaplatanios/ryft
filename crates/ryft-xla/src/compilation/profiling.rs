@@ -942,7 +942,7 @@ impl ProfileGuidedProgram {
         let profiles = match profile {
             Ok(profile) => {
                 statistics.profile_attempts.fetch_add(1, Ordering::Relaxed);
-                self.lifecycle().profile_succeeded(profile, self.state.options)
+                self.lifecycle().profiling_succeeded(profile, self.state.options)
             }
             Err(reason) => {
                 self.record_profiling_failure(reason);
@@ -1176,8 +1176,6 @@ impl ProfileGuidedOptimizationStatisticsAccumulator {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Executable that one call of a [`ProfileGuidedFunction`] is dispatched to.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum ProfileGuidedFunctionDispatch {
@@ -1193,14 +1191,14 @@ enum ProfileGuidedFunctionDispatch {
 
 /// Lifecycle of a [`ProfileGuidedFunction`], which is its phase together with the profiles collected so far, the
 /// executable that calls are dispatched to, and the contribution, candidate, and progress of the agreement among
-/// processes. `Executable` is an
-/// [`ExecutableFunction`] in production, and the parameter keeps the lifecycle testable without a compiled function.
+/// processes. `Executable` is an [`ExecutableFunction`] in production, and the parameter keeps the lifecycle testable
+/// without a compiled function.
 struct ProfileGuidedOptimizationLifecycle<Executable> {
     /// Observable phase.
     phase: ProfileGuidedOptimizationPhase,
 
-    /// Successful profiles collected while profiling, which are handed to recompilation or cleared once profiling
-    /// stops.
+    /// Successful profiles collected while profiling, which are handed to recompilation
+    /// or cleared once profiling stops.
     profiles: Vec<PjrtFeedbackDirectedProfile>,
 
     /// Executable that calls are dispatched to, which is the baseline until an optimized executable is installed.
@@ -1210,9 +1208,9 @@ struct ProfileGuidedOptimizationLifecycle<Executable> {
     /// required profiles, which it holds until a proposal of a candidate or the end of the agreement.
     contribution: Option<Vec<u8>>,
 
-    /// Optimized executable of an agreement among processes together with the profile that it was compiled with. A
-    /// leader that restored a persisted profile holds that candidate until it proposes it, and every process holds the
-    /// candidate that it compiled for a proposal until the processes decide.
+    /// Optimized executable of an agreement among processes together with the profile that it was compiled with.
+    /// A leader that restored a persisted profile holds that candidate until it proposes it, and every process holds
+    /// the candidate that it compiled for a proposal until the processes decide.
     candidate: Option<(Vec<u8>, Executable)>,
 
     /// Whether this process may have voted to commit to its candidate and must read the decision of the processes
@@ -1276,7 +1274,7 @@ impl<Executable: Clone> ProfileGuidedOptimizationLifecycle<Executable> {
     /// Records a successful profile of the in-flight attempt. Returns all collected profiles, and enters the compiling
     /// phase, once `options` require no more profiles. Fails permanently when the attempt budget is exhausted before
     /// enough profiles were collected.
-    fn profile_succeeded(
+    fn profiling_succeeded(
         &mut self,
         profile: PjrtFeedbackDirectedProfile,
         options: ProfileGuidedOptimizationOptions,
@@ -1284,32 +1282,36 @@ impl<Executable: Clone> ProfileGuidedOptimizationLifecycle<Executable> {
         let ProfileGuidedOptimizationPhase::Profiling { profile_attempts, .. } = self.phase else {
             return None;
         };
+
         let profile_attempts = profile_attempts + 1;
         self.profiles.push(profile);
+
         let profiles_collected = self.profiles.len();
         if profiles_collected >= options.profile_count {
             self.phase = ProfileGuidedOptimizationPhase::Compiling { profiles_collected, profile_attempts };
             return Some(std::mem::take(&mut self.profiles));
         }
+
         if profile_attempts >= options.maximum_profile_attempts {
             self.phase = ProfileGuidedOptimizationPhase::Failed {
                 profiles_collected,
                 profile_attempts,
                 reason: format!(
-                    "collected {profiles_collected} successful profile(s), fewer than the required {} after \
-                     exhausting {profile_attempts} attempt(s)",
-                    options.profile_count,
+                    "collected {} successful profile(s), fewer than the required {} after exhausting {} attempt(s)",
+                    profiles_collected, options.profile_count, profile_attempts,
                 ),
             };
             self.profiles.clear();
             return None;
         }
+
         self.phase = ProfileGuidedOptimizationPhase::Profiling {
             profiles_collected,
             profile_attempts,
             profile_in_flight: false,
             last_failure: None,
         };
+
         None
     }
 
@@ -1319,6 +1321,7 @@ impl<Executable: Clone> ProfileGuidedOptimizationLifecycle<Executable> {
         let ProfileGuidedOptimizationPhase::Profiling { profile_attempts, .. } = self.phase else {
             return;
         };
+
         let profile_attempts = profile_attempts + 1;
         let profiles_collected = self.profiles.len();
         if profile_attempts >= options.maximum_profile_attempts {
@@ -1339,6 +1342,7 @@ impl<Executable: Clone> ProfileGuidedOptimizationLifecycle<Executable> {
         let ProfileGuidedOptimizationPhase::Compiling { profiles_collected, profile_attempts } = self.phase else {
             return;
         };
+
         self.phase = ProfileGuidedOptimizationPhase::Optimized { profiles_collected, profile_attempts };
         self.active = optimized;
     }
@@ -1348,6 +1352,7 @@ impl<Executable: Clone> ProfileGuidedOptimizationLifecycle<Executable> {
         let ProfileGuidedOptimizationPhase::Compiling { profiles_collected, profile_attempts } = self.phase else {
             return;
         };
+
         self.phase = ProfileGuidedOptimizationPhase::Failed { profiles_collected, profile_attempts, reason };
     }
 
@@ -1372,7 +1377,9 @@ impl<Executable: Clone> ProfileGuidedOptimizationLifecycle<Executable> {
         if self.settled {
             return;
         }
+
         let (profiles_collected, profile_attempts) = self.phase.counts();
+
         self.phase = ProfileGuidedOptimizationPhase::Compiling { profiles_collected, profile_attempts };
         self.profiles.clear();
         self.candidate = Some((profile, optimized));
@@ -1388,8 +1395,8 @@ impl<Executable: Clone> ProfileGuidedOptimizationLifecycle<Executable> {
     }
 
     /// Enters the compiling phase for a proposal of the candidate compiled with `profile`, which ends profiling and
-    /// drops the contribution of this process. Returns the executable of the restored candidate of this process when it
-    /// was compiled with `profile`, so that the process need not compile it again, and drops any other candidate.
+    /// drops the contribution of this process. Returns the executable of the restored candidate of this process when
+    /// it was compiled with `profile`, so that the process need not compile it again, and drops any other candidate.
     fn candidate_proposed(&mut self, profile: &[u8]) -> Option<Executable> {
         let (profiles_collected, profile_attempts) = self.phase.counts();
         self.phase = ProfileGuidedOptimizationPhase::Compiling { profiles_collected, profile_attempts };
@@ -1410,10 +1417,12 @@ impl<Executable: Clone> ProfileGuidedOptimizationLifecycle<Executable> {
     /// it could not compile the candidate that another handle of the same program committed to.
     fn committed(&mut self) -> Option<Vec<u8>> {
         let (profiles_collected, profile_attempts) = self.phase.counts();
+
         self.profiles.clear();
         self.contribution = None;
         self.undecided = false;
         self.settled = true;
+
         let Some((profile, optimized)) = self.candidate.take() else {
             self.phase = ProfileGuidedOptimizationPhase::Failed {
                 profiles_collected,
@@ -1422,8 +1431,10 @@ impl<Executable: Clone> ProfileGuidedOptimizationLifecycle<Executable> {
             };
             return None;
         };
+
         self.phase = ProfileGuidedOptimizationPhase::Optimized { profiles_collected, profile_attempts };
         self.active = optimized;
+
         Some(profile)
     }
 
@@ -1435,18 +1446,22 @@ impl<Executable: Clone> ProfileGuidedOptimizationLifecycle<Executable> {
         self.candidate = None;
         self.undecided = false;
         self.settled = true;
+
         if matches!(self.phase, ProfileGuidedOptimizationPhase::Failed { .. }) {
             return false;
         }
+
         let (profiles_collected, profile_attempts) = self.phase.counts();
+
         self.phase = ProfileGuidedOptimizationPhase::Failed { profiles_collected, profile_attempts, reason };
+
         true
     }
 }
 
 /// Record of the agreement among the processes of a program, which the artifact exchange holds as one tag byte
-/// followed by the payload of the record (i.e., the profile of a candidate or the UTF-8 reason of an abort). The same
-/// records serve as proposals, votes, and decisions.
+/// followed by the payload of the record (i.e., the profile of a candidate or the UTF-8 reason of an abort). The
+/// same records serve as proposals, votes, and decisions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ProfileGuidedOptimizationRecord {
     /// Proposal to keep executing the baseline for the call of the proposal.
@@ -1469,18 +1484,18 @@ impl ProfileGuidedOptimizationRecord {
     ///
     /// Returns [`CompilationArtifactExchangeError::Incompatible`] when `bytes` do not encode a record.
     fn from_bytes(bytes: &[u8]) -> Result<Self, CompilationArtifactExchangeError> {
-        let malformed = || CompilationArtifactExchangeError::Incompatible {
-            message: "malformed profile-guided optimization record".to_string(),
-        };
         match bytes {
-            [0] => Ok(Self::Continue),
-            [1, profile @ ..] => Ok(Self::Candidate { profile: profile.to_vec() }),
-            [2] => Ok(Self::Commit),
-            [3, reason @ ..] => std::str::from_utf8(reason)
-                .map(|reason| Self::Abort { reason: reason.to_string() })
-                .map_err(|_| malformed()),
-            _ => Err(malformed()),
+            [0] => Some(Self::Continue),
+            [1, profile @ ..] => Some(Self::Candidate { profile: profile.to_vec() }),
+            [2] => Some(Self::Commit),
+            [3, reason @ ..] => {
+                std::str::from_utf8(reason).ok().map(|reason| Self::Abort { reason: reason.to_string() })
+            }
+            _ => None,
         }
+        .ok_or_else(|| CompilationArtifactExchangeError::Incompatible {
+            message: "malformed profile-guided optimization record".to_string(),
+        })
     }
 
     /// Encodes this record as its tag byte followed by its payload.
@@ -1645,7 +1660,7 @@ impl<'o> ProfileGuidedOptimizationAgreement<'o> {
                 )) => {
                     return Err(format!("the vote of process {follower} is neither a commit nor an abort"));
                 }
-                Ok(None) => return Err(format!("process {follower} published no vote within {:?}", self.timeout)),
+                Ok(None) => return Err(format!("process {} published no vote within {:?}", follower, self.timeout)),
                 Err(error) => return Err(format!("receiving the vote of process {follower} failed: {error}")),
             }
         }
@@ -1700,6 +1715,8 @@ impl<'o> ProfileGuidedOptimizationAgreement<'o> {
         })
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Validates that `client` can collect the profiles that profile-guided optimization recompiles with, which requires
 /// a CUDA or ROCm platform (refer to [`validate_profile_guided_platform`]) and the PJRT profiler extension.
@@ -2637,10 +2654,10 @@ mod tests {
         let mut lifecycle = ProfileGuidedOptimizationLifecycle::new("baseline");
         let options = ProfileGuidedOptimizationOptions::new(2, 3).unwrap();
         assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::ProfiledBaseline, "baseline"));
-        assert_eq!(lifecycle.profile_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![1]), options), None);
+        assert_eq!(lifecycle.profiling_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![1]), options), None);
         assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::ProfiledBaseline, "baseline"));
         assert_eq!(
-            lifecycle.profile_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![2]), options),
+            lifecycle.profiling_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![2]), options),
             Some(vec![
                 PjrtFeedbackDirectedProfile::from_bytes(vec![1]),
                 PjrtFeedbackDirectedProfile::from_bytes(vec![2]),
@@ -2661,7 +2678,7 @@ mod tests {
         assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::ProfiledBaseline, "baseline"));
         lifecycle.profiling_failed("first attempt failed".to_string(), options);
         assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::ProfiledBaseline, "baseline"));
-        assert_eq!(lifecycle.profile_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![1]), options), None);
+        assert_eq!(lifecycle.profiling_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![1]), options), None);
         assert_eq!(
             lifecycle.phase,
             ProfileGuidedOptimizationPhase::Failed {
@@ -2682,7 +2699,7 @@ mod tests {
 
         // A failed attempt is counted and recorded while the budget lasts.
         assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::ProfiledBaseline, "baseline"));
-        assert_eq!(lifecycle.profile_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![1]), options), None);
+        assert_eq!(lifecycle.profiling_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![1]), options), None);
         assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::ProfiledBaseline, "baseline"));
         lifecycle.profiling_failed("first failure".to_string(), options);
         assert_eq!(
@@ -2716,7 +2733,7 @@ mod tests {
         let options = ProfileGuidedOptimizationOptions::new(1, 1).unwrap();
         assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::ProfiledBaseline, "baseline"));
         assert_eq!(
-            lifecycle.profile_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![1]), options),
+            lifecycle.profiling_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![1]), options),
             Some(vec![PjrtFeedbackDirectedProfile::from_bytes(vec![1])]),
         );
         lifecycle.compilation_succeeded("optimized");
@@ -2733,7 +2750,7 @@ mod tests {
         let options = ProfileGuidedOptimizationOptions::new(1, 2).unwrap();
         assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::ProfiledBaseline, "baseline"));
         assert_eq!(
-            lifecycle.profile_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![1]), options),
+            lifecycle.profiling_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![1]), options),
             Some(vec![PjrtFeedbackDirectedProfile::from_bytes(vec![1])]),
         );
         lifecycle.compilation_failed("compile failed".to_string());
@@ -2823,7 +2840,7 @@ mod tests {
         // keeps executing the baseline.
         assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::ProfiledBaseline, "baseline"));
         assert_eq!(
-            lifecycle.profile_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![1]), options),
+            lifecycle.profiling_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![1]), options),
             Some(vec![PjrtFeedbackDirectedProfile::from_bytes(vec![1])]),
         );
         lifecycle.contribution_aggregated(vec![1]);
@@ -2849,7 +2866,7 @@ mod tests {
         // A proposal ends profiling, and a leader reuses its restored candidate when the proposal carries its profile.
         let mut leader = ProfileGuidedOptimizationLifecycle::new("baseline");
         assert_eq!(leader.claim_dispatch(options), (ProfileGuidedFunctionDispatch::ProfiledBaseline, "baseline"));
-        assert_eq!(leader.profile_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![1]), options), None);
+        assert_eq!(leader.profiling_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![1]), options), None);
         assert_eq!(leader.candidate_proposed(&[1]), None);
         assert_eq!(
             leader.phase,
