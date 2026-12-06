@@ -1198,7 +1198,9 @@ where
     /// function. `input_shardings` and `output_shardings` are the sharding overrides of the inputs and outputs of the
     /// derived function, which carries the overrides of this function for the inputs and outputs that it shares with
     /// it, so that its executable receives each such input where an execution of this function does, rather than
-    /// gathering it at its entry to split it again at the call of this function.
+    /// gathering it at its entry to split it again at the call of this function. A derived function also keeps the
+    /// profile-guided optimization policy of this function, with which it follows a lifecycle of its own, because the
+    /// policy says how a function optimizes itself and not what the profiles of this function are.
     fn derived_options(
         &self,
         input_shardings: Option<Vec<Sharding>>,
@@ -1208,6 +1210,10 @@ where
         let derived = CompilationOptions::new(self.mesh().clone())
             .with_keep_unused(options.keep_unused())
             .with_session_compilation_options(options.session_compilation_options().without_pjrt_compilation_options());
+        let derived = match options.profile_guided_optimization() {
+            Some(policy) => derived.with_profile_guided_optimization(policy),
+            None => derived,
+        };
         let derived = match input_shardings {
             Some(shardings) => derived.with_input_shardings(shardings),
             None => derived,
@@ -5262,8 +5268,12 @@ mod tests {
         assert!(matches!(phase, ProfileGuidedOptimizationPhase::Profiling { profile_attempts: 1, .. }));
         assert_eq!((statistics.executions(), statistics.profiling_failures()), (1, 1));
 
-        // The functions that a function derives do not keep its policy.
-        assert!(compiled.jvp(&session).unwrap().profile_guided_optimization().is_none());
+        // The functions that a function derives keep its policy, and each of them follows a lifecycle of its own.
+        let jvp = compiled.jvp(&session).unwrap();
+        let (phase, statistics) = jvp.profile_guided_optimization().unwrap();
+        assert!(matches!(phase, ProfileGuidedOptimizationPhase::Profiling { profile_attempts: 0, .. }));
+        assert_eq!(statistics.executions(), 0);
+        assert_eq!(compiled.profile_guided_optimization().unwrap().1.executions(), 1);
     }
 
     #[test]

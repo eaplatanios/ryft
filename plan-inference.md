@@ -3,7 +3,18 @@
 **Design review, November 20, 2026.** The first milestone is an embedded engine that loads the released Inkling 2 Mini
 checkpoint, takes text and image inputs, streams generated text, and returns the scores needed for rollout replay.
 The companion inventory specifies the model math, artifact contract, differentiable reference and training kernels.
-[Model inventory](plan-inkling-2-mini.md) · [First milestone](#17-first-milestone-and-execution-plan) · [Benchmark and acceptance](#18-benchmark-and-acceptance-strategy)
+[Model inventory](plan-inkling-2-mini.md) · [Megakernels](plan-megakernels.md) · [First milestone](#17-first-milestone-and-execution-plan) · [Benchmark and acceptance](#18-benchmark-and-acceptance-strategy)
+
+**Revised December 6, 2026.** This revision merges the three proposed inference crates into one `ryft-inference`
+crate with an `xla` feature ([section 6](#6-crate-boundaries)) and updates section 4 for the crates that now exist.
+It replaces the thin prefill/decode section with a per-request placement design and a state-handoff contract
+([section 14](#aggregated-and-pd-modes), [section 8](#state-handoff)). It reworks speculation around fixed-width
+verification, block verification, a draft-free suffix proposer and processor rollback
+([section 12](#speculation)). It adds tenant-scoped cache keys, paused-sequence retention, typed request hints,
+low-bit state layouts and megakernel decode profiles. M1 is unchanged. The new work lands in Phases 2, 4 and 6,
+except for a few contracts that are cheap to fix now and expensive to retrofit. Those are listed in
+[section 22](#22-decisions-to-validate-early). [Section 21](#21-implementation-size-estimate) estimates the size of
+the whole plan in production, test and documentation lines.
 
 ## 1. Architecture decision
 
@@ -31,7 +42,8 @@ latency objectives and the post-training system by useful rollouts accepted afte
 - An optional production server with streaming OpenAI-compatible APIs and a lower-level binary/Rust protocol.
 - Continuous batching, chunked prefill, prefix reuse, preemption, cancellation, and explicit SLO-aware scheduling.
 - Efficient paged persistent state with safe fork, commit, rollback, pause, resume, eviction, and transfer.
-- Aggregated and prefill/decode-disaggregated deployments selected from workload and topology evidence.
+- Aggregated and prefill/decode-disaggregated execution chosen per request from measured load, uncached prompt
+  length and transfer cost, with aggregated execution as the default.
 - Tensor, pipeline, expert, context, data, and attention parallelism without hand-written communication in each model.
 - Capability-selected portable and platform-specific kernels with correctness references and reproducible autotuning.
 - Versioned, deterministic, provenance-rich rollouts for synchronous and bounded-staleness agentic RL.
@@ -54,7 +66,8 @@ latency objectives and the post-training system by useful rollouts accepted afte
 ## 3. What the leading systems teach us
 
 The initial survey dates to August 2026, with updates in September and October for SkySynth, ZML/LLMD, DeepInfer
-and MAX. The November review adds Baseten, recent post-training results, and model-matched Mini comparisons.
+and MAX. The November review adds Baseten, recent post-training results, and model-matched Mini comparisons. The
+December review adds disaggregated serving, speculation under load, agentic traces, cache isolation and megakernels.
 
 Headline benchmark numbers below are not cross-system rankings. They use different dates, models, hardware, request
 distributions, feature sets, and SLOs. They are evidence for architectural mechanisms, not a basis for claiming one
@@ -162,6 +175,111 @@ numerical tests. These sources motivate two implementation gates.
    continuing on their pinned policy, and a new session seeing the updated weights. Measure time from optimizer step
    to the first trainer-accepted rollout and useful action tokens per GPU-second under an explicit staleness bound.
 
+### Disaggregated serving in December 2026
+
+The December 6 review read the current vLLM, Dynamo and TensorRT-LLM disaggregation documents and the 2026 papers on
+multi-turn traffic. Unmarked entries here and in the next two subsections were read on the primary page during the
+review. Entries marked *reported* come from a search summary or an abstract only. Read each of those first-hand
+before it carries a design decision.
+
+- **Two handoff flows exist.** In vLLM the proxy calls the prefill instance with one output token. The prefill side
+  holds the blocks under a lease that the decode side renews by heartbeat, and the decode side pulls them over NIXL.
+  A failed load either fails the request or recomputes it. In TensorRT-LLM and SGLang the decode side reserves
+  destination pages first and the prefill side writes into them (*reported*). llm-d picks the decode pod first and
+  a sidecar calls the prefiller (*reported*). Dynamo picks the prefill worker first (*reported*). A contract in
+  which the receiver reserves and the sender leases covers all four.
+  [vLLM lease design](https://docs.vllm.ai/en/latest/design/nixl_kv_cache_lease/) · [vLLM NIXL connector](https://docs.vllm.ai/en/latest/features/nixl_connector_usage/) · [TensorRT-LLM transfer guide](https://nvidia.github.io/TensorRT-LLM/1.4.0rc1/developer-guide/kv-transfer.html)
+- **Placement is decided per request.** Dynamo's experimental conditional disaggregation keeps a request on the
+  decode worker when its uncached prompt is short (by default under 2,048 tokens and under 0.7 of the raw length), or
+  when the chosen prefill worker is busy. A guard forces remote prefill when projected decode state nears capacity.
+  The router needs state events from decode workers to compute the uncached length.
+  [Dynamo conditional disaggregation](https://docs.nvidia.com/dynamo/latest/advanced-customizations/conditional-disaggregation)
+- **Multi-turn traffic changes the answer.** After the first turn the conversation's state lives on the decode
+  worker, so a remote prefill must fetch it back. vLLM added a bidirectional transfer for this. Two 2026 papers
+  reach the simpler conclusion that later turns should prefill only the appended tokens on the decode worker. PPD
+  reports that an append prefill disturbs decode about ten times less than a full prefill. ConServe pins a
+  conversation to one decoder after a single first-turn transfer (*reported*, abstracts only).
+  [PPD](https://arxiv.org/abs/2603.13358) · [ConServe](https://arxiv.org/abs/2606.01839)
+- **The published evidence is mixed.** vLLM's guide reports p99 inter-token latency of 29 ms disaggregated against
+  169 ms collocated on 8k prompts. The same guide reports a case without GPU peer-to-peer transfer where moving
+  470 MB took 1.3 s and median TTFT tripled (*reported*). Dynamo's documents note that adding prefill replicas can
+  lower capacity when decode state is the bottleneck (*reported*). TaiChi and "Beyond the Buzz" find wins mainly for
+  prefill-heavy traffic on large models (*reported*). The review found no matched 2026 goodput study.
+  [vLLM disaggregation guide](https://vllm.ai/blog/2026-09-29-disaggregated-serving-guide)
+- **The transferred state is more than KV.** vLLM and TensorRT-LLM both move Mamba and convolution state for hybrid
+  models, and TensorRT-LLM supports different parallelism on each side. Its guide describes cancellation as
+  cooperative, with no abort after submission and undefined page reclamation after an ambiguous failure (*reported*).
+  The systems read transfer a whole prompt after prefill finishes. A layer range exists as a field that nothing sets.
+- **Further splits remain experimental.** SGLang ships an encoder/prefill/decode split for multimodal inputs. An
+  attention/FFN split in vLLM did not reliably beat collocated execution in its own tests. Draft and verify on
+  separate nodes exists only in papers. Role switching without a weight reload is research. All *reported*.
+- **Phase-specific hardware is arriving.** NVIDIA paired a Groq-based decode rack with GPU prefill in March 2026 and
+  introduced a network flash tier for KV state between host memory and shared storage (*reported*, vendor figures).
+  Both raise the value of a phase-neutral handoff. Neither changes the first deployment.
+
+### Speculation in December 2026
+
+- **Verification cost decides the outcome under load.** Two 2026 studies find that target verification dominates
+  and that real speedups fall well below acceptance-rate arithmetic. vLLM's GPU suffix decoding reports 1.04x over
+  no speculation at 256 concurrent requests, where its CPU predecessor reached 0.84x, and 1.47x on RL rollouts. It
+  pads every draft to a fixed width for graph capture and trims the verified slots with smoothed acceptance counters.
+  Its post recommends disabling the shared corpus and adaptive verification when seeded sampling must reproduce.
+  [vLLM GPU suffix decoding](https://vllm.ai/blog/2026-11-30-suffix-decoding-mrv2) · [Performance or Illusion?](https://arxiv.org/abs/2601.11580) · [When Does Better Acceptance Pay?](https://arxiv.org/abs/2610.24993)
+- **Overlap is where engines gained.** SGLang's second speculation runtime hides host cleanup and KV allocation
+  behind device work and reports 33% more throughput at concurrency 32. It supports chains only. TensorRT-LLM
+  documents a fixed draft length and no trees (*reported*). Trees are an optional extension in this plan.
+  [SGLang Spec V2 and DFlash](https://lmsys.org/blog/2026-06-15-next-generation-speculative-decoding-dflash-v2/)
+- **Block drafters can have a sequential tail.** DFlash proposes a block from target features in one pass. DSpark
+  and Domino add a small correction head that unrolls token by token (*reported* from an NVIDIA Model Optimizer
+  page). SGLang projects target features into the drafter's KV immediately, so no latent feature buffer persists and
+  draft KV can live in the prefix cache.
+  [DFlash](https://arxiv.org/abs/2602.06036)
+- **Block verification beats token-by-token verification.** It preserves the target distribution, is provably never
+  worse in expected accepted tokens, and its authors measured 5% to 8% wall-clock gains.
+  [Block verification](https://arxiv.org/abs/2403.10444)
+- **Processor state is the common bug.** A November 2026 study found logits processors that read unverified draft
+  tokens, or advance without rollback, in two widely used libraries. Its differential tests against enumerated tiny
+  models detected every bug family it tried. A second paper merges grammar-forced tokens into the verify row and
+  states that this can change the output distribution, because a grammar constrains text and several tokenizations
+  can spell the same text.
+  [Processor contracts](https://arxiv.org/abs/2611.04042) · [Grammar as a drafter](https://arxiv.org/abs/2611.28349)
+- **Weights that change every few minutes strand a drafter.** The published answers are online drafter distillation,
+  a quantized copy of the policy as its own drafter, a suffix index over recent rollouts, and turning speculation
+  off (*reported*, abstracts only). A proposer with no weights avoids the problem.
+- **Sampling can be made independent of the drafter.** Gumbel coupling derives each token from randomness keyed on
+  the request and position. A fixed seed then gives the same output for any drafter or draft length, at some cost
+  in acceptance. LLM-42 instead obtains determinism from a fast nondeterministic path plus fixed-shape verification
+  and rollback, and pays only for the traffic that asks for it.
+  [Drafter-invariant speculation](https://arxiv.org/abs/2408.07978) · [LLM-42](https://arxiv.org/abs/2601.17768)
+
+### Other December findings
+
+- **Megakernels ship for small-batch decode.** Cohere runs a whole decode step of a 30B MoE as one persistent kernel
+  on one H100 and reports 1.25x to 1.41x end to end over vLLM. It covers decode only, batches of at most eight and
+  one GPU, and it pauses when batch membership changes. The Mirage persistent kernel appeared at OSDI 2026. The
+  [megakernel plan](plan-megakernels.md) already treats a megakernel as a provider-owned region with declared limits.
+  [Cohere megakernels](https://cohere.com/blog/megakernels) · [Mirage at OSDI](https://www.usenix.org/conference/osdi26/presentation/cheng)
+- **Low-bit state is ordinary.** vLLM 0.32 to 0.34 shipped NVFP4 and FP8 KV and ties the draft KV dtype to the
+  target's. SGLang's HiSparse keeps the full KV of sparse-attention models in host memory with a hot buffer on
+  device, and a kernel fetches the top-k misses inside the step. Offload is then part of attention. A cache tier
+  alone cannot express it.
+  [vLLM releases](https://github.com/vllm-project/vllm/releases) · [SGLang HiSparse](https://www.lmsys.org/blog/2026-04-10-sglang-hisparse)
+- **Production agent traces exist.** A study of 13M coding-agent sessions reports about 90% prefix hits within a
+  turn and about 55% across turns. Context compaction and model switches cause most of the loss, and idle gaps at
+  turn boundaries last minutes. TraceLab released about 4.3k sessions. Continuum pins state across a tool call for
+  a time computed from reload cost and queueing delay.
+  [Copilot at production scale](https://www.microsoft.com/en-us/research/publication/agentic-coding-in-the-wild-characterizing-github-copilot-at-production-scale/) · [TraceLab](https://arxiv.org/abs/2606.30560) · [Continuum](https://arxiv.org/abs/2511.02230)
+- **Routers accept hints that engines mostly ignore.** Dynamo accepts priority, predicted output length and a request
+  to warm a prefix before a tool result returns. Only priority reaches an engine today. Pinning and session
+  identifiers are listed as future work.
+  [Dynamo agent hints](https://docs.dynamo.nvidia.com/dynamo/dev/digest/agentic-inference)
+- **A shared prefix cache is a timing oracle.** vLLM mixes a per-request salt into the first block hash and warns
+  against non-cryptographic hashes. The issue has a CVE.
+  [vLLM prefix caching](https://docs.vllm.ai/en/latest/design/prefix_caching.html) · [CVE-2025-46570](https://osv.dev/vulnerability/GHSA-4qjh-9fv9-r85r)
+- **Batch invariance has a tensor-parallel hole.** vLLM documents that its batch-invariant mode is incomplete under
+  TP because the all-reduce implementation changes with message size.
+  [vLLM batch invariance](https://docs.vllm.ai/en/latest/features/batch_invariance/)
+
 ### Durable conclusions
 
 1. **Scheduling is a resource allocation problem.** Schedule tokens, pages, graph profiles, collectives, adapters,
@@ -174,24 +292,32 @@ numerical tests. These sources motivate two implementation gates.
    at each scheduler tick. Do not place online request admission inside a compiled autoregressive loop.
 5. **Kernels are a subsystem, not incidental custom calls.** They need semantic APIs, capability declarations,
    numerics, benchmarking, artifacts, selection, cache identity, graph-safety metadata, and fallback behavior.
-6. **Aggregated and disaggregated serving are workload choices.** P/D separation can improve SLO goodput, but transfer
-   overhead makes it worse for some models, prompts, traffic levels, and fabrics.
+6. **Aggregated and disaggregated serving are per-request choices.** P/D separation can improve SLO goodput, but
+   transfer overhead makes it worse for some models, prompts, traffic levels, and fabrics. Later turns of a
+   conversation usually belong on the worker that already holds its state.
 7. **Agentic and RL workloads deserve first-class semantics.** Pause/resume, forks, long prefixes, tool latency,
    deterministic sampling, logprobs, partial rollouts, rapid weight refits, and version provenance are core operations.
 8. **Performance is a Pareto surface.** Report TTFT, TPOT/ITL, E2E latency, goodput, tokens/GPU, memory, energy, and
    cost under an explicit trace and SLO—not one peak tokens/second number.
+9. **Speculation is scheduled work.** Verification occupies target capacity, so its width is a budget the scheduler
+   sets. Fixed-width padded drafts with device-side acceptance keep it compatible with graph replay and overlap.
+10. **Cache identity is a security boundary.** Every reuse path carries the sharing domain, including forks, tool
+    continuations, transfers and speculation corpora.
 
 ## 4. What Ryft can run today
 
-The current checkout has enough machinery to start a differentiable reference model and a contiguous decode path.
-The first full Inkling run also needs a checkpoint importer, the released processor and token conventions, a model
-implementation, and persistent sequence state. These are separate deliverables from tuning or production serving.
+The checkout as of December 6 holds the full-sequence Inkling 2 decoder, its release importer, tokenizer and
+renderer, and a resumable trainer. It has no inference engine. The first full Inkling generation still needs the
+vision tower and image processor, incremental sequence state, a forward step measured on the full checkpoint, and
+everything in `ryft-inference`. These are separate deliverables from tuning or production serving.
 
 | Reusable today | Where it helps | Evidence |
 |---|---|---|
+| Inkling 2 model package with a full-sequence decoder (logits, diagnostics and loss), release manifest and importer, Hugging Face tokenizer, conversation renderer with image placeholder spans, and block-scaled expert projections | I1 starts from an existing differentiable model. The importer has validated the pinned 19.5 GB release end to end. The decoder exposes no incremental state yet, so I2 adds the prefill and decode entry points. | [Decoder](crates/ryft-models/src/inkling2/decoder.rs), [importer](crates/ryft-models/src/inkling2/importer.rs), [renderer](crates/ryft-models/src/renderers/inkling2.rs), [tokenizer](crates/ryft-models/src/tokenizers/hugging_face.rs), [experts](crates/ryft-models/src/experts.rs) |
+| Checkpointing, optimizers and a resumable trainer | Save and load sharded parameter trees through XLA leaf handlers. `Inkling2Trainer` steps, saves and loads, which is the producer side of the weight-publication protocol. | [Checkpoints](crates/ryft-checkpoints/src/lib.rs), [optimizers](crates/ryft-optimizers/src/lib.rs), [trainer](crates/ryft-experiments/src/inkling2.rs) |
 | Typed, traversable parameter trees, reverse-mode AD and loss operations | Share weights between training, scoring and decoding. An MLP example trains with gradient descent. A synthetic F32 GPT benchmark passes weights as runtime inputs to a compiled forward pass. | [Parameter trees](crates/ryft-core/src/parameters.rs), [losses](crates/ryft-core/src/operations/softmax.rs), [MLP](crates/ryft/examples/mlp.rs), [transformer benchmark](crates/ryft/examples/transformer_benchmark.rs) |
 | Reference attention, selected cuDNN forward/backward paths and sampling primitives | Build an oracle from dense math. A CPU fixture compiles a fixed decode loop and compares greedy, top-k and custom-call attention paths to a reference. The cuDNN configuration uses dense state, with one segment per row. | [Attention semantics](crates/ryft-core/src/operations/attention.rs), [cuDNN eligibility and ABI](crates/ryft-xla/src/operations/attention.rs), [decode fixture](crates/ryft-xla/tests/test_decode_loop.rs) |
-| Rank-local array I/O, resharding and collectives | Load each process's checkpoint slices into its addressable shards using `Array::from_host_shards`. Await local uploads before publication. Reuse the mesh and ragged all-to-all contracts when qualifying expert parallelism. | [Host shard I/O](crates/ryft-xla/src/arrays/host.rs), [resharding](crates/ryft-xla/src/arrays/resharding.rs), [collectives](crates/ryft-core/src/operations/collectives/mod.rs), [distributed runtime](crates/ryft-xla/src/distributed.rs) |
+| Rank-local array I/O, resharding and collectives | Load each process's checkpoint slices into its addressable shards using `Array::from_host_shards`. Await local uploads before publication. Reuse the mesh and ragged all-to-all contracts when qualifying expert parallelism. | [Host shard I/O](crates/ryft-xla/src/arrays/host.rs), [resharding](crates/ryft-xla/src/arrays/transfers.rs), [collectives](crates/ryft-core/src/operations/collectives/mod.rs), [distributed runtime](crates/ryft-xla/src/distributed.rs) |
 | Retained compilation, executable persistence, distributed artifact exchange and profile-guided recompilation | Prewarm physical profiles. `CompiledFunction::batch` compiles a wrapper with an explicit static batch extent. `ExecutableFunction::execute_async` returns outputs and a whole-invocation fence. | [Compiled functions](crates/ryft-xla/src/compilation/functions.rs), [persistence](crates/ryft-xla/src/compilation/persistence.rs), [artifact exchange](crates/ryft-core/src/compilation/exchange.rs), [profile-guided replacement](crates/ryft-xla/src/compilation/profiling.rs) |
 | Kernel authoring, host verification, explicit derivative rules, AOT artifacts and schedule tuning | Stage a verified kernel with a VJP or portable fallback. Select and qualify a provider for each model shape, precision and mode. Existing compiler adapters have different supported operation sets. | [Kernel contracts](crates/ryft-kernels/src/lib.rs), [XLA staging](crates/ryft-xla/src/kernels/staging.rs), [AOT](crates/ryft-xla/src/kernels/aot.rs), [tuning](crates/ryft-xla/src/kernels/tuning.rs) |
 | PJRT buffers, transfers, completion events, custom-call aliases and runtime extensions | Pass native resources through an execution context and retain their owners until completion. Use these contracts to prototype paged attention and a sequence-state pool. | [Buffers](crates/ryft-pjrt/src/buffers.rs), [transfers](crates/ryft-pjrt/src/transfers.rs), [events](crates/ryft-pjrt/src/events.rs), [custom calls](crates/ryft-core/src/operations/custom_call.rs), [runtime extensions](crates/ryft-xla/src/sessions/runtimes.rs) |
@@ -213,11 +339,12 @@ implementation, and persistent sequence state. These are separate deliverables f
   on the fence. It currently submits launch ID zero and defaults for device override and incarnations. The serving
   executor needs rank-consistent launches, error propagation and a single publication decision after all ranks are ready.
   [XLA submission](crates/ryft-xla/src/execution.rs) and [PJRT executable API](crates/ryft-pjrt/src/programs.rs).
-- **Missing product surfaces.** The workspace has no released-model importer, Inkling renderer/image processor,
-  resumable optimizer/training-checkpoint workflow, or transactional weight publisher. Continuous admission, paged
-  attention and allocation, prefix accounting, request-local sampling and stopping, streaming and rollout provenance
-  also require implementation. Adaptive replacement of a compiled executable concerns its code, independently of the
-  model weights bound to an invocation. [Workspace](Cargo.toml) and [profile-guided compilation](crates/ryft-xla/src/compilation/profiling.rs).
+- **Missing product surfaces.** The workspace has no vision tower or image processor, no incremental decode state
+  in the model, no drafter, and no transactional weight publisher. No forward or training step has run on the full
+  checkpoint, and its memory use is unmeasured. Continuous admission, paged attention and allocation, prefix
+  accounting, request-local sampling and stopping, streaming and rollout provenance also require implementation.
+  Adaptive replacement of a compiled executable concerns its code, independently of the model weights bound to an
+  invocation. [Workspace](Cargo.toml) and [profile-guided compilation](crates/ryft-xla/src/compilation/profiling.rs).
 
 Keep page leases, logical sequence versions and cancellation in the inference runtime. The executor binds a validated
 weight snapshot and state leases to compiled Ryft programs, tracks the resulting fences, and publishes or discards
@@ -276,20 +403,23 @@ each step's logical state. The model and trainer can then use the same math with
 This separation prevents the common failure mode where one scheduler class becomes the allocator, radix tree, transfer
 manager, batch builder, model runner, and distributed router simultaneously.
 
-## 6. Proposed crate boundaries
+## 6. Crate boundaries
 
-Start with a model package and one embedded inference package. Keep scheduler, state and XLA executor as internal
-modules until they have independent consumers. Extend the existing [kernel crate](crates/ryft-kernels/src/lib.rs)
-and its [XLA integration](crates/ryft-xla/src/kernels) for serving providers. The names below describe ownership.
-Version independently distributed provider ABIs and persisted formats.
+Two crates hold the engine. [`ryft-models`](crates/ryft-models/src/lib.rs) exists and owns model definitions. A new
+`ryft-inference` crate owns the embedded engine, with the XLA backend behind an `xla` feature. Scheduler, state and
+executor are modules of that one crate. Serving providers extend the existing
+[kernel crate](crates/ryft-kernels/src/lib.rs) and its [XLA integration](crates/ryft-xla/src/kernels). The optional
+network service is a separate `ryft-serving` crate. Version independently distributed provider ABIs and persisted
+formats.
 
 ### `ryft-models`
 
 - Model configurations and `Parameterized` weight/state schemas.
 - Reusable NN layers and architecture implementations.
-- Stable parameter names and SafeTensors/Hugging Face import mapping.
+- Tokenizers, conversation renderers, and the import mapping from released checkpoints, which reads through
+  [`ryft-checkpoints`](crates/ryft-checkpoints/src/lib.rs).
 - `prefill`, `decode`, `score`, `embed`, and optional training semantics expressed with Ryft operations.
-- No scheduler, page allocator, HTTP types, or platform-specific kernel target names.
+- No scheduler, page allocator, HTTP types, or platform-specific kernel target names. The crate depends on no backend.
 
 ### One model implementation across execution modes
 
@@ -305,28 +435,50 @@ shared implementation. Test reduced-shape full-sequence versus contiguous and pa
 contract, then validate the shared training/score path in the early rollout milestone. A serving-only provider need
 not have a backward kernel when training uses the same semantic operation's differentiable implementation.
 
-<!-- TODO(eaplatanios): Combine `ryft-inference-core`, `ryft-inference-xla`, and `ryft-inference` into a single
-      `ryft-inference` with an `xla` feature flag for the XLA-specific backend support (under an `xla` module in
-      the crate).-->
+### `ryft-inference`
 
-### `ryft-inference-core`
+One crate holds the whole embedded engine. Its backend-neutral modules compile with no backend present. The `xla`
+feature adds a single `xla` module, and every item that names a `ryft_xla` or `ryft_pjrt` type lives there.
+[`ryft-checkpoints`](crates/ryft-checkpoints/Cargo.toml) already uses this shape, including platform features that
+are forwarded by name.
 
-- Backend-neutral request, sequence, sampling, output, model-version, adapter, and SLO types.
-- Authoritative request state machine and scheduler/resource traits.
-- Logical sequence-state interfaces and transactional contracts.
-- A deterministic pure-Rust conformance executor and virtual clock behind test-support features. They implement the
-  production executor contracts and provide controllable costs, completions, failures, and state transitions.
-- No `ryft_xla::Array` or HTTP types in policy-facing public APIs.
+| Module | Contents | Feature |
+|---|---|---|
+| `requests` | Request, sequence, output, model-version, adapter and SLO types. The authoritative request state machine. | always |
+| `scheduling` | Unified work model, `StepPlan`, admission, the policy trait, the cost model and the decision recorder. | always |
+| `states` | State groups and layouts, sequence tables, leases, checkpoints, transactions, the prefix index, and the tier and transfer interfaces. | always |
+| `executors` | The executor contract. A profile catalog, plan submission, completion fences, weight snapshots and failure reports. | always |
+| `sampling` | Logits-processor order, sampler configuration, RNG stream identities and the host reference sampler. | always |
+| `speculation` | Proposer, verifier, checkpoint and controller contracts, plus the proposers that run on the host. | always |
+| `grammars` | Automaton cache, mask interface and deterministic-span detection. | always |
+| `engines` | The embedded engine joining tokenizer adapters, scheduler, states, an executor and output streams. Sync batch and async streaming APIs. | always |
+| `rollouts` | `RolloutEngine`, transcripts and provenance records. | always |
+| `conformance` | A deterministic pure-Rust executor and virtual clock. They implement the `executors` contract with controllable costs, completions, failures and state transitions. | `conformance` |
+| `xla` | `CompiledModel`, resident weights, sharding plans and executable-profile families. Program construction for prefill, decode, verify, draft, score and embed, with persistent warmup. Async PJRT launches, device-resident metadata, fences and error propagation. Kernel-provider registration and custom-call lowering. State-pool buffers. A tiny XLA conformance model on the production physical ABI. | `xla` |
 
-### `ryft-inference-xla`
+```toml
+[features]
+default = []
+conformance = []
+xla = ["dep:ryft-pjrt", "dep:ryft-xla"]
+cuda-13 = ["xla", "ryft-xla/cuda-13"]   # likewise cuda-12, rocm-10, tpu, neuron, metal, mps
+```
 
-- `CompiledModel`, resident weights, XLA sharding plans, and executable-profile families.
-- Prefill/decode/verify/draft/score/embed program construction and persistent warmup.
-- Async PJRT launch integration, device-resident metadata, fences, and error propagation.
-- Kernel-provider registration and XLA custom-call lowering integration.
-- XLA implementation of sequence-state buffers without exposing raw buffers to policy code.
-- A tiny XLA conformance model that uses the production physical ABI, aliases, buffers, profiles, and completion path
-  with controlled state transitions and failure injection.
+A feature gives a weaker boundary than a crate, so three rules replace the one that separate packages enforced:
+
+- **Dependency direction.** The `xla` module depends on the neutral modules and never the reverse. Neutral code
+  reaches a backend only through the `executors` traits. No public item outside `xla` names `ryft_xla::Array`, a raw
+  buffer or an HTTP type.
+- **Build matrix.** CI checks and tests the crate with no features, with `conformance` alone, and with `xla`. The
+  first two cannot see `ryft-xla`, so a leaked backend type fails to compile. The scheduler, state and rollout tests
+  run in the `conformance` build, which keeps them independent of an XLA toolchain and fast to iterate on.
+- **Additive features.** Enabling `xla` adds items and changes no neutral type or behavior. The same request,
+  state and scheduling code runs under the conformance executor and the XLA executor.
+
+Split a module into its own crate only when a consumer needs a dependency boundary that a feature cannot provide.
+Examples are a second production backend that must not compile against the first, or tiered state storage with an
+independent release cadence. The [MAX evaluation](#optional-future-extension--max-backend-evaluation) would begin
+as a sibling `max` module behind its own feature.
 
 ### Serving providers using the existing `ryft-kernels`
 
@@ -335,20 +487,11 @@ not have a backward kernel when training uses the same semantic operation's diff
 - Reference numerics and standalone correctness/performance harnesses.
 - Initially wrap proven libraries/vendor calls; add Ryft-native Triton/Mosaic/CUDA/ROCm kernels selectively.
 
-### `ryft-inference`
-
-- Embedded engine joining tokenizer adapters, scheduler, state manager, executor, grammar/sampler, and output streams.
-- Sync batch API plus async per-request streaming API.
-- RL rollout facade and local/embedded mode.
-
 ### `ryft-serving`
 
 - Optional service dependencies: OpenAI-compatible HTTP, gRPC/binary protocol, auth, quotas, health, metrics,
   readiness, graceful drain, model and adapter administration.
 - Distributed router/controller may begin here but should remain separable from the embedded engine.
-
-The page allocator can begin as an internal module of `ryft-inference-core`/`ryft-inference-xla`. Split a `ryft-state`
-crate only when tiered storage or multiple executors genuinely require an independent dependency boundary.
 
 ## 7. Core domain model
 
@@ -371,6 +514,9 @@ events atomically. Invalid transitions are type/domain errors, not ignored flags
 Each request records at least:
 
 - request, tenant, trace, and optional conversation IDs;
+- the sharing domain that scopes every cache and corpus the request may read or populate;
+- typed hints from the caller: priority class, predicted output length, expected pause and a retention request,
+  and a request to warm a prefix ahead of a continuation. Hints adjust policy and never bypass ownership rules;
 - model, adapter, and immutable weight-version IDs;
 - input tokens, generated tokens, required/completed/in-flight frontiers, accepted/published boundaries, and maximum
   output;
@@ -475,7 +621,9 @@ Validate wraparound and partial acceptance at checkpoint boundaries, including d
 - `StatePool`: one physical allocation class on one device/memory tier.
 - `StatePageId`: stable logical identifier, never a raw pointer in scheduler code.
 - `StateLayout`: model/layer group, allocation granularity (including tokens per page where applicable), dtype,
-  dimensions, sharding, and memory-space identity.
+  dimensions, sharding, and memory-space identity. The dtype and any block scales are declared per group, so BF16,
+  FP8 and NVFP4 state can coexist and a drafter's state can follow the target's format. Page-size and capacity
+  arithmetic reads the layout and never assumes one element width.
 - `SequenceTable`: mappings and checkpoint frontiers for the state groups of one sequence; token positions map to pages
   only for state classes that support that representation.
 - `PageLease`: shared or exclusive ownership of allocated pages or fixed state slots tied to completion dependencies.
@@ -483,7 +631,10 @@ Validate wraparound and partial acceptance at checkpoint boundaries, including d
   cost for speculative decoding and branching agents.
 - `PrefixKey` includes the authorized sharing domain, token IDs and positions, inserted media digests and spans,
   processor/renderer revisions, model, weight and adapter revisions, state layout and numerical configuration.
-  Encoder and prefix-state hits are validated independently.
+  Encoder and prefix-state hits are validated independently. The sharing domain is mixed into the root of the key
+  with a cryptographic hash, so two domains can never collide on a block and cannot observe each other's hits
+  through timing. Forks, tool continuations, handoffs, tier lookups and speculation corpora derive their keys from
+  the parent's domain. No code path constructs a key without one.
 - `StateTransaction`: a resource transition with separate reservation, submission, completion, publication, and
   reclamation states, covering append, fork, truncate, restore, transfer, and eviction.
 
@@ -502,11 +653,48 @@ Validate wraparound and partial acceptance at checkpoint boundaries, including d
   checkpoint. Unknown device quiescence requires quarantine or worker recovery, never immediate page reuse.
 - Every allocation, reference, transfer, and eviction can be reconstructed from a deterministic event log in tests.
 
+### State handoff
+
+A handoff moves a resumable sequence between two state pools. The pools may belong to two workers, to two roles of
+one worker, or to two tiers. One contract serves P/D transfer, migration during drain, resumption on another replica
+and tier recall. Fix its shape before the page lifecycle stabilizes, because every page state and cancellation path
+depends on it. Implement it first as a loopback between two pools in one process, which needs no network.
+
+- **The payload is resumable request state.** A `StateBundle` carries every state group at one coherent frontier.
+  For Mini that is the full-prefix pages, the local windows and the convolution tails. For hybrid models it adds
+  recurrent checkpoints. The bundle also carries the token frontier, any tokens already sampled, the RNG stream
+  position, grammar and logits-processor state, and optional draft state. Its header holds what a receiver needs to
+  validate it: sharing domain, prefix identity, layout and numerical configuration, policy revision and format
+  version. A receiver that cannot validate a bundle replays from the recorded inputs.
+- **The receiver reserves and the sender leases.** The receiver allocates destination pages and returns a
+  reservation with a deadline. The sender holds the source pages under a lease that the receiver renews while the
+  request is queued or running, and an expired lease frees the source. This supports a receiver that pulls and a
+  sender that writes into reserved pages. It also supports choosing either worker first.
+- **A transfer is cancellable with defined reclamation.** Pages gain two states, outbound in flight and inbound in
+  flight. Each transfer has an epoch and an abort point, and a late completion from an old epoch is discarded.
+  Inbound pages after an ambiguous failure follow the quarantine invariant above and are never published.
+- **Ownership moves once.** The source owns the sequence until the destination acknowledges the attach. A source
+  that keeps a copy keeps it as immutable prefix state under its own key.
+- **Readiness is per group.** Fences and layouts are expressed per layer group, so a later provider can stream
+  groups while prefill still runs. No engine read in December ships that. The first provider moves a whole bundle
+  after its producing launch completes.
+
 ### Storage tiers
 
 Start with HBM only. Add pinned host memory after eviction and transfer metrics exist, then remote DRAM/NVMe only for a
 validated workload. The interface supports async `store`, `load`, `transfer`, and `cancel`, but policy decides whether
 the expected reuse value exceeds the transfer and capacity cost.
+
+A paused sequence needs a retention decision. Published agent traces show pauses of minutes at turn boundaries and
+heavy-tailed tool latency. For each paused sequence choose among keeping it on device, demoting it to host, and
+dropping it for replay. Compare the expected pause against the reload cost and against the queueing delay that
+holding its pages imposes on waiting work. Inputs are the caller's hint, an idle predictor fit to the workload, and
+measured reload and replay costs. Record each decision and its outcome so the policy can be scored offline.
+
+Some attention kernels read state that lives off device. A sparse-attention model can keep its full history in host
+memory with a hot buffer on device and choose the entries to fetch inside the step. Represent that as a semantic
+kernel operation over a state group with declared host residency. A cache tier cannot express it. Define the
+interface together with the layout types. No first-milestone model needs the kernel.
 
 Use a radix tree or block-hash tree only as an index. Keep it separate from physical allocation and tier I/O. This makes
 the index replaceable and avoids the large coupled cache-manager classes now being split in mature engines.
@@ -562,6 +750,16 @@ reuse. Tests cover cancellation after enqueue, partial writes, out-of-order call
 
 Policies implement a small trait over immutable scheduler snapshots. The transition engine and resource invariants are
 not replaceable. Record every decision so a trace can be replayed deterministically.
+
+Phase placement is a per-request scheduling decision. The work model already distinguishes a full prefill from an
+append prefill by its uncached token count, so the scheduler can keep a continuation on the worker that holds its
+state and offer only a long uncached prefill to another role. On a single worker the decision is trivially local.
+Record the uncached length, the state location and the predicted transfer cost with every decision from the first
+milestone on, because conditional placement in section 14 is computed from exactly these values.
+
+Speculative verification is budgeted like any other work. A plan states the verification width it grants each
+sequence, and the controller in section 12 proposes that width from measured acceptance and load. Mandatory target
+progress is scheduled before any speculative width.
 
 ### Measured execution-cost budgets
 
@@ -643,7 +841,7 @@ Each executable receives fixed-capacity physical buffers plus device-resident lo
 - RNG counters, grammar masks/state, and sampling parameters;
 - optional speculative tree/acceptance metadata.
 
-Inactive lanes have defined semantics and never mutate state or emit tokens. Output buffers have host-known fixed
+Inactive batch items have defined semantics and never mutate state or emit tokens. Output buffers have host-known fixed
 capacity with device-resident valid counts, acceptance lengths, and status; these can be consumed by dependent device
 work or read asynchronously. This avoids shape-dependent allocation and preserves graph/profile reuse without assuming
 speculative output cardinality is known before execution. Compile profile keys include model architecture,
@@ -674,7 +872,18 @@ at stop/tool boundaries and the delay before publication of the next policy.
 XLA already performs command-buffer/CUDA-graph extraction for supported thunks. Ryft must verify, per profile, that the
 whole step—including custom calls, collectives, cache mutation, and sampler—is capture-safe. The kernel registry records
 graph safety and stable workspace requirements. A profile that cannot capture remains correct but is not accepted for a
-latency target until measured.
+latency target until measured. Do not assume that a captured graph expresses a loop as a device-side conditional.
+Check what the pinned XLA revision emits before a profile depends on it.
+
+A [megakernel](plan-megakernels.md) region is one more warmed variant of a decode profile. Shipped megakernels win
+at small batches and are limited to decode, a small batch cap and one device, so the variant declares those limits
+and the scheduler selects it only inside them. Batch-membership changes fall back to the ordinary captured profile
+until the region's own plan shows it can absorb them.
+
+Each profile key also records the precision recipe per module, for example FP8 attention, NVFP4 experts and a BF16
+router, because activation rounding and operand formats change both numerics and kernel choice. A tensor-parallel
+profile that advertises batch invariance pins one all-reduce algorithm. Switching implementations with message size
+breaks the contract.
 
 Where tensor parallelism is enabled, stress captured collectives under allocator pressure, weight refits, and buffer
 retirement/reallocation. Stable virtual addresses alone do not establish that captured communication registrations or
@@ -689,7 +898,8 @@ Kernel calls describe problems rather than implementations:
 
 - paged prefill/append/decode/verify attention;
 - MLA, sliding/sparse/hybrid attention;
-- state gather/scatter/append/copy-on-write;
+- state gather/scatter/append/copy-on-write, and export/import of a state bundle for handoff;
+- indexed fetch of selected state entries from a host-resident group into a device hot buffer;
 - dense and quantized GEMM; normalization/RoPE/residual fusion;
 - MoE route, dispatch, grouped GEMM, combine, and load balancing;
 - logits processing, grammar masking, top-k/top-p/min-p sampling, and speculative acceptance;
@@ -704,6 +914,7 @@ Each provider declares:
 - head dimensions, GQA ratio, shape/profile ranges, and attention mode;
 - deterministic and batch-invariant behavior;
 - graph/capture safety and stable workspace needs;
+- execution envelope: phases served, batch and sequence caps, device count, and behavior when membership changes;
 - required runtime libraries and artifact ABI/version;
 - numerical tolerance and reference implementation;
 - cost observations or an autotuning key.
@@ -751,7 +962,8 @@ The production sampler supports greedy, temperature, top-k, top-p, min-p, typica
 presence/frequency penalties, bad/stop tokens, logprobs, and deterministic counter-based RNG. Use CPU implementations
 and existing Ryft primitives as correctness references. The competitive path samples on device and returns token IDs,
 requested statistics, and status asynchronously; it must not read full vocabulary logits back each step. Start with
-compiled sampling primitives and add fused kernels where measurement justifies them.
+compiled sampling primitives and add fused kernels where measurement justifies them. Truncated sampling does not
+need a full sort. Rejection-based top-k/top-p in one kernel is the published reference to match.
 
 Define the exact order of logits processors, normalization, sampling, stop handling, and grammar updates. Distinguish
 raw model logprobs from behavior-distribution logprobs after temperature, penalties, truncation, and constraints; label
@@ -790,34 +1002,83 @@ Compile JSON Schema/regex/EBNF into cached automata. The request carries only au
 the device once CPU masking becomes visible. Deterministic spans may fast-forward multiple tokens, but the scheduler
 accounts for their state/pages exactly like speculative work.
 
+Wrap an existing grammar engine behind the `grammars` interface before considering a native one. The open engines
+are tens of thousands of lines and one is a Rust library. A forced span is exact only when the forced tokenization
+is the one the masked model would have produced. Several tokenizations can spell the same text, so by default send
+forced tokens through target verification like any other draft. Skipping their logits is a separate, named,
+distribution-changing policy.
+
 ### Speculation
 
 Use a protocol, not one draft-model flag:
 
-- proposer: n-gram, prompt lookup, draft model, Medusa/EAGLE/MTP, block diffusion such as DFlash, or user tokens;
-- proposal shape: chain or tree;
-- verifier: target-model acceptance policy;
+- proposer: suffix or corpus match, n-gram, prompt lookup, user tokens, a draft model, Medusa/EAGLE/MTP heads, or a
+  block drafter such as DFlash, optionally followed by a small sequential correction head;
+- proposal shape: a fixed-width chain first, with trees as an optional later shape;
+- verifier: target-model acceptance policy, with block verification as the default for chains;
 - state checkpoint: fork, commit accepted prefix, roll back remainder;
-- adaptive controller: enablement and depth from acceptance, concurrency, and memory cost.
+- adaptive controller: enablement and verified width from acceptance, concurrency, and memory cost.
 
 Speculation is allowed to turn itself off. It often helps low-concurrency latency and can hurt saturated throughput.
+The 2026 measurements agree that target verification dominates the cost, so the controller budgets verified slots
+and treats proposal quality as an input.
+
+**Baseline shape.** Pad every draft to the profile's fixed width and mark unused slots inactive. Compute acceptance
+on device and feed the accepted count and next token to the following step without a host round trip. This keeps
+one captured graph per width and composes with the overlapped execution protocol in section 10. Tree and
+multi-draft verifiers are optional. Each one ships behind its own exactness tests.
+
+**Start with a proposer that has no weights.** A suffix proposer matches the request's own history and a bounded
+corpus of finished responses, then proposes the tokens that followed the match. It needs no drafter training and
+survives every weight update, which suits rollouts and agent loops that repeat code and tool output. Scope the
+corpus by sharing domain, adapter and policy lineage. A corpus shared across requests makes acceptance depend on
+other traffic. That preserves the target distribution under an exact verifier and breaks seeded replay unless the
+request uses drafter-invariant sampling, so the engine declares it.
+
+**Processor contract.** Penalties, logits processors, grammar state and stop matching are functions of the accepted
+prefix at a position. Checkpoint each one per draft position and restore it on rejection. None may observe an
+unverified token. Draft and target distributions pass through the same declared transforms before the acceptance
+test, including temperature, truncation and masks.
+
+**Drafter-invariant sampling.** Offer a mode that draws each token from Gumbel noise keyed on the request's RNG
+stream, the token position and the draw purpose. The output for a seed is then independent of the drafter, the draft
+width, rejections and batch membership, which satisfies the replay contract directly. It accepts fewer tokens than
+standard speculative sampling, so it is selected by requests that ask for replay. Evaluate verify-and-rollback
+determinism (LLM-42) as the alternative for traffic that needs batch invariance without invariant kernels.
 
 Represent parallel block drafting without forcing it through an autoregressive draft loop. DFlash conditions a separate
 drafter on target-model features and proposes a block in one forward pass. Provide optional, explicitly selected target
-feature outputs, bounded feature buffers, and draft state in the existing execution/state contracts. Ordinary decoding
-must not materialize these features. Feature buffers follow the same accepted-frontier, rollback, and completion-safe
-reclamation rules as draft state. Pin draft/target checkpoint compatibility and invalidate stale features on weight
+feature outputs, bounded feature buffers, and draft state in the existing execution/state contracts. Where the
+drafter allows it, project target features into the drafter's KV in the same step that produces them. Draft KV is
+then an ordinary state group in the paged pools, with a layout that follows the target's format, and no latent
+feature buffer persists. Ordinary decoding must not materialize these features. Feature buffers follow the same
+accepted-frontier, rollback, and completion-safe reclamation rules as draft state. Pin draft/target checkpoint compatibility and invalidate stale features on weight
 changes; an RL update may require disabling or recalibrating the drafter.
 
 For Mini, use ordinary target decode as the control and qualify its supplied three-layer DSpark drafter after M1.
 Capture the running partial block residual immediately before logical visits 5, 23 and 41 (zero-based) and the final
 normalized hidden state at boundary 48. Rebuild or invalidate draft feature state on policy changes and fork/rollback.
-Use block proposals and target verification with fixed budgets first. [Target tap locations](https://github.com/vllm-project/vllm/blob/4c616217b466d94c2dcce8fd2d0c346cc48a2bed/vllm/models/inkling2/nvidia/loop.py#L347-L397) · [Release integration](https://huggingface.co/blog/inkling2mini#speculative-decoding)
+Use block proposals and target verification with fixed budgets first. Read the released drafter's configuration
+before fixing the draft program. DSpark-family drafters are reported to add a sequential correction head after the
+block backbone, which becomes a bounded inner loop of the draft step. [Target tap locations](https://github.com/vllm-project/vllm/blob/4c616217b466d94c2dcce8fd2d0c346cc48a2bed/vllm/models/inkling2/nvidia/loop.py#L347-L397) · [Release integration](https://huggingface.co/blog/inkling2mini#speculative-decoding)
 
 Prove the verifier's declared greedy or stochastic distribution contract, including grammar/logits processing; do not
 infer stochastic exactness from greedy agreement or from a method's headline claim. Charge feature extraction,
 draft weights/state, verification, rejected work, and reduced serving capacity to effective speedup. Adapt block size
 and enablement using measured latency, acceptance, concurrency, and memory limits.
+
+A trained drafter drifts when the target's weights change every few minutes. Choose one answer per deployment and
+record it with the policy revision. The options are a proposer with no weights, a quantized copy of the current
+policy as its own drafter, online distillation of the drafter, and disabling speculation until the drafter is
+recalibrated. Measure acceptance against policy lag before relying on a stale drafter.
+
+Test stochastic exactness with distributions that can be enumerated. Run tiny models whose next-token
+distributions are known in closed form through the production speculation path, and compare output frequencies with
+simultaneous confidence bounds. Repeat for each combination of processor, grammar, truncation and proposer. Greedy
+agreement cannot expose a processor that reads unverified tokens.
+
+Lossy or judge-based verification and draft/verify execution across nodes stay out of scope. Neither has production
+evidence, and each would need its own quality contract.
 
 ### Confidence-aware verification budgets
 
@@ -929,7 +1190,7 @@ requires a newly validated topology/profile and state handoff, not an in-place c
 Route with a scored combination of:
 
 - model/adapter/weight readiness;
-- reusable prefix/state location;
+- reusable prefix/state location and the uncached prompt length it implies;
 - queue and page pressure;
 - predicted TTFT/TPOT slack;
 - topology and transfer cost;
@@ -940,12 +1201,35 @@ and capacity before admission.
 
 ### Aggregated and P/D modes
 
-Worker roles are capabilities: aggregated, prefill, decode, draft, score, or hybrid. An offline simulator/profiler and
-online planner choose mode, parallelism, and pool ratios. P/D handoff uses an opaque versioned `StateSessionRef`; the
-source owns it until the destination acknowledges attach, and every timeout/failure path has deterministic cleanup.
+Worker roles are capabilities: aggregated, prefill, decode, draft, score, or hybrid. A role is runtime state of a
+worker that holds the weights, so a later planner can change it after a drain without a reload. An offline
+simulator/profiler and online planner choose parallelism and pool ratios.
 
 Begin with aggregated single-node and multi-GPU execution. Add disaggregation only after a measured transfer path and a
-workload demonstrate better SLO goodput.
+workload demonstrate better SLO goodput. When it is added, it has the following shape.
+
+- **Every decode-capable worker can prefill.** Disaggregation adds a remote prefill option to an aggregated
+  worker. It never removes local prefill. A failed or late remote prefill falls back to local prefill or replay.
+- **Placement is per request.** A request stays local when its uncached prompt is short, when it continues a
+  conversation whose state the worker already holds, or when the prefill pool is busy. It goes to remote prefill
+  when the uncached prompt is long and the decode worker lacks headroom to absorb it without violating decode
+  deadlines. Thresholds come from the measured transfer bandwidth and prefill cost of the deployment. Fixed defaults
+  from another engine are starting points for a sweep.
+- **Choose the decode worker first.** The decode worker will own the sequence for its lifetime, so the router picks
+  it using state location and headroom, and then picks a prefill worker for the first turn if one is warranted. The
+  decode worker reserves destination pages before prefill starts. This is the handoff contract in
+  [section 8](#state-handoff), and it also admits a prefill-first flow where a deployment requires one.
+- **A conversation is pinned after its first handoff.** Later turns append on the decode worker. Returning state to
+  a prefill worker for a later turn is a separate optimization. Measure it against append prefill before building it.
+- **The handoff carries a whole resumable sequence.** For Mini that includes the convolution tails and local
+  windows together with the full-prefix pages, and the first sampled token with its RNG position when prefill
+  produced one. Layouts on the two sides must match or declare a mapping.
+- **Workers publish state events from the start.** The router's estimate of uncached length, state location and
+  decode headroom comes from these events. They are advisory. The selected worker validates leases and capacity.
+
+Splits beyond P/D each need their own evidence. Candidates are a separate encoder pool for images, draft and verify
+on different workers, attention and expert computation on different workers, and phase-specific hardware. The
+handoff contract and role model above are meant to leave them possible. None is planned.
 
 ## 15. Production surface and observability
 
@@ -954,6 +1238,9 @@ workload demonstrate better SLO goodput.
 - OpenAI-compatible chat/completions/responses where practical, plus embeddings and tokenization.
 - Streaming with bounded queues and cancellation propagation.
 - Admission control, deadlines, priorities, tenant quotas, rate limits, and load shedding.
+- Request hints as typed, optional protocol fields: priority class, predicted output length, conversation ID,
+  retention request for an expected pause, and prefix warm-up. Each maps to the scheduler input in section 7.
+- A sharing domain on every request. It defaults to the authenticated tenant, and a caller may narrow it with a salt.
 - Health/liveness/readiness, graceful drain, rolling model/adapter update, and reproducible configuration snapshots.
 - Tokenizer/chat-template adapters are CPU components and can scale separately from GPU workers.
 - Python bindings wrap the Rust API; they do not become an internal execution plane.
@@ -1034,7 +1321,9 @@ M1. Graph replay, lookahead, and copy/idle budgets qualify a profile for competi
 - [ ] Complete multi-slice execution configuration and rank-consistent error propagation.
 - [ ] Build sharded hot weight replacement and adapter updates without recompiling unchanged executable profiles.
 - [ ] Optimize Mini’s mixed NVFP4/MXFP8 grouped expert path, then evaluate quantized KV, fused sampling and collectives.
-- [ ] Add layerwise/streaming state transfer with compute/communication overlap for P/D deployments.
+- [ ] Add a transport provider for whole-bundle state handoff with device-to-device transfer, registered buffers and
+      epoch-checked cancellation. Evaluate layerwise streaming with compute/communication overlap afterwards, using
+      the per-group fences. No surveyed engine ships it yet.
 - [ ] Extend or avoid multi-device bounded bucketing based on evidence; fixed physical profiles remain the default.
 - [ ] Expose per-operation/profile tracing and scheduler-consumable cost observations.
 
@@ -1099,6 +1388,12 @@ continue while the reference model generates its first tokens.
 | I4. Paged execution | Bind a state bundle to each sequence. Install the same model behind paged append/decode and fixed-capacity profiles. | Match I2/I3 across chunking, partial pages, local eviction, mixed prompt lengths and batches. Include convolution histories in checkpoint/cancellation tests. Suppress rejected or failed writes and reclaim after the last fence. |
 | I5. Continuous stream and score | Admit a second request during decode, interleave bounded prefill and decode, stream completed tokens, cancel one request and score the other's exact token history. | Run real text and image fixtures on the full checkpoint. Show bounded memory, stop reasons, independent output-token counts, no per-token compile, and correct reuse of a cancelled slot. Measure TTFT, ITL, HBM, compute, state traffic and idle time. Record performance gaps. |
 
+M1 also fixes five contracts that are cheap now and expensive to retrofit. They add types and tests to I4 and I5 and
+no new feature. Every prefix and state key carries a sharing domain. State layouts declare dtype and scales per
+group. Pages have the inbound and outbound in-flight states even though nothing transfers yet. Each scheduling
+decision records uncached length and state location. Logits processors and stop matching are checkpointed by
+position, so later speculation cannot expose them to unverified tokens.
+
 An instrumented or emulated computation qualifies for numerical validation only when it preserves the selected
 activation/weight rounding and all nonlinearities. Record emulation, storage expansion and transfers. Native
 mixed-format providers enter when they pass the same fixtures and win on the intended shapes. Capture/replay,
@@ -1121,6 +1416,14 @@ Deliverables:
       Add deadlines/slack, fairness/starvation bounds, and deterministic scheduler decision replay. Compare calibrated
       time-budgeted chunks with fixed chunks under mixed context lengths, including prediction error and fallback.
 - [ ] Add session pause/resume, retention/expiry, and cost-aware admission for tool-paused and bursty workloads.
+      Choose keep, demote or drop per paused sequence from the predicted pause and measured reload cost, and compare
+      that policy with a fixed TTL and with LRU on the registered agent traces.
+- [ ] Implement state handoff as a loopback between two pools in one process. Export a bundle at a coherent
+      frontier, reserve and import it, and continue decoding with scores equal to an unmoved sequence. Cancel at
+      every abort point, expire leases, replay stale epochs and inject partial imports. This is the P/D readiness
+      proof, and it also serves drain and replica resumption.
+- [ ] Test isolation between sharing domains. Identical prompts in two domains share no pages, and hit timing in one
+      domain is independent of the other's cache contents.
 - [ ] Extend conformance coverage for each feature, including hybrid checkpoint validity and shared-prefix cancellation.
       Validate ring wraparound, speculation headroom, and checkpoint-copy completion; keep approximate replay disabled
       unless a separate model-specific quality contract and cache identity have been accepted.
@@ -1168,11 +1471,19 @@ Deliverables:
 - [ ] Add production fork/checkpoint/rollback for best-of-N/tree rollouts and richer speculative state strategies.
 - [ ] Add sleep/offload/wake, colocated role arbitration, and collective/RDMA weight transfer where measured demand
       justifies them. Complete conformance coverage alongside each feature.
-- [ ] Add grammar compilation/masking and deterministic-span fast forwarding.
-- [ ] Compare Mini's supplied DSpark drafter with ordinary decoding at low and high concurrency, with explicit
-      verification/rollback for KV, conv state and feature taps. Add adaptive depth only after a calibrated fixed-depth
-      baseline preserves the declared sampling distribution.
-- [ ] Expand the adapter registry and evaluate quantized KV independently of the released expert formats.
+- [ ] Add grammar compilation/masking through a wrapped grammar engine, then deterministic-span fast forwarding with
+      forced tokens verified by default.
+- [ ] Add the speculation runtime with fixed-width verification profiles, device-side acceptance, block
+      verification and the enumerated-distribution tests. Qualify it first with the suffix proposer on rollout and
+      agent traces, where no drafter has to track the policy.
+- [ ] Compare Mini's supplied DSpark drafter with ordinary decoding and with the suffix proposer at low and high
+      concurrency, with explicit verification/rollback for KV, conv state and feature taps. Add adaptive width only
+      after a calibrated fixed-width baseline preserves the declared sampling distribution. Measure acceptance
+      against policy lag after weight updates.
+- [ ] Qualify one megakernel decode variant under the [megakernel plan](plan-megakernels.md) if its Stage 0 profile
+      shows launch or memory-traffic gaps at small batches. Select it by profile inside its declared envelope.
+- [ ] Expand the adapter registry and evaluate quantized KV independently of the released expert formats. Batch
+      requests with different adapters over shared base weights, with the policy revision pinned per rollout window.
 
 - [ ] Bring up Qwen3.6 27B as the second model, including hybrid recurrent/attention state behind the existing
       `SequenceState` and scheduler contracts.
@@ -1204,8 +1515,12 @@ burst tests, not only steady-state benchmarks.
 Deliverables:
 
 - [ ] Worker discovery/membership, KV-aware routing, replica placement, global state-event index, and autoscaling hooks.
-- [ ] Aggregated-versus-P/D profiler/simulator and online planner.
-- [ ] Versioned state-session handoff with measured transport providers and complete cleanup paths.
+- [ ] Aggregated-versus-P/D profiler/simulator and online planner. Sweep the placement thresholds for uncached
+      length, prefill load and decode headroom on the measured fabric.
+- [ ] Per-request conditional placement with the decode worker chosen first, local append prefill for later turns,
+      conversation pinning and fallback to local prefill when a remote prefill fails or misses its deadline.
+- [ ] Carry the Phase 2 state handoff over a measured transport provider between workers, with the same
+      cancellation, lease and epoch tests run under injected network faults.
 - [ ] Host/remote state tiers only where reuse-value models show benefit. Compare cache-local and shared-storage routing,
       account for lookup/fetch/swap-in stalls and retention economics, and test partial-tier misses and storage failures.
 - [ ] Balance decode request counts and attention work separately; size prefill/decode capacity from measured demand.
@@ -1216,7 +1531,8 @@ Deliverables:
 - [ ] Multi-node rolling upgrade, drain, retry, and partition behavior.
 
 Exit gate: disaggregation beats aggregated serving on a declared workload/SLO/fabric after charging transfer and control
-cost; otherwise aggregated mode remains the default.
+cost; otherwise aggregated mode remains the default. Report first-turn and later-turn results separately, and
+include a multi-turn agent trace in which most turns append to resident state.
 
 ### Optional future extension — MAX backend evaluation
 
@@ -1339,6 +1655,8 @@ Kernel microbenchmarks and a complete model-step trace must agree with the end-t
 - long prompt/short answer;
 - long-context multi-turn coding agent with high prefix reuse;
 - tool-paused conversations and bursty resumptions;
+- released coding-agent traces such as TraceLab, replayed with their recorded tool latencies and context edits,
+  including compaction events that invalidate a prefix;
 - structured JSON/tool calls;
 - saturated offline generation;
 - synchronous RL rollouts after frequent weight updates;
@@ -1395,6 +1713,10 @@ Kernel microbenchmarks and a complete model-step trace must agree with the end-t
   real acceptance/rejection, queueing, and all serving stages in end-to-end claims. Report the unfiltered time series.
 - For phase-separated results, publish prefill and decode GPU counts, fabric, cached/uncached input work, numerical
   formats, and total deployment resources. Do not combine per-stage maxima into a claimed full-service rate.
+  Publish transferred bytes, achieved transfer bandwidth and the share of requests placed remotely. Compare against
+  an aggregated deployment with the same total devices, and report first and later turns separately.
+- For speculation, report verified slots per step, accepted tokens per verified slot and target capacity displaced,
+  at each concurrency. Run the stochastic exactness tests on the measured configuration.
 - Test exact versus approximate reconstruction separately. Evaluate task quality and long-context dependence alongside
   speed, and never let approximate replay pass the controlled exact-state comparison by matching only short prompts.
 - Treat project-reported numbers as hypotheses until reproduced in this harness.
@@ -1416,7 +1738,12 @@ Kernel microbenchmarks and a complete model-step trace must agree with the end-t
 | Weight update reuses stale state | Invalid on-policy rollouts or serving output | Weight version in every request/cache key; transactional publish; stale reuse unrepresentable by default. |
 | Weight churn destroys the expected reuse advantage | Higher latency or memory use despite faster refits | Joint update/retention experiments; bounded versions and lag; charge reconstruction and drain costs. |
 | BF16-only comparisons overstate competitiveness | Good reference parity but weak production economics | Controlled numerical and best quality-constrained comparison tracks with registered targets. |
-| P/D transfer costs exceed benefit | Worse latency and utilization | Workload/topology simulator; aggregated default; evidence-gated disaggregation. |
+| P/D transfer costs exceed benefit | Worse latency and utilization | Workload/topology simulator; aggregated default; evidence-gated disaggregation; per-request placement with local append prefill. |
+| Handoff is retrofitted onto a finished page lifecycle | Undefined reclamation after a failed transfer; a second state protocol | In-flight page states and the bundle contract from M1; loopback handoff in Phase 2 before any network transport. |
+| A shared cache or corpus crosses tenants | Prompt disclosure through hit timing or drafted tokens | Sharing domain at the root of every key; no key without a domain; isolation tests; scoped speculation corpora. |
+| Speculation reads or leaks unverified state | Wrong distribution that greedy tests cannot see | Position-indexed processor checkpoints; enumerated-distribution tests per feature combination; forced tokens verified by default. |
+| A trained drafter lags a changing policy | Acceptance collapses during RL and speculation costs throughput | Weight-free proposer first; acceptance tracked against policy lag; controller disables speculation below break-even. |
+| Single crate erodes the backend boundary | XLA types leak into policy code and block a second backend | `xla` module rule; CI builds with no features and with `conformance` only. |
 | Broad compatibility delays a useful engine | Never reaches competitive quality | Narrow beachhead and explicit capability matrix; expand only after milestone gates. |
 | Conformance model creates unrealistic shortcuts | Mini integration forces a scheduler or state rewrite | Same executor/profile/state contracts, a real-XLA conformance path, prohibited type checks/special cases, and ordered substitution gates. |
 | Rust creates false confidence | Safe host code but slow kernels/poor scheduling | Measure GPU, memory, launch, network, and queue behavior independently; compare Pareto frontiers. |
@@ -1435,10 +1762,101 @@ prefix reconstruction leaves enough time and memory for useful rollouts. Measure
 For production compare same-model SLO goodput on matched hardware. For post-training compare time to accepted
 rollouts at fixed policy lag and quality. Bring up a second architecture after these contracts survive Mini.
 
-## 21. Decisions to validate early
+## 21. Implementation size estimate
+
+**Estimated December 6, 2026.** The whole plan is about 160k production lines, 245k test lines and 55k documentation
+lines. M1 (Phases 0 and 1) is about 44k, 86k and 15k. Counts are non-blank lines. Production is Rust outside test
+code. Test covers `#[cfg(test)]` modules, `tests/` and examples. Documentation is rustdoc plus Markdown guides and
+runbooks. This is a sizing aid for sequencing and staffing. It is not a budget, and a phase that lands smaller while
+passing its exit gate is a better result.
+
+| Phase | Scope                                                                        | Production | Test | Docs |
+|-------|------------------------------------------------------------------------------|-----------:|-----:|-----:|
+| 0     | Conformance executors, provisional contracts, paged-attention probe          |        14k |  26k |   5k |
+| 1     | Model state and vision, engine, `xla` module, state and expert kernels       |        30k |  60k |  10k |
+| 2     | Prefix reuse, deadlines and fairness, cascade attention, loopback handoff    |        17k |  27k |   6k |
+| 3     | Weight publication, rollouts, provenance                                     |         8k |  12k |   3k |
+| 4     | TP/EP, fork and rollback, grammars, speculation, adapters, second model      |        33k |  59k |  11k |
+| 5     | `ryft-serving`: API, protocols, quotas, observability, Python bindings       |        28k |  28k |  10k |
+| 6     | Membership, router, conditional placement, handoff transport, tiers          |        25k |  31k |   8k |
+| —     | Benchmark harness ([section 18](#18-benchmark-and-acceptance-strategy))      |         6k |   2k |   2k |
+|       | **Total**                                                                    |       160k | 245k |  55k |
+
+Phase 1 splits into about 3k for incremental model state, the vision path and the scorer in `ryft-models`, 11k for
+the backend-neutral engine, 11k for the `xla` module and 5k for kernels. The December revision adds about 11k
+production lines (7%), mostly the handoff contract, the speculation runtime and conditional placement. Merging the
+three crates is size-neutral.
+
+### Basis
+
+Test and documentation ratios come from this repository, measured on December 6. Each is lines per production line.
+
+| Code                                                          | Test per production | Rustdoc per production |
+|---------------------------------------------------------------|--------------------:|-----------------------:|
+| `ryft-models`, `ryft-checkpoints`, `ryft-optimizers`          |             0.9–1.1 |               0.3–0.45 |
+| `ryft-pjrt`                                                   |                0.45 |                    0.2 |
+| `ryft-kernels`                                                |                 2.5 |                    0.3 |
+| `ryft-xla` compilation, arrays, sessions, kernels, operations |             1.7–3.4 |              0.07–0.45 |
+
+The estimate applies about 1.0 to service code, 1.2 to 1.6 to scheduling and distributed policy, and 1.8 to 2.0 to
+state, executor and kernel code. Documentation is rustdoc at about 0.3 per production line plus about 7k lines of
+Markdown.
+
+Component sizes were checked against physical line counts of comparable parts of vLLM, SGLang, Dynamo, TokenSpeed,
+TGI, mistral.rs, llguidance, xgrammar and Baseten's DeepSeek engine. These are approximate and were taken from
+repository sizes during the December review.
+
+| Component                           | External size                                                    |
+|-------------------------------------|------------------------------------------------------------------|
+| Scheduler and request lifecycle     | 1–3k minimal, 20–60k in production engines                       |
+| State manager and prefix cache      | 10–35k                                                           |
+| Executor integration                | 22–38k                                                           |
+| Sampling                            | 7–14k                                                            |
+| Structured output                   | 1.5–3.5k integration, 23k (llguidance) to 45k (xgrammar) engines |
+| Speculative decoding                | 12–16k (vLLM, mistral.rs), up to 40k                             |
+| OpenAI-compatible server            | 4.5–10k minimal, 70–200k for full Rust frontends                 |
+| Router                              | 86–175k                                                          |
+| P/D coordination and state transfer | 2.3k minimal, 18k (TokenSpeed), 5–10k per connector              |
+| State tiering                       | about 23k                                                        |
+| Metrics and tracing                 | 3.4–9k                                                           |
+| Whole minimal engine                | 17k Rust plus 15k CUDA (Baseten DeepSeek Ultrafast)              |
+
+### Range and what moves it
+
+Production lands between about 120k and 225k lines. M1 lands between about 32k and 58k.
+
+- **Router scope.** Phase 6 is the least certain. General-purpose routers are three to seven times larger than the
+  25k assumed here. The estimate holds only if the router serves Ryft workers and one state-event protocol.
+- **Grammar engine.** The plan wraps an existing engine. Writing one adds 20k to 45k production lines.
+- **Native kernels.** Kernel lines cover semantic operations, provider integration and wrapping. Hand-written native
+  kernels for each platform are outside the estimate.
+- **Service surface.** Phase 5 assumes one OpenAI-compatible API and the parsers Mini and Qwen need. Each additional
+  protocol or tool-call dialect adds to it.
+- **Test ratio in backend code.** The XLA modules in this repository run up to 3.4 test lines per production line.
+  If the `xla` module follows them instead of the 2.0 assumed, its tests grow by about 15k lines in Phase 1 alone.
+
+### Not included
+
+- The training workstream and training kernels in the [model and training plan](plan-inkling-2-mini.md).
+- The megakernels themselves ([megakernel plan](plan-megakernels.md)). Only the decode-profile variant that hosts
+  one is counted.
+- Upstream XLA patches, Python benchmark scripts and generated fixtures.
+- A MAX backend ([optional extension](#optional-future-extension--max-backend-evaluation)).
+
+Replace the ratios with measured counts at the Phase 0 exit and revise the later phases from them.
+
+## 22. Decisions to validate early
 
 - [x] Select the fixed-loop Inkling 2 Mini checkpoint for M1. Retain Qwen3.6 27B as a later hybrid-state test.
 - [x] Use pure-Rust and real-XLA conformance executors to unblock engine work while preserving production contracts.
+- [x] Build one `ryft-inference` crate with the XLA backend behind an `xla` feature and module.
+- [ ] Fix the sharing-domain rule for prefix keys, state keys and speculation corpora before the first cache lands.
+- [ ] Fix the state-bundle contents, the reserve/lease handshake and the in-flight page states before the page
+      lifecycle stabilizes. Prove them with the loopback handoff.
+- [ ] Declare state dtype and scales per group in the layout before choosing page sizes.
+- [ ] Record uncached length and state location in every scheduling decision from M1.
+- [ ] Decide whether replay-contract traffic uses drafter-invariant sampling or runs without speculation.
+- [ ] Choose the grammar engine to wrap and confirm its license and token-mask cost on Mini's vocabulary.
 - [ ] Prove the physical state/provider/graph/overlap mechanism before stabilizing executor and state interfaces.
 - [ ] Validate append-only, sliding-window, and overwritten recurrent state, including checkpoint/replay costs and
       coherent hybrid-prefix boundaries, in the initial conformance slice.
@@ -1461,7 +1879,7 @@ rollouts at fixed policy lag and quality. Bring up a second architecture after t
 - [ ] Establish the initial scheduler SLO objective and starvation bound.
 - [ ] Define the kernel/provider security and distribution model before loading out-of-tree artifacts.
 
-## 22. Primary sources
+## 23. Primary sources
 
 ### First milestone and subsequent models
 
@@ -1539,6 +1957,31 @@ rollouts at fixed policy lag and quality. Bring up a second architecture after t
 - [Verification budget and feedback semantics](https://github.com/deepseek-ai/DeepInfer/blob/774ce244b87cc0eb8d4b94ab9f5de2ab22049f01/csrc/engine/mtp_varlen.hpp)
 - [Device-side verification metadata](https://github.com/deepseek-ai/DeepInfer/blob/774ce244b87cc0eb8d4b94ab9f5de2ab22049f01/deepinfer/model_executor/layers/tilelang_ops/cuda/schedule_mtp_varlen.py)
 - [Request-local random sampling](https://github.com/deepseek-ai/DeepInfer/blob/774ce244b87cc0eb8d4b94ab9f5de2ab22049f01/deepinfer/model_executor/layers/tilelang_ops/cuda/random_sampling.py)
+
+### December review (2026-12-06)
+
+Section 3 links each source next to the claim it supports and marks the ones this review did not open. The pages
+below were read on the primary source during the review.
+
+- [vLLM NIXL lease design](https://docs.vllm.ai/en/latest/design/nixl_kv_cache_lease/)
+- [vLLM NIXL connector usage](https://docs.vllm.ai/en/latest/features/nixl_connector_usage/)
+- [Dynamo conditional disaggregation](https://docs.nvidia.com/dynamo/latest/advanced-customizations/conditional-disaggregation)
+- [vLLM GPU suffix decoding](https://vllm.ai/blog/2026-11-30-suffix-decoding-mrv2)
+- [SGLang Spec V2 and DFlash](https://lmsys.org/blog/2026-06-15-next-generation-speculative-decoding-dflash-v2/)
+- [Block verification](https://arxiv.org/abs/2403.10444)
+- [Testing processor contracts in speculative decoding engines](https://arxiv.org/abs/2611.04042)
+- [Grammar as a drafter](https://arxiv.org/abs/2611.28349)
+- [Drafter-invariant speculative decoding](https://arxiv.org/abs/2408.07978)
+- [LLM-42](https://arxiv.org/abs/2601.17768)
+- [Cohere megakernels](https://cohere.com/blog/megakernels)
+- [Mirage persistent kernel at OSDI 2026](https://www.usenix.org/conference/osdi26/presentation/cheng)
+- [SGLang HiSparse](https://www.lmsys.org/blog/2026-04-10-sglang-hisparse)
+- [Agentic coding in the wild](https://www.microsoft.com/en-us/research/publication/agentic-coding-in-the-wild-characterizing-github-copilot-at-production-scale/)
+- [TraceLab](https://arxiv.org/abs/2606.30560)
+- [Continuum](https://arxiv.org/abs/2511.02230)
+- [Dynamo agent hints](https://docs.dynamo.nvidia.com/dynamo/dev/digest/agentic-inference)
+- [vLLM prefix caching and cache salt](https://docs.vllm.ai/en/latest/design/prefix_caching.html)
+- [vLLM batch invariance](https://docs.vllm.ai/en/latest/features/batch_invariance/)
 
 ### MAX future-backend review (2026-10-23)
 

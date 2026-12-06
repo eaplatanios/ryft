@@ -1797,6 +1797,8 @@ fn is_valid_profile_guided_exchange(exchange: &dyn CompilationArtifactExchange, 
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::sync::Condvar;
+    use std::{fs, thread};
 
     use pretty_assertions::assert_eq;
 
@@ -1811,19 +1813,17 @@ mod tests {
     #[cfg(feature = "cuda-13")]
     use ryft_pjrt::Client;
 
-    use crate::compilation::functions::stage;
+    use crate::compilation::functions::{CompiledFunction, compile, stage};
     use crate::compilation::options::CompilationOptions;
     use crate::distributed::tests::{run_cpu_processes, test_process};
-    use crate::sessions::tests::{domain_mesh, replicated_vector_type};
-    use crate::tests::{cpu_client, values_to_bytes};
+    use crate::sessions::tests::{SkipProfileGuidedClientValidation, domain_mesh, replicated_vector_type};
+    use crate::tests::{cpu_client, hash_of, values_to_bytes};
     use crate::{DistributedRuntime, Platform};
 
     #[cfg(feature = "cuda-13")]
     use crate::FromPjrt;
     #[cfg(feature = "cuda-13")]
-    use crate::compilation::functions::{
-        ArrayCompilationTracer, CompiledFunction, CompiledFunctionDispatcher, compile, jit,
-    };
+    use crate::compilation::functions::{ArrayCompilationTracer, CompiledFunctionDispatcher, jit};
     #[cfg(feature = "cuda-13")]
     use crate::distributed::tests::{run_as_cuda_rank, run_cuda_rank_pair};
     #[cfg(feature = "cuda-13")]
@@ -1833,8 +1833,34 @@ mod tests {
 
     use super::*;
 
+    /// Shared record store for [`TestExchange`] handles participating in one simulated job.
+    #[derive(Default)]
+    struct TestExchangeRecords {
+        /// First record published for each key.
+        entries: Mutex<HashMap<Vec<u8>, Vec<u8>>>,
+
+        /// Condition variable notified whenever a new entry is inserted into [`Self::entries`].
+        published: Condvar,
+    }
+
+    impl TestExchangeRecords {
+        /// Inserts `value` under `key` unless an earlier entry already exists, notifying waiting receivers.
+        fn insert(&self, key: Vec<u8>, value: Vec<u8>) {
+            let mut entries = self.entries.lock().unwrap();
+            if let std::collections::hash_map::Entry::Vacant(entry) = entries.entry(key) {
+                entry.insert(value);
+                self.published.notify_all();
+            }
+        }
+
+        /// Returns a snapshot of all stored entries.
+        fn snapshot(&self) -> HashMap<Vec<u8>, Vec<u8>> {
+            self.entries.lock().unwrap().clone()
+        }
+    }
+
     /// Artifact exchange handle of one simulated process, whose records the handles of all simulated processes share.
-    /// Receiving a key for which nothing was published times out right away.
+    /// By default, receiving a key for which nothing was published times out right away without sleeping.
     struct TestExchange {
         /// Index of the simulated process that this handle belongs to.
         process_index: usize,
@@ -1842,17 +1868,34 @@ mod tests {
         /// Number of simulated processes.
         process_count: usize,
 
-        /// First record published for each key.
-        records: Arc<Mutex<HashMap<Vec<u8>, Vec<u8>>>>,
+        /// Shared records across all handles of the simulated job.
+        records: Arc<TestExchangeRecords>,
+
+        /// Whether [`Self::receive`] waits up to `timeout` for a missing record to be published.
+        wait_for_records: bool,
 
         /// Whether publishing through this handle fails.
         publish_fails: bool,
+
+        /// Whether receiving through this handle fails.
+        receive_fails: bool,
+
+        /// Whether receiving through this handle always returns `Ok(None)`.
+        receive_times_out: bool,
     }
 
     impl TestExchange {
         /// Creates the handle of process `process_index` among `process_count` processes that share `records`.
-        fn new(process_index: usize, process_count: usize, records: Arc<Mutex<HashMap<Vec<u8>, Vec<u8>>>>) -> Self {
-            Self { process_index, process_count, records, publish_fails: false }
+        fn new(process_index: usize, process_count: usize, records: Arc<TestExchangeRecords>) -> Self {
+            Self {
+                process_index,
+                process_count,
+                records,
+                wait_for_records: false,
+                publish_fails: false,
+                receive_fails: false,
+                receive_times_out: false,
+            }
         }
     }
 
@@ -1871,13 +1914,41 @@ mod tests {
                     message: "expected publish failure".to_string(),
                 });
             }
-            self.records.lock().unwrap().entry(key.to_vec()).or_insert_with(|| artifact.to_vec());
+            self.records.insert(key.to_vec(), artifact.to_vec());
             Ok(())
         }
 
         fn receive(&self, key: &[u8], timeout: Duration) -> Result<Option<Vec<u8>>, CompilationArtifactExchangeError> {
-            let _ = timeout;
-            Ok(self.records.lock().unwrap().get(key).cloned())
+            if self.receive_fails {
+                return Err(CompilationArtifactExchangeError::Failed {
+                    message: "expected receive failure".to_string(),
+                });
+            }
+            if self.receive_times_out {
+                return Ok(None);
+            }
+            let mut entries = self.records.entries.lock().unwrap();
+            if let Some(record) = entries.get(key) {
+                return Ok(Some(record.clone()));
+            }
+            if !self.wait_for_records || timeout.is_zero() {
+                return Ok(None);
+            }
+            let start = Instant::now();
+            loop {
+                let remaining = timeout.saturating_sub(start.elapsed());
+                if remaining.is_zero() {
+                    return Ok(entries.get(key).cloned());
+                }
+                let (next_entries, result) = self.records.published.wait_timeout(entries, remaining).unwrap();
+                entries = next_entries;
+                if let Some(record) = entries.get(key) {
+                    return Ok(Some(record.clone()));
+                }
+                if result.timed_out() {
+                    return Ok(None);
+                }
+            }
         }
     }
 
@@ -1923,13 +1994,12 @@ mod tests {
     /// outputs and the phase in `expected_phases` after every call, and `expected_statistics` and
     /// `expected_compilations` compilations of this rank at the end. The function is the only specialization of a
     /// dispatcher of a session whose policy is `options` when `dispatched` is `true`, and a compiled function that is
-    /// given `options` otherwise. The session takes part in the job of `runtime`
-    /// without sharing compiled artifacts, as in JAX, so every rank compiles every program itself and the records of
-    /// the agreement go through an artifact exchange of `runtime`. The function performs three independent all-reduces
-    /// along `x` with different sizes and reductions, one of which follows two matrix products, so the latency hiding
-    /// scheduler is free to order them differently in the baseline and the optimized executable. Ranks that executed
-    /// different executables for one call would issue the collectives in different orders, and would then hang or
-    /// exchange the wrong values.
+    /// given `options` otherwise. The session takes part in the job of `runtime` without sharing compiled artifacts,
+    /// as in JAX, so every rank compiles every program itself and the records of the agreement go through an artifact
+    /// exchange of `runtime`. The function performs three independent all-reduces along `x` with different sizes and
+    /// reductions, one of which follows two matrix products, so the latency hiding scheduler is free to order them
+    /// differently in the baseline and the optimized executable. Ranks that executed different executables for one
+    /// call would issue the collectives in different orders, and would then hang or exchange the wrong values.
     #[cfg(feature = "cuda-13")]
     fn execute_profile_guided_function_on_cuda_rank(
         runtime: &DistributedRuntime,
@@ -2050,7 +2120,6 @@ mod tests {
 
         // Nothing went through the artifact exchange of the compilation cache.
         let statistics = session.compilation_cache().statistics();
-        eprintln!("rank {} compilation cache statistics: {statistics:?}", client.process_index().unwrap());
         assert_eq!(
             (
                 statistics.compilations,
@@ -2071,11 +2140,27 @@ mod tests {
         assert_eq!(options.aggregation_percentile(), 90);
         assert_eq!(options.agreement_timeout(), Duration::from_secs(20 * 60));
         assert_eq!(options.profile_version(), 0);
+        assert_eq!(options.clone(), options);
+        assert!(!format!("{options:?}").is_empty());
+
+        // Equal bounds and `Default` are valid, and equal policies hash identically in maps.
+        let equal_bounds = ProfileGuidedOptimizationOptions::new(1, 1).unwrap();
+        assert_eq!((equal_bounds.profile_count(), equal_bounds.maximum_profile_attempts()), (1, 1));
+        assert_ne!(equal_bounds, options);
+        assert_ne!(hash_of(&equal_bounds), hash_of(&options));
         assert_eq!(ProfileGuidedOptimizationOptions::default(), ProfileGuidedOptimizationOptions::new(3, 5).unwrap());
+        let entries = HashMap::from([(options, 7)]);
+        assert_eq!(entries.get(&ProfileGuidedOptimizationOptions::new(2, 3).unwrap()), Some(&7));
+        assert_eq!(entries.get(&equal_bounds), None);
     }
 
     #[test]
     fn test_profile_guided_optimization_options_new_rejects_unreachable_profiling_policies() {
+        assert!(matches!(
+            ProfileGuidedOptimizationOptions::new(0, 0),
+            Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
+                if reason == "`profile_count` must be greater than zero",
+        ));
         assert!(matches!(
             ProfileGuidedOptimizationOptions::new(0, 1),
             Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
@@ -2091,7 +2176,15 @@ mod tests {
     #[test]
     fn test_profile_guided_optimization_options_with_aggregation_percentile() {
         let options = ProfileGuidedOptimizationOptions::new(1, 1).unwrap();
-        assert_eq!(options.with_aggregation_percentile(100).unwrap().aggregation_percentile(), 100);
+        let zero = options.with_aggregation_percentile(0).unwrap();
+        assert_eq!(zero.aggregation_percentile(), 0);
+        assert_ne!(zero, options);
+        assert_ne!(hash_of(&zero), hash_of(&options));
+
+        let maximum = options.with_aggregation_percentile(100).unwrap();
+        assert_eq!(maximum.aggregation_percentile(), 100);
+        assert_ne!(maximum, zero);
+
         assert!(matches!(
             options.with_aggregation_percentile(101),
             Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
@@ -2102,14 +2195,173 @@ mod tests {
     #[test]
     fn test_profile_guided_optimization_options_with_agreement_timeout() {
         let options = ProfileGuidedOptimizationOptions::new(1, 1).unwrap();
-        let shortened = options.with_agreement_timeout(Duration::from_secs(5));
-        assert_eq!(shortened.agreement_timeout(), Duration::from_secs(5));
-        assert_ne!(shortened, options);
+        let zero = options.with_agreement_timeout(Duration::ZERO);
+        assert_eq!(zero.agreement_timeout(), Duration::ZERO);
+        assert_ne!(zero, options);
+        assert_ne!(hash_of(&zero), hash_of(&options));
+
+        let unbounded = options.with_agreement_timeout(Duration::MAX);
+        assert_eq!(unbounded.agreement_timeout(), Duration::MAX);
+        assert_ne!(unbounded, zero);
     }
 
     #[test]
     fn test_profile_guided_optimization_options_with_profile_version() {
-        assert_eq!(ProfileGuidedOptimizationOptions::new(1, 1).unwrap().with_profile_version(7).profile_version(), 7);
+        let options = ProfileGuidedOptimizationOptions::new(1, 1).unwrap();
+        let negative = options.with_profile_version(-1);
+        assert_eq!(negative.profile_version(), -1);
+        assert_ne!(negative, options);
+        assert_ne!(hash_of(&negative), hash_of(&options));
+
+        let versioned = options.with_profile_version(7);
+        assert_eq!(versioned.profile_version(), 7);
+        assert_ne!(versioned, negative);
+    }
+
+    #[test]
+    fn test_profile_guided_optimization_phase() {
+        let profiling = ProfileGuidedOptimizationPhase::Profiling {
+            profiles_collected: 1,
+            profile_attempts: 2,
+            profile_in_flight: true,
+            last_failure: Some("transient".to_string()),
+        };
+        let compiling = ProfileGuidedOptimizationPhase::Compiling { profiles_collected: 2, profile_attempts: 3 };
+        let optimized = ProfileGuidedOptimizationPhase::Optimized { profiles_collected: 2, profile_attempts: 3 };
+        let failed = ProfileGuidedOptimizationPhase::Failed {
+            profiles_collected: 1,
+            profile_attempts: 4,
+            reason: "stopped".to_string(),
+        };
+
+        assert_eq!(profiling.counts(), (1, 2));
+        assert_eq!(compiling.counts(), (2, 3));
+        assert_eq!(optimized.counts(), (2, 3));
+        assert_eq!(failed.counts(), (1, 4));
+        assert_eq!(profiling.clone(), profiling);
+        assert_ne!(compiling, optimized);
+        assert!(!format!("{failed:?}").is_empty());
+    }
+
+    #[test]
+    fn test_profile_guided_optimization_statistics() {
+        let empty = ProfileGuidedOptimizationStatistics::default();
+        assert_eq!(empty.executions(), 0);
+        assert_eq!(empty.baseline_executions(), 0);
+        assert_eq!(empty.profile_attempts(), 0);
+        assert_eq!(empty.optimized_executions(), 0);
+        assert_eq!(empty.profiling_failures(), 0);
+        assert_eq!(empty.recompilations(), 0);
+        assert_eq!(empty.recompilation_failures(), 0);
+        assert_eq!(empty.executable_replacements(), 0);
+        assert_eq!(empty.profile_restoration_hits(), 0);
+        assert_eq!(empty.profile_restoration_misses(), 0);
+        assert_eq!(empty.profile_restoration_failures(), 0);
+        assert_eq!(empty.persisted_profiles(), 0);
+        assert_eq!(empty.profile_persistence_failures(), 0);
+
+        let populated = ProfileGuidedOptimizationStatistics {
+            executions: 1,
+            baseline_executions: 2,
+            profile_attempts: 3,
+            optimized_executions: 4,
+            profiling_failures: 5,
+            recompilations: 6,
+            recompilation_failures: 7,
+            executable_replacements: 8,
+            profile_restoration_hits: 9,
+            profile_restoration_misses: 10,
+            profile_restoration_failures: 11,
+            persisted_profiles: 12,
+            profile_persistence_failures: 13,
+        };
+        assert_eq!(populated.executions(), 1);
+        assert_eq!(populated.baseline_executions(), 2);
+        assert_eq!(populated.profile_attempts(), 3);
+        assert_eq!(populated.optimized_executions(), 4);
+        assert_eq!(populated.profiling_failures(), 5);
+        assert_eq!(populated.recompilations(), 6);
+        assert_eq!(populated.recompilation_failures(), 7);
+        assert_eq!(populated.executable_replacements(), 8);
+        assert_eq!(populated.profile_restoration_hits(), 9);
+        assert_eq!(populated.profile_restoration_misses(), 10);
+        assert_eq!(populated.profile_restoration_failures(), 11);
+        assert_eq!(populated.persisted_profiles(), 12);
+        assert_eq!(populated.profile_persistence_failures(), 13);
+        assert_eq!(populated.clone(), populated);
+        assert_ne!(populated, empty);
+        assert!(!format!("{populated:?}").is_empty());
+    }
+
+    #[test]
+    fn test_profile_guided_function_new() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder()
+            .client(client)
+            .profile_guided_optimization(ProfileGuidedOptimizationOptions::default())
+            .without_profile_guided_client_validation()
+            .build()
+            .unwrap();
+        let input_type = replicated_vector_type(&mesh, 2);
+        let unprofiled = stage::<ArrayType, ArrayType, _>(
+            |input| input.sin().unwrap(),
+            input_type.clone(),
+            CompilationOptions::new(mesh.clone()),
+        )
+        .unwrap()
+        .into_inner()
+        .lower(&session)
+        .unwrap()
+        .lowered_program()
+        .clone();
+        let compiled: CompiledFunction<ArrayType, ArrayType> =
+            compile(|input| input.sin().unwrap(), input_type.clone(), &session, CompilationOptions::new(mesh.clone()))
+                .unwrap();
+
+        // A baseline lowering that already carries a feedback-directed profile is rejected.
+        let profiled = unprofiled.clone().with_feedback_directed_profile(FeedbackDirectedProfile::new(vec![1, 2]));
+        assert!(matches!(
+            ProfileGuidedFunction::new(
+                session.clone(),
+                compiled.executable(),
+                profiled,
+                ProfileGuidedOptimizationOptions::default(),
+            ),
+            Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
+                if reason == "profile-guided optimization requires an unprofiled baseline",
+        ));
+
+        // A baseline executable that already carries a lifecycle is rejected.
+        let guided: CompiledFunction<ArrayType, ArrayType> = compile(
+            |input| input.sin().unwrap(),
+            input_type,
+            &session,
+            CompilationOptions::new(mesh).with_profile_guided_optimization(ProfileGuidedOptimizationOptions::default()),
+        )
+        .unwrap();
+        assert!(matches!(
+            ProfileGuidedFunction::new(
+                session.clone(),
+                guided.executable(),
+                unprofiled.clone(),
+                ProfileGuidedOptimizationOptions::default(),
+            ),
+            Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
+                if reason == "the function already follows a profile-guided optimization lifecycle",
+        ));
+
+        // Non-GPU clients cannot collect instruction-cost profiles.
+        assert!(matches!(
+            ProfileGuidedFunction::new(
+                session,
+                compiled.executable(),
+                unprofiled,
+                ProfileGuidedOptimizationOptions::default(),
+            ),
+            Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
+                if reason == "profile-guided optimization requires a CUDA or ROCm PJRT platform, but found `cpu`",
+        ));
     }
 
     #[cfg(feature = "cuda-13")]
@@ -2119,10 +2371,13 @@ mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
         let input_type = replicated_vector_type(&mesh, 4);
+        let options = ProfileGuidedOptimizationOptions::new(2, 4).unwrap();
         let compiled: CompiledFunction<ArrayType, ArrayType> =
             compile(|input| input.sin().unwrap(), input_type.clone(), &session, CompilationOptions::new(mesh.clone()))
                 .unwrap();
-        let function = compiled.profile_guided(&session, ProfileGuidedOptimizationOptions::new(2, 4).unwrap()).unwrap();
+        let function = compiled.profile_guided(&session, options).unwrap();
+        let cloned = function.clone();
+        assert_eq!(function.options(), options);
         assert_eq!(
             function.phase(),
             ProfileGuidedOptimizationPhase::Profiling {
@@ -2134,7 +2389,7 @@ mod tests {
         );
 
         // The first two calls profile the baseline, the second one recompiles before it returns, and the remaining
-        // calls execute the optimized executable. Every call returns the same outputs.
+        // calls execute the optimized executable. Clones share the lifecycle, and every call returns the same outputs.
         let values = [0.0f32, 0.5, 1.0, 1.5];
         for _ in 0..4 {
             let input = Array::from_host_buffer(
@@ -2151,24 +2406,22 @@ mod tests {
                 assert!((actual - value.sin()).abs() < 1e-5, "got {actual}, expected ~{}", value.sin());
             }
         }
-        assert_eq!(
-            function.phase(),
-            ProfileGuidedOptimizationPhase::Optimized { profiles_collected: 2, profile_attempts: 2 }
-        );
-        assert_eq!(
-            function.statistics(),
-            ProfileGuidedOptimizationStatistics {
-                executions: 4,
-                baseline_executions: 2,
-                profile_attempts: 2,
-                optimized_executions: 2,
-                recompilations: 1,
-                executable_replacements: 1,
-                ..ProfileGuidedOptimizationStatistics::default()
-            },
-        );
+        let expected_phase = ProfileGuidedOptimizationPhase::Optimized { profiles_collected: 2, profile_attempts: 2 };
+        let expected_statistics = ProfileGuidedOptimizationStatistics {
+            executions: 4,
+            baseline_executions: 2,
+            profile_attempts: 2,
+            optimized_executions: 2,
+            recompilations: 1,
+            executable_replacements: 1,
+            ..ProfileGuidedOptimizationStatistics::default()
+        };
+        assert_eq!(function.phase(), expected_phase);
+        assert_eq!(cloned.phase(), expected_phase);
+        assert_eq!(function.statistics(), expected_statistics);
+        assert_eq!(cloned.statistics(), expected_statistics);
         assert_eq!(function.input_types(), compiled.executable().input_types());
-        assert_eq!(function.output_types(), vec![input_type]);
+        assert_eq!(function.output_types(), std::slice::from_ref(&input_type));
     }
 
     // Worker of `test_profile_guided_function_execute_on_two_cuda_processes`, which returns immediately unless that
@@ -2292,17 +2545,14 @@ mod tests {
             .unwrap();
         let input_type = replicated_vector_type(&mesh, 4);
         let options = ProfileGuidedOptimizationOptions::new(2, 3).unwrap();
-        let lowered_program = stage::<ArrayType, ArrayType, _>(
-            |input| input.sin().unwrap(),
-            input_type.clone(),
-            CompilationOptions::new(mesh.clone()),
-        )
-        .unwrap()
-        .into_inner()
-        .lower(&session)
-        .unwrap()
-        .lowered_program()
-        .clone();
+        let lowered_program =
+            stage::<ArrayType, ArrayType, _>(|input| input.sin().unwrap(), input_type, CompilationOptions::new(mesh))
+                .unwrap()
+                .into_inner()
+                .lower(&session)
+                .unwrap()
+                .lowered_program()
+                .clone();
         let program = |session: &Session| {
             let baseline = session.compilation_cache().compile(session, &lowered_program).unwrap();
             ProfileGuidedProgram::new(session.clone(), baseline, lowered_program.clone(), options).unwrap()
@@ -2319,7 +2569,6 @@ mod tests {
         assert_eq!(unrestored.options(), options);
         assert_eq!(unrestored.phase(), profiling);
         assert_eq!(unrestored.statistics(), ProfileGuidedOptimizationStatistics::default());
-        assert_eq!(unrestored.output_types(), vec![input_type]);
         assert!(unrestored.state.profile_key.is_none());
 
         // A session with a disk cache looks up the persisted profile, which the cache does not hold yet.
@@ -2333,9 +2582,33 @@ mod tests {
             },
         );
 
-        // A persisted profile is compiled and installed right away, so the program never profiles.
+        // An unusable persisted profile records a restoration failure and falls back to profiling.
         let key = missed.state.profile_key.as_deref().unwrap();
         let disk_cache = cached_session.compilation_cache().disk_cache().unwrap();
+        disk_cache.put_auxiliary(PROFILE_CACHE_NAMESPACE, key, &[]).unwrap();
+        let fallback = program(&cached_session);
+        assert_eq!(
+            fallback.phase(),
+            ProfileGuidedOptimizationPhase::Profiling {
+                profiles_collected: 0,
+                profile_attempts: 0,
+                profile_in_flight: false,
+                last_failure: Some(
+                    "persisted profile restoration failed: invalid compilation options: feedback-directed \
+                     optimization profile cannot be empty"
+                        .to_string(),
+                ),
+            },
+        );
+        assert_eq!(
+            fallback.statistics(),
+            ProfileGuidedOptimizationStatistics {
+                profile_restoration_failures: 1,
+                ..ProfileGuidedOptimizationStatistics::default()
+            },
+        );
+
+        // A persisted profile is compiled and installed right away, so a single-process program never profiles.
         disk_cache
             .put_auxiliary(PROFILE_CACHE_NAMESPACE, key, &instruction_costs(&[("sine.1", 4.0)]))
             .unwrap();
@@ -2352,16 +2625,61 @@ mod tests {
                 ..ProfileGuidedOptimizationStatistics::default()
             },
         );
+
+        // In a multi-process agreement, the leader holds the restored candidate in the compiling phase without
+        // installing it yet, while a follower never looks up its own disk cache.
+        let multi_client = cpu_client(2);
+        let multi_directory = tempfile::tempdir().unwrap();
+        let base_session = Session::builder().client(multi_client).build().unwrap();
+        let (baseline, multi_lowered) = profile_agreement_programs(&base_session, 1);
+        let multi_session = |process_index| {
+            let cache = CompilationCache::new()
+                .with_disk_cache(DiskCache::open(multi_directory.path()).unwrap())
+                .with_artifact_exchange(
+                    Arc::new(TestExchange::new(process_index, 2, Arc::default())),
+                    CompilationArtifactExchangePolicy::Disabled,
+                );
+            Session::builder().client(multi_client).compilation_cache(cache).build().unwrap()
+        };
+        let leader_session = multi_session(0);
+        let leader_missed =
+            ProfileGuidedProgram::new(leader_session.clone(), Arc::clone(&baseline), multi_lowered.clone(), options)
+                .unwrap();
+        let multi_key = leader_missed.state.profile_key.as_deref().unwrap();
+        leader_session
+            .compilation_cache()
+            .disk_cache()
+            .unwrap()
+            .put_auxiliary(PROFILE_CACHE_NAMESPACE, multi_key, &instruction_costs(&[("sine.1", 4.0)]))
+            .unwrap();
+
+        let leader_restored =
+            ProfileGuidedProgram::new(leader_session, Arc::clone(&baseline), multi_lowered.clone(), options).unwrap();
+        assert_eq!(
+            leader_restored.phase(),
+            ProfileGuidedOptimizationPhase::Compiling { profiles_collected: 0, profile_attempts: 0 },
+        );
+        assert_eq!(
+            leader_restored.statistics(),
+            ProfileGuidedOptimizationStatistics {
+                profile_restoration_hits: 1,
+                ..ProfileGuidedOptimizationStatistics::default()
+            },
+        );
+
+        let follower = ProfileGuidedProgram::new(multi_session(1), baseline, multi_lowered, options).unwrap();
+        assert_eq!(follower.phase(), profiling);
+        assert_eq!(follower.statistics(), ProfileGuidedOptimizationStatistics::default());
     }
 
     #[test]
     fn test_profile_guided_program_new_requires_exchange_for_multiple_processes() {
         let client = cpu_client(2);
         let session = Session::builder().client(client).build().unwrap();
-        let (baseline, lowered) = profile_agreement_programs(&session, 1);
-        let with_exchange = |process_count| {
+        let (baseline, lowered) = profile_agreement_programs(&session, 2);
+        let with_exchange = |process_index, process_count| {
             let cache = CompilationCache::new().with_artifact_exchange(
-                Arc::new(TestExchange::new(0, process_count, Arc::default())),
+                Arc::new(TestExchange::new(process_index, process_count, Arc::default())),
                 CompilationArtifactExchangePolicy::Disabled,
             );
             Session::builder().client(client).compilation_cache(cache).build().unwrap()
@@ -2375,11 +2693,14 @@ mod tests {
                 .to_string(),
         });
         assert_eq!(program(session).err(), Some(missing.clone()));
-        assert_eq!(program(with_exchange(1)).err(), Some(missing));
+        assert_eq!(program(with_exchange(0, 0)).err(), Some(missing.clone()));
+        assert_eq!(program(with_exchange(0, 1)).err(), Some(missing.clone()));
+        assert_eq!(program(with_exchange(0, 2)).err(), Some(missing.clone()));
+        assert_eq!(program(with_exchange(3, 3)).err(), Some(missing));
 
         // Agreement needs a key even when the session has no disk cache and does not share compiled artifacts.
-        let program = program(with_exchange(2)).unwrap();
-        assert_eq!(program.agreement().unwrap().exchange.process_count(), 2);
+        let program = program(with_exchange(0, 3)).unwrap();
+        assert_eq!(program.agreement().unwrap().exchange.process_count(), 3);
         assert!(program.state.profile_key.is_some());
     }
 
@@ -2397,7 +2718,7 @@ mod tests {
         let lowered_program = stage::<ArrayType, ArrayType, _>(
             |input| input.sin().unwrap(),
             replicated_vector_type(&mesh, 4),
-            CompilationOptions::new(mesh.clone()),
+            CompilationOptions::new(mesh),
         )
         .unwrap()
         .into_inner()
@@ -2480,7 +2801,9 @@ mod tests {
         };
 
         // The CPU client cannot profile, so both attempts of the policy fail and every call executes the baseline.
+        // Clones share the underlying state.
         let failing = program();
+        let cloned = failing.clone();
         for _ in 0..3 {
             execute(&failing);
         }
@@ -2488,17 +2811,17 @@ mod tests {
             failing.phase(),
             ProfileGuidedOptimizationPhase::Failed { profiles_collected: 0, profile_attempts: 2, .. },
         ));
-        assert_eq!(
-            failing.statistics(),
-            ProfileGuidedOptimizationStatistics {
-                executions: 3,
-                baseline_executions: 3,
-                profile_attempts: 2,
-                profiling_failures: 2,
-                profile_restoration_misses: 1,
-                ..ProfileGuidedOptimizationStatistics::default()
-            },
-        );
+        assert_eq!(cloned.phase(), failing.phase());
+        let expected_failing_statistics = ProfileGuidedOptimizationStatistics {
+            executions: 3,
+            baseline_executions: 3,
+            profile_attempts: 2,
+            profiling_failures: 2,
+            profile_restoration_misses: 1,
+            ..ProfileGuidedOptimizationStatistics::default()
+        };
+        assert_eq!(failing.statistics(), expected_failing_statistics);
+        assert_eq!(cloned.statistics(), expected_failing_statistics);
 
         // A program that restored a persisted profile executes the executable that was compiled with it.
         let key = failing.state.profile_key.as_deref().unwrap();
@@ -2523,6 +2846,58 @@ mod tests {
         assert_eq!(
             restored.execute(Vec::new()).map(|_| ()),
             Err(Error::from(ProgramError::InvalidInputCount { expected: 1, actual: 0 })),
+        );
+    }
+
+    #[cfg(feature = "cuda-13")]
+    #[test]
+    fn test_profile_guided_program_execute_through_compiled_function() {
+        let client = cuda_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let values = [0.0f32, 0.5, 1.0, 1.5];
+        let input = || {
+            Array::from_host_buffer(
+                &session,
+                replicated_vector_type(&mesh, values.len()),
+                mesh.clone(),
+                None,
+                values_to_bytes::<f32>(&values).as_slice(),
+            )
+            .unwrap()
+        };
+
+        // A function whose options have a policy follows a lifecycle in a session without one. Its first two
+        // executions profile its baseline, the second one recompiles before it returns, and the remaining ones execute
+        // the optimized executable. Every execution returns the same outputs.
+        let function = compile::<ArrayType, ArrayType, _>(
+            |input| input.sin().unwrap(),
+            replicated_vector_type(&mesh, values.len()),
+            &session,
+            CompilationOptions::new(mesh.clone())
+                .with_profile_guided_optimization(ProfileGuidedOptimizationOptions::new(2, 4).unwrap()),
+        )
+        .unwrap();
+        let executable = function.executable();
+        for _ in 0..4 {
+            let output = read_first_shard::<f32>(client, &executable.execute(&session, input()).unwrap());
+            assert_eq!(output.len(), values.len());
+            assert!(output.iter().zip(&values).all(|(output, value)| (output - f32::sin(*value)).abs() < 1e-5));
+        }
+        assert_eq!(
+            function.profile_guided_optimization(),
+            Some((
+                ProfileGuidedOptimizationPhase::Optimized { profiles_collected: 2, profile_attempts: 2 },
+                ProfileGuidedOptimizationStatistics {
+                    executions: 4,
+                    baseline_executions: 2,
+                    profile_attempts: 2,
+                    optimized_executions: 2,
+                    recompilations: 1,
+                    executable_replacements: 1,
+                    ..ProfileGuidedOptimizationStatistics::default()
+                },
+            )),
         );
     }
 
@@ -2640,58 +3015,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "cuda-13")]
-    #[test]
-    fn test_profile_guided_program_execute_through_compiled_function() {
-        let client = cuda_client();
-        let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap();
-        let values = [0.0f32, 0.5, 1.0, 1.5];
-        let input = || {
-            Array::from_host_buffer(
-                &session,
-                replicated_vector_type(&mesh, values.len()),
-                mesh.clone(),
-                None,
-                values_to_bytes::<f32>(&values).as_slice(),
-            )
-            .unwrap()
-        };
-
-        // A function whose options have a policy follows a lifecycle in a session without one. Its first two
-        // executions profile its baseline, the second one recompiles before it returns, and the remaining ones execute
-        // the optimized executable. Every execution returns the same outputs.
-        let function = compile::<ArrayType, ArrayType, _>(
-            |input| input.sin().unwrap(),
-            replicated_vector_type(&mesh, values.len()),
-            &session,
-            CompilationOptions::new(mesh.clone())
-                .with_profile_guided_optimization(ProfileGuidedOptimizationOptions::new(2, 4).unwrap()),
-        )
-        .unwrap();
-        let executable = function.executable();
-        for _ in 0..4 {
-            let output = read_first_shard::<f32>(client, &executable.execute(&session, input()).unwrap());
-            assert_eq!(output.len(), values.len());
-            assert!(output.iter().zip(&values).all(|(output, value)| (output - f32::sin(*value)).abs() < 1e-5));
-        }
-        assert_eq!(
-            function.profile_guided_optimization(),
-            Some((
-                ProfileGuidedOptimizationPhase::Optimized { profiles_collected: 2, profile_attempts: 2 },
-                ProfileGuidedOptimizationStatistics {
-                    executions: 4,
-                    baseline_executions: 2,
-                    profile_attempts: 2,
-                    optimized_executions: 2,
-                    recompilations: 1,
-                    executable_replacements: 1,
-                    ..ProfileGuidedOptimizationStatistics::default()
-                },
-            )),
-        );
-    }
-
     // Worker of `test_profile_guided_program_execute_through_dispatcher_on_two_cuda_processes`, which returns
     // immediately unless that test launched it as one of its two ranks. The session of each rank has the same policy,
     // so the only specialization of the dispatcher of each rank follows a lifecycle that was created at the same
@@ -2745,25 +3068,311 @@ mod tests {
     }
 
     #[test]
-    fn test_profile_guided_optimization_statistics_accumulator_snapshot() {
-        let statistics = ProfileGuidedOptimizationStatisticsAccumulator::default();
-        statistics.executions.fetch_add(3, Ordering::Relaxed);
-        statistics.baseline_executions.fetch_add(2, Ordering::Relaxed);
-        statistics.profiling_failures.fetch_add(1, Ordering::Relaxed);
-        let snapshot = statistics.snapshot();
+    fn test_profile_guided_program_checkpoint() {
+        let client = cpu_client(2);
+        let base_session = Session::builder().client(client).build().unwrap();
+        let (baseline, lowered) = profile_agreement_programs(&base_session, 1);
+        let options = ProfileGuidedOptimizationOptions::new(1, 2)
+            .unwrap()
+            .with_agreement_timeout(Duration::from_secs(5))
+            .with_aggregation_percentile(100)
+            .unwrap();
+        let build_pair = |records: Arc<TestExchangeRecords>, directory: Option<&std::path::Path>| {
+            let make = |process_index| {
+                let exchange = Arc::new(TestExchange {
+                    wait_for_records: true,
+                    ..TestExchange::new(process_index, 2, Arc::clone(&records))
+                });
+                let cache = CompilationCache::new()
+                    .with_artifact_exchange(exchange, CompilationArtifactExchangePolicy::Disabled);
+                let cache = match directory {
+                    Some(path) => cache.with_disk_cache(DiskCache::open(path).unwrap()),
+                    None => cache,
+                };
+                let session = Session::builder().client(client).compilation_cache(cache).build().unwrap();
+                ProfileGuidedProgram::new(session, Arc::clone(&baseline), lowered.clone(), options).unwrap()
+            };
+            (make(0), make(1))
+        };
+        let step_both = |leader: &ProfileGuidedProgram, follower: &ProfileGuidedProgram| {
+            thread::scope(|scope| {
+                let first = scope.spawn(|| leader.checkpoint());
+                let second = scope.spawn(|| follower.checkpoint());
+                (first.join().unwrap(), second.join().unwrap())
+            })
+        };
+
+        // Calls before `profile_count` return immediately without exchanging records. Once `call >= profile_count`,
+        // processes that still need profiles exchange `Continue`, and once both contribute profiles, the leader merges
+        // them, both compile, commit, and persist on the leader.
+        let directory = tempfile::tempdir().unwrap();
+        let records = Arc::new(TestExchangeRecords::default());
+        let (leader, follower) = build_pair(Arc::clone(&records), Some(directory.path()));
+        assert_eq!(step_both(&leader, &follower), (Ok(()), Ok(())));
+        assert!(records.snapshot().is_empty());
+
+        // Call 1: neither process has collected its profile yet, so both continue profiling.
+        assert_eq!(step_both(&leader, &follower), (Ok(()), Ok(())));
+        assert!(matches!(leader.phase(), ProfileGuidedOptimizationPhase::Profiling { .. }));
+        assert!(matches!(follower.phase(), ProfileGuidedOptimizationPhase::Profiling { .. }));
+
+        // Both processes finish profiling and hold their aggregated contributions.
+        for (program, cost) in [(&leader, 1.0), (&follower, 3.0)] {
+            let mut lifecycle = program.lifecycle();
+            let _ = lifecycle.claim_dispatch(options);
+            let collected = lifecycle
+                .profiling_succeeded(
+                    PjrtFeedbackDirectedProfile::from_bytes(instruction_costs(&[("sine.1", cost)])),
+                    options,
+                )
+                .unwrap();
+            let aggregated = PjrtFeedbackDirectedProfile::aggregated(&collected, 100).unwrap();
+            lifecycle.contribution_aggregated(aggregated.bytes().to_vec());
+        }
+
+        // Call 2: the processes merge their contributions, compile, vote, commit, and persist on the leader.
+        assert_eq!(step_both(&leader, &follower), (Ok(()), Ok(())));
         assert_eq!(
-            snapshot,
-            ProfileGuidedOptimizationStatistics {
-                executions: 3,
-                baseline_executions: 2,
-                profiling_failures: 1,
-                ..ProfileGuidedOptimizationStatistics::default()
+            leader.phase(),
+            ProfileGuidedOptimizationPhase::Optimized { profiles_collected: 1, profile_attempts: 1 },
+        );
+        assert_eq!(
+            follower.phase(),
+            ProfileGuidedOptimizationPhase::Optimized { profiles_collected: 1, profile_attempts: 1 },
+        );
+        assert_eq!(leader.statistics().recompilations(), 1);
+        assert_eq!(leader.statistics().executable_replacements(), 1);
+        assert_eq!(leader.statistics().persisted_profiles(), 1);
+        assert_eq!(follower.statistics().recompilations(), 1);
+        assert_eq!(follower.statistics().executable_replacements(), 1);
+        assert_eq!(follower.statistics().persisted_profiles(), 0);
+
+        // Once settled, later checkpoints return immediately.
+        assert_eq!(step_both(&leader, &follower), (Ok(()), Ok(())));
+
+        // A new pair with the same disk cache restores the persisted profile on the leader without recompiling it at
+        // the checkpoint, while the follower compiles the proposed candidate.
+        let (restored_leader, restored_follower) = build_pair(Arc::default(), Some(directory.path()));
+        assert_eq!(step_both(&restored_leader, &restored_follower), (Ok(()), Ok(())));
+        assert_eq!(step_both(&restored_leader, &restored_follower), (Ok(()), Ok(())));
+        assert_eq!(
+            restored_leader.phase(),
+            ProfileGuidedOptimizationPhase::Optimized { profiles_collected: 0, profile_attempts: 0 },
+        );
+        assert_eq!(
+            restored_follower.phase(),
+            ProfileGuidedOptimizationPhase::Optimized { profiles_collected: 0, profile_attempts: 0 },
+        );
+        assert_eq!(restored_leader.statistics().recompilations(), 0);
+        assert_eq!(restored_leader.statistics().executable_replacements(), 1);
+        assert_eq!(restored_follower.statistics().recompilations(), 1);
+        assert_eq!(restored_follower.statistics().executable_replacements(), 1);
+
+        // A follower that already failed publishes an abort and settles both processes on the baseline.
+        let (abort_leader, abort_follower) = build_pair(Arc::default(), None);
+        assert_eq!(step_both(&abort_leader, &abort_follower), (Ok(()), Ok(())));
+        {
+            let mut lifecycle = abort_follower.lifecycle();
+            let _ = lifecycle.claim_dispatch(options);
+            lifecycle.profiling_failed("first".to_string(), options);
+            let _ = lifecycle.claim_dispatch(options);
+            lifecycle.profiling_failed("exhausted".to_string(), options);
+        }
+        assert_eq!(step_both(&abort_leader, &abort_follower), (Ok(()), Ok(())));
+        assert_eq!(
+            abort_leader.phase(),
+            ProfileGuidedOptimizationPhase::Failed {
+                profiles_collected: 0,
+                profile_attempts: 0,
+                reason: "process 1 stopped: exhausted".to_string(),
             },
         );
-        assert_eq!(snapshot.executions(), 3);
-        assert_eq!(snapshot.baseline_executions(), 2);
-        assert_eq!(snapshot.profiling_failures(), 1);
-        assert_eq!(snapshot.optimized_executions(), 0);
+        assert_eq!(abort_leader.statistics().recompilation_failures(), 1);
+        assert_eq!(abort_follower.statistics().recompilation_failures(), 0);
+
+        // A follower that voted to commit (`undecided == true`) but cannot read `/decision` returns an error without
+        // executing, and retries reading `/decision` on the next call.
+        let undecided_records = Arc::new(TestExchangeRecords::default());
+        let follower_exchange =
+            Arc::new(TestExchange { publish_fails: true, ..TestExchange::new(1, 2, Arc::clone(&undecided_records)) });
+        let follower_cache = CompilationCache::new()
+            .with_artifact_exchange(follower_exchange, CompilationArtifactExchangePolicy::Disabled);
+        let follower_session = Session::builder().client(client).compilation_cache(follower_cache).build().unwrap();
+        let undecided_follower = ProfileGuidedProgram::new(
+            follower_session,
+            Arc::clone(&baseline),
+            lowered.clone(),
+            options.with_agreement_timeout(Duration::ZERO),
+        )
+        .unwrap();
+        let optimized = undecided_follower.compile_with_profile(&instruction_costs(&[("sine.1", 2.0)])).unwrap();
+        {
+            let mut lifecycle = undecided_follower.lifecycle();
+            let _ = lifecycle.claim_dispatch(options);
+            lifecycle.decision_pending(Some((instruction_costs(&[("sine.1", 2.0)]), optimized)));
+        }
+        assert_eq!(undecided_follower.checkpoint(), Ok(()));
+        assert_eq!(
+            undecided_follower.checkpoint(),
+            Err(Error::from(ProgramError::InvalidArgument {
+                message: "profile-guided optimization executed nothing, because this process cannot read the \
+                          decision of the processes of the program: compilation artifact exchange failed: expected \
+                          publish failure"
+                    .to_string(),
+            })),
+        );
+        assert!(undecided_follower.lifecycle().undecided);
+
+        let key_prefix =
+            [PROFILE_EXCHANGE_KEY_PREFIX, undecided_follower.state.profile_key.as_deref().unwrap(), b"/decision"]
+                .concat();
+        undecided_records.insert(key_prefix, ProfileGuidedOptimizationRecord::Commit.to_bytes());
+        assert_eq!(undecided_follower.checkpoint(), Ok(()));
+        assert_eq!(
+            undecided_follower.phase(),
+            ProfileGuidedOptimizationPhase::Optimized { profiles_collected: 0, profile_attempts: 0 },
+        );
+    }
+
+    #[test]
+    fn test_profile_guided_program_compile_with_profile() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let lowered_program = stage::<ArrayType, ArrayType, _>(
+            |input| input.sin().unwrap(),
+            replicated_vector_type(&mesh, 4),
+            CompilationOptions::new(mesh),
+        )
+        .unwrap()
+        .into_inner()
+        .lower(&session)
+        .unwrap()
+        .lowered_program()
+        .clone();
+        let baseline = session.compilation_cache().compile(&session, &lowered_program).unwrap();
+        let program =
+            ProfileGuidedProgram::new(session, baseline, lowered_program, ProfileGuidedOptimizationOptions::default())
+                .unwrap();
+
+        assert!(matches!(
+            program.compile_with_profile(&[]),
+            Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
+                if reason == "feedback-directed optimization profile cannot be empty",
+        ));
+        assert!(program.compile_with_profile(&instruction_costs(&[("sine.1", 2.0)])).is_ok());
+    }
+
+    #[test]
+    fn test_profile_guided_program_persist_profile() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let lowered_program = stage::<ArrayType, ArrayType, _>(
+            |input| input.sin().unwrap(),
+            replicated_vector_type(&mesh, 4),
+            CompilationOptions::new(mesh),
+        )
+        .unwrap()
+        .into_inner()
+        .lower(&session)
+        .unwrap()
+        .lowered_program()
+        .clone();
+        let baseline = session.compilation_cache().compile(&session, &lowered_program).unwrap();
+
+        // Without a disk cache, persistence is a no-op.
+        let uncached = ProfileGuidedProgram::new(
+            session,
+            Arc::clone(&baseline),
+            lowered_program.clone(),
+            ProfileGuidedOptimizationOptions::default(),
+        )
+        .unwrap();
+        uncached.persist_profile(&instruction_costs(&[("sine.1", 1.0)]));
+        assert_eq!(uncached.statistics(), ProfileGuidedOptimizationStatistics::default());
+
+        // With a working disk cache, persistence increments `persisted_profiles`; when the cache directory is
+        // replaced with a regular file, the write failure increments `profile_persistence_failures`.
+        let directory = tempfile::tempdir().unwrap();
+        let cache_path = directory.path().join("cache");
+        let cached_session =
+            Session::builder().client(client).disk_cache(DiskCache::open(&cache_path).unwrap()).build().unwrap();
+        let cached = ProfileGuidedProgram::new(
+            cached_session,
+            baseline,
+            lowered_program,
+            ProfileGuidedOptimizationOptions::default(),
+        )
+        .unwrap();
+        cached.persist_profile(&instruction_costs(&[("sine.1", 1.0)]));
+        assert_eq!(cached.statistics().persisted_profiles(), 1);
+        assert_eq!(cached.statistics().profile_persistence_failures(), 0);
+
+        fs::remove_dir_all(&cache_path).unwrap();
+        fs::write(&cache_path, b"blocked").unwrap();
+        cached.persist_profile(&instruction_costs(&[("sine.1", 2.0)]));
+        assert_eq!(cached.statistics().persisted_profiles(), 1);
+        assert_eq!(cached.statistics().profile_persistence_failures(), 1);
+    }
+
+    #[test]
+    fn test_profile_guided_optimization_statistics_accumulator_snapshot() {
+        let statistics = ProfileGuidedOptimizationStatisticsAccumulator::default();
+        assert_eq!(statistics.snapshot(), ProfileGuidedOptimizationStatistics::default());
+
+        statistics.executions.fetch_add(1, Ordering::Relaxed);
+        statistics.baseline_executions.fetch_add(2, Ordering::Relaxed);
+        statistics.profile_attempts.fetch_add(3, Ordering::Relaxed);
+        statistics.optimized_executions.fetch_add(4, Ordering::Relaxed);
+        statistics.profiling_failures.fetch_add(5, Ordering::Relaxed);
+        statistics.recompilations.fetch_add(6, Ordering::Relaxed);
+        statistics.recompilation_failures.fetch_add(7, Ordering::Relaxed);
+        statistics.executable_replacements.fetch_add(8, Ordering::Relaxed);
+        statistics.profile_restoration_hits.fetch_add(9, Ordering::Relaxed);
+        statistics.profile_restoration_misses.fetch_add(10, Ordering::Relaxed);
+        statistics.profile_restoration_failures.fetch_add(11, Ordering::Relaxed);
+        statistics.persisted_profiles.fetch_add(12, Ordering::Relaxed);
+        statistics.profile_persistence_failures.fetch_add(13, Ordering::Relaxed);
+
+        assert_eq!(
+            statistics.snapshot(),
+            ProfileGuidedOptimizationStatistics {
+                executions: 1,
+                baseline_executions: 2,
+                profile_attempts: 3,
+                optimized_executions: 4,
+                profiling_failures: 5,
+                recompilations: 6,
+                recompilation_failures: 7,
+                executable_replacements: 8,
+                profile_restoration_hits: 9,
+                profile_restoration_misses: 10,
+                profile_restoration_failures: 11,
+                persisted_profiles: 12,
+                profile_persistence_failures: 13,
+            },
+        );
+    }
+
+    #[test]
+    fn test_profile_guided_optimization_lifecycle_new() {
+        let lifecycle = ProfileGuidedOptimizationLifecycle::new("baseline");
+        assert_eq!(
+            lifecycle.phase,
+            ProfileGuidedOptimizationPhase::Profiling {
+                profiles_collected: 0,
+                profile_attempts: 0,
+                profile_in_flight: false,
+                last_failure: None,
+            },
+        );
+        assert_eq!(lifecycle.profiles, Vec::new());
+        assert_eq!(lifecycle.active, "baseline");
+        assert_eq!(lifecycle.contribution, None);
+        assert_eq!(lifecycle.candidate, None);
+        assert!(!lifecycle.undecided);
+        assert!(!lifecycle.settled);
     }
 
     #[test]
@@ -2772,8 +3381,8 @@ mod tests {
         let options = ProfileGuidedOptimizationOptions::new(2, 3).unwrap();
 
         // Only one call at a time owns a profiling attempt, which is counted only once it resolves.
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::ProfiledBaseline, "baseline"));
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::Baseline, "baseline"));
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedProgramDispatch::ProfiledBaseline, "baseline"));
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedProgramDispatch::Baseline, "baseline"));
         assert_eq!(
             lifecycle.phase,
             ProfileGuidedOptimizationPhase::Profiling {
@@ -2783,6 +3392,11 @@ mod tests {
                 last_failure: None,
             },
         );
+
+        // Once resolved attempts reach the budget of a narrower policy, no new profiling attempt is claimed.
+        lifecycle.profiling_failed("first".to_string(), options);
+        let exhausted = ProfileGuidedOptimizationOptions::new(1, 1).unwrap();
+        assert_eq!(lifecycle.claim_dispatch(exhausted), (ProfileGuidedProgramDispatch::Baseline, "baseline"));
     }
 
     #[test]
@@ -2791,7 +3405,7 @@ mod tests {
         let options = ProfileGuidedOptimizationOptions::new(1, 1).unwrap();
 
         // A released attempt does not consume the budget, so the next call claims a new attempt.
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::ProfiledBaseline, "baseline"));
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedProgramDispatch::ProfiledBaseline, "baseline"));
         lifecycle.release_profiling_attempt();
         assert_eq!(
             lifecycle.phase,
@@ -2802,16 +3416,24 @@ mod tests {
                 last_failure: None,
             },
         );
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::ProfiledBaseline, "baseline"));
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedProgramDispatch::ProfiledBaseline, "baseline"));
+
+        // Releasing outside the profiling phase leaves the phase unchanged.
+        lifecycle.profile_restored("optimized");
+        lifecycle.release_profiling_attempt();
+        assert_eq!(
+            lifecycle.phase,
+            ProfileGuidedOptimizationPhase::Optimized { profiles_collected: 0, profile_attempts: 0 },
+        );
     }
 
     #[test]
-    fn test_profile_guided_optimization_lifecycle_profile_succeeded() {
+    fn test_profile_guided_optimization_lifecycle_profiling_succeeded() {
         let mut lifecycle = ProfileGuidedOptimizationLifecycle::new("baseline");
         let options = ProfileGuidedOptimizationOptions::new(2, 3).unwrap();
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::ProfiledBaseline, "baseline"));
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedProgramDispatch::ProfiledBaseline, "baseline"));
         assert_eq!(lifecycle.profiling_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![1]), options), None);
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::ProfiledBaseline, "baseline"));
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedProgramDispatch::ProfiledBaseline, "baseline"));
         assert_eq!(
             lifecycle.profiling_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![2]), options),
             Some(vec![
@@ -2821,19 +3443,22 @@ mod tests {
         );
         assert_eq!(
             lifecycle.phase,
-            ProfileGuidedOptimizationPhase::Compiling { profiles_collected: 2, profile_attempts: 2 }
+            ProfileGuidedOptimizationPhase::Compiling { profiles_collected: 2, profile_attempts: 2 },
         );
         assert_eq!(lifecycle.profiles, Vec::new());
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::Baseline, "baseline"));
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedProgramDispatch::Baseline, "baseline"));
+
+        // Late profiles outside the profiling phase are ignored.
+        assert_eq!(lifecycle.profiling_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![3]), options), None);
     }
 
     #[test]
-    fn test_profile_guided_optimization_lifecycle_profile_succeeded_fails_when_attempts_are_exhausted() {
+    fn test_profile_guided_optimization_lifecycle_profiling_succeeded_fails_when_attempts_are_exhausted() {
         let mut lifecycle = ProfileGuidedOptimizationLifecycle::new("baseline");
         let options = ProfileGuidedOptimizationOptions::new(2, 2).unwrap();
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::ProfiledBaseline, "baseline"));
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedProgramDispatch::ProfiledBaseline, "baseline"));
         lifecycle.profiling_failed("first attempt failed".to_string(), options);
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::ProfiledBaseline, "baseline"));
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedProgramDispatch::ProfiledBaseline, "baseline"));
         assert_eq!(lifecycle.profiling_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![1]), options), None);
         assert_eq!(
             lifecycle.phase,
@@ -2845,7 +3470,7 @@ mod tests {
             },
         );
         assert_eq!(lifecycle.profiles, Vec::new());
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::Baseline, "baseline"));
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedProgramDispatch::Baseline, "baseline"));
     }
 
     #[test]
@@ -2854,9 +3479,9 @@ mod tests {
         let options = ProfileGuidedOptimizationOptions::new(2, 3).unwrap();
 
         // A failed attempt is counted and recorded while the budget lasts.
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::ProfiledBaseline, "baseline"));
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedProgramDispatch::ProfiledBaseline, "baseline"));
         assert_eq!(lifecycle.profiling_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![1]), options), None);
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::ProfiledBaseline, "baseline"));
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedProgramDispatch::ProfiledBaseline, "baseline"));
         lifecycle.profiling_failed("first failure".to_string(), options);
         assert_eq!(
             lifecycle.phase,
@@ -2868,9 +3493,11 @@ mod tests {
             },
         );
 
-        // The failure that exhausts the budget stops profiling and clears the collected profiles.
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::ProfiledBaseline, "baseline"));
+        // The failure that exhausts the budget stops profiling and clears the collected profiles, and later failures
+        // outside the profiling phase are ignored.
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedProgramDispatch::ProfiledBaseline, "baseline"));
         lifecycle.profiling_failed("second failure".to_string(), options);
+        lifecycle.profiling_failed("ignored".to_string(), options);
         assert_eq!(
             lifecycle.phase,
             ProfileGuidedOptimizationPhase::Failed {
@@ -2880,14 +3507,19 @@ mod tests {
             },
         );
         assert_eq!(lifecycle.profiles, Vec::new());
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::Baseline, "baseline"));
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedProgramDispatch::Baseline, "baseline"));
     }
 
     #[test]
     fn test_profile_guided_optimization_lifecycle_compilation_succeeded() {
         let mut lifecycle = ProfileGuidedOptimizationLifecycle::new("baseline");
         let options = ProfileGuidedOptimizationOptions::new(1, 1).unwrap();
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::ProfiledBaseline, "baseline"));
+
+        // Outside the compiling phase, installation is ignored.
+        lifecycle.compilation_succeeded("premature");
+        assert_eq!(lifecycle.active, "baseline");
+
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedProgramDispatch::ProfiledBaseline, "baseline"));
         assert_eq!(
             lifecycle.profiling_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![1]), options),
             Some(vec![PjrtFeedbackDirectedProfile::from_bytes(vec![1])]),
@@ -2895,16 +3527,21 @@ mod tests {
         lifecycle.compilation_succeeded("optimized");
         assert_eq!(
             lifecycle.phase,
-            ProfileGuidedOptimizationPhase::Optimized { profiles_collected: 1, profile_attempts: 1 }
+            ProfileGuidedOptimizationPhase::Optimized { profiles_collected: 1, profile_attempts: 1 },
         );
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::Optimized, "optimized"));
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedProgramDispatch::Optimized, "optimized"));
     }
 
     #[test]
     fn test_profile_guided_optimization_lifecycle_compilation_failed() {
         let mut lifecycle = ProfileGuidedOptimizationLifecycle::new("baseline");
         let options = ProfileGuidedOptimizationOptions::new(1, 2).unwrap();
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::ProfiledBaseline, "baseline"));
+
+        // Outside the compiling phase, compilation failure is ignored.
+        lifecycle.compilation_failed("premature".to_string());
+        assert!(matches!(lifecycle.phase, ProfileGuidedOptimizationPhase::Profiling { .. }));
+
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedProgramDispatch::ProfiledBaseline, "baseline"));
         assert_eq!(
             lifecycle.profiling_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![1]), options),
             Some(vec![PjrtFeedbackDirectedProfile::from_bytes(vec![1])]),
@@ -2918,7 +3555,7 @@ mod tests {
                 reason: "compile failed".to_string(),
             },
         );
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::Baseline, "baseline"));
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedProgramDispatch::Baseline, "baseline"));
     }
 
     #[test]
@@ -2927,11 +3564,11 @@ mod tests {
         lifecycle.profile_restored("optimized");
         assert_eq!(
             lifecycle.phase,
-            ProfileGuidedOptimizationPhase::Optimized { profiles_collected: 0, profile_attempts: 0 }
+            ProfileGuidedOptimizationPhase::Optimized { profiles_collected: 0, profile_attempts: 0 },
         );
         assert_eq!(
             lifecycle.claim_dispatch(ProfileGuidedOptimizationOptions::new(1, 1).unwrap()),
-            (ProfileGuidedFunctionDispatch::Optimized, "optimized"),
+            (ProfileGuidedProgramDispatch::Optimized, "optimized"),
         );
     }
 
@@ -2950,7 +3587,15 @@ mod tests {
         );
         assert_eq!(
             lifecycle.claim_dispatch(ProfileGuidedOptimizationOptions::new(1, 1).unwrap()),
-            (ProfileGuidedFunctionDispatch::ProfiledBaseline, "baseline"),
+            (ProfileGuidedProgramDispatch::ProfiledBaseline, "baseline"),
+        );
+
+        // Outside the profiling phase, restoration failure does not overwrite the phase.
+        lifecycle.profile_restored("optimized");
+        lifecycle.profile_restoration_failed("ignored".to_string());
+        assert_eq!(
+            lifecycle.phase,
+            ProfileGuidedOptimizationPhase::Optimized { profiles_collected: 0, profile_attempts: 0 },
         );
     }
 
@@ -2964,10 +3609,10 @@ mod tests {
         lifecycle.candidate_compiled(vec![2], "restored");
         assert_eq!(
             lifecycle.phase,
-            ProfileGuidedOptimizationPhase::Compiling { profiles_collected: 0, profile_attempts: 0 }
+            ProfileGuidedOptimizationPhase::Compiling { profiles_collected: 0, profile_attempts: 0 },
         );
         assert_eq!(lifecycle.candidate, Some((vec![2], "restored")));
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::Baseline, "baseline"));
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedProgramDispatch::Baseline, "baseline"));
 
         // A candidate that arrives after the processes settled is dropped.
         assert!(lifecycle.aborted("stopped".to_string()));
@@ -2994,7 +3639,7 @@ mod tests {
 
         // Once the last required profile is collected, the process holds its aggregated profile without compiling and
         // keeps executing the baseline.
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::ProfiledBaseline, "baseline"));
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedProgramDispatch::ProfiledBaseline, "baseline"));
         assert_eq!(
             lifecycle.profiling_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![1]), options),
             Some(vec![PjrtFeedbackDirectedProfile::from_bytes(vec![1])]),
@@ -3003,9 +3648,9 @@ mod tests {
         assert_eq!(lifecycle.contribution, Some(vec![1]));
         assert_eq!(
             lifecycle.phase,
-            ProfileGuidedOptimizationPhase::Compiling { profiles_collected: 1, profile_attempts: 1 }
+            ProfileGuidedOptimizationPhase::Compiling { profiles_collected: 1, profile_attempts: 1 },
         );
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::Baseline, "baseline"));
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedProgramDispatch::Baseline, "baseline"));
 
         // A proposal of a candidate drops the contribution, and so does the end of the agreement.
         assert_eq!(lifecycle.candidate_proposed(&[1]), None);
@@ -3021,12 +3666,12 @@ mod tests {
 
         // A proposal ends profiling, and a leader reuses its restored candidate when the proposal carries its profile.
         let mut leader = ProfileGuidedOptimizationLifecycle::new("baseline");
-        assert_eq!(leader.claim_dispatch(options), (ProfileGuidedFunctionDispatch::ProfiledBaseline, "baseline"));
+        assert_eq!(leader.claim_dispatch(options), (ProfileGuidedProgramDispatch::ProfiledBaseline, "baseline"));
         assert_eq!(leader.profiling_succeeded(PjrtFeedbackDirectedProfile::from_bytes(vec![1]), options), None);
         assert_eq!(leader.candidate_proposed(&[1]), None);
         assert_eq!(
             leader.phase,
-            ProfileGuidedOptimizationPhase::Compiling { profiles_collected: 1, profile_attempts: 1 }
+            ProfileGuidedOptimizationPhase::Compiling { profiles_collected: 1, profile_attempts: 1 },
         );
         assert_eq!(leader.profiles, Vec::new());
         leader.candidate_compiled(vec![1], "own");
@@ -3043,9 +3688,20 @@ mod tests {
         assert_eq!(unprofiled.candidate_proposed(&[1]), None);
         assert_eq!(
             unprofiled.phase,
-            ProfileGuidedOptimizationPhase::Compiling { profiles_collected: 0, profile_attempts: 0 }
+            ProfileGuidedOptimizationPhase::Compiling { profiles_collected: 0, profile_attempts: 0 },
         );
-        assert_eq!(unprofiled.claim_dispatch(options), (ProfileGuidedFunctionDispatch::Baseline, "baseline"));
+        assert_eq!(unprofiled.claim_dispatch(options), (ProfileGuidedProgramDispatch::Baseline, "baseline"));
+    }
+
+    #[test]
+    fn test_profile_guided_optimization_lifecycle_decision_pending() {
+        let options = ProfileGuidedOptimizationOptions::new(1, 1).unwrap();
+        let mut lifecycle = ProfileGuidedOptimizationLifecycle::new("baseline");
+        assert_eq!(lifecycle.candidate_proposed(&[1]), None);
+        lifecycle.decision_pending(Some((vec![1], "optimized")));
+        assert_eq!(lifecycle.candidate, Some((vec![1], "optimized")));
+        assert_eq!((lifecycle.undecided, lifecycle.settled), (true, false));
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedProgramDispatch::Baseline, "baseline"));
     }
 
     #[test]
@@ -3056,15 +3712,13 @@ mod tests {
         let mut lifecycle = ProfileGuidedOptimizationLifecycle::new("baseline");
         assert_eq!(lifecycle.candidate_proposed(&[1]), None);
         lifecycle.decision_pending(Some((vec![1], "optimized")));
-        assert_eq!((lifecycle.undecided, lifecycle.settled), (true, false));
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::Baseline, "baseline"));
         assert_eq!(lifecycle.committed(), Some(vec![1]));
         assert_eq!(
             lifecycle.phase,
-            ProfileGuidedOptimizationPhase::Optimized { profiles_collected: 0, profile_attempts: 0 }
+            ProfileGuidedOptimizationPhase::Optimized { profiles_collected: 0, profile_attempts: 0 },
         );
         assert_eq!((&lifecycle.candidate, lifecycle.undecided, lifecycle.settled), (&None, false, true));
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::Optimized, "optimized"));
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedProgramDispatch::Optimized, "optimized"));
 
         // A process that holds no candidate cannot follow a commit and fails instead.
         let mut lifecycle = ProfileGuidedOptimizationLifecycle::new("baseline");
@@ -3079,7 +3733,7 @@ mod tests {
                 reason: "the processes committed to a candidate that this process could not compile".to_string(),
             },
         );
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::Baseline, "baseline"));
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedProgramDispatch::Baseline, "baseline"));
     }
 
     #[test]
@@ -3100,7 +3754,7 @@ mod tests {
             },
         );
         assert_eq!((&lifecycle.candidate, lifecycle.undecided, lifecycle.settled), (&None, false, true));
-        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedFunctionDispatch::Baseline, "baseline"));
+        assert_eq!(lifecycle.claim_dispatch(options), (ProfileGuidedProgramDispatch::Baseline, "baseline"));
 
         // A process that already failed keeps its own reason.
         assert!(!lifecycle.aborted("another reason".to_string()));
@@ -3118,8 +3772,10 @@ mod tests {
     fn test_profile_guided_optimization_record_from_bytes() {
         let records = [
             ProfileGuidedOptimizationRecord::Continue,
+            ProfileGuidedOptimizationRecord::Candidate { profile: Vec::new() },
             ProfileGuidedOptimizationRecord::Candidate { profile: vec![7, 8] },
             ProfileGuidedOptimizationRecord::Commit,
+            ProfileGuidedOptimizationRecord::Abort { reason: String::new() },
             ProfileGuidedOptimizationRecord::Abort { reason: "stopped".to_string() },
         ];
         for record in records {
@@ -3140,31 +3796,41 @@ mod tests {
     #[test]
     fn test_profile_guided_optimization_record_to_bytes() {
         assert_eq!(ProfileGuidedOptimizationRecord::Continue.to_bytes(), vec![0]);
+        assert_eq!(ProfileGuidedOptimizationRecord::Candidate { profile: Vec::new() }.to_bytes(), vec![1]);
         assert_eq!(ProfileGuidedOptimizationRecord::Candidate { profile: vec![7, 8] }.to_bytes(), vec![1, 7, 8]);
         assert_eq!(ProfileGuidedOptimizationRecord::Commit.to_bytes(), vec![2]);
+        assert_eq!(ProfileGuidedOptimizationRecord::Abort { reason: String::new() }.to_bytes(), vec![3]);
         assert_eq!(ProfileGuidedOptimizationRecord::Abort { reason: "no".to_string() }.to_bytes(), vec![3, b'n', b'o']);
     }
 
     #[test]
     fn test_profile_guided_optimization_agreement_new() {
-        let records = Arc::default();
-        let leader = TestExchange::new(0, 3, Arc::clone(&records));
-        let follower = TestExchange::new(2, 3, records);
+        let follower = TestExchange::new(2, 3, Arc::default());
         let timeout = Duration::from_secs(1);
 
         // The records follow a prefix and the persistent key of the profile, and every other process is a follower.
         let agreement = ProfileGuidedOptimizationAgreement::new(&follower, timeout, b"p", 0, &[0, 1, 2]);
         assert_eq!(agreement.key, b"RYFT-AGGREGATED-PROFILE-EXCHANGE\0p".to_vec());
-        assert_eq!((agreement.leader, agreement.followers.clone(), agreement.timeout), (0, vec![1, 2], timeout));
-        assert!(!agreement.is_leader());
-        assert!(ProfileGuidedOptimizationAgreement::new(&leader, timeout, b"p", 0, &[0, 1, 2]).is_leader());
+        assert_eq!((agreement.leader, agreement.followers, agreement.timeout), (0, vec![1, 2], timeout));
+    }
+
+    #[test]
+    fn test_profile_guided_optimization_agreement_is_leader() {
+        let records = Arc::default();
+        let first = TestExchange::new(1, 3, Arc::clone(&records));
+        let second = TestExchange::new(2, 3, records);
+        let timeout = Duration::from_secs(1);
+
+        assert!(ProfileGuidedOptimizationAgreement::new(&first, timeout, b"p", 1, &[1, 2]).is_leader());
+        assert!(!ProfileGuidedOptimizationAgreement::new(&second, timeout, b"p", 1, &[1, 2]).is_leader());
     }
 
     #[test]
     fn test_profile_guided_optimization_agreement_publish() {
-        let records = Arc::new(Mutex::new(HashMap::new()));
+        let records = Arc::new(TestExchangeRecords::default());
         let leader = TestExchange::new(0, 2, Arc::clone(&records));
         let failing = TestExchange { publish_fails: true, ..TestExchange::new(0, 2, Arc::clone(&records)) };
+        let timing_out = TestExchange { receive_times_out: true, ..TestExchange::new(0, 2, Arc::clone(&records)) };
         let timeout = Duration::from_secs(1);
         let agreement = ProfileGuidedOptimizationAgreement::new(&leader, timeout, b"p", 0, &[0, 1]);
         let candidate = ProfileGuidedOptimizationRecord::Candidate { profile: vec![1, 2] };
@@ -3172,7 +3838,7 @@ mod tests {
         // A published proposal is stored under the key of its call and read back.
         assert_eq!(agreement.publish("/proposal/2", &candidate), Ok(candidate.clone()));
         assert_eq!(
-            records.lock().unwrap().clone(),
+            records.snapshot(),
             HashMap::from([(b"RYFT-AGGREGATED-PROFILE-EXCHANGE\0p/proposal/2".to_vec(), vec![1, 1, 2])]),
         );
 
@@ -3180,19 +3846,32 @@ mod tests {
         // record back.
         assert_eq!(agreement.publish("/proposal/2", &ProfileGuidedOptimizationRecord::Continue), Ok(candidate));
 
-        // A failed publication is returned.
+        // Publication failures, readback timeouts, and malformed stored records surface explicitly.
         assert_eq!(
             ProfileGuidedOptimizationAgreement::new(&failing, timeout, b"p", 0, &[0, 1])
                 .publish("/proposal/3", &ProfileGuidedOptimizationRecord::Continue),
             Err(CompilationArtifactExchangeError::Failed { message: "expected publish failure".to_string() }),
         );
+        assert_eq!(
+            ProfileGuidedOptimizationAgreement::new(&timing_out, Duration::MAX, b"p", 0, &[0, 1])
+                .publish("/proposal/4", &ProfileGuidedOptimizationRecord::Continue),
+            Err(CompilationArtifactExchangeError::TimedOut),
+        );
+        records.insert(b"RYFT-AGGREGATED-PROFILE-EXCHANGE\0p/proposal/5".to_vec(), vec![9]);
+        assert_eq!(
+            agreement.publish("/proposal/5", &ProfileGuidedOptimizationRecord::Continue),
+            Err(CompilationArtifactExchangeError::Incompatible {
+                message: "malformed profile-guided optimization record".to_string(),
+            }),
+        );
     }
 
     #[test]
     fn test_profile_guided_optimization_agreement_receive() {
-        let records = Arc::new(Mutex::new(HashMap::new()));
+        let records = Arc::new(TestExchangeRecords::default());
         let leader = TestExchange::new(0, 2, Arc::clone(&records));
         let follower = TestExchange::new(1, 2, Arc::clone(&records));
+        let failing = TestExchange { receive_fails: true, ..TestExchange::new(1, 2, Arc::clone(&records)) };
         let timeout = Duration::from_secs(1);
         let agreement = ProfileGuidedOptimizationAgreement::new(&follower, timeout, b"p", 0, &[0, 1]);
 
@@ -3205,22 +3884,28 @@ mod tests {
         );
         assert_eq!(agreement.receive("/proposal/2", timeout), Ok(Some(ProfileGuidedOptimizationRecord::Continue)));
 
-        // A record that cannot be decoded is an error.
-        records.lock().unwrap().insert(b"RYFT-AGGREGATED-PROFILE-EXCHANGE\0p/proposal/3".to_vec(), vec![9]);
+        // Malformed records and transport failures surface explicitly.
+        records.insert(b"RYFT-AGGREGATED-PROFILE-EXCHANGE\0p/proposal/3".to_vec(), vec![9]);
         assert_eq!(
             agreement.receive("/proposal/3", timeout),
             Err(CompilationArtifactExchangeError::Incompatible {
                 message: "malformed profile-guided optimization record".to_string(),
             }),
         );
+        assert_eq!(
+            ProfileGuidedOptimizationAgreement::new(&failing, timeout, b"p", 0, &[0, 1])
+                .receive("/proposal/2", timeout),
+            Err(CompilationArtifactExchangeError::Failed { message: "expected receive failure".to_string() }),
+        );
     }
 
     #[test]
     fn test_profile_guided_optimization_agreement_collect_contributions() {
-        let records = Arc::new(Mutex::new(HashMap::new()));
+        let records = Arc::new(TestExchangeRecords::default());
         let leader = TestExchange::new(0, 3, Arc::clone(&records));
         let first = TestExchange::new(1, 3, Arc::clone(&records));
-        let second = TestExchange::new(2, 3, records);
+        let second = TestExchange::new(2, 3, Arc::clone(&records));
+        let failing = TestExchange { receive_fails: true, ..TestExchange::new(0, 3, Arc::clone(&records)) };
         let agreement = |exchange, profile_key: &[u8]| {
             ProfileGuidedOptimizationAgreement::new(exchange, Duration::from_secs(1), profile_key, 0, &[0, 1, 2])
         };
@@ -3228,18 +3913,26 @@ mod tests {
         let continuation = ProfileGuidedOptimizationRecord::Continue;
         let own = instruction_costs(&[("fusion", 1.0)]);
 
-        // A missing contribution aborts.
-        assert_eq!(agreement(&first, b"p").publish("/profile/2/1", &candidate(&[("fusion", 3.0)])).is_ok(), true);
+        // A missing contribution aborts, and `Duration::MAX` does not overflow deadline arithmetic.
+        let first_candidate = candidate(&[("fusion", 3.0)]);
+        assert_eq!(agreement(&first, b"p").publish("/profile/2/1", &first_candidate), Ok(first_candidate));
         assert_eq!(
             agreement(&leader, b"p").collect_contributions(2, Some(&own), 100),
             ProfileGuidedOptimizationRecord::Abort {
                 reason: "process 2 published no profile for call 2 within 1s".to_string(),
             },
         );
+        assert!(matches!(
+            ProfileGuidedOptimizationAgreement::new(&leader, Duration::MAX, b"p", 0, &[0, 1, 2])
+                .collect_contributions(2, Some(&own), 100),
+            ProfileGuidedOptimizationRecord::Abort { reason }
+                if reason.starts_with("process 2 published no profile for call 2"),
+        ));
 
         // Once every process contributed a profile, the leader proposes their merge at the aggregation percentile,
         // which at 100 keeps the largest cost of every instruction.
-        assert_eq!(agreement(&second, b"p").publish("/profile/2/2", &candidate(&[("fusion", 2.0)])).is_ok(), true);
+        let second_candidate = candidate(&[("fusion", 2.0)]);
+        assert_eq!(agreement(&second, b"p").publish("/profile/2/2", &second_candidate), Ok(second_candidate.clone()));
         let merged = PjrtFeedbackDirectedProfile::aggregated(
             &[PjrtFeedbackDirectedProfile::from_bytes(instruction_costs(&[("fusion", 3.0)]))],
             100,
@@ -3252,25 +3945,42 @@ mod tests {
 
         // Any process that still needs profiles, the leader included, makes the proposal a continuation.
         assert_eq!(agreement(&leader, b"p").collect_contributions(2, None, 100), continuation);
-        assert_eq!(agreement(&first, b"p").publish("/profile/3/1", &continuation).is_ok(), true);
-        assert_eq!(agreement(&second, b"p").publish("/profile/3/2", &candidate(&[("fusion", 2.0)])).is_ok(), true);
+        assert_eq!(agreement(&first, b"p").publish("/profile/3/1", &continuation), Ok(continuation.clone()));
+        assert_eq!(agreement(&second, b"p").publish("/profile/3/2", &second_candidate), Ok(second_candidate.clone()));
         assert_eq!(agreement(&leader, b"p").collect_contributions(3, Some(&own), 100), continuation);
 
         // A process that failed publishes an abort, which aborts even while another process still needs profiles.
         let abort = ProfileGuidedOptimizationRecord::Abort { reason: "profiling failed".to_string() };
-        assert_eq!(agreement(&first, b"p").publish("/profile/4/1", &continuation).is_ok(), true);
-        assert_eq!(agreement(&second, b"p").publish("/profile/4/2", &abort).is_ok(), true);
+        assert_eq!(agreement(&first, b"p").publish("/profile/4/1", &continuation), Ok(continuation));
+        assert_eq!(agreement(&second, b"p").publish("/profile/4/2", &abort), Ok(abort));
         assert_eq!(
             agreement(&leader, b"p").collect_contributions(4, None, 100),
             ProfileGuidedOptimizationRecord::Abort { reason: "process 2 stopped: profiling failed".to_string() },
         );
 
-        // Contributions that cannot be merged abort.
-        let malformed = ProfileGuidedOptimizationRecord::Candidate { profile: vec![0xff] };
-        assert_eq!(agreement(&first, b"p").publish("/profile/5/1", &malformed).is_ok(), true);
-        assert_eq!(agreement(&second, b"p").publish("/profile/5/2", &candidate(&[("fusion", 2.0)])).is_ok(), true);
+        // Unexpected commit records, receive errors, and unmergeable profiles all abort.
+        let commit = ProfileGuidedOptimizationRecord::Commit;
+        assert_eq!(agreement(&first, b"p").publish("/profile/5/1", &commit), Ok(commit));
         assert_eq!(
             agreement(&leader, b"p").collect_contributions(5, Some(&own), 100),
+            ProfileGuidedOptimizationRecord::Abort {
+                reason: "the profile of process 1 for call 5 is a commit".to_string(),
+            },
+        );
+        assert_eq!(
+            agreement(&failing, b"p").collect_contributions(5, Some(&own), 100),
+            ProfileGuidedOptimizationRecord::Abort {
+                reason: "receiving the profile of process 1 for call 5 failed: compilation artifact exchange failed: \
+                         expected receive failure"
+                    .to_string(),
+            },
+        );
+
+        let malformed = ProfileGuidedOptimizationRecord::Candidate { profile: vec![0xff] };
+        assert_eq!(agreement(&first, b"p").publish("/profile/6/1", &malformed), Ok(malformed));
+        assert_eq!(agreement(&second, b"p").publish("/profile/6/2", &second_candidate), Ok(second_candidate));
+        assert_eq!(
+            agreement(&leader, b"p").collect_contributions(6, Some(&own), 100),
             ProfileGuidedOptimizationRecord::Abort {
                 reason: "merging the profiles of the processes failed: failed to parse feedback-directed optimization \
                          profile"
@@ -3281,63 +3991,115 @@ mod tests {
 
     #[test]
     fn test_profile_guided_optimization_agreement_collect_votes() {
-        let records = Arc::new(Mutex::new(HashMap::new()));
+        let records = Arc::new(TestExchangeRecords::default());
         let leader = TestExchange::new(0, 3, Arc::clone(&records));
         let first = TestExchange::new(1, 3, Arc::clone(&records));
-        let second = TestExchange::new(2, 3, records);
+        let second = TestExchange::new(2, 3, Arc::clone(&records));
+        let failing = TestExchange { receive_fails: true, ..TestExchange::new(0, 3, Arc::clone(&records)) };
         let agreement = |exchange, profile_key: &[u8]| {
             ProfileGuidedOptimizationAgreement::new(exchange, Duration::from_secs(1), profile_key, 0, &[0, 1, 2])
         };
         let commit = ProfileGuidedOptimizationRecord::Commit;
         let abort = ProfileGuidedOptimizationRecord::Abort { reason: "compilation failed".to_string() };
 
-        // The leader commits only once every follower voted to commit.
+        // The leader commits only once every follower voted to commit, and `Duration::MAX` does not overflow.
         assert_eq!(agreement(&first, b"p").publish("/vote/1", &commit), Ok(commit.clone()));
-        let missing_vote = Err("process 2 published no vote within 1s".to_string());
-        assert_eq!(agreement(&leader, b"p").collect_votes(), missing_vote);
+        assert_eq!(agreement(&leader, b"p").collect_votes(), Err("process 2 published no vote within 1s".to_string()));
+        assert!(
+            ProfileGuidedOptimizationAgreement::new(&leader, Duration::MAX, b"p", 0, &[0, 1, 2])
+                .collect_votes()
+                .is_err_and(|reason| reason.starts_with("process 2 published no vote")),
+        );
         assert_eq!(agreement(&second, b"p").publish("/vote/2", &commit), Ok(commit.clone()));
         assert_eq!(agreement(&leader, b"p").collect_votes(), Ok(()));
 
-        // A single abort vote aborts.
-        assert_eq!(agreement(&first, b"q").publish("/vote/1", &abort), Ok(abort.clone()));
+        // A single abort vote, a non-vote record, or a receive error aborts.
+        assert_eq!(agreement(&first, b"q").publish("/vote/1", &abort), Ok(abort));
         assert_eq!(agreement(&second, b"q").publish("/vote/2", &commit), Ok(commit));
         assert_eq!(
             agreement(&leader, b"q").collect_votes(),
             Err("process 1 voted to abort: compilation failed".to_string()),
         );
+
+        let continuation = ProfileGuidedOptimizationRecord::Continue;
+        assert_eq!(agreement(&first, b"r").publish("/vote/1", &continuation), Ok(continuation));
+        assert_eq!(
+            agreement(&leader, b"r").collect_votes(),
+            Err("the vote of process 1 is neither a commit nor an abort".to_string()),
+        );
+        assert_eq!(
+            agreement(&failing, b"r").collect_votes(),
+            Err("receiving the vote of process 1 failed: compilation artifact exchange failed: expected receive \
+                 failure"
+                .to_string()),
+        );
     }
 
     #[test]
     fn test_profile_guided_optimization_agreement_decide() {
-        let records = Arc::new(Mutex::new(HashMap::new()));
+        let records = Arc::new(TestExchangeRecords::default());
         let leader = TestExchange::new(0, 2, Arc::clone(&records));
         let follower = TestExchange::new(1, 2, Arc::clone(&records));
-        let failing = TestExchange { publish_fails: true, ..TestExchange::new(1, 2, Arc::clone(&records)) };
+        let failing_publish = TestExchange { publish_fails: true, ..TestExchange::new(1, 2, Arc::clone(&records)) };
+        let failing_receive = TestExchange { receive_fails: true, ..TestExchange::new(1, 2, Arc::clone(&records)) };
         let agreement = |exchange, profile_key: &[u8]| {
             ProfileGuidedOptimizationAgreement::new(exchange, Duration::from_secs(1), profile_key, 0, &[0, 1])
         };
 
-        // The leader publishes its commit, and the follower reads it.
+        // The leader publishes its commit or abort decision, and the follower reads it.
         assert_eq!(agreement(&leader, b"p").decide(Some(Ok(()))), Ok(Ok(())));
         assert_eq!(agreement(&follower, b"p").decide(None), Ok(Ok(())));
+        assert_eq!(
+            agreement(&leader, b"abort").decide(Some(Err("leader failed".to_string()))),
+            Ok(Err("leader failed".to_string())),
+        );
+        assert_eq!(agreement(&follower, b"abort").decide(None), Ok(Err("leader failed".to_string())));
 
         // A follower that receives no decision in time publishes an abort and reads it back, and that abort wins over
-        // a later commit of the leader, so every process reads the abort.
+        // a later commit of the leader, so every process reads the abort. `Duration::MAX` saturates cleanly.
         let missing_decision = "process 0 published no decision within 2s".to_string();
         assert_eq!(agreement(&follower, b"q").decide(None), Ok(Err(missing_decision.clone())));
         assert_eq!(
-            records.lock().unwrap().get(b"RYFT-AGGREGATED-PROFILE-EXCHANGE\0q/decision".as_slice()),
+            records.snapshot().get(b"RYFT-AGGREGATED-PROFILE-EXCHANGE\0q/decision".as_slice()),
             Some(&ProfileGuidedOptimizationRecord::Abort { reason: missing_decision.clone() }.to_bytes()),
         );
         assert_eq!(agreement(&leader, b"q").decide(Some(Ok(()))), Ok(Err(missing_decision)));
+        assert!(
+            ProfileGuidedOptimizationAgreement::new(&follower, Duration::MAX, b"max", 0, &[0, 1])
+                .decide(None)
+                .unwrap()
+                .is_err_and(|reason| reason.starts_with("process 0 published no decision")),
+        );
 
-        // A process that cannot read the decision is undecided and executes nothing.
+        // Non-decision records and unreadable decisions return `ProgramError::InvalidArgument`.
+        records.insert(
+            b"RYFT-AGGREGATED-PROFILE-EXCHANGE\0invalid/decision".to_vec(),
+            ProfileGuidedOptimizationRecord::Continue.to_bytes(),
+        );
         assert_eq!(
-            agreement(&failing, b"r").decide(None),
+            agreement(&follower, b"invalid").decide(None),
+            Err(Error::from(ProgramError::InvalidArgument {
+                message: "profile-guided optimization executed nothing, because this process cannot read the \
+                          decision of the processes of the program: compilation artifact exchange is incompatible: \
+                          the decision is neither a commit nor an abort"
+                    .to_string(),
+            })),
+        );
+        assert_eq!(
+            agreement(&failing_publish, b"r").decide(None),
             Err(Error::from(ProgramError::InvalidArgument {
                 message: "profile-guided optimization executed nothing, because this process cannot read the \
                           decision of the processes of the program: compilation artifact exchange failed: expected \
                           publish failure"
+                    .to_string(),
+            })),
+        );
+        assert_eq!(
+            agreement(&failing_receive, b"s").decide(None),
+            Err(Error::from(ProgramError::InvalidArgument {
+                message: "profile-guided optimization executed nothing, because this process cannot read the \
+                          decision of the processes of the program: compilation artifact exchange failed: expected \
+                          receive failure"
                     .to_string(),
             })),
         );
@@ -3422,5 +4184,8 @@ mod tests {
             Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
                 if reason == "profile-guided optimization requires a CUDA or ROCm PJRT platform, but found `cpu`",
         ));
+
+        #[cfg(feature = "cuda-13")]
+        assert!(validate_profile_guided_client(cuda_client()).is_ok());
     }
 }

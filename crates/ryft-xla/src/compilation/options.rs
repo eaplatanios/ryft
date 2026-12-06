@@ -648,7 +648,8 @@ impl CompilationOptions {
     /// A function of [`compile`](crate::compile) reports its lifecycle through
     /// [`CompiledFunction::profile_guided_optimization`](crate::CompiledFunction::profile_guided_optimization) and
     /// rejects [`ExecutableFunction::execute_async`](crate::ExecutableFunction::execute_async). The functions that it
-    /// derives (e.g., [`CompiledFunction::gradient`](crate::CompiledFunction::gradient)) do not keep the policy.
+    /// derives (e.g., [`CompiledFunction::gradient`](crate::CompiledFunction::gradient)) keep the policy, and each
+    /// of them follows a lifecycle of its own.
     /// [`CompiledFunction::profile_guided`](crate::CompiledFunction::profile_guided) gives the same lifecycle to a
     /// function that was compiled without a policy. [`compile_statefully`](crate::compile_statefully) and
     /// [`jit_statefully`](crate::jit_statefully) reject options that have a policy with
