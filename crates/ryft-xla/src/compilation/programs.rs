@@ -1269,6 +1269,13 @@ mod tests {
     use super::*;
 
     impl LoweredProgram {
+        /// Returns this program with `stable_hlo` in place of its lowered module, for tests that compile a module
+        /// which lowering itself would never produce. The persistent compilation key uses `stable_hlo` as well.
+        pub(crate) fn with_stable_hlo(mut self, stable_hlo: impl Into<String>) -> Self {
+            self.program = Arc::new(Arc::unwrap_or_clone(self.program).with_stable_hlo(stable_hlo.into()));
+            self
+        }
+
         /// Returns this program with `pjrt_compilation_options` in place of its effective PJRT compilation options,
         /// for tests that force a compilation mode which lowering would not select.
         pub(crate) fn with_pjrt_compilation_options(
@@ -1279,10 +1286,9 @@ mod tests {
             self
         }
 
-        /// Returns this program with `stable_hlo` in place of its lowered module, for tests that compile a module
-        /// which lowering itself would never produce. The persistent compilation key uses `stable_hlo` as well.
-        pub(crate) fn with_stable_hlo(mut self, stable_hlo: impl Into<String>) -> Self {
-            self.program = Arc::new(Arc::unwrap_or_clone(self.program).with_stable_hlo(stable_hlo.into()));
+        /// Replaces the invocation mesh for tests that simulate process ownership without compiling on remote devices.
+        pub(crate) fn with_mesh(mut self, mesh: DeviceMesh) -> Self {
+            self.invocation_metadata.mesh = mesh;
             self
         }
     }

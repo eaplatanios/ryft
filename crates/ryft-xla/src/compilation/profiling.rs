@@ -539,11 +539,43 @@ impl ProfileGuidedProgram {
         processes.dedup();
         let spans_processes = processes.len() > 1;
         let cache = session.compilation_cache();
-        let runtime_exchange = runtime_agreement_exchange(&session, spans_processes);
+        let cache_exchange = cache.artifact_exchange();
 
-        validate_profile_guided_exchange(cache.artifact_exchange().or(runtime_exchange.as_deref()), processes.len())?;
+        // The cache exchange takes precedence for agreement regardless of its artifact sharing policy.
+        let runtime_exchange = if spans_processes && cache_exchange.is_none() {
+            session.distributed_runtime().map(|runtime| runtime.new_compilation_artifact_exchange())
+        } else {
+            None
+        };
+        if spans_processes
+            && !cache_exchange.or(runtime_exchange.as_deref()).is_some_and(|exchange| exchange.process_count() != 1)
+        {
+            return Err(Error::Compilation(CompilationError::InvalidOptions {
+                reason: "profile-guided optimization of a program that spans processes requires an artifact exchange \
+                         of those processes, either in the compilation cache of the session or through its distributed \
+                         runtime"
+                    .to_string(),
+            }));
+        }
 
-        let profile_key = persistent_profile_key(&session, &lowered_program, options, spans_processes)?;
+        // The disk cache and cross-process agreement use the same key. Only options that determine the aggregated
+        // profile are part of the key.
+        let profile_key = if spans_processes || cache.disk_cache().is_some() {
+            let prefix = b"RYFT-AGGREGATED-PROFILE\0";
+            let baseline_key = lowered_program.persistent_compilation_key()?;
+            let mut key =
+                Vec::with_capacity(prefix.len() + 2 * size_of::<u64>() + baseline_key.len() + 1 + size_of::<i64>());
+            key.extend_from_slice(prefix);
+            key.extend_from_slice(&(baseline_key.len() as u64).to_le_bytes());
+            key.extend_from_slice(baseline_key.as_slice());
+            key.extend_from_slice(&(options.profile_count as u64).to_le_bytes());
+            key.push(options.aggregation_percentile);
+            key.extend_from_slice(&options.profile_version.to_le_bytes());
+            Some(key)
+        } else {
+            None
+        };
+
         let program = Self {
             state: Arc::new(ProfileGuidedProgramState {
                 session,
@@ -1716,86 +1748,19 @@ impl<'o> ProfileGuidedOptimizationAgreement<'o> {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Validates that `client` can collect the profiles that profile-guided optimization recompiles with, which requires
-/// a CUDA or ROCm platform (refer to [`validate_profile_guided_platform`]) and the PJRT profiler extension.
+/// a CUDA or ROCm platform and the PJRT profiler extension.
 pub(crate) fn validate_profile_guided_client(client: &Client<'_>) -> Result<(), Error> {
-    validate_profile_guided_platform(client.platform_name()?.as_ref())?;
-    client.profiler_extension()?;
-    Ok(())
-}
-
-/// Validates that `platform_name` names a CUDA or ROCm platform, which are the platforms whose profiles OpenXLA can
-/// use for profile-guided recompilation.
-fn validate_profile_guided_platform(platform_name: &str) -> Result<(), Error> {
-    if platform_name.eq_ignore_ascii_case("cuda") || platform_name.eq_ignore_ascii_case("rocm") {
-        Ok(())
-    } else {
-        Err(Error::Compilation(CompilationError::InvalidOptions {
+    let platform_name = client.platform_name()?;
+    if !platform_name.eq_ignore_ascii_case("cuda") && !platform_name.eq_ignore_ascii_case("rocm") {
+        return Err(Error::Compilation(CompilationError::InvalidOptions {
             reason: format!(
                 "profile-guided optimization requires a CUDA or ROCm PJRT platform, but found `{platform_name}`",
             ),
-        }))
-    }
-}
-
-/// Returns a new artifact exchange of the distributed runtime of `session` for the agreement among the processes of a
-/// program, or [`None`] when the program does not span processes (i.e., when `spans_processes` is `false`), when the
-/// compilation cache of `session` has an artifact exchange, whose sharing policy does not matter to the agreement, or
-/// when `session` has no distributed runtime.
-fn runtime_agreement_exchange(
-    session: &Session,
-    spans_processes: bool,
-) -> Option<Arc<dyn CompilationArtifactExchange>> {
-    if !spans_processes || session.compilation_cache().artifact_exchange().is_some() {
-        return None;
-    }
-    session.distributed_runtime().map(|runtime| runtime.new_compilation_artifact_exchange())
-}
-
-/// Validates that a program whose mesh includes devices of `process_count` processes can use profile-guided
-/// optimization with the artifact exchange `exchange`, which is that of the compilation cache of the session or, when
-/// the cache has none, that of its distributed runtime. A program that spans several processes requires an exchange
-/// of several processes, through which its processes agree on the switch to the optimized executable.
-fn validate_profile_guided_exchange(
-    exchange: Option<&dyn CompilationArtifactExchange>,
-    process_count: usize,
-) -> Result<(), Error> {
-    if process_count > 1 && !exchange.is_some_and(|exchange| exchange.process_count() != 1) {
-        return Err(Error::Compilation(CompilationError::InvalidOptions {
-            reason: "profile-guided optimization of a program that spans processes requires an artifact exchange of \
-                     those processes, either in the compilation cache of the session or through its distributed runtime"
-                .to_string(),
         }));
     }
+    client.profiler_extension()?;
     Ok(())
-}
-
-/// Returns the key under which the aggregated profile of `lowered_program` is persisted and exchanged, or [`None`]
-/// when the compilation cache of `session` has no disk cache and the program does not span processes (i.e., when
-/// `spans_processes` is `false`), so that no agreement among processes needs the key. The key combines
-/// the persistent key of the baseline program with the parts of `options` that determine the aggregated profile,
-/// which are the number of profiles, the aggregation percentile, and the profile version.
-fn persistent_profile_key(
-    session: &Session,
-    lowered_program: &LoweredProgram,
-    options: ProfileGuidedOptimizationOptions,
-    spans_processes: bool,
-) -> Result<Option<Vec<u8>>, Error> {
-    if session.compilation_cache().disk_cache().is_none() && !spans_processes {
-        return Ok(None);
-    }
-    let prefix = b"RYFT-AGGREGATED-PROFILE\0";
-    let baseline_key = lowered_program.persistent_compilation_key()?;
-    let mut key = Vec::with_capacity(prefix.len() + 2 * size_of::<u64>() + baseline_key.len() + 1 + size_of::<i64>());
-    key.extend_from_slice(prefix);
-    key.extend_from_slice(&(baseline_key.len() as u64).to_le_bytes());
-    key.extend_from_slice(baseline_key.as_slice());
-    key.extend_from_slice(&(options.profile_count as u64).to_le_bytes());
-    key.push(options.aggregation_percentile);
-    key.extend_from_slice(&options.profile_version.to_le_bytes());
-    Ok(Some(key))
 }
 
 #[cfg(test)]
@@ -1803,34 +1768,37 @@ mod tests {
     use std::collections::HashMap;
 
     use pretty_assertions::assert_eq;
-    use ryft_core::{CompilationArtifactExchangePolicy, CompilationCache, DiskCache, Sin};
+
+    use ryft_core::{CompilationArtifactExchangePolicy, CompilationCache, DeviceMesh, DiskCache, Sin};
+    use ryft_pjrt::{ClientOptions, CpuClientOptions, KeyValueStore, load_cpu_plugin};
+
     #[cfg(feature = "cuda-13")]
     use ryft_core::{
-        DataType, DeviceMesh, Dot, DotDimensionNumbers, LogicalMesh, MeshAxis, MeshAxisType, ParallelReduce,
-        ReductionKind, ShardMapOptions, Sharding, ShardingDimension, shard_map,
+        DataType, Dot, DotDimensionNumbers, LogicalMesh, MeshAxis, MeshAxisType, ParallelReduce, ReductionKind,
+        ShardMapOptions, Sharding, ShardingDimension, shard_map,
     };
     #[cfg(feature = "cuda-13")]
     use ryft_pjrt::Client;
-    use ryft_pjrt::{KeyValueStore, load_cpu_plugin};
+
+    use crate::compilation::functions::stage;
+    use crate::compilation::options::CompilationOptions;
+    use crate::distributed::tests::{run_cpu_processes, test_process};
+    use crate::sessions::tests::{domain_mesh, replicated_vector_type};
+    use crate::tests::{cpu_client, values_to_bytes};
+    use crate::{DistributedRuntime, Platform};
 
     #[cfg(feature = "cuda-13")]
     use crate::FromPjrt;
-    use crate::compilation::functions::stage;
     #[cfg(feature = "cuda-13")]
     use crate::compilation::functions::{
         ArrayCompilationTracer, CompiledFunction, CompiledFunctionDispatcher, compile, jit,
     };
-    use crate::compilation::options::CompilationOptions;
     #[cfg(feature = "cuda-13")]
     use crate::distributed::tests::{run_as_cuda_rank, run_cuda_rank_pair};
-    use crate::distributed::tests::{run_cpu_processes, test_process};
     #[cfg(feature = "cuda-13")]
     use crate::sessions::tests::read_first_shard;
-    use crate::sessions::tests::{domain_mesh, replicated_vector_type};
     #[cfg(feature = "cuda-13")]
     use crate::tests::cuda_client;
-    use crate::tests::{cpu_client, values_to_bytes};
-    use crate::{DistributedRuntime, Platform};
 
     use super::*;
 
@@ -1895,6 +1863,29 @@ mod tests {
             profile.extend_from_slice(&instruction);
         }
         profile
+    }
+
+    /// Returns a compiled baseline and its lowering with one device assigned to `other_process`. The executable is
+    /// compiled on the two local devices and used only to construct a lifecycle for testing process agreement.
+    fn profile_agreement_programs(session: &Session, other_process: usize) -> (Arc<CompiledProgram>, LoweredProgram) {
+        let local_mesh = domain_mesh(session.client(), "x", 2);
+        let devices = local_mesh.devices();
+        let mesh = DeviceMesh::new(
+            local_mesh.logical_mesh().clone(),
+            vec![devices[0], Device::new(devices[1].id(), other_process)],
+        )
+        .unwrap();
+        let lowered = stage::<ArrayType, ArrayType, _>(
+            |input| input.sin().unwrap(),
+            replicated_vector_type(&local_mesh, 4),
+            CompilationOptions::new(local_mesh),
+        )
+        .unwrap()
+        .into_inner()
+        .lower(session)
+        .unwrap();
+        let baseline = session.compile_program(lowered.lowered_program()).unwrap().with_mesh(mesh.clone());
+        (Arc::new(baseline), lowered.lowered_program().clone().with_mesh(mesh))
     }
 
     /// Executes a profile-guided function six times on this rank of the two-rank CUDA job of `runtime`, asserting the
@@ -2298,6 +2289,7 @@ mod tests {
         assert_eq!(unrestored.phase(), profiling);
         assert_eq!(unrestored.statistics(), ProfileGuidedOptimizationStatistics::default());
         assert_eq!(unrestored.output_types(), vec![input_type]);
+        assert!(unrestored.state.profile_key.is_none());
 
         // A session with a disk cache looks up the persisted profile, which the cache does not hold yet.
         let missed = program(&cached_session);
@@ -2311,10 +2303,10 @@ mod tests {
         );
 
         // A persisted profile is compiled and installed right away, so the program never profiles.
-        let key = persistent_profile_key(&cached_session, &lowered_program, options, false).unwrap().unwrap();
+        let key = missed.state.profile_key.as_deref().unwrap();
         let disk_cache = cached_session.compilation_cache().disk_cache().unwrap();
         disk_cache
-            .put_auxiliary(PROFILE_CACHE_NAMESPACE, &key, &instruction_costs(&[("sine.1", 4.0)]))
+            .put_auxiliary(PROFILE_CACHE_NAMESPACE, key, &instruction_costs(&[("sine.1", 4.0)]))
             .unwrap();
         let restored = program(&cached_session);
         assert_eq!(
@@ -2329,6 +2321,87 @@ mod tests {
                 ..ProfileGuidedOptimizationStatistics::default()
             },
         );
+    }
+
+    #[test]
+    fn test_profile_guided_program_new_requires_exchange_for_multiple_processes() {
+        let client = cpu_client(2);
+        let session = Session::builder().client(client).build().unwrap();
+        let (baseline, lowered) = profile_agreement_programs(&session, 1);
+        let with_exchange = |process_count| {
+            let cache = CompilationCache::new().with_artifact_exchange(
+                Arc::new(TestExchange::new(0, process_count, Arc::default())),
+                CompilationArtifactExchangePolicy::Disabled,
+            );
+            Session::builder().client(client).compilation_cache(cache).build().unwrap()
+        };
+        let program =
+            |session| ProfileGuidedProgram::new(session, Arc::clone(&baseline), lowered.clone(), Default::default());
+
+        let missing = Error::Compilation(CompilationError::InvalidOptions {
+            reason: "profile-guided optimization of a program that spans processes requires an artifact exchange of \
+                     those processes, either in the compilation cache of the session or through its distributed runtime"
+                .to_string(),
+        });
+        assert_eq!(program(session).err(), Some(missing.clone()));
+        assert_eq!(program(with_exchange(1)).err(), Some(missing));
+
+        // Agreement needs a key even when the session has no disk cache and does not share compiled artifacts.
+        let program = program(with_exchange(2)).unwrap();
+        assert_eq!(program.agreement().unwrap().exchange.process_count(), 2);
+        assert!(program.state.profile_key.is_some());
+    }
+
+    #[test]
+    fn test_profile_guided_program_new_keys_profiles_by_policy() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let directory = tempfile::tempdir().unwrap();
+        let session = Session::builder().client(client).build().unwrap();
+        let cached_session = Session::builder()
+            .client(client)
+            .disk_cache(DiskCache::open(directory.path()).unwrap())
+            .build()
+            .unwrap();
+        let lowered_program = stage::<ArrayType, ArrayType, _>(
+            |input| input.sin().unwrap(),
+            replicated_vector_type(&mesh, 4),
+            CompilationOptions::new(mesh.clone()),
+        )
+        .unwrap()
+        .into_inner()
+        .lower(&session)
+        .unwrap()
+        .lowered_program()
+        .clone();
+        let options = ProfileGuidedOptimizationOptions::new(2, 3).unwrap();
+        let baseline = Arc::new(session.compile_program(&lowered_program).unwrap());
+        let key = |options| {
+            ProfileGuidedProgram::new(cached_session.clone(), Arc::clone(&baseline), lowered_program.clone(), options)
+                .unwrap()
+                .state
+                .profile_key
+                .clone()
+                .unwrap()
+        };
+
+        // The key follows the persistent key of the baseline program with the options that determine the profile.
+        let baseline_key = lowered_program.persistent_compilation_key().unwrap();
+        let mut expected = b"RYFT-AGGREGATED-PROFILE\0".to_vec();
+        expected.extend_from_slice(&(baseline_key.len() as u64).to_le_bytes());
+        expected.extend_from_slice(baseline_key.as_slice());
+        expected.extend_from_slice(&2u64.to_le_bytes());
+        expected.push(90);
+        expected.extend_from_slice(&0i64.to_le_bytes());
+        assert_eq!(key(options), expected);
+
+        // The attempt budget and the agreement timeout do not change the aggregated profile, so they do not change the
+        // key either.
+        assert_eq!(key(ProfileGuidedOptimizationOptions::new(2, 5).unwrap()), expected);
+        assert_eq!(key(options.with_agreement_timeout(Duration::from_secs(1))), expected);
+        assert_ne!(key(ProfileGuidedOptimizationOptions::new(3, 5).unwrap()), expected);
+        assert_ne!(key(options.with_aggregation_percentile(50).unwrap()), expected);
+        assert_ne!(key(options.with_profile_version(1)), expected);
     }
 
     #[test]
@@ -2397,10 +2470,10 @@ mod tests {
         );
 
         // A program that restored a persisted profile executes the executable that was compiled with it.
-        let key = persistent_profile_key(&session, &lowered_program, options, false).unwrap().unwrap();
+        let key = failing.state.profile_key.as_deref().unwrap();
         let disk_cache = session.compilation_cache().disk_cache().unwrap();
         disk_cache
-            .put_auxiliary(PROFILE_CACHE_NAMESPACE, &key, &instruction_costs(&[("sine.1", 4.0)]))
+            .put_auxiliary(PROFILE_CACHE_NAMESPACE, key, &instruction_costs(&[("sine.1", 4.0)]))
             .unwrap();
         let restored = program();
         execute(&restored);
@@ -3202,16 +3275,30 @@ mod tests {
         // Without an artifact exchange in the compilation cache, the agreement of a program that spans processes uses
         // an exchange of the distributed runtime of the session. An exchange in the cache takes precedence, even when
         // its policy shares nothing.
-        let session = Session::builder().platform(Platform::Cpu).distributed_runtime(runtime.clone()).build().unwrap();
-        let runtime_exchange = runtime_agreement_exchange(&session, true).unwrap();
+        let session = Session::builder()
+            .platform(Platform::Cpu)
+            .client_options(ClientOptions::CPU(CpuClientOptions { device_count: Some(2), ..Default::default() }))
+            .distributed_runtime(runtime.clone())
+            .build()
+            .unwrap();
+        let (baseline, lowered) = profile_agreement_programs(&session, 1 - process_index);
+        let program = |session: Session| {
+            ProfileGuidedProgram::new(session, Arc::clone(&baseline), lowered.clone(), Default::default()).unwrap()
+        };
+        let fallback = program(session.clone());
+        let runtime_exchange = fallback.state.runtime_exchange.as_ref().unwrap();
         assert_eq!((runtime_exchange.process_index(), runtime_exchange.process_count()), (process_index, 2));
-        assert!(runtime_agreement_exchange(&session, false).is_none());
         let cache = CompilationCache::new()
             .with_artifact_exchange(Arc::clone(&exchange), CompilationArtifactExchangePolicy::Disabled);
-        let cached_session = Session::builder().client(session.client()).compilation_cache(cache).build().unwrap();
-        assert!(runtime_agreement_exchange(&cached_session, true).is_none());
-        let unconnected_session = Session::builder().client(session.client()).build().unwrap();
-        assert!(runtime_agreement_exchange(&unconnected_session, true).is_none());
+        let cached_session = Session::builder()
+            .client(session.client())
+            .distributed_runtime(runtime.clone())
+            .compilation_cache(cache)
+            .build()
+            .unwrap();
+        let cached = program(cached_session);
+        assert!(cached.state.runtime_exchange.is_none());
+        assert!(std::ptr::eq(cached.agreement().unwrap().exchange, exchange.as_ref()));
         let agreement = ProfileGuidedOptimizationAgreement::new(exchange.as_ref(), timeout, b"profile", 0, &[0, 1]);
         let candidate = ProfileGuidedOptimizationRecord::Candidate { profile: vec![1, 2, 3] };
 
@@ -3252,85 +3339,5 @@ mod tests {
             Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
                 if reason == "profile-guided optimization requires a CUDA or ROCm PJRT platform, but found `cpu`",
         ));
-    }
-
-    #[test]
-    fn test_validate_profile_guided_platform() {
-        assert!(matches!(validate_profile_guided_platform("cuda"), Ok(())));
-        assert!(matches!(validate_profile_guided_platform("ROCm"), Ok(())));
-        assert!(matches!(
-            validate_profile_guided_platform("cpu"),
-            Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
-                if reason == "profile-guided optimization requires a CUDA or ROCm PJRT platform, but found `cpu`",
-        ));
-    }
-
-    #[test]
-    fn test_validate_profile_guided_exchange() {
-        let records = Arc::default();
-        let exchange = TestExchange::new(0, 2, Arc::clone(&records));
-        let single = TestExchange::new(0, 1, records);
-
-        // A program of one process needs no exchange, and a program that spans processes needs one of several
-        // processes, whatever the sharing policy of the compilation cache.
-        assert_eq!(validate_profile_guided_exchange(None, 1), Ok(()));
-        assert_eq!(validate_profile_guided_exchange(Some(&exchange), 2), Ok(()));
-        let missing = Err(Error::Compilation(CompilationError::InvalidOptions {
-            reason: "profile-guided optimization of a program that spans processes requires an artifact exchange of \
-                     those processes, either in the compilation cache of the session or through its distributed runtime"
-                .to_string(),
-        }));
-        assert_eq!(validate_profile_guided_exchange(None, 2), missing);
-        assert_eq!(validate_profile_guided_exchange(Some(&single), 2), missing);
-    }
-
-    #[test]
-    fn test_persistent_profile_key() {
-        let client = cpu_client(1);
-        let mesh = domain_mesh(client, "x", 1);
-        let directory = tempfile::tempdir().unwrap();
-        let session = Session::builder().client(client).build().unwrap();
-        let cached_session = Session::builder()
-            .client(client)
-            .disk_cache(DiskCache::open(directory.path()).unwrap())
-            .build()
-            .unwrap();
-        let lowered_program = stage::<ArrayType, ArrayType, _>(
-            |input| input.sin().unwrap(),
-            replicated_vector_type(&mesh, 4),
-            CompilationOptions::new(mesh.clone()),
-        )
-        .unwrap()
-        .into_inner()
-        .lower(&session)
-        .unwrap()
-        .lowered_program()
-        .clone();
-        let options = ProfileGuidedOptimizationOptions::new(2, 3).unwrap();
-        let key = |options| persistent_profile_key(&cached_session, &lowered_program, options, false).unwrap().unwrap();
-
-        // Profiles are neither persisted nor agreed on without a disk cache or a program that spans processes.
-        assert_eq!(persistent_profile_key(&session, &lowered_program, options, false).unwrap(), None);
-
-        // The key follows the persistent key of the baseline program with the options that determine the profile.
-        let baseline_key = lowered_program.persistent_compilation_key().unwrap();
-        let mut expected = b"RYFT-AGGREGATED-PROFILE\0".to_vec();
-        expected.extend_from_slice(&(baseline_key.len() as u64).to_le_bytes());
-        expected.extend_from_slice(baseline_key.as_slice());
-        expected.extend_from_slice(&2u64.to_le_bytes());
-        expected.push(90);
-        expected.extend_from_slice(&0i64.to_le_bytes());
-        assert_eq!(key(options), expected);
-
-        // The processes of a program that spans processes need the key for their agreement, whatever the cache.
-        assert_eq!(persistent_profile_key(&session, &lowered_program, options, true).unwrap(), Some(expected.clone()));
-
-        // The attempt budget and the agreement timeout do not change the aggregated profile, so they do not change the
-        // key either.
-        assert_eq!(key(ProfileGuidedOptimizationOptions::new(2, 5).unwrap()), expected);
-        assert_eq!(key(options.with_agreement_timeout(Duration::from_secs(1))), expected);
-        assert_ne!(key(ProfileGuidedOptimizationOptions::new(3, 5).unwrap()), expected);
-        assert_ne!(key(options.with_aggregation_percentile(50).unwrap()), expected);
-        assert_ne!(key(options.with_profile_version(1)), expected);
     }
 }
