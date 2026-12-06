@@ -576,19 +576,6 @@ where
         }
 
         let statistics = &self.state.statistics;
-        let abort = |reason: String| {
-            if self.lifecycle().aborted(reason) {
-                statistics.recompilation_failures.fetch_add(1, Ordering::Relaxed);
-            }
-        };
-        let stop = |mut reason: String| {
-            let decision = ProfileGuidedOptimizationRecord::Abort { reason: reason.clone() };
-            if let Err(error) = agreement.publish("/decision", &decision) {
-                reason.push_str(&format!("; notifying the other processes also failed: {error}"));
-            }
-            abort(reason);
-        };
-
         let decision = if undecided {
             None
         } else {
@@ -620,7 +607,6 @@ where
                     .publish(&suffix, &proposal)
                     .map_err(|error| format!("publishing the proposal for call {call} failed: {error}"))
             } else {
-                let stopped = failure.is_some();
                 let contribution = match (failure, contribution) {
                     (Some(reason), _) => ProfileGuidedOptimizationRecord::Abort { reason },
                     (None, Some(profile)) => ProfileGuidedOptimizationRecord::Candidate { profile },
@@ -630,44 +616,54 @@ where
                 let contributed = agreement
                     .publish(&format!("/profile/{call}/{}", agreement.exchange.process_index()), &contribution);
                 match contributed {
-                    // A process that failed never votes, so the leader cannot commit, and it can stop right away.
-                    Ok(_) if stopped => {
+                    Ok(_) => {
+                        // A process that failed never votes, so the leader cannot commit, and it can stop right away.
                         if let ProfileGuidedOptimizationRecord::Abort { reason } = contribution {
-                            abort(reason);
+                            if self.lifecycle().aborted(reason) {
+                                statistics.recompilation_failures.fetch_add(1, Ordering::Relaxed);
+                            }
+                            return Ok(());
                         }
-                        return Ok(());
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        stop(format!("publishing the profile for call {call} failed: {error}"));
-                        return Ok(());
-                    }
-                }
 
-                let timeout = 2 * agreement.timeout;
-                match agreement.receive(&suffix, timeout) {
-                    Ok(Some(proposal)) => Ok(proposal),
-                    Ok(None) => Err(format!(
-                        "process {} published no proposal for call {} within {:?}",
-                        agreement.leader, call, timeout,
-                    )),
-                    Err(error) => Err(format!("receiving the proposal for call {call} failed: {error}")),
+                        let timeout = 2 * agreement.timeout;
+                        match agreement.receive(&suffix, timeout) {
+                            Ok(Some(proposal)) => Ok(proposal),
+                            Ok(None) => Err(format!(
+                                "process {} published no proposal for call {} within {:?}",
+                                agreement.leader, call, timeout,
+                            )),
+                            Err(error) => Err(format!("receiving the proposal for call {call} failed: {error}")),
+                        }
+                    }
+                    Err(error) => Err(format!("publishing the profile for call {call} failed: {error}")),
                 }
             };
 
-            let profile = match proposal {
+            let candidate = match proposal {
                 Ok(ProfileGuidedOptimizationRecord::Continue) => return Ok(()),
-                Ok(ProfileGuidedOptimizationRecord::Candidate { profile }) => profile,
+                Ok(ProfileGuidedOptimizationRecord::Candidate { profile }) => Ok(profile),
                 Ok(ProfileGuidedOptimizationRecord::Commit) => {
-                    stop(format!("the proposal for call {call} is a commit, which only votes and decisions can be"));
-                    return Ok(());
+                    Err(format!("the proposal for call {call} is a commit, which only votes and decisions can be"))
                 }
                 Ok(ProfileGuidedOptimizationRecord::Abort { reason }) => {
-                    abort(reason);
+                    if self.lifecycle().aborted(reason) {
+                        statistics.recompilation_failures.fetch_add(1, Ordering::Relaxed);
+                    }
                     return Ok(());
                 }
-                Err(reason) => {
-                    stop(reason);
+                Err(reason) => Err(reason),
+            };
+
+            let profile = match candidate {
+                Ok(profile) => profile,
+                Err(mut reason) => {
+                    let decision = ProfileGuidedOptimizationRecord::Abort { reason: reason.clone() };
+                    if let Err(error) = agreement.publish("/decision", &decision) {
+                        reason.push_str(&format!("; notifying the other processes also failed: {error}"));
+                    }
+                    if self.lifecycle().aborted(reason) {
+                        statistics.recompilation_failures.fetch_add(1, Ordering::Relaxed);
+                    }
                     return Ok(());
                 }
             };
@@ -690,20 +686,26 @@ where
                     Ok(_) => ProfileGuidedOptimizationRecord::Commit,
                     Err(reason) => ProfileGuidedOptimizationRecord::Abort { reason: reason.clone() },
                 };
-                let suffix = format!("/vote/{}", agreement.exchange.process_index());
-                match (agreement.publish(&suffix, &vote), &compiled) {
-                    (Ok(ProfileGuidedOptimizationRecord::Abort { reason }), _) => {
-                        abort(reason);
-                        return Ok(());
-                    }
-                    (_, Err(reason)) => {
-                        abort(reason.clone());
-                        return Ok(());
-                    }
 
-                    // A vote that was published but not read back may have been a commit vote.
-                    (_, Ok(_)) => None,
+                let suffix = format!("/vote/{}", agreement.exchange.process_index());
+
+                let failure = match (agreement.publish(&suffix, &vote), &compiled) {
+                    (Ok(ProfileGuidedOptimizationRecord::Abort { reason }), _) => Some(reason),
+                    (_, Err(reason)) => Some(reason.clone()),
+                    (_, Ok(_)) => {
+                        // A vote that was published but not read back may have been a commit vote.
+                        None
+                    }
+                };
+
+                if let Some(reason) = failure {
+                    if self.lifecycle().aborted(reason) {
+                        statistics.recompilation_failures.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return Ok(());
                 }
+
+                None
             };
 
             self.lifecycle().decision_pending(compiled.ok().map(|optimized| (profile, optimized)));
@@ -726,7 +728,11 @@ where
                     }
                 }
             }
-            Err(reason) => abort(reason),
+            Err(reason) => {
+                if self.lifecycle().aborted(reason) {
+                    statistics.recompilation_failures.fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
 
         Ok(())
@@ -1480,7 +1486,6 @@ impl<'o> ProfileGuidedOptimizationAgreement<'o> {
         own: Option<&[u8]>,
         percentile: u8,
     ) -> ProfileGuidedOptimizationRecord {
-        let abort = |reason: String| ProfileGuidedOptimizationRecord::Abort { reason };
         let deadline = Instant::now() + self.timeout;
         let mut profiles = own.map(|profile| vec![PjrtFeedbackDirectedProfile::from_bytes(profile.to_vec())]);
         for follower in &self.followers {
@@ -1493,21 +1498,27 @@ impl<'o> ProfileGuidedOptimizationAgreement<'o> {
                 }
                 Ok(Some(ProfileGuidedOptimizationRecord::Continue)) => profiles = None,
                 Ok(Some(ProfileGuidedOptimizationRecord::Abort { reason })) => {
-                    return abort(format!("process {follower} stopped: {reason}"));
+                    return ProfileGuidedOptimizationRecord::Abort {
+                        reason: format!("process {follower} stopped: {reason}"),
+                    };
                 }
                 Ok(Some(ProfileGuidedOptimizationRecord::Commit)) => {
-                    return abort(format!("the profile of process {follower} for call {call} is a commit"));
+                    return ProfileGuidedOptimizationRecord::Abort {
+                        reason: format!("the profile of process {follower} for call {call} is a commit"),
+                    };
                 }
                 Ok(None) => {
-                    return abort(format!(
-                        "process {} published no profile for call {} within {:?}",
-                        follower, call, self.timeout,
-                    ));
+                    return ProfileGuidedOptimizationRecord::Abort {
+                        reason: format!(
+                            "process {follower} published no profile for call {call} within {:?}",
+                            self.timeout,
+                        ),
+                    };
                 }
                 Err(error) => {
-                    return abort(format!(
-                        "receiving the profile of process {follower} for call {call} failed: {error}",
-                    ));
+                    return ProfileGuidedOptimizationRecord::Abort {
+                        reason: format!("receiving the profile of process {follower} for call {call} failed: {error}"),
+                    };
                 }
             }
         }
@@ -1515,7 +1526,9 @@ impl<'o> ProfileGuidedOptimizationAgreement<'o> {
             None => ProfileGuidedOptimizationRecord::Continue,
             Some(profiles) => match PjrtFeedbackDirectedProfile::aggregated(profiles.as_slice(), percentile) {
                 Ok(profile) => ProfileGuidedOptimizationRecord::Candidate { profile: profile.bytes().to_vec() },
-                Err(error) => abort(format!("merging the profiles of the processes failed: {error}")),
+                Err(error) => ProfileGuidedOptimizationRecord::Abort {
+                    reason: format!("merging the profiles of the processes failed: {error}"),
+                },
             },
         }
     }
