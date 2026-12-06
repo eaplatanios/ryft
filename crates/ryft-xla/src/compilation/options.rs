@@ -636,21 +636,25 @@ impl CompilationOptions {
         self
     }
 
-    /// Sets the policy with which every executable specialization of a function that [`jit`](crate::jit) creates with
-    /// these options profiles its own executions, recompiles itself with the aggregated profile, and then executes the
-    /// optimized executable. The policy replaces that of the session, which such a function follows when its options
-    /// have none. Refer to
+    /// Sets the policy with which a function that is compiled with these options profiles its own executions,
+    /// recompiles itself with the aggregated profile, and then executes the optimized executable. A function of
+    /// [`compile`](crate::compile) follows it, and so does every executable specialization of a function of
+    /// [`jit`](crate::jit), for which the policy replaces that of the session. Only a function of [`jit`](crate::jit)
+    /// follows the policy of its session when its options have none. Refer to
     /// [`SessionBuilder::profile_guided_optimization`](crate::SessionBuilder::profile_guided_optimization) for the
     /// lifecycle and for the executions that follow it. The policy is not part of the cache key of a compilation,
     /// so functions with and without one share their baseline executables.
     ///
-    /// Only the functions of [`jit`](crate::jit) follow a policy. [`compile`](crate::compile),
-    /// [`compile_statefully`](crate::compile_statefully), and [`jit_statefully`](crate::jit_statefully) reject
-    /// options that have one with [`CompilationError::InvalidOptions`](crate::CompilationError::InvalidOptions),
-    /// and [`CompiledFunction::profile_guided`](crate::CompiledFunction::profile_guided) gives a function of
-    /// [`compile`](crate::compile) the same lifecycle. In a session without a policy, compiling a specialization
-    /// fails when the client of the session cannot profile, which requires a CUDA or ROCm platform and the PJRT
-    /// profiler extension.
+    /// A function of [`compile`](crate::compile) reports its lifecycle through
+    /// [`CompiledFunction::profile_guided_optimization`](crate::CompiledFunction::profile_guided_optimization) and
+    /// rejects [`ExecutableFunction::execute_async`](crate::ExecutableFunction::execute_async). The functions that it
+    /// derives (e.g., [`CompiledFunction::gradient`](crate::CompiledFunction::gradient)) do not keep the policy.
+    /// [`CompiledFunction::profile_guided`](crate::CompiledFunction::profile_guided) gives the same lifecycle to a
+    /// function that was compiled without a policy. [`compile_statefully`](crate::compile_statefully) and
+    /// [`jit_statefully`](crate::jit_statefully) reject options that have a policy with
+    /// [`CompilationError::InvalidOptions`](crate::CompilationError::InvalidOptions), because stateful executions
+    /// follow no lifecycle. In a session without a policy, compiling fails when the client of the session cannot
+    /// profile, which requires a CUDA or ROCm platform and the PJRT profiler extension.
     #[inline]
     pub fn with_profile_guided_optimization(mut self, options: ProfileGuidedOptimizationOptions) -> Self {
         self.profile_guided_optimization = Some(options);

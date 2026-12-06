@@ -108,6 +108,9 @@ pub enum ExecutionError {
     #[error("external reference state requires the stateful invocation API")]
     StatefulInvocationRequired,
 
+    #[error("a profile-guided optimization lifecycle requires the synchronous invocation API")]
+    SynchronousInvocationRequired,
+
     #[error("native ordered I/O transport is not yet verified on platform `{platform}`")]
     UnsupportedEffectPlatform { platform: String },
 

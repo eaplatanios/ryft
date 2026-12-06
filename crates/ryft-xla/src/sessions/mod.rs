@@ -3156,10 +3156,10 @@ impl SessionBuilder {
     /// [`jit`](crate::jit) gives the policy to the options of its function when they have none, so a function with
     /// a policy of its own (i.e., through [`CompilationOptions::with_profile_guided_optimization`]) follows that one
     /// in every session. Only [`CompiledFunctionDispatcher::execute`](crate::CompiledFunctionDispatcher::execute)
-    /// follows a policy. The following keep their behavior:
+    /// follows the policy of the session. The following keep their behavior:
     ///
-    ///   - Functions that [`compile`](crate::compile) creates, which optimize themselves only through
-    ///     [`CompiledFunction::profile_guided`](crate::CompiledFunction::profile_guided).
+    ///   - Functions that [`compile`](crate::compile) creates, which optimize themselves only with a policy of their
+    ///     own options or through [`CompiledFunction::profile_guided`](crate::CompiledFunction::profile_guided).
     ///   - Functions that bind external references (e.g., the ones that [`jit_statefully`](crate::jit_statefully)
     ///     creates).
     ///   - Calls of a function inside a trace or a transform (e.g.,

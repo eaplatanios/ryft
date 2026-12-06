@@ -83,6 +83,7 @@
 //!     through [`CompilationOptions::with_profile_guided_optimization`]), which [`jit`] takes from the session when
 //!     they have none (i.e., one set using
 //!     [`SessionBuilder::profile_guided_optimization`](crate::SessionBuilder::profile_guided_optimization)).
+//!     A function that [`compile`] creates follows the lifecycle when its own options have a policy.
 //!
 //! # Where Compiled Functions Run
 //!

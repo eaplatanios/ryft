@@ -19,16 +19,20 @@ use crate::{Array, Constant, Error, Session, Type, Value};
 /// Namespace of the auxiliary disk cache entries that persist aggregated profiles.
 const PROFILE_CACHE_NAMESPACE: &str = "xla-aggregated-profile-v1";
 
+/// Prefix of the persistent keys under which aggregated profiles are stored in the disk cache and addressed in the
+/// agreement among the processes of a program.
+const PROFILE_KEY_PREFIX: &[u8] = b"RYFT-AGGREGATED-PROFILE\0";
+
 /// Prefix of the artifact exchange keys of the records of the agreement among the processes of a program, which the
 /// persistent keys of the profiles and the suffixes of the records follow.
 const PROFILE_EXCHANGE_KEY_PREFIX: &[u8] = b"RYFT-AGGREGATED-PROFILE-EXCHANGE\0";
 
-/// Default value for  [`ProfileGuidedOptimizationOptions::agreement_timeout`].
+/// Default value for [`ProfileGuidedOptimizationOptions::agreement_timeout`].
 const DEFAULT_AGREEMENT_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 
-/// Policy of the profiling and recompilation lifecycle of one [`ProfileGuidedFunction`], or of
-/// every executable specialization of the functions that [`jit`](crate::jit) creates in a session with
-/// [`SessionBuilder::profile_guided_optimization`](crate::SessionBuilder::profile_guided_optimization).
+/// Policy of the profiling and recompilation lifecycle of a [`ProfileGuidedFunction`],
+/// of a [`CompiledFunction`](crate::CompiledFunction) whose options have a policy, or of every executable
+/// specialization of a [`jit`](crate::jit) dispatcher whose options or session have a policy.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ProfileGuidedOptimizationOptions {
     /// Number of successful profiles to collect before recompiling.
@@ -149,9 +153,9 @@ impl Default for ProfileGuidedOptimizationOptions {
     }
 }
 
-/// Observable phase of a [`ProfileGuidedFunction`], or of an executable specialization of a dispatcher that follows
-/// the policy of its session. For a program whose mesh spans several processes, every process collects its own
-/// profiles and reports its own counts.
+/// Observable phase of a [`ProfileGuidedFunction`], of a [`CompiledFunction`](crate::CompiledFunction) whose options
+/// have a policy, or of an executable specialization of a dispatcher that follows a policy. For a program whose mesh
+/// spans several processes, every process collects its own profiles and reports its own counts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProfileGuidedOptimizationPhase {
     /// The baseline remains active while successful profiles are collected.
@@ -216,14 +220,15 @@ impl ProfileGuidedOptimizationPhase {
     }
 }
 
-/// Snapshot of the activity counters of a [`ProfileGuidedFunction`], or of an executable specialization of a
-/// dispatcher that follows the policy of its session, which are read without taking a lock. For a program whose mesh
-/// spans several processes, each process profiles and counts its own activity, and only the leader of the agreement
-/// among them persists the merged profile.
+/// Snapshot of the activity counters of a [`ProfileGuidedFunction`], of a
+/// [`CompiledFunction`](crate::CompiledFunction) whose options have a policy, or of an executable specialization of a
+/// dispatcher that follows a policy, which are read without taking a lock. For a program whose mesh spans several
+/// processes, each process profiles and counts its own activity, and only the leader of the agreement among them
+/// persists the merged profile.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProfileGuidedOptimizationStatistics {
-    /// Total calls of [`ProfileGuidedFunction::execute`], or executions of the specialization by its dispatcher,
-    /// including calls that executed nothing because the decision of the processes could not be read.
+    /// Total executions of the function or specialization through its lifecycle, including calls that executed nothing
+    /// because the decision of the processes could not be read.
     executions: u64,
 
     /// Calls dispatched to the baseline, including calls that owned a profiling attempt.
@@ -268,8 +273,8 @@ pub struct ProfileGuidedOptimizationStatistics {
 }
 
 impl ProfileGuidedOptimizationStatistics {
-    /// Returns the total calls of [`ProfileGuidedFunction::execute`], or executions of the specialization by its
-    /// dispatcher, including calls that executed nothing because the decision of the processes could not be read.
+    /// Returns the total executions of the function or specialization through its lifecycle, including calls that
+    /// executed nothing because the decision of the processes could not be read.
     #[inline]
     pub fn executions(&self) -> u64 {
         self.executions
@@ -355,10 +360,10 @@ impl ProfileGuidedOptimizationStatistics {
 
 /// Executable that profiles a bounded number of executions of its baseline at runtime and then recompiles once with
 /// the aggregated profile, which mirrors JAX's automatic Profile-Guided Latency Estimator flow. This is created by
-/// [`CompiledFunction::profile_guided`](crate::CompiledFunction::profile_guided). Clones share their state.
-/// Every executable specialization of the functions that [`jit`](crate::jit) creates in a session with
-/// [`SessionBuilder::profile_guided_optimization`](crate::SessionBuilder::profile_guided_optimization)
-/// follows the same lifecycle without such a handle.
+/// [`CompiledFunction::profile_guided`](crate::CompiledFunction::profile_guided). Clones share their state. A
+/// [`CompiledFunction`](crate::CompiledFunction) whose options have a policy and every executable specialization of
+/// a [`jit`](crate::jit) dispatcher whose options or session have a policy follow the same lifecycle without such a
+/// handle.
 ///
 /// At most one call at a time owns a profiling attempt, and only that call synchronizes its own baseline execution so
 /// that the XProf trace is complete. Concurrent calls clone the currently active executable handle and execute without
@@ -410,9 +415,9 @@ where
     ///
     /// # Errors
     ///
-    /// Returns an error when `lowered_program` already carries a feedback-directed profile, when the platform of
-    /// `session` is neither CUDA nor ROCm, when the client has no profiler extension, and the errors of
-    /// [`ProfileGuidedProgram::new`].
+    /// Returns an error when `lowered_program` already carries a feedback-directed profile, when `baseline` already
+    /// follows a lifecycle, when the platform of `session` is neither CUDA nor ROCm, when the client has no profiler
+    /// extension, and the errors of [`ProfileGuidedProgram::new`].
     pub(crate) fn new(
         session: Session,
         baseline: ExecutableFunction<Input, Output>,
@@ -422,6 +427,12 @@ where
         if lowered_program.has_feedback_directed_profile() {
             return Err(Error::Compilation(CompilationError::InvalidOptions {
                 reason: "profile-guided optimization requires an unprofiled baseline".to_string(),
+            }));
+        }
+
+        if baseline.compiled_program().profile_guidance().is_some() {
+            return Err(Error::Compilation(CompilationError::InvalidOptions {
+                reason: "the function already follows a profile-guided optimization lifecycle".to_string(),
             }));
         }
 
@@ -460,12 +471,13 @@ where
         self.function.input_types()
     }
 
-    /// Returns the effective types of the flat public outputs of the currently active executable, in result order.
-    /// A replacement may place an output that the lowering left open differently from the baseline, so these types can
-    /// change when the optimized executable is installed.
+    /// Returns the effective types of the flat public outputs, in result order. They are those of the baseline
+    /// executable, because every replacement preserves its output types and layouts. The optimized executable can
+    /// place an output that lowering left open over auto mesh axes differently, which the output arrays of an
+    /// execution report.
     #[inline]
-    pub fn output_types(&self) -> Vec<ArrayType> {
-        self.program.output_types()
+    pub fn output_types(&self) -> &[ArrayType] {
+        self.function.output_types()
     }
 
     /// Executes the active executable on `inputs`. When this call claims a profiling attempt, it executes the baseline
@@ -503,9 +515,10 @@ where
 }
 
 /// Profiling and recompilation lifecycle of one compiled program over flat values, which does not depend on the
-/// structures of the inputs and outputs of a function. It is the state behind a [`ProfileGuidedFunction`] and
-/// behind every executable specialization that a [`jit`](crate::jit) dispatcher compiles in a session with
-/// [`SessionBuilder::profile_guided_optimization`](crate::SessionBuilder::profile_guided_optimization).
+/// structures of the inputs and outputs of a function. It is the state behind a [`ProfileGuidedFunction`], behind
+/// a [`CompiledFunction`](crate::CompiledFunction) whose options have a policy, and behind every executable
+/// specialization that a [`jit`](crate::jit) dispatcher compiles with a policy (including one from
+/// [`SessionBuilder::profile_guided_optimization`](crate::SessionBuilder::profile_guided_optimization)).
 /// A [`CompiledProgram`] handle carries it, and executing that handle through the
 /// [`CompilationDomain::execute`](ryft_core::CompilationDomain::execute) of its session calls [`Self::execute`].
 /// The baseline and optimized programs that it executes carry no lifecycle themselves. Clones share their state.
@@ -525,8 +538,8 @@ impl ProfileGuidedProgram {
     /// # Errors
     ///
     /// Returns an error when the mesh of `lowered_program` includes devices of several processes but neither the
-    /// compilation cache of `session` has an artifact exchange of several processes nor `session` has a distributed
-    /// runtime, or when the persistent key of the profile cannot be computed.
+    /// compilation cache of `session` has an artifact exchange covering those processes nor `session` has a
+    /// distributed runtime, or when the persistent key of the profile cannot be computed.
     pub(crate) fn new(
         session: Session,
         baseline: Arc<CompiledProgram>,
@@ -548,7 +561,9 @@ impl ProfileGuidedProgram {
             None
         };
         if spans_processes
-            && !cache_exchange.or(runtime_exchange.as_deref()).is_some_and(|exchange| exchange.process_count() != 1)
+            && !cache_exchange
+                .or(runtime_exchange.as_deref())
+                .is_some_and(|exchange| is_valid_profile_guided_exchange(exchange, &processes))
         {
             return Err(Error::Compilation(CompilationError::InvalidOptions {
                 reason: "profile-guided optimization of a program that spans processes requires an artifact exchange \
@@ -561,11 +576,11 @@ impl ProfileGuidedProgram {
         // The disk cache and cross-process agreement use the same key. Only options that determine the aggregated
         // profile are part of the key.
         let profile_key = if spans_processes || cache.disk_cache().is_some() {
-            let prefix = b"RYFT-AGGREGATED-PROFILE\0";
             let baseline_key = lowered_program.persistent_compilation_key()?;
-            let mut key =
-                Vec::with_capacity(prefix.len() + 2 * size_of::<u64>() + baseline_key.len() + 1 + size_of::<i64>());
-            key.extend_from_slice(prefix);
+            let mut key = Vec::with_capacity(
+                PROFILE_KEY_PREFIX.len() + 2 * size_of::<u64>() + baseline_key.len() + 1 + size_of::<i64>(),
+            );
+            key.extend_from_slice(PROFILE_KEY_PREFIX);
             key.extend_from_slice(&(baseline_key.len() as u64).to_le_bytes());
             key.extend_from_slice(baseline_key.as_slice());
             key.extend_from_slice(&(options.profile_count as u64).to_le_bytes());
@@ -658,12 +673,6 @@ impl ProfileGuidedProgram {
         self.state.statistics.snapshot()
     }
 
-    /// Returns the effective types of the flat public outputs of the currently active executable, in result order.
-    #[inline]
-    pub(crate) fn output_types(&self) -> Vec<ArrayType> {
-        self.lifecycle().active.output_types().to_vec()
-    }
-
     /// Executes the active executable on the flat `inputs`, which start with the captures of the program as
     /// [`CompilationDomain::execute`](ryft_core::CompilationDomain::execute) specifies, and returns its public
     /// outputs. When this call claims a profiling attempt, it executes the baseline under the profiler and, if it
@@ -685,15 +694,15 @@ impl ProfileGuidedProgram {
 
         let (dispatch, executable) = self.lifecycle().claim_dispatch(self.state.options);
         match dispatch {
-            ProfileGuidedFunctionDispatch::ProfiledBaseline => {
+            ProfileGuidedProgramDispatch::ProfiledBaseline => {
                 self.state.statistics.baseline_executions.fetch_add(1, Ordering::Relaxed);
                 self.execute_with_profiling(&executable, inputs)
             }
-            ProfileGuidedFunctionDispatch::Baseline => {
+            ProfileGuidedProgramDispatch::Baseline => {
                 self.state.statistics.baseline_executions.fetch_add(1, Ordering::Relaxed);
                 Ok(self.state.session.execute_stateless(&executable, inputs)?.0)
             }
-            ProfileGuidedFunctionDispatch::Optimized => {
+            ProfileGuidedProgramDispatch::Optimized => {
                 self.state.statistics.optimized_executions.fetch_add(1, Ordering::Relaxed);
                 Ok(self.state.session.execute_stateless(&executable, inputs)?.0)
             }
@@ -794,7 +803,7 @@ impl ProfileGuidedProgram {
                             return Ok(());
                         }
 
-                        let timeout = 2 * agreement.timeout;
+                        let timeout = agreement.timeout.saturating_mul(2);
                         match agreement.receive(&suffix, timeout) {
                             Ok(Some(proposal)) => Ok(proposal),
                             Ok(None) => Err(format!(
@@ -860,8 +869,13 @@ impl ProfileGuidedProgram {
 
                 let failure = match (agreement.publish(&suffix, &vote), &compiled) {
                     (Ok(ProfileGuidedOptimizationRecord::Abort { reason }), _) => Some(reason),
-                    (_, Err(reason)) => Some(reason.clone()),
-                    (_, Ok(_)) => {
+                    (Ok(ProfileGuidedOptimizationRecord::Commit), _) => None,
+                    (Ok(_), _) => Some(format!(
+                        "the vote of process {} is neither a commit nor an abort",
+                        agreement.exchange.process_index(),
+                    )),
+                    (Err(_), Err(reason)) => Some(reason.clone()),
+                    (Err(_), Ok(_)) => {
                         // A vote that was published but not read back may have been a commit vote.
                         None
                     }
@@ -991,7 +1005,7 @@ impl ProfileGuidedProgram {
         let aggregated =
             PjrtFeedbackDirectedProfile::aggregated(profiles.as_slice(), self.state.options.aggregation_percentile)
                 .map(|profile| profile.bytes().to_vec())
-                .map_err(|error| Error::from(error).to_string());
+                .map_err(|error| error.to_string());
 
         if self.state.processes.len() > 1 {
             // A process of an agreement among processes holds the aggregated profile as its contribution, and compiles
@@ -1006,11 +1020,12 @@ impl ProfileGuidedProgram {
         } else {
             // A process that profiles on its own compiles with the aggregated profile, installs the optimized
             // executable, and persists the profile.
-            statistics.recompilations.fetch_add(1, Ordering::Relaxed);
-
-            let compiled = aggregated.and_then(|profile| match self.compile_with_profile(&profile) {
-                Ok(optimized) => Ok((optimized, profile)),
-                Err(error) => Err(error.to_string()),
+            let compiled = aggregated.and_then(|profile| {
+                statistics.recompilations.fetch_add(1, Ordering::Relaxed);
+                match self.compile_with_profile(&profile) {
+                    Ok(optimized) => Ok((optimized, profile)),
+                    Err(error) => Err(error.to_string()),
+                }
             });
 
             match compiled {
@@ -1039,6 +1054,12 @@ impl ProfileGuidedProgram {
     /// Compiles the baseline lowering with the aggregated `profile` attached and validates the result as a replacement
     /// of the baseline executable.
     fn compile_with_profile(&self, profile: &[u8]) -> Result<Arc<CompiledProgram>, Error> {
+        if profile.is_empty() {
+            return Err(Error::Compilation(CompilationError::InvalidOptions {
+                reason: "feedback-directed optimization profile cannot be empty".to_string(),
+            }));
+        }
+
         let profile = FeedbackDirectedProfile::new(profile).with_version(self.state.options.profile_version);
         let lowered_program = self.state.lowered_program.clone().with_feedback_directed_profile(profile);
         let session = &self.state.session;
@@ -1078,7 +1099,7 @@ impl ProfileGuidedProgram {
     /// Returns the agreement among the processes of the program through the artifact exchange of the compilation cache
     /// of the session or, when the cache has none, through that of the distributed runtime of the session. Returns
     /// [`None`] when the program has devices of a single process, which [`Self::new`] ensures for every program
-    /// without an exchange of several processes.
+    /// without an exchange covering its processes.
     fn agreement(&self) -> Option<ProfileGuidedOptimizationAgreement<'_>> {
         if self.state.processes.len() < 2 {
             return None;
@@ -1088,7 +1109,7 @@ impl ProfileGuidedProgram {
             .compilation_cache()
             .artifact_exchange()
             .or(self.state.runtime_exchange.as_deref())
-            .filter(|exchange| exchange.process_count() != 1)?;
+            .filter(|exchange| is_valid_profile_guided_exchange(*exchange, &self.state.processes))?;
         Some(ProfileGuidedOptimizationAgreement::new(
             exchange,
             self.state.options.agreement_timeout,
@@ -1138,7 +1159,7 @@ struct ProfileGuidedProgramState {
     /// Phase, collected profiles, candidate, and active executable.
     lifecycle: Mutex<ProfileGuidedOptimizationLifecycle<Arc<CompiledProgram>>>,
 
-    /// Activity counters behind [`ProfileGuidedFunction::statistics`].
+    /// Activity counters behind [`ProfileGuidedOptimizationStatistics`].
     statistics: ProfileGuidedOptimizationStatisticsAccumulator,
 }
 
@@ -1208,9 +1229,9 @@ impl ProfileGuidedOptimizationStatisticsAccumulator {
     }
 }
 
-/// Executable that one call of a [`ProfileGuidedFunction`] is dispatched to.
+/// Executable that one call of a [`ProfileGuidedProgram`] is dispatched to.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum ProfileGuidedFunctionDispatch {
+enum ProfileGuidedProgramDispatch {
     /// The baseline executable, executed under the profiler because this call owns a profiling attempt.
     ProfiledBaseline,
 
@@ -1221,10 +1242,10 @@ enum ProfileGuidedFunctionDispatch {
     Optimized,
 }
 
-/// Lifecycle of a [`ProfileGuidedFunction`], which is its phase together with the profiles collected so far, the
+/// Lifecycle of a [`ProfileGuidedProgram`], which is its phase together with the profiles collected so far, the
 /// executable that calls are dispatched to, and the contribution, candidate, and progress of the agreement among
-/// processes. `Executable` is an [`ExecutableFunction`] in production, and the parameter keeps the lifecycle testable
-/// without a compiled function.
+/// processes. `Executable` is `Arc<CompiledProgram>` in production, and the parameter keeps the lifecycle testable
+/// without a compiled program.
 struct ProfileGuidedOptimizationLifecycle<Executable> {
     /// Observable phase.
     phase: ProfileGuidedOptimizationPhase,
@@ -1279,18 +1300,18 @@ impl<Executable: Clone> ProfileGuidedOptimizationLifecycle<Executable> {
     fn claim_dispatch(
         &mut self,
         options: ProfileGuidedOptimizationOptions,
-    ) -> (ProfileGuidedFunctionDispatch, Executable) {
+    ) -> (ProfileGuidedProgramDispatch, Executable) {
         let dispatch = match &mut self.phase {
             ProfileGuidedOptimizationPhase::Profiling { profile_attempts, profile_in_flight, .. }
                 if !*profile_in_flight && *profile_attempts < options.maximum_profile_attempts =>
             {
                 *profile_in_flight = true;
-                ProfileGuidedFunctionDispatch::ProfiledBaseline
+                ProfileGuidedProgramDispatch::ProfiledBaseline
             }
-            ProfileGuidedOptimizationPhase::Optimized { .. } => ProfileGuidedFunctionDispatch::Optimized,
+            ProfileGuidedOptimizationPhase::Optimized { .. } => ProfileGuidedProgramDispatch::Optimized,
             ProfileGuidedOptimizationPhase::Profiling { .. }
             | ProfileGuidedOptimizationPhase::Compiling { .. }
-            | ProfileGuidedOptimizationPhase::Failed { .. } => ProfileGuidedFunctionDispatch::Baseline,
+            | ProfileGuidedOptimizationPhase::Failed { .. } => ProfileGuidedProgramDispatch::Baseline,
         };
         (dispatch, self.active.clone())
     }
@@ -1551,15 +1572,15 @@ impl ProfileGuidedOptimizationRecord {
 /// reads. This is also how a second handle of the same program converges to the outcome of the first one, whose records
 /// outlive it. JAX shares one profile in the same way, which the process that owns the lowest device publishes.
 struct ProfileGuidedOptimizationAgreement<'o> {
-    /// Artifact exchange of the compilation cache of the session.
+    /// Artifact exchange through which the processes share the records.
     exchange: &'o dyn CompilationArtifactExchange,
 
     /// Prefix of the keys of the records, which is [`PROFILE_EXCHANGE_KEY_PREFIX`] followed by the persistent key of
     /// the profile.
     key: Vec<u8>,
 
-    /// Index of the process that profiles, proposes, and decides, which is the lowest process of the mesh and the
-    /// exchange leader of the baseline program.
+    /// Index of the process that collects contributions, proposes, and decides, which is the lowest process of the
+    /// mesh and the exchange leader of the baseline program.
     leader: usize,
 
     /// Indices of the other processes of the mesh, which contribute profiles and vote.
@@ -1628,10 +1649,10 @@ impl<'o> ProfileGuidedOptimizationAgreement<'o> {
         own: Option<&[u8]>,
         percentile: u8,
     ) -> ProfileGuidedOptimizationRecord {
-        let deadline = Instant::now() + self.timeout;
+        let start = Instant::now();
         let mut profiles = own.map(|profile| vec![PjrtFeedbackDirectedProfile::from_bytes(profile.to_vec())]);
         for follower in &self.followers {
-            let timeout = deadline.saturating_duration_since(Instant::now());
+            let timeout = self.timeout.saturating_sub(start.elapsed());
             match self.receive(&format!("/profile/{call}/{follower}"), timeout) {
                 Ok(Some(ProfileGuidedOptimizationRecord::Candidate { profile })) => {
                     if let Some(profiles) = &mut profiles {
@@ -1679,9 +1700,9 @@ impl<'o> ProfileGuidedOptimizationAgreement<'o> {
     /// Returns the reason to abort when a follower voted to abort, published no vote in time, or published a vote that
     /// cannot be read.
     fn collect_votes(&self) -> Result<(), String> {
-        let deadline = Instant::now() + self.timeout;
+        let start = Instant::now();
         for follower in &self.followers {
-            let timeout = deadline.saturating_duration_since(Instant::now());
+            let timeout = self.timeout.saturating_sub(start.elapsed());
             match self.receive(&format!("/vote/{follower}"), timeout) {
                 Ok(Some(ProfileGuidedOptimizationRecord::Commit)) => {}
                 Ok(Some(ProfileGuidedOptimizationRecord::Abort { reason })) => {
@@ -1710,13 +1731,14 @@ impl<'o> ProfileGuidedOptimizationAgreement<'o> {
     /// Returns an error when the decision cannot be read, in which case a process that may have voted to commit must
     /// execute nothing and try again.
     fn decide(&self, decision: Option<Result<(), String>>) -> Result<Result<(), String>, Error> {
+        let timeout = self.timeout.saturating_mul(2);
         let decided = match decision {
             Some(Ok(())) => self.publish("/decision", &ProfileGuidedOptimizationRecord::Commit),
             Some(Err(reason)) => self.publish("/decision", &ProfileGuidedOptimizationRecord::Abort { reason }),
-            None => match self.receive("/decision", 2 * self.timeout) {
+            None => match self.receive("/decision", timeout) {
                 Ok(Some(decision)) => Ok(decision),
                 Ok(None) => {
-                    let reason = format!("process {} published no decision within {:?}", self.leader, 2 * self.timeout);
+                    let reason = format!("process {} published no decision within {:?}", self.leader, timeout);
                     self.publish("/decision", &ProfileGuidedOptimizationRecord::Abort { reason })
                 }
                 Err(error) => {
@@ -1761,6 +1783,15 @@ pub(crate) fn validate_profile_guided_client(client: &Client<'_>) -> Result<(), 
     }
     client.profiler_extension()?;
     Ok(())
+}
+
+/// Returns whether `exchange` covers every process in the sorted `processes` of a multi-process mesh as well as its
+/// own process index.
+fn is_valid_profile_guided_exchange(exchange: &dyn CompilationArtifactExchange, processes: &[usize]) -> bool {
+    let process_count = exchange.process_count();
+    process_count > 1
+        && exchange.process_index() < process_count
+        && processes.last().is_none_or(|&process| process < process_count)
 }
 
 #[cfg(test)]
@@ -2606,6 +2637,58 @@ mod tests {
                     ..ProfileGuidedOptimizationStatistics::default()
                 },
             )],
+        );
+    }
+
+    #[cfg(feature = "cuda-13")]
+    #[test]
+    fn test_profile_guided_program_execute_through_compiled_function() {
+        let client = cuda_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let values = [0.0f32, 0.5, 1.0, 1.5];
+        let input = || {
+            Array::from_host_buffer(
+                &session,
+                replicated_vector_type(&mesh, values.len()),
+                mesh.clone(),
+                None,
+                values_to_bytes::<f32>(&values).as_slice(),
+            )
+            .unwrap()
+        };
+
+        // A function whose options have a policy follows a lifecycle in a session without one. Its first two
+        // executions profile its baseline, the second one recompiles before it returns, and the remaining ones execute
+        // the optimized executable. Every execution returns the same outputs.
+        let function = compile::<ArrayType, ArrayType, _>(
+            |input| input.sin().unwrap(),
+            replicated_vector_type(&mesh, values.len()),
+            &session,
+            CompilationOptions::new(mesh.clone())
+                .with_profile_guided_optimization(ProfileGuidedOptimizationOptions::new(2, 4).unwrap()),
+        )
+        .unwrap();
+        let executable = function.executable();
+        for _ in 0..4 {
+            let output = read_first_shard::<f32>(client, &executable.execute(&session, input()).unwrap());
+            assert_eq!(output.len(), values.len());
+            assert!(output.iter().zip(&values).all(|(output, value)| (output - f32::sin(*value)).abs() < 1e-5));
+        }
+        assert_eq!(
+            function.profile_guided_optimization(),
+            Some((
+                ProfileGuidedOptimizationPhase::Optimized { profiles_collected: 2, profile_attempts: 2 },
+                ProfileGuidedOptimizationStatistics {
+                    executions: 4,
+                    baseline_executions: 2,
+                    profile_attempts: 2,
+                    optimized_executions: 2,
+                    recompilations: 1,
+                    executable_replacements: 1,
+                    ..ProfileGuidedOptimizationStatistics::default()
+                },
+            )),
         );
     }
 

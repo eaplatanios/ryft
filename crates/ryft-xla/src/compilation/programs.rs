@@ -484,9 +484,9 @@ impl CompiledProgram {
     /// one that was recompiled with the aggregated profile afterwards) in place of the executable of this handle. Every
     /// other description and execution of this handle is of its own executable. The lifecycle executes and recompiles
     /// through the session handle that created it, whichever handle is asked to execute this one. Only the handles that
-    /// the session returns for the executable specializations of a dispatcher and the handle inside a
-    /// [`ProfileGuidedFunction`](crate::ProfileGuidedFunction) carry a lifecycle. The programs in the
-    /// compilation cache and the ones that a lifecycle executes never do.
+    /// the session compiles for a lowering with a policy and the handle inside a
+    /// [`ProfileGuidedFunction`](crate::ProfileGuidedFunction) carry a lifecycle. The programs in the compilation cache
+    /// and the ones that a lifecycle executes never do.
     #[inline]
     pub(crate) fn profile_guidance(&self) -> Option<&ProfileGuidedProgram> {
         self.profile_guidance.as_ref()
