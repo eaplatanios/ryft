@@ -453,7 +453,52 @@ where
                 statistics: ProfileGuidedOptimizationStatisticsAccumulator::default(),
             }),
         };
-        function.restore_persisted_profile();
+
+        // A persisted profile replaces profiling, so it is looked up and compiled right away. The other processes of an
+        // agreement among processes never look up their persisted profiles, because they compile with the profile that
+        // the leader proposes.
+        let state = &function.state;
+        let statistics = &state.statistics;
+        let follower = function.agreement().is_some_and(|agreement| !agreement.is_leader());
+
+        if !follower
+            && let Some(key) = state.profile_key.as_deref()
+            && let Some(disk_cache) = state.session.compilation_cache().disk_cache()
+        {
+            let restored = match disk_cache.get_auxiliary(PROFILE_CACHE_NAMESPACE, key) {
+                Ok(Some(profile)) => Some(
+                    function
+                        .compile_with_profile(&profile)
+                        .map(|optimized| (profile, optimized))
+                        .map_err(|error| error.to_string()),
+                ),
+                Ok(None) => None,
+                Err(error) => Some(Err(error.to_string())),
+            };
+
+            match restored {
+                Some(Ok((profile, optimized))) if spans_processes => {
+                    // The leader of an agreement holds the executable as the candidate that it proposes at its first
+                    // checkpoint.
+                    function.lifecycle().candidate_compiled(profile, optimized);
+                    statistics.profile_restoration_hits.fetch_add(1, Ordering::Relaxed);
+                }
+                Some(Ok((_, optimized))) => {
+                    // A process that profiles on its own installs the executable.
+                    function.lifecycle().profile_restored(optimized);
+                    statistics.profile_restoration_hits.fetch_add(1, Ordering::Relaxed);
+                    statistics.executable_replacements.fetch_add(1, Ordering::Relaxed);
+                }
+                Some(Err(reason)) => {
+                    // A failed lookup or compilation is recorded and leaves the function profiling.
+                    statistics.profile_restoration_failures.fetch_add(1, Ordering::Relaxed);
+                    function.lifecycle().profile_restoration_failed(reason);
+                }
+                None => {
+                    statistics.profile_restoration_misses.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
 
         Ok(function)
     }
@@ -518,7 +563,7 @@ where
         match dispatch {
             ProfileGuidedFunctionDispatch::ProfiledBaseline => {
                 self.state.statistics.baseline_executions.fetch_add(1, Ordering::Relaxed);
-                self.profile_baseline(executable, inputs)
+                self.execute_with_profiling(executable, inputs)
             }
             ProfileGuidedFunctionDispatch::Baseline => {
                 self.state.statistics.baseline_executions.fetch_add(1, Ordering::Relaxed);
@@ -738,13 +783,13 @@ where
         Ok(())
     }
 
-    // TODO(eaplatanios): Review from here onwards.
-
-    /// Executes `executable`, which is the baseline, under the profiler and records the resulting profile, recompiling
-    /// once enough profiles were collected. A profiler that cannot be created or started fails the attempt, and the
+    /// Executes `executable`, which is the baseline, under the profiler and records the resulting profile. The call
+    /// that collects the last required profile aggregates the profiles, and then a process that profiles on its own
+    /// compiles and installs the optimized executable, while a process of an agreement among processes holds the
+    /// aggregated profile as its contribution. A profiler that cannot be created or started fails the attempt, and the
     /// call then executes without it. A failed execution releases the attempt without counting it, unless stopping the
     /// profiler fails as well.
-    fn profile_baseline(
+    fn execute_with_profiling(
         &self,
         executable: ExecutableFunction<Input, Output>,
         inputs: Input::To<Array>,
@@ -756,7 +801,7 @@ where
             Parameterized<Array, Family = Output::Family, ParameterStructure = Output::ParameterStructure>,
     {
         let session = &self.state.session;
-        let profiler_options = ProfileOptions {
+        let profile_options = ProfileOptions {
             version: 1,
             device_type: ProfileDeviceType::Gpu as i32,
             host_tracing_level: 0,
@@ -766,19 +811,23 @@ where
             raise_error_on_start_failure: true,
             ..ProfileOptions::default()
         };
-        let profiler = match session.client().profiler(&profiler_options) {
+
+        let profiler = match session.client().profiler(&profile_options) {
             Ok(profiler) => profiler,
             Err(error) => {
                 self.record_profiling_failure(error.to_string());
                 return executable.execute(session, inputs);
             }
         };
+
         if let Err(error) = profiler.start() {
             self.record_profiling_failure(error.to_string());
             return executable.execute(session, inputs);
         }
+
         let outputs =
             executable.execute_async(session, inputs).and_then(|execution| Ok(execution.block_until_ready()?));
+
         let outputs = match outputs {
             Ok(outputs) => outputs,
             Err(error) => {
@@ -791,6 +840,7 @@ where
                 return Err(error);
             }
         };
+
         let profile = profiler
             .stop()
             .and_then(|()| profiler.results())
@@ -803,16 +853,63 @@ where
                     Ok(profile)
                 }
             });
-        match profile {
+
+        let statistics = &self.state.statistics;
+        let profiles = match profile {
             Ok(profile) => {
-                self.state.statistics.profile_attempts.fetch_add(1, Ordering::Relaxed);
-                let profiles = self.lifecycle().profile_succeeded(profile, self.state.options);
-                if let Some(profiles) = profiles {
-                    self.recompile(profiles);
+                statistics.profile_attempts.fetch_add(1, Ordering::Relaxed);
+                self.lifecycle().profile_succeeded(profile, self.state.options)
+            }
+            Err(reason) => {
+                self.record_profiling_failure(reason);
+                None
+            }
+        };
+
+        // The call that collects the last required profile aggregates all of them. A failed aggregation or compilation
+        // stops profiling permanently.
+        let Some(profiles) = profiles else {
+            return Ok(outputs);
+        };
+
+        let aggregated =
+            PjrtFeedbackDirectedProfile::aggregated(profiles.as_slice(), self.state.options.aggregation_percentile)
+                .map(|profile| profile.bytes().to_vec())
+                .map_err(|error| Error::from(error).to_string());
+
+        if self.state.processes.len() > 1 {
+            // A process of an agreement among processes holds the aggregated profile as its contribution, and compiles
+            // only with the profile that the leader proposes.
+            match aggregated {
+                Ok(profile) => self.lifecycle().contribution_aggregated(profile),
+                Err(reason) => {
+                    statistics.recompilation_failures.fetch_add(1, Ordering::Relaxed);
+                    self.lifecycle().compilation_failed(reason);
                 }
             }
-            Err(reason) => self.record_profiling_failure(reason),
+        } else {
+            // A process that profiles on its own compiles with the aggregated profile, installs the optimized
+            // executable, and persists the profile.
+            statistics.recompilations.fetch_add(1, Ordering::Relaxed);
+
+            let compiled = aggregated.and_then(|profile| match self.compile_with_profile(&profile) {
+                Ok(optimized) => Ok((optimized, profile)),
+                Err(error) => Err(error.to_string()),
+            });
+
+            match compiled {
+                Ok((optimized, profile)) => {
+                    self.lifecycle().compilation_succeeded(optimized);
+                    statistics.executable_replacements.fetch_add(1, Ordering::Relaxed);
+                    self.persist_profile(&profile);
+                }
+                Err(reason) => {
+                    statistics.recompilation_failures.fetch_add(1, Ordering::Relaxed);
+                    self.lifecycle().compilation_failed(reason);
+                }
+            }
         }
+
         Ok(outputs)
     }
 
@@ -836,49 +933,8 @@ where
         // from those that this lowering requests, and its boundary types have the dimension variable identities of
         // that lowering, so it takes both from this lowering, as `CompilationDomain::compile` does for every request.
         let program = CompiledProgram::rebound_to(program, &lowered_program);
-        session.replace_executable_program(&self.state.baseline, program)
-    }
 
-    /// Compiles an executable with the persisted aggregated profile, if the disk cache holds one, and installs it, or
-    /// holds it as the candidate that the leader of an agreement among processes proposes. Failures are recorded and
-    /// leave the function profiling. The other processes of an agreement never look up their persisted profiles,
-    /// because they compile with the profile that the leader proposes.
-    fn restore_persisted_profile(&self) {
-        if self.agreement().is_some_and(|agreement| !agreement.is_leader()) {
-            return;
-        }
-        let Some(key) = self.state.profile_key.as_deref() else {
-            return;
-        };
-        let Some(disk_cache) = self.state.session.compilation_cache().disk_cache() else {
-            return;
-        };
-        let restored = match disk_cache.get_auxiliary(PROFILE_CACHE_NAMESPACE, key) {
-            Ok(Some(profile)) => self
-                .compile_with_profile(&profile)
-                .map(|optimized| (profile, optimized))
-                .map_err(|error| error.to_string()),
-            Ok(None) => {
-                self.state.statistics.profile_restoration_misses.fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            Err(error) => Err(error.to_string()),
-        };
-        match restored {
-            Ok((profile, optimized)) if self.state.processes.len() > 1 => {
-                self.lifecycle().candidate_compiled(profile, optimized);
-                self.state.statistics.profile_restoration_hits.fetch_add(1, Ordering::Relaxed);
-            }
-            Ok((_, optimized)) => {
-                self.lifecycle().profile_restored(optimized);
-                self.state.statistics.profile_restoration_hits.fetch_add(1, Ordering::Relaxed);
-                self.state.statistics.executable_replacements.fetch_add(1, Ordering::Relaxed);
-            }
-            Err(reason) => {
-                self.state.statistics.profile_restoration_failures.fetch_add(1, Ordering::Relaxed);
-                self.lifecycle().profile_restoration_failed(reason);
-            }
-        }
+        session.replace_executable_program(&self.state.baseline, program)
     }
 
     /// Persists the aggregated `profile` in the disk cache, counting rather than propagating failures.
@@ -886,51 +942,17 @@ where
         let Some(key) = self.state.profile_key.as_deref() else {
             return;
         };
+
         let Some(disk_cache) = self.state.session.compilation_cache().disk_cache() else {
             return;
         };
+
         match disk_cache.put_auxiliary(PROFILE_CACHE_NAMESPACE, key, profile) {
             Ok(()) => {
                 self.state.statistics.persisted_profiles.fetch_add(1, Ordering::Relaxed);
             }
             Err(_) => {
                 self.state.statistics.profile_persistence_failures.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-    }
-
-    /// Aggregates `profiles`, and either compiles and installs the optimized executable, for a process that profiles on
-    /// its own, or holds the aggregated profile as the contribution of this process to an agreement among processes,
-    /// which compiles only the profile that the leader proposes. Stops permanently when aggregation or compilation
-    /// fails.
-    fn recompile(&self, profiles: Vec<PjrtFeedbackDirectedProfile>) {
-        if self.state.processes.len() > 1 {
-            let aggregated =
-                PjrtFeedbackDirectedProfile::aggregated(profiles.as_slice(), self.state.options.aggregation_percentile);
-            match aggregated {
-                Ok(profile) => self.lifecycle().contribution_aggregated(profile.bytes().to_vec()),
-                Err(error) => {
-                    self.state.statistics.recompilation_failures.fetch_add(1, Ordering::Relaxed);
-                    self.lifecycle().compilation_failed(Error::from(error).to_string());
-                }
-            }
-            return;
-        }
-        self.state.statistics.recompilations.fetch_add(1, Ordering::Relaxed);
-        let compiled =
-            PjrtFeedbackDirectedProfile::aggregated(profiles.as_slice(), self.state.options.aggregation_percentile)
-                .map_err(Error::from)
-                .map(|profile| profile.bytes().to_vec())
-                .and_then(|profile| Ok((self.compile_with_profile(&profile)?, profile)));
-        match compiled {
-            Ok((optimized, profile)) => {
-                self.lifecycle().compilation_succeeded(optimized);
-                self.state.statistics.executable_replacements.fetch_add(1, Ordering::Relaxed);
-                self.persist_profile(&profile);
-            }
-            Err(error) => {
-                self.state.statistics.recompilation_failures.fetch_add(1, Ordering::Relaxed);
-                self.lifecycle().compilation_failed(error.to_string());
             }
         }
     }
@@ -1082,6 +1104,8 @@ impl ProfileGuidedOptimizationStatisticsAccumulator {
         }
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Executable that one call of a [`ProfileGuidedFunction`] is dispatched to.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

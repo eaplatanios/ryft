@@ -3918,10 +3918,10 @@ mod tests {
         assert!(!execute(&uncommitted, &committed));
         assert_eq!(session.cached_program_count(), 1);
 
-        // A function with two uncommitted captures reuses the executable that was compiled above for a committed
-        // capture, so its uncommitted outputs show that the cached executable records no commitment of its captures.
+        // A function that captures the uncommitted alias twice compiles another executable, whose outputs are
+        // uncommitted as well.
         assert!(!execute(&uncommitted, &uncommitted));
-        assert_eq!(session.cached_program_count(), 1);
+        assert_eq!(session.cached_program_count(), 2);
     }
 
     #[test]
@@ -4019,11 +4019,13 @@ mod tests {
 
     #[test]
     fn test_session_prepare_execution_places_split_inputs_before_padding_them() {
-        // A bounded identity compiled for replicated inputs receives its input split over two devices. Every
-        // length below the bound is placed on the replicated sharding before it is padded, as an eager call places
-        // it, so the uneven lengths `1` and `3` also return their values through both entry points.
+        // A bounded identity compiled for replicated inputs receives its input split over two devices. The session
+        // pads every input below its bound on its devices, where padding an input that is split unevenly is rejected,
+        // whereas padding on the host reads the whole value back whatever its split. Every length below the bound is
+        // placed on the replicated sharding before it is padded, as an eager call places it, so the uneven lengths
+        // `1` and `3` also return their values through both entry points.
         let client = cpu_client(2);
-        let session = Session::builder().client(client).build().unwrap();
+        let session = Session::builder().client(client).host_padding_byte_limit(0).build().unwrap();
         for axis_type in [MeshAxisType::Auto, MeshAxisType::Explicit] {
             let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, axis_type).unwrap()]).unwrap();
             let mesh = DeviceMesh::new(logical_mesh.clone(), domain_mesh(client, "x", 2).devices().to_vec()).unwrap();
@@ -4058,111 +4060,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn test_tmp_probe_split_padding() {
-        let client = cpu_client(2);
-        let mut report = String::new();
-        for axis_type in [MeshAxisType::Auto, MeshAxisType::Explicit] {
-            let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, axis_type).unwrap()]).unwrap();
-            let mesh = DeviceMesh::new(logical_mesh.clone(), domain_mesh(client, "x", 2).devices().to_vec()).unwrap();
-            let split = Sharding::new(logical_mesh, vec![ShardingDimension::sharded(["x"])]).unwrap();
-            let extent = DimensionVariable::new("n", DimensionBounds::new(1, Some(5)).unwrap());
-            let declared = ArrayType::new(DataType::F32, Shape::new(vec![extent.into()]));
-            let sessions = [
-                Session::builder().client(client).host_padding_byte_limit(0).build().unwrap(),
-                Session::builder().client(client).host_padding_byte_limit(0).build().unwrap(),
-                Session::builder().client(client).host_padding_byte_limit(0).build().unwrap(),
-            ];
-            let programs = sessions
-                .iter()
-                .map(|session| {
-                    let staged = stage::<ArrayType, ArrayType, _>(
-                        |input| input,
-                        declared.clone(),
-                        CompilationOptions::new(mesh.clone()),
-                    )
-                    .unwrap()
-                    .into_inner();
-                    let compiled: CompiledFunction<Session, Type, Type> =
-                        staged.lower(session).unwrap().compile(session).unwrap();
-                    compiled
-                })
-                .collect::<Vec<_>>();
-            for length in 1..=4usize {
-                let values = (0..length).map(|value| value as f32 + 1.0).collect::<Vec<_>>();
-                let input = |session: &Session| {
-                    Array::from_host_buffer(
-                        session,
-                        ArrayType::new_static(DataType::F32, [length]),
-                        mesh.clone(),
-                        Some(split.clone()),
-                        values_to_bytes(&values),
-                    )
-                    .unwrap()
-                };
-                let (session, program) = (&sessions[0], programs[0].program());
-                let before = session.cached_program_count();
-                let executed = session
-                    .execute_program(program, vec![input(session)])
-                    .map(|outputs| outputs[0].copy_to_host().unwrap().elements::<f32>().unwrap());
-                let executed_delta = session.cached_program_count() - before;
-
-                let (session, program) = (&sessions[1], programs[1].program());
-                let before = session.cached_program_count();
-                let source = input(session);
-                let actual_types = vec![source.r#type().into_owned()];
-                let simulated = session
-                    .materialize_bounded_dynamic_inputs(
-                        &mesh,
-                        program.invocation().boundary_mapping(),
-                        0,
-                        program.execution_metadata().executable_input_types.as_slice(),
-                        &actual_types,
-                        vec![source],
-                    )
-                    .and_then(|inputs| {
-                        session.reshard_inputs_if_needed(
-                            &mesh,
-                            program.invocation().executable_input_shardings(),
-                            inputs,
-                        )
-                    })
-                    .map(|inputs| {
-                        (
-                            format!("{:?}", inputs[0].sharding()),
-                            inputs[0].copy_to_host().map(|host| host.elements::<f32>().unwrap()),
-                        )
-                    });
-                let simulated_delta = session.cached_program_count() - before;
-
-                let (session, program) = (&sessions[2], programs[2].program());
-                let before = session.cached_program_count();
-                let source = input(session);
-                let actual_types = vec![source.r#type().into_owned()];
-                let padded = session.materialize_bounded_dynamic_inputs(
-                    &mesh,
-                    program.invocation().boundary_mapping(),
-                    0,
-                    program.execution_metadata().executable_input_types.as_slice(),
-                    &actual_types,
-                    vec![source],
-                );
-                let padded = padded.map(|inputs| {
-                    (
-                        format!("{:?}", inputs[0].shards().iter().map(|s| s.shape()).collect::<Vec<_>>()),
-                        inputs[0].copy_to_host().map(|host| host.elements::<f32>().unwrap()),
-                    )
-                });
-                let padded_delta = session.cached_program_count() - before;
-                report.push_str(&format!(
-                    "{axis_type:?} {length}: executed {executed:?} (+{executed_delta}) | without placement {simulated:?} \
-                     (+{simulated_delta}) | padded only {padded:?} (+{padded_delta})\n"
-                ));
-            }
-        }
-        panic!("PROBE\n{report}");
     }
 
     #[test]
@@ -5374,7 +5271,7 @@ mod tests {
             let input = |extent: usize| f32_vector(&session, &mesh, &values(extent)).to_placement(&session, memory);
 
             // An input below its bound is padded into the memory that it is in, by an upload into that memory or by
-            // a padding value that lives in it, as `Pad` requires, like an input at its bound is passed as it is. Only
+            // a padding value that lives in it, as `Pad` requires, and an input at its bound is passed as it is. Only
             // the padding on the device compiles a program.
             for extent in [8, 3] {
                 let input = input(extent).unwrap();
