@@ -89,8 +89,6 @@ use ryft_macros::Parameter;
 use crate::calls::KernelError;
 use crate::serialization::KernelSerializationError;
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Errors from validating or specializing a block mapping and from selecting a concrete block window.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
 pub enum BlockMappingError {
@@ -131,18 +129,7 @@ pub enum BlockMappingError {
     WindowLimitOverflow { axis: usize, start: usize, block_extent: usize },
 
     #[error("block window `{start}..{limit}` extends beyond extent {extent} on array axis {axis}")]
-    OutOfBounds {
-        axis: usize,
-
-        /// Inclusive start of the requested window.
-        start: usize,
-
-        /// Exclusive limit of the requested window.
-        limit: usize,
-
-        /// Extent of the array or selected reference view along this axis.
-        extent: usize,
-    },
+    OutOfBounds { axis: usize, start: usize, limit: usize, extent: usize },
 }
 
 /// Required handling of a window that crosses a full array boundary.
@@ -173,13 +160,16 @@ impl BoundaryPolicy {
         extent: usize,
     ) -> Result<ArraySliceAxis, BlockMappingError> {
         DimensionValue::constant(extent).map_err(|source| BlockMappingError::InvalidArrayExtent { axis, source })?;
+
         let limit = start
             .checked_add(block_extent)
             .filter(|&limit| limit <= MAX_DIMENSION_EXTENT)
             .ok_or(BlockMappingError::WindowLimitOverflow { axis, start, block_extent })?;
+
         if self == Self::InBounds && limit > extent {
             return Err(BlockMappingError::OutOfBounds { axis, start, limit, extent });
         }
+
         Ok((start.min(extent)..limit.min(extent)).into())
     }
 }
@@ -194,15 +184,14 @@ impl Display for BoundaryPolicy {
     }
 }
 
-/// Immutable dimension program returning one element start per axis of a statically shaped block.
+/// Immutable dimension program returning one element start per axis of a statically shaped block. Program inputs retain
+/// their canonical dimension identities and bounds. Supplying concrete bindings checks those bounds through ordinary
+/// program interpretation, and checked arithmetic errors propagate without wrapping indices. The program contains only
+/// dimension atoms and dimension family operations, including dimension requirements.
 ///
-/// Program inputs retain their canonical dimension identities and bounds. Supplying concrete bindings checks those
-/// bounds through ordinary program interpretation, and checked arithmetic errors propagate without wrapping indices.
-/// The program contains only dimension atoms and dimension family operations, including dimension requirements.
-///
-/// Two mappings compare equal and hash identically when their programs share the same region content identity and
-/// their block shapes and boundary policies agree. Every construction that changes the contents of a program mints a
-/// new region content identity and every copy that preserves them retains it, so equality is exact for clones and
+/// Two mappings compare equal and hash identically when their programs share the same region content identity and their
+/// block shapes and boundary policies agree. Every construction that changes the contents of a program mints a new
+/// region content identity and every copy that preserves them retains it, so equality is exact for clones and
 /// conservative across separately constructed programs, which affects only caching and never correctness.
 #[derive(Clone, Debug)]
 pub struct BlockMapping {
@@ -222,16 +211,17 @@ impl BlockMapping {
     ///
     /// # Errors
     ///
-    /// Returns [`BlockMappingError::OutputCountMismatch`] when the number of outputs differs from the block rank,
-    /// [`BlockMappingError::InvalidBlockExtent`] when a block extent exceeds [`MAX_DIMENSION_EXTENT`],
-    /// [`BlockMappingError::UnsupportedOperation`] for an instruction that is not a regionless dimension operation, and
-    /// [`BlockMappingError::NonDimensionAtom`] for an atom that is not a dimension.
+    /// Returns [`BlockMappingError::OutputCountMismatch`] when the number of outputs differs from the block
+    /// rank, [`BlockMappingError::InvalidBlockExtent`] when a block extent exceeds [`MAX_DIMENSION_EXTENT`],
+    /// [`BlockMappingError::UnsupportedOperation`] for an instruction that is not a regionless dimension operation,
+    /// and [`BlockMappingError::NonDimensionAtom`] for an atom that is not a dimension.
     pub fn new(
         program: FlatProgram<EagerContext<ArrayIrValue<Array>, ArrayIrOperation<Array>>>,
         block_shape: Vec<usize>,
         boundary_policy: BoundaryPolicy,
     ) -> Result<Self, BlockMappingError> {
         Self::validate_block_shape(&block_shape, program.output_ids().len())?;
+
         let region = program.entry_region_ref();
         for (index, instruction) in region.instructions().iter().enumerate() {
             if !matches!(instruction.operation(), ArrayIrOperation::Dimension(_)) || !instruction.regions().is_empty() {
@@ -241,6 +231,7 @@ impl BlockMapping {
                 });
             }
         }
+
         for (index, atom) in region.atoms().iter().enumerate() {
             if !matches!(atom.r#type().as_ref(), ArrayIrType::Dimension(_)) {
                 return Err(BlockMappingError::NonDimensionAtom {
@@ -249,20 +240,8 @@ impl BlockMapping {
                 });
             }
         }
-        Ok(Self { program, block_shape, boundary_policy })
-    }
 
-    /// Reconstructs and validates a [`BlockMapping`] from its serialized `program`, `block_shape`, and
-    /// `boundary_policy` using `decoder`.
-    pub(crate) fn decode(
-        program: SerializedProgram<ArrayIrValue<Array>, ArrayIrOperation<Array>>,
-        block_shape: Vec<usize>,
-        boundary_policy: BoundaryPolicy,
-        decoder: &SerializationDecoder,
-    ) -> Result<Self, KernelSerializationError> {
-        decoder.reserve_records(block_shape.len())?;
-        let program = Program::<ArrayIrValue<Array>, ArrayIrOperation<Array>, _, _>::decode(program, decoder)?;
-        Ok(Self::new(program, block_shape, boundary_policy).map_err(KernelError::from)?)
+        Ok(Self { program, block_shape, boundary_policy })
     }
 
     /// Returns this mapping with `block_shape` as its logical block shape.
@@ -272,6 +251,7 @@ impl BlockMapping {
     /// Returns [`BlockMappingError::OutputCountMismatch`] when the number of mapping outputs differs from
     /// `block_shape.len()`, and [`BlockMappingError::InvalidBlockExtent`] when an extent in `block_shape` exceeds
     /// [`MAX_DIMENSION_EXTENT`].
+    #[inline]
     pub fn with_block_shape(self, block_shape: Vec<usize>) -> Result<Self, BlockMappingError> {
         Self::new(self.program, block_shape, self.boundary_policy)
     }
@@ -307,14 +287,51 @@ impl BlockMapping {
         self.boundary_policy
     }
 
+    /// Returns whether the window checks of [`Self::evaluate`] pass for every binding that the mapping input types
+    /// admit and for every full array of shape `array_shape`. The proof uses only the bounds of the mapping output
+    /// types, which the checked dimension operations of `ryft-core` derive from the bounds of their inputs. Along each
+    /// axis, the largest start that its type admits plus the block extent must not exceed [`MAX_DIMENSION_EXTENT`], and
+    /// neither may any extent that the array admits along that axis. Under [`BoundaryPolicy::InBounds`], that limit
+    /// must also not exceed the smallest extent that the array admits along that axis. A start type without a finite
+    /// upper bound, a dynamic array extent without one, and a shape whose rank differs from the block rank all leave
+    /// the checks unproven.
+    ///
+    /// This covers the checks that follow the mapping program and not failures of the program itself (e.g.,
+    /// a division by zero), which the effects of the program declare. For example, the whole array windows of
+    /// [`whole_array_parameter`](crate::whole_array_parameter) and the tiles `i * 2` of a `[4]` array over a grid
+    /// of two programs pass, while the same tiles over a grid of three programs pass only when masked.
+    pub fn has_total_windows(&self, array_shape: &Shape) -> bool {
+        array_shape.rank() == self.block_shape.len()
+            && self.program.output_types().iter().zip(&self.block_shape).zip(array_shape.dimensions()).all(
+                |((r#type, &size), extent)| {
+                    let ArrayIrType::Dimension(r#type) = r#type else {
+                        unreachable!("validated mapping outputs are dimensions");
+                    };
+
+                    let (minimum, maximum) = match extent {
+                        Dimension::Static(extent) => (*extent, Some(*extent)),
+                        Dimension::Dynamic(variable) => {
+                            (variable.bounds().lower(), variable.bounds().upper().map(|upper| upper - 1))
+                        }
+                    };
+
+                    r#type.maximum_extent().and_then(|start| start.checked_add(size)).is_some_and(|limit| {
+                        limit <= MAX_DIMENSION_EXTENT
+                            && maximum.is_some_and(|maximum| maximum <= MAX_DIMENSION_EXTENT)
+                            && (self.boundary_policy == BoundaryPolicy::Masked || limit <= minimum)
+                    })
+                },
+            )
+    }
+
     /// Recognizes separable tiling and returns one entry per block axis. `Some(i)` means that the element start is
     /// the value of mapping input `i` multiplied by the block extent along that axis. The inputs are ordered grid
-    /// coordinates followed by any prefetched values. An entry of `None` means that the start is a constant zero.
+    /// coordinates followed by any prefetched values. An entry of [`None`] means that the start is a constant zero.
     /// A positive block extent is required for a varying start, and a unit extent admits the input directly. Constants
-    /// may be stored as constant atoms or dimension constant instructions. An unrecognized expression returns `None`
+    /// may be stored as constant atoms or dimension constant instructions. An unrecognized expression returns [`None`]
     /// for the complete mapping.
     ///
-    /// This describes indexing only, so callers still check concrete bounds, repeated or unused grid axes, coverage,
+    /// This describes indexing only, so callers still check concrete bounds, repeated or unused grid axes, coverage.
     /// and access policy. Several block axes can use the same mapping input (e.g., `Some(vec![Some(0), Some(0)])` for
     /// the diagonal element starts `(i, i)` with blocks of one element), and kernel qualification enumerates the grid
     /// for such a mapping. Every instruction must contribute to a recognized output, so this proof never skips a dead
@@ -329,22 +346,27 @@ impl BlockMapping {
         }) {
             return None;
         }
+
         let constant_extent = |atom: AtomId, used_instructions: &mut [bool]| -> Option<usize> {
             if let Atom::Constant(ArrayIrValue::Dimension(value)) = &self.program.atoms()[atom.index()] {
                 return Some(value.extent());
             }
+
             let (index, instruction) = self
                 .program
                 .instructions()
                 .iter()
                 .enumerate()
                 .find(|(_, instruction)| instruction.outputs() == [atom])?;
+
             if let ArrayIrOperation::Dimension(DimensionOperation::Constant(constant)) = instruction.operation() {
                 used_instructions[index] = true;
                 return Some(constant.value().extent());
             }
+
             None
         };
+
         let mut used_instructions = vec![false; self.program.instructions().len()];
         let input_indices = self
             .program
@@ -355,14 +377,17 @@ impl BlockMapping {
                 if constant_extent(output, &mut used_instructions) == Some(0) {
                     return Some(None);
                 }
+
                 if extent == 1
                     && let Some(input) = self.program.input_ids().iter().position(|&input| input == output)
                 {
                     return Some(Some(input));
                 }
+
                 if extent == 0 {
                     return None;
                 }
+
                 let (index, instruction) = self
                     .program
                     .instructions()
@@ -372,6 +397,7 @@ impl BlockMapping {
                 if !matches!(instruction.operation(), ArrayIrOperation::Dimension(DimensionOperation::Mul(_))) {
                     return None;
                 }
+
                 let inputs = instruction.inputs();
                 for (value, factor) in [(inputs[0], inputs[1]), (inputs[1], inputs[0])] {
                     if let Some(input) = self.program.input_ids().iter().position(|&input| input == value)
@@ -381,45 +407,12 @@ impl BlockMapping {
                         return Some(Some(input));
                     }
                 }
+
                 None
             })
             .collect::<Option<Vec<_>>>()?;
-        used_instructions.iter().all(|&used| used).then_some(input_indices)
-    }
 
-    /// Returns whether the window checks of [`Self::evaluate`] pass for every binding that the mapping input types
-    /// admit and for every full array of shape `array_shape`. The proof uses only the bounds of the mapping output
-    /// types, which the checked dimension operations of `ryft-core` derive from the bounds of their inputs. Along
-    /// each axis, the largest start that its type admits plus the block extent must not exceed
-    /// [`MAX_DIMENSION_EXTENT`], and neither may any extent that the array admits along that axis. Under
-    /// [`BoundaryPolicy::InBounds`], that limit must also not exceed the smallest extent that the array admits along
-    /// that axis. A start type without a finite upper bound, a dynamic array extent without one, and a shape whose rank
-    /// differs from the block rank all leave the checks unproven.
-    ///
-    /// This covers the checks that follow the mapping program and not failures of the program itself (e.g., a division
-    /// by zero), which the effects of the program declare. For example, the whole array windows of
-    /// [`whole_array_parameter`](crate::authoring::whole_array_parameter) and the tiles `i * 2` of a `[4]` array over
-    /// a grid of two programs pass, while the same tiles over a grid of three programs pass only when masked.
-    pub fn has_total_windows(&self, array_shape: &Shape) -> bool {
-        array_shape.rank() == self.block_shape.len()
-            && self.program.output_types().iter().zip(&self.block_shape).zip(array_shape.dimensions()).all(
-                |((r#type, &size), extent)| {
-                    let ArrayIrType::Dimension(r#type) = r#type else {
-                        unreachable!("validated mapping outputs are dimensions");
-                    };
-                    let (minimum, maximum) = match extent {
-                        Dimension::Static(extent) => (*extent, Some(*extent)),
-                        Dimension::Dynamic(variable) => {
-                            (variable.bounds().lower(), variable.bounds().upper().map(|upper| upper - 1))
-                        }
-                    };
-                    r#type.maximum_extent().and_then(|start| start.checked_add(size)).is_some_and(|limit| {
-                        limit <= MAX_DIMENSION_EXTENT
-                            && maximum.is_some_and(|maximum| maximum <= MAX_DIMENSION_EXTENT)
-                            && (self.boundary_policy == BoundaryPolicy::Masked || limit <= minimum)
-                    })
-                },
-            )
+        used_instructions.iter().all(|&used| used).then_some(input_indices)
     }
 
     /// Interprets dimension bindings and intersects the resulting block with the concrete full array shape. The
@@ -437,12 +430,13 @@ impl BlockMapping {
     /// [`BlockMappingError::Program`] when interpreting the mapping program rejects `inputs` or fails a checked
     /// dimension operation, [`BlockMappingError::InvalidArrayExtent`] when an extent in `array_shape` exceeds
     /// [`MAX_DIMENSION_EXTENT`], [`BlockMappingError::WindowLimitOverflow`] when a computed window limit exceeds
-    /// that maximum, and [`BlockMappingError::OutOfBounds`] when a window extends beyond
-    /// `array_shape` under [`BoundaryPolicy::InBounds`].
+    /// that maximum, and [`BlockMappingError::OutOfBounds`] when a window extends beyond `array_shape` under
+    /// [`BoundaryPolicy::InBounds`].
     pub fn evaluate(&self, inputs: &[DimensionValue], array_shape: &[usize]) -> Result<BlockWindow, BlockMappingError> {
         if array_shape.len() != self.rank() {
             return Err(BlockMappingError::RankMismatch { block_rank: self.rank(), array_rank: array_shape.len() });
         }
+
         let outputs = self.program.interpret(inputs.iter().cloned().map(ArrayIrValue::Dimension).collect())?;
         let mut starts = Vec::with_capacity(outputs.len());
         let mut axes = Vec::with_capacity(outputs.len());
@@ -459,8 +453,11 @@ impl BlockMapping {
             starts.push(start);
             axes.push(valid_axis);
         }
+
         Ok(BlockWindow { starts, valid_transform: ArrayReferenceTransform::Slice { axes }, requires_mask })
     }
+
+    // TODO(eaplatanios): Review from here onwards.
 
     /// Binds trailing static dimension parameters to canonical constants, leaving earlier grid coordinates as inputs.
     /// Every bound value is checked against the bounds of its parameter, and parameters that share one identity must
@@ -850,6 +847,18 @@ impl BlockMapping {
         Ok(())
     }
 
+    /// Encodes the semantic key of the program of this [`BlockMapping`] using `encoder`, together with its block shape
+    /// and boundary policy.
+    pub(crate) fn encode_key(
+        &self,
+        encoder: &mut SemanticKeyEncoder,
+    ) -> Result<
+        (ProgramKey<ArrayIrValue<Array>, ArrayIrOperation<Array>>, Vec<usize>, BoundaryPolicy),
+        SerializationError,
+    > {
+        Ok((self.program.encode_semantic_key(encoder)?, self.block_shape.clone(), self.boundary_policy))
+    }
+
     /// Encodes this [`BlockMapping`] into its serialized program, block shape, and boundary policy using `encoder`.
     pub(crate) fn encode(
         &self,
@@ -863,16 +872,17 @@ impl BlockMapping {
         Ok((program, self.block_shape.clone(), self.boundary_policy))
     }
 
-    /// Encodes the semantic key of the program of this [`BlockMapping`] using `encoder`, together with its block shape
-    /// and boundary policy.
-    pub(crate) fn encode_key(
-        &self,
-        encoder: &mut SemanticKeyEncoder,
-    ) -> Result<
-        (ProgramKey<ArrayIrValue<Array>, ArrayIrOperation<Array>>, Vec<usize>, BoundaryPolicy),
-        SerializationError,
-    > {
-        Ok((self.program.encode_semantic_key(encoder)?, self.block_shape.clone(), self.boundary_policy))
+    /// Reconstructs and validates a [`BlockMapping`] from its serialized `program`, `block_shape`, and
+    /// `boundary_policy` using `decoder`.
+    pub(crate) fn decode(
+        program: SerializedProgram<ArrayIrValue<Array>, ArrayIrOperation<Array>>,
+        block_shape: Vec<usize>,
+        boundary_policy: BoundaryPolicy,
+        decoder: &SerializationDecoder,
+    ) -> Result<Self, KernelSerializationError> {
+        decoder.reserve_records(block_shape.len())?;
+        let program = Program::<ArrayIrValue<Array>, ArrayIrOperation<Array>, _, _>::decode(program, decoder)?;
+        Ok(Self::new(program, block_shape, boundary_policy).map_err(KernelError::from)?)
     }
 }
 
