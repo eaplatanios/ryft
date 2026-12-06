@@ -23,7 +23,9 @@
 //! [`BoundaryPolicy::InBounds`], so that policy is checked whenever a window is evaluated rather than proved when the
 //! mapping is constructed. [`BlockMapping::has_total_windows`] proves from the bounds of the mapping output types that
 //! these checks pass for every binding, which lets a kernel call that cannot fail them declare no assertion of its own.
-//! [`BlockWindow::overlap`] compares the valid intersections of two windows.
+//! Eager tile loads and stores use the same per-axis validation as mapping evaluation. A window limit beyond
+//! [`MAX_DIMENSION_EXTENT`] fails under either policy, even for a fully masked tile. [`BlockWindow::overlap`]
+//! compares the valid intersections of two windows.
 //!
 //! # Separable Tiling
 //!
@@ -76,11 +78,11 @@ use ryft_core::programs::serialization::{
 };
 use ryft_core::{
     Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayReferenceTransform, ArraySliceAxis, Atom, AtomId, Context,
-    Dimension, DimensionAddOperation, DimensionDivOperation, DimensionMaxOperation, DimensionMinOperation,
-    DimensionMulOperation, DimensionOperation, DimensionPowOperation, DimensionRefinements, DimensionRemOperation,
-    DimensionSubOperation, DimensionValue, EagerContext, FlatProgram, MAX_DIMENSION_EXTENT, Operation,
-    OperationFoldReplacement, Parameter, Placeholder, Program, ProgramBuilder, ProgramError, ProgramKey,
-    ReferenceViewOverlap, SemanticKeyEncoder, Shape, TypeError, Typed, TypedProgram,
+    Dimension, DimensionAddOperation, DimensionDivOperation, DimensionError, DimensionMaxOperation,
+    DimensionMinOperation, DimensionMulOperation, DimensionOperation, DimensionPowOperation, DimensionRefinements,
+    DimensionRemOperation, DimensionSubOperation, DimensionValue, EagerContext, FlatProgram, InstructionId,
+    MAX_DIMENSION_EXTENT, Operation, OperationFoldReplacement, Parameter, Placeholder, Program, ProgramBuilder,
+    ProgramError, ProgramKey, ReferenceViewOverlap, SemanticKeyEncoder, Shape, TypeError, Typed, TypedProgram,
 };
 use ryft_macros::Parameter;
 
@@ -89,29 +91,58 @@ use crate::serialization::KernelSerializationError;
 
 // TODO(eaplatanios): Review from here onwards.
 
-/// Invalid mapping program, index arithmetic, or full array window.
+/// Errors from validating or specializing a block mapping and from selecting a concrete block window.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
 pub enum BlockMappingError {
     #[error(transparent)]
     Program(#[from] ProgramError),
 
-    #[error("block mapping atom {position} must be a dimension, but has type `{type}`")]
-    NonDimension { position: usize, r#type: ArrayIrType },
+    #[error("block mapping atom `{atom}` must be a dimension, but has type `{type}`")]
+    NonDimensionAtom { atom: AtomId, r#type: ArrayIrType },
 
-    #[error("block mapping operation `{operation}` is not a supported straight-line dimension operation")]
-    UnsupportedOperation { operation: &'static str },
+    #[error(
+        "block mapping instruction {instruction} applies `{operation}`, which is not a supported straight-line \
+         dimension operation"
+    )]
+    UnsupportedOperation { instruction: InstructionId, operation: &'static str },
 
-    #[error("block mapping {boundary} has rank {actual}, but the block shape has rank {expected}")]
-    RankMismatch { boundary: &'static str, expected: usize, actual: usize },
+    #[error("block mapping output count {actual} differs from block rank {expected}")]
+    OutputCountMismatch { expected: usize, actual: usize },
 
-    #[error("block mapping specialization value count {values} exceeds the mapping input count {inputs}")]
-    SpecializationValueCount { inputs: usize, values: usize },
+    #[error("block shape has rank {block_rank} but the array has rank {array_rank}")]
+    RankMismatch { block_rank: usize, array_rank: usize },
 
-    #[error("block mapping {boundary} at axis {axis} exceeds the maximum dimension extent {MAX_DIMENSION_EXTENT}")]
-    Overflow { boundary: &'static str, axis: usize },
+    #[error("block mapping specialization value count {value_count} exceeds the mapping input count {input_count}")]
+    TooManySpecializationValues { input_count: usize, value_count: usize },
 
-    #[error("block mapping selects `{start}..{limit}` outside extent {extent} on array axis {axis}")]
-    OutOfBounds { axis: usize, start: usize, limit: usize, extent: usize },
+    #[error("block mapping input {bound_input} shares a dimension identity with remaining input {remaining_input}")]
+    SharedSpecializationIdentity { bound_input: usize, remaining_input: usize },
+
+    #[error("invalid block extent on axis {axis}: {source}")]
+    InvalidBlockExtent { axis: usize, source: DimensionError },
+
+    #[error("invalid array extent on axis {axis}: {source}")]
+    InvalidArrayExtent { axis: usize, source: DimensionError },
+
+    #[error(
+        "window start {start} plus block extent {block_extent} exceeds the maximum dimension extent \
+         {MAX_DIMENSION_EXTENT} on array axis {axis}"
+    )]
+    WindowLimitOverflow { axis: usize, start: usize, block_extent: usize },
+
+    #[error("block window `{start}..{limit}` extends beyond extent {extent} on array axis {axis}")]
+    OutOfBounds {
+        axis: usize,
+
+        /// Inclusive start of the requested window.
+        start: usize,
+
+        /// Exclusive limit of the requested window.
+        limit: usize,
+
+        /// Extent of the array or selected reference view along this axis.
+        extent: usize,
+    },
 }
 
 /// Required handling of a window that crosses a full array boundary.
@@ -124,6 +155,33 @@ pub enum BoundaryPolicy {
     /// Consumers must explicitly mask invalid coordinates before memory access. This policy does not authorize
     /// unguarded out-of-bounds execution or choose a padding value for loads.
     Masked,
+}
+
+impl BoundaryPolicy {
+    /// Returns the part of the requested window along `axis` that lies inside the array.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BlockMappingError::InvalidArrayExtent`] if `extent` exceeds [`MAX_DIMENSION_EXTENT`] and
+    /// [`BlockMappingError::WindowLimitOverflow`] if the exclusive window limit exceeds it. Under [`Self::InBounds`],
+    /// a limit beyond the array extent returns [`BlockMappingError::OutOfBounds`], including for an empty window.
+    pub(crate) fn window_axis(
+        self,
+        axis: usize,
+        start: usize,
+        block_extent: usize,
+        extent: usize,
+    ) -> Result<ArraySliceAxis, BlockMappingError> {
+        DimensionValue::constant(extent).map_err(|source| BlockMappingError::InvalidArrayExtent { axis, source })?;
+        let limit = start
+            .checked_add(block_extent)
+            .filter(|&limit| limit <= MAX_DIMENSION_EXTENT)
+            .ok_or(BlockMappingError::WindowLimitOverflow { axis, start, block_extent })?;
+        if self == Self::InBounds && limit > extent {
+            return Err(BlockMappingError::OutOfBounds { axis, start, limit, extent });
+        }
+        Ok((start.min(extent)..limit.min(extent)).into())
+    }
 }
 
 impl Display for BoundaryPolicy {
@@ -164,36 +222,31 @@ impl BlockMapping {
     ///
     /// # Errors
     ///
-    /// Returns [`BlockMappingError::RankMismatch`] when the number of outputs differs from the block rank,
-    /// [`BlockMappingError::Overflow`] when a block extent exceeds [`MAX_DIMENSION_EXTENT`],
+    /// Returns [`BlockMappingError::OutputCountMismatch`] when the number of outputs differs from the block rank,
+    /// [`BlockMappingError::InvalidBlockExtent`] when a block extent exceeds [`MAX_DIMENSION_EXTENT`],
     /// [`BlockMappingError::UnsupportedOperation`] for an instruction that is not a regionless dimension operation, and
-    /// [`BlockMappingError::NonDimension`] for an atom that is not a dimension.
+    /// [`BlockMappingError::NonDimensionAtom`] for an atom that is not a dimension.
     pub fn new(
         program: FlatProgram<EagerContext<ArrayIrValue<Array>, ArrayIrOperation<Array>>>,
         block_shape: Vec<usize>,
         boundary_policy: BoundaryPolicy,
     ) -> Result<Self, BlockMappingError> {
-        if program.output_types().len() != block_shape.len() {
-            return Err(BlockMappingError::RankMismatch {
-                boundary: "output",
-                expected: block_shape.len(),
-                actual: program.output_types().len(),
-            });
-        }
-        for (axis, &extent) in block_shape.iter().enumerate() {
-            if extent > MAX_DIMENSION_EXTENT {
-                return Err(BlockMappingError::Overflow { boundary: "block shape", axis });
-            }
-        }
+        Self::validate_block_shape(&block_shape, program.output_ids().len())?;
         let region = program.entry_region_ref();
-        for instruction in region.instructions() {
+        for (index, instruction) in region.instructions().iter().enumerate() {
             if !matches!(instruction.operation(), ArrayIrOperation::Dimension(_)) || !instruction.regions().is_empty() {
-                return Err(BlockMappingError::UnsupportedOperation { operation: instruction.operation().name() });
+                return Err(BlockMappingError::UnsupportedOperation {
+                    instruction: InstructionId::new(region.id(), index),
+                    operation: instruction.operation().name(),
+                });
             }
         }
-        for (position, atom) in region.atoms().iter().enumerate() {
+        for (index, atom) in region.atoms().iter().enumerate() {
             if !matches!(atom.r#type().as_ref(), ArrayIrType::Dimension(_)) {
-                return Err(BlockMappingError::NonDimension { position, r#type: atom.r#type().into_owned() });
+                return Err(BlockMappingError::NonDimensionAtom {
+                    atom: AtomId::new(index),
+                    r#type: atom.r#type().into_owned(),
+                });
             }
         }
         Ok(Self { program, block_shape, boundary_policy })
@@ -216,8 +269,8 @@ impl BlockMapping {
     ///
     /// # Errors
     ///
-    /// Returns [`BlockMappingError::RankMismatch`] when the number of mapping outputs differs from
-    /// `block_shape.len()`, and [`BlockMappingError::Overflow`] when an extent in `block_shape` exceeds
+    /// Returns [`BlockMappingError::OutputCountMismatch`] when the number of mapping outputs differs from
+    /// `block_shape.len()`, and [`BlockMappingError::InvalidBlockExtent`] when an extent in `block_shape` exceeds
     /// [`MAX_DIMENSION_EXTENT`].
     pub fn with_block_shape(self, block_shape: Vec<usize>) -> Result<Self, BlockMappingError> {
         Self::new(self.program, block_shape, self.boundary_policy)
@@ -382,43 +435,29 @@ impl BlockMapping {
     ///
     /// Returns [`BlockMappingError::RankMismatch`] when `array_shape.len()` differs from [`Self::rank`],
     /// [`BlockMappingError::Program`] when interpreting the mapping program rejects `inputs` or fails a checked
-    /// dimension operation, [`BlockMappingError::Overflow`] when an extent in `array_shape` or a computed window limit
-    /// exceeds [`MAX_DIMENSION_EXTENT`], and [`BlockMappingError::OutOfBounds`] when a window extends beyond
+    /// dimension operation, [`BlockMappingError::InvalidArrayExtent`] when an extent in `array_shape` exceeds
+    /// [`MAX_DIMENSION_EXTENT`], [`BlockMappingError::WindowLimitOverflow`] when a computed window limit exceeds
+    /// that maximum, and [`BlockMappingError::OutOfBounds`] when a window extends beyond
     /// `array_shape` under [`BoundaryPolicy::InBounds`].
     pub fn evaluate(&self, inputs: &[DimensionValue], array_shape: &[usize]) -> Result<BlockWindow, BlockMappingError> {
-        if array_shape.len() != self.block_shape.len() {
-            return Err(BlockMappingError::RankMismatch {
-                boundary: "array shape",
-                expected: self.block_shape.len(),
-                actual: array_shape.len(),
-            });
+        if array_shape.len() != self.rank() {
+            return Err(BlockMappingError::RankMismatch { block_rank: self.rank(), array_rank: array_shape.len() });
         }
         let outputs = self.program.interpret(inputs.iter().cloned().map(ArrayIrValue::Dimension).collect())?;
         let mut starts = Vec::with_capacity(outputs.len());
         let mut axes = Vec::with_capacity(outputs.len());
         let mut requires_mask = false;
-        for (axis, ((output, &size), &extent)) in
+        for (axis, ((output, &block_extent), &extent)) in
             outputs.into_iter().zip(&self.block_shape).zip(array_shape).enumerate()
         {
-            if extent > MAX_DIMENSION_EXTENT {
-                return Err(BlockMappingError::Overflow { boundary: "array shape", axis });
-            }
             let ArrayIrValue::Dimension(start) = output else {
                 unreachable!("validated mapping outputs are dimensions");
             };
             let start = start.extent();
-            let limit = start
-                .checked_add(size)
-                .filter(|&limit| limit <= MAX_DIMENSION_EXTENT)
-                .ok_or(BlockMappingError::Overflow { boundary: "window limit", axis })?;
-            if start > extent || limit > extent {
-                if self.boundary_policy == BoundaryPolicy::InBounds {
-                    return Err(BlockMappingError::OutOfBounds { axis, start, limit, extent });
-                }
-                requires_mask = true;
-            }
+            let valid_axis = self.boundary_policy.window_axis(axis, start, block_extent, extent)?;
+            requires_mask |= valid_axis.start() != start || valid_axis.size() != block_extent;
             starts.push(start);
-            axes.push(ArraySliceAxis::new(start.min(extent), limit.min(extent) - start.min(extent), 1));
+            axes.push(valid_axis);
         }
         Ok(BlockWindow { starts, valid_transform: ArrayReferenceTransform::Slice { axes }, requires_mask })
     }
@@ -440,17 +479,18 @@ impl BlockMapping {
     ///
     /// # Errors
     ///
-    /// Returns [`BlockMappingError::SpecializationValueCount`] when `values` has more elements than the mapping has
-    /// inputs, and [`BlockMappingError::Program`] when a value lies outside the bounds of its parameter, when bound
-    /// values disagree on a shared identity or share one with a remaining input, when checked arithmetic over constant
+    /// Returns [`BlockMappingError::TooManySpecializationValues`] when `values` has more elements than the mapping
+    /// has inputs, [`BlockMappingError::SharedSpecializationIdentity`] when a bound input shares a dimension
+    /// identity with a remaining input, and [`BlockMappingError::Program`] when a value lies outside the bounds
+    /// of its parameter, when bound values disagree on a shared identity, when checked arithmetic over constant
     /// inputs fails (e.g., overflow, underflow of a plain subtraction, or division by zero), and when a rebuilt
     /// operation rejects the bounds of its actual inputs (e.g., a subtraction whose right-hand side input always
     /// exceeds its left-hand side input).
     pub fn specialize(&self, values: &[DimensionValue]) -> Result<Self, BlockMappingError> {
-        let input_count = self.program.input_types().len();
+        let input_count = self.program.input_ids().len();
         let remaining = input_count
             .checked_sub(values.len())
-            .ok_or(BlockMappingError::SpecializationValueCount { inputs: input_count, values: values.len() })?;
+            .ok_or(BlockMappingError::TooManySpecializationValues { input_count, value_count: values.len() })?;
         let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
 
         // Each source atom maps to an atom of the new program, to a constant value, or to both. Remaining inputs are
@@ -469,10 +509,10 @@ impl BlockMapping {
             for (input, r#type) in self.program.input_types().iter().take(remaining).enumerate() {
                 let ArrayIrType::Dimension(r#type) = r#type else { unreachable!() };
                 if formal.variable().is_some() && r#type.variable() == formal.variable() {
-                    return Err(ProgramError::from(TypeError::invalid(format!(
-                        "block mapping parameter {position} shares a dimension identity with remaining input {input}",
-                    )))
-                    .into());
+                    return Err(BlockMappingError::SharedSpecializationIdentity {
+                        bound_input: position,
+                        remaining_input: input,
+                    });
                 }
             }
             let value = DimensionValue::new(formal.clone(), value.extent())
@@ -797,6 +837,19 @@ impl BlockMapping {
         )
     }
 
+    /// Validates the number of starts and the block extents before constructing a mapping or computing starts from
+    /// block indices.
+    pub(crate) fn validate_block_shape(block_shape: &[usize], output_count: usize) -> Result<(), BlockMappingError> {
+        if output_count != block_shape.len() {
+            return Err(BlockMappingError::OutputCountMismatch { expected: block_shape.len(), actual: output_count });
+        }
+        for (axis, &extent) in block_shape.iter().enumerate() {
+            DimensionValue::constant(extent)
+                .map_err(|source| BlockMappingError::InvalidBlockExtent { axis, source })?;
+        }
+        Ok(())
+    }
+
     /// Encodes this [`BlockMapping`] into its serialized program, block shape, and boundary policy using `encoder`.
     pub(crate) fn encode(
         &self,
@@ -912,13 +965,14 @@ impl BlockWindow {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::error::Error as _;
     use std::hash::DefaultHasher;
 
     use indoc::indoc;
     use pretty_assertions::assert_eq;
     use ryft_core::{
-        ArrayType, ConstantOperation, DataType, DimensionBounds, DimensionError, DimensionType, DimensionVariable,
-        EffectClass, EffectClasses, ParameterError, ReferenceType, SaturatingSubOperation, ZERO_OPERATION_NAME,
+        ArrayType, ConstantOperation, DataType, DimensionBounds, DimensionType, DimensionVariable, EffectClass,
+        EffectClasses, ParameterError, ReferenceType, RegionId, SaturatingSubOperation, ZERO_OPERATION_NAME,
         ZeroOperation,
     };
 
@@ -962,33 +1016,56 @@ mod tests {
     #[test]
     fn test_block_mapping_error() {
         assert_eq!(
-            BlockMappingError::Program(ProgramError::from(TypeError::invalid("invalid mapping"))).to_string(),
+            BlockMappingError::from(ProgramError::from(TypeError::invalid("invalid mapping"))).to_string(),
             "invalid mapping",
         );
         let r#type = ArrayIrType::Array(ArrayType::scalar(DataType::I32));
         assert_eq!(
-            BlockMappingError::NonDimension { position: 1, r#type }.to_string(),
-            "block mapping atom 1 must be a dimension, but has type `i32[]`",
+            BlockMappingError::NonDimensionAtom { atom: AtomId::new(1), r#type }.to_string(),
+            "block mapping atom `%1` must be a dimension, but has type `i32[]`",
+        );
+        let instruction = InstructionId::new(RegionId::new(1), 2);
+        assert_eq!(
+            BlockMappingError::UnsupportedOperation { instruction, operation: ZERO_OPERATION_NAME }.to_string(),
+            format!(
+                "block mapping instruction ^1[2] applies `{ZERO_OPERATION_NAME}`, which is not a supported straight-line \
+                 dimension operation",
+            ),
         );
         assert_eq!(
-            BlockMappingError::UnsupportedOperation { operation: ZERO_OPERATION_NAME }.to_string(),
-            "block mapping operation `zero` is not a supported straight-line dimension operation",
+            BlockMappingError::OutputCountMismatch { expected: 2, actual: 1 }.to_string(),
+            "block mapping output count 1 differs from block rank 2",
         );
         assert_eq!(
-            BlockMappingError::RankMismatch { boundary: "output", expected: 2, actual: 1 }.to_string(),
-            "block mapping output has rank 1, but the block shape has rank 2",
+            BlockMappingError::RankMismatch { block_rank: 1, array_rank: 2 }.to_string(),
+            "block shape has rank 1 but the array has rank 2",
         );
         assert_eq!(
-            BlockMappingError::SpecializationValueCount { inputs: 1, values: 2 }.to_string(),
+            BlockMappingError::TooManySpecializationValues { input_count: 1, value_count: 2 }.to_string(),
             "block mapping specialization value count 2 exceeds the mapping input count 1",
         );
         assert_eq!(
-            BlockMappingError::Overflow { boundary: "window limit", axis: 0 }.to_string(),
-            format!("block mapping window limit at axis 0 exceeds the maximum dimension extent {MAX_DIMENSION_EXTENT}"),
+            BlockMappingError::SharedSpecializationIdentity { bound_input: 2, remaining_input: 1 }.to_string(),
+            "block mapping input 2 shares a dimension identity with remaining input 1",
+        );
+        let source = DimensionError::ExtentExceedsBackendWidth { value: 5, maximum: 4 };
+        let block = BlockMappingError::InvalidBlockExtent { axis: 0, source: source.clone() };
+        assert_eq!(block.to_string(), "invalid block extent on axis 0: dimension extent 5 exceeds backend maximum 4");
+        assert_eq!(block.source().and_then(|error| error.downcast_ref::<DimensionError>()), Some(&source));
+        let array = BlockMappingError::InvalidArrayExtent { axis: 1, source: source.clone() };
+        assert_eq!(array.to_string(), "invalid array extent on axis 1: dimension extent 5 exceeds backend maximum 4");
+        assert_eq!(array.source().and_then(|error| error.downcast_ref::<DimensionError>()), Some(&source));
+        assert_eq!(
+            BlockMappingError::WindowLimitOverflow { axis: 1, start: MAX_DIMENSION_EXTENT, block_extent: 4 }
+                .to_string(),
+            format!(
+                "window start {MAX_DIMENSION_EXTENT} plus block extent 4 exceeds the maximum dimension extent \
+                 {MAX_DIMENSION_EXTENT} on array axis 1",
+            ),
         );
         assert_eq!(
             BlockMappingError::OutOfBounds { axis: 0, start: 8, limit: 12, extent: 10 }.to_string(),
-            "block mapping selects `8..12` outside extent 10 on array axis 0",
+            "block window `8..12` extends beyond extent 10 on array axis 0",
         );
     }
 
@@ -1026,12 +1103,17 @@ mod tests {
     fn test_block_mapping_new_rejects_shape_errors() {
         assert_eq!(
             BlockMapping::new(identity_program(1), vec![4, 8], BoundaryPolicy::InBounds),
-            Err(BlockMappingError::RankMismatch { boundary: "output", expected: 2, actual: 1 }),
+            Err(BlockMappingError::OutputCountMismatch { expected: 2, actual: 1 }),
         );
-        assert_eq!(
-            BlockMapping::new(identity_program(1), vec![MAX_DIMENSION_EXTENT + 1], BoundaryPolicy::InBounds),
-            Err(BlockMappingError::Overflow { boundary: "block shape", axis: 0 }),
-        );
+        if let Some(value) = MAX_DIMENSION_EXTENT.checked_add(1) {
+            assert_eq!(
+                BlockMapping::new(identity_program(1), vec![value], BoundaryPolicy::InBounds),
+                Err(BlockMappingError::InvalidBlockExtent {
+                    axis: 0,
+                    source: DimensionError::ExtentExceedsBackendWidth { value, maximum: MAX_DIMENSION_EXTENT },
+                }),
+            );
+        }
     }
 
     #[test]
@@ -1039,12 +1121,12 @@ mod tests {
         let array_type = ArrayType::scalar(DataType::I32);
         for r#type in [ArrayIrType::Array(array_type.clone()), ReferenceType::new(array_type).into()] {
             let mut builder = ProgramBuilder::new();
-            builder.add_input(r#type.clone());
-            let output = builder.add_constant(ArrayIrValue::Dimension(DimensionValue::constant(0).unwrap()));
-            let program = builder.build(vec![output], vec![Placeholder], vec![Placeholder]).unwrap();
+            let output = builder.add_input(DimensionType::new("start", DimensionBounds::unbounded()).into());
+            let atom = builder.add_input(r#type.clone());
+            let program = builder.build(vec![output], vec![Placeholder; 2], vec![Placeholder]).unwrap();
             assert_eq!(
                 BlockMapping::new(program, vec![1], BoundaryPolicy::InBounds),
-                Err(BlockMappingError::NonDimension { position: 0, r#type }),
+                Err(BlockMappingError::NonDimensionAtom { atom, r#type }),
             );
         }
     }
@@ -1052,14 +1134,17 @@ mod tests {
     #[test]
     fn test_block_mapping_new_rejects_unused_array_operations() {
         let mut builder = ProgramBuilder::new();
-        let output = builder.add_constant(ArrayIrValue::Dimension(DimensionValue::constant(0).unwrap()));
+        let output = builder
+            .add_instruction(ConstantOperation::new(DimensionValue::constant(0).unwrap()), vec![], vec![], None)
+            .unwrap()[0];
         builder
             .add_instruction(ZeroOperation::new(ArrayType::scalar(DataType::I32)), Vec::new(), Vec::new(), None)
             .unwrap();
         let program = builder.build(vec![output], Vec::new(), vec![Placeholder]).unwrap();
+        let instruction = InstructionId::new(program.entry_region_ref().id(), 1);
         assert_eq!(
             BlockMapping::new(program, vec![1], BoundaryPolicy::Masked),
-            Err(BlockMappingError::UnsupportedOperation { operation: ZERO_OPERATION_NAME }),
+            Err(BlockMappingError::UnsupportedOperation { instruction, operation: ZERO_OPERATION_NAME }),
         );
     }
 
@@ -1073,12 +1158,17 @@ mod tests {
         assert_eq!(updated.boundary_policy(), BoundaryPolicy::Masked);
         assert_eq!(
             mapping.clone().with_block_shape(vec![4]),
-            Err(BlockMappingError::RankMismatch { boundary: "output", expected: 1, actual: 2 }),
+            Err(BlockMappingError::OutputCountMismatch { expected: 1, actual: 2 }),
         );
-        assert_eq!(
-            mapping.with_block_shape(vec![4, MAX_DIMENSION_EXTENT + 1]),
-            Err(BlockMappingError::Overflow { boundary: "block shape", axis: 1 }),
-        );
+        if let Some(value) = MAX_DIMENSION_EXTENT.checked_add(1) {
+            assert_eq!(
+                mapping.with_block_shape(vec![4, value]),
+                Err(BlockMappingError::InvalidBlockExtent {
+                    axis: 1,
+                    source: DimensionError::ExtentExceedsBackendWidth { value, maximum: MAX_DIMENSION_EXTENT },
+                }),
+            );
+        }
     }
 
     #[test]
@@ -1315,7 +1405,9 @@ mod tests {
         assert!(in_bounds.has_total_windows(&Shape::new(vec![Dimension::Static(4)])));
         assert!(!in_bounds.has_total_windows(&Shape::new(vec![Dimension::Static(3)])));
         assert!(!in_bounds.has_total_windows(&Shape::new(vec![Dimension::Static(4), Dimension::Static(4)])));
-        assert!(!in_bounds.has_total_windows(&Shape::new(vec![Dimension::Static(MAX_DIMENSION_EXTENT + 1)])));
+        if let Some(extent) = MAX_DIMENSION_EXTENT.checked_add(1) {
+            assert!(!in_bounds.has_total_windows(&Shape::new(vec![Dimension::Static(extent)])));
+        }
 
         let bounded_extent = DimensionVariable::new("extent", DimensionBounds::new(4, Some(9)).unwrap());
         assert!(in_bounds.has_total_windows(&Shape::new(vec![Dimension::Dynamic(bounded_extent)])));
@@ -1381,23 +1473,55 @@ mod tests {
     }
 
     #[test]
-    fn test_block_mapping_evaluate_rejects_unmasked_bounds_and_overflow() {
-        let mapping = BlockMapping::new(identity_program(1), vec![4], BoundaryPolicy::InBounds).unwrap();
+    fn test_block_mapping_evaluate_zero_extent_block() -> Result<(), BlockMappingError> {
+        let mapping = BlockMapping::new(identity_program(1), vec![0], BoundaryPolicy::InBounds)?;
+        let at_end = inputs(&mapping, &[4]);
+        let past_end = inputs(&mapping, &[5]);
+        assert!(!mapping.evaluate(&at_end, &[4])?.requires_mask());
         assert_eq!(
-            mapping.evaluate(&inputs(&mapping, &[8]), &[10]),
-            Err(BlockMappingError::OutOfBounds { axis: 0, start: 8, limit: 12, extent: 10 }),
+            mapping.evaluate(&past_end, &[4]),
+            Err(BlockMappingError::OutOfBounds { axis: 0, start: 5, limit: 5, extent: 4 }),
         );
+        let masked = mapping.with_boundary_policy(BoundaryPolicy::Masked);
+        let window = masked.evaluate(&past_end, &[4])?;
+        assert_eq!(window.starts(), &[5]);
+        assert_eq!(window.valid_axes(), &[ArraySliceAxis::new(4, 0, 1)]);
+        assert!(window.requires_mask());
+        Ok(())
+    }
+
+    #[test]
+    fn test_block_mapping_evaluate_rejects_invalid_windows() -> Result<(), BlockMappingError> {
+        let mapping = BlockMapping::new(identity_program(2), vec![1, 4], BoundaryPolicy::InBounds)?;
         assert_eq!(
-            mapping.evaluate(&inputs(&mapping, &[MAX_DIMENSION_EXTENT]), &[MAX_DIMENSION_EXTENT]),
-            Err(BlockMappingError::Overflow { boundary: "window limit", axis: 0 }),
+            mapping.evaluate(&inputs(&mapping, &[0, 8]), &[1, 10]),
+            Err(BlockMappingError::OutOfBounds { axis: 1, start: 8, limit: 12, extent: 10 }),
         );
-        assert_eq!(
-            mapping.evaluate(&inputs(&mapping, &[0]), &[MAX_DIMENSION_EXTENT + 1]),
-            Err(BlockMappingError::Overflow { boundary: "array shape", axis: 0 }),
-        );
+        for policy in [BoundaryPolicy::InBounds, BoundaryPolicy::Masked] {
+            let mapping = mapping.clone().with_boundary_policy(policy);
+            assert_eq!(
+                mapping.evaluate(&inputs(&mapping, &[0, MAX_DIMENSION_EXTENT]), &[1, MAX_DIMENSION_EXTENT]),
+                Err(BlockMappingError::WindowLimitOverflow { axis: 1, start: MAX_DIMENSION_EXTENT, block_extent: 4 }),
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_block_mapping_evaluate_rejects_invalid_shape_and_inputs() -> Result<(), BlockMappingError> {
+        let mapping = BlockMapping::new(identity_program(1), vec![4], BoundaryPolicy::InBounds)?;
+        if let Some(value) = MAX_DIMENSION_EXTENT.checked_add(1) {
+            assert_eq!(
+                mapping.evaluate(&inputs(&mapping, &[0]), &[value]),
+                Err(BlockMappingError::InvalidArrayExtent {
+                    axis: 0,
+                    source: DimensionError::ExtentExceedsBackendWidth { value, maximum: MAX_DIMENSION_EXTENT },
+                }),
+            );
+        }
         assert_eq!(
             mapping.evaluate(&inputs(&mapping, &[0]), &[4, 4]),
-            Err(BlockMappingError::RankMismatch { boundary: "array shape", expected: 1, actual: 2 }),
+            Err(BlockMappingError::RankMismatch { block_rank: 1, array_rank: 2 }),
         );
         assert_eq!(
             mapping.evaluate(&[], &[4]),
@@ -1406,6 +1530,7 @@ mod tests {
                 right_structure: "[]".to_owned(),
             }))),
         );
+        Ok(())
     }
 
     #[test]
@@ -1505,9 +1630,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             mapping.specialize(&[DimensionValue::constant(1).unwrap()]),
-            Err(BlockMappingError::Program(ProgramError::from(TypeError::invalid(
-                "block mapping parameter 1 shares a dimension identity with remaining input 0",
-            )))),
+            Err(BlockMappingError::SharedSpecializationIdentity { bound_input: 1, remaining_input: 0 }),
         );
     }
 
@@ -1516,7 +1639,7 @@ mod tests {
         let mapping = BlockMapping::new(identity_program(1), vec![1], BoundaryPolicy::InBounds).unwrap();
         assert_eq!(
             mapping.specialize(&[DimensionValue::constant(1).unwrap(), DimensionValue::constant(2).unwrap()]),
-            Err(BlockMappingError::SpecializationValueCount { inputs: 1, values: 2 }),
+            Err(BlockMappingError::TooManySpecializationValues { input_count: 1, value_count: 2 }),
         );
     }
 
@@ -1855,10 +1978,12 @@ mod tests {
             &[Dimension::Static(0)],
             &Shape::new(vec![Dimension::Static(4), Dimension::Static(4)]),
         ));
-        assert!(!mapping.has_total_windows_for_grid(
-            &[Dimension::Static(0)],
-            &Shape::new(vec![Dimension::Static(MAX_DIMENSION_EXTENT + 1)]),
-        ));
+        if let Some(extent) = MAX_DIMENSION_EXTENT.checked_add(1) {
+            assert!(
+                !mapping
+                    .has_total_windows_for_grid(&[Dimension::Static(0)], &Shape::new(vec![Dimension::Static(extent)]),)
+            );
+        }
         assert!(!mapping.has_total_windows_for_grid(
             &[Dimension::Static(0)],
             &Shape::new(vec![Dimension::Dynamic(DimensionVariable::new("extent", DimensionBounds::unbounded()))]),
@@ -2113,11 +2238,10 @@ mod tests {
         assert_eq!(decoded.block_shape(), &[4, 8]);
         assert_eq!(decoded.boundary_policy(), BoundaryPolicy::Masked);
 
-        // Decoding revalidates block rank agreement through `BlockMapping::new`.
+        // Decoding revalidates the mapping's output count against the block rank.
         assert_eq!(
             BlockMapping::decode(program, vec![4], BoundaryPolicy::Masked, &decoder),
-            Err(KernelSerializationError::Kernel(KernelError::Mapping(BlockMappingError::RankMismatch {
-                boundary: "output",
+            Err(KernelSerializationError::Kernel(KernelError::Mapping(BlockMappingError::OutputCountMismatch {
                 expected: 1,
                 actual: 2,
             }))),
