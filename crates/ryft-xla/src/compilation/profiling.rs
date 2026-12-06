@@ -531,24 +531,22 @@ where
         }
     }
 
-    // TODO(eaplatanios): Review from here onwards.
-
     /// Locks and returns the [`ProfileGuidedOptimizationLifecycle`] of this function.
     fn lifecycle(&self) -> MutexGuard<'_, ProfileGuidedOptimizationLifecycle<ExecutableFunction<Input, Output>>> {
         self.state.lifecycle.lock().expect("profile-guided lifecycle mutex should not be poisoned")
     }
 
     /// Claims the index of this call and, when the call is a checkpoint of the agreement among the processes of the
-    /// program (refer to [`ProfileGuidedFunction`]), takes part in it, so that the dispatch that the call claims next
-    /// is the one that every process claims. The checkpoint mutex serializes concurrent calls until the processes
-    /// decide, and the lifecycle mutex is held only to read and update the lifecycle.
+    /// program, takes part in it, so that the dispatch that the call claims next is the one that every process claims.
+    /// The checkpoint mutex serializes concurrent calls until the processes decide, and the lifecycle mutex is held
+    /// only to read and update the lifecycle.
     ///
     /// Every other process publishes its contribution first. The leader collects them unless it restored a persisted
     /// profile, publishes its proposal, and acts on the proposal that it reads back, because a proposal of another
-    /// handle of the same program may precede it. Every other process acts on the proposal that it receives. No
-    /// process switches without a commit decision, which only the leader publishes after it read a commit vote of
-    /// every other process, so a process that has not voted to commit can stop on its own. It also publishes its stop
-    /// as the decision, so that the others stop as well.
+    /// handle of the same program may precede it. Every other process acts on the proposal that it receives. No process
+    /// switches without a commit decision, which only the leader publishes after it read a commit vote of every other
+    /// process, so a process that has not voted to commit can stop on its own. It also publishes its stop as the
+    /// decision, so that the others stop as well.
     ///
     /// # Errors
     ///
@@ -558,20 +556,25 @@ where
         if self.lifecycle().settled {
             return Ok(());
         }
+
         let Some(agreement) = self.agreement() else {
             return Ok(());
         };
+
         let mut next_call =
             self.state.checkpoint.lock().expect("profile-guided checkpoint mutex should not be poisoned");
         let call = *next_call;
         *next_call += 1;
+
         let (settled, undecided) = {
             let lifecycle = self.lifecycle();
             (lifecycle.settled, lifecycle.undecided)
         };
+
         if settled || call < self.state.options.profile_count {
             return Ok(());
         }
+
         let statistics = &self.state.statistics;
         let abort = |reason: String| {
             if self.lifecycle().aborted(reason) {
@@ -602,6 +605,7 @@ where
                     failure,
                 )
             };
+
             let proposal = if agreement.is_leader() {
                 let proposal = match (restored, failure) {
                     (Some(profile), _) => ProfileGuidedOptimizationRecord::Candidate { profile },
@@ -622,6 +626,7 @@ where
                     (None, Some(profile)) => ProfileGuidedOptimizationRecord::Candidate { profile },
                     (None, None) => ProfileGuidedOptimizationRecord::Continue,
                 };
+
                 let contributed = agreement
                     .publish(&format!("/profile/{call}/{}", agreement.exchange.process_index()), &contribution);
                 match contributed {
@@ -638,16 +643,18 @@ where
                         return Ok(());
                     }
                 }
+
                 let timeout = 2 * agreement.timeout;
                 match agreement.receive(&suffix, timeout) {
                     Ok(Some(proposal)) => Ok(proposal),
                     Ok(None) => Err(format!(
-                        "process {} published no proposal for call {call} within {timeout:?}",
-                        agreement.leader,
+                        "process {} published no proposal for call {} within {:?}",
+                        agreement.leader, call, timeout,
                     )),
                     Err(error) => Err(format!("receiving the proposal for call {call} failed: {error}")),
                 }
             };
+
             let profile = match proposal {
                 Ok(ProfileGuidedOptimizationRecord::Continue) => return Ok(()),
                 Ok(ProfileGuidedOptimizationRecord::Candidate { profile }) => profile,
@@ -675,6 +682,7 @@ where
                         .map_err(|error| format!("compiling the proposed candidate failed: {error}"))
                 }
             };
+
             let decision = if agreement.is_leader() {
                 Some(compiled.as_ref().map(|_| ()).map_err(Clone::clone).and_then(|()| agreement.collect_votes()))
             } else {
@@ -697,7 +705,9 @@ where
                     (_, Ok(_)) => None,
                 }
             };
+
             self.lifecycle().decision_pending(compiled.ok().map(|optimized| (profile, optimized)));
+
             decision
         };
 
@@ -718,8 +728,11 @@ where
             }
             Err(reason) => abort(reason),
         }
+
         Ok(())
     }
+
+    // TODO(eaplatanios): Review from here onwards.
 
     /// Executes `executable`, which is the baseline, under the profiler and records the resulting profile, recompiling
     /// once enough profiles were collected. A profiler that cannot be created or started fails the attempt, and the
@@ -1381,15 +1394,14 @@ impl ProfileGuidedOptimizationRecord {
 }
 
 /// Agreement among the processes of a program whose mesh includes devices of several processes on whether and at which
-/// call they switch from the baseline to an executable compiled with one profile (refer to [`ProfileGuidedFunction`]
-/// for the protocol). It addresses its records in the artifact exchange by [`PROFILE_EXCHANGE_KEY_PREFIX`], the
-/// persistent key of the profile, and a suffix, which is `/profile/` followed by the index of the call, `/`, and the
-/// index of the process for the contributions of the other processes, `/proposal/` followed by the index of the call
-/// for the proposals of the leader, `/vote/` followed by the index of the process for the votes of the other processes,
-/// and `/decision` for the decision. The first record published for a key is authoritative, so a process reads every
-/// record that it publishes back and acts on what it reads. This is also how a second handle of the same program
-/// converges to the outcome of the first one, whose records outlive it. JAX shares one profile in the same way, which
-/// the process that owns the lowest device publishes (refer to `_share_fdo_profiles` in `jax/_src/compiler.py`).
+/// call they switch from the baseline to an executable compiled with one profile. It addresses its records in the
+/// artifact exchange by [`PROFILE_EXCHANGE_KEY_PREFIX`], the persistent key of the profile, and a suffix, which is
+/// `/profile/` followed by the index of the call, `/`, and the index of the process for the contributions of the other
+/// processes, `/proposal/` followed by the index of the call for the proposals of the leader, `/vote/` followed by the
+/// index of the process for the votes of the other processes, and `/decision` for the decision. The first record
+/// published for a key is authoritative, so a process reads every record that it publishes back and acts on what it
+/// reads. This is also how a second handle of the same program converges to the outcome of the first one, whose records
+/// outlive it. JAX shares one profile in the same way, which the process that owns the lowest device publishes.
 struct ProfileGuidedOptimizationAgreement<'o> {
     /// Artifact exchange of the compilation cache of the session.
     exchange: &'o dyn CompilationArtifactExchange,
@@ -1399,7 +1411,7 @@ struct ProfileGuidedOptimizationAgreement<'o> {
     key: Vec<u8>,
 
     /// Index of the process that profiles, proposes, and decides, which is the lowest process of the mesh and the
-    /// exchange leader of the baseline program (refer to [`CompilationCacheDomain::artifact_exchange_leader`]).
+    /// exchange leader of the baseline program.
     leader: usize,
 
     /// Indices of the other processes of the mesh, which contribute profiles and vote.
@@ -1457,9 +1469,9 @@ impl<'o> ProfileGuidedOptimizationAgreement<'o> {
             .transpose()
     }
 
-    /// Collects the contribution of every follower for `call`, all within one timeout, and returns the proposal of the
-    /// leader whose own contribution is `own`, which is [`None`] while it still needs profiles. The proposal is an
-    /// abort when a contribution is missing, cannot be read, or is an abort, and otherwise a continuation while any
+    /// Collects the contribution of every follower for `call`, all within one timeout, and returns the proposal of
+    /// the leader whose own contribution is `own`, which is [`None`] while it still needs profiles. The proposal is
+    /// an abort when a contribution is missing, cannot be read, or is an abort, and otherwise a continuation while any
     /// process, the leader included, still needs profiles. Once every process contributed a profile, the proposal is
     /// the candidate whose profile merges all contributions at `percentile`, or an abort when they cannot be merged.
     fn collect_contributions(
@@ -1488,13 +1500,13 @@ impl<'o> ProfileGuidedOptimizationAgreement<'o> {
                 }
                 Ok(None) => {
                     return abort(format!(
-                        "process {follower} published no profile for call {call} within {:?}",
-                        self.timeout,
+                        "process {} published no profile for call {} within {:?}",
+                        follower, call, self.timeout,
                     ));
                 }
                 Err(error) => {
                     return abort(format!(
-                        "receiving the profile of process {follower} for call {call} failed: {error}"
+                        "receiving the profile of process {follower} for call {call} failed: {error}",
                     ));
                 }
             }
@@ -1508,9 +1520,9 @@ impl<'o> ProfileGuidedOptimizationAgreement<'o> {
         }
     }
 
-    /// Waits for the vote of every follower, all within one timeout, as the leader does after it proposed a
-    /// candidate. Returns the reason to abort when a follower voted to abort, published no vote in time, or published
-    /// a vote that cannot be read.
+    /// Waits for the vote of every follower, all within one timeout, as the leader does after it proposed a candidate.
+    /// Returns the reason to abort when a follower voted to abort, published no vote in time, or published a vote that
+    /// cannot be read.
     fn collect_votes(&self) -> Result<(), String> {
         let deadline = Instant::now() + self.timeout;
         for follower in &self.followers {
@@ -1558,6 +1570,7 @@ impl<'o> ProfileGuidedOptimizationAgreement<'o> {
                 }
             },
         };
+
         let decided = decided.and_then(|decision| match decision {
             ProfileGuidedOptimizationRecord::Commit => Ok(Ok(())),
             ProfileGuidedOptimizationRecord::Abort { reason } => Ok(Err(reason)),
@@ -1567,6 +1580,7 @@ impl<'o> ProfileGuidedOptimizationAgreement<'o> {
                 })
             }
         });
+
         decided.map_err(|error| {
             ProgramError::InvalidArgument {
                 message: format!(

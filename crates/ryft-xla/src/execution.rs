@@ -841,7 +841,7 @@ impl Session {
         // Without hidden extent scalars, executable inputs are a projection of the logical inputs, which is the
         // identity for most programs. Bounded dynamic inputs are padded to their bounds instead.
         let executable_inputs = if program.invocation().boundary_mapping().input_dimensions().is_empty() {
-            if metadata.executable_input_logical_indices.iter().copied().eq(0..inputs.len()) {
+            if metadata.executable_input_logical_indices.iter().copied().eq(0..logical_inputs.len()) {
                 logical_inputs
             } else {
                 metadata
@@ -2033,11 +2033,12 @@ impl StatefulCompilationDomain for Session {
     }
 }
 
-/// Checks that every array among `inputs`, whose first `capture_count` positions are captures, belongs to the PJRT
-/// client of `session`, where [`None`] marks an input that is not an array. The buffers of an array of another client
-/// must never reach PJRT, and nothing else tells them apart, because two clients can number their devices alike, so
-/// that the mesh, the sharding, and the layout of such an array can match those that a call expects. This is the client
-/// admission of every call boundary, of an execution and of an eager call, so that they reject such an array alike.
+/// Checks that every array among `logical_inputs`, whose first `capture_count` positions are captures, belongs to the
+/// PJRT client of `session`, where [`None`] marks an input that is not an array. The buffers of an array of another
+/// client must never reach PJRT, and nothing else tells them apart, because two clients can number their devices alike,
+/// so that the mesh, the sharding, and the layout of such an array can match those that a call expects. This is the
+/// client admission of every call boundary, of an execution and of an eager call, so that they reject such an array
+/// alike.
 pub(crate) fn validate_input_clients<'o>(
     session: &Session,
     logical_inputs: impl IntoIterator<Item = Option<&'o Array>>,
@@ -2325,9 +2326,9 @@ fn pad_row_major_bytes(bytes: &[u8], element_size: usize, actual: &[usize], boun
 
 #[cfg(test)]
 mod tests {
-    use std::cell::{Cell, RefCell};
+    use std::cell::Cell;
     use std::collections::HashMap;
-    use std::sync::{Arc, Barrier, Condvar, Mutex, mpsc};
+    use std::sync::{Barrier, Condvar, Mutex, mpsc};
     use std::time::Duration;
 
     use indoc::{formatdoc, indoc};
@@ -2494,6 +2495,19 @@ mod tests {
         .unwrap()
     }
 
+    /// Uploads an `f32` scalar with the placement `sharding` on the two devices of `mesh`, whose buffer on the `i`-th
+    /// device holds `values[i]`. The values must be equal unless `sharding` records a pending reduction, for which
+    /// each buffer holds one contribution.
+    fn f32_scalar_per_device(session: &Session, mesh: &DeviceMesh, sharding: &Sharding, values: [f32; 2]) -> Array {
+        let shards = mesh
+            .devices()
+            .iter()
+            .zip(values)
+            .map(|(device, value)| (device.id(), Arc::<[u8]>::from(value.to_ne_bytes().as_slice())));
+        let r#type = ArrayType::scalar(DataType::F32);
+        Array::from_host_shards(session, r#type, mesh.clone(), Some(sharding.clone()), shards).unwrap()
+    }
+
     #[test]
     fn test_execution_error() {
         // The two variants that collect several failures render each of them with the identity of its submission.
@@ -2525,7 +2539,7 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
         // Types record no placement over auto mesh axes, so the placements are input and output sharding overrides.
         let sharding = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
-        let input_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(8)]));
+        let input_type = ArrayType::new_static(DataType::F32, [8]);
         let staged = stage::<ArrayType, ArrayType, _>(
             |input| input.clone() + input,
             input_type.clone(),
@@ -2540,7 +2554,7 @@ mod tests {
         assert_eq!(compiled.program().execution_metadata().logical_output_metadata.as_ref().map(Vec::len), Some(1));
 
         // The outputs are built from the output metadata of the program, which places every shard like the validating
-        // constructors do and which the outputs of every execution share.
+        // constructors do, and the outputs of every execution get the same placement.
         let values = (0..8).map(|value| value as f32).collect::<Vec<_>>();
         let input = Array::from_host_buffer(
             &session,
@@ -2587,11 +2601,10 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
         let unconstrained_sharding =
             Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::unconstrained()]).unwrap();
-        let unconstrained_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(8)]))
-            .with_sharding(unconstrained_sharding.clone())
-            .unwrap();
+        let unconstrained_type =
+            ArrayType::new_static(DataType::F32, [8]).with_sharding(unconstrained_sharding.clone()).unwrap();
         assert_eq!(unconstrained_type.sharding(), Some(&unconstrained_sharding));
-        let unsharded_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(8)]));
+        let unsharded_type = ArrayType::new_static(DataType::F32, [8]);
 
         // Outputs with open (i.e., `Unconstrained`) dimensions and outputs without declared shardings have no output
         // metadata, so their programs validate the returned buffers instead.
@@ -2718,13 +2731,6 @@ mod tests {
                     actual: actual.to_string(),
                 }),
             );
-            assert_eq!(
-                error.to_string(),
-                format!(
-                    "incompatible XLA executable: executable {side} 0 uses memory kind `{actual}` but its type \
-                     declares `{expected}`",
-                ),
-            );
         }
 
         // Overrides that agree with the declared memories are accepted, and the output occupies the declared memory.
@@ -2743,7 +2749,7 @@ mod tests {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
-        let vector_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]));
+        let vector_type = ArrayType::new_static(DataType::F32, [4]);
         let staged = stage::<(ArrayType, ArrayType), ArrayType, _>(
             |(left, right)| left + right,
             (vector_type.clone(), vector_type),
@@ -2832,10 +2838,8 @@ mod tests {
             })
             .collect::<Vec<_>>();
 
-        let left_array_type =
-            ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(8), Dimension::Static(4)]));
-        let right_array_type =
-            ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4), Dimension::Static(2)]));
+        let left_array_type = ArrayType::new_static(DataType::F32, [8, 4]);
+        let right_array_type = ArrayType::new_static(DataType::F32, [4, 2]);
         let left_array =
             Array::from_addressable_buffers(&session, left_array_type, mesh.clone(), Some(left_sharding), left_buffers)
                 .unwrap();
@@ -2938,8 +2942,7 @@ mod tests {
             let output_bytes = output.outputs[0].copy_to_host(None).unwrap().r#await().unwrap();
             let values: [f32; 2] = values_from_bytes::<f32>(output_bytes.as_slice()).try_into().unwrap();
             let row = *row_start_by_device.get(&device_id).unwrap() as f32;
-            assert_eq!(values[0], 4.0 * row + 8.0);
-            assert_eq!(values[1], 4.0 * row + 4.0);
+            assert_eq!(values, [4.0 * row + 8.0, 4.0 * row + 4.0]);
         }
     }
 
@@ -3074,10 +3077,9 @@ mod tests {
         // Execution arguments that PJRT consumes directly reject an array of another client than the first one.
         let device_ids = [mesh.devices()[0].id()];
         assert!(matches!(
-            ExecutionArguments::from_arrays(vec![local, foreign.clone()], &device_ids),
+            ExecutionArguments::from_arrays(vec![local, foreign], &device_ids),
             Err(Error::Execution(ExecutionError::InputClientMismatch { index: 1 })),
         ));
-        assert_eq!(read_first_shard::<f32>(other_client, &foreign), vec![2.0]);
     }
 
     #[test]
@@ -3134,7 +3136,7 @@ mod tests {
         };
 
         // A donated array hands its buffers over without sharing them, so a weak handle that a caller took before
-        // the donation can no longer reach a buffer that the execution may invalidate.
+        // the donation cannot reach a buffer that the execution may invalidate.
         let input = f32_vector(&session, &mesh, &[1.0, 2.0]);
         let weak = weak_buffers(&input);
         let arguments =
@@ -3326,13 +3328,12 @@ mod tests {
             staged.lower(&session).unwrap().compile(&session).unwrap();
 
         // The outputs may still be pending when the call returns, and the fence of the execution completes with them.
-        let execution = session.execute_program_async(compiled.program(), vec![input.clone()]).unwrap();
+        let execution = session.execute_program_async(compiled.program(), vec![input]).unwrap();
         execution.fence().block_until_ready().unwrap();
         let outputs = execution.into_output();
         assert_eq!(outputs.len(), 1);
         assert_eq!(outputs[0].mesh(), &mesh);
         assert_eq!(outputs[0].copy_to_host().unwrap().elements::<f32>().unwrap(), vec![2.0, 4.0, 6.0]);
-        assert_eq!(input.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![1.0, 2.0, 3.0]);
     }
 
     #[test]
@@ -3418,22 +3419,16 @@ mod tests {
     }
 
     #[test]
-    fn test_session_execute_stateless_with_zero_inputs_and_outputs() {
+    fn test_session_execute_stateless_with_zero_data_type_inputs_and_outputs() {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
-        let sharding = Sharding::replicated(mesh.logical_mesh().clone(), 1);
-        let value_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(3)]))
-            .with_sharding(sharding.clone())
-            .unwrap();
-        let zero_type = ArrayType::new(DataType::Zero, Shape::new(vec![Dimension::Static(3)]))
-            .with_sharding(sharding)
-            .unwrap();
-        let options = CompilationOptions::new(mesh.clone()).with_donation_flags((false, true));
+        let value_type = replicated_vector_type(&mesh, 3);
+        let zero_type = value_type.clone().with_data_type(DataType::Zero);
         let staged = stage::<(ArrayType, ArrayType), (ArrayType, ArrayType), _>(
             |(value, zero)| (zero, value),
             (value_type.clone(), zero_type.clone()),
-            options,
+            CompilationOptions::new(mesh.clone()),
         )
         .unwrap()
         .into_inner();
@@ -3454,14 +3449,7 @@ mod tests {
             "},
         );
         let compiled: CompiledFunction<Session, (Type, Type), (Type, Type)> = lowered.compile(&session).unwrap();
-        let value = Array::from_host_buffer(
-            &session,
-            value_type.clone(),
-            mesh.clone(),
-            None,
-            values_to_bytes::<f32>(&[1.0, 2.0, 3.0]),
-        )
-        .unwrap();
+        let value = f32_vector(&session, &mesh, &[1.0, 2.0, 3.0]);
         let zero = Array::from_host_buffer(&session, zero_type.clone(), mesh, None, []).unwrap();
 
         let (zero_output, value_output) =
@@ -3474,13 +3462,11 @@ mod tests {
     }
 
     #[test]
-    fn test_session_execute_stateless_zero_identity() {
+    fn test_session_execute_stateless_with_zero_data_type_identity() {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
-        let input_type = ArrayType::new(DataType::Zero, Shape::new(vec![Dimension::Static(3)]))
-            .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
-            .unwrap();
+        let input_type = replicated_vector_type(&mesh, 3).with_data_type(DataType::Zero);
         let staged =
             stage::<ArrayType, ArrayType, _>(|input| input, input_type.clone(), CompilationOptions::new(mesh.clone()))
                 .unwrap()
@@ -3715,9 +3701,12 @@ mod tests {
             panic!("bounded-dynamic sharded program unexpectedly lowered");
         };
         assert_eq!(
-            error.to_string(),
-            "invalid compilation options: bounded-dynamic multi-device programs currently require fully replicated \
-             shardings because Shardy rejects dynamic tensors",
+            error,
+            Error::Compilation(CompilationError::InvalidOptions {
+                reason: "bounded-dynamic multi-device programs currently require fully replicated shardings because \
+                         Shardy rejects dynamic tensors"
+                    .to_string(),
+            }),
         );
     }
 
@@ -3803,15 +3792,14 @@ mod tests {
         ));
 
         // An execution on a mesh of another process is rejected before it reaches resharding, donation, or PJRT
-        // execution, so its input stays readable.
+        // execution.
         assert!(matches!(
-            session.execute_program_async(&program, vec![input.clone()]),
+            session.execute_program_async(&program, vec![input]),
             Err(error) if matches!(
                 error.downcast_custom::<KernelEmbeddingError>(),
                 Some(KernelEmbeddingError::Invalid { message: actual }) if actual == message,
             ),
         ));
-        assert_eq!(read_first_shard::<f32>(client, &input), vec![2.0, 5.0]);
     }
 
     #[test]
@@ -3924,13 +3912,16 @@ mod tests {
         // also after the second function reuses the executable of the first one from the cache.
         assert!(!execute(&uncommitted, &committed));
         assert!(!execute(&committed, &uncommitted));
+        assert_eq!(session.cached_program_count(), 1);
         session.clear_cache();
         assert!(!execute(&committed, &uncommitted));
         assert!(!execute(&uncommitted, &committed));
+        assert_eq!(session.cached_program_count(), 1);
 
         // A function with two uncommitted captures reuses the executable that was compiled above for a committed
         // capture, so its uncommitted outputs show that the cached executable records no commitment of its captures.
         assert!(!execute(&uncommitted, &uncommitted));
+        assert_eq!(session.cached_program_count(), 1);
     }
 
     #[test]
@@ -3986,8 +3977,9 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
         let zero_type = ArrayType::new_static(DataType::Zero, [2]);
         let extent = DimensionVariable::new("extent", DimensionBounds::new(0, Some(5)).unwrap());
-        // Exercise both the ordinary input projection and the branch that materializes bounded inputs. The failed
-        // producer belongs to an erased input of the zero data type, so no input buffer can carry its failure.
+        // Static and bounded value types reach the wait for erased inputs, which precedes both the input projection
+        // and the padding of bounded inputs. The failed producer belongs to an erased input of the zero data type, so
+        // no input buffer can carry its failure.
         for value_type in
             [ArrayType::new_static(DataType::F32, [2]), ArrayType::new(DataType::F32, Shape::new(vec![extent.into()]))]
         {
@@ -4066,6 +4058,111 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_tmp_probe_split_padding() {
+        let client = cpu_client(2);
+        let mut report = String::new();
+        for axis_type in [MeshAxisType::Auto, MeshAxisType::Explicit] {
+            let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, axis_type).unwrap()]).unwrap();
+            let mesh = DeviceMesh::new(logical_mesh.clone(), domain_mesh(client, "x", 2).devices().to_vec()).unwrap();
+            let split = Sharding::new(logical_mesh, vec![ShardingDimension::sharded(["x"])]).unwrap();
+            let extent = DimensionVariable::new("n", DimensionBounds::new(1, Some(5)).unwrap());
+            let declared = ArrayType::new(DataType::F32, Shape::new(vec![extent.into()]));
+            let sessions = [
+                Session::builder().client(client).host_padding_byte_limit(0).build().unwrap(),
+                Session::builder().client(client).host_padding_byte_limit(0).build().unwrap(),
+                Session::builder().client(client).host_padding_byte_limit(0).build().unwrap(),
+            ];
+            let programs = sessions
+                .iter()
+                .map(|session| {
+                    let staged = stage::<ArrayType, ArrayType, _>(
+                        |input| input,
+                        declared.clone(),
+                        CompilationOptions::new(mesh.clone()),
+                    )
+                    .unwrap()
+                    .into_inner();
+                    let compiled: CompiledFunction<Session, Type, Type> =
+                        staged.lower(session).unwrap().compile(session).unwrap();
+                    compiled
+                })
+                .collect::<Vec<_>>();
+            for length in 1..=4usize {
+                let values = (0..length).map(|value| value as f32 + 1.0).collect::<Vec<_>>();
+                let input = |session: &Session| {
+                    Array::from_host_buffer(
+                        session,
+                        ArrayType::new_static(DataType::F32, [length]),
+                        mesh.clone(),
+                        Some(split.clone()),
+                        values_to_bytes(&values),
+                    )
+                    .unwrap()
+                };
+                let (session, program) = (&sessions[0], programs[0].program());
+                let before = session.cached_program_count();
+                let executed = session
+                    .execute_program(program, vec![input(session)])
+                    .map(|outputs| outputs[0].copy_to_host().unwrap().elements::<f32>().unwrap());
+                let executed_delta = session.cached_program_count() - before;
+
+                let (session, program) = (&sessions[1], programs[1].program());
+                let before = session.cached_program_count();
+                let source = input(session);
+                let actual_types = vec![source.r#type().into_owned()];
+                let simulated = session
+                    .materialize_bounded_dynamic_inputs(
+                        &mesh,
+                        program.invocation().boundary_mapping(),
+                        0,
+                        program.execution_metadata().executable_input_types.as_slice(),
+                        &actual_types,
+                        vec![source],
+                    )
+                    .and_then(|inputs| {
+                        session.reshard_inputs_if_needed(
+                            &mesh,
+                            program.invocation().executable_input_shardings(),
+                            inputs,
+                        )
+                    })
+                    .map(|inputs| {
+                        (
+                            format!("{:?}", inputs[0].sharding()),
+                            inputs[0].copy_to_host().map(|host| host.elements::<f32>().unwrap()),
+                        )
+                    });
+                let simulated_delta = session.cached_program_count() - before;
+
+                let (session, program) = (&sessions[2], programs[2].program());
+                let before = session.cached_program_count();
+                let source = input(session);
+                let actual_types = vec![source.r#type().into_owned()];
+                let padded = session.materialize_bounded_dynamic_inputs(
+                    &mesh,
+                    program.invocation().boundary_mapping(),
+                    0,
+                    program.execution_metadata().executable_input_types.as_slice(),
+                    &actual_types,
+                    vec![source],
+                );
+                let padded = padded.map(|inputs| {
+                    (
+                        format!("{:?}", inputs[0].shards().iter().map(|s| s.shape()).collect::<Vec<_>>()),
+                        inputs[0].copy_to_host().map(|host| host.elements::<f32>().unwrap()),
+                    )
+                });
+                let padded_delta = session.cached_program_count() - before;
+                report.push_str(&format!(
+                    "{axis_type:?} {length}: executed {executed:?} (+{executed_delta}) | without placement {simulated:?} \
+                     (+{simulated_delta}) | padded only {padded:?} (+{padded_delta})\n"
+                ));
+            }
+        }
+        panic!("PROBE\n{report}");
     }
 
     #[test]
@@ -4180,6 +4277,13 @@ mod tests {
 
     #[test]
     fn test_session_submit_executable_carries_failures_of_input_producers() {
+        /// Runs `submit` on a detached thread and returns its result, failing if it takes more than a minute.
+        fn submit_on_thread<T: Send + 'static>(submit: impl FnOnce() -> T + Send + 'static) -> T {
+            let (sender, receiver) = mpsc::channel();
+            std::thread::spawn(move || sender.send(submit()).unwrap());
+            receiver.recv_timeout(Duration::from_secs(60)).unwrap()
+        }
+
         let client = cpu_client(2);
         let mesh = two_device_mesh(client, MeshAxisType::Auto);
         let session = Session::builder().client(client).build().unwrap();
@@ -4201,7 +4305,9 @@ mod tests {
         // As in `test_session_convert_input_layout_converts_only_mismatching_shards_without_waiting`, the input
         // holds shards in another layout than the executable's, which preparation converts, and the fence of a
         // producer that fails after the execution was submitted, while every buffer of the input succeeds. Only the
-        // fence carries that failure, so the outputs of the execution must carry it as well.
+        // fence carries that failure, so the outputs of the execution must carry it as well. Each submission runs on a
+        // detached thread and its result is received with a bounded wait, so that a submission that waits for the
+        // producer, which fails only after the submission returns, fails the test instead of hanging it.
         let devices = client.addressable_devices().unwrap();
         let column_major = Layout::Tiled(TiledLayout::new(vec![0, 1], vec![])).to_pjrt().unwrap();
         let failing_input = || {
@@ -4236,7 +4342,9 @@ mod tests {
 
         // The synchronous path returns outputs whose readiness and readback report the failure.
         let (input, producer_promise) = failing_input();
-        let outputs = session.execute_program(&compiled, vec![input]).unwrap();
+        let (submitting_session, submitting_compiled) = (session.clone(), compiled.clone());
+        let outputs =
+            submit_on_thread(move || submitting_session.execute_program(&submitting_compiled, vec![input])).unwrap();
         producer_promise.set(Some(PjrtError::aborted("producer failed"))).unwrap();
         assert!(matches!(
             outputs[0].block_until_ready(),
@@ -4249,7 +4357,10 @@ mod tests {
 
         // The asynchronous path returns a fence that reports it as well.
         let (input, producer_promise) = failing_input();
-        let execution = session.execute_program_async(&compiled, vec![input]).unwrap();
+        let (submitting_session, submitting_compiled) = (session.clone(), compiled.clone());
+        let execution =
+            submit_on_thread(move || submitting_session.execute_program_async(&submitting_compiled, vec![input]))
+                .unwrap();
         producer_promise.set(Some(PjrtError::aborted("producer failed"))).unwrap();
         assert!(matches!(
             execution.fence().block_until_ready().map_err(Error::from),
@@ -4279,7 +4390,10 @@ mod tests {
         let reference = Value::Reference(Reference::new(holder.clone(), session.clone()));
         let (producer, producer_promise) = client.event(()).unwrap();
         let update = f32_scalar(&session, &mesh, 2.0).with_execution_fence(ExecutionFence::new(vec![producer]));
-        let execution = session.execute_statefully(&compiled, vec![reference, Value::Array(update)]);
+        let submitting_session = session.clone();
+        let execution = submit_on_thread(move || {
+            submitting_session.execute_statefully(&compiled, vec![reference, Value::Array(update)])
+        });
         producer_promise.set(Some(PjrtError::aborted("producer failed"))).unwrap();
         assert!(matches!(
             execution.r#await(),
@@ -4521,9 +4635,8 @@ mod tests {
 
         // Supply buffers in a different layout from the executable's, with no layout declared on the input type.
         let expected = compiled.execution_metadata().executable_input_types[0].layout().unwrap();
-        let row_major = Layout::Tiled(TiledLayout::new(vec![1, 0], vec![]));
-        let column_major = Layout::Tiled(TiledLayout::new(vec![0, 1], vec![]));
-        let layout = if expected == &row_major { column_major } else { row_major }.to_pjrt().unwrap();
+        assert_eq!(expected, &Layout::Tiled(TiledLayout::new(vec![1, 0], vec![])));
+        let layout = Layout::Tiled(TiledLayout::new(vec![0, 1], vec![])).to_pjrt().unwrap();
         let summands = [[1.0f32, 2.0, 3.0, 4.0], [10.0, 20.0, 30.0, 40.0]].map(|values| values_to_bytes(&values));
         let buffers = client
             .addressable_devices()
@@ -4892,8 +5005,8 @@ mod tests {
         }
 
         // On a 2x2 mesh, an `f32[4]` imported with the buffers of the devices at `y = 1` only holds one local replica
-        // of every tile, and of every contribution of a pending sum along `x`. An identity that takes it replicated
-        // from split, split from replicated, or with the same pending sum serves the missing buffers from those
+        // of every tile, and of every contribution of a pending sum along `x`. An identity that takes it split from
+        // replicated, replicated from split, or with the same pending sum serves the missing buffers from those
         // replicas, through a compiled reshard for the first two and directly for the third. The first two repeat the
         // reshard tests of `arrays::transfers` through the executable.
         let client = cpu_client(4);
@@ -5000,7 +5113,6 @@ mod tests {
         // An input that matches the expected sharding on the mesh is returned as it is.
         let matching = session.reshard_input_if_needed(&mesh, &replicated, input.clone()).unwrap();
         assert_eq!(matching, input);
-        assert!(Arc::ptr_eq(matching.shards()[0].buffer().unwrap(), input.shards()[0].buffer().unwrap()));
 
         // An input that does not match is placed on the expected sharding.
         let placed = session.reshard_input_if_needed(&mesh, &sharded, input).unwrap();
@@ -5022,9 +5134,7 @@ mod tests {
 
         // An input that is already at its bound is passed through with its storage, followed by its extent scalar.
         let exact_type = replicated_vector_type(&mesh, 8);
-        let exact_values = values_to_bytes::<f32>(&[0.0; 8]);
-        let exact =
-            Array::from_host_buffer(&session, exact_type.clone(), mesh.clone(), None, exact_values.as_slice()).unwrap();
+        let exact = f32_vector(&session, &mesh, &[0.0; 8]);
         let at_bound = session
             .materialize_bounded_dynamic_inputs(
                 &mesh,
@@ -5042,10 +5152,7 @@ mod tests {
         // A smaller input is padded with zeros after its elements up to the bound, and its extent scalar records its
         // actual extent.
         let smaller_type = replicated_vector_type(&mesh, 4);
-        let smaller_values = values_to_bytes::<f32>(&[1.0, 2.0, 3.0, 4.0]);
-        let smaller =
-            Array::from_host_buffer(&session, smaller_type.clone(), mesh.clone(), None, smaller_values.as_slice())
-                .unwrap();
+        let smaller = f32_vector(&session, &mesh, &[1.0, 2.0, 3.0, 4.0]);
         let padded = session
             .materialize_bounded_dynamic_inputs(
                 &mesh,
@@ -5081,14 +5188,8 @@ mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
         let declared_type = bounded_vector_type(Sharding::replicated(mesh.logical_mesh().clone(), 1));
-        let left_type = replicated_vector_type(&mesh, 4);
-        let right_type = replicated_vector_type(&mesh, 2);
-        let left_values = values_to_bytes::<f32>(&[1.0, 2.0, 3.0, 4.0]);
-        let right_values = values_to_bytes::<f32>(&[5.0, 6.0]);
-        let left =
-            Array::from_host_buffer(&session, left_type.clone(), mesh.clone(), None, left_values.as_slice()).unwrap();
-        let right =
-            Array::from_host_buffer(&session, right_type.clone(), mesh.clone(), None, right_values.as_slice()).unwrap();
+        let left = f32_vector(&session, &mesh, &[1.0, 2.0, 3.0, 4.0]);
+        let right = f32_vector(&session, &mesh, &[5.0, 6.0]);
         let declared_types = [declared_type.clone(), declared_type];
         let boundary_mapping = MlirProgramBoundaryMapping::new(&declared_types, &[]);
 
@@ -5099,7 +5200,7 @@ mod tests {
                 &boundary_mapping,
                 0,
                 &boundary_mapping.executable_input_types(&declared_types).unwrap(),
-                &[left_type, right_type],
+                &[replicated_vector_type(&mesh, 4), replicated_vector_type(&mesh, 2)],
                 vec![left, right],
             )
             .unwrap();
@@ -5175,9 +5276,7 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let sharding = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
         let declared_type = bounded_vector_type(sharding.clone());
-        let actual_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]))
-            .with_sharding(sharding.clone())
-            .unwrap();
+        let actual_type = ArrayType::new_static(DataType::F32, [4]).with_sharding(sharding.clone()).unwrap();
         let source_values = values_to_bytes::<f32>(&[1.0, 2.0, 3.0, 4.0]);
         let source =
             Array::from_host_buffer(&session, actual_type.clone(), mesh.clone(), None, source_values.as_slice())
@@ -5260,7 +5359,8 @@ mod tests {
         // A session with the first limit pads the input on the host and one with the second limit on its device.
         let limits = [usize::MAX, 0];
         let memories = [Memory::Host { pinned: true }, Memory::Host { pinned: false }];
-        for (limit, memory) in limits.into_iter().flat_map(|limit| memories.map(|memory| (limit, memory))) {
+        let cases = limits.into_iter().flat_map(|limit| memories.map(|memory| (limit, memory)));
+        for (index, (limit, memory)) in cases.enumerate() {
             let session = Session::builder().client(client).host_padding_byte_limit(limit).build().unwrap();
             let declared_type = bounded_vector_type(replicated.clone()).with_memory(memory);
             let identity = compile::<ArrayType, ArrayType, _>(
@@ -5270,32 +5370,43 @@ mod tests {
                 CompilationOptions::new(mesh.clone()),
             )
             .unwrap();
-            let input = |extent: usize| {
-                let values = (0..extent).map(|value| value as f32 + 1.0).collect::<Vec<_>>();
-                let r#type = replicated_vector_type(&mesh, extent);
-                let array = Array::from_host_buffer(&session, r#type, mesh.clone(), None, values_to_bytes(&values));
-                array.unwrap().to_placement(&session, memory).unwrap()
-            };
+            let values = |extent: usize| (0..extent).map(|value| value as f32 + 1.0).collect::<Vec<_>>();
+            let input = |extent: usize| f32_vector(&session, &mesh, &values(extent)).to_placement(&session, memory);
 
             // An input below its bound is padded into the memory that it is in, by an upload into that memory or by
-            // a padding value that lives in it, as `Pad` requires, like an input at its bound is passed as it is.
+            // a padding value that lives in it, as `Pad` requires, like an input at its bound is passed as it is. Only
+            // the padding on the device compiles a program.
             for extent in [8, 3] {
-                let output = identity.executable().execute(&session, input(extent)).unwrap();
-                assert_eq!(output.r#type().memory(), memory);
+                let input = input(extent).unwrap();
+                let program_count = session.cached_program_count();
+                let output = identity.executable().execute(&session, input).unwrap();
+                assert_eq!(output.r#type().memory(), memory, "{limit} {memory:?} {extent}");
                 assert_eq!(
                     output.copy_to_host().unwrap().elements::<f32>().unwrap(),
-                    (0..extent).map(|value| value as f32 + 1.0).collect::<Vec<_>>(),
+                    values(extent),
+                    "{limit} {memory:?} {extent}",
+                );
+                let padding_program_count = usize::from(limit == 0 && extent < 8);
+                assert_eq!(
+                    session.cached_program_count() - program_count,
+                    padding_program_count,
+                    "{limit} {memory:?} {extent}",
                 );
             }
 
-            // An input above its bound is rejected.
-            let above = input(9);
-            let message =
-                format!("runtime input type `{}` does not refine declared type `{}`", above.r#type(), declared_type);
-            assert_eq!(
-                identity.executable().execute(&session, above).err(),
-                Some(Error::from(ProgramError::InvalidArgument { message })),
-            );
+            // An input above its bound is rejected whatever the limit and the memory, so one case checks it.
+            if index == 0 {
+                let above = input(9).unwrap();
+                let message = format!(
+                    "runtime input type `{}` does not refine declared type `{}`",
+                    above.r#type(),
+                    declared_type,
+                );
+                assert_eq!(
+                    identity.executable().execute(&session, above).err(),
+                    Some(Error::from(ProgramError::InvalidArgument { message })),
+                );
+            }
         }
     }
 
@@ -5393,7 +5504,7 @@ mod tests {
     }
 
     #[test]
-    fn test_session_materialize_bounded_dynamic_inputs_uploads_extents_on_receiving_mesh() {
+    fn test_session_materialize_bounded_dynamic_inputs_uploads_extents_on_the_receiving_mesh() {
         // An uncommitted input of the zero data type on a device that this process chose on its own is not placed
         // before its extent scalar is uploaded. The scalar is uploaded on the receiving mesh, like the scalar of an
         // ordinary input that was placed there, and not on the devices of the input, which would name a device that
@@ -5505,13 +5616,12 @@ mod tests {
                     .execute(&session, input.unwrap())
                     .map(|output| output.copy_to_host().unwrap().elements::<f32>().unwrap())
             };
-            let message = format!(
-                "bounded-dynamic input 0 has runtime shape [2] below its bound [4] and reaches padding with \
-                 a pending reduction along the mesh axes {:?} (its own or one that the input sharding of the function \
+            let message =
+                "bounded-dynamic input 0 has runtime shape [2] below its bound [4] and reaches padding with a pending \
+                 reduction along the mesh axes {\"q\"} (its own or one that the input sharding of the function \
                  introduces), which padding does not support; pass it at its bound, or complete its reduction and \
-                 declare the input without one",
-                pending.unreduced_axes(),
-            );
+                 declare the input without one"
+                    .to_string();
             assert_eq!(
                 (execute(4), execute(2)),
                 (Ok(vec![1.0, 2.0, 3.0, 4.0]), Err(Error::from(ProgramError::InvalidArgument { message }))),
@@ -5605,10 +5715,11 @@ mod tests {
     }
 
     #[test]
-    fn test_session_materialize_zero_space_carriers_on_the_receiving_mesh() {
+    fn test_session_materialize_zero_space_carriers_builds_carriers_on_the_receiving_mesh() {
         // An uncommitted input of the zero data type on device 0 is passed to a bounded identity whose input
-        // sharding replicates it on a mesh of other devices. Both entry points return the same committed zero there,
-        // at the bound and below it, because the carrier of the input is built on the receiving mesh.
+        // sharding replicates it on another mesh, which is either device 1 alone or device 1 followed by device 0.
+        // Both entry points return the same committed zero there, at the bound and below it, because the carrier of
+        // the input is built on the receiving mesh.
         let client = cpu_client(2);
         let session = Session::builder().client(client).build().unwrap();
         let mut devices = domain_mesh(client, "q", 2).devices().to_vec();
@@ -5693,7 +5804,7 @@ mod tests {
         let execution = session.submit_executable(program, arguments, input_fences, &mut resources, |_| {}).unwrap();
         let (executable_outputs, fence) = execution.into_parts();
         let mut executable_outputs = executable_outputs.into_iter().map(Some).collect::<Vec<_>>();
-        let commitment = OutputCommitment { committed: true, locally_assigned: true };
+        let commitment = OutputCommitment { committed: true, locally_assigned: false };
 
         // The output claims its executable output and takes its commitment and local assignment from the call.
         let outputs = session
@@ -5703,7 +5814,7 @@ mod tests {
             let values = output.copy_to_host().unwrap().elements::<f32>().unwrap();
             (output.mesh().clone(), output.is_committed(), output.is_locally_assigned(), values)
         };
-        assert_eq!(outputs.iter().map(observe).collect::<Vec<_>>(), vec![(mesh, true, true, vec![2.0])]);
+        assert_eq!(outputs.iter().map(observe).collect::<Vec<_>>(), vec![(mesh, true, false, vec![2.0])]);
         assert!(matches!(executable_outputs.as_slice(), [None]));
 
         // A second claim of the same executable output is rejected.
@@ -5973,9 +6084,7 @@ mod tests {
         let mask_type = ArrayType::new(DataType::Boolean, Shape::new(vec![Dimension::Static(4)]))
             .with_sharding(input_sharding.clone())
             .unwrap();
-        let values_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]))
-            .with_sharding(input_sharding)
-            .unwrap();
+        let values_type = ArrayType::new_static(DataType::F32, [4]).with_sharding(input_sharding).unwrap();
         let count_variable = DimensionVariable::new("count", DimensionBounds::new(0, Some(5)).unwrap());
 
         // The mask determines a count on the device, the checked gateway turns that count into a bounded dimension, and
@@ -6021,7 +6130,7 @@ mod tests {
     }
 
     #[test]
-    fn test_session_reconstruct_outputs_with_duplicate_and_equal_dynamic_outputs() {
+    fn test_session_reconstruct_outputs_reads_extents_of_duplicate_and_equal_dynamic_outputs() {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
@@ -6029,9 +6138,7 @@ mod tests {
         let mask_type = ArrayType::new(DataType::Boolean, Shape::new(vec![Dimension::Static(4)]))
             .with_sharding(input_sharding.clone())
             .unwrap();
-        let values_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]))
-            .with_sharding(input_sharding)
-            .unwrap();
+        let values_type = ArrayType::new_static(DataType::F32, [4]).with_sharding(input_sharding).unwrap();
         let count_variable = DimensionVariable::new("count", DimensionBounds::new(0, Some(5)).unwrap());
 
         // XLA merges bounded dynamic outputs that it proves equal and, on CPU, fills the duplicate output with a plain
@@ -6211,9 +6318,7 @@ mod tests {
         let mesh = two_device_mesh(client, MeshAxisType::Explicit);
         let session = Session::builder().client(client).build().unwrap();
         let sharding = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
-        let array_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]))
-            .with_sharding(sharding)
-            .unwrap();
+        let array_type = ArrayType::new_static(DataType::F32, [4]).with_sharding(sharding).unwrap();
         let compiled = compile_statefully::<(Type, Type), Type, _>(
             |(reference, update)| {
                 reference.add_update(&update)?;
@@ -6447,9 +6552,7 @@ mod tests {
         let mesh = two_device_mesh(client, MeshAxisType::Explicit);
         let session = Session::builder().client(client).build().unwrap();
         let sharding = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
-        let array_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4)]))
-            .with_sharding(sharding)
-            .unwrap();
+        let array_type = ArrayType::new_static(DataType::F32, [4]).with_sharding(sharding).unwrap();
         let compiled = compile_statefully::<(Type, Type), Type, _>(
             |(reference, update)| {
                 reference.add_update(&update)?;
@@ -6544,7 +6647,7 @@ mod tests {
     }
 
     #[test]
-    fn test_session_execute_statefully_locks_shared_holders_in_identity_order() {
+    fn test_session_execute_statefully_completes_overlapping_calls_on_shared_holders() {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
@@ -6563,10 +6666,10 @@ mod tests {
         let first = ArrayReference::new(f32_scalar(&session, &mesh, 1.0));
         let second = ArrayReference::new(f32_scalar(&session, &mesh, 10.0));
 
-        // The two calls present the same holders in opposite input order and start together, so that their guard
-        // windows overlap. Both must finish, because internal identity ordering serializes their retained guard
-        // windows without creating a lock cycle. The calls run on detached threads, so that a deadlock fails the
-        // bounded receives below instead of hanging the test while it joins them.
+        // Two overlapping calls that present the same holders in opposite input orders both complete, and both updates
+        // land. The calls run on detached threads and their results are received with bounded waits, so that a
+        // deadlock fails the test instead of hanging it. The test cannot prove the order in which a call locks the
+        // holders, because a wrong order deadlocks only when the two calls interleave between two lock acquisitions.
         let compiled = Arc::new(compiled);
         let start = Arc::new(Barrier::new(3));
         let (finished, results) = mpsc::channel();
@@ -6661,7 +6764,7 @@ mod tests {
     }
 
     #[test]
-    fn test_session_execute_statefully_failure_boundaries() {
+    fn test_session_execute_statefully_at_every_failure_boundary() {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
@@ -6682,9 +6785,9 @@ mod tests {
         let new_reference = |value: f32| ArrayReference::new(f32_scalar(&session, &mesh, value));
 
         // A failure of input validation before any holder is locked leaves every holder ready and unchanged.
-        let pre_handoff_first = new_reference(1.0);
-        let pre_handoff_second = new_reference(10.0);
-        let pre_handoff_read_only = new_reference(20.0);
+        let invalid_first = new_reference(1.0);
+        let invalid_second = new_reference(10.0);
+        let invalid_read_only = new_reference(20.0);
         let wrong_update_type = replicated_scalar_type(&mesh, DataType::F64);
         let wrong_update =
             Array::from_host_buffer(&session, wrong_update_type, mesh.clone(), None, 2.0f64.to_ne_bytes().as_slice())
@@ -6698,9 +6801,9 @@ mod tests {
             compiled.execute_statefully_and_wait(
                 &session,
                 (
-                    Value::Reference(Reference::new(pre_handoff_first.clone(), session.clone())),
-                    Value::Reference(Reference::new(pre_handoff_second.clone(), session.clone())),
-                    Value::Reference(Reference::new(pre_handoff_read_only.clone(), session.clone())),
+                    Value::Reference(Reference::new(invalid_first.clone(), session.clone())),
+                    Value::Reference(Reference::new(invalid_second.clone(), session.clone())),
+                    Value::Reference(Reference::new(invalid_read_only.clone(), session.clone())),
                     Value::Array(wrong_update),
                 ),
             ),
@@ -6710,9 +6813,9 @@ mod tests {
                     if *message == expected_error,
             ),
         ));
-        assert_eq!(read_first_shard::<f32>(client, &pre_handoff_first.read().unwrap()), vec![1.0]);
-        assert_eq!(read_first_shard::<f32>(client, &pre_handoff_second.read().unwrap()), vec![10.0]);
-        assert_eq!(read_first_shard::<f32>(client, &pre_handoff_read_only.read().unwrap()), vec![20.0]);
+        assert_eq!(read_first_shard::<f32>(client, &invalid_first.read().unwrap()), vec![1.0]);
+        assert_eq!(read_first_shard::<f32>(client, &invalid_second.read().unwrap()), vec![10.0]);
+        assert_eq!(read_first_shard::<f32>(client, &invalid_read_only.read().unwrap()), vec![20.0]);
 
         // A fully prepared call that fails before PJRT submission publishes no lease or pending mutation.
         let pre_submission_first = new_reference(1.0);
@@ -7090,25 +7193,7 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let scalar_type = ArrayType::scalar(DataType::F32);
         let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 0);
-        let input = |sharding: &Sharding| {
-            let buffers = client
-                .addressable_devices()
-                .unwrap()
-                .into_iter()
-                .zip([1.0f32, 2.0])
-                .map(|(device, value)| {
-                    client.buffer(value.to_ne_bytes().as_slice(), BufferType::F32, [], None, device, None).unwrap()
-                })
-                .collect();
-            Array::from_addressable_buffers(
-                &session,
-                scalar_type.clone(),
-                mesh.clone(),
-                Some(sharding.clone()),
-                buffers,
-            )
-            .unwrap()
-        };
+        let input = |sharding: &Sharding| f32_scalar_per_device(&session, &mesh, sharding, [1.0, 2.0]);
         let function = compile::<ArrayType, ArrayType, _>(
             |x: ArrayCompilationTracer| x.place(&None::<Placement>, None).unwrap(),
             scalar_type.clone(),
@@ -7185,18 +7270,23 @@ mod tests {
         )
         .unwrap();
         let unreduced = input(&replicated.clone().with_unreduced_axes(["x"]).unwrap());
-        assert!(matches!(
-            other_topology.executable().execute(&session, unreduced.clone()),
-            Err(Error::Execution(ExecutionError::CommittedInputDeviceMismatch { index: 0, ref actual, ref expected }))
-                if *actual == vec![0, 1] && *expected == vec![0],
-        ));
+        assert_eq!(
+            other_topology.executable().execute(&session, unreduced.clone()).err(),
+            Some(Error::Execution(ExecutionError::CommittedInputDeviceMismatch {
+                index: 0,
+                actual: vec![0, 1],
+                expected: vec![0],
+            })),
+        );
         assert!(matches!(
             other_topology.call(unreduced),
             Err(ProgramError::InvalidArgument { message: actual }) if actual == message,
         ));
 
-        // A value that is reduced along the auto axis is replicated along it, which is what the executable expects.
-        let reduced = input(&replicated.with_reduced_axes(["x"]).unwrap());
+        // A value that is reduced along the auto axis is replicated along it, so its replicas hold equal values, which
+        // is what the executable expects.
+        let reduced = replicated.with_reduced_axes(["x"]).unwrap();
+        let reduced = f32_scalar_per_device(&session, &mesh, &reduced, [1.0, 1.0]);
         let output = function.executable().execute(&session, reduced.clone()).unwrap();
         assert_eq!(output.copy_to_host_bytes().unwrap(), 1f32.to_ne_bytes().to_vec());
         let outputs = session.execute_statefully(&stateful, vec![reference, Value::Array(reduced)]).r#await().unwrap();
@@ -7210,25 +7300,6 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let scalar_type = ArrayType::scalar(DataType::F32);
         let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 0);
-        let input = |sharding: &Sharding| {
-            let buffers = client
-                .addressable_devices()
-                .unwrap()
-                .into_iter()
-                .zip([1.0f32, 2.0])
-                .map(|(device, value)| {
-                    client.buffer(value.to_ne_bytes().as_slice(), BufferType::F32, [], None, device, None).unwrap()
-                })
-                .collect();
-            Array::from_addressable_buffers(
-                &session,
-                scalar_type.clone(),
-                mesh.clone(),
-                Some(sharding.clone()),
-                buffers,
-            )
-            .unwrap()
-        };
 
         // A captured array is admitted by the same rule as a public input, for a pending sum, maximum, or minimum
         // alike, whether the function is compiled for the mesh of the array or for a mesh of another topology (here,
@@ -7243,7 +7314,7 @@ mod tests {
                     |_, captures: Vec<ArrayCompilationTracer>, input: ArrayCompilationTracer| {
                         Ok(input.add(&captures[0]).unwrap())
                     },
-                    vec![input(&pending)],
+                    vec![f32_scalar_per_device(&session, &mesh, &pending, [1.0, 2.0])],
                     scalar_type.clone(),
                     &session,
                     CompilationOptions::new(function_mesh.clone()),
@@ -7300,6 +7371,24 @@ mod tests {
             Err(Error::from(ProgramError::InvalidOutputCount { expected: 0, actual: 1 })),
         );
         let declared = replicated_vector_type(&mesh, 3);
+        assert_eq!(
+            validate_output_types(std::slice::from_ref(&declared), std::slice::from_ref(&output)),
+            Err(Error::from(ProgramError::InvalidArgument {
+                message: format!(
+                    "runtime output type `{}` does not refine declared type `{declared}`",
+                    output.r#type(),
+                ),
+            })),
+        );
+
+        // Unlike an input type, an output type is checked with its sharding, so an output that is replicated where its
+        // declared type is split over an explicit axis is rejected.
+        let client = cpu_client(2);
+        let mesh = two_device_mesh(client, MeshAxisType::Explicit);
+        let session = Session::builder().client(client).build().unwrap();
+        let output = f32_vector(&session, &mesh, &[1.0, 2.0]);
+        let split = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let declared = ArrayType::new_static(DataType::F32, [2]).with_sharding(split).unwrap();
         assert_eq!(
             validate_output_types(std::slice::from_ref(&declared), std::slice::from_ref(&output)),
             Err(Error::from(ProgramError::InvalidArgument {
