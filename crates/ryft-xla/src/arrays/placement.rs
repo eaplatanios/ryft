@@ -6197,7 +6197,7 @@ mod tests {
                 .collect()
         }
 
-        run_as_cuda_rank(|client| {
+        run_as_cuda_rank(|_, client| {
             let (rank, devices, session) = cuda_rank_session(client);
             client.cross_host_transfers_extension().unwrap();
             let to_placement = cross_host_placements(&devices, &session, |source, session, target| {
@@ -6246,7 +6246,7 @@ mod tests {
     #[test]
     #[ignore = "entry point of a process of a multi-process test"]
     fn test_array_to_placement_relayouts_cross_host_replica_cuda_process_helper() {
-        run_as_cuda_rank(|client| {
+        run_as_cuda_rank(|_, client| {
             let (rank, devices, session) = cuda_rank_session(client);
             let source_mesh = explicit_mesh(&devices[..1]);
             let target_mesh = explicit_mesh(&devices);
@@ -6336,7 +6336,7 @@ mod tests {
             }
         }
 
-        run_as_cuda_rank(|client| {
+        run_as_cuda_rank(|_, client| {
             let rank = client.process_index().unwrap();
             let devices = client
                 .devices()
@@ -6409,7 +6409,7 @@ mod tests {
     #[test]
     #[ignore = "entry point of a process of a multi-process test"]
     fn test_array_to_placement_swaps_shards_into_memory_cuda_process_helper() {
-        run_as_cuda_rank(|client| {
+        run_as_cuda_rank(|_, client| {
             let (rank, devices, session) = cuda_rank_session(client);
             let forward_mesh = explicit_mesh(&devices);
             let reversed_mesh = explicit_mesh(&[devices[1], devices[0]]);
@@ -6480,7 +6480,7 @@ mod tests {
     #[test]
     #[ignore = "entry point of a process of a multi-process test"]
     fn test_array_to_placement_transfers_between_memories_cuda_process_helper() {
-        run_as_cuda_rank(|client| {
+        run_as_cuda_rank(|_, client| {
             let (rank, devices, session) = cuda_rank_session(client);
             let source_mesh = explicit_mesh(&devices[..1]);
             let target_mesh = explicit_mesh(&devices[1..]);
@@ -6642,7 +6642,7 @@ mod tests {
     #[test]
     #[ignore = "entry point of a process of a multi-process test"]
     fn test_array_to_placement_sends_padded_bounded_dynamic_shard_cuda_process_helper() {
-        run_as_cuda_rank(|client| {
+        run_as_cuda_rank(|_, client| {
             let (rank, devices, session) = cuda_rank_session(client);
             let source_mesh = explicit_mesh(&devices[..1]);
             let target_mesh = explicit_mesh(&devices[1..]);
@@ -6750,7 +6750,7 @@ mod tests {
     #[test]
     #[ignore = "entry point of a process of a multi-process test"]
     fn test_array_to_placement_compiles_on_mesh_of_one_rank_cuda_process_helper() {
-        run_as_cuda_rank(|client| {
+        run_as_cuda_rank(|_, client| {
             let (rank, devices, session) = cuda_rank_session(client);
             let source_mesh = explicit_mesh(&devices);
             let rows = Sharding::new(
@@ -6806,7 +6806,7 @@ mod tests {
     #[test]
     #[ignore = "entry point of a process of a multi-process test"]
     fn test_array_to_placement_mixes_process_local_strategies_cuda_process_helper() {
-        run_as_cuda_rank(|client| {
+        run_as_cuda_rank(|_, client| {
             let (rank, devices, session) = cuda_rank_session(client);
             let mut steps = [
                 "onto rank 0",
@@ -6944,7 +6944,7 @@ mod tests {
     #[test]
     #[ignore = "entry point of a process of a multi-process test"]
     fn test_array_to_placement_reshards_across_meshes_cuda_process_helper() {
-        run_as_cuda_rank(|client| {
+        run_as_cuda_rank(|_, client| {
             let (rank, devices, session) = cuda_rank_session(client);
             let rows = |mesh: &DeviceMesh| {
                 let dimensions = vec![ShardingDimension::sharded(["x"]), ShardingDimension::replicated()];
@@ -11926,7 +11926,7 @@ mod tests {
     #[test]
     #[ignore = "entry point of a process of a multi-process test"]
     fn test_session_place_compares_equal_values_cuda_process_helper() {
-        run_as_cuda_rank(|client| {
+        run_as_cuda_rank(|_, client| {
             // Equal values pass the comparison, and each rank holds its shard of the value.
             let rank = client.process_index().unwrap();
             let shard: Result<Vec<Vec<f32>>, String> = Ok([vec![vec![1., 2.]], vec![vec![3., 4.]]][rank].clone());
@@ -11950,7 +11950,7 @@ mod tests {
     #[test]
     #[ignore = "entry point of a process of a multi-process test"]
     fn test_session_place_rejects_different_values_cuda_process_helper() {
-        run_as_cuda_rank(|client| {
+        run_as_cuda_rank(|_, client| {
             // Different values fail the results of both ranks alike without a hang, and the ranks stay in step.
             let different_values: Result<Vec<Vec<f32>>, String> = Err(DIFFERENT_VALUES_MESSAGE.to_string());
             assert_eq!(
@@ -11973,7 +11973,7 @@ mod tests {
     #[test]
     #[ignore = "entry point of a process of a multi-process test"]
     fn test_session_place_reports_an_invalid_leaf_cuda_process_helper() {
-        run_as_cuda_rank(|client| {
+        run_as_cuda_rank(|_, client| {
             // Places a tree of two `bool[2]` host values with `Session::place` onto a split over the two global
             // devices, whose first leaf on rank 0 holds a byte that does not encode a `bool`, and then places an array
             // of rank 0 replicated onto both devices.
@@ -12034,7 +12034,7 @@ mod tests {
     #[test]
     #[ignore = "entry point of a process of a multi-process test"]
     fn test_session_place_rejects_a_call_with_an_invalid_leaf_cuda_process_helper() {
-        run_as_cuda_rank(|client| {
+        run_as_cuda_rank(|_, client| {
             // Places with one call of `Session::place` a host value split over the two global devices, which is a
             // scalar on rank 0 (so that only rank 0 rejects it) and a vector on rank 1, and an array of rank 0
             // replicated onto both devices, which rank 1 can only receive from rank 0. Then places that array once
@@ -13212,7 +13212,7 @@ mod tests {
     #[test]
     #[ignore = "entry point of a process of a multi-process test"]
     fn test_place_operation_bindings_admits_an_invalid_leaf_cuda_process_helper() {
-        run_as_cuda_rank(|client| {
+        run_as_cuda_rank(|_, client| {
             let rank = client.process_index().unwrap();
             let session = Session::builder().client(client).build().unwrap();
             let mesh = session.mesh([MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();

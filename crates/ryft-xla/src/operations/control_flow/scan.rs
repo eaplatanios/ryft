@@ -751,14 +751,15 @@ mod tests {
 
     use ryft_core::{
         Add, AddOperation, Array as CoreArray, ArrayIrOperation, ArrayIrValue, ArrayReferenceTransform,
-        ArrayReferenceTransformIndex, AssertOperation, BatchAxis, BatchedProgram, CompositeTransposeOperation,
-        ConditionOperation, ConstantOperation, Context, ConvertElementType, Device, DeviceMesh, DimensionBounds,
-        DimensionSizeOperation, DimensionType, DimensionValue, DimensionVariable, EffectClass, Error as CoreError,
-        LogicalMesh, MeshAxis, MeshAxisType, Mul, MulOperation, NegOperation, OneLikeOperation, OneOperation,
-        Placeholder, PrintOperation, ProgramBatchingOutputAxesPolicy, ProgramBuilder, RandomAlgorithm,
-        ReferenceNewOperation, ReferenceReadOperation, ReferenceType, RngBitGeneratorOperation, ScanOptions,
-        ShardMapBoundary, ShardMapOperation, Sharding, ShardingDimension, StaticShape, TracingContext,
-        TransposedProgramCotangent, TypeError, WhileOperation, ZeroOperation, batch, scan,
+        ArrayReferenceTransformIndex, AssertOperation, BatchAxis, BatchedProgram, CallOperation, CaptureReference,
+        CompositeTransposeOperation, ConditionOperation, ConstantOperation, Context, ConvertElementType, Device,
+        DeviceMesh, DimensionBounds, DimensionSizeOperation, DimensionType, DimensionValue, DimensionVariable,
+        EffectClass, Error as CoreError, LogicalMesh, MeshAxis, MeshAxisType, Mul, MulOperation, NegOperation,
+        OneLikeOperation, OneOperation, Placeholder, PrintOperation, ProgramBatchingOutputAxesPolicy, ProgramBuilder,
+        RandomAlgorithm, ReferenceAddUpdateOperation, ReferenceFreezeOperation, ReferenceNewOperation,
+        ReferenceReadOperation, ReferenceType, RngBitGeneratorOperation, ScanOptions, ShardMapBoundary,
+        ShardMapOperation, Sharding, ShardingDimension, StaticShape, TracingContext, TransposedProgramCotangent,
+        TypeError, ValueProjection, WhileOperation, ZeroOperation, batch, scan,
     };
     use ryft_mlir::Location;
     use ryft_pjrt::protos::{OptionOverride, OptionValue, ShapeChecks};
@@ -3948,6 +3949,161 @@ mod tests {
         assert_eq!(outputs?, vec![MixedValue::Array(vec![6.0], vec![])]);
         assert_eq!(lines, vec!["item: 1.0", "item: 2.0", "item: 1.0", "item: 2.0"]);
         Ok(())
+    }
+
+    #[test]
+    fn test_scan_operation_lower_execution_indexes_captured_reference_root_in_nested_call() {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        for (length, nested) in [(3, false), (3, true), (256, false), (256, true)] {
+            let input_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(length)]));
+            let reference_type = Type::Reference(ReferenceType::new(input_type.clone()));
+
+            // The callee captures the complete root and receives the scan index as an ordinary input. It forms its
+            // scalar view locally, so no view crosses the call boundary. Capture 0 must still resolve to that same root
+            // when reference discharge runs before compilation lifts the captured constant into an ordinary input.
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            builder.add_input(reference_type.clone());
+            let index = builder.add_input(ArrayType::scalar(DataType::I64).into());
+            let root = builder.add_constant(Constant::Captured(CaptureReference::new(0, reference_type.clone())));
+            let current = builder
+                .add_instruction(
+                    ReferenceReadOperation::new().with_transforms(vec![ArrayReferenceTransform::Index {
+                        axis: 0,
+                        index: ArrayReferenceTransformIndex::Dynamic,
+                    }]),
+                    Vec::new(),
+                    vec![root, index],
+                    None,
+                )
+                .unwrap()[0];
+            builder
+                .add_instruction(
+                    ReferenceAddUpdateOperation::new().with_transforms(vec![ArrayReferenceTransform::Index {
+                        axis: 0,
+                        index: ArrayReferenceTransformIndex::Dynamic,
+                    }]),
+                    Vec::new(),
+                    vec![root, current, index],
+                    None,
+                )
+                .unwrap();
+            let updated = builder
+                .add_instruction(
+                    ReferenceReadOperation::new().with_transforms(vec![ArrayReferenceTransform::Index {
+                        axis: 0,
+                        index: ArrayReferenceTransformIndex::Dynamic,
+                    }]),
+                    Vec::new(),
+                    vec![root, index],
+                    None,
+                )
+                .unwrap()[0];
+            let callee = builder
+                .build::<Vec<Constant>, Vec<Constant>>(vec![updated], vec![Placeholder; 2], vec![Placeholder])
+                .unwrap();
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            let index = builder.add_input(ArrayType::scalar(DataType::I64).into());
+            let root = builder.add_input(ReferenceType::new(input_type.clone()).into());
+            // Compare selection inside the call with the direct discharge path over slices.
+            let outputs = if nested {
+                let callee = builder.import_region(callee.entry_region_ref());
+                builder
+                    .add_instruction(Operation::Call(CallOperation::new(1)), vec![callee], vec![root, index], None)
+                    .unwrap()
+                    .to_vec()
+            } else {
+                let current = builder
+                    .add_instruction(
+                        ReferenceReadOperation::new().with_transforms(vec![ArrayReferenceTransform::Index {
+                            axis: 0,
+                            index: ArrayReferenceTransformIndex::Dynamic,
+                        }]),
+                        Vec::new(),
+                        vec![root, index],
+                        None,
+                    )
+                    .unwrap()[0];
+                builder
+                    .add_instruction(
+                        ReferenceAddUpdateOperation::new().with_transforms(vec![ArrayReferenceTransform::Index {
+                            axis: 0,
+                            index: ArrayReferenceTransformIndex::Dynamic,
+                        }]),
+                        Vec::new(),
+                        vec![root, current, index],
+                        None,
+                    )
+                    .unwrap();
+                builder
+                    .add_instruction(
+                        ReferenceReadOperation::new().with_transforms(vec![ArrayReferenceTransform::Index {
+                            axis: 0,
+                            index: ArrayReferenceTransformIndex::Dynamic,
+                        }]),
+                        Vec::new(),
+                        vec![root, index],
+                        None,
+                    )
+                    .unwrap()
+                    .to_vec()
+            };
+            let body = builder
+                .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 2], vec![Placeholder])
+                .unwrap();
+
+            let mut builder = ProgramBuilder::<Constant, Operation>::new();
+            let input = builder.add_input(input_type.clone().into());
+            let reference =
+                builder.add_instruction(ReferenceNewOperation::new(), Vec::new(), vec![input], None).unwrap()[0];
+            let body_region = builder.import_region(body.entry_region_ref());
+            let outputs = builder
+                .add_instruction(
+                    Operation::Scan(ScanOperation::new(0, length)),
+                    vec![body_region],
+                    vec![reference],
+                    None,
+                )
+                .unwrap()[0];
+            let frozen =
+                builder.add_instruction(ReferenceFreezeOperation::new(), Vec::new(), vec![reference], None).unwrap()[0];
+            let source = builder
+                .build::<Vec<Constant>, Vec<Constant>>(vec![outputs, frozen], vec![Placeholder], vec![Placeholder; 2])
+                .unwrap();
+            // Discharge the source directly before compilation can lift captured constants into ordinary inputs.
+            let program = source.discharge_references(0).unwrap().into_program_without_external_references().unwrap();
+
+            let compiled: CompiledFunction<ArrayType, (ArrayType, ArrayType)> = compile(
+                |input| {
+                    let input = input.into_value();
+                    let outputs = program.interpret_in_context(input.context(), vec![input.clone()]).unwrap();
+                    let mut outputs = outputs.into_iter();
+                    (
+                        ValueProjection::<ArrayType>::into_projected(outputs.next().unwrap()).unwrap(),
+                        ValueProjection::<ArrayType>::into_projected(outputs.next().unwrap()).unwrap(),
+                    )
+                },
+                input_type.clone(),
+                &session,
+                CompilationOptions::new(mesh.clone()),
+            )
+            .unwrap();
+            // A larger root exercises repeated updates through the same compiled loop and nested call.
+            let values = (1..=length).map(|value| value as f32).collect::<Vec<_>>();
+            let expected = values.iter().map(|value| value * 2.0).collect::<Vec<_>>();
+            let input = Array::from_host_buffer(
+                &session,
+                input_type,
+                mesh.clone(),
+                None,
+                values_to_bytes::<f32>(&values).as_slice(),
+            )
+            .unwrap();
+            let (outputs, frozen) = compiled.executable().execute(&session, input).unwrap();
+            assert_eq!(read_first_shard::<f32>(client, &outputs), expected);
+            assert_eq!(read_first_shard::<f32>(client, &frozen), expected);
+        }
     }
 
     #[test]

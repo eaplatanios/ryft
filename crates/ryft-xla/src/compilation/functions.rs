@@ -1036,13 +1036,17 @@ where
     /// Returns a [`ProfileGuidedFunction`] that executes this function through `session`, profiles a bounded number of
     /// its executions as `options` specify, and then recompiles its lowering once with the aggregated profile, after
     /// which it executes the optimized executable. Like the handle of [`Self::executable`], the returned handle retains
-    /// only runtime state.
+    /// only runtime state. When the mesh of this function includes devices of several processes, these processes agree
+    /// through the artifact exchange of the compilation cache of `session` on one profile and on the call at which they
+    /// all switch to the optimized executable.
     ///
     /// # Errors
     ///
     /// Returns an error when the client of `session` does not own the executable of this function, when this function
     /// was compiled with a feedback-directed profile, when the platform of `session` is neither CUDA nor ROCm, when the
-    /// client has no profiler extension, or when the persistent key of the profile cannot be computed.
+    /// client has no profiler extension, when the mesh of this function includes devices of several processes but the
+    /// compilation cache of `session` has no active artifact exchange, or when the persistent key of the profile cannot
+    /// be computed.
     #[inline]
     pub fn profile_guided(
         &self,
@@ -1805,7 +1809,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use indoc::indoc;
+    use indoc::{formatdoc, indoc};
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
@@ -2329,6 +2333,31 @@ mod tests {
     }
 
     #[test]
+    fn test_compiled_function_dispatcher_clone() {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let input_type = replicated_vector_type(&mesh, 2);
+        let function: CompiledFunctionDispatcher<(), ArrayType, ArrayType, _> = jit(
+            |(), x: ArrayCompilationTracer| Ok::<_, Error>(x.sin()?),
+            &session,
+            CompilationOptions::new(mesh.clone()),
+        );
+        let clone = function.clone();
+        let input =
+            Array::from_host_buffer(&session, input_type, mesh, None, values_to_bytes::<f32>(&[0.0, 0.0]).as_slice())
+                .unwrap();
+        function.execute((), input.clone()).unwrap();
+        clone.execute((), input).unwrap();
+
+        // A clone shares the retained specializations and the statistics of the original, so the execution through the
+        // clone reuses the specialization that the execution through the original compiled.
+        for statistics in [function.statistics(), clone.statistics()] {
+            assert_eq!((statistics.dispatch_misses, statistics.dispatch_hits), (1, 1));
+        }
+    }
+
+    #[test]
     fn test_stateful_compiled_function_dispatcher_with_miss_reporter() {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
@@ -2519,6 +2548,41 @@ mod tests {
         let Value::Array(output) = output else { panic!("stateful public output must be an array") };
         assert_eq!(read_first_shard::<f32>(client, &output), vec![3.0]);
         assert_eq!(read_first_shard::<f32>(client, &reference.read().unwrap()), vec![3.0]);
+    }
+
+    #[test]
+    fn test_stateful_compiled_function_dispatcher_clone() {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let function = jit_statefully::<(), Type, Type, _>(
+            |(), reference| Ok(reference.read()?),
+            &session,
+            CompilationOptions::new(mesh.clone()),
+        );
+        let clone = function.clone();
+        let reference = ArrayReference::new(
+            Array::from_host_buffer(
+                &session,
+                replicated_scalar_type(&mesh, DataType::F32),
+                mesh.clone(),
+                None,
+                7.0f32.to_ne_bytes().as_slice(),
+            )
+            .unwrap(),
+        );
+        function
+            .execute_statefully_and_wait((), Value::Reference(Reference::new(reference.clone(), session.clone())))
+            .unwrap();
+        clone
+            .execute_statefully_and_wait((), Value::Reference(Reference::new(reference.clone(), session.clone())))
+            .unwrap();
+
+        // A clone shares the retained specializations and the statistics of the original, so the execution through the
+        // clone reuses the specialization that the execution through the original compiled.
+        for statistics in [function.statistics(), clone.statistics()] {
+            assert_eq!((statistics.dispatch_misses, statistics.dispatch_hits), (1, 1));
+        }
     }
 
     #[test]
@@ -3201,6 +3265,41 @@ mod tests {
     }
 
     #[test]
+    fn test_staged_function_clone() {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let staged: StagedFunction<ArrayType, ArrayType> =
+            stage(|x| x.sin().unwrap(), replicated_vector_type(&mesh, 4), CompilationOptions::new(mesh.clone()))
+                .unwrap();
+        let clone = staged.clone();
+
+        // A clone shares the staged program of the original rather than tracing or copying it.
+        assert!(std::ptr::eq(staged.source_program(), clone.source_program()));
+    }
+
+    #[test]
+    fn test_staged_function_from() {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let array_type = replicated_vector_type(&mesh, 4);
+        let function = CoreStagedFunction::<Session, Type, Type>::stage(
+            |_, _, input| Ok(ValueProjection::<ArrayType>::into_projected(input)?.sin()?.into_value()),
+            Vec::new(),
+            Type::Array(array_type),
+            CompilationOptions::new(mesh.clone()),
+        )
+        .unwrap();
+        let staged = StagedFunction::<ArrayType, ArrayType>::from(function);
+        assert_eq!(
+            staged.source_program().program().to_string(),
+            indoc! {"
+                lambda %0:f32[4][sharding={mesh<['x'=1:auto]>, [{}]}] .
+                let %1:f32[4][sharding={mesh<['x'=1:auto]>, [{}]}] = sin %0
+                in (%1)"},
+        );
+    }
+
+    #[test]
     fn test_executable_function_mesh() {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
@@ -3464,6 +3563,48 @@ mod tests {
         assert_eq!(execution.output(), &());
         execution.fence().block_until_ready().unwrap();
         execution.block_until_ready().unwrap();
+    }
+
+    #[test]
+    fn test_executable_function_clone() {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let input_type = replicated_vector_type(&mesh, 2);
+        let executable: ExecutableFunction<ArrayType, ArrayType> =
+            compile(|input| input.sin().unwrap(), input_type.clone(), &session, CompilationOptions::new(mesh.clone()))
+                .unwrap()
+                .into_executable();
+        let clone = executable.clone();
+        let input =
+            Array::from_host_buffer(&session, input_type, mesh, None, values_to_bytes::<f32>(&[0.0, 0.5]).as_slice())
+                .unwrap();
+
+        // A clone executes the same program as the original.
+        assert_eq!(
+            read_first_shard::<f32>(client, &clone.execute(&session, input.clone()).unwrap()),
+            read_first_shard::<f32>(client, &executable.execute(&session, input).unwrap()),
+        );
+    }
+
+    #[test]
+    fn test_executable_function_from() {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let input_type = replicated_vector_type(&mesh, 2);
+        let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
+            |input: ArrayCompilationTracer| input.clone() + input,
+            input_type.clone(),
+            &session,
+            CompilationOptions::new(mesh.clone()),
+        )
+        .unwrap();
+        let executable = ExecutableFunction::<ArrayType, ArrayType>::from(compiled.function.executable().clone());
+        let input =
+            Array::from_host_buffer(&session, input_type, mesh, None, values_to_bytes::<f32>(&[1.0, 2.0]).as_slice())
+                .unwrap();
+        assert_eq!(read_first_shard::<f32>(client, &executable.execute(&session, input).unwrap()), vec![2.0, 4.0]);
     }
 
     #[test]
@@ -4023,7 +4164,8 @@ mod tests {
             &session,
             CompilationOptions::new(single_device_mesh.clone()),
         );
-        let expected = "mesh mismatch; expected `LogicalMesh { axes: [MeshAxis { name: \"device\", size: 1, type: Auto }] }` \
+        let expected = "mesh mismatch; expected \
+                        `LogicalMesh { axes: [MeshAxis { name: \"device\", size: 1, type: Auto }] }` \
                         but got `LogicalMesh { axes: [MeshAxis { name: \"x\", size: 2, type: Auto }] }`";
         assert_eq!(identity.map(|_| ()).unwrap_err().to_string(), expected);
         assert_eq!(importing.map(|_| ()).unwrap_err().to_string(), expected);
@@ -8108,15 +8250,41 @@ mod tests {
             for (column, observation) in pair_columns.iter().zip(observations) {
                 let outcome = match (&observation, &expected) {
                     (Ok(observation), Ok(expected)) if observation == expected => "agrees".to_string(),
-                    (Err(_), Err(_)) => "agrees".to_string(),
+                    (Err(error), Err(expected)) if error == expected => "agrees".to_string(),
+                    (Err(error), Err(_)) => format!("fails with `{error}`"),
                     _ => format!("disagrees with {expected:?} as {observation:?}"),
                 };
                 pair_outcomes.push(format!("{name}, {column}: {outcome}"));
             }
         }
+        // Every entry point fails where an execution fails, but some report another error. An execution checks each
+        // committed input against the devices of its executable, while a call first checks that its committed inputs
+        // agree with one another, so it names both inputs. An eager call recovers the session that runs it from its
+        // first input, which belongs to the other client, so it names the second input as the foreign one.
+        let different_devices = "fails with `public input #1 is committed to devices [1], but public input #0 is \
+                                 committed to devices [0]`";
+        let pair_exceptions = [
+            ("inputs committed to different devices", "eager call", different_devices),
+            ("inputs committed to different devices", "interpretation of the staged caller", different_devices),
+            ("inputs committed to different devices", "nested interpretation", different_devices),
+            ("inputs committed to different devices", "partial evaluation with known inputs", different_devices),
+            (
+                "input of another client",
+                "eager call",
+                "fails with `public input #1 belongs to a different PJRT client than the execution`",
+            ),
+        ];
         let expected_pair_outcomes = pair_rows
             .iter()
-            .flat_map(|(name, _, _)| pair_columns.iter().map(move |column| format!("{name}, {column}: agrees")))
+            .flat_map(|(name, _, _)| pair_columns.iter().map(move |column| (*name, *column)))
+            .map(|(name, column)| {
+                let outcome = pair_exceptions
+                    .iter()
+                    .find(|exception| exception.0 == name && exception.1 == column)
+                    .map(|exception| exception.2)
+                    .unwrap_or("agrees");
+                format!("{name}, {column}: {outcome}")
+            })
             .collect::<Vec<_>>();
         assert_eq!(pair_outcomes.join("\n"), expected_pair_outcomes.join("\n"));
 
@@ -8136,12 +8304,14 @@ mod tests {
             (r#type, input)
         };
         let single_auto_mesh = single_device_mesh(devices[0], MeshAxisType::Auto);
-        let rejected_row = |name, callee, (input_type, input), caller_mesh: &DeviceMesh| Row {
-            name,
-            input_type,
-            callee,
-            input,
-            caller_mesh: caller_mesh.clone(),
+        let unreduced_over_auto_axis = "public input #0 is unreduced along the mesh axes [\"x\"], which the executable \
+                                        cannot receive because a staged type does not record a pending reduction over \
+                                        auto mesh axes; reduce the input (e.g., with `Array::to_placement` onto a \
+                                        sharding without unreduced axes), or place it over explicit mesh axes, before \
+                                        passing it to a compiled function or an eager operation";
+        // Each rejected row pairs its row with the message of the error that an execution of its callee reports.
+        let rejected_row = |name, callee, (input_type, input), caller_mesh: &DeviceMesh, message: &'static str| {
+            (Row { name, input_type, callee, input, caller_mesh: caller_mesh.clone() }, message)
         };
         let rejected_rows = [
             rejected_row(
@@ -8149,30 +8319,36 @@ mod tests {
                 compiled(&vector_type, CompilationOptions::new(mesh.clone())),
                 pending_sum(&mesh),
                 &mesh,
+                unreduced_over_auto_axis,
             ),
             rejected_row(
                 "dispatcher input unreduced over an auto axis",
                 Callee::Dispatcher(jit(identity, &session, CompilationOptions::new(mesh.clone()))),
                 pending_sum(&mesh),
                 &mesh,
+                unreduced_over_auto_axis,
             ),
             rejected_row(
                 "input unreduced over an auto axis of one device",
                 compiled(&vector_type, CompilationOptions::new(single_auto_mesh.clone())),
                 pending_sum(&single_auto_mesh),
                 &single_auto_mesh,
+                unreduced_over_auto_axis,
             ),
             rejected_row(
                 "dispatcher input unreduced over an auto axis of one device",
                 Callee::Dispatcher(jit(identity, &session, CompilationOptions::new(single_auto_mesh.clone()))),
                 pending_sum(&single_auto_mesh),
                 &single_auto_mesh,
+                unreduced_over_auto_axis,
             ),
             rejected_row(
                 "input unreduced over an explicit axis that the callee does not declare",
                 compiled(&vector_type, CompilationOptions::new(explicit_mesh.clone())),
                 pending_sum(&explicit_mesh),
                 &explicit_mesh,
+                "runtime input type `f32[4][sharding={mesh<['x'=2:explicit]>, [{}], unreduced={'x'}}]` does not refine \
+                 declared type `f32[4]`",
             ),
             rejected_row(
                 "dispatcher input unreduced over an explicit axis that the callee does not declare",
@@ -8184,6 +8360,8 @@ mod tests {
                 )),
                 pending_sum(&explicit_mesh),
                 &explicit_mesh,
+                "runtime input type `f32[4][sharding={mesh<['x'=2:explicit]>, [{}], unreduced={'x'}}]` does not refine \
+                 declared type `f32[4][sharding={mesh<['x'=2:explicit]>, [{}]}]`",
             ),
         ];
         let rejected_columns = [
@@ -8199,9 +8377,12 @@ mod tests {
             "interpretation of a caller that drops the output",
         ];
         let mut rejected_outcomes = Vec::new();
-        for row in &rejected_rows {
+        for (row, message) in &rejected_rows {
             let callee = &row.callee;
-            let expected = callee.execute(&session, row.input.clone()).map(|output| observe(&output, false));
+            let expected = callee
+                .execute(&session, row.input.clone())
+                .map(|output| observe(&output, false))
+                .map_err(|error| error.to_string());
             let staged = |drops_output: bool| {
                 StagedFunction::stage(
                     |_, _, x: ArrayCompilationTracer| {
@@ -8293,7 +8474,8 @@ mod tests {
             for (column, observation) in rejected_columns.iter().zip(observations) {
                 let outcome = match (&observation, &expected) {
                     (Ok(observation), Ok(expected)) if observation == expected => "agrees".to_string(),
-                    (Err(_), Err(_)) => "agrees".to_string(),
+                    (Err(error), Err(expected)) if error == expected => "agrees".to_string(),
+                    (Err(error), Err(_)) => format!("fails with `{error}`"),
                     (Ok(observation), Err(_)) if observation == &observe(&row.input, false) => {
                         "accepts the input".to_string()
                     }
@@ -8302,7 +8484,7 @@ mod tests {
                 rejected_outcomes.push(format!("{}, {column}: {outcome}", row.name));
             }
             // Every row is an input that an execution rejects.
-            assert!(expected.is_err(), "{}", row.name);
+            assert_eq!(expected, Err(message.to_string()), "{}", row.name);
         }
         // A caller whose output does not depend on the call never applies it, so the interpretation of such a caller
         // returns an input with a pending sum over an auto mesh axis as an execution of the caller without the call
@@ -8317,12 +8499,48 @@ mod tests {
         let dropped = |row: &str, column: &str| {
             column == "interpretation of a caller that drops the output" && accepted_when_dropped.contains(&row)
         };
+        // Every entry point rejects an input whose type records a pending reduction over an explicit axis that the
+        // callee does not declare by the type rule of the call, which reports the input type that the call expects,
+        // while an execution rejects it when it admits its inputs, which reports the declared type that the input type
+        // does not refine.
+        let explicit = "input unreduced over an explicit axis that the callee does not declare";
+        let dispatcher_explicit = "dispatcher input unreduced over an explicit axis that the callee does not declare";
+        let undeclared = "fails with ``call` input #0 expected f32[4] but got \
+                          f32[4][sharding={mesh<['x'=2:explicit]>, [{}], unreduced={'x'}}]`";
+        let dispatcher_undeclared = "fails with ``call` input #0 expected f32[4][sharding={mesh<['x'=2:explicit]>, \
+                                     [{}]}] but got f32[4][sharding={mesh<['x'=2:explicit]>, [{}], unreduced={'x'}}]`";
+        let rejected_exceptions = [
+            (explicit, "eager call", undeclared),
+            (explicit, "nested call", undeclared),
+            (explicit, "interpretation of the staged caller", undeclared),
+            (explicit, "nested interpretation", undeclared),
+            (explicit, "partial evaluation with a known input", undeclared),
+            (explicit, "partial evaluation with an unknown input", undeclared),
+            (explicit, "eager JVP", undeclared),
+            (explicit, "eager VJP", undeclared),
+            (explicit, "`jit` caller", undeclared),
+            (explicit, "interpretation of a caller that drops the output", undeclared),
+            (dispatcher_explicit, "eager call", dispatcher_undeclared),
+            (dispatcher_explicit, "nested call", dispatcher_undeclared),
+            (dispatcher_explicit, "interpretation of the staged caller", dispatcher_undeclared),
+            (dispatcher_explicit, "nested interpretation", dispatcher_undeclared),
+            (dispatcher_explicit, "partial evaluation with a known input", dispatcher_undeclared),
+            (dispatcher_explicit, "partial evaluation with an unknown input", dispatcher_undeclared),
+            (dispatcher_explicit, "eager JVP", dispatcher_undeclared),
+            (dispatcher_explicit, "eager VJP", dispatcher_undeclared),
+            (dispatcher_explicit, "`jit` caller", dispatcher_undeclared),
+            (dispatcher_explicit, "interpretation of a caller that drops the output", dispatcher_undeclared),
+        ];
         let expected_rejected_outcomes = rejected_rows
             .iter()
-            .flat_map(|row| {
-                rejected_columns.iter().map(move |column| match dropped(row.name, column) {
-                    true => format!("{}, {column}: accepts the input", row.name),
-                    false => format!("{}, {column}: agrees", row.name),
+            .flat_map(|(row, _)| {
+                rejected_columns.iter().map(move |column| {
+                    let outcome = rejected_exceptions
+                        .iter()
+                        .find(|exception| exception.0 == row.name && exception.1 == *column)
+                        .map(|exception| exception.2)
+                        .unwrap_or(if dropped(row.name, column) { "accepts the input" } else { "agrees" });
+                    format!("{}, {column}: {outcome}", row.name)
                 })
             })
             .collect::<Vec<_>>();
@@ -9576,8 +9794,8 @@ mod tests {
             indoc! {"
                 lambda %0:f32[3][sharding={mesh<['x'=1:auto]>, [{}]}], %1:f32[3][sharding={mesh<['x'=1:auto]>, [{}]}] .
                 let %2:f32[][sharding={mesh<['x'=1:auto]>, []}] = one [type=f32[][sharding={mesh<['x'=1:auto]>, []}]]
-                    %3:f32[][sharding={mesh<['x'=1:auto]>, []}], %4:f32[3][sharding={mesh<['x'=1:auto]>, [{}]}], %5:f32[3][sharding={mesh<['x'=1:auto]>, [{}]}] = \
-                        call [derived_input_shardings=[_, _]] %0 %1 [
+                    %3:f32[][sharding={mesh<['x'=1:auto]>, []}], %4:f32[3][sharding={mesh<['x'=1:auto]>, [{}]}], \
+                    %5:f32[3][sharding={mesh<['x'=1:auto]>, [{}]}] = call [derived_input_shardings=[_, _]] %0 %1 [
                         callee={
                             lambda %0:f32[3][sharding={mesh<['x'=1:auto]>, [{}]}], %1:f32[3][sharding={mesh<['x'=1:auto]>, [{}]}] .
                             let %2:f32[3][sharding={mesh<['x'=1:auto]>, [{}]}] = mul %0 %1
@@ -9628,19 +9846,21 @@ mod tests {
         .unwrap();
         let gradient: CompiledFunction<(ArrayType, ArrayType), (ArrayType, ArrayType)> =
             compiled.gradient(&session).unwrap();
+        let dynamic = "f32[extent][sharding={mesh<['x'=1:auto]>, [{}]}]";
+        let scalar = "f32[][sharding={mesh<['x'=1:auto]>, []}]";
         assert_eq!(
             gradient.source_program().program().to_string(),
-            indoc! {"
-                lambda %0:f32[extent][sharding={mesh<['x'=1:auto]>, [{}]}], %1:f32[][sharding={mesh<['x'=1:auto]>, []}] .
+            formatdoc! {"
+                lambda %0:{dynamic}, %1:{scalar} .
                 let %2:dimension<extent ∈ [1, 5)> = dimension_size [axis=0] %0
-                    %3:f32[extent][sharding={mesh<['x'=1:auto]>, [{}]}] = \
-                        zero [type=f32[extent][sharding={mesh<['x'=1:auto]>, [{}]}]] %2
-                    %4:f32[][sharding={mesh<['x'=1:auto]>, []}] = one [type=f32[][sharding={mesh<['x'=1:auto]>, []}]]
-                    %5:f32[][sharding={mesh<['x'=1:auto]>, []}] = call [derived_input_shardings=[_]] %4 [
-                        callee={
-                            lambda %0:f32[][sharding={mesh<['x'=1:auto]>, []}] .
+                    %3:{dynamic} = \
+                        zero [type={dynamic}] %2
+                    %4:{scalar} = one [type={scalar}]
+                    %5:{scalar} = call [derived_input_shardings=[_]] %4 [
+                        callee={{
+                            lambda %0:{scalar} .
                             in (%0)
-                        },
+                        }},
                     ]
                 in (%3, %5)"},
         );
@@ -9689,55 +9909,58 @@ mod tests {
         .unwrap();
         let gradient: CompiledFunction<(ArrayType, ArrayType), (ArrayType, ArrayType)> =
             compiled.gradient(&session).unwrap();
+        let dynamic = "f32[extent][sharding={mesh<['x'=1:auto]>, [{}]}]";
+        let scalar = "f32[][sharding={mesh<['x'=1:auto]>, []}]";
+        let predicate = "bool[][sharding={mesh<['x'=1:auto]>, []}]";
         assert_eq!(
             gradient.source_program().program().to_string(),
-            indoc! {"
-                lambda %0:f32[extent][sharding={mesh<['x'=1:auto]>, [{}]}], %1:f32[][sharding={mesh<['x'=1:auto]>, []}] .
+            formatdoc! {"
+                lambda %0:{dynamic}, %1:{scalar} .
                 let %2:dimension<extent ∈ [1, 5)> = dimension_size [axis=0] %0
-                    %3:f32[extent][sharding={mesh<['x'=1:auto]>, [{}]}] = \
-                        zero [type=f32[extent][sharding={mesh<['x'=1:auto]>, [{}]}]] %2
-                    %4:f32[][sharding={mesh<['x'=1:auto]>, []}] = one [type=f32[][sharding={mesh<['x'=1:auto]>, []}]]
-                    %5:f32[][sharding={mesh<['x'=1:auto]>, []}], %6:bool[][sharding={mesh<['x'=1:auto]>, []}], %7:f32[][sharding={mesh<['x'=1:auto]>, []}] = \
+                    %3:{dynamic} = \
+                        zero [type={dynamic}] %2
+                    %4:{scalar} = one [type={scalar}]
+                    %5:{scalar}, %6:{predicate}, %7:{scalar} = \
                         call [derived_input_shardings=[_, _]] %0 %1 [
-                        callee={
-                            lambda %0:f32[extent][sharding={mesh<['x'=1:auto]>, [{}]}], %1:f32[][sharding={mesh<['x'=1:auto]>, []}] .
-                            let %2:f32[][sharding={mesh<['x'=1:auto]>, []}] = neg %1
-                                %3:bool[][sharding={mesh<['x'=1:auto]>, []}] = compare [direction=GreaterThan] %1 %2
-                                %4:f32[][sharding={mesh<['x'=1:auto]>, []}], %5:f32[][sharding={mesh<['x'=1:auto]>, []}] = \
+                        callee={{
+                            lambda %0:{dynamic}, %1:{scalar} .
+                            let %2:{scalar} = neg %1
+                                %3:{predicate} = compare [direction=GreaterThan] %1 %2
+                                %4:{scalar}, %5:{scalar} = \
                                     condition %3 %0 %1 [
-                                    true={
-                                        lambda %0:f32[extent][sharding={mesh<['x'=1:auto]>, [{}]}], %1:f32[][sharding={mesh<['x'=1:auto]>, []}] .
-                                        let %2:f32[][sharding={mesh<['x'=1:auto]>, []}] = mul %1 %1
+                                    true={{
+                                        lambda %0:{dynamic}, %1:{scalar} .
+                                        let %2:{scalar} = mul %1 %1
                                         in (%2, %1)
-                                    },
-                                    false={
-                                        lambda %0:f32[extent][sharding={mesh<['x'=1:auto]>, [{}]}], %1:f32[][sharding={mesh<['x'=1:auto]>, []}] .
-                                        let %2:f32[][sharding={mesh<['x'=1:auto]>, []}] = \
-                                                zero [type=f32[][sharding={mesh<['x'=1:auto]>, []}]]
+                                    }},
+                                    false={{
+                                        lambda %0:{dynamic}, %1:{scalar} .
+                                        let %2:{scalar} = \
+                                                zero [type={scalar}]
                                         in (%1, %2)
-                                    },
+                                    }},
                                 ]
                             in (%4, %3, %5)
-                        },
+                        }},
                     ]
-                    %8:f32[][sharding={mesh<['x'=1:auto]>, []}] = call [derived_input_shardings=[_, _, _]] %4 %6 %7 [
-                        callee={
-                            lambda %0:f32[][sharding={mesh<['x'=1:auto]>, []}], %1:bool[][sharding={mesh<['x'=1:auto]>, []}], %2:f32[][sharding={mesh<['x'=1:auto]>, []}] .
-                            let %3:f32[][sharding={mesh<['x'=1:auto]>, []}] = condition %1 %0 %2 [
-                                true={
-                                    lambda %0:f32[][sharding={mesh<['x'=1:auto]>, []}], %1:f32[][sharding={mesh<['x'=1:auto]>, []}] .
-                                    let %2:f32[][sharding={mesh<['x'=1:auto]>, []}] = mul %1 %0
-                                        %3:f32[][sharding={mesh<['x'=1:auto]>, []}] = mul %1 %0
-                                        %4:f32[][sharding={mesh<['x'=1:auto]>, []}] = add %2 %3
+                    %8:{scalar} = call [derived_input_shardings=[_, _, _]] %4 %6 %7 [
+                        callee={{
+                            lambda %0:{scalar}, %1:{predicate}, %2:{scalar} .
+                            let %3:{scalar} = condition %1 %0 %2 [
+                                true={{
+                                    lambda %0:{scalar}, %1:{scalar} .
+                                    let %2:{scalar} = mul %1 %0
+                                        %3:{scalar} = mul %1 %0
+                                        %4:{scalar} = add %2 %3
                                     in (%4)
-                                },
-                                false={
-                                    lambda %0:f32[][sharding={mesh<['x'=1:auto]>, []}], %1:f32[][sharding={mesh<['x'=1:auto]>, []}] .
+                                }},
+                                false={{
+                                    lambda %0:{scalar}, %1:{scalar} .
                                     in (%0)
-                                },
+                                }},
                             ]
                             in (%3)
-                        },
+                        }},
                     ]
                 in (%3, %8)"},
         );
@@ -9815,43 +10038,45 @@ mod tests {
         .unwrap();
         let gradient: CompiledFunction<(ArrayType, ArrayType), (ArrayType, ArrayType)> =
             compiled.gradient(&session).unwrap();
+        let dynamic = "f32[extent][sharding={mesh<['x'=1:auto]>, [{}]}]";
+        let scalar = "f32[][sharding={mesh<['x'=1:auto]>, []}]";
         assert_eq!(
             gradient.source_program().program().to_string(),
-            indoc! {"
-                lambda %0:f32[extent][sharding={mesh<['x'=1:auto]>, [{}]}], %1:f32[][sharding={mesh<['x'=1:auto]>, []}] .
+            formatdoc! {"
+                lambda %0:{dynamic}, %1:{scalar} .
                 let %2:dimension<extent ∈ [1, 5)> = dimension_size [axis=0] %0
-                    %3:f32[extent][sharding={mesh<['x'=1:auto]>, [{}]}] = \
-                        zero [type=f32[extent][sharding={mesh<['x'=1:auto]>, [{}]}]] %2
-                    %4:f32[][sharding={mesh<['x'=1:auto]>, []}] = one [type=f32[][sharding={mesh<['x'=1:auto]>, []}]]
-                    %5:f32[][sharding={mesh<['x'=1:auto]>, []}], %6:dimension<extent ∈ [1, 5)> = \
+                    %3:{dynamic} = \
+                        zero [type={dynamic}] %2
+                    %4:{scalar} = one [type={scalar}]
+                    %5:{scalar}, %6:dimension<extent ∈ [1, 5)> = \
                         call [derived_input_shardings=[_, _]] %0 %1 [
-                        callee={
-                            lambda %0:f32[extent][sharding={mesh<['x'=1:auto]>, [{}]}], %1:f32[][sharding={mesh<['x'=1:auto]>, []}] .
+                        callee={{
+                            lambda %0:{dynamic}, %1:{scalar} .
                             let %2:dimension<extent ∈ [1, 5)> = dimension_size [axis=0] %0
-                                %3:f32[][sharding={mesh<['x'=1:auto]>, []}] = \
+                                %3:{scalar} = \
                                     scan [carry_count=1, iteration_count=extent, reverse=false] %1 %0 %2 [
-                                    body={
-                                        lambda %0:i64[], %1:f32[][sharding={mesh<['x'=1:auto]>, []}], %2:f32[][sharding={mesh<['x'=1:auto]>, []}] .
-                                        let %3:f32[][sharding={mesh<['x'=1:auto]>, []}] = add %1 %1
+                                    body={{
+                                        lambda %0:i64[], %1:{scalar}, %2:{scalar} .
+                                        let %3:{scalar} = add %1 %1
                                         in (%3)
-                                    },
+                                    }},
                                 ]
                             in (%3, %2)
-                        },
+                        }},
                     ]
-                    %7:f32[][sharding={mesh<['x'=1:auto]>, []}] = call [derived_input_shardings=[_, _]] %4 %6 [
-                        callee={
-                            lambda %0:f32[][sharding={mesh<['x'=1:auto]>, []}], %1:dimension<extent ∈ [1, 5)> .
-                            let %2:f32[][sharding={mesh<['x'=1:auto]>, []}] = \
+                    %7:{scalar} = call [derived_input_shardings=[_, _]] %4 %6 [
+                        callee={{
+                            lambda %0:{scalar}, %1:dimension<extent ∈ [1, 5)> .
+                            let %2:{scalar} = \
                                     scan [carry_count=1, iteration_count=extent, reverse=true] %0 %1 [
-                                body={
-                                    lambda %0:i64[], %1:f32[][sharding={mesh<['x'=1:auto]>, []}] .
-                                    let %2:f32[][sharding={mesh<['x'=1:auto]>, []}] = add %1 %1
+                                body={{
+                                    lambda %0:i64[], %1:{scalar} .
+                                    let %2:{scalar} = add %1 %1
                                     in (%2)
-                                },
+                                }},
                             ]
                             in (%2)
-                        },
+                        }},
                     ]
                 in (%3, %7)"},
         );
@@ -9904,45 +10129,47 @@ mod tests {
         .unwrap();
         let gradient: CompiledFunction<(ArrayType, ArrayType), (ArrayType, ArrayType)> =
             outer.gradient(&session).unwrap();
+        let dynamic = "f32[extent][sharding={mesh<['x'=1:auto]>, [{}]}]";
+        let scalar = "f32[][sharding={mesh<['x'=1:auto]>, []}]";
         assert_eq!(
             gradient.source_program().program().to_string(),
-            indoc! {"
-                lambda %0:f32[extent][sharding={mesh<['x'=1:auto]>, [{}]}], %1:f32[][sharding={mesh<['x'=1:auto]>, []}] .
+            formatdoc! {"
+                lambda %0:{dynamic}, %1:{scalar} .
                 let %2:dimension<extent ∈ [1, 5)> = dimension_size [axis=0] %0
-                    %3:f32[extent][sharding={mesh<['x'=1:auto]>, [{}]}] = \
-                        zero [type=f32[extent][sharding={mesh<['x'=1:auto]>, [{}]}]] %2
-                    %4:f32[][sharding={mesh<['x'=1:auto]>, []}] = one [type=f32[][sharding={mesh<['x'=1:auto]>, []}]]
-                    %5:f32[][sharding={mesh<['x'=1:auto]>, []}], %6:f32[extent][sharding={mesh<['x'=1:auto]>, [{}]}], %7:f32[][sharding={mesh<['x'=1:auto]>, []}] = \
+                    %3:{dynamic} = \
+                        zero [type={dynamic}] %2
+                    %4:{scalar} = one [type={scalar}]
+                    %5:{scalar}, %6:{dynamic}, %7:{scalar} = \
                         call [derived_input_shardings=[_, _]] %0 %1 [
-                        callee={
-                            lambda %0:f32[extent][sharding={mesh<['x'=1:auto]>, [{}]}], %1:f32[][sharding={mesh<['x'=1:auto]>, []}] .
-                            let %2:f32[extent][sharding={mesh<['x'=1:auto]>, [{}]}], %3:f32[][sharding={mesh<['x'=1:auto]>, []}], %4:f32[extent][sharding={mesh<['x'=1:auto]>, [{}]}], %5:f32[][sharding={mesh<['x'=1:auto]>, []}] = \
+                        callee={{
+                            lambda %0:{dynamic}, %1:{scalar} .
+                            let %2:{dynamic}, %3:{scalar}, %4:{dynamic}, %5:{scalar} = \
                                     call [derived_input_shardings=[_, _]] %0 %1 [
-                                callee={
-                                    lambda %0:f32[extent][sharding={mesh<['x'=1:auto]>, [{}]}], %1:f32[][sharding={mesh<['x'=1:auto]>, []}] .
-                                    let %2:f32[extent][sharding={mesh<['x'=1:auto]>, [{}]}] = mul %0 %0
-                                        %3:f32[][sharding={mesh<['x'=1:auto]>, []}] = mul %1 %1
+                                callee={{
+                                    lambda %0:{dynamic}, %1:{scalar} .
+                                    let %2:{dynamic} = mul %0 %0
+                                        %3:{scalar} = mul %1 %1
                                     in (%2, %3, %0, %1)
-                                },
+                                }},
                             ]
                             in (%3, %4, %5)
-                        },
+                        }},
                     ]
-                    %8:f32[][sharding={mesh<['x'=1:auto]>, []}] = call [derived_input_shardings=[_, _, _]] %4 %6 %7 [
-                        callee={
-                            lambda %0:f32[][sharding={mesh<['x'=1:auto]>, []}], %1:f32[extent][sharding={mesh<['x'=1:auto]>, [{}]}], %2:f32[][sharding={mesh<['x'=1:auto]>, []}] .
-                            let %3:f32[][sharding={mesh<['x'=1:auto]>, []}] = \
+                    %8:{scalar} = call [derived_input_shardings=[_, _, _]] %4 %6 %7 [
+                        callee={{
+                            lambda %0:{scalar}, %1:{dynamic}, %2:{scalar} .
+                            let %3:{scalar} = \
                                     call [derived_input_shardings=[_, _, _]] %0 %1 %2 [
-                                callee={
-                                    lambda %0:f32[][sharding={mesh<['x'=1:auto]>, []}], %1:f32[extent][sharding={mesh<['x'=1:auto]>, [{}]}], %2:f32[][sharding={mesh<['x'=1:auto]>, []}] .
-                                    let %3:f32[][sharding={mesh<['x'=1:auto]>, []}] = mul %2 %0
-                                        %4:f32[][sharding={mesh<['x'=1:auto]>, []}] = mul %2 %0
-                                        %5:f32[][sharding={mesh<['x'=1:auto]>, []}] = add %3 %4
+                                callee={{
+                                    lambda %0:{scalar}, %1:{dynamic}, %2:{scalar} .
+                                    let %3:{scalar} = mul %2 %0
+                                        %4:{scalar} = mul %2 %0
+                                        %5:{scalar} = add %3 %4
                                     in (%5)
-                                },
+                                }},
                             ]
                             in (%3)
-                        },
+                        }},
                     ]
                 in (%3, %8)"},
         );
@@ -10359,28 +10586,30 @@ mod tests {
             )
             .unwrap();
         assert_eq!(captured_arrays(&batched), (0, 1));
+        let matrix_sharding = "{mesh<['x'=1:auto]>, [{}, {}]}";
+        let vector = "f32[2][sharding={mesh<['x'=1:auto]>, [{}]}]";
         assert_eq!(
             batched.source_program().program().to_string(),
-            indoc! {"
-                lambda %0:f32[3, 2][sharding={mesh<['x'=1:auto]>, [{}, {}]}], %1:f32[2][sharding={mesh<['x'=1:auto]>, [{}]}] .
+            formatdoc! {"
+                lambda %0:f32[3, 2][sharding={matrix_sharding}], %1:{vector} .
                 let %2:dimension<3> = const 3
-                    %3:f32[3, 2][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = \
+                    %3:f32[3, 2][sharding={matrix_sharding}] = \
                         call [capture_count=1, derived_input_shardings=[_, _, _]] %2 %0 %1 [
-                        callee={
-                            lambda %0:dimension<3>, %1:f32[3, 2][sharding={mesh<['x'=1:auto]>, [{}, {}]}], %2:f32[2][sharding={mesh<['x'=1:auto]>, [{}]}] .
+                        callee={{
+                            lambda %0:dimension<3>, %1:f32[3, 2][sharding={matrix_sharding}], %2:{vector} .
                             let %3:dimension<2> = constant [value=2]
-                                %4:f32[3, 2][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = \
-                                    broadcast [output_axes=[1], output_sharding={mesh<['x'=1:auto]>, [{}, {}]}] %2 %0 %3
-                                %5:f32[3, 2][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = mul %1 %4
+                                %4:f32[3, 2][sharding={matrix_sharding}] = \
+                                    broadcast [output_axes=[1], output_sharding={matrix_sharding}] %2 %0 %3
+                                %5:f32[3, 2][sharding={matrix_sharding}] = mul %1 %4
                                 %6:f32[2] = const session:f32[2]
                                 %7:dimension<2> = constant [value=2]
-                                %8:f32[3, 2][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = \
-                                    broadcast [output_axes=[1], output_sharding={mesh<['x'=1:auto]>, [{}, {}]}] %6 %0 %7
-                                %9:f32[3, 2][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = add %5 %8
+                                %8:f32[3, 2][sharding={matrix_sharding}] = \
+                                    broadcast [output_axes=[1], output_sharding={matrix_sharding}] %6 %0 %7
+                                %9:f32[3, 2][sharding={matrix_sharding}] = add %5 %8
                             in (%9)
-                        },
+                        }},
                     ]
-                    %4:f32[2, 3][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = transpose [permutation=[1, 0]] %3
+                    %4:f32[2, 3][sharding={matrix_sharding}] = transpose [permutation=[1, 0]] %3
                 in (%4)"},
         );
         let matrix_type = ArrayType::new_static(DataType::F32, [3, 2]).with_sharding(replicated(2)).unwrap();
@@ -10798,6 +11027,28 @@ mod tests {
                 .batch(&session, (), BatchAxis::new(0), BatchAxisSpecification::default().with_extent(2))
                 .map(drop),
             expected,
+        );
+    }
+
+    #[test]
+    fn test_compiled_function_clone() {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let input_type = replicated_vector_type(&mesh, 2);
+        let compiled: CompiledFunction<ArrayType, ArrayType> =
+            compile(|input| input.sin().unwrap(), input_type.clone(), &session, CompilationOptions::new(mesh.clone()))
+                .unwrap();
+        let clone = compiled.clone();
+        let input =
+            Array::from_host_buffer(&session, input_type, mesh, None, values_to_bytes::<f32>(&[0.0, 0.5]).as_slice())
+                .unwrap();
+
+        // A clone shares the compiled program of the original, so it executes to the same output.
+        assert!(std::ptr::eq(compiled.function.program(), clone.function.program()));
+        assert_eq!(
+            read_first_shard::<f32>(client, &clone.executable().execute(&session, input.clone()).unwrap()),
+            read_first_shard::<f32>(client, &compiled.executable().execute(&session, input).unwrap()),
         );
     }
 

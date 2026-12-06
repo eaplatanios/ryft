@@ -74,9 +74,10 @@
 //!     [`ProfileGuidedOptimizationPhase`] explicit. One caller at a time profiles the baseline executable while other
 //!     callers keep executing without waiting, compilation runs without holding the lifecycle lock, a compatible
 //!     optimized executable is installed only after compilation succeeds, and failure paths are bounded and observable
-//!     through [`ProfileGuidedOptimizationStatistics`]. Distributed sessions that share compiled artifacts through an
-//!     artifact exchange also share the aggregated profile of the exchange leader of the baseline program, so every
-//!     process recompiles the same program and can share its optimized executable.
+//!     through [`ProfileGuidedOptimizationStatistics`]. When the mesh of a program includes devices of several
+//!     processes, every one of them profiles, and they agree through the artifact exchange of the compilation cache
+//!     on the merge of their profiles and on one call at which all of them switch to the optimized executable, or all
+//!     keep the baseline, because processes that executed different executables for one call could hang.
 //!
 //! # Where Compiled Functions Run
 //!

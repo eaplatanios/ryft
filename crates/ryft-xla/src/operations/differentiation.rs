@@ -156,25 +156,29 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        AddOperation, ArrayOperation, AssertOperation, CaptureReference, Context, CosOperation, DataType,
-        DomainTracingContext, Error as CoreError, EverythingSavable, FlatProgram, LogicalMesh, Memory, MeshAxis,
-        MeshAxisType, MulOperation, NothingSavable, Placeholder, PrintOperation, ProgramBuilder,
-        RematerializationOptimizationBarrier, ResidualPolicyReference, SaveAndOffloadOnlyTheseNames, Sharding,
-        ShardingDimension, SinOperation, StopGradient, TagOperation, Typed, UnreducedKind, Value, differentiate_at,
-        rematerialize,
+        AddOperation, ArrayOperation, AssertOperation, CaptureReference, Context, ConvertElementType, CosOperation,
+        DataType, Differentiate, DomainTracingContext, Dot, DotDimensionNumbers, ErasedOperation, Error as CoreError,
+        EverythingSavable, FlatProgram, ImportingContext, LogicalMesh, Memory, MeshAxis, MeshAxisType, Mul,
+        MulOperation, NothingSavable, Placeholder, PrintOperation, ProgramBuilder,
+        RematerializationOptimizationBarrier, ReshapeOperation, ResidualCandidate, ResidualDecision, ResidualPolicy,
+        ResidualPolicyError, ResidualPolicyReference, ResidualRejection, ResidualStorage, SaveAndOffloadOnlyTheseNames,
+        Sharding, ShardingDimension, Sin, SinOperation, StopGradient, Tag, TagOperation, Tracer as CoreTracer,
+        TracingContext, Typed, UnreducedKind, Value as _, ValueProjection, differentiate_at, rematerialize,
     };
     use ryft_mlir::{Context as MlirContext, Location};
 
     use crate::lowering::contexts::ProgramLoweringContext;
     use crate::lowering::tests::test_vector_type;
-    use crate::sessions::tests::domain_mesh;
+    use crate::sessions::tests::{domain_mesh, read_first_shard, replicated_scalar_type, replicated_vector_type};
     use crate::tests::{execution_client, replicated_array, values_to_bytes};
     use crate::{
-        ArrayTypeLoweringExtension, CompilationOptions, CompiledFunction, Constant, Operation,
-        ProgramLoweringExtension, ProgramLoweringOptions, Session, Tracer,
+        Array, ArrayTypeLoweringExtension, CompilationOptions, CompiledFunction, Constant, Operation,
+        ProgramLoweringExtension, ProgramLoweringOptions, Session, ThroughSession, Tracer, Value, compile,
     };
 
     use super::*;
+
+    type Body = CoreTracer<TracingContext<Constant, Operation>>;
 
     #[test]
     fn test_linear_call_operation_lower() -> Result<(), Error> {
@@ -310,6 +314,87 @@ mod tests {
             unbarriered,
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_rematerialize_operation_lower_with_imported_session_constants() {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let vector_type = replicated_vector_type(&mesh, 3);
+        let scalar_type = replicated_scalar_type(&mesh, DataType::F32);
+        let array = |r#type: &ArrayType, values: &[f32]| {
+            Array::from_host_buffer(
+                &session,
+                r#type.clone(),
+                mesh.clone(),
+                None,
+                values_to_bytes::<f32>(values).as_slice(),
+            )
+            .unwrap()
+        };
+        let read = |value: Value| {
+            read_first_shard::<f32>(client, &ValueProjection::<ArrayType>::into_projected(value).unwrap())
+        };
+
+        // XLA's elementary functions may differ from the host ones in the last bit.
+        let assert_close = |actual: Vec<f32>, expected: Vec<f32>| {
+            assert_eq!(actual.len(), expected.len());
+            assert!(
+                actual.iter().zip(&expected).all(|(actual, expected)| (actual - expected).abs() < 1e-6),
+                "expected {expected:?} but got {actual:?}",
+            );
+        };
+
+        // `x ↦ sin(x · w)` closes over the runtime array `w`, which every trace of its body imports as a session
+        // constant through `ThroughSession`. The constant is not differentiated, so the gradient is `cos(x · w) w`.
+        let x = [0.1f32, 0.2, 0.3];
+        let w = [2.0f32, -1.0, 0.5];
+        let dot = x.iter().zip(&w).map(|(x, w)| x * w).sum::<f32>();
+        let gradient = w.iter().map(|w| dot.cos() * w).collect::<Vec<_>>();
+        let weights = array(&vector_type, &w);
+        let function = rematerialize(|x: Body| {
+            let w = ImportingContext::<Session, ThroughSession>::import(x.context(), Value::Array(weights.clone()))?;
+            let x = ValueProjection::<ArrayType>::into_projected(x)?;
+            let w = ValueProjection::<ArrayType>::into_projected(w)?;
+            Ok(x.dot(&w, &DotDimensionNumbers::new(vec![0], vec![0], vec![], vec![]))?.sin()?.into_value())
+        });
+
+        // Eager calls and eager differentiation resolve the session constant on the session.
+        assert_close(read(function.call(Value::Array(array(&vector_type, &x))).unwrap()), vec![dot.sin()]);
+        let (value, eager_gradient) = session
+            .differentiate_at(Value::Array(array(&vector_type, &x)))
+            .value_and_gradient(|x| function.call(x))
+            .unwrap();
+        assert_close(read(value), vec![dot.sin()]);
+        assert_close(read(eager_gradient), gradient.clone());
+
+        // A compiled pullback receives the session constant as a hidden input of its executable.
+        let compiled: CompiledFunction<(ArrayType, ArrayType), (ArrayType, ArrayType)> = compile(
+            |(x, cotangent)| {
+                let x = x.into_value();
+                let context = x.context().clone();
+                let (output, pullback) = context.differentiate_at(x).vjp(|x| function.call(x)).unwrap();
+                let gradient = pullback.apply_materialized(cotangent.into_value()).unwrap();
+                (
+                    ValueProjection::<ArrayType>::into_projected(output).unwrap(),
+                    ValueProjection::<ArrayType>::into_projected(gradient).unwrap(),
+                )
+            },
+            (vector_type.clone(), scalar_type.clone()),
+            &session,
+            CompilationOptions::new(mesh.clone()),
+        )
+        .unwrap();
+        let (output, compiled_gradient) = compiled
+            .executable()
+            .execute(&session, (array(&vector_type, &x), array(&scalar_type, &[2.0])))
+            .unwrap();
+        assert_close(read_first_shard::<f32>(client, &output), vec![dot.sin()]);
+        assert_close(
+            read_first_shard::<f32>(client, &compiled_gradient),
+            gradient.iter().map(|gradient| 2.0 * gradient).collect(),
+        );
     }
 
     #[test]
@@ -933,6 +1018,116 @@ mod tests {
             "#},
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_rematerialize_operation_lower_gradient_with_residuals_rounded_by_custom_storage() {
+        /// [`ResidualStorage`] that stores a residual of shape `[8]` with shape `[8, 1]` and restores it by reshaping
+        /// it back, which reproduces the stored value exactly.
+        #[derive(Clone, Debug)]
+        struct ReshapeStorage;
+
+        impl ResidualStorage<Type> for ReshapeStorage {
+            fn name(&self) -> String {
+                "reshape".to_owned()
+            }
+
+            fn store_payloads(&self, residual_type: &Type) -> Result<Vec<ErasedOperation>, ResidualPolicyError> {
+                let _ = residual_type;
+                Ok(vec![ErasedOperation::new(ReshapeOperation::new(vec![8], vec![8, 1]))])
+            }
+
+            fn restore_payloads(
+                &self,
+                stored_type: &Type,
+                residual_type: &Type,
+            ) -> Result<Vec<ErasedOperation>, ResidualPolicyError> {
+                let _ = (stored_type, residual_type);
+                Ok(vec![ErasedOperation::new(ReshapeOperation::new(vec![8, 1], vec![8]))])
+            }
+        }
+
+        /// [`ResidualPolicy`] that saves the value tagged `y` through a [`ReshapeStorage`] and recomputes everything
+        /// else.
+        #[derive(Clone)]
+        struct SaveTaggedThroughReshape;
+
+        impl ResidualPolicy<Type> for SaveTaggedThroughReshape {
+            type Storage = ReshapeStorage;
+
+            fn name(&self) -> &str {
+                "save_tagged_through_reshape"
+            }
+
+            fn classify(
+                &self,
+                candidate: &ResidualCandidate<'_, Type>,
+            ) -> Result<ResidualDecision<ReshapeStorage>, ResidualRejection> {
+                let saved = candidate
+                    .producers()
+                    .iter()
+                    .any(|producer| producer.payload::<TagOperation<ArrayType>>().is_some_and(|tag| tag.key() == "y"));
+                Ok(if saved { ResidualDecision::SaveWith(ReshapeStorage) } else { ResidualDecision::Recompute })
+            }
+        }
+
+        // `(x, s) ↦ f32(y) · s` with `y = tag(bf16(x) · bf16(x), "y")` and `x` excluded from differentiation saves `y`
+        // through a `ReshapeStorage`, while the forward computation also converts `y` to `f32`. XLA may compute `y` in
+        // `f32`, so `y` must be rounded to `bf16` before it is stored. With `s` and the seed set to one, the forward
+        // output is the value of `y` that the forward computation uses, and the gradient with respect to `s` is the
+        // value of `y` that the backward computation restores, so the two must agree bit for bit. Three of the squares
+        // below are not representable in `bf16`.
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let vector_type = replicated_vector_type(&mesh, 8);
+        let array = |values: &[f32]| {
+            Array::from_host_buffer(
+                &session,
+                vector_type.clone(),
+                mesh.clone(),
+                None,
+                values_to_bytes::<f32>(values).as_slice(),
+            )
+            .unwrap()
+        };
+        let function = rematerialize(|(x, s): (Body, Body)| {
+            let x = ValueProjection::<ArrayType>::into_projected(x)?
+                .stop_gradient()?
+                .convert_element_type(DataType::BF16)?;
+            let y = x.mul(&x)?.tag("y")?.convert_element_type(DataType::F32)?;
+            Ok(y.mul(&ValueProjection::<ArrayType>::into_projected(s)?)?.into_value())
+        })
+        .with_policy(SaveTaggedThroughReshape);
+        let outer: CompiledFunction<(ArrayType, ArrayType, ArrayType), (ArrayType, ArrayType)> = compile(
+            |(x, s, seed)| {
+                let x = x.into_value();
+                let context = x.context().clone();
+                let (output, pullback) =
+                    context.differentiate_at((x, s.into_value())).vjp(|(x, s)| function.call((x, s))).unwrap();
+                let (_, s_gradient) = pullback.apply_materialized(seed.into_value()).unwrap();
+                (
+                    ValueProjection::<ArrayType>::into_projected(output).unwrap(),
+                    ValueProjection::<ArrayType>::into_projected(s_gradient).unwrap(),
+                )
+            },
+            (vector_type.clone(), vector_type.clone(), vector_type.clone()),
+            &session,
+            CompilationOptions::new(mesh.clone()),
+        )
+        .unwrap();
+        let ones = [1f32; 8];
+        let (output, s_gradient) = outer
+            .executable()
+            .execute(
+                &session,
+                (array(&[1.0078125, 1.125, 1.375, 1.1015625, 3.25, 2.75, 1.5, 1.0625]), array(&ones), array(&ones)),
+            )
+            .unwrap();
+        let bits = |values: Vec<f32>| values.into_iter().map(f32::to_bits).collect::<Vec<_>>();
+        let expected = bits(vec![1.015625, 1.265625, 1.890625, 1.2109375, 10.5625, 7.5625, 2.25, 1.125]);
+        assert_eq!(bits(read_first_shard::<f32>(client, &output)), expected);
+        assert_eq!(bits(read_first_shard::<f32>(client, &s_gradient)), expected);
     }
 
     #[test]

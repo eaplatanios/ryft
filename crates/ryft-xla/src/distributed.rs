@@ -975,11 +975,12 @@ pub(crate) mod tests {
         run_test_processes(helper, process_count, &[], Duration::from_secs(30));
     }
 
-    /// Joins the two-process CUDA job that [`run_cuda_rank_pair`] launched this process into, runs `check` with a
-    /// client whose two global devices are the ranks' shares of CUDA device 0, and then shuts the job down in order.
-    /// Returns immediately in a process that no launcher started (refer to [`test_process`]).
+    /// Joins the two-process CUDA job that [`run_cuda_rank_pair`] launched this process into, runs `check` with the
+    /// runtime of the job (e.g., for its artifact exchange) and a client whose two global devices are the ranks' shares
+    /// of CUDA device 0, and then shuts the job down in order. Returns immediately in a process that no launcher
+    /// started (refer to [`test_process`]).
     #[cfg(feature = "cuda-13")]
-    pub(crate) fn run_as_cuda_rank(check: impl FnOnce(&'static Client<'static>)) {
+    pub(crate) fn run_as_cuda_rank(check: impl FnOnce(&'static DistributedRuntime, &'static Client<'static>)) {
         let Some((process_index, address)) = test_process() else {
             return;
         };
@@ -1037,7 +1038,7 @@ pub(crate) mod tests {
             assert_eq!(client.devices().unwrap().len(), 2);
             assert_eq!(client.addressable_devices().unwrap().len(), 1);
             let client: &'static Client<'static> = Box::leak(Box::new(client));
-            check(client);
+            check(runtime, client);
         }
         let completed = |rank: usize| format!("ryft/test/cuda-ranks/completed/{rank}");
         runtime.key_value_store().put(completed(process_index).as_bytes(), b"ready").unwrap();
@@ -1802,7 +1803,7 @@ module @jit__lambda attributes {mhlo.num_partitions = 2 : i32, mhlo.num_replicas
             ("psend_precv", send_recv),
             ("psend_precv_acyclic", acyclic_send_recv.as_str()),
         ];
-        run_as_cuda_rank(|client| {
+        run_as_cuda_rank(|_, client| {
             let rank = client.process_index().unwrap();
             let device = client.addressable_devices().unwrap().remove(0);
             let mut outcomes = Vec::new();

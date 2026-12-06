@@ -137,11 +137,12 @@ pub(crate) mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        AddOperation, BatchAxis, BatchingLevelExtent, Compare, ComparisonDirection, CompositeJvpRule, CompositeKey,
-        CustomRuleDefinition, CustomRuleRegistration, DataType, DimensionValue, DomainTracer, Error as CoreError,
-        FlatProgram, LogicalMesh, MeshAxis, MeshAxisType, Mul, MulOperation, NamedComposite, NamedCompositeOperation,
-        Placeholder, PrintOperation, Program, ProgramBuilder, ProjectedContext, Reduce, Shape, Sharding,
-        ShardingDimension, Softmax, batch, composite, differentiate_at, softmax,
+        AddOperation, Array as CoreArray, BatchAxis, BatchingLevelExtent, Compare, ComparisonDirection,
+        CompositeJvpRule, CompositeKey, CustomRuleDefinition, CustomRuleRegistration, DataType, DimensionBounds,
+        DimensionValue, DimensionVariable, DomainTracer, Error as CoreError, FlatProgram, LogicalMesh, MeshAxis,
+        MeshAxisType, Mul, MulOperation, NamedComposite, NamedCompositeOperation, Placeholder, PrintOperation, Program,
+        ProgramBuilder, ProjectedContext, Reduce, Shape, Sharding, ShardingDimension, Softmax, batch, composite,
+        differentiate_at, softmax, softmax_cross_entropy_with_target_logits,
     };
     use ryft_mlir::dialects::stable_hlo;
     use ryft_mlir::{Block, Context as MlirContext, Location, Operation as MlirOperation, Value as MlirValue};
@@ -149,11 +150,14 @@ pub(crate) mod tests {
     use crate::lowering::contexts::ProgramLoweringContext;
     use crate::lowering::rules::tests::test_lowering_rules;
     use crate::lowering::tests::test_vector_type;
-    use crate::sessions::tests::domain_mesh;
-    use crate::tests::{execution_client, replicated_array, values_to_bytes};
+    use crate::sessions::tests::{
+        domain_mesh, read_first_shard, read_sharded_f32_array, replicated_scalar_type, replicated_vector_type,
+        two_device_mesh,
+    };
+    use crate::tests::{cpu_client, execution_client, replicated_array, values_to_bytes};
     use crate::{
-        Array, CompositeReplacement, Constant, LoweringRule, LoweringRuleContext, Operation, ProgramLoweringExtension,
-        ProgramLoweringOptions, Session,
+        Array, CompilationOptions, CompiledFunction, CompositeReplacement, Constant, LoweringRule, LoweringRuleContext,
+        Operation, ProgramLoweringExtension, ProgramLoweringOptions, Session, compile,
     };
 
     use super::*;
@@ -996,6 +1000,201 @@ pub(crate) mod tests {
             "{probabilities:?}",
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_composite_operation_lower_executes_stable_cross_entropy_gradients() {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let vector_type = replicated_vector_type(&mesh, 3);
+        let label_type = replicated_scalar_type(&mesh, DataType::I32);
+        let soft_target = softmax_cross_entropy_with_target_logits::<ProjectedContext<Session, ArrayType>>(-1);
+
+        // Compile each complete stabilized derivative so optimizer rewrites cannot hide behind eager operation
+        // boundaries. Integer labels and teacher logits parameterize their respective losses without differentiation.
+        let compiled: CompiledFunction<
+            (ArrayType, ArrayType, ArrayType, ArrayType),
+            (ArrayType, ArrayType, ArrayType),
+        > = compile(
+            move |(logits, labels, student, teacher)| {
+                let (loss, hard_gradient) = differentiate_at(logits)
+                    .with_captures(labels)
+                    .value_and_gradient(|logits, labels| logits.softmax_cross_entropy_with_integer_labels(&labels, 0))
+                    .unwrap();
+                let soft_gradient = differentiate_at(student)
+                    .with_captures(teacher)
+                    .gradient(|student, teacher| soft_target.call(student, teacher))
+                    .unwrap();
+                (loss, hard_gradient, soft_gradient)
+            },
+            (vector_type.clone(), label_type.clone(), vector_type.clone(), vector_type.clone()),
+            &session,
+            CompilationOptions::new(mesh.clone()),
+        )
+        .unwrap();
+        let student_values = [2.0f32 - 1e-7, 1.0f32 + 1e-7, 0.0];
+        let logits = Array::from_host_buffer(
+            &session,
+            vector_type.clone(),
+            mesh.clone(),
+            None,
+            values_to_bytes(&[9.0f32, -9.0, -9.0]),
+        )
+        .unwrap();
+        let labels =
+            Array::from_host_buffer(&session, label_type, mesh.clone(), None, values_to_bytes(&[0i32])).unwrap();
+        let student = Array::from_host_buffer(
+            &session,
+            vector_type.clone(),
+            mesh.clone(),
+            None,
+            values_to_bytes(&student_values),
+        )
+        .unwrap();
+        let teacher =
+            Array::from_host_buffer(&session, vector_type, mesh, None, values_to_bytes(&[2.0f32, 1.0, 0.0])).unwrap();
+        let (loss, hard_gradient, soft_gradient) =
+            compiled.executable().execute(&session, (logits, labels, student, teacher)).unwrap();
+
+        let tail = (-18.0f64).exp();
+        let loss = read_first_shard::<f32>(client, &loss)[0] as f64;
+        assert!((loss - (2.0 * tail).ln_1p()).abs() < 1e-13);
+        let hard_gradient = read_first_shard::<f32>(client, &hard_gradient);
+        let expected = tail / (1.0 + 2.0 * tail);
+        assert!((f64::from(hard_gradient[0]) + 2.0 * expected).abs() < 1e-13);
+        assert!((f64::from(hard_gradient[1]) - expected).abs() < 1e-13);
+        assert!((f64::from(hard_gradient[2]) - expected).abs() < 1e-13);
+        assert!((hard_gradient.iter().map(|&value| f64::from(value)).sum::<f64>()).abs() < 1e-13);
+
+        // Use the represented f32 logits in the f64 oracle so the comparison measures probability cancellation,
+        // rather than a discrepancy between intended and representable student perturbations.
+        let student_denominator = student_values.iter().map(|&value| (f64::from(value) - 2.0).exp()).sum::<f64>();
+        let teacher_denominator = 1.0 + (-1.0f64).exp() + (-2.0f64).exp();
+        let soft_gradient = read_first_shard::<f32>(client, &soft_gradient);
+        assert_eq!(soft_gradient.len(), 3);
+        for (class, actual) in soft_gradient.into_iter().enumerate() {
+            let expected = (f64::from(student_values[class]) - 2.0).exp() / student_denominator
+                - (-(class as f64)).exp() / teacher_denominator;
+            assert!((f64::from(actual) - expected).abs() < 1e-13, "class {class}: {actual} differs from {expected}");
+        }
+    }
+
+    #[test]
+    fn test_composite_operation_lower_executes_softmax_over_sharded_class_axis() {
+        // A class axis sharded over two devices normalizes across both shards. The partitioner combines the argmax
+        // and the sums across the devices, the probabilities keep the input's sharding, and the loss and gradient of
+        // a replicated integer label match the unsharded arithmetic.
+        let client = cpu_client(2);
+        let mesh = two_device_mesh(client, MeshAxisType::Explicit);
+        let session = Session::builder().client(client).build().unwrap();
+        let sharding = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let logits_type = ArrayType::new_static(DataType::F32, [4]).with_sharding(sharding.clone()).unwrap();
+        let label_type = replicated_scalar_type(&mesh, DataType::I32);
+        let compiled: CompiledFunction<(ArrayType, ArrayType), (ArrayType, ArrayType, ArrayType)> = compile(
+            |(logits, labels)| {
+                let probabilities = logits.softmax(0).unwrap();
+                let (loss, gradient) = differentiate_at(logits)
+                    .with_captures(labels)
+                    .value_and_gradient(|logits, labels| logits.softmax_cross_entropy_with_integer_labels(&labels, 0))
+                    .unwrap();
+                (probabilities, loss, gradient)
+            },
+            (logits_type.clone(), label_type.clone()),
+            &session,
+            CompilationOptions::new(mesh.clone()),
+        )
+        .unwrap();
+        let values = [9.0f32, -9.0, 1.0, -9.0];
+        let logits =
+            Array::from_host_buffer(&session, logits_type, mesh.clone(), None, values_to_bytes(&values)).unwrap();
+        let labels = Array::from_host_buffer(&session, label_type, mesh, None, values_to_bytes(&[2i32])).unwrap();
+        let (probabilities, loss, gradient) = compiled.executable().execute(&session, (logits, labels)).unwrap();
+        assert_eq!(probabilities.sharding(), &sharding);
+        assert_eq!(gradient.sharding(), &sharding);
+        let denominator = values.iter().map(|&value| (f64::from(value) - 9.0).exp()).sum::<f64>();
+        let expected_probabilities =
+            values.iter().map(|&value| (f64::from(value) - 9.0).exp() / denominator).collect::<Vec<_>>();
+        for (actual, expected) in read_sharded_f32_array(&probabilities).into_iter().zip(&expected_probabilities) {
+            assert!((f64::from(actual) - expected).abs() < 1e-7, "{actual} differs from {expected}");
+        }
+        let expected_loss = 8.0 + denominator.ln();
+        assert!((f64::from(read_first_shard::<f32>(client, &loss)[0]) - expected_loss).abs() < 1e-5);
+        for (class, actual) in read_sharded_f32_array(&gradient).into_iter().enumerate() {
+            let expected = expected_probabilities[class] - if class == 2 { 1.0 } else { 0.0 };
+            assert!((f64::from(actual) - expected).abs() < 1e-7, "class {class}: {actual} differs from {expected}");
+        }
+    }
+
+    #[test]
+    fn test_composite_operation_lower_executes_softmax_over_dynamic_shapes_like_the_reference_backend() {
+        // One compiled program normalizes dynamic batch and class extents at their runtime sizes. For dynamic shapes
+        // the normalization stages its class coordinates, fills, and broadcasts relative to the logits, whose
+        // runtime extents the lowered program reads.
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let batch = DimensionVariable::new("batch", DimensionBounds::new(1, Some(5)).unwrap());
+        let classes = DimensionVariable::new("classes", DimensionBounds::new(1, Some(5)).unwrap());
+        let replicated = |r#type: ArrayType| {
+            let rank = r#type.rank();
+            r#type.with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), rank)).unwrap()
+        };
+        let logits_type =
+            replicated(ArrayType::new(DataType::F32, Shape::new(vec![batch.clone().into(), classes.into()])));
+        let labels_type = replicated(ArrayType::new(DataType::I32, Shape::new(vec![batch.into()])));
+        let compiled: CompiledFunction<(ArrayType, ArrayType), (ArrayType, ArrayType)> = compile(
+            |(logits, labels)| {
+                let log_probabilities = logits.log_softmax(1).unwrap();
+                let loss = logits.softmax_cross_entropy_with_integer_labels(&labels, 1).unwrap();
+                (log_probabilities, loss)
+            },
+            (logits_type, labels_type),
+            &session,
+            CompilationOptions::new(mesh.clone()),
+        )
+        .unwrap();
+        for (rows, columns) in [(2, 3), (1, 4), (4, 1)] {
+            let values = (0..rows * columns).map(|index| 3.0 * (0.75 * index as f32).sin()).collect::<Vec<_>>();
+            let label_values = (0..rows).map(|row| (row % columns) as i32).collect::<Vec<_>>();
+            let logits = Array::from_host_buffer(
+                &session,
+                replicated(ArrayType::new_static(DataType::F32, [rows, columns])),
+                mesh.clone(),
+                None,
+                values_to_bytes(&values),
+            )
+            .unwrap();
+            let labels = Array::from_host_buffer(
+                &session,
+                replicated(ArrayType::new_static(DataType::I32, [rows])),
+                mesh.clone(),
+                None,
+                values_to_bytes(&label_values),
+            )
+            .unwrap();
+            let (log_probabilities, loss) = compiled.executable().execute(&session, (logits, labels)).unwrap();
+
+            // The reference arrays compute the same functions at the static runtime shape.
+            let expected_logits = CoreArray::matrix(rows, columns, values).unwrap();
+            let expected_labels = CoreArray::vector(label_values).unwrap();
+            let expected_log_probabilities = expected_logits.log_softmax(1).unwrap().elements::<f32>().unwrap();
+            let expected_loss = expected_logits
+                .softmax_cross_entropy_with_integer_labels(&expected_labels, 1)
+                .unwrap()
+                .elements::<f32>()
+                .unwrap();
+            let log_probabilities = read_first_shard::<f32>(client, &log_probabilities);
+            let loss = read_first_shard::<f32>(client, &loss);
+            assert_eq!(log_probabilities.len(), expected_log_probabilities.len());
+            assert_eq!(loss.len(), expected_loss.len());
+            for (actual, expected) in log_probabilities.iter().zip(&expected_log_probabilities) {
+                assert!((actual - expected).abs() < 1e-5, "{actual} differs from {expected}");
+            }
+            for (actual, expected) in loss.iter().zip(&expected_loss) {
+                assert!((actual - expected).abs() < 1e-5, "{actual} differs from {expected}");
+            }
+        }
     }
 
     #[test]

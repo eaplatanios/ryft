@@ -4020,7 +4020,7 @@ mod tests {
     #[test]
     #[ignore = "entry point of a process of a multi-process test"]
     fn test_array_from_host_shards_cuda_process_helper() {
-        run_as_cuda_rank(|client| {
+        run_as_cuda_rank(|_, client| {
             let rank = client.process_index().unwrap();
             let devices = client
                 .devices()

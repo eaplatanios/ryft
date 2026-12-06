@@ -525,7 +525,7 @@ mod tests {
     #[test]
     #[ignore = "entry point of a process of a multi-process test"]
     fn test_parallel_broadcast_cuda_process_helper() {
-        run_as_cuda_rank(|client| {
+        run_as_cuda_rank(|_, client| {
             let devices = client
                 .devices()
                 .unwrap()

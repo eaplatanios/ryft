@@ -5609,7 +5609,7 @@ mod tests {
     #[test]
     #[ignore = "entry point of a process of a multi-process test"]
     fn test_shard_map_completes_unreduced_outputs_cuda_process_helper() {
-        run_as_cuda_rank(check_shard_map_completes_unreduced_outputs);
+        run_as_cuda_rank(|_, client| check_shard_map_completes_unreduced_outputs(client));
     }
 
     #[cfg(feature = "cuda-13")]
@@ -5635,7 +5635,7 @@ mod tests {
     #[test]
     #[ignore = "entry point of a process of a multi-process test"]
     fn test_shard_map_batches_along_manual_axis_cuda_process_helper() {
-        run_as_cuda_rank(check_shard_map_batches_along_manual_axis);
+        run_as_cuda_rank(|_, client| check_shard_map_batches_along_manual_axis(client));
     }
 
     #[cfg(feature = "cuda-13")]
@@ -5661,7 +5661,7 @@ mod tests {
     #[test]
     #[ignore = "entry point of a process of a multi-process test"]
     fn test_shard_map_updates_reduced_reference_cuda_process_helper() {
-        run_as_cuda_rank(check_shard_map_updates_reduced_reference);
+        run_as_cuda_rank(|_, client| check_shard_map_updates_reduced_reference(client));
     }
 
     #[cfg(feature = "cuda-13")]

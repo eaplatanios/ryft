@@ -7444,7 +7444,7 @@ mod tests {
     #[test]
     #[ignore = "entry point of a process of a multi-process test"]
     fn test_array_reshard_on_devices_keeps_declared_layout_cuda_process_helper() {
-        run_as_cuda_rank(|client| {
+        run_as_cuda_rank(|_, client| {
             let (_, devices, session) = cuda_rank_session(client);
             let source_mesh = explicit_mesh(&devices[..1]);
             let mesh = explicit_mesh(&devices);
