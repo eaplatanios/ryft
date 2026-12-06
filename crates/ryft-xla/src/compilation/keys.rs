@@ -1446,12 +1446,11 @@ mod tests {
                 "public input #0 is committed to devices {actual}, but the executable requires {required}",
             ))
         };
-        let sharded_as = |actual: &str, required: &str| {
-            Err::<(Vec<usize>, bool, Vec<f32>, String), _>(format!(
-                "array type sharding `{actual}` does not match the placement `{required}` over the non-auto mesh axes",
-            ))
-        };
-        let (explicit_sharding, auto_sharding) = ("{mesh<['q'=1:explicit]>, [{}]}", "{mesh<['x'=1:auto]>, [{}]}");
+        let other_topology = Err::<(Vec<usize>, bool, Vec<f32>, String), _>(
+            "mesh mismatch; expected `LogicalMesh { axes: [MeshAxis { name: \"q\", size: 1, type: Explicit }] }` \
+             but got `LogicalMesh { axes: [MeshAxis { name: \"x\", size: 1, type: Auto }] }`"
+                .to_string(),
+        );
         let (auto_split, explicit_split, committed_split) =
             ("split along an auto axis", "split along an explicit axis", "split along an auto axis of one device");
         assert_eq!(
@@ -1460,7 +1459,7 @@ mod tests {
                 ("named here", "committed elsewhere", committed_to("[1]", "[0]")),
                 ("named here", auto_split, committed_to("[0, 1]", "[0]")),
                 ("named here", explicit_split, committed_to("[0, 1]", "[0]")),
-                ("named here", committed_split, sharded_as(auto_sharding, explicit_sharding)),
+                ("named here", committed_split, other_topology),
                 ("named elsewhere", "committed here", committed_to("[0]", "[1]")),
                 ("named elsewhere", auto_split, committed_to("[0, 1]", "[1]")),
                 ("named elsewhere", explicit_split, committed_to("[0, 1]", "[1]")),

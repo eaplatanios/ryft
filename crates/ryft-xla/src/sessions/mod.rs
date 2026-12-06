@@ -3477,15 +3477,16 @@ pub(crate) mod tests {
         CustomRuleRegistration, DataType, DenseDifferentiableType, Device, DifferentiableType, Differentiate,
         DifferentiationError, Dimension as CoreDimension, DimensionAddOperation, DimensionBounds,
         DimensionDivOperation, DimensionError, DimensionFromScalarOperation, DimensionSizeOperation, DimensionToScalar,
-        DimensionToScalarOperation, DimensionValue, DimensionVariable, DomainTracer, DynamicBroadcastOperation,
-        DynamicReshapeOperation, Error as CoreError, Fill, Layout, LinearizationTracer, Memory, MeshAxisType, Mul,
-        MulOperation, NEG_OPERATION_NAME, NamedComposite, Neg, NegOperation, NothingSavable, OneOperation, Place,
-        Placeholder, Placement, Print, ProjectedContext, ProjectedValue, Reduce, ReductionKind, ReferenceNewOperation,
-        ReferenceReadOperation, ReferenceType, RematerializeOperation, Reshape, ResidualPolicyReference, Round,
+        DimensionToScalarOperation, DimensionValue, DimensionVariable, DomainTracer, Dot, DotDimensionNumbers,
+        DotsSavable, DynamicBroadcastOperation, DynamicReshapeOperation, Error as CoreError, Fill, Layout,
+        LinearizationTracer, Memory, MeshAxisType, Mul, MulOperation, NEG_OPERATION_NAME, NamedComposite, Neg,
+        NegOperation, NothingSavable, OneOperation, Place, Placeholder, Placement, Print, ProjectedContext,
+        ProjectedValue, Reduce, ReductionKind, ReferenceNewOperation, ReferenceReadOperation, ReferenceType,
+        RematerializeOperation, Reshape, ResidualPolicy, ResidualPolicyReference, Round, SaveAndOffloadOnlyTheseNames,
         ScanOperation, ScanOptions, Shape, ShardMapError, ShardMapOptions, Sharding, ShardingDimension, ShardingError,
-        Sin, StaticShape, StopGradient, SubOperation, TiledLayout, Tracer as CoreTracer, Typed, Value as CoreValue,
-        WhileOperation, WhileOptions, ZeroOperation, batch, differentiate_at, i4, rematerialize, scan, shard_map,
-        r#while,
+        Sin, StaticShape, StopGradient, SubOperation, Tag, TiledLayout, Tracer as CoreTracer, Typed,
+        Value as CoreValue, WhileOperation, WhileOptions, ZeroOperation, batch, differentiate_at, i4, rematerialize,
+        scan, shard_map, r#while,
     };
     use ryft_mlir::ValueRef;
     use ryft_pjrt::protos::{CompilationOptions as PjrtCompilationOptions, OptionValue, Precision};
@@ -8208,6 +8209,89 @@ pub(crate) mod tests {
         assert_eq!(read_first_shard::<f32>(client, &value), vec![14.0]);
         assert_eq!(read_first_shard::<f32>(client, &auxiliary), vec![2.0, 4.0, 6.0]);
         assert_eq!(read_first_shard::<f32>(client, &gradient), vec![2.0, 4.0, 6.0]);
+    }
+
+    #[test]
+    fn test_session_bind_executes_value_and_gradient_of_values_with_captures() {
+        // Array IR tracers dispatch `add` and `dot` through the array IR capability universe without projecting to
+        // arrays first, and the captured gradient of `f(x; c) = (x + c) · c` is `c`.
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let array_type = replicated_vector_type(&mesh, 2);
+        let vector = |values: &[f32]| {
+            Value::Array(
+                Array::from_host_buffer(
+                    &session,
+                    array_type.clone(),
+                    mesh.clone(),
+                    None,
+                    values_to_bytes::<f32>(values).as_slice(),
+                )
+                .unwrap(),
+            )
+        };
+        let read = |value: Value| {
+            read_first_shard::<f32>(client, &ValueProjection::<ArrayType>::into_projected(value).unwrap())
+        };
+        let (value, gradient) = session
+            .differentiate_at(vector(&[1.0, 2.0]))
+            .with_captures(vector(&[3.0, 4.0]))
+            .value_and_gradient(|x, c| x.add(&c)?.dot(&c, &DotDimensionNumbers::new(vec![0], vec![0], vec![], vec![])))
+            .unwrap();
+        assert_eq!(read(value), vec![36.0]);
+        assert_eq!(read(gradient), vec![3.0, 4.0]);
+    }
+
+    #[test]
+    fn test_session_bind_executes_value_and_gradient_of_rematerialized_functions() {
+        // `x ↦ sin(tag(x · x, "dot"))` executes its value and gradient on the XLA session under a policy that saves the
+        // dot product and under one that offloads it to pinned host memory, and both match `sin(x · x)` and `2 cos(x ·
+        // x) x`, which the residual placement must not change.
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let array_type = replicated_vector_type(&mesh, 3);
+        let values = [0.1f32, 0.2, 0.3];
+        let dot = values.iter().map(|value| value * value).sum::<f32>();
+        fn sine_of_dot(x: DomainTracer<Session>) -> Result<DomainTracer<Session>, ProgramError> {
+            let x = ValueProjection::<ArrayType>::into_projected(x)?;
+            let dot = x.dot(&x, &DotDimensionNumbers::new(vec![0], vec![0], vec![], vec![]))?.tag("dot")?;
+            Ok(dot.sin()?.into_value())
+        }
+        fn value_and_gradient<P: Clone + ResidualPolicy<Type>>(
+            session: &Session,
+            input: Array,
+            policy: P,
+        ) -> (Value, Value) {
+            let function = rematerialize(sine_of_dot).with_policy(policy);
+            session.differentiate_at(Value::Array(input)).value_and_gradient(|x| function.call(x)).unwrap()
+        }
+        let input = || {
+            Array::from_host_buffer(
+                &session,
+                array_type.clone(),
+                mesh.clone(),
+                None,
+                values_to_bytes::<f32>(&values).as_slice(),
+            )
+            .unwrap()
+        };
+        let offload = SaveAndOffloadOnlyTheseNames::new(Vec::<String>::new(), ["dot"], Memory::Host { pinned: true });
+        for (value, gradient) in [
+            value_and_gradient(&session, input(), DotsSavable),
+            value_and_gradient(&session, input(), offload.unwrap()),
+        ] {
+            // XLA's elementary functions may differ from the host ones in the last bit.
+            let assert_close = |actual: Value, expected: Vec<f32>| {
+                let actual =
+                    read_first_shard::<f32>(client, &ValueProjection::<ArrayType>::into_projected(actual).unwrap());
+                assert!(actual.iter().zip(&expected).all(|(actual, expected)| (actual - expected).abs() < 1e-6));
+                assert_eq!(actual.len(), expected.len());
+            };
+            assert_close(value, vec![dot.sin()]);
+            assert_close(gradient, values.iter().map(|value| 2.0 * dot.cos() * value).collect());
+        }
     }
 
     #[test]

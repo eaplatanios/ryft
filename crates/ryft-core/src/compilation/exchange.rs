@@ -69,7 +69,9 @@ pub trait CompilationArtifactExchange: Send + Sync {
     }
 
     /// Publishes `artifact` for `key` so that follower processes can receive it. Publication must not wait for
-    /// followers to receive the artifact, because a follower may never call [`Self::receive`] for `key`.
+    /// followers to receive the artifact, because a follower may never call [`Self::receive`] for `key`. The first
+    /// record published for `key` is authoritative. A later publication for `key` keeps it and still succeeds, so
+    /// every process that receives `key` receives the same record, including a process that published another one.
     fn publish(&self, key: &[u8], artifact: &[u8]) -> Result<(), CompilationArtifactExchangeError>;
 
     /// Publishes a terminal leader failure for `key` so that followers do not wait until their deadline. The leader

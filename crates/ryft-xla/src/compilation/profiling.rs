@@ -18,8 +18,8 @@ use crate::{Array, Constant, Error, Session, Type, Value};
 /// Namespace of the auxiliary disk cache entries that persist aggregated profiles.
 const PROFILE_CACHE_NAMESPACE: &str = "xla-aggregated-profile-v1";
 
-/// Prefix of the artifact exchange keys under which exchange leaders publish aggregated profiles, which the persistent
-/// keys of the profiles follow.
+/// Prefix of the artifact exchange keys of the records of the agreement among the processes of a program, which the
+/// persistent keys of the profiles and the suffixes of the records follow.
 const PROFILE_EXCHANGE_KEY_PREFIX: &[u8] = b"RYFT-AGGREGATED-PROFILE-EXCHANGE\0";
 
 /// Policy of the profiling and recompilation lifecycle of one [`ProfileGuidedFunction`].
@@ -116,10 +116,13 @@ impl Default for ProfileGuidedOptimizationOptions {
     }
 }
 
-/// Observable phase of a [`ProfileGuidedFunction`].
+/// Observable phase of a [`ProfileGuidedFunction`]. For a program whose mesh spans several processes, only the leader
+/// of the agreement among them collects profiles, so the counts of the other processes stay zero.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProfileGuidedOptimizationPhase {
-    /// The baseline remains active while successful profiles are collected.
+    /// The baseline remains active while successful profiles are collected. A process that follows the leader of an
+    /// agreement among processes collects none and stays in this phase until the leader proposes an optimized
+    /// executable.
     Profiling {
         /// Number of successful profiles collected so far.
         profiles_collected: usize,
@@ -134,7 +137,9 @@ pub enum ProfileGuidedOptimizationPhase {
         last_failure: Option<String>,
     },
 
-    /// The required profiles were collected and one caller is compiling an optimized executable.
+    /// The required profiles were collected and one caller is compiling an optimized executable while the baseline
+    /// remains active. For a program that spans processes, this phase lasts from the moment that a process compiles
+    /// or holds the optimized executable until the processes decide whether to switch to it.
     Compiling {
         /// Number of successful profiles collected.
         profiles_collected: usize,
@@ -152,7 +157,8 @@ pub enum ProfileGuidedOptimizationPhase {
         profile_attempts: usize,
     },
 
-    /// Profiling or recompilation stopped permanently, and the baseline executable remains active.
+    /// Profiling, recompilation, or the agreement among processes stopped permanently, and the baseline executable
+    /// remains active.
     Failed {
         /// Number of successful profiles collected.
         profiles_collected: usize,
@@ -160,15 +166,30 @@ pub enum ProfileGuidedOptimizationPhase {
         /// Number of profiling attempts resolved.
         profile_attempts: usize,
 
-        /// Reason why profiling or recompilation stopped.
+        /// Reason why profiling, recompilation, or the agreement stopped.
         reason: String,
     },
 }
 
-/// Snapshot of the activity counters of a [`ProfileGuidedFunction`], which are read without taking a lock.
+impl ProfileGuidedOptimizationPhase {
+    /// Returns the number of successful profiles collected and the number of profiling attempts resolved.
+    fn counts(&self) -> (usize, usize) {
+        match *self {
+            Self::Profiling { profiles_collected, profile_attempts, .. }
+            | Self::Compiling { profiles_collected, profile_attempts }
+            | Self::Optimized { profiles_collected, profile_attempts }
+            | Self::Failed { profiles_collected, profile_attempts, .. } => (profiles_collected, profile_attempts),
+        }
+    }
+}
+
+/// Snapshot of the activity counters of a [`ProfileGuidedFunction`], which are read without taking a lock. For a
+/// program whose mesh spans several processes, each process counts its own activity, and only the leader of the
+/// agreement among them profiles and persists profiles.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProfileGuidedOptimizationStatistics {
-    /// Total calls of [`ProfileGuidedFunction::execute`].
+    /// Total calls of [`ProfileGuidedFunction::execute`], including calls that executed nothing because the decision
+    /// of the processes could not be read.
     executions: u64,
 
     /// Calls dispatched to the baseline, including calls that owned a profiling attempt.
@@ -184,22 +205,26 @@ pub struct ProfileGuidedOptimizationStatistics {
     /// Profiling attempts that failed to yield a usable OpenXLA profile.
     profiling_failures: u64,
 
-    /// Profile aggregation and recompilation attempts. This is at most one.
+    /// Compilations with an aggregated profile, whether this process aggregated the profile or received it in a
+    /// proposal. This is at most one, except on a leader whose own profile differs from that of an earlier proposal
+    /// for the same program, which compiles both.
     recompilations: u64,
 
-    /// Terminal aggregation, exchange, or recompilation failures.
+    /// Terminal failures other than an exhausted profiling budget, which are failed aggregations, failed
+    /// recompilations, and aborted agreements among processes. This is at most one.
     recompilation_failures: u64,
 
     /// Compatible optimized executable installations. This is at most one.
     executable_replacements: u64,
 
-    /// Persisted aggregated profiles restored and installed without new profiling.
+    /// Persisted aggregated profiles restored and compiled without new profiling. A process that profiles on its own
+    /// installs the result right away, and the leader of an agreement among processes proposes it instead.
     profile_restoration_hits: u64,
 
     /// Persisted profile lookups that found no profile.
     profile_restoration_misses: u64,
 
-    /// Persisted profile read, compilation, or publication failures that fell back to profiling.
+    /// Persisted profile read or compilation failures that fell back to profiling.
     profile_restoration_failures: u64,
 
     /// Aggregated profiles persisted after a successful replacement.
@@ -210,7 +235,8 @@ pub struct ProfileGuidedOptimizationStatistics {
 }
 
 impl ProfileGuidedOptimizationStatistics {
-    /// Returns the total calls of [`ProfileGuidedFunction::execute`].
+    /// Returns the total calls of [`ProfileGuidedFunction::execute`], including calls that executed nothing because
+    /// the decision of the processes could not be read.
     #[inline]
     pub fn executions(&self) -> u64 {
         self.executions
@@ -222,7 +248,8 @@ impl ProfileGuidedOptimizationStatistics {
         self.baseline_executions
     }
 
-    /// Returns the profiling attempts that resolved, successfully or not.
+    /// Returns the profiling attempts that resolved, successfully or not. Only a process that profiles counts them,
+    /// so the followers of an agreement among processes count none.
     #[inline]
     pub fn profile_attempts(&self) -> u64 {
         self.profile_attempts
@@ -240,13 +267,16 @@ impl ProfileGuidedOptimizationStatistics {
         self.profiling_failures
     }
 
-    /// Returns the profile aggregation and recompilation attempts. This is at most one.
+    /// Returns the compilations with an aggregated profile, whether this process aggregated the profile or received it
+    /// in a proposal of the leader of an agreement among processes. This is at most one, except on a leader whose own
+    /// profile differs from that of an earlier proposal for the same program, which compiles both.
     #[inline]
     pub fn recompilations(&self) -> u64 {
         self.recompilations
     }
 
-    /// Returns the terminal aggregation, exchange, or recompilation failures.
+    /// Returns the terminal failures other than an exhausted profiling budget, which are failed aggregations, failed
+    /// recompilations, and aborted agreements among processes. This is at most one.
     #[inline]
     pub fn recompilation_failures(&self) -> u64 {
         self.recompilation_failures
@@ -258,7 +288,9 @@ impl ProfileGuidedOptimizationStatistics {
         self.executable_replacements
     }
 
-    /// Returns the persisted aggregated profiles restored and installed without new profiling.
+    /// Returns the persisted aggregated profiles restored and compiled without new profiling. A process that profiles
+    /// on its own installs the result right away, and the leader of an agreement among processes proposes it instead.
+    /// The followers of an agreement never look up their persisted profiles.
     #[inline]
     pub fn profile_restoration_hits(&self) -> u64 {
         self.profile_restoration_hits
@@ -270,13 +302,14 @@ impl ProfileGuidedOptimizationStatistics {
         self.profile_restoration_misses
     }
 
-    /// Returns the persisted profile read, compilation, or publication failures that fell back to profiling.
+    /// Returns the persisted profile read or compilation failures that fell back to profiling.
     #[inline]
     pub fn profile_restoration_failures(&self) -> u64 {
         self.profile_restoration_failures
     }
 
-    /// Returns the aggregated profiles persisted after a successful replacement.
+    /// Returns the aggregated profiles persisted after a successful replacement. Only a process that profiles persists
+    /// its profile, so the followers of an agreement among processes persist none.
     #[inline]
     pub fn persisted_profiles(&self) -> u64 {
         self.persisted_profiles

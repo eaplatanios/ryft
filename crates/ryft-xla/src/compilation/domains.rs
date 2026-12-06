@@ -1293,6 +1293,20 @@ impl Session {
             }
         }
 
+        // A public input that the executable takes arrives over the mesh of the program, so a type that declares it
+        // over a mesh of another topology is rejected here. Lowering would reject it too, but with an error that
+        // depends on which input declares its mesh first.
+        for (array_type, &unread) in types[lowered_capture_count..].iter().zip(unread_inputs) {
+            if !unread
+                && let Some(sharding) = array_type.sharding()
+                && !sharding.mesh().has_same_topology(mesh)
+            {
+                return Err(
+                    ShardingError::MeshMismatch { expected: mesh.clone(), actual: sharding.mesh().clone() }.into()
+                );
+            }
+        }
+
         // Validate explicit input sharding overrides on every lowering path (including `lower_program`) before placing
         // any session constants.
         if let Some(input_shardings) = options.input_shardings() {
