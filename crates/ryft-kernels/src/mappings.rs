@@ -1006,8 +1006,6 @@ impl BlockWindow {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
