@@ -1,18 +1,15 @@
 //! Execution of compiled XLA programs through PJRT.
 //!
-//! Every [`CompiledProgram`] carries a `ProgramExecutionMetadata` that is derived once when the program is compiled or
-//! loaded. It records the executable input types, the default donation requests, the addressable devices, and, when
-//! every output has a static type and a fixed placement, the metadata of the outputs, so that each execution only
-//! reads it.
+//! A [`CompiledProgram`] retains its input types and device assignment across calls. A [`Session`] checks the input
+//! arrays against those types and prepares their buffers for the assigned devices. [`ExecutableFunction::execute`]
+//! returns the output arrays, which may still have pending device work. For programs that read or update external
+//! array references, [`StatefulCompiledFunction::execute_statefully`] returns a handle for awaiting the whole call.
 //!
-//! Programs without external reference state execute through `Session::execute_program_async`, which validates the
-//! inputs, materializes their physical form (i.e., pads bounded dynamic inputs, allocates carriers for inputs of the
-//! zero data type, reshards them, and converts their layouts), submits them to PJRT, and reconstructs the logical
-//! outputs from the returned buffers. Programs with external reference state execute through
-//! [`StatefulCompilationDomain::execute_statefully`], which locks the bound references in ascending identity order,
-//! submits the execution with snapshots of their states, and commits the hidden final state outputs as reference
-//! replacements. [`ExecutionArguments`] groups input buffers by device, and [`ExecutionError`] describes the
-//! failures of this lifecycle, including those of ordered effects.
+//! For direct PJRT calls, [`ExecutionArguments`] groups input buffers by addressable device and records which buffers
+//! the executable may reuse. [`ExecutionError`] describes failures specific to invoking a compiled program.
+//!
+//! [`ExecutableFunction::execute`]: crate::ExecutableFunction::execute
+//! [`StatefulCompiledFunction::execute_statefully`]: crate::StatefulCompiledFunction::execute_statefully
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -44,8 +41,6 @@ use crate::{
     MlirProgramBoundaryMapping, ProgramBoundaryPosition, ProgramBoundarySide, ProgramInvocationMetadata, Session,
     ToPjrt, Type, Value,
 };
-
-// TODO(eaplatanios): Review this module.
 
 /// Represents errors produced while invoking a [`CompiledProgram`]. The failures of waiting for submitted work and of
 /// recovering an effect scope are [`SessionError`](crate::SessionError)s.
@@ -116,6 +111,8 @@ pub enum ExecutionError {
     #[error("asynchronous XLA execution failed: {reason}")]
     AsynchronousFailure { reason: Arc<str> },
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Execution metadata of a [`CompiledProgram`] that does not depend on the values that it is called with. It is
 /// computed once when the program is compiled or loaded, so that each execution only reads it instead of re-deriving
