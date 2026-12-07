@@ -4873,7 +4873,7 @@ mod tests {
             compile(|x| x.sin().unwrap(), input_type, &session, options);
         assert!(matches!(
             result,
-            Err(Error::Execution(ExecutionError::DonationFlagCountMismatch { expected_count: 1, actual_count: 3 })),
+            Err(Error::Compilation(CompilationError::DonationFlagCountMismatch { expected: 1, actual: 3 })),
         ));
     }
 
@@ -6042,7 +6042,7 @@ mod tests {
             let called = function.call(input.clone());
             let executed = function.executable().execute(&session, input.clone());
             if placement == Some(&first) {
-                let message = "public input #0 is committed to devices [0], but the executable requires [1]";
+                let message = "input 0 is committed to devices [0], but the executable requires [1]";
                 assert_eq!(called.unwrap_err().to_string(), message);
                 assert_eq!(executed.unwrap_err().to_string(), message);
                 continue;
@@ -7187,7 +7187,7 @@ mod tests {
             Ok::<_, String>((devices.to_vec(), committed, locally_assigned, vec![2f32, 4.0]))
         };
         let rejected = |actual: &str, required: &str| {
-            Err(format!("public input #0 is committed to devices {actual}, but the executable requires {required}"))
+            Err(format!("input 0 is committed to devices {actual}, but the executable requires {required}"))
         };
         let (first, second, both) = (&[0][..], &[1][..], &[0, 1][..]);
         // The derived calls of eager JVP, `vmap`, and eager VJP observe what `derived` states, which is what `call`
@@ -8257,11 +8257,11 @@ mod tests {
         // A compiled caller, including one that runs as replicas, receives its own input without such a reduction,
         // because it has no override that states one, so it rejects the input where it enters, as an execution of
         // the caller does.
-        let unreduced_input = "fails with `public input #0 is unreduced along the mesh axes [\"x\"], which the \
-                               executable cannot receive because a staged type does not record a pending reduction \
-                               over auto mesh axes; reduce the input (e.g., with `Array::to_placement` onto a \
-                               sharding without unreduced axes), or place it over explicit mesh axes, before passing \
-                               it to a compiled function or an eager operation`";
+        let unreduced_input = "fails with `input 0 is unreduced along the mesh axes [\"x\"], which the executable \
+                               cannot receive because a staged type does not record a pending reduction over auto \
+                               mesh axes; reduce it (e.g., with `Array::to_placement` onto a sharding without \
+                               unreduced axes), or place it over explicit mesh axes, before a compiled function or \
+                               an eager operation receives it`";
         let no_maximum_cotangent = "fails with `a value that is unreduced with kind `max` has no cotangent, because \
                                     reverse mode supports only `sum` unreduced axes`";
         let pending = "input override that states the pending reduction of an input";
@@ -8269,11 +8269,11 @@ mod tests {
         let other_devices = "fails with `\
             cannot `call` a function compiled for the devices [1] of mesh `['x'=1:explicit]` inside a program \
             compiled for the devices [0] of mesh `['x'=1:explicit]``";
-        let split_replicas = "fails with `cannot lower `call`: bounded-dynamic multi-device programs currently \
+        let split_replicas = "fails with `cannot lower `call`: bounded dynamic multi-device programs currently \
                               require fully replicated boundary shardings of called functions because Shardy rejects \
                               dynamic tensors`";
         let replicated = "is placed as `{mesh<['x'=2:auto]>, [{}]}` instead of `{mesh<['x'=2:auto]>, [{'x'}]}`";
-        let split_inputs_of_replicas = "fails with `invalid compilation options: bounded-dynamic multi-device \
+        let split_inputs_of_replicas = "fails with `invalid compilation options: bounded dynamic multi-device \
                                         programs currently require fully replicated shardings because Shardy \
                                         rejects dynamic tensors`";
         let exceptions = [
@@ -8654,7 +8654,7 @@ mod tests {
             (
                 "input of another client",
                 "eager call",
-                "fails with `public input #1 belongs to a different PJRT client than the execution`",
+                "fails with `input 1 belongs to a different PJRT client than the execution`",
             ),
         ];
         let expected_pair_outcomes = pair_rows
@@ -8687,11 +8687,11 @@ mod tests {
             (r#type, input)
         };
         let single_auto_mesh = single_device_mesh(devices[0], MeshAxisType::Auto);
-        let unreduced_over_auto_axis = "public input #0 is unreduced along the mesh axes [\"x\"], which the executable \
-                                        cannot receive because a staged type does not record a pending reduction over \
-                                        auto mesh axes; reduce the input (e.g., with `Array::to_placement` onto a \
-                                        sharding without unreduced axes), or place it over explicit mesh axes, before \
-                                        passing it to a compiled function or an eager operation";
+        let unreduced_over_auto_axis = "input 0 is unreduced along the mesh axes [\"x\"], which the executable cannot \
+                                        receive because a staged type does not record a pending reduction over auto \
+                                        mesh axes; reduce it (e.g., with `Array::to_placement` onto a sharding \
+                                        without unreduced axes), or place it over explicit mesh axes, before a \
+                                        compiled function or an eager operation receives it";
         // Each rejected row pairs its row with the message of the error that an execution of its callee reports.
         let rejected_row = |name, callee, (input_type, input), caller_mesh: &DeviceMesh, message: &'static str| {
             (Row { name, input_type, callee, input, caller_mesh: caller_mesh.clone() }, message)
@@ -12620,7 +12620,7 @@ mod tests {
         assert!(matches!(
             mutation,
             Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi { reason }))
-                if reason == "mutated bounded-dynamic external state input 0 is unsupported because backend alias \
+                if reason == "mutated bounded dynamic external state input 0 is unsupported because backend alias \
                               compatibility has not been verified",
         ));
 
@@ -12645,7 +12645,7 @@ mod tests {
                 )
                 .unwrap()
             else {
-                panic!("stateful bounded-dynamic output must be an array")
+                panic!("stateful bounded dynamic output must be an array")
             };
             assert_eq!(read_first_shard::<f32>(client, &output), expected);
             assert_eq!(read_first_shard::<f32>(client, &reference.read().unwrap()), expected);

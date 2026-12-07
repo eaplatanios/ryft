@@ -9,7 +9,7 @@ use ryft_pjrt::{Buffer, ExecutionFence};
 
 use crate::devices::{DeviceDriver, FfiBufferMemory};
 use crate::sessions::synchronization::WorkTracker;
-use crate::{Error, ExecutionError};
+use crate::{Error, SessionError};
 
 /// Tracks executions with effects and keeps ordered I/O in reservation order. Cloning a [`Session`](crate::Session)
 /// shares its effect scope. Use [`Session::with_new_effect_scope`](crate::Session::with_new_effect_scope) to give a
@@ -48,22 +48,22 @@ impl EffectScope {
     ///
     /// # Errors
     ///
-    /// Returns [`ExecutionError::EffectScopeDeviceMismatch`] if the device IDs or their order differ from the chain's
-    /// current list. Returns [`ExecutionError::EffectScopeNeedsRecovery`] for an ordered reservation after an ordered
+    /// Returns [`SessionError::EffectScopeDeviceMismatch`] if the device IDs or their order differ from the chain's
+    /// current list. Returns [`SessionError::UnacknowledgedEffectFailures`] for an ordered reservation after an ordered
     /// failure has been recorded and before it is [acknowledged](Self::acknowledge). Returns
-    /// [`ExecutionError::ReentrantDispatch`] from within a managed effect callback.
+    /// [`SessionError::ReentrantDispatch`] from within a managed effect callback.
     pub(super) fn reserve(&self, devices: Option<&[DeviceId]>) -> Result<EffectReservation, Error> {
-        ensure_effect_dispatch_is_allowed()?;
+        validate_effect_dispatch()?;
 
         let mut state = self.state.lock().expect("effect scope mutex poisoned");
         if devices.is_some() && self.work.lock().failures.values().any(|(ordered, _)| *ordered) {
-            return Err(ExecutionError::EffectScopeNeedsRecovery.into());
+            return Err(SessionError::UnacknowledgedEffectFailures.into());
         }
 
         if let Some(devices) = devices {
             match state.devices.as_deref() {
                 Some(previous) if previous != devices => {
-                    return Err(ExecutionError::EffectScopeDeviceMismatch {
+                    return Err(SessionError::EffectScopeDeviceMismatch {
                         expected: previous.to_vec(),
                         actual: devices.to_vec(),
                     }
@@ -90,10 +90,10 @@ impl EffectScope {
     ///
     /// # Errors
     ///
-    /// Returns [`ExecutionError::EffectSubmissionFailures`] with all failures from the snapshot in reservation
-    /// order. Returns [`ExecutionError::ReentrantDispatch`] from within a managed effect callback.
+    /// Returns [`SessionError::EffectSubmissionFailures`] with all failures from the snapshot in reservation
+    /// order. Returns [`SessionError::ReentrantDispatch`] from within a managed effect callback.
     pub(super) fn barrier(&self) -> Result<(), Error> {
-        ensure_effect_dispatch_is_allowed()?;
+        validate_effect_dispatch()?;
         self.barrier_at(self.work.snapshot())
     }
 
@@ -116,7 +116,7 @@ impl EffectScope {
             return Ok(());
         }
 
-        Err(ExecutionError::EffectSubmissionFailures { failures }.into())
+        Err(SessionError::EffectSubmissionFailures { failures }.into())
     }
 
     /// Clears failures reported by [`Self::barrier`] without waiting for pending work. If an ordered execution
@@ -125,23 +125,23 @@ impl EffectScope {
     ///
     /// # Errors
     ///
-    /// Returns [`ExecutionError::PrematureAcknowledgment`] if any recorded failure has yet to be reported by a
+    /// Returns [`SessionError::PrematureAcknowledgment`] if any recorded failure has yet to be reported by a
     /// barrier, or if an ordered failure has been recorded and any ordered reservation is still pending. Returns
-    /// [`ExecutionError::ReentrantDispatch`] from within a managed effect callback.
+    /// [`SessionError::ReentrantDispatch`] from within a managed effect callback.
     pub(super) fn acknowledge(&self) -> Result<(), Error> {
-        ensure_effect_dispatch_is_allowed()?;
+        validate_effect_dispatch()?;
 
         let mut state = self.state.lock().expect("effect scope mutex poisoned");
         let mut work = self.work.lock();
 
         // A barrier reports every failure of its snapshot, so only failures of later reservations are unreported.
         if work.failures.last_key_value().is_some_and(|(&identity, _)| identity >= state.observed_end) {
-            return Err(ExecutionError::PrematureAcknowledgment.into());
+            return Err(SessionError::PrematureAcknowledgment.into());
         }
 
         let ordered_failure = work.failures.values().any(|(ordered, _)| *ordered);
         if ordered_failure && work.pending.values().any(|pending| pending.tag) {
-            return Err(ExecutionError::PrematureAcknowledgment.into());
+            return Err(SessionError::PrematureAcknowledgment.into());
         }
 
         let failures = std::mem::take(&mut work.failures);
@@ -280,9 +280,9 @@ impl Drop for EffectCallbackGuard {
 ///
 /// # Errors
 ///
-/// Returns [`ExecutionError::ReentrantDispatch`] if an [`EffectCallbackGuard`] is active on the current thread.
-pub(crate) fn ensure_effect_dispatch_is_allowed() -> Result<(), Error> {
-    if EFFECT_CALLBACK_DEPTH.get() != 0 { Err(ExecutionError::ReentrantDispatch.into()) } else { Ok(()) }
+/// Returns [`SessionError::ReentrantDispatch`] if an [`EffectCallbackGuard`] is active on the current thread.
+pub(crate) fn validate_effect_dispatch() -> Result<(), Error> {
+    if EFFECT_CALLBACK_DEPTH.get() != 0 { Err(SessionError::ReentrantDispatch.into()) } else { Ok(()) }
 }
 
 /// Handles a metadata request or invokes a managed callback during XLA's execution stage. The guard spans the entire
@@ -416,16 +416,15 @@ mod tests {
     use crate::sessions::tests::{f64_vector, two_device_mesh};
     use crate::tests::{cpu_client, session_with_print_capture, values_to_bytes};
     use crate::{
-        Array, CompilationOptions, Constant, CustomCallOperationExtension, Error, ExecutionError, FromPjrt, Operation,
-        PRINT_CUSTOM_CALL_TARGET, RuntimeRequirement, ensure_print_handler_is_registered,
+        Array, CompilationOptions, Constant, CustomCallOperationExtension, Error, FromPjrt, Operation,
+        PRINT_CUSTOM_CALL_TARGET, RuntimeRequirement, SessionError, ensure_print_handler_is_registered,
     };
 
     #[cfg(feature = "cuda-13")]
     use crate::tests::cuda_client;
 
     use super::{
-        EFFECT_CALLBACK_DEPTH, EffectCallbackGuard, EffectScope, EffectTokenPublication,
-        ensure_effect_dispatch_is_allowed,
+        EFFECT_CALLBACK_DEPTH, EffectCallbackGuard, EffectScope, EffectTokenPublication, validate_effect_dispatch,
     };
 
     const CALLBACK_TIMEOUT: Duration = Duration::from_secs(5);
@@ -591,7 +590,7 @@ mod tests {
         let device_storage = scope.state.lock().unwrap().devices.as_ref().unwrap().as_ptr();
         assert!(matches!(
             scope.reserve(Some(&[1, 0])),
-            Err(Error::Execution(ExecutionError::EffectScopeDeviceMismatch { expected, actual }))
+            Err(Error::Session(SessionError::EffectScopeDeviceMismatch { expected, actual }))
                 if expected == vec![0, 1] && actual == vec![1, 0],
         ));
 
@@ -618,12 +617,12 @@ mod tests {
         let error = scope.barrier().unwrap_err();
         assert!(matches!(
             &error,
-            Error::Execution(ExecutionError::EffectSubmissionFailures { failures })
+            Error::Session(SessionError::EffectSubmissionFailures { failures })
                 if *failures == vec![(0, Arc::from("first effect failed")), (2, Arc::from("last effect failed"))],
         ));
         assert_eq!(
             error.to_string(),
-            "submission 0: first effect failed; submission 2: last effect failed; \
+            "effects failed: submission 0: first effect failed; submission 2: last effect failed; \
              call `effects_barrier()` again if more work was submitted, then `acknowledge_effect_errors()` \
              to recover once affected work is complete",
         );
@@ -665,12 +664,12 @@ mod tests {
         let ready = ExecutionFence::new(Vec::new());
         tail.publish(Ok(None), &ready);
         failed.publish(Err(Arc::from("ordered effect failed")), &ready);
-        assert!(matches!(scope.acknowledge(), Err(Error::Execution(ExecutionError::PrematureAcknowledgment))));
-        assert!(matches!(scope.reserve(Some(&[0])), Err(Error::Execution(ExecutionError::EffectScopeNeedsRecovery))));
+        assert!(matches!(scope.acknowledge(), Err(Error::Session(SessionError::PrematureAcknowledgment))));
+        assert!(matches!(scope.reserve(Some(&[0])), Err(Error::Session(SessionError::UnacknowledgedEffectFailures))));
 
         assert!(matches!(
             scope.barrier(),
-            Err(Error::Execution(ExecutionError::EffectSubmissionFailures { failures }))
+            Err(Error::Session(SessionError::EffectSubmissionFailures { failures }))
                 if failures == vec![(0, Arc::from("ordered effect failed"))],
         ));
         // The scope is the only owner of the successful tail of the failed chain.
@@ -709,10 +708,10 @@ mod tests {
             drop(later);
             assert!(matches!(
                 report.unwrap(),
-                Err(Error::Execution(ExecutionError::EffectSubmissionFailures { failures }))
+                Err(Error::Session(SessionError::EffectSubmissionFailures { failures }))
                     if failures == vec![(0, Arc::from("ordered effect failed"))],
             ));
-            assert!(matches!(acknowledgment, Err(Error::Execution(ExecutionError::PrematureAcknowledgment))));
+            assert!(matches!(acknowledgment, Err(Error::Session(SessionError::PrematureAcknowledgment))));
         });
 
         // The later reservation has been canceled, so no ordered work is pending anymore.
@@ -730,7 +729,7 @@ mod tests {
         promise.set(Some(ryft_pjrt::Error::invalid_argument("late completion failure"))).unwrap();
         assert!(matches!(
             scope.barrier(),
-            Err(Error::Execution(ExecutionError::EffectSubmissionFailures { failures }))
+            Err(Error::Session(SessionError::EffectSubmissionFailures { failures }))
                 if failures == vec![(0, Arc::from("late completion failure"))],
         ));
         scope.acknowledge().unwrap();
@@ -1055,17 +1054,17 @@ mod tests {
     }
 
     #[test]
-    fn test_ensure_effect_dispatch_is_allowed() {
-        ensure_effect_dispatch_is_allowed().unwrap();
+    fn test_validate_effect_dispatch() {
+        validate_effect_dispatch().unwrap();
         let _guard = EffectCallbackGuard::enter();
-        let error = ensure_effect_dispatch_is_allowed().unwrap_err();
-        assert!(matches!(error, Error::Execution(ExecutionError::ReentrantDispatch)));
+        let error = validate_effect_dispatch().unwrap_err();
+        assert!(matches!(error, Error::Session(SessionError::ReentrantDispatch)));
         assert_eq!(error.to_string(), "execution and effect barriers cannot be entered from a managed callback");
 
         let scope = EffectScope::default();
-        assert!(matches!(scope.reserve(None), Err(Error::Execution(ExecutionError::ReentrantDispatch))));
-        assert!(matches!(scope.barrier(), Err(Error::Execution(ExecutionError::ReentrantDispatch))));
-        assert!(matches!(scope.acknowledge(), Err(Error::Execution(ExecutionError::ReentrantDispatch))));
+        assert!(matches!(scope.reserve(None), Err(Error::Session(SessionError::ReentrantDispatch))));
+        assert!(matches!(scope.barrier(), Err(Error::Session(SessionError::ReentrantDispatch))));
+        assert!(matches!(scope.acknowledge(), Err(Error::Session(SessionError::ReentrantDispatch))));
     }
 
     #[test]

@@ -32,7 +32,7 @@ use crate::lowering::programs::{
 };
 use crate::lowering::rules::LoweringRules;
 use crate::{
-    ArrayTypeExtension, Constant, Error, ExecutionError, KernelEmbeddingError, KernelExecutionFacts, LoweringError,
+    ArrayTypeExtension, Constant, Error, KernelEmbeddingError, KernelExecutionFacts, LoweringError,
     OpShardingExtension, Operation, ProgramLoweringExtension, ProgramLoweringOptions, RetainedArray, Session, Type,
     Value,
 };
@@ -577,9 +577,9 @@ impl Session {
         if let Some(donation_flags) = &options.donation_flags()
             && donation_flags.len() != public_input_count
         {
-            return Err(Error::Execution(ExecutionError::DonationFlagCountMismatch {
-                expected_count: public_input_count,
-                actual_count: donation_flags.len(),
+            return Err(Error::Compilation(CompilationError::DonationFlagCountMismatch {
+                expected: public_input_count,
+                actual: donation_flags.len(),
             }));
         }
 
@@ -646,7 +646,7 @@ impl Session {
             && input_annotations.iter().chain(&output_annotations).any(|sharding| !sharding.is_replicated())
         {
             return Err(Error::Compilation(CompilationError::InvalidOptions {
-                reason: "bounded-dynamic multi-device programs currently require fully replicated shardings \
+                reason: "bounded dynamic multi-device programs currently require fully replicated shardings \
                          because Shardy rejects dynamic tensors"
                     .to_string(),
             }));
@@ -1160,7 +1160,7 @@ impl Session {
                             if !sharding.with_unconstrained_dimensions_replicated().is_replicated() {
                                 return Err(Error::Lowering(LoweringError::UnsupportedOperation {
                                     operation: CALL_OPERATION_NAME.to_string(),
-                                    reason: "bounded-dynamic multi-device programs currently require fully replicated \
+                                    reason: "bounded dynamic multi-device programs currently require fully replicated \
                                              boundary shardings of called functions because Shardy rejects dynamic \
                                              tensors"
                                         .to_string(),
@@ -1196,7 +1196,7 @@ impl Session {
                         {
                             return Err(Error::Lowering(LoweringError::UnsupportedOperation {
                                 operation: PLACE_OPERATION_NAME.to_string(),
-                                reason: "bounded-dynamic multi-device programs currently require fully replicated \
+                                reason: "bounded dynamic multi-device programs currently require fully replicated \
                                          placement targets because Shardy rejects dynamic tensors"
                                     .to_string(),
                             }));
@@ -1226,7 +1226,7 @@ impl Session {
                         return Err(Error::Lowering(LoweringError::UnsupportedOperation {
                             operation: SHARD_MAP_OPERATION_NAME.to_string(),
                             reason: if supports_shardy {
-                                "bounded-dynamic programs cannot contain `shard_map` regions because \
+                                "bounded dynamic programs cannot contain `shard_map` regions because \
                                  `sdy.manual_computation` requires the Shardy partitioner"
                                     .to_string()
                             } else {
@@ -1444,7 +1444,7 @@ impl Session {
 
             if !shardings[index].is_replicated() {
                 return Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi {
-                    reason: format!("bounded-dynamic external state input {index} must use replicated sharding"),
+                    reason: format!("bounded dynamic external state input {index} must use replicated sharding"),
                 }));
             }
 
@@ -1452,7 +1452,7 @@ impl Session {
             if !target.is_fully_addressable_single_process_mesh(options.mesh()) {
                 return Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi {
                     reason: format!(
-                        "bounded-dynamic external state input {index} requires a fully addressable single-process mesh",
+                        "bounded dynamic external state input {index} requires a fully addressable single-process mesh",
                     ),
                 }));
             }
@@ -2192,8 +2192,8 @@ mod tests {
         cpu_client, execution_client, other_cpu_client, session_with_remote_devices, values_from_bytes, values_to_bytes,
     };
     use crate::{
-        Array, ArrayError, CompositeReplacement, ExportOptions, ExportedCallOperation, FromPjrt, LoweringRule,
-        LoweringRuleContext, PlacementOptions, ProfileGuidedOptimizationOptions, ThroughSession,
+        Array, ArrayError, CompositeReplacement, ExecutionError, ExportOptions, ExportedCallOperation, FromPjrt,
+        LoweringRule, LoweringRuleContext, PlacementOptions, ProfileGuidedOptimizationOptions, ThroughSession,
     };
 
     #[cfg(feature = "cuda-13")]
@@ -2734,7 +2734,7 @@ mod tests {
         // `test_session_place_constant_rejects_another_client_before_the_placement_attempt`), whereas staging prunes
         // one that the function does not use, which therefore compiles. Before, a split capture of another client,
         // which stays an ordinary capture, compiled into an executable whose every execution failed with
-        // `CaptureClientMismatch`.
+        // `InputClientMismatch`.
         let session = Session::builder().client(cpu_client(2)).build().unwrap();
         let foreign_session = Session::builder().client(other_cpu_client(2)).build().unwrap();
         let foreign_mesh = two_device_mesh(foreign_session.client(), MeshAxisType::Explicit);
@@ -4064,7 +4064,7 @@ mod tests {
             session.lower_program(&program(&mesh, &sharded, &dynamic_type), 0, &CompilationOptions::new(mesh.clone())),
             Err(Error::Lowering(LoweringError::UnsupportedOperation { operation, reason }))
                 if operation == CALL_OPERATION_NAME
-                    && reason == "bounded-dynamic multi-device programs currently require fully replicated boundary \
+                    && reason == "bounded dynamic multi-device programs currently require fully replicated boundary \
                                   shardings of called functions because Shardy rejects dynamic tensors",
         ));
         let lowered = session
@@ -4577,7 +4577,7 @@ mod tests {
             ),
         ));
 
-        // `print` renders whatever the physical buffer holds, so the padded suffix of a bounded-dynamic input would
+        // `print` renders whatever the physical buffer holds, so the padded suffix of a bounded dynamic input would
         // become observable.
         let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(5)).unwrap());
         let dynamic_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(extent.clone())]));
@@ -4607,7 +4607,7 @@ mod tests {
             ),
         ));
 
-        // Bit generation over a bounded-dynamic output would advance the functional generator state by the physical
+        // Bit generation over a bounded dynamic output would advance the functional generator state by the physical
         // upper-bound element count rather than the logical one.
         let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(5)).unwrap());
         let bits_type = ArrayType::new(DataType::U32, Shape::new(vec![Dimension::Dynamic(extent.clone())]));
@@ -5215,7 +5215,7 @@ mod tests {
             session.lower_program(&program, 0, &CompilationOptions::new(mesh)),
             Err(Error::Lowering(LoweringError::UnsupportedOperation { operation, reason }))
                 if operation == SHARD_MAP_OPERATION_NAME
-                    && reason == "bounded-dynamic programs cannot contain `shard_map` regions because \
+                    && reason == "bounded dynamic programs cannot contain `shard_map` regions because \
                                   `sdy.manual_computation` requires the Shardy partitioner",
         ));
     }
@@ -5245,7 +5245,7 @@ mod tests {
         assert!(matches!(
             lower(&sharded),
             Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
-                if reason == "bounded-dynamic multi-device programs currently require fully replicated shardings \
+                if reason == "bounded dynamic multi-device programs currently require fully replicated shardings \
                               because Shardy rejects dynamic tensors",
         ));
 
@@ -5479,7 +5479,7 @@ mod tests {
         assert_eq!(read_first_shard::<f32>(client, &outputs[0]), vec![7.5]);
 
         // An exported static function containing a `shard_map` carries `sdy.manual_computation`, which is detected and
-        // rejected when called from a bounded-dynamic caller where Shardy is disabled.
+        // rejected when called from a bounded dynamic caller where Shardy is disabled.
         let manual_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 1, MeshAxisType::Manual).unwrap()]).unwrap();
         let manual_replicated = Sharding::replicated(manual_mesh.clone(), 1);
         let vector_type = ArrayType::new_static(DataType::F32, [4]);
@@ -5528,7 +5528,7 @@ mod tests {
             session.lower_program(&dynamic_caller, 0, &CompilationOptions::new(mesh)),
             Err(Error::Lowering(LoweringError::UnsupportedOperation { operation, reason }))
                 if operation == SHARD_MAP_OPERATION_NAME
-                    && reason == "bounded-dynamic programs cannot contain `shard_map` regions because \
+                    && reason == "bounded dynamic programs cannot contain `shard_map` regions because \
                                   `sdy.manual_computation` requires the Shardy partitioner",
         ));
     }
@@ -5642,7 +5642,7 @@ mod tests {
         assert!(matches!(
             session.lower_program(&external_reference_read_program(sharded_type), 0, &options),
             Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi { reason }))
-                if reason == "bounded-dynamic external state input 0 must use replicated sharding",
+                if reason == "bounded dynamic external state input 0 must use replicated sharding",
         ));
 
         let foreign_logical_mesh =

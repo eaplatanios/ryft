@@ -2232,7 +2232,7 @@ impl Array {
     /// that a remote transfer sends (i.e., with `remote_layout`, which is the default layout of the plugin for its
     /// shape) is a static buffer of its shape in that layout, because a cross-host send moves the whole allocation
     /// of its buffer, so [`Self::buffer_for_cross_host_send`] converts a region whose allocation differs from the
-    /// receiver's (e.g., a whole source shard of a bounded-dynamic result). `completion` records the fences of the
+    /// receiver's (e.g., a whole source shard of a bounded dynamic result). `completion` records the fences of the
     /// programs and the readiness of the buffers that produce it.
     fn buffer_for_shard_region(
         session: &Session,
@@ -4339,7 +4339,10 @@ mod tests {
         cpu_client, four_device_mesh_x, logical_mesh_2x2, native_buffer_addresses, peer_devices,
         session_with_remote_devices, sessions_of_processes, shard_values, values_from_bytes, values_to_bytes,
     };
-    use crate::{ExecutionError, PlacementOptions, SessionCompilationOptions, StagedFunction, compile};
+    use crate::{
+        ExecutionError, PlacementOptions, ProgramBoundaryPosition, SessionCompilationOptions, SessionError,
+        StagedFunction, compile,
+    };
 
     #[cfg(feature = "cuda-13")]
     use crate::arrays::tests::cuda_rank_session;
@@ -4615,7 +4618,7 @@ mod tests {
             .collect()
     }
 
-    /// Returns the result of a bounded-dynamic identity on `mesh`, a mesh of one device of `session`, for the `f32`
+    /// Returns the result of a bounded dynamic identity on `mesh`, a mesh of one device of `session`, for the `f32`
     /// vector `values`, after it asserts that the buffer of that result is allocated for the bound of its dynamic
     /// dimension, with a trailer that records the extent of `values`, in the default layout.
     fn padded_vector(session: &Session, mesh: &DeviceMesh, values: &[f32]) -> Array {
@@ -4822,7 +4825,7 @@ mod tests {
         // Each of the two copies is one submission of the session, and each reports the failure once.
         assert!(matches!(
             session.synchronize(),
-            Err(Error::Execution(ExecutionError::SynchronizationFailures { failures }))
+            Err(Error::Session(SessionError::SynchronizationFailures { failures }))
                 if matches!(&failures[..], [
                     (_, Error::Pjrt(PjrtError::Aborted { message: first, .. })),
                     (_, Error::Pjrt(PjrtError::Aborted { message: second, .. })),
@@ -6693,7 +6696,10 @@ mod tests {
             let returned = returned.map(|source| values_from_bytes::<f32>(&source.copy_to_host_bytes().unwrap()));
             outcomes.push(format!("{name}: {returned:?}"));
             drop(clone);
-            let expected = ExecutionError::UnreducedAutoAxisInput { index: 0, axes: vec!["x".to_string()] };
+            let expected = ExecutionError::UnreducedAutoAxisInput {
+                position: ProgramBoundaryPosition::Input(0),
+                axes: vec!["x".to_string()],
+            };
             assert_eq!(error, Error::Execution(expected), "{name}");
         }
         assert_eq!(
@@ -7001,7 +7007,7 @@ mod tests {
         ));
         assert!(matches!(
             session.synchronize(),
-            Err(Error::Execution(ExecutionError::SynchronizationFailures { failures }))
+            Err(Error::Session(SessionError::SynchronizationFailures { failures }))
                 if matches!(&failures[..], [(_, Error::Pjrt(PjrtError::Aborted { message, .. }))]
                     if message == "second source failed"),
         ));
@@ -7032,7 +7038,7 @@ mod tests {
         ));
         assert!(matches!(
             session.synchronize(),
-            Err(Error::Execution(ExecutionError::SynchronizationFailures { failures }))
+            Err(Error::Session(SessionError::SynchronizationFailures { failures }))
                 if matches!(&failures[..], [(_, Error::Pjrt(PjrtError::Aborted { message, .. }))]
                     if message == "source failed"),
         ));
@@ -7862,7 +7868,7 @@ mod tests {
 
     #[test]
     fn test_array_buffer_for_cross_host_send_drops_dynamic_trailers() {
-        // A bounded-dynamic execution returns a buffer that is allocated for the bound of its dynamic dimension with a
+        // A bounded dynamic execution returns a buffer that is allocated for the bound of its dynamic dimension with a
         // trailer that records its extent, in the default layout. A plugin can take the size of a send from the
         // allocation of the sender while the receiver allocates a static buffer of the shape of the shard, so the shard
         // is sent as such a static buffer. At the maximum extent, the physical dimensions of the dynamic buffer equal
@@ -7920,7 +7926,7 @@ mod tests {
 
     #[test]
     fn test_array_buffer_for_shard_region_sends_bounded_dynamic_shards_as_static_buffers() {
-        // A whole shard of a bounded-dynamic result that a region sends is sent as a static buffer of the shape of the
+        // A whole shard of a bounded dynamic result that a region sends is sent as a static buffer of the shape of the
         // shard, which is what the receiver allocates (refer to `Array::buffer_for_cross_host_send`).
         let client = cpu_client(1);
         let session = Session::builder().client(client).build().unwrap();

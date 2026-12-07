@@ -36,7 +36,8 @@ use ryft_pjrt::{
 use crate::arrays::metadata::OutputArrayMetadata;
 use crate::compilation::programs::OutputDeviceAssignment;
 use crate::devices::MemoryExtension;
-use crate::sessions::effects::ensure_effect_dispatch_is_allowed;
+use crate::kernels::distributed::validate_kernel_participants;
+use crate::sessions::effects::validate_effect_dispatch;
 use crate::types::DataTypeExtension;
 use crate::{
     Array, ArrayError, ArrayShard, CompilationError, CompiledProgram, Error, ExecutionResources, FromPjrt,
@@ -46,50 +47,39 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-/// Represents errors produced while invoking a [`CompiledProgram`], waiting for submitted work to finish, or
-/// recovering an effect scope.
+/// Represents errors produced while invoking a [`CompiledProgram`]. The failures of waiting for submitted work and of
+/// recovering an effect scope are [`SessionError`](crate::SessionError)s.
 ///
-/// The index of a public input counts the public inputs and the index of a captured array counts the captures, each
-/// from zero, while the index of an input array is its position among the arrays that an [`ExecutionArguments`] was
-/// created from. A caller that has verified the native token transport of ordered I/O on a platform that
-/// [`Self::UnsupportedEffectPlatform`] rejects can admit it with
-/// [`ordered_io_runtime_provider`](crate::ordered_io_runtime_provider). [`Self::MissingDeviceOrderedEffect`] concerns
-/// only devices that each run the whole program, because a program that is partitioned across its devices runs its
-/// ordered effects on the first of them. [`Self::AsynchronousFailure`] also reports invocations that have no external
-/// reference state. The failures of [`Self::SynchronizationFailures`] are in registration order and those of
-/// [`Self::EffectSubmissionFailures`] in reservation order, each with the identity of its submission.
+/// The index of [`Self::CommittedInputDeviceMismatch`] counts the public inputs from zero, and the index of an input
+/// array is its position among the arrays that an [`ExecutionArguments`] was created from. The other variants name an
+/// input by its [`ProgramBoundaryPosition`], which tells a public input from a capture.
+/// [`Self::MissingDeviceOrderedIo`] concerns only devices that each run the whole program, because a program that is
+/// partitioned across its devices runs its ordered effects on the first of them. [`Self::AsynchronousFailure`] also
+/// reports invocations that have no external reference state.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum ExecutionError {
     #[error("XLA executable belongs to a different PJRT client")]
     ExecutableClientMismatch,
 
-    #[error("got {actual_count} donation flag(s), but expected {expected_count}")]
-    DonationFlagCountMismatch { expected_count: usize, actual_count: usize },
+    #[error("invalid donation flag count; expected {expected} but got {actual}")]
+    DonationFlagCountMismatch { expected: usize, actual: usize },
 
-    #[error("public input #{index} is committed to devices {actual:?}, but the executable requires {expected:?}")]
-    CommittedInputDeviceMismatch { index: usize, actual: Vec<DeviceId>, expected: Vec<DeviceId> },
+    #[error("input {index} is committed to devices {actual:?}, but the executable requires {expected:?}")]
+    CommittedInputDeviceMismatch { index: usize, expected: Vec<DeviceId>, actual: Vec<DeviceId> },
 
-    #[error("public input #{index} belongs to a different PJRT client than the execution")]
-    InputClientMismatch { index: usize },
+    #[error("{position} belongs to a different PJRT client than the execution")]
+    InputClientMismatch { position: ProgramBoundaryPosition },
 
-    #[error("captured array #{index} belongs to a different PJRT client than the execution")]
-    CaptureClientMismatch { index: usize },
-
-    #[error(
-        "public input #{index} is unreduced along the mesh axes {axes:?}, which the executable cannot receive \
-         because a staged type does not record a pending reduction over auto mesh axes; reduce the input (e.g., \
-         with `Array::to_placement` onto a sharding without unreduced axes), or place it over explicit mesh axes, \
-         before passing it to a compiled function or an eager operation"
-    )]
-    UnreducedAutoAxisInput { index: usize, axes: Vec<String> },
+    #[error("input array #{index} belongs to a different PJRT client than the first input array")]
+    InputArrayClientMismatch { index: usize },
 
     #[error(
-        "captured array #{index} is unreduced along the mesh axes {axes:?}, which the executable cannot receive \
-         because a staged type does not record a pending reduction over auto mesh axes; reduce the array (e.g., with \
-         `Array::to_placement` onto a sharding without unreduced axes), or place it over explicit mesh axes, before \
-         a compiled function or an eager operation captures it"
+        "{position} is unreduced along the mesh axes {axes:?}, which the executable cannot receive because a staged \
+         type does not record a pending reduction over auto mesh axes; reduce it (e.g., with `Array::to_placement` \
+         onto a sharding without unreduced axes), or place it over explicit mesh axes, before a compiled function \
+         or an eager operation receives it"
     )]
-    UnreducedAutoAxisCapture { index: usize, axes: Vec<String> },
+    UnreducedAutoAxisInput { position: ProgramBoundaryPosition, axes: Vec<String> },
 
     #[error(
         "{position} is placed as `{actual}`, but the executable receives it as `{expected}`, whose pending reduction \
@@ -97,7 +87,7 @@ pub enum ExecutionError {
          `Array::to_placement` onto a sharding without unreduced axes) or pass the input with the pending reduction \
          that the executable declares"
     )]
-    PendingReductionMismatch { position: ProgramBoundaryPosition, actual: Box<Sharding>, expected: Box<Sharding> },
+    PendingReductionMismatch { position: ProgramBoundaryPosition, expected: Box<Sharding>, actual: Box<Sharding> },
 
     #[error("input array #{index} has no addressable shard for device {device_id}")]
     MissingInputShard { index: usize, device_id: DeviceId },
@@ -111,59 +101,20 @@ pub enum ExecutionError {
     #[error("a profile-guided optimization lifecycle requires the synchronous invocation API")]
     SynchronousInvocationRequired,
 
-    #[error("native ordered I/O transport is not yet verified on platform `{platform}`")]
-    UnsupportedEffectPlatform { platform: String },
-
-    #[error("ordered I/O requires a fixed fully addressable single-process device assignment")]
-    UnsupportedEffectDeviceAssignment,
-
-    #[error("multi-device ordered I/O requires every ordered occurrence to declare `DeviceOrderedIo`")]
-    MissingDeviceOrderedEffect,
-
-    #[error("ordered I/O has failed; call `effects_barrier()` and then `acknowledge_effect_errors()` before retrying")]
-    EffectScopeNeedsRecovery,
-
-    #[error("ordered I/O device changed from {expected:?} to {actual:?}; use `with_new_effect_scope()`")]
-    EffectScopeDeviceMismatch { expected: Vec<DeviceId>, actual: Vec<DeviceId> },
-
-    #[error("execution and effect barriers cannot be entered from a managed callback")]
-    ReentrantDispatch,
-
     #[error(
         "the executable of a module lowered for several platforms takes a platform index, but its program was not \
          given one"
     )]
     MissingPlatformIndex,
 
+    #[error("ordered I/O requires a fixed fully addressable single-process device assignment")]
+    UnsupportedOrderedIoDeviceAssignment,
+
+    #[error("multi-device ordered I/O requires every ordered occurrence to declare `DeviceOrderedIo`")]
+    MissingDeviceOrderedIo,
+
     #[error("asynchronous XLA execution failed: {reason}")]
     AsynchronousFailure { reason: Arc<str> },
-
-    #[error(
-        "session work failed: {}",
-        .failures
-            .iter()
-            .map(|(identity, error)| format!("submission {identity}: {error}"))
-            .collect::<Vec<_>>()
-            .join("; "),
-    )]
-    SynchronizationFailures { failures: Vec<(u64, Error)> },
-
-    #[error(
-        "{}; call `effects_barrier()` again if more work was submitted, then `acknowledge_effect_errors()` to recover \
-         once affected work is complete",
-        .failures
-            .iter()
-            .map(|(identity, error)| format!("submission {identity}: {error}"))
-            .collect::<Vec<_>>()
-            .join("; "),
-    )]
-    EffectSubmissionFailures { failures: Vec<(u64, Arc<str>)> },
-
-    #[error(
-        "effect failures are pending or unreported; call `effects_barrier()` and then `acknowledge_effect_errors()` \
-         again"
-    )]
-    PrematureAcknowledgment,
 }
 
 /// Execution metadata of a [`CompiledProgram`] that does not depend on the values that it is called with. It is
@@ -297,7 +248,7 @@ impl ProgramExecutionMetadata {
                     if tiled.minor_to_major().iter().copied().eq((0..output_type.rank()).rev()))
             {
                 return Err(CompilationError::IncompatibleExecutable {
-                    reason: format!("bounded-dynamic output {logical_index} uses non-row-major layout `{layout}`"),
+                    reason: format!("bounded dynamic output {logical_index} uses non-row-major layout `{layout}`"),
                 }
                 .into());
             }
@@ -487,7 +438,7 @@ impl ExecutionArguments {
     ///
     /// Returns [`ExecutionError::DonationFlagCountMismatch`] if `donation_flags` does not have one flag per array,
     /// [`ShardingError::DuplicateDeviceId`] if `addressable_device_ids` repeats a device,
-    /// [`ExecutionError::InputClientMismatch`] if an array belongs to another PJRT client than the first one, and
+    /// [`ExecutionError::InputArrayClientMismatch`] if an array belongs to another PJRT client than the first one, and
     /// [`ExecutionError::UnexpectedInputShard`] or [`ExecutionError::MissingInputShard`] if an array does not hold
     /// exactly one buffer on each of the addressable devices.
     pub fn from_arrays_with_donation(
@@ -497,8 +448,8 @@ impl ExecutionArguments {
     ) -> Result<Self, Error> {
         if donation_flags.len() != arrays.len() {
             return Err(Error::Execution(ExecutionError::DonationFlagCountMismatch {
-                expected_count: arrays.len(),
-                actual_count: donation_flags.len(),
+                expected: arrays.len(),
+                actual: donation_flags.len(),
             }));
         }
         for (position, &device_id) in addressable_device_ids.iter().enumerate() {
@@ -515,7 +466,7 @@ impl ExecutionArguments {
             .collect::<Vec<Vec<ExecutionInput<'static>>>>();
         for (index, (array, &requested)) in arrays.into_iter().zip(donation_flags).enumerate() {
             if client.is_some_and(|client| !std::ptr::eq(array.client(), client)) {
-                return Err(Error::Execution(ExecutionError::InputClientMismatch { index }));
+                return Err(Error::Execution(ExecutionError::InputArrayClientMismatch { index }));
             }
             if array.shards().iter().filter(|shard| shard.buffer().is_some()).count() != addressable_device_ids.len()
                 && let Some(device_id) = array
@@ -612,11 +563,12 @@ impl Session {
         &self,
         logical_inputs: impl IntoIterator<Item = Option<&'o Array>>,
         capture_count: usize,
-    ) -> Result<(), ExecutionError> {
+    ) -> Result<(), Error> {
         let foreign = |input: Option<&Array>| input.is_some_and(|input| !std::ptr::eq(input.client(), self.client()));
         match logical_inputs.into_iter().position(foreign) {
-            Some(index) if index < capture_count => Err(ExecutionError::CaptureClientMismatch { index }),
-            Some(index) => Err(ExecutionError::InputClientMismatch { index: index - capture_count }),
+            Some(index) => Err(Error::Execution(ExecutionError::InputClientMismatch {
+                position: ProgramBoundaryPosition::from_logical_input(index, capture_count),
+            })),
             None => Ok(()),
         }
     }
@@ -699,9 +651,7 @@ impl Session {
             .collect::<Result<Vec<_>, _>>()
             .map_err(ProgramError::from)?;
         let execution = self.execute_program_async(program, inputs)?;
-        if execution.output().is_empty() && !program.invocation().boundary_mapping().has_effects() {
-            execution.fence().block_until_ready()?;
-        }
+        wait_for_unobservable_execution(program, &execution)?;
         let (outputs, fence) = execution.into_parts();
         program.validate_output_types(&outputs)?;
         Ok((outputs.into_iter().map(Value::Array).collect(), fence))
@@ -715,25 +665,52 @@ impl Session {
         logical_inputs: Vec<Array>,
     ) -> Result<Vec<Array>, Error> {
         let execution = self.execute_program_async(program, logical_inputs)?;
-        if execution.output().is_empty() && !program.invocation().boundary_mapping().has_effects() {
-            // No output array carries the execution fence out of this call, so an asynchronous execution error would
-            // otherwise be unobservable. Block here so this synchronous entry point still reports it.
-            let (outputs, fence) = execution.into_parts();
-            fence.block_until_ready()?;
-            return Ok(outputs);
-        }
+        wait_for_unobservable_execution(program, &execution)?;
         Ok(execution.into_output())
     }
 
     /// Validates the program and prepares its runtime resources before input materialization and effect reservation.
+    /// Everything that can reject the program from the program and this session alone is checked here, so that no
+    /// input is observed, moved, or consumed for a program that cannot be submitted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ExecutionError::MissingPlatformIndex`] if the executable takes a platform index that its program was
+    /// not given, [`ExecutionError::UnsupportedOrderedIoDeviceAssignment`] if a program with ordered I/O does not run
+    /// on a fully addressable mesh of one process, and [`ExecutionError::MissingDeviceOrderedIo`] if such a program
+    /// runs a replica on each of several devices without declaring an order per device. The errors of the owner
+    /// check, of the kernel participants, and of the runtime extensions are returned unchanged, and they come first.
     fn prepare_execution_resources(&self, program: &CompiledProgram) -> Result<ExecutionResources, Error> {
-        ensure_effect_dispatch_is_allowed()?;
+        validate_effect_dispatch()?;
         self.validate_program_owner(program)?;
         let invocation = program.invocation();
         if invocation.kernel_execution_facts().is_some() {
-            crate::kernels::distributed::validate_kernel_participants(self.client(), invocation.mesh())?;
+            validate_kernel_participants(self.client(), invocation.mesh())?;
         }
-        self.runtimes().prepare(invocation.runtime_requirements(), invocation.mesh())
+        let resources = self.runtimes().prepare(invocation.runtime_requirements(), invocation.mesh())?;
+        let boundary_mapping = invocation.boundary_mapping();
+        let metadata = program.execution_metadata();
+        if boundary_mapping.platform_index_input_index().is_some() && metadata.platform_index_buffers.is_none() {
+            return Err(ExecutionError::MissingPlatformIndex.into());
+        }
+        if boundary_mapping.has_ordered_io() {
+            if !self.target()?.is_fully_addressable_single_process_mesh(invocation.mesh()) {
+                return Err(ExecutionError::UnsupportedOrderedIoDeviceAssignment.into());
+            }
+            // A program that is partitioned across its devices runs every `OrderedIo` effect on the first of them
+            // (refer to `lower_host_callbacks_on_first_device`), so one order spans the devices. Devices that each run
+            // a replica of the program provide an order only per device.
+            let is_partitioned = invocation
+                .pjrt_compilation_options()
+                .executable_build_options
+                .as_ref()
+                .is_some_and(|options| options.use_shardy_partitioner);
+            if metadata.addressable_device_ids.len() > 1 && !is_partitioned && !boundary_mapping.has_device_ordered_io()
+            {
+                return Err(ExecutionError::MissingDeviceOrderedIo.into());
+            }
+        }
+        Ok(resources)
     }
 
     /// Materializes and validates execution arguments without submitting the executable.
@@ -897,7 +874,7 @@ impl Session {
                 {
                     return Err(ProgramError::InvalidArgument {
                         message: format!(
-                            "bounded-dynamic {} has runtime shape {:?} below its bound {:?}, and the input sharding \
+                            "bounded dynamic {} has runtime shape {:?} below its bound {:?}, and the input sharding \
                              of the function introduces a pending reduction along the mesh axes {:?}, which padding \
                              does not support; pass it at its bound or declare the input without the pending \
                              reduction",
@@ -1012,8 +989,10 @@ impl Session {
     ///     not submitted when one of them failed. An effect therefore never observes an input that failed (e.g., one
     ///     whose value comparison across processes failed), and the failure is recorded in the effect scope, so that
     ///     its barrier reports it. Programs without effects never wait for them.
-    ///   - `resources`: Prepared invocation resources. This function takes them at the PJRT handoff so the caller
-    ///     can release any reference guards before dropping the resources after an earlier failure.
+    ///   - `resources`: Resources that `Self::prepare_execution_resources` prepared for `program`, which has also
+    ///     admitted its platform index and the device assignment of its ordered I/O. This function takes them at the
+    ///     PJRT handoff so the caller can release any reference guards before dropping the resources after an earlier
+    ///     failure.
     ///   - `after_submission`: Callback that runs synchronously on this thread, exactly once, with the fence of the
     ///     whole execution right after PJRT accepts the submission and before the outputs are checked. It does not
     ///     run when submission fails.
@@ -1025,39 +1004,15 @@ impl Session {
         resources: &mut Option<ExecutionResources>,
         after_submission: impl FnOnce(&ExecutionFence),
     ) -> Result<Execution<Vec<Vec<Buffer<'static>>>>, Error> {
-        ensure_effect_dispatch_is_allowed()?;
+        validate_effect_dispatch()?;
         let addressable_device_count = arguments.addressable_device_ids().len();
+        // `Self::prepare_execution_resources`, which produced `resources`, has admitted the platform index and the
+        // device assignment of ordered I/O.
         let platform_index_buffers = match program.invocation().boundary_mapping().platform_index_input_index() {
-            Some(_) => Some(
-                program
-                    .execution_metadata()
-                    .platform_index_buffers
-                    .as_ref()
-                    .ok_or(ExecutionError::MissingPlatformIndex)?,
-            ),
+            Some(_) => Some(program.execution_metadata().platform_index_buffers.as_ref().unwrap()),
             None => None,
         };
         let ordered = program.invocation().boundary_mapping().has_ordered_io();
-        if ordered {
-            if !self.target()?.is_fully_addressable_single_process_mesh(program.invocation().mesh()) {
-                return Err(ExecutionError::UnsupportedEffectDeviceAssignment.into());
-            }
-            // A program that is partitioned across its devices runs every `OrderedIo` effect on the first of them
-            // (refer to `lower_host_callbacks_on_first_device`), so one order spans the devices. Devices that each run
-            // a replica of the program provide an order only per device.
-            let is_partitioned = program
-                .invocation()
-                .pjrt_compilation_options()
-                .executable_build_options
-                .as_ref()
-                .is_some_and(|options| options.use_shardy_partitioner);
-            if addressable_device_count > 1
-                && !is_partitioned
-                && !program.invocation().boundary_mapping().has_device_ordered_io()
-            {
-                return Err(ExecutionError::MissingDeviceOrderedEffect.into());
-            }
-        }
         let devices = ordered.then_some(arguments.addressable_device_ids());
         let mut work = self.reserve_work();
         let mut reservation = if program.invocation().boundary_mapping().has_effects() {
@@ -1077,9 +1032,7 @@ impl Session {
         if let Some(reservation) = &reservation
             && ordered
         {
-            let predecessor_tokens = reservation
-                .wait_for_predecessor_tokens()
-                .map_err(|reason| Error::Execution(ExecutionError::AsynchronousFailure { reason }))?;
+            let predecessor_tokens = reservation.wait_for_predecessor_tokens().map_err(asynchronous_failure)?;
             let tokens = match predecessor_tokens {
                 Some(tokens) => tokens,
                 None => {
@@ -1336,7 +1289,7 @@ impl Session {
             let executable_input_index = boundary_mapping.input_mapping()[logical_input_index].unwrap();
             let physical_type = &executable_input_types[executable_input_index];
             let physical_shape = physical_type.static_shape().ok_or_else(|| ProgramError::InvalidArgument {
-                message: format!("bounded-dynamic {position} has no static upper shape"),
+                message: format!("bounded dynamic {position} has no static upper shape"),
             })?;
             let actual_shape = actual_types[logical_input_index].static_shape().ok_or_else(|| {
                 ProgramError::InvalidArgument { message: format!("runtime {position} must have a static shape") }
@@ -1354,7 +1307,7 @@ impl Session {
                 // process explicitly instead of failing deep inside the execution of the padding.
                 return Err(ProgramError::InvalidArgument {
                     message: format!(
-                        "bounded-dynamic {position} is below its bound but has non-addressable shards, so it cannot \
+                        "bounded dynamic {position} is below its bound but has non-addressable shards, so it cannot \
                          be padded on this process",
                     ),
                 }
@@ -1366,7 +1319,7 @@ impl Session {
             if !input.sharding().unreduced_axes().is_empty() {
                 return Err(ProgramError::InvalidArgument {
                     message: format!(
-                        "bounded-dynamic {position} has runtime shape {:?} below its bound {:?} and reaches padding \
+                        "bounded dynamic {position} has runtime shape {:?} below its bound {:?} and reaches padding \
                          with a pending reduction along the mesh axes {:?} (its own or one that the input sharding \
                          of the function introduces), which padding does not support; pass it at its bound, or \
                          complete its reduction and declare the input without one",
@@ -1699,7 +1652,7 @@ impl StatefulCompilationDomain for Session {
     ) -> StatefulExecution<Vec<Value>, Self::Error> {
         // The submission publishes the dependencies of the execution and commits the hidden final states without
         // waiting for device completion when the logical boundary is static.
-        if let Err(error) = ensure_effect_dispatch_is_allowed() {
+        if let Err(error) = validate_effect_dispatch() {
             return StatefulExecution::ready(Err(error));
         }
         if program.invocation().reference_states().is_empty() {
@@ -1710,7 +1663,7 @@ impl StatefulCompilationDomain for Session {
                 Ok((output, fence)) => StatefulExecution::pending(
                     Ok(output),
                     ReferenceCompletion::new(ExecutionCompletion { fence }),
-                    |reason| Error::Execution(ExecutionError::AsynchronousFailure { reason }),
+                    asynchronous_failure,
                 ),
                 Err(error) => StatefulExecution::ready(Err(error)),
             };
@@ -1750,7 +1703,7 @@ impl StatefulCompilationDomain for Session {
                 }
             }
 
-            let (captures, public_inputs) = inputs.split_at(program.invocation().capture_count().min(inputs.len()));
+            let (captures, public_inputs) = inputs.split_at(program.invocation().capture_count());
             validate_reference_boundary(public_inputs.iter(), captures.iter()).map_err(ProgramError::from)?;
             let mut bindings = Vec::<(ReferenceId, ArrayReference<Array>)>::with_capacity(
                 program.invocation().reference_states().len(),
@@ -1820,6 +1773,19 @@ impl StatefulCompilationDomain for Session {
             let donation_overrides =
                 reference_state_input_indices.iter().map(|&index| (index, false)).collect::<Vec<_>>();
 
+            // Keep reference lifecycle failures classified as reference errors at the execution boundary.
+            let lock_bindings = || {
+                bindings
+                    .iter()
+                    .map(|(_, reference)| {
+                        reference.lock_storage().map_err(|error| match error.downcast_custom::<ReferenceError>() {
+                            Some(reference_error) => Error::from(reference_error.clone()),
+                            None => Error::from(error),
+                        })
+                    })
+                    .collect::<Result<Vec<ReadyOrPendingReferenceGuard<'_, Array>>, Error>>()
+            };
+
             // Each attempt derives its output commitment from its public inputs, including reference snapshots,
             // before it can be submitted.
             let mut output_commitment;
@@ -1831,16 +1797,7 @@ impl StatefulCompilationDomain for Session {
                 read_only_guards,
                 prepared_replacements,
             ) = 'snapshot: loop {
-                // Keep reference lifecycle failures classified as reference errors at the execution boundary.
-                let guards = bindings
-                    .iter()
-                    .map(|(_, reference)| {
-                        reference.lock_storage().map_err(|error| match error.downcast_custom::<ReferenceError>() {
-                            Some(reference_error) => Error::from(reference_error.clone()),
-                            None => Error::from(error),
-                        })
-                    })
-                    .collect::<Result<Vec<ReadyOrPendingReferenceGuard<'_, Array>>, Error>>()?;
+                let guards = lock_bindings()?;
                 let observations =
                     guards.iter().map(ReadyOrPendingReferenceGuard::observe).collect::<Result<Vec<_>, _>>()?;
                 let logical_inputs = inputs.as_ref().unwrap();
@@ -1873,15 +1830,7 @@ impl StatefulCompilationDomain for Session {
                 let prepared_execution = self.prepare_execution(program, arrays, donation_overrides.as_slice())?;
                 output_commitment = prepared_execution.output_commitment;
 
-                let guards = bindings
-                    .iter()
-                    .map(|(_, reference)| {
-                        reference.lock_storage().map_err(|error| match error.downcast_custom::<ReferenceError>() {
-                            Some(reference_error) => Error::from(reference_error.clone()),
-                            None => Error::from(error),
-                        })
-                    })
-                    .collect::<Result<Vec<ReadyOrPendingReferenceGuard<'_, Array>>, Error>>()?;
+                let guards = lock_bindings()?;
                 if !guards.iter().zip(&observations).all(|(guard, observation)| observation.is_current(guard)) {
                     continue;
                 }
@@ -1960,28 +1909,17 @@ impl StatefulCompilationDomain for Session {
             let Some(completion) = publication else {
                 drop(prepared_replacements);
                 drop(read_only_guards);
-                return match execution {
-                    Err(error) => Ok(StatefulExecution::ready(Err(error))),
-                    Ok(_) => unreachable!("successful PJRT submission must publish reference state"),
+                let Err(error) = execution else {
+                    unreachable!("successful PJRT submission must publish reference state")
                 };
+                return Err(error);
             };
-            let execution = match execution {
-                Ok(execution) => execution,
-                Err(error) => {
-                    let reason = error.to_string();
-                    for (_, transaction) in replacement_transactions {
-                        transaction.poison(reason.clone());
-                    }
-                    drop(read_only_guards);
-                    return Ok(StatefulExecution::pending(Err(error), completion, |reason| {
-                        Error::Execution(ExecutionError::AsynchronousFailure { reason })
-                    }));
-                }
-            };
-            let (executable_outputs, fence) = execution.into_parts();
-            let mut executable_outputs = executable_outputs.into_iter().map(Some).collect::<Vec<_>>();
             debug_assert!(prepared_replacements.is_empty());
-            let replacements = (|| -> Result<Vec<_>, Error> {
+            // A submission that failed after the handoff and a failed reconstruction of the hidden final states both
+            // leave the replacements that the submission began without a value, so both poison them below.
+            let submitted = execution.and_then(|execution| {
+                let (executable_outputs, fence) = execution.into_parts();
+                let mut executable_outputs = executable_outputs.into_iter().map(Some).collect::<Vec<_>>();
                 #[cfg(test)]
                 if tests::take_stateful_failure_injection(
                     tests::StatefulFailureInjection::BeforeHiddenReplacementCommit,
@@ -2020,19 +1958,17 @@ impl StatefulCompilationDomain for Session {
                     )
                     .into());
                 }
-                Ok(replacements)
-            })();
-            let replacements = match replacements {
-                Ok(replacements) => replacements,
+                Ok((executable_outputs, fence, replacements))
+            });
+            let (mut executable_outputs, fence, replacements) = match submitted {
+                Ok(submitted) => submitted,
                 Err(error) => {
                     let reason = error.to_string();
                     for (_, transaction) in replacement_transactions {
                         transaction.poison(reason.clone());
                     }
                     drop(read_only_guards);
-                    return Ok(StatefulExecution::pending(Err(error), completion, |reason| {
-                        Error::Execution(ExecutionError::AsynchronousFailure { reason })
-                    }));
+                    return Ok(StatefulExecution::pending(Err(error), completion, asynchronous_failure));
                 }
             };
             let mut submitted_replacements = replacement_transactions.into_iter().zip(replacements);
@@ -2049,9 +1985,7 @@ impl StatefulCompilationDomain for Session {
                             transaction.poison(reason.clone());
                         }
                         drop(read_only_guards);
-                        return Ok(StatefulExecution::pending(Err(error.into()), completion, |reason| {
-                            Error::Execution(ExecutionError::AsynchronousFailure { reason })
-                        }));
+                        return Ok(StatefulExecution::pending(Err(error.into()), completion, asynchronous_failure));
                     }
                 }
             }
@@ -2087,9 +2021,7 @@ impl StatefulCompilationDomain for Session {
                 program.validate_output_types(&public_outputs)?;
                 Ok(public_outputs.into_iter().map(Value::Array).collect())
             })();
-            Ok(StatefulExecution::pending(public_result, completion, |reason| {
-                Error::Execution(ExecutionError::AsynchronousFailure { reason })
-            }))
+            Ok(StatefulExecution::pending(public_result, completion, asynchronous_failure))
         })();
         prepared.unwrap_or_else(|error| StatefulExecution::ready(Err(error)))
     }
@@ -2097,17 +2029,13 @@ impl StatefulCompilationDomain for Session {
 
 /// Checks the commitment of a public input against the physical devices of a fixed call boundary. The order identifies
 /// the device assigned to each partition. Logical mesh names and shardings can differ.
-pub(crate) fn validate_committed_input_devices(
-    input: &Array,
-    index: usize,
-    mesh: &DeviceMesh,
-) -> Result<(), ExecutionError> {
+pub(crate) fn validate_committed_input_devices(input: &Array, index: usize, mesh: &DeviceMesh) -> Result<(), Error> {
     if input.is_committed() && input.mesh().devices() != mesh.devices() {
-        return Err(ExecutionError::CommittedInputDeviceMismatch {
+        return Err(Error::Execution(ExecutionError::CommittedInputDeviceMismatch {
             index,
-            actual: input.mesh().devices().iter().map(Device::id).collect(),
             expected: mesh.devices().iter().map(Device::id).collect(),
-        });
+            actual: input.mesh().devices().iter().map(Device::id).collect(),
+        }));
     }
     Ok(())
 }
@@ -2123,9 +2051,9 @@ pub(crate) fn validate_committed_input_devices(
 /// [`ArrayType::with_sharding`]), so an executable that was compiled for the type of such an input expects it reduced,
 /// and nothing could carry the reduction across its boundary. An input whose pending reduction becomes that of
 /// `expected` once its auto mesh axes are dropped is therefore rejected with
-/// [`ExecutionError::UnreducedAutoAxisInput`] or [`ExecutionError::UnreducedAutoAxisCapture`], which name those axes.
-/// Any other difference is rejected with [`ExecutionError::PendingReductionMismatch`]. Type validation reports it first
-/// on the paths that validate the types of their inputs (refer to [`validate_input_type`]).
+/// [`ExecutionError::UnreducedAutoAxisInput`], which names those axes. Any other difference is rejected with
+/// [`ExecutionError::PendingReductionMismatch`]. Type validation reports it first on the paths that validate the types
+/// of their inputs (refer to [`validate_input_type`]).
 ///
 /// Compilation applies the same rule to every array that a function captures (i.e., an explicit capture or the array of
 /// a session constant). The executable receives a capture as it receives a public input without an input sharding
@@ -2138,7 +2066,7 @@ pub(crate) fn validate_input_reduction(
     expected: &Sharding,
     logical_input_index: usize,
     capture_count: usize,
-) -> Result<(), ExecutionError> {
+) -> Result<(), Error> {
     if sharding.unreduced_axes().is_empty() {
         return Ok(());
     }
@@ -2149,19 +2077,17 @@ pub(crate) fn validate_input_reduction(
     if same_reduction(sharding, expected) {
         return Ok(());
     }
+    let position = ProgramBoundaryPosition::from_logical_input(logical_input_index, capture_count);
     let without_auto_axes = sharding.without_auto_reduction_axes();
     if !same_reduction(&without_auto_axes, expected) {
-        return Err(ExecutionError::PendingReductionMismatch {
-            position: ProgramBoundaryPosition::from_logical_input(logical_input_index, capture_count),
-            actual: Box::new(sharding.clone()),
+        return Err(Error::Execution(ExecutionError::PendingReductionMismatch {
+            position,
             expected: Box::new(expected.clone()),
-        });
+            actual: Box::new(sharding.clone()),
+        }));
     }
     let axes = sharding.unreduced_axes().difference(without_auto_axes.unreduced_axes()).cloned().collect();
-    Err(match logical_input_index.checked_sub(capture_count) {
-        Some(index) => ExecutionError::UnreducedAutoAxisInput { index, axes },
-        None => ExecutionError::UnreducedAutoAxisCapture { index: logical_input_index, axes },
-    })
+    Err(Error::Execution(ExecutionError::UnreducedAutoAxisInput { position, axes }))
 }
 
 /// Validates runtime refinement of a declared logical input type, excluding the placement that a sharding describes,
@@ -2192,34 +2118,6 @@ pub(crate) fn validate_input_type(declared: &ArrayType, actual: &ArrayType) -> R
         }
         .into())
     }
-}
-
-/// Completion adapter for one submitted PJRT execution that implements the backend neutral
-/// [`ReferenceCompletionBackend`].
-struct ExecutionCompletion {
-    /// Fence of the whole execution, which joins every addressable device event.
-    fence: ExecutionFence,
-}
-
-impl ReferenceCompletionBackend for ExecutionCompletion {
-    fn r#await(&self) -> Result<(), Arc<str>> {
-        self.fence.block_until_ready().map_err(|error| Arc::from(error.to_string()))
-    }
-
-    fn is_ready(&self) -> Result<bool, Arc<str>> {
-        self.fence.is_ready().map_err(|error| Arc::from(error.to_string()))
-    }
-}
-
-/// Facts of the inputs of a prepared execution that decide whether its outputs are committed and whether they are
-/// locally assigned (refer to `Session::reconstruct_outputs`).
-#[derive(Copy, Clone)]
-struct OutputCommitment {
-    /// Whether a public input is committed, which commits every output of the execution.
-    committed: bool,
-
-    /// Whether this process chose the devices of this invocation independently.
-    locally_assigned: bool,
 }
 
 /// Fully materialized executable inputs and logical refinements prepared before PJRT submission.
@@ -2270,6 +2168,50 @@ impl PreparedExecution {
     }
 }
 
+/// Facts of the inputs of a prepared execution that decide whether its outputs are committed and whether they are
+/// locally assigned (refer to `Session::reconstruct_outputs`).
+#[derive(Copy, Clone)]
+struct OutputCommitment {
+    /// Whether a public input is committed, which commits every output of the execution.
+    committed: bool,
+
+    /// Whether this process chose the devices of this invocation independently.
+    locally_assigned: bool,
+}
+
+/// Completion adapter for one submitted PJRT execution that implements the backend neutral
+/// [`ReferenceCompletionBackend`].
+struct ExecutionCompletion {
+    /// Fence of the whole execution, which joins every addressable device event.
+    fence: ExecutionFence,
+}
+
+impl ReferenceCompletionBackend for ExecutionCompletion {
+    fn r#await(&self) -> Result<(), Arc<str>> {
+        self.fence.block_until_ready().map_err(|error| Arc::from(error.to_string()))
+    }
+
+    fn is_ready(&self) -> Result<bool, Arc<str>> {
+        self.fence.is_ready().map_err(|error| Arc::from(error.to_string()))
+    }
+}
+
+/// Waits for `execution` if nothing else can report its failure, which is the case of an execution of `program` that
+/// returns no output and has no effect. No output array then carries the execution fence out of a synchronous call,
+/// and no effect scope tracks it, so an asynchronous failure would otherwise be unobservable.
+fn wait_for_unobservable_execution(program: &CompiledProgram, execution: &Execution<Vec<Array>>) -> Result<(), Error> {
+    if execution.output().is_empty() && !program.invocation().boundary_mapping().has_effects() {
+        execution.fence().block_until_ready()?;
+    }
+    Ok(())
+}
+
+/// Returns the error that reports `reason`, the failure of the completion of a submitted execution or of one of the
+/// submissions that it depends on.
+fn asynchronous_failure(reason: Arc<str>) -> Error {
+    Error::Execution(ExecutionError::AsynchronousFailure { reason })
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
@@ -2305,7 +2247,8 @@ mod tests {
     use crate::{
         ArrayCompilationTracer, CompilationOptions, Constant, KernelEmbeddingError, KernelExecutionFacts, Operation,
         PRINT_CUSTOM_CALL_TARGET, Reference, RetainedArray, RuntimeError, RuntimeExtension, RuntimeExtensions,
-        RuntimeProvider, RuntimeRequirement, StatefulCompiledFunction, compile, compile_statefully, stage,
+        RuntimeProvider, RuntimeRequirement, SessionError, StatefulCompiledFunction, compile, compile_statefully,
+        stage,
     };
 
     use super::*;
@@ -2452,30 +2395,6 @@ mod tests {
             .map(|(device, value)| (device.id(), Arc::<[u8]>::from(value.to_ne_bytes().as_slice())));
         let r#type = ArrayType::scalar(DataType::F32);
         Array::from_host_shards(session, r#type, mesh.clone(), Some(sharding.clone()), shards).unwrap()
-    }
-
-    #[test]
-    fn test_execution_error() {
-        // The two variants that collect several failures render each of them with the identity of its submission.
-        let error = ExecutionError::SynchronizationFailures {
-            failures: vec![
-                (3, Error::Execution(ExecutionError::AsynchronousFailure { reason: Arc::from("device lost") })),
-                (5, Error::Execution(ExecutionError::ReentrantDispatch)),
-            ],
-        };
-        assert_eq!(
-            error.to_string(),
-            "session work failed: submission 3: asynchronous XLA execution failed: device lost; submission 5: \
-             execution and effect barriers cannot be entered from a managed callback",
-        );
-        let error = ExecutionError::EffectSubmissionFailures {
-            failures: vec![(2, Arc::from("first print failed")), (7, Arc::from("second print failed"))],
-        };
-        assert_eq!(
-            error.to_string(),
-            "submission 2: first print failed; submission 7: second print failed; call `effects_barrier()` again if \
-             more work was submitted, then `acknowledge_effect_errors()` to recover once affected work is complete",
-        );
     }
 
     #[test]
@@ -3024,7 +2943,7 @@ mod tests {
         let device_ids = [mesh.devices()[0].id()];
         assert!(matches!(
             ExecutionArguments::from_arrays(vec![local, foreign], &device_ids),
-            Err(Error::Execution(ExecutionError::InputClientMismatch { index: 1 })),
+            Err(Error::Execution(ExecutionError::InputArrayClientMismatch { index: 1 })),
         ));
     }
 
@@ -3150,7 +3069,7 @@ mod tests {
     fn test_execution_arguments_from_arrays_with_donation_rejects_flag_count() {
         assert!(matches!(
             ExecutionArguments::from_arrays_with_donation(Vec::new(), Arc::from([]), &[true]),
-            Err(Error::Execution(ExecutionError::DonationFlagCountMismatch { expected_count: 0, actual_count: 1 })),
+            Err(Error::Execution(ExecutionError::DonationFlagCountMismatch { expected: 0, actual: 1 })),
         ));
     }
 
@@ -3273,11 +3192,13 @@ mod tests {
         assert_eq!(session.validate_input_clients([None, Some(&own)], 1), Ok(()));
         assert_eq!(
             session.validate_input_clients([Some(&own), None, Some(&foreign)], 1),
-            Err(ExecutionError::InputClientMismatch { index: 1 }),
+            Err(Error::Execution(ExecutionError::InputClientMismatch { position: ProgramBoundaryPosition::Input(1) })),
         );
         assert_eq!(
             session.validate_input_clients([Some(&foreign), Some(&foreign)], 1),
-            Err(ExecutionError::CaptureClientMismatch { index: 0 }),
+            Err(Error::Execution(ExecutionError::InputClientMismatch {
+                position: ProgramBoundaryPosition::Capture(0),
+            })),
         );
     }
 
@@ -3296,8 +3217,10 @@ mod tests {
         assert_eq!(foreign_mesh, mesh);
         let local = f32_scalar(&session, &mesh, 1.0);
         let foreign = f32_scalar(&other_session, &foreign_mesh, 2.0);
-        let input_error = Error::from(ExecutionError::InputClientMismatch { index: 0 });
-        let capture_error = Error::from(ExecutionError::CaptureClientMismatch { index: 0 });
+        let input_error =
+            Error::from(ExecutionError::InputClientMismatch { position: ProgramBoundaryPosition::Input(0) });
+        let capture_error =
+            Error::from(ExecutionError::InputClientMismatch { position: ProgramBoundaryPosition::Capture(0) });
 
         // A program with one capture and one public input, which enter it as hidden and public inputs.
         let scalar_type = replicated_scalar_type(&mesh, DataType::F32);
@@ -3334,7 +3257,7 @@ mod tests {
             CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
-        let second_error = ExecutionError::InputClientMismatch { index: 1 };
+        let second_error = ExecutionError::InputClientMismatch { position: ProgramBoundaryPosition::Input(1) };
         assert_eq!(
             add.executable().execute(&session, (local.clone(), foreign.clone())).err(),
             Some(Error::from(second_error.clone())),
@@ -3756,12 +3679,12 @@ mod tests {
         .unwrap()
         .into_inner();
         let Err(error) = staged.lower(&session) else {
-            panic!("bounded-dynamic sharded program unexpectedly lowered");
+            panic!("bounded dynamic sharded program unexpectedly lowered");
         };
         assert_eq!(
             error,
             Error::Compilation(CompilationError::InvalidOptions {
-                reason: "bounded-dynamic multi-device programs currently require fully replicated shardings because \
+                reason: "bounded dynamic multi-device programs currently require fully replicated shardings because \
                          Shardy rejects dynamic tensors"
                     .to_string(),
             }),
@@ -3857,6 +3780,81 @@ mod tests {
                 error.downcast_custom::<KernelEmbeddingError>(),
                 Some(KernelEmbeddingError::Invalid { message: actual }) if actual == message,
             ),
+        ));
+    }
+
+    #[test]
+    fn test_session_prepare_execution_resources_rejects_missing_platform_indices() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let staged = stage::<ArrayType, ArrayType, _>(
+            |input| input.sin().unwrap(),
+            ArrayType::new_static(DataType::F32, [4]),
+            CompilationOptions::new(mesh.clone()),
+        )
+        .unwrap();
+        let platforms = ["cuda".to_string(), "cpu".to_string()];
+        let lowered = session.lower_staged_program(staged.staged_program(), Some(&platforms)).unwrap();
+        let compiled = session.compile_program(&lowered).unwrap();
+
+        // The executable of a module lowered for several platforms takes a platform index, which the execution
+        // metadata of this program does not hold, because no platform index was selected for it.
+        assert_eq!(compiled.invocation().boundary_mapping().platform_index_input_index(), Some(1));
+        assert!(matches!(
+            session.prepare_execution_resources(&compiled),
+            Err(Error::Execution(ExecutionError::MissingPlatformIndex)),
+        ));
+    }
+
+    #[test]
+    fn test_session_prepare_execution_resources_rejects_ordered_io_on_the_replica_path() {
+        let client = cpu_client(2);
+        let mesh = domain_mesh(client, "x", 2);
+        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
+        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(5)).unwrap());
+        let size_type = replicated_scalar_type(&mesh, DataType::I64);
+        let value_type = replicated_scalar_type(&mesh, DataType::F32);
+
+        // The dynamic interior of this program selects the replica path, on which every device runs the whole
+        // program and so prints the value itself.
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let size = builder.add_input(size_type.clone().into());
+        let value = builder.add_input(value_type.clone().into());
+        let value = builder
+            .add_instruction(PrintOperation::<ArrayType>::new("value"), Vec::new(), vec![value], None)
+            .unwrap()[0];
+        let dimension = builder
+            .add_instruction(DimensionFromScalarOperation::new(extent.into()), Vec::new(), vec![size], None)
+            .unwrap()[0];
+        let broadcast = builder
+            .add_instruction(DynamicBroadcastOperation::new(Vec::new()), Vec::new(), vec![value, dimension], None)
+            .unwrap()[0];
+        let output = builder
+            .add_instruction(ReduceOperation::new(vec![0], ReductionKind::Sum), Vec::new(), vec![broadcast], None)
+            .unwrap()[0];
+        let program = builder
+            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
+            .unwrap();
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
+        let executable_options = lowered.invocation().pjrt_compilation_options().executable_build_options.as_ref();
+        assert_eq!(executable_options.unwrap().replica_count, 2);
+        assert!(!executable_options.unwrap().use_shardy_partitioner);
+        let compiled = session.compile_program(&lowered).unwrap();
+
+        // Replicas cannot order a print across the devices, so only prints that are ordered per device may run.
+        let size =
+            Array::from_host_buffer(&session, size_type, mesh.clone(), None, 3i64.to_ne_bytes().as_slice()).unwrap();
+        let value =
+            Array::from_host_buffer(&session, value_type, mesh, None, values_to_bytes::<f32>(&[2.0]).as_slice())
+                .unwrap();
+        assert!(matches!(
+            session.prepare_execution_resources(&compiled),
+            Err(Error::Execution(ExecutionError::MissingDeviceOrderedIo)),
+        ));
+        assert!(matches!(
+            session.execute_program(&compiled, vec![size, value]),
+            Err(Error::Execution(ExecutionError::MissingDeviceOrderedIo)),
         ));
     }
 
@@ -4011,7 +4009,10 @@ mod tests {
             // a pending sum over an auto axis is rejected as an eager call of the same function rejects it, rather than
             // returned with its reduction state erased.
             let pending = input(&replicated.clone().with_unreduced_axes(["d"]).unwrap());
-            let error = ExecutionError::UnreducedAutoAxisInput { index: 0, axes: vec!["d".to_string()] };
+            let error = ExecutionError::UnreducedAutoAxisInput {
+                position: ProgramBoundaryPosition::Input(0),
+                axes: vec!["d".to_string()],
+            };
             assert_eq!(
                 identity.executable().execute(&session, pending.clone()).err(),
                 Some(Error::from(error.clone())),
@@ -4159,14 +4160,14 @@ mod tests {
                 (Ok(values.clone()), Ok(values))
             } else {
                 let introduced = format!(
-                    "bounded-dynamic input 0 has runtime shape [{length}] below its bound [4], and the \
+                    "bounded dynamic input 0 has runtime shape [{length}] below its bound [4], and the \
                      input sharding of the function introduces a pending reduction along the mesh axes {:?}, which \
                      padding does not support; pass it at its bound or declare the input without the pending \
                      reduction",
                     pending.unreduced_axes(),
                 );
                 let arrived = format!(
-                    "bounded-dynamic input 0 has runtime shape [{length}] below its bound [4] and reaches \
+                    "bounded dynamic input 0 has runtime shape [{length}] below its bound [4] and reaches \
                      padding with a pending reduction along the mesh axes {:?} (its own or one that the input sharding \
                      of the function introduces), which padding does not support; pass it at its bound, or complete \
                      its reduction and declare the input without one",
@@ -4385,7 +4386,7 @@ mod tests {
             f32_scalar(session, &mesh, 41.0).with_execution_fence(ExecutionFence::new(vec![event]))
         };
         let barrier_failure =
-            Error::from(ExecutionError::EffectSubmissionFailures { failures: vec![(0, Arc::from("values differ"))] });
+            Error::from(SessionError::EffectSubmissionFailures { failures: vec![(0, Arc::from("values differ"))] });
 
         // A synchronous execution.
         let scope = session.with_new_effect_scope();
@@ -4419,84 +4420,6 @@ mod tests {
         );
         assert_eq!(scope.effects_barrier(), Err(barrier_failure));
         assert_eq!(prints.take_lines(), Vec::<String>::new());
-    }
-
-    #[test]
-    fn test_session_submit_executable_rejects_missing_platform_indices() {
-        let client = cpu_client(1);
-        let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap();
-        let staged = stage::<ArrayType, ArrayType, _>(
-            |input| input.sin().unwrap(),
-            ArrayType::new_static(DataType::F32, [4]),
-            CompilationOptions::new(mesh.clone()),
-        )
-        .unwrap();
-        let platforms = ["cuda".to_string(), "cpu".to_string()];
-        let lowered = session.lower_staged_program(staged.staged_program(), Some(&platforms)).unwrap();
-        let compiled = session.compile_program(&lowered).unwrap();
-
-        // The executable of a module lowered for several platforms takes a platform index, which the execution
-        // metadata of this program does not hold, because no platform index was selected for it.
-        assert_eq!(compiled.invocation().boundary_mapping().platform_index_input_index(), Some(1));
-        let mut resources = Some(session.prepare_execution_resources(&compiled).unwrap());
-        let input = f32_vector(&session, &mesh, &[1.0, 2.0, 3.0, 4.0]);
-        let prepared = session.prepare_execution(&compiled, vec![input], &[]).unwrap();
-        let (arguments, input_fences, _) = prepared.into_arguments().unwrap();
-        assert!(matches!(
-            session.submit_executable(&compiled, arguments, input_fences, &mut resources, |_| {
-                unreachable!("a submission without a platform index must fail before it reaches PJRT")
-            }),
-            Err(Error::Execution(ExecutionError::MissingPlatformIndex)),
-        ));
-        assert!(resources.is_some());
-    }
-
-    #[test]
-    fn test_session_submit_executable_rejects_ordered_io_on_the_replica_path() {
-        let client = cpu_client(2);
-        let mesh = domain_mesh(client, "x", 2);
-        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
-        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(5)).unwrap());
-        let size_type = replicated_scalar_type(&mesh, DataType::I64);
-        let value_type = replicated_scalar_type(&mesh, DataType::F32);
-
-        // The dynamic interior of this program selects the replica path, on which every device runs the whole
-        // program and so prints the value itself.
-        let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let size = builder.add_input(size_type.clone().into());
-        let value = builder.add_input(value_type.clone().into());
-        let value = builder
-            .add_instruction(PrintOperation::<ArrayType>::new("value"), Vec::new(), vec![value], None)
-            .unwrap()[0];
-        let dimension = builder
-            .add_instruction(DimensionFromScalarOperation::new(extent.into()), Vec::new(), vec![size], None)
-            .unwrap()[0];
-        let broadcast = builder
-            .add_instruction(DynamicBroadcastOperation::new(Vec::new()), Vec::new(), vec![value, dimension], None)
-            .unwrap()[0];
-        let output = builder
-            .add_instruction(ReduceOperation::new(vec![0], ReductionKind::Sum), Vec::new(), vec![broadcast], None)
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-            .unwrap();
-        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
-        let executable_options = lowered.invocation().pjrt_compilation_options().executable_build_options.as_ref();
-        assert_eq!(executable_options.unwrap().replica_count, 2);
-        assert!(!executable_options.unwrap().use_shardy_partitioner);
-        let compiled = session.compile_program(&lowered).unwrap();
-
-        // Replicas cannot order a print across the devices, so only prints that are ordered per device may run.
-        let size =
-            Array::from_host_buffer(&session, size_type, mesh.clone(), None, 3i64.to_ne_bytes().as_slice()).unwrap();
-        let value =
-            Array::from_host_buffer(&session, value_type, mesh, None, values_to_bytes::<f32>(&[2.0]).as_slice())
-                .unwrap();
-        assert!(matches!(
-            session.execute_program(&compiled, vec![size, value]),
-            Err(Error::Execution(ExecutionError::MissingDeviceOrderedEffect)),
-        ));
     }
 
     #[test]
@@ -5608,7 +5531,7 @@ mod tests {
                     .map(|output| output.copy_to_host().unwrap().elements::<f32>().unwrap())
             };
             let message =
-                "bounded-dynamic input 0 has runtime shape [2] below its bound [4] and reaches padding with a pending \
+                "bounded dynamic input 0 has runtime shape [2] below its bound [4] and reaches padding with a pending \
                  reduction along the mesh axes {\"q\"} (its own or one that the input sharding of the function \
                  introduces), which padding does not support; pass it at its bound, or complete its reduction and \
                  declare the input without one"
@@ -5666,7 +5589,7 @@ mod tests {
                 )
                 .err(),
             Some(Error::from(ProgramError::InvalidArgument {
-                message: "bounded-dynamic input 0 is below its bound but has non-addressable shards, so it cannot be \
+                message: "bounded dynamic input 0 is below its bound but has non-addressable shards, so it cannot be \
                           padded on this process"
                     .to_string(),
             })),
@@ -7005,11 +6928,11 @@ mod tests {
         assert_eq!(validate_committed_input_devices(&uncommitted, 3, &reversed_mesh), Ok(()));
         assert_eq!(
             validate_committed_input_devices(&committed, 3, &reversed_mesh),
-            Err(ExecutionError::CommittedInputDeviceMismatch {
+            Err(Error::Execution(ExecutionError::CommittedInputDeviceMismatch {
                 index: 3,
-                actual: mesh.devices().iter().map(Device::id).collect(),
                 expected: reversed_mesh.devices().iter().map(Device::id).collect(),
-            }),
+                actual: mesh.devices().iter().map(Device::id).collect(),
+            })),
         );
     }
 
@@ -7035,33 +6958,42 @@ mod tests {
         // those axes, as a public input or as a capture.
         assert_eq!(
             validate_input_reduction(&auto_sum, &replicated, 2, 1),
-            Err(ExecutionError::UnreducedAutoAxisInput { index: 1, axes: vec!["x".to_string()] }),
+            Err(Error::Execution(ExecutionError::UnreducedAutoAxisInput {
+                position: ProgramBoundaryPosition::Input(1),
+                axes: vec!["x".to_string()],
+            })),
         );
         assert_eq!(
             validate_input_reduction(&auto_sum, &replicated, 0, 1),
-            Err(ExecutionError::UnreducedAutoAxisCapture { index: 0, axes: vec!["x".to_string()] }),
+            Err(Error::Execution(ExecutionError::UnreducedAutoAxisInput {
+                position: ProgramBoundaryPosition::Capture(0),
+                axes: vec!["x".to_string()],
+            })),
         );
         assert_eq!(
             validate_input_reduction(&both_sum, &explicit_sum, 1, 0),
-            Err(ExecutionError::UnreducedAutoAxisInput { index: 1, axes: vec!["x".to_string()] }),
+            Err(Error::Execution(ExecutionError::UnreducedAutoAxisInput {
+                position: ProgramBoundaryPosition::Input(1),
+                axes: vec!["x".to_string()],
+            })),
         );
 
         // Any other difference of the pending reduction, over other axes or of another kind, is a mismatch.
         assert_eq!(
             validate_input_reduction(&explicit_sum, &replicated, 1, 0),
-            Err(ExecutionError::PendingReductionMismatch {
+            Err(Error::Execution(ExecutionError::PendingReductionMismatch {
                 position: ProgramBoundaryPosition::Input(1),
-                actual: Box::new(explicit_sum.clone()),
                 expected: Box::new(replicated.clone()),
-            }),
+                actual: Box::new(explicit_sum.clone()),
+            })),
         );
         assert_eq!(
             validate_input_reduction(&explicit_max, &explicit_sum, 0, 1),
-            Err(ExecutionError::PendingReductionMismatch {
+            Err(Error::Execution(ExecutionError::PendingReductionMismatch {
                 position: ProgramBoundaryPosition::Capture(0),
-                actual: Box::new(explicit_max),
                 expected: Box::new(explicit_sum),
-            }),
+                actual: Box::new(explicit_max),
+            })),
         );
     }
 
@@ -7097,7 +7029,10 @@ mod tests {
         // A pending sum over the auto axis cannot cross the boundary of an executable compiled for the type of the
         // input, whichever path executes it, so it is rejected before any reshard is attempted.
         let unreduced = input(&replicated.clone().with_unreduced_axes(["x"]).unwrap());
-        let rejection = Error::from(ExecutionError::UnreducedAutoAxisInput { index: 0, axes: vec!["x".to_string()] });
+        let rejection = Error::from(ExecutionError::UnreducedAutoAxisInput {
+            position: ProgramBoundaryPosition::Input(0),
+            axes: vec!["x".to_string()],
+        });
         assert_eq!(function.executable().execute(&session, unreduced.clone()).err(), Some(rejection.clone()));
         assert_eq!(function.executable().execute_async(&session, unreduced.clone()).err(), Some(rejection.clone()));
         let holder = ArrayReference::new(f32_scalar(&session, &mesh, 1.0));
@@ -7105,11 +7040,14 @@ mod tests {
         let stateful_inputs = vec![reference.clone(), Value::Array(unreduced)];
         assert_eq!(session.execute_statefully(&stateful, stateful_inputs).r#await().err(), Some(rejection));
         assert_eq!(read_first_shard::<f32>(client, &holder.read().unwrap()), vec![1.0]);
-        let message = "public input #0 is unreduced along the mesh axes [\"x\"], which the executable cannot receive \
-                       because a staged type does not record a pending reduction over auto mesh axes; reduce the \
-                       input (e.g., with `Array::to_placement` onto a sharding without unreduced axes), or place it \
-                       over explicit mesh axes, before passing it to a compiled function or an eager operation";
-        let error = ExecutionError::UnreducedAutoAxisInput { index: 0, axes: vec!["x".to_string()] };
+        let message = "input 0 is unreduced along the mesh axes [\"x\"], which the executable cannot receive because \
+                       a staged type does not record a pending reduction over auto mesh axes; reduce it (e.g., with \
+                       `Array::to_placement` onto a sharding without unreduced axes), or place it over explicit mesh \
+                       axes, before a compiled function or an eager operation receives it";
+        let error = ExecutionError::UnreducedAutoAxisInput {
+            position: ProgramBoundaryPosition::Input(0),
+            axes: vec!["x".to_string()],
+        };
         assert_eq!(error.to_string(), message);
 
         // An eager call moves its input to the boundary of its callee before it compiles anything, and the same
@@ -7185,7 +7123,10 @@ mod tests {
         // one device), so that placing it on the mesh of the function never completes its reduction silently. Its
         // placement is known when the function is compiled, so compilation rejects it.
         let single_device_mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![mesh.devices()[0]]).unwrap();
-        let rejection = Error::from(ExecutionError::UnreducedAutoAxisCapture { index: 0, axes: vec!["x".to_string()] });
+        let rejection = Error::from(ExecutionError::UnreducedAutoAxisInput {
+            position: ProgramBoundaryPosition::Capture(0),
+            axes: vec!["x".to_string()],
+        });
         for kind in [UnreducedKind::Sum, UnreducedKind::Max, UnreducedKind::Min] {
             let pending = replicated.clone().with_unreduced_axes(["x"]).unwrap().with_unreduced_kind(kind).unwrap();
             for function_mesh in [mesh.clone(), single_device_mesh.clone()] {

@@ -1919,7 +1919,7 @@ mod tests {
                     ArrayType::scalar(DataType::I64)
                 ]).with_output_types(&output_type)),
             Err(Error::Lowering(LoweringError::UnsupportedOperation { reason, .. }))
-                if reason == "non-row-major bounded-dynamic output layout `tiled{0,1}`",
+                if reason == "non-row-major bounded dynamic output layout `tiled{0,1}`",
         ));
 
         // An unspecified executable output layout still permits the internal constraint.

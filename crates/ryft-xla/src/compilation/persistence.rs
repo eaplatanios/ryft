@@ -388,7 +388,7 @@ impl PersistentProgramInvocationMetadata {
             if input_type.sharding().is_some_and(|sharding| !sharding.is_replicated()) {
                 return Err(CompilationError::InvalidPersistentExecutable {
                     reason: format!(
-                        "bounded-dynamic reference-state input {input_index} logical sharding is not replicated",
+                        "bounded dynamic reference-state input {input_index} logical sharding is not replicated",
                     ),
                 }
                 .into());
@@ -397,7 +397,7 @@ impl PersistentProgramInvocationMetadata {
             if !target.is_fully_addressable_single_process_mesh(&mesh) {
                 return Err(CompilationError::InvalidPersistentExecutable {
                     reason: format!(
-                        "bounded-dynamic reference-state input {input_index} requires a fully addressable \
+                        "bounded dynamic reference-state input {input_index} requires a fully addressable \
                          single-process mesh",
                     ),
                 }
@@ -526,7 +526,7 @@ impl PersistentProgramInvocationMetadata {
             if input_type.static_shape().is_none() && !executable_sharding.is_replicated() {
                 return Err(CompilationError::InvalidPersistentExecutable {
                     reason: format!(
-                        "bounded-dynamic reference-state input {input_index} executable input sharding is not \
+                        "bounded dynamic reference-state input {input_index} executable input sharding is not \
                          replicated",
                     ),
                 }
@@ -1695,9 +1695,9 @@ mod tests {
         sharded_dynamic.logical_output_shardings = vec![sharding.clone()];
         sharded_dynamic.logical_committed_outputs = vec![false];
         assert!(matches!(
-            decode_error(sharded_dynamic, &[sharded_dynamic_type, vector_type.clone()], &[vector_type.clone()], target),
+            decode_error(sharded_dynamic, &[sharded_dynamic_type, vector_type.clone()], std::slice::from_ref(&vector_type), target),
             Error::Compilation(CompilationError::InvalidPersistentExecutable { reason })
-                if reason == "bounded-dynamic reference-state input 0 logical sharding is not replicated",
+                if reason == "bounded dynamic reference-state input 0 logical sharding is not replicated",
         ));
 
         let remote_device = Device::new(local_device.id() + 10, 1);
@@ -1743,7 +1743,7 @@ mod tests {
                 &multi_process_target,
             ),
             Err(Error::Compilation(CompilationError::InvalidPersistentExecutable { reason }))
-                if reason == "bounded-dynamic reference-state input 0 requires a fully addressable single-process mesh",
+                if reason == "bounded dynamic reference-state input 0 requires a fully addressable single-process mesh",
         ));
 
         let two_device_client = cpu_client(2);
@@ -1791,7 +1791,7 @@ mod tests {
                 )
                 .err(),
             Some(Error::Compilation(CompilationError::InvalidPersistentExecutable {
-                reason: "bounded-dynamic reference-state input 0 executable input sharding is not replicated"
+                reason: "bounded dynamic reference-state input 0 executable input sharding is not replicated"
                     .to_string(),
             })),
         );

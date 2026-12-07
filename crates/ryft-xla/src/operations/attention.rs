@@ -1145,7 +1145,7 @@ impl CudnnFmhaEligibility {
             && input_structure.query_sequence_lengths.is_none()
             && input_structure.key_value_sequence_lengths.is_none()
         {
-            return Ok(Self::Ineligible("bounded-dynamic operands require query or key/value sequence lengths"));
+            return Ok(Self::Ineligible("bounded dynamic operands require query or key/value sequence lengths"));
         }
 
         Ok(Self::Eligible)
@@ -2272,7 +2272,7 @@ mod tests {
             lower(&forward_program(fused, input_structure, false, input_types, 1), Some("cuda")),
             Err(Error::Lowering(LoweringError::UnsupportedOperation { reason, .. }))
                 if reason
-                    == "the fused attention implementation is unavailable because bounded-dynamic operands require query or key/value sequence \
+                    == "the fused attention implementation is unavailable because bounded dynamic operands require query or key/value sequence \
                         lengths",
         ));
     }

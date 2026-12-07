@@ -115,17 +115,42 @@
 
 use ryft_core::LogicalMesh;
 
+use crate::compilation::ProgramBoundarySide;
+
 pub mod functions;
 pub mod serialization;
 
 pub use functions::{ExportOptions, ExportedFunction};
 
-// TODO(eaplatanios): Review from here onwards.
-
-/// Represents errors produced while exporting a staged function, reading a serialized [`ExportedFunction`], or loading
-/// one into a [`Session`](crate::Session).
+/// Represents errors produced while exporting a staged function, reading a serialized [`ExportedFunction`], loading
+/// one into a [`Session`](crate::Session), or calling one from another function. [`Self::MeshMismatch`] compares whole
+/// logical meshes when a function is loaded and only their topologies when it is called.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum ExportError {
+    #[error("invalid export platforms: {reason}")]
+    InvalidPlatforms { reason: String },
+
+    #[error(
+        "cannot export a function with {count} capture(s) that are not arrays, because exported functions store only \
+         array captures"
+    )]
+    UnsupportedCaptures { count: usize },
+
+    #[error("cannot export a function with external reference state")]
+    UnsupportedReferenceState,
+
+    #[error("cannot export a function that embeds kernels whose executables depend on facts of the machine")]
+    UnsupportedKernels,
+
+    #[error(
+        "cannot export a function with bounded dynamic shapes on {device_count} devices, because Shardy cannot \
+         partition dynamic shapes"
+    )]
+    UnsupportedDynamicShapes { device_count: usize },
+
+    #[error("failed to encode the exported function: {reason}")]
+    EncodingFailed { reason: String },
+
     #[error("malformed exported function: {reason}")]
     MalformedArtifact { reason: String },
 
@@ -150,52 +175,28 @@ pub enum ExportError {
     )]
     UnsupportedStableHloVersion { version: String, minimum: String, current: String },
 
-    #[error("invalid export platforms: {reason}")]
-    InvalidPlatforms { reason: String },
-
-    #[error(
-        "the function was exported for the platforms [{}], which do not include platform `{platform}` of this session",
-        .platforms.iter().map(|platform| format!("`{platform}`")).collect::<Vec<_>>().join(", "),
-    )]
-    UnsupportedPlatform { platform: String, platforms: Vec<String> },
+    #[error("the {side} structure does not match the {side} structure of the exported function: {reason}")]
+    StructureMismatch { side: ProgramBoundarySide, reason: String },
 
     #[error("the function was exported for {expected} device(s), but the mesh that loads it has {actual}")]
     DeviceCountMismatch { expected: usize, actual: usize },
 
-    #[error("the function was exported for the logical mesh `{expected}`, but the mesh that loads it is `{actual}`")]
+    #[error(
+        "the function was exported for the logical mesh `{expected}`, which does not match the mesh `{actual}` that \
+         loads or calls it"
+    )]
     MeshMismatch { expected: LogicalMesh, actual: LogicalMesh },
+
+    #[error(
+        "the function was exported for the platforms [{}], which do not include platform `{platform}` of this session",
+        .exported_platforms.iter().map(|platform| format!("`{platform}`")).collect::<Vec<_>>().join(", "),
+    )]
+    UnsupportedPlatform { platform: String, exported_platforms: Vec<String> },
 
     #[error(
         "the exported module is partitioned by Shardy, which the plugin for platform `{platform}` cannot compile with"
     )]
     UnsupportedShardy { platform: String },
-
-    #[error(
-        "cannot export a function with {count} capture(s) that are not arrays, because exported functions store only \
-         array captures"
-    )]
-    UnsupportedCaptures { count: usize },
-
-    #[error("cannot export a function with external reference state")]
-    UnsupportedReferenceState,
-
-    #[error("cannot export a function that embeds kernels whose executables depend on facts of the machine")]
-    UnsupportedKernels,
-
-    #[error(
-        "cannot export a function with bounded dynamic shapes on {device_count} devices, because Shardy cannot \
-         partition dynamic shapes"
-    )]
-    UnsupportedDynamicMultiDevice { device_count: usize },
-
-    #[error(
-        "the function was exported for the logical mesh `{expected}`, but it is called in a module whose mesh is \
-         `{actual}`, which has another topology"
-    )]
-    CallMeshMismatch { expected: LogicalMesh, actual: LogicalMesh },
-
-    #[error("the {side} structure does not match the {side} structure of the exported function: {reason}")]
-    StructureMismatch { side: String, reason: String },
 }
 
 #[cfg(test)]

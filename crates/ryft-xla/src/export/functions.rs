@@ -35,10 +35,11 @@ use crate::arrays::retained::SessionConstant;
 use crate::compilation::options::{ClientShardyExtension, PjrtCompilationOptionsExtension};
 use crate::compilation::programs::OutputDeviceAssignment;
 use crate::{
-    Array, ArrayCompilationTracer, ArrayTypeLoweringExtension, CompilationOptions, Constant,
+    Array, ArrayCompilationTracer, ArrayTypeLoweringExtension, CompilationError, CompilationOptions, Constant,
     EXPORTED_CALL_OPERATION_NAME, Error, ExecutableFunction, ExportedCallOperation, HostConstant, LogicalMeshExtension,
-    LoweredProgram, MlirProgram, MlirProgramBoundaryMapping, OpenDimensions, Operation, ProgramInvocationMetadata,
-    RuntimeRequirement, SHARDY_MESH_SYMBOL_NAME, Session, ShardingExtension, StagedFunction, Type, Value,
+    LoweredProgram, MlirProgram, MlirProgramBoundaryMapping, OpenDimensions, Operation, ProgramBoundarySide,
+    ProgramInvocationMetadata, RuntimeRequirement, SHARDY_MESH_SYMBOL_NAME, Session, ShardingExtension, StagedFunction,
+    Type, Value,
 };
 
 use super::ExportError;
@@ -1013,7 +1014,7 @@ impl Session {
     ///
     /// Returns [`ExportError::InvalidPlatforms`] when `options` names a platform more than once or names an empty
     /// platform, [`ExportError::UnsupportedCaptures`], [`ExportError::UnsupportedReferenceState`],
-    /// [`ExportError::UnsupportedKernels`], and [`ExportError::UnsupportedDynamicMultiDevice`] for the functions that
+    /// [`ExportError::UnsupportedKernels`], and [`ExportError::UnsupportedDynamicShapes`] for the functions that
     /// cannot be exported in this version, the errors of reading the hidden inputs back to the host (e.g., for an
     /// array that this process does not hold whole), and the errors of lowering the function and of serializing its
     /// module.
@@ -1075,7 +1076,7 @@ impl Session {
         // Lowering already rejects a mesh of several devices for a plugin that cannot compile with Shardy, so a module
         // that Shardy does not partition on several devices is one with bounded dynamic shapes.
         if !shardy_partitioner && device_count > 1 {
-            return Err(ExportError::UnsupportedDynamicMultiDevice { device_count }.into());
+            return Err(ExportError::UnsupportedDynamicShapes { device_count }.into());
         }
 
         // The hidden inputs are the staged captures followed by the session constants of the lowering, as for the
@@ -1182,9 +1183,10 @@ impl Session {
     /// Returns [`ExportError::StructureMismatch`] when a structure is neither the exported one nor the flat view,
     /// [`ExportError::DeviceCountMismatch`], [`ExportError::MeshMismatch`], [`ExportError::UnsupportedPlatform`], and
     /// [`ExportError::UnsupportedShardy`] when this session or `mesh` cannot run `exported`,
-    /// [`ExportError::MalformedArtifact`] when its module cannot be deserialized or does not match its contract, the
-    /// errors of validating the devices of `mesh`, the errors of resolving its runtime requirements and compiling its
-    /// module, and the errors of uploading its hidden inputs.
+    /// [`ExportError::MalformedArtifact`] when its module cannot be deserialized or does not match its contract,
+    /// [`CompilationError::IncompatibleExecutable`] when the outputs of the compiled module do not match that
+    /// contract, the errors of validating the devices of `mesh`, the errors of resolving its runtime requirements and
+    /// compiling its module, and the errors of uploading its hidden inputs.
     pub fn load_exported_function<Input, Output>(
         &self,
         exported: &ExportedFunction,
@@ -1198,8 +1200,8 @@ impl Session {
         Output: Parameterized<ArrayType>,
         Output::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
     {
-        exported.input_structure().validate_structure("input", input_structure)?;
-        exported.output_structure().validate_structure("output", &output_structure)?;
+        exported.input_structure().validate_structure(ProgramBoundarySide::Input, input_structure)?;
+        exported.output_structure().validate_structure(ProgramBoundarySide::Output, &output_structure)?;
         if mesh.device_count() != exported.device_count() {
             return Err(ExportError::DeviceCountMismatch {
                 expected: exported.device_count(),
@@ -1221,7 +1223,7 @@ impl Session {
             exported.platforms().iter().position(|candidate| candidate == platform).ok_or_else(|| {
                 ExportError::UnsupportedPlatform {
                     platform: platform.to_string(),
-                    platforms: exported.platforms().to_vec(),
+                    exported_platforms: exported.platforms().to_vec(),
                 }
             })?;
         if exported.shardy_partitioner() && !self.client().supports_shardy()? {
@@ -1287,17 +1289,16 @@ impl Session {
                 .ordered_io_output_index()
                 .is_some_and(|index| output_element_types[index] != BufferType::Token)
         {
-            return Err(ExportError::MalformedArtifact {
-                reason: "the outputs of the compiled module do not match the contract".to_string(),
+            return Err(CompilationError::IncompatibleExecutable {
+                reason: "the outputs of the compiled module do not match the contract of the exported function"
+                    .to_string(),
             }
             .into());
         }
         let compiled = match boundary_mapping.platform_index_input_index() {
             Some(_) => {
-                let platform_index = i32::try_from(platform_index).map_err(|_| ExportError::MalformedArtifact {
-                    reason: format!("platform index {platform_index} does not fit in `i32`"),
-                })?;
-                compiled.with_platform_index(self, platform_index)?
+                // The index is a position among the platform names of the function, which are far fewer than `i32::MAX`.
+                compiled.with_platform_index(self, i32::try_from(platform_index).unwrap())?
             }
             None => compiled,
         };
@@ -1386,7 +1387,7 @@ impl StructurePaths {
 
     /// Validates that these paths, which a record of an exported function provides, are those of a structure with
     /// `leaf_count` leaves, so that they start with the root path and each leaf path is a node path.
-    pub(super) fn validate(&self, side: &str, leaf_count: usize) -> Result<(), Error> {
+    pub(super) fn validate(&self, side: ProgramBoundarySide, leaf_count: usize) -> Result<(), Error> {
         if self.leaf_paths.len() != leaf_count
             || self.node_paths.first().is_none_or(|path| !path.is_empty())
             || self.leaf_paths.iter().any(|path| !self.node_paths.contains(path))
@@ -1400,8 +1401,12 @@ impl StructurePaths {
     }
 
     /// Validates that `structure` has these paths or is the flat view of a [`Vec`] with one leaf per leaf of these
-    /// paths, which `side` (i.e., `input` or `output`) names in the error.
-    fn validate_structure<S: Parameterized<Placeholder>>(&self, side: &str, structure: &S) -> Result<(), Error> {
+    /// paths, which `side` names in the error.
+    fn validate_structure<S: Parameterized<Placeholder>>(
+        &self,
+        side: ProgramBoundarySide,
+        structure: &S,
+    ) -> Result<(), Error> {
         let paths = Self::new(structure);
         if paths == *self || paths == Self::new(&vec![Placeholder; self.leaf_paths.len()]) {
             return Ok(());
@@ -1454,7 +1459,7 @@ impl StructurePaths {
                 }
             }
         };
-        Err(ExportError::StructureMismatch { side: side.to_string(), reason }.into())
+        Err(ExportError::StructureMismatch { side, reason }.into())
     }
 }
 
@@ -2164,7 +2169,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             session.export_staged_function(&staged, &ExportOptions::new()),
-            Err(Error::Export(ExportError::UnsupportedDynamicMultiDevice { device_count: 4 })),
+            Err(Error::Export(ExportError::UnsupportedDynamicShapes { device_count: 4 })),
         ));
     }
 
@@ -2219,7 +2224,7 @@ mod tests {
             error,
             Error::Export(ExportError::UnsupportedPlatform {
                 platform: "cpu".to_string(),
-                platforms: vec!["cuda".to_string()],
+                exported_platforms: vec!["cuda".to_string()],
             }),
         );
         assert_eq!(
@@ -2339,7 +2344,7 @@ mod tests {
         assert_eq!(
             load((vec![Placeholder], vec![Placeholder; 2]), Choice::First(Placeholder)),
             Err(Error::Export(ExportError::StructureMismatch {
-                side: "input".to_string(),
+                side: ProgramBoundarySide::Input,
                 reason: "leaf 1 has the path `$.1[0]`, but the exported leaf has the path `$.0[1]`".to_string(),
             })),
         );
@@ -2348,7 +2353,7 @@ mod tests {
         assert_eq!(
             load((vec![Placeholder; 2], vec![Placeholder]), Choice::Second(Placeholder)),
             Err(Error::Export(ExportError::StructureMismatch {
-                side: "output".to_string(),
+                side: ProgramBoundarySide::Output,
                 reason: "leaf 0 has the path `$.Second.0`, but the exported leaf has the path `$.First.0`".to_string(),
             })),
         );

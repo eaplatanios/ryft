@@ -12,7 +12,7 @@ use ryft_pjrt::{Client, ExecutionContext, ExecutionFence, NamedValue};
 
 use crate::operations::assertions::assertion_runtime_provider;
 use crate::operations::debugging::print_runtime_provider;
-use crate::{Error, ExecutionError, Platform};
+use crate::{Error, Platform};
 
 /// Represents errors produced while declaring [`RuntimeRequirement`]s, configuring [`RuntimeExtensions`], initializing
 /// a [`RuntimeExtension`], or attaching native user data to [`ExecutionResources`]. Runtime APIs return these errors
@@ -33,6 +33,9 @@ pub enum RuntimeError {
 
     #[error("runtime extension `{identifier}` does not support ABI version {version}")]
     UnsupportedVersion { identifier: String, version: u32 },
+
+    #[error("runtime extension `{identifier}` does not support platform `{platform}`")]
+    UnsupportedPlatform { identifier: String, platform: String },
 
     #[error("invalid configuration for runtime extension `{identifier}`: {reason}")]
     InvalidConfiguration { identifier: String, reason: String },
@@ -418,7 +421,7 @@ const VERIFIED_ORDERED_IO_PLATFORMS: [Platform; 3] = [Platform::Cpu, Platform::C
 /// that carry an ordered I/O token across their executable boundary. It admits the platforms on which Ryft has verified
 /// that (i.e., CPU, CUDA, and ROCm) and the additional `platforms`, which are platform names as
 /// [`Client::platform_name`] reports them, compared without regard to case. On any other platform, such a program
-/// fails with [`ExecutionError::UnsupportedEffectPlatform`] when the session first needs the extension.
+/// fails with [`RuntimeError::UnsupportedPlatform`] when the session first needs the extension.
 ///
 /// [`RuntimeExtensions::new`] holds this provider with no additional platforms. Pass `platforms` only for a platform
 /// on whose plugin you have verified that tokens cross the executable boundary, because the provider does not check
@@ -472,7 +475,11 @@ impl RuntimeProvider for OrderedIoRuntimeProvider {
         requirement.validate_builtin(self.identifier())?;
         let platform_name = client.platform_name()?;
         if !self.admits(&platform_name) {
-            return Err(ExecutionError::UnsupportedEffectPlatform { platform: platform_name.into_owned() }.into());
+            return Err(RuntimeError::UnsupportedPlatform {
+                identifier: self.identifier().to_string(),
+                platform: platform_name.into_owned(),
+            }
+            .into());
         }
         Ok(Arc::new(OrderedIoRuntime))
     }

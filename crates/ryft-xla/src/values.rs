@@ -1174,7 +1174,7 @@ mod tests {
     use crate::tests::{
         cpu_client, execution_client, replicated_array, values_from_bytes, values_to_bytes, vector_type,
     };
-    use crate::{Array, Constant, Error, ExecutionError, FromPjrt, Operation, Session, SessionError};
+    use crate::{Array, Constant, Error, FromPjrt, Operation, Session, SessionError};
 
     use super::*;
 
@@ -1679,7 +1679,7 @@ mod tests {
             Err(error) => assert_eq!(error, ProgramError::InvalidArgument { message: message.to_string() }),
             Ok(()) => assert!(matches!(
                 session.effects_barrier(),
-                Err(Error::Execution(ExecutionError::EffectSubmissionFailures { failures }))
+                Err(Error::Session(SessionError::EffectSubmissionFailures { failures }))
                     if matches!(failures.as_slice(), [(_, failure)] if failure.as_ref() == message),
             )),
         }

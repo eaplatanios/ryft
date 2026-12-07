@@ -3306,7 +3306,7 @@ mod tests {
             assert!(matches!(
                 program.to_rendered_mlir("main", &ProgramLoweringOptions::new()),
                 Err(Error::Lowering(LoweringError::UnsupportedOperation { reason, .. }))
-                    if reason == "non-row-major bounded-dynamic output layout `tiled{0,1}`",
+                    if reason == "non-row-major bounded dynamic output layout `tiled{0,1}`",
             ));
         }
         Ok(())
@@ -4291,7 +4291,7 @@ mod tests {
         let Err(error) = client
             .compile(&PjrtProgram::Mlir { bytecode: module.into_bytes() }, &test_compilation_options(client, Some(2)))
         else {
-            panic!("bounded-dynamic sharded module unexpectedly compiled for two devices");
+            panic!("bounded dynamic sharded module unexpectedly compiled for two devices");
         };
         let error = error.to_string();
         assert!(error.contains("Shardy propagation only supports ranked tensors with a static shape"), "{error}");

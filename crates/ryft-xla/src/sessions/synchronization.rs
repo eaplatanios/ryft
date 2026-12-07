@@ -5,7 +5,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use ryft_pjrt::{Buffer, Error as PjrtError, Event, ExecutionFence};
 
-use crate::{Error, ExecutionError};
+use crate::{Error, SessionError};
 
 /// Tracks submissions from the moment they are registered until they complete. An owner registers each submission
 /// before its first native enqueue, so a wait over a snapshot of the registered identities also covers submissions that
@@ -209,7 +209,7 @@ impl SessionWorkTracker {
         }
 
         failures.sort_unstable_by_key(|(identity, _)| *identity);
-        Err(ExecutionError::SynchronizationFailures { failures }.into())
+        Err(SessionError::SynchronizationFailures { failures }.into())
     }
 }
 
@@ -475,7 +475,7 @@ mod tests {
     use ryft_pjrt::{Error as PjrtError, ExecutionFence};
 
     use crate::tests::execution_client;
-    use crate::{Error, ExecutionError};
+    use crate::{Error, SessionError};
 
     use super::{HostCopy, HostCopyCompletion, HostCopyState, PendingHostCopy, SessionWorkTracker, WorkTracker};
 
@@ -616,8 +616,7 @@ mod tests {
         first.track_error(PjrtError::aborted("first failed").into());
         drop(first);
 
-        let Err(Error::Execution(ExecutionError::SynchronizationFailures { failures })) =
-            work.wait_for_snapshot(snapshot)
+        let Err(Error::Session(SessionError::SynchronizationFailures { failures })) = work.wait_for_snapshot(snapshot)
         else {
             panic!("synchronization should report both failures");
         };
@@ -629,7 +628,7 @@ mod tests {
         ));
         assert!(matches!(
             work.synchronize(),
-            Err(Error::Execution(ExecutionError::SynchronizationFailures { failures }))
+            Err(Error::Session(SessionError::SynchronizationFailures { failures }))
                 if matches!(&failures[..], [(2, Error::Pjrt(PjrtError::Aborted { message, .. }))]
                     if message == "later failed"),
         ));
@@ -660,7 +659,7 @@ mod tests {
             let first_result = receiver.recv_timeout(Duration::from_secs(5));
             let second_result = receiver.recv_timeout(Duration::from_secs(5));
             drop(later);
-            let (Ok(()), Err(Error::Execution(ExecutionError::SynchronizationFailures { failures }))) =
+            let (Ok(()), Err(Error::Session(SessionError::SynchronizationFailures { failures }))) =
                 (match (first_result.unwrap(), second_result.unwrap()) {
                     (Err(error), Ok(())) => (Ok(()), Err(error)),
                     results => results,
@@ -696,7 +695,7 @@ mod tests {
         abandoned_promise.set(Some(PjrtError::aborted("abandoned copy failed"))).unwrap();
         assert!(matches!(
             work.synchronize(),
-            Err(Error::Execution(ExecutionError::SynchronizationFailures { failures }))
+            Err(Error::Session(SessionError::SynchronizationFailures { failures }))
                 if matches!(&failures[..], [(0, Error::Pjrt(PjrtError::Aborted { message, .. }))]
                     if message == "abandoned copy failed"),
         ));
@@ -720,7 +719,7 @@ mod tests {
         drop(reservation);
         assert!(matches!(
             work.synchronize(),
-            Err(Error::Execution(ExecutionError::SynchronizationFailures { failures }))
+            Err(Error::Session(SessionError::SynchronizationFailures { failures }))
                 if matches!(&failures[..], [(0, Error::Pjrt(PjrtError::Aborted { message, .. }))]
                     if message == "copy failed before tracking"),
         ));
@@ -749,7 +748,7 @@ mod tests {
         assert_eq!(fence.block_until_ready(), Err(error));
         assert!(matches!(
             work.synchronize(),
-            Err(Error::Execution(ExecutionError::SynchronizationFailures { failures }))
+            Err(Error::Session(SessionError::SynchronizationFailures { failures }))
                 if matches!(&failures[..], [(0, Error::Pjrt(PjrtError::Aborted { message, .. }))]
                     if message == "second fence failed"),
         ));
@@ -768,7 +767,7 @@ mod tests {
         promise.set(Some(PjrtError::aborted("copy failed"))).unwrap();
         assert!(matches!(
             work.synchronize(),
-            Err(Error::Execution(ExecutionError::SynchronizationFailures { failures }))
+            Err(Error::Session(SessionError::SynchronizationFailures { failures }))
                 if matches!(&failures[..], [(0, Error::Pjrt(PjrtError::Aborted { message, .. }))]
                     if message == "copy failed"),
         ));

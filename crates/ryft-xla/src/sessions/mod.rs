@@ -136,7 +136,7 @@ use crate::lowering::programs::{
 use crate::lowering::rules::{LoweringRule, LoweringRules};
 use crate::operations::calls::{CallOperationExtension, PreparedEagerCall};
 use crate::operations::debugging::print_runtime_provider;
-use crate::sessions::effects::{EffectReservation, EffectScope, ensure_effect_dispatch_is_allowed};
+use crate::sessions::effects::{EffectReservation, EffectScope, validate_effect_dispatch};
 use crate::sessions::platforms::client_for_plugin;
 use crate::sessions::runtimes::RuntimeRegistry;
 use crate::sessions::synchronization::{SessionWorkTracker, WorkReservation};
@@ -161,8 +161,12 @@ pub use runtimes::{
 };
 pub use targets::{Target, TargetDevice};
 
-/// Represents errors produced while selecting a [`Platform`] or configuring the PJRT client for a [`Session`],
-/// or while using a session that lacks something that an operation needs.
+/// Represents errors produced while selecting a [`Platform`] or configuring the PJRT client for a [`Session`], while
+/// using a session that lacks something that an operation needs, while waiting for the work that was submitted
+/// through a session to finish, or while recovering an effect scope.
+///
+/// The failures of [`Self::SynchronizationFailures`] are in registration order and those of
+/// [`Self::EffectSubmissionFailures`] in reservation order, each with the identity of its submission.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum SessionError {
     #[error("platform `{platform}` is unavailable because `ryft-xla` was built without its `{feature}` feature")]
@@ -195,6 +199,42 @@ pub enum SessionError {
          process of this session; declare only the devices of other processes as remote"
     )]
     LocalRemoteDevice { device: Device, process_index: usize },
+
+    #[error("execution and effect barriers cannot be entered from a managed callback")]
+    ReentrantDispatch,
+
+    #[error(
+        "session work failed: {}",
+        .failures
+            .iter()
+            .map(|(identity, error)| format!("submission {identity}: {error}"))
+            .collect::<Vec<_>>()
+            .join("; "),
+    )]
+    SynchronizationFailures { failures: Vec<(u64, Error)> },
+
+    #[error("ordered I/O device changed from {expected:?} to {actual:?}; use `with_new_effect_scope()`")]
+    EffectScopeDeviceMismatch { expected: Vec<DeviceId>, actual: Vec<DeviceId> },
+
+    #[error("ordered I/O has failed; call `effects_barrier()` and then `acknowledge_effect_errors()` before retrying")]
+    UnacknowledgedEffectFailures,
+
+    #[error(
+        "effects failed: {}; call `effects_barrier()` again if more work was submitted, then \
+         `acknowledge_effect_errors()` to recover once affected work is complete",
+        .failures
+            .iter()
+            .map(|(identity, error)| format!("submission {identity}: {error}"))
+            .collect::<Vec<_>>()
+            .join("; "),
+    )]
+    EffectSubmissionFailures { failures: Vec<(u64, Arc<str>)> },
+
+    #[error(
+        "effect failures are pending or unreported; call `effects_barrier()` and then `acknowledge_effect_errors()` \
+         again"
+    )]
+    PrematureAcknowledgment,
 }
 
 /// Default maximum number of compiled operation applications retained in a session's eager dispatch cache, which
@@ -920,14 +960,14 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// Returns [`SynchronizationFailures`](crate::ExecutionError::SynchronizationFailures) in registration order
+    /// Returns [`SynchronizationFailures`](crate::SessionError::SynchronizationFailures) in registration order
     /// after waiting for the snapshot. A failed launch or batch of copies contributes one error, including a failure
     /// to obtain a transfer's ready event. Synchronization reports each recorded failure once across the session's
     /// handles. Effect barriers and execution outputs retain their own results. Returns
-    /// [`ReentrantDispatch`](crate::ExecutionError::ReentrantDispatch) from within a managed effect callback.
+    /// [`ReentrantDispatch`](crate::SessionError::ReentrantDispatch) from within a managed effect callback.
     #[inline]
     pub fn synchronize(&self) -> Result<(), Error> {
-        ensure_effect_dispatch_is_allowed()?;
+        validate_effect_dispatch()?;
         self.state.work.synchronize()
     }
 
@@ -943,9 +983,9 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// Returns [`EffectSubmissionFailures`](crate::ExecutionError::EffectSubmissionFailures)
+    /// Returns [`EffectSubmissionFailures`](crate::SessionError::EffectSubmissionFailures)
     /// with failures in reservation order. These failures remain in the scope until acknowledged. Returns
-    /// [`ReentrantDispatch`](crate::ExecutionError::ReentrantDispatch) from within a managed effect callback.
+    /// [`ReentrantDispatch`](crate::SessionError::ReentrantDispatch) from within a managed effect callback.
     #[inline]
     pub fn effects_barrier(&self) -> Result<(), Error> {
         self.effect_scope.barrier()
@@ -961,12 +1001,12 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// Returns [`PrematureAcknowledgment`](crate::ExecutionError::PrematureAcknowledgment) if a recorded failure has
+    /// Returns [`PrematureAcknowledgment`](crate::SessionError::PrematureAcknowledgment) if a recorded failure has
     /// yet to be reported or if the scope has both a recorded ordered failure and pending ordered work. This can happen
     /// even after [`Self::effects_barrier`] returns. The barrier waits for the reservations in its snapshot. Work
     /// reserved afterward can fail before acknowledgment and still need to be reported, or later ordered work can still
     /// be pending when the barrier reports an earlier ordered failure. Call the barrier again on the same scope and
-    /// retry acknowledgment. Returns [`ReentrantDispatch`](crate::ExecutionError::ReentrantDispatch) from within a
+    /// retry acknowledgment. Returns [`ReentrantDispatch`](crate::SessionError::ReentrantDispatch) from within a
     /// managed effect callback.
     #[inline]
     pub fn acknowledge_effect_errors(&self) -> Result<(), Error> {
@@ -1437,7 +1477,7 @@ impl Context for Session {
         // compiles a program only when the shards themselves change. Reference inputs of any other operation, and
         // reference state carried by attached regions, are rejected because XLA eager execution lowers each operation.
 
-        ensure_effect_dispatch_is_allowed()
+        validate_effect_dispatch()
             .map_err(|error| ProgramError::InvalidArgument { message: error.to_string() })?;
 
         let operation = operation.into();
@@ -2192,7 +2232,7 @@ impl Context for Session {
         }
 
         // A composite call whose concrete inputs refine the types that its primal region was traced over (e.g., a named
-        // call staged in a bounded-dynamic program) replays its primal region, exactly as the interpretation rule of
+        // call staged in a bounded dynamic program) replays its primal region, exactly as the interpretation rule of
         // composites does, because that region describes the call at its traced types rather than at the exact types
         // of its inputs. Calls at their traced types compile as one program, so backend implementations of named
         // composites (e.g., fused kernels) still apply to them. A named call that explicitly requests a backend
@@ -3873,6 +3913,45 @@ pub(crate) mod tests {
                  of this session; declare only the devices of other processes as remote",
             ),
         );
+        assert_eq!(
+            SessionError::ReentrantDispatch.to_string(),
+            "execution and effect barriers cannot be entered from a managed callback",
+        );
+        assert_eq!(
+            SessionError::EffectScopeDeviceMismatch { expected: vec![0, 1], actual: vec![1, 0] }.to_string(),
+            "ordered I/O device changed from [0, 1] to [1, 0]; use `with_new_effect_scope()`",
+        );
+        assert_eq!(
+            SessionError::UnacknowledgedEffectFailures.to_string(),
+            "ordered I/O has failed; call `effects_barrier()` and then `acknowledge_effect_errors()` before retrying",
+        );
+        assert_eq!(
+            SessionError::PrematureAcknowledgment.to_string(),
+            "effect failures are pending or unreported; call `effects_barrier()` and then \
+             `acknowledge_effect_errors()` again",
+        );
+
+        // The two variants that collect several failures render each of them with the identity of its submission.
+        let error = SessionError::SynchronizationFailures {
+            failures: vec![
+                (3, Error::Execution(ExecutionError::AsynchronousFailure { reason: Arc::from("device lost") })),
+                (5, Error::Session(SessionError::ReentrantDispatch)),
+            ],
+        };
+        assert_eq!(
+            error.to_string(),
+            "session work failed: submission 3: asynchronous XLA execution failed: device lost; submission 5: \
+             execution and effect barriers cannot be entered from a managed callback",
+        );
+        let error = SessionError::EffectSubmissionFailures {
+            failures: vec![(2, Arc::from("first print failed")), (7, Arc::from("second print failed"))],
+        };
+        assert_eq!(
+            error.to_string(),
+            "effects failed: submission 2: first print failed; submission 7: second print failed; call \
+             `effects_barrier()` again if more work was submitted, then `acknowledge_effect_errors()` to recover once \
+             affected work is complete",
+        );
     }
 
     #[test]
@@ -5289,14 +5368,14 @@ pub(crate) mod tests {
         other.synchronize().unwrap();
         assert!(matches!(
             session.synchronize(),
-            Err(Error::Execution(ExecutionError::SynchronizationFailures { failures }))
+            Err(Error::Session(SessionError::SynchronizationFailures { failures }))
                 if matches!(&failures[..], [(0, Error::Pjrt(ryft_pjrt::Error::InvalidArgument { message, .. }))]
                     if message == "effect outputs invalid"),
         ));
         scope.synchronize().unwrap();
 
         let _callback = EffectCallbackGuard::enter();
-        assert!(matches!(session.synchronize(), Err(Error::Execution(ExecutionError::ReentrantDispatch))));
+        assert!(matches!(session.synchronize(), Err(Error::Session(SessionError::ReentrantDispatch))));
     }
 
     #[test]
@@ -5343,12 +5422,12 @@ pub(crate) mod tests {
         reservation.publish(Err(Arc::from("effect failed")), &ExecutionFence::new(Vec::new()));
         assert!(matches!(
             session.effects_barrier(),
-            Err(Error::Execution(ExecutionError::EffectSubmissionFailures { failures }))
+            Err(Error::Session(SessionError::EffectSubmissionFailures { failures }))
                 if failures == vec![(0, Arc::from("effect failed"))],
         ));
         assert!(matches!(
             session.effects_barrier(),
-            Err(Error::Execution(ExecutionError::EffectSubmissionFailures { failures }))
+            Err(Error::Session(SessionError::EffectSubmissionFailures { failures }))
                 if failures == vec![(0, Arc::from("effect failed"))],
         ));
 
@@ -5359,12 +5438,12 @@ pub(crate) mod tests {
         reservation.publish(Err(Arc::from("scoped effect failed")), &ExecutionFence::new(Vec::new()));
         assert!(matches!(
             session.effects_barrier(),
-            Err(Error::Execution(ExecutionError::EffectSubmissionFailures { failures }))
+            Err(Error::Session(SessionError::EffectSubmissionFailures { failures }))
                 if failures == vec![(0, Arc::from("effect failed"))],
         ));
         assert!(matches!(
             scope.effects_barrier(),
-            Err(Error::Execution(ExecutionError::EffectSubmissionFailures { failures }))
+            Err(Error::Session(SessionError::EffectSubmissionFailures { failures }))
                 if failures == vec![(0, Arc::from("scoped effect failed"))],
         ));
     }
@@ -5379,11 +5458,11 @@ pub(crate) mod tests {
         // Failures can only be acknowledged after a barrier has reported them.
         assert!(matches!(
             session.acknowledge_effect_errors(),
-            Err(Error::Execution(ExecutionError::PrematureAcknowledgment)),
+            Err(Error::Session(SessionError::PrematureAcknowledgment)),
         ));
         assert!(matches!(
             session.effects_barrier(),
-            Err(Error::Execution(ExecutionError::EffectSubmissionFailures { failures }))
+            Err(Error::Session(SessionError::EffectSubmissionFailures { failures }))
                 if failures == vec![(0, Arc::from("effect failed"))],
         ));
         session.acknowledge_effect_errors().unwrap();
@@ -6327,10 +6406,10 @@ pub(crate) mod tests {
         };
         let rejected = |index: usize| {
             Err(format!(
-                "public input #{index} is unreduced along the mesh axes [\"x\"], which the executable cannot receive \
-                 because a staged type does not record a pending reduction over auto mesh axes; reduce the input \
-                 (e.g., with `Array::to_placement` onto a sharding without unreduced axes), or place it over explicit \
-                 mesh axes, before passing it to a compiled function or an eager operation"
+                "input {index} is unreduced along the mesh axes [\"x\"], which the executable cannot receive because \
+                 a staged type does not record a pending reduction over auto mesh axes; reduce it (e.g., with \
+                 `Array::to_placement` onto a sharding without unreduced axes), or place it over explicit mesh axes, \
+                 before a compiled function or an eager operation receives it"
             ))
         };
         for doubled in [false, true] {

@@ -79,7 +79,7 @@ pub(crate) const PRINT_SINK_TYPE_ID: FfiTypeId = FfiTypeId::from_name(PRINT_SINK
 ///   - Should return quickly, because a slow sink delays the device threads that all sessions on its client share.
 ///   - Must not wait for its session or for arrays that depend on the printing execution. Executing programs,
 ///     synchronizing, and waiting at or acknowledging effect barriers fail with
-///     [`ExecutionError::ReentrantDispatch`](crate::ExecutionError::ReentrantDispatch), but a read such as
+///     [`SessionError::ReentrantDispatch`](crate::SessionError::ReentrantDispatch), but a read such as
 ///     [`Array::copy_to_host`](crate::Array::copy_to_host) waits for an execution that cannot complete before
 ///     the sink returns.
 ///   - Cannot report errors, so it handles recoverable failures itself. A sink that panics fails its print, and with it
@@ -601,9 +601,9 @@ mod tests {
         test_compilation_options, values_from_bytes, values_to_bytes,
     };
     use crate::{
-        Array, ArrayConstant, ArrayTracer, CompilationOptions, CompiledFunction, ExecutionError,
-        ORDERED_IO_RUNTIME_IDENTIFIER, ProgramLoweringExtension, ProgramLoweringOptions, RuntimeError,
-        RuntimeExtensions, Session, compile, stage,
+        Array, ArrayConstant, ArrayTracer, CompilationOptions, CompiledFunction, ORDERED_IO_RUNTIME_IDENTIFIER,
+        ProgramLoweringExtension, ProgramLoweringOptions, RuntimeError, RuntimeExtensions, Session, SessionError,
+        compile, stage,
     };
 
     #[cfg(feature = "cuda-13")]
@@ -1358,7 +1358,7 @@ mod tests {
         // Synchronizing the session from inside its sink is rejected instead of waiting for the printing execution.
         f64_vector(&session, &mesh, &[1.5]).print("x")?;
         session.synchronize()?;
-        let reentrant = ExecutionError::ReentrantDispatch.to_string();
+        let reentrant = SessionError::ReentrantDispatch.to_string();
         assert_eq!(*results.lock().unwrap_or_else(PoisonError::into_inner), vec![Err(reentrant.clone())]);
 
         // The session stays usable after the sink releases it.

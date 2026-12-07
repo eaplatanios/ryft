@@ -50,12 +50,12 @@ impl ExportedFunction {
     ///
     /// # Errors
     ///
-    /// Returns [`ExportError::MalformedArtifact`] when the record cannot be encoded.
+    /// Returns [`ExportError::EncodingFailed`] when the record cannot be encoded.
     pub fn serialize(&self) -> Result<Vec<u8>, Error> {
         let vjp = self.vjp().map(Self::serialize).transpose()?;
         let record = ExportedFunctionRecord::encode(self, vjp.as_deref())?;
-        let record = serde_json::to_vec(&record).map_err(|error| ExportError::MalformedArtifact {
-            reason: format!("failed to encode the record: {error}"),
+        let record = serde_json::to_vec(&record).map_err(|error| ExportError::EncodingFailed {
+            reason: format!("the record cannot be encoded: {error}"),
         })?;
         let mut payload = self.module().to_vec();
         for input in self.hidden_inputs() {
@@ -127,12 +127,12 @@ impl ExportedFunction {
     ///
     /// # Errors
     ///
-    /// Returns [`ExportError::MalformedArtifact`] when the record cannot be encoded.
+    /// Returns [`ExportError::EncodingFailed`] when the record cannot be encoded.
     pub(crate) fn record_digest(&self) -> Result<[u8; 32], Error> {
         let vjp = self.vjp().map(Self::serialize).transpose()?;
         let record = ExportedFunctionRecord::encode(self, vjp.as_deref())?;
-        let record = serde_json::to_vec(&record).map_err(|error| ExportError::MalformedArtifact {
-            reason: format!("failed to encode the record: {error}"),
+        let record = serde_json::to_vec(&record).map_err(|error| ExportError::EncodingFailed {
+            reason: format!("the record cannot be encoded: {error}"),
         })?;
         Ok(Sha256::digest(record).into())
     }
@@ -261,7 +261,7 @@ impl ExportedFunctionRecord {
         let boundary_mapping = function.boundary_mapping();
         let rewrap = |error: Error| match error {
             Error::Compilation(CompilationError::EncodingFailed { reason }) => {
-                ExportError::MalformedArtifact { reason }.into()
+                ExportError::EncodingFailed { reason }.into()
             }
             error => error,
         };
@@ -484,8 +484,8 @@ impl ExportedFunctionRecord {
             )));
         }
         let public_input_count = logical_input_types.len() - hidden_input_count;
-        self.input_structure.validate("input", public_input_count)?;
-        self.output_structure.validate("output", output_types.len())?;
+        self.input_structure.validate(ProgramBoundarySide::Input, public_input_count)?;
+        self.output_structure.validate(ProgramBoundarySide::Output, output_types.len())?;
         let automatic_input_layouts = decode_automatic_layouts(
             self.automatic_input_layouts,
             &logical_input_types[hidden_input_count..],

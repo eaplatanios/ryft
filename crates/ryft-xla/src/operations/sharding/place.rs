@@ -985,7 +985,7 @@ mod tests {
         assert_eq!(
             error.to_string(),
             format!(
-                "cannot lower `{PLACE_OPERATION_NAME}`: bounded-dynamic multi-device programs currently require fully \
+                "cannot lower `{PLACE_OPERATION_NAME}`: bounded dynamic multi-device programs currently require fully \
                  replicated placement targets because Shardy rejects dynamic tensors",
             ),
         );

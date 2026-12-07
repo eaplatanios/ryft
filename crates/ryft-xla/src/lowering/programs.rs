@@ -43,8 +43,8 @@ use crate::lowering::values::ValueRefExtension;
 use crate::lowering::{LoweringError, RaggedDotLoweringStrategy};
 use crate::operations::calls::{NamedFunctionKey, register_shared_call_functions};
 use crate::{
-    CompilationError, Constant, Error, ExecutionError, ORDERED_IO_RUNTIME_IDENTIFIER, ProgramBoundarySide,
-    RuntimeRequirement, ToPjrt, Type, normalize_runtime_requirements,
+    CompilationError, Constant, Error, ORDERED_IO_RUNTIME_IDENTIFIER, ProgramBoundarySide, RuntimeRequirement, ToPjrt,
+    Type, normalize_runtime_requirements,
 };
 
 /// StableHLO/Shardy MLIR module that a staged [`Program`] lowers to, paired with what executing it requires.
@@ -1860,7 +1860,7 @@ impl ProgramBoundary {
     /// # Errors
     ///
     /// Returns [`LoweringError::InvalidReferenceStateAbi`] for a reference state whose input and output cannot alias,
-    /// and [`ExecutionError::DonationFlagCountMismatch`] when `donated_inputs` does not have one flag for each public
+    /// and [`CompilationError::DonationFlagCountMismatch`] when `donated_inputs` does not have one flag for each public
     /// input. A mutated reference state that requests an automatic input layout returns
     /// [`CompilationError::InvalidOptions`].
     #[allow(clippy::too_many_arguments)]
@@ -1937,7 +1937,7 @@ impl ProgramBoundary {
                     return Err(Error::Lowering(LoweringError::InvalidReferenceStateAbi {
                         message: format!(
                             "state input {logical_input_index} and output {logical_output_index} must be static \
-                             because bounded-dynamic mutation alias compatibility is unsupported",
+                             because bounded dynamic mutation alias compatibility is unsupported",
                         ),
                     }));
                 }
@@ -1992,9 +1992,9 @@ impl ProgramBoundary {
         }
 
         if !donated_inputs.is_empty() && donated_inputs.len() != input_types.len() - capture_count {
-            return Err(Error::Execution(ExecutionError::DonationFlagCountMismatch {
-                expected_count: input_types.len() - capture_count,
-                actual_count: donated_inputs.len(),
+            return Err(Error::Compilation(CompilationError::DonationFlagCountMismatch {
+                expected: input_types.len() - capture_count,
+                actual: donated_inputs.len(),
             }));
         }
 
@@ -2312,7 +2312,7 @@ impl ProgramBoundary {
             if side == ProgramBoundarySide::Output && array_type.rank() > 1 && array_type.static_shape().is_none() {
                 return Err(Error::Lowering(LoweringError::UnsupportedOperation {
                     operation: "executable boundary layout".to_string(),
-                    reason: "automatic bounded-dynamic output layout requires rank one".to_string(),
+                    reason: "automatic bounded dynamic output layout requires rank one".to_string(),
                 }));
             }
             return Ok(Some(mlir_context.string_attribute("auto")));
@@ -2334,7 +2334,7 @@ impl ProgramBoundary {
         {
             return Err(Error::Lowering(LoweringError::UnsupportedOperation {
                 operation: "executable boundary layout".to_string(),
-                reason: format!("non-row-major bounded-dynamic output layout `{layout}`"),
+                reason: format!("non-row-major bounded dynamic output layout `{layout}`"),
             }));
         }
 
@@ -5515,7 +5515,7 @@ mod tests {
                 )
                 .err(),
             Some(Error::Lowering(LoweringError::InvalidReferenceStateAbi {
-                message: "state input 0 and output 0 must be static because bounded-dynamic mutation alias \
+                message: "state input 0 and output 0 must be static because bounded dynamic mutation alias \
                           compatibility is unsupported"
                     .to_string(),
             })),
@@ -5667,7 +5667,7 @@ mod tests {
 
         assert_eq!(
             lower(None, &[true], &[]).err(),
-            Some(Error::Execution(ExecutionError::DonationFlagCountMismatch { expected_count: 3, actual_count: 1 })),
+            Some(Error::Compilation(CompilationError::DonationFlagCountMismatch { expected: 3, actual: 1 })),
         );
     }
 
@@ -7805,7 +7805,7 @@ mod tests {
         // The donation flags must cover the public inputs exactly.
         assert_eq!(
             aliases(&[true]),
-            Err(Error::Execution(ExecutionError::DonationFlagCountMismatch { expected_count: 2, actual_count: 1 })),
+            Err(Error::Compilation(CompilationError::DonationFlagCountMismatch { expected: 2, actual: 1 })),
         );
     }
 
@@ -7967,7 +7967,7 @@ mod tests {
             lower(&bounded, ProgramBoundarySide::Output),
             Err(Error::Lowering(LoweringError::UnsupportedOperation {
                 operation: "executable boundary layout".to_string(),
-                reason: "non-row-major bounded-dynamic output layout `tiled{0,1}`".to_string(),
+                reason: "non-row-major bounded dynamic output layout `tiled{0,1}`".to_string(),
             })),
         );
 
@@ -7977,7 +7977,7 @@ mod tests {
             ProgramBoundary::lower_layout_attribute(&dynamic_matrix, ProgramBoundarySide::Output, true, &context),
             Err(Error::Lowering(LoweringError::UnsupportedOperation {
                 operation: "executable boundary layout".to_string(),
-                reason: "automatic bounded-dynamic output layout requires rank one".to_string(),
+                reason: "automatic bounded dynamic output layout requires rank one".to_string(),
             })),
         );
 

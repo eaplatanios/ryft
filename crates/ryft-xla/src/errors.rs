@@ -324,8 +324,8 @@ mod tests {
         assert_eq!(hash(&execution), hash(&Error::from(ExecutionError::ExecutableClientMismatch)));
         assert_ne!(array, execution);
         assert_ne!(
-            Error::from(ExecutionError::DonationFlagCountMismatch { expected_count: 1, actual_count: 2 }),
-            Error::from(ExecutionError::DonationFlagCountMismatch { expected_count: 1, actual_count: 3 }),
+            Error::from(ExecutionError::DonationFlagCountMismatch { expected: 1, actual: 2 }),
+            Error::from(ExecutionError::DonationFlagCountMismatch { expected: 1, actual: 3 }),
         );
         assert_eq!(
             Error::SizeLimitExceeded { message: "too large".into() },
@@ -483,7 +483,7 @@ mod tests {
         assert_eq!(error.to_string(), backend.to_string());
         assert_eq!(error.source().unwrap().downcast_ref::<DimensionError>(), Some(&source));
 
-        let backend = ExecutionError::DonationFlagCountMismatch { expected_count: 1, actual_count: 2 };
+        let backend = ExecutionError::DonationFlagCountMismatch { expected: 1, actual: 2 };
         let error = ProgramError::from(Error::from(backend.clone()));
         assert_eq!(error.downcast_custom::<ExecutionError>(), Some(&backend));
         assert_eq!(error, ProgramError::from(Error::from(backend.clone())));
@@ -552,10 +552,10 @@ mod tests {
             }),
         ));
 
-        let execution = Error::from(ExecutionError::DonationFlagCountMismatch { expected_count: 2, actual_count: 1 });
+        let execution = Error::from(ExecutionError::DonationFlagCountMismatch { expected: 2, actual: 1 });
         assert!(matches!(
             execution,
-            Error::Execution(ExecutionError::DonationFlagCountMismatch { expected_count: 2, actual_count: 1 }),
+            Error::Execution(ExecutionError::DonationFlagCountMismatch { expected: 2, actual: 1 }),
         ));
 
         let source = io::Error::new(io::ErrorKind::PermissionDenied, "profile is unreadable");

@@ -43,7 +43,7 @@ use crate::arrays::retained::RetainedArray;
 use crate::arrays::shards::ArrayShard;
 use crate::arrays::{Array, ArrayError};
 use crate::devices::{PjrtDeviceExtension, devices_span_processes};
-use crate::sessions::effects::ensure_effect_dispatch_is_allowed;
+use crate::sessions::effects::validate_effect_dispatch;
 use crate::{ArrayCompilationTracer, ArrayTypeExtension, Error, FromPjrt, Session, Value};
 
 use sealed::PlaceableParameter;
@@ -2118,7 +2118,7 @@ impl Error {
 pub(crate) fn place_operation_bindings(
     bindings: Vec<(Session, Array, PlaceOperation)>,
 ) -> Result<Vec<Array>, ProgramError> {
-    ensure_effect_dispatch_is_allowed()?;
+    validate_effect_dispatch()?;
     let Some((session, _, _)) = bindings.first() else { return Ok(Vec::new()) };
     let session = session.clone();
     let comparison = if bindings.iter().all(|(_, _, operation)| operation.target().is_none()) {
@@ -4998,7 +4998,7 @@ mod tests {
             ));
             assert!(matches!(
                 session.synchronize(),
-                Err(Error::Execution(ExecutionError::SynchronizationFailures { failures }))
+                Err(Error::Session(SessionError::SynchronizationFailures { failures }))
                     if matches!(&failures[..], [(_, Error::Pjrt(PjrtError::Aborted { message, .. }))]
                         if message == "second replica failed"),
             ));
@@ -5074,7 +5074,7 @@ mod tests {
         // copies that read the failed replica report its cause as the copy reports it, the execution of the reshard
         // that reads those copies reports it as the failed execution reports it, and the conversions that read the
         // failed output of the reshard wrap that report once more.
-        let Err(Error::Execution(ExecutionError::SynchronizationFailures { failures })) = session.synchronize() else {
+        let Err(Error::Session(SessionError::SynchronizationFailures { failures })) = session.synchronize() else {
             panic!("expected the session to report the failed replica");
         };
         let failures = failures
@@ -5956,7 +5956,7 @@ mod tests {
         }
         assert!(matches!(
             session.synchronize(),
-            Err(Error::Execution(ExecutionError::SynchronizationFailures { failures }))
+            Err(Error::Session(SessionError::SynchronizationFailures { failures }))
                 if matches!(&failures[..], [(_, Error::Pjrt(PjrtError::Internal { message: failure, .. }))]
                     if *failure == message),
         ));
@@ -6648,7 +6648,7 @@ mod tests {
             let target_mesh = explicit_mesh(&devices[1..]);
             let replicated = Sharding::replicated(source_mesh.logical_mesh().clone(), 1);
 
-            // Rank 0 runs a bounded-dynamic identity whose output buffer is allocated for the bound of its dimension
+            // Rank 0 runs a bounded dynamic identity whose output buffer is allocated for the bound of its dimension
             // with a trailer that records its extent, and rank 1 holds only the metadata of that output. The CUDA
             // plugin sends as many bytes as the allocation of the sender holds, while the receiver allocates a static
             // buffer of the shard, so rank 0 must send a static copy of exactly that size. This holds for an extent
@@ -6663,7 +6663,7 @@ mod tests {
             let identity: crate::CompiledFunction<ArrayType, ArrayType> =
                 crate::compile(|input| input, dynamic_type, &session, CompilationOptions::new(source_mesh.clone()))
                     .unwrap_or_else(|error| {
-                        panic!("rank {rank} failed to compile the bounded-dynamic identity: {error}")
+                        panic!("rank {rank} failed to compile the bounded dynamic identity: {error}")
                     });
             let mut steps = Vec::new();
             for size in [2usize, 1023] {

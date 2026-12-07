@@ -1079,7 +1079,7 @@ impl ProgramInvocationMetadata {
             if input_type.static_shape().is_none() && state.output_index().is_some() {
                 return Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi {
                     reason: format!(
-                        "mutated bounded-dynamic external state input {input_index} is unsupported because backend \
+                        "mutated bounded dynamic external state input {input_index} is unsupported because backend \
                          alias compatibility has not been verified",
                     ),
                 }));
@@ -1907,7 +1907,7 @@ mod tests {
         assert_eq!(
             ProgramInvocationMetadata::reference_state_input_indices(&[capture(Some(1))], &[bounded, scalar], 1, 1, 2),
             Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi {
-                reason: "mutated bounded-dynamic external state input 0 is unsupported because backend alias \
+                reason: "mutated bounded dynamic external state input 0 is unsupported because backend alias \
                          compatibility has not been verified"
                     .to_string(),
             })),

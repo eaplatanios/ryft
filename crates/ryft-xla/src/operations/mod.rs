@@ -538,10 +538,10 @@ impl Operation {
             | Self::ReferenceSwap(_)
             | Self::ReferenceAddUpdate(_)
             | Self::ReferenceAtomicAddUpdate(_)
-            | Self::ReferenceFreeze(_) => Err("references must be discharged before bounded-dynamic XLA validation"),
+            | Self::ReferenceFreeze(_) => Err("references must be discharged before bounded dynamic XLA validation"),
             Self::ParallelRaggedAllToAll(_) => Err("ragged collective metadata may address physical padding positions"),
             Self::ShardMap(_) => {
-                Err("shard-map lowering requires Shardy, which does not support bounded-dynamic tensors")
+                Err("shard-map lowering requires Shardy, which does not support bounded dynamic tensors")
             }
             Self::ExportedCall(_) => {
                 // An exported call passes each bounded dynamic input with its padding set to zeros, as executions of
@@ -553,11 +553,11 @@ impl Operation {
                 Err("random generation advances state according to physical rather than logical element count")
             }
             Self::Guard(_) | Self::Cast(_) => {
-                // Entry guards and `cast`s narrow or widen bounded-dynamic values explicitly (refer to the array arms).
+                // Entry guards and `cast`s narrow or widen bounded dynamic values explicitly (refer to the array arms).
                 Ok(())
             }
             Self::CustomCall(_) => Err("custom-call physical-padding semantics are opaque"),
-            Self::Kernel(_) => Err("kernel calls must be selected before bounded-dynamic XLA validation"),
+            Self::Kernel(_) => Err("kernel calls must be selected before bounded dynamic XLA validation"),
         }
         .map_err(|reason| {
             let operation_name = self.name();
@@ -2392,7 +2392,7 @@ mod tests {
             Err(Error::from(ProgramError::UnsupportedOperation {
                 message: format!(
                     "operation `{REFERENCE_NEW_OPERATION_NAME}` cannot consume data-derived dimensions during XLA \
-                     lowering because references must be discharged before bounded-dynamic XLA validation",
+                     lowering because references must be discharged before bounded dynamic XLA validation",
                 ),
             })),
         );

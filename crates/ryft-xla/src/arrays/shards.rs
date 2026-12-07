@@ -578,7 +578,7 @@ impl Array {
 /// [`ArrayShard::copy_to_host_bytes`] and the host round trips of placements (refer to [`crate::arrays::transfers`])
 /// use alike.
 ///
-/// A shard without elements issues no copy, because PJRT can answer a zero byte copy of a bounded-dynamic buffer with
+/// A shard without elements issues no copy, because PJRT can answer a zero byte copy of a bounded dynamic buffer with
 /// its bound allocation and its trailer rather than the empty logical value. This function then only waits for the
 /// readiness of `buffer`, so that a failure of the work that produced it (e.g., a failed host to device transfer)
 /// still surfaces, as it does for a shard with elements through its copy.

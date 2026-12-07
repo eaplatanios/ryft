@@ -1736,7 +1736,7 @@ impl LowerableOperation for ExportedCallOperation {
                 function.platforms().iter().position(|candidate| candidate == platform).ok_or_else(|| {
                     ExportError::UnsupportedPlatform {
                         platform: platform.to_string(),
-                        platforms: function.platforms().to_vec(),
+                        exported_platforms: function.platforms().to_vec(),
                     }
                 })?
             }
@@ -1758,7 +1758,7 @@ impl LowerableOperation for ExportedCallOperation {
         if shardy_partitioner {
             context.require_mesh(function.mesh()).map_err(|error| match error {
                 Error::Lowering(LoweringError::MeshTopologyMismatch { expected, .. }) => {
-                    Error::from(ExportError::CallMeshMismatch { expected: function.mesh().clone(), actual: expected })
+                    Error::from(ExportError::MeshMismatch { expected: function.mesh().clone(), actual: expected })
                 }
                 error => error,
             })?;
@@ -4145,10 +4145,10 @@ mod tests {
         // An eager call places its input at the boundary of its callee, which expects it reduced, and a reshard never
         // completes a pending sum over an auto axis, so the call rejects the input as an execution of the callee does,
         // whether or not the callee names devices. A reduced input passes.
-        let expected = "public input #0 is unreduced along the mesh axes [\"x\"], which the executable cannot receive \
-                        because a staged type does not record a pending reduction over auto mesh axes; reduce the \
-                        input (e.g., with `Array::to_placement` onto a sharding without unreduced axes), or place it \
-                        over explicit mesh axes, before passing it to a compiled function or an eager operation";
+        let expected = "input 0 is unreduced along the mesh axes [\"x\"], which the executable cannot receive because \
+                        a staged type does not record a pending reduction over auto mesh axes; reduce it (e.g., with \
+                        `Array::to_placement` onto a sharding without unreduced axes), or place it over explicit mesh \
+                        axes, before a compiled function or an eager operation receives it";
         for function in [&plain, &overridden] {
             assert_eq!(
                 function.call(input(&replicated.clone().with_unreduced_axes(["x"])?)?).unwrap_err().to_string(),
@@ -4600,7 +4600,7 @@ mod tests {
             matches!(
                 result,
                 Err(ProgramError::InvalidArgument { ref message })
-                    if message == "public input #0 belongs to a different PJRT client than the execution",
+                    if message == "input 0 belongs to a different PJRT client than the execution",
             ),
             "{result:?}",
         );
@@ -6436,7 +6436,7 @@ mod tests {
             error,
             Err(Error::Export(ExportError::UnsupportedPlatform {
                 platform: "cuda".to_string(),
-                platforms: vec!["cpu".to_string()],
+                exported_platforms: vec!["cpu".to_string()],
             })),
         );
         Ok(())
@@ -7115,7 +7115,7 @@ mod tests {
         )?;
         assert_eq!(
             session.compile_staged_function(caller).map(|_| ()),
-            Err(Error::Export(ExportError::CallMeshMismatch {
+            Err(Error::Export(ExportError::MeshMismatch {
                 expected: mesh.logical_mesh().clone(),
                 actual: four_devices.logical_mesh().clone(),
             })),

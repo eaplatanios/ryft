@@ -351,6 +351,9 @@ pub enum CompilationError {
     #[error("invalid {side} sharding count; expected {expected} but got {actual}")]
     ShardingCountMismatch { side: ProgramBoundarySide, expected: usize, actual: usize },
 
+    #[error("invalid donation flag count; expected {expected} but got {actual}")]
+    DonationFlagCountMismatch { expected: usize, actual: usize },
+
     #[error(
         "the sharding of {position} splits dimension {dimension} of extent {extent} into {shard_count} shards, but \
          the boundary of an executable requires shards of equal extent, while XLA pads the last shards of an uneven \

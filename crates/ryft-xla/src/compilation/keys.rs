@@ -1443,7 +1443,7 @@ mod tests {
         assert_eq!(split_rows.last(), Some(&("one device", kept_split.clone(), kept_split)));
         let committed_to = |actual: &str, required: &str| {
             Err::<(Vec<usize>, bool, Vec<f32>, String), _>(format!(
-                "public input #0 is committed to devices {actual}, but the executable requires {required}",
+                "input 0 is committed to devices {actual}, but the executable requires {required}",
             ))
         };
         let other_topology = Err::<(Vec<usize>, bool, Vec<f32>, String), _>(

@@ -2669,7 +2669,7 @@ mod tests {
     use crate::tests::{
         cpu_client, execution_client, logical_mesh_2x2, session_with_remote_devices, values_from_bytes, values_to_bytes,
     };
-    use crate::{ExecutionError, FromPjrt, PlaceInput, Placeable, PlacementOptions};
+    use crate::{FromPjrt, PlaceInput, Placeable, PlacementOptions};
 
     #[cfg(feature = "cuda-13")]
     use crate::distributed::tests::{run_as_cuda_rank, run_cuda_rank_pair};
@@ -3355,7 +3355,7 @@ mod tests {
         }
         assert!(matches!(
             session.synchronize(),
-            Err(Error::Execution(ExecutionError::SynchronizationFailures { failures }))
+            Err(Error::Session(SessionError::SynchronizationFailures { failures }))
                 if failures.iter().map(|(_, error)| error.to_string()).collect::<Vec<_>>() == [message.as_str()],
         ));
     }
@@ -3620,7 +3620,7 @@ mod tests {
         // The session tracks the target buffers of both arrays and reports their failures in order.
         assert!(matches!(
             session.synchronize(),
-            Err(Error::Execution(ExecutionError::SynchronizationFailures { failures }))
+            Err(Error::Session(SessionError::SynchronizationFailures { failures }))
                 if failures.iter().map(|(_, error)| error.to_string()).collect::<Vec<_>>()
                     == ["upload failed: readback failed", message],
         ));
@@ -3848,7 +3848,7 @@ mod tests {
 
         // The session reports the failed upload and then the readback of the failed source, in the order in which it
         // started tracking them.
-        let Err(Error::Execution(ExecutionError::SynchronizationFailures { failures })) = session.synchronize() else {
+        let Err(Error::Session(SessionError::SynchronizationFailures { failures })) = session.synchronize() else {
             panic!("expected synchronization failures");
         };
         assert_eq!(
@@ -5627,7 +5627,7 @@ mod tests {
                 if source.to_string() == "array element 0 has invalid `bool` byte encoding [2]"),
         ));
         let failures = match session.synchronize() {
-            Err(Error::Execution(ExecutionError::SynchronizationFailures { failures })) => failures,
+            Err(Error::Session(SessionError::SynchronizationFailures { failures })) => failures,
             other => panic!("expected the failed verdict, got {other:?}"),
         };
         assert!(failures.iter().any(|(_, error)| matches!(
@@ -5734,7 +5734,7 @@ mod tests {
             ),
         );
         let failures = match session.synchronize() {
-            Err(Error::Execution(ExecutionError::SynchronizationFailures { failures })) => failures,
+            Err(Error::Session(SessionError::SynchronizationFailures { failures })) => failures,
             other => panic!("expected the failed verdict, got {other:?}"),
         };
         assert!(failures.iter().any(|(_, error)| matches!(
