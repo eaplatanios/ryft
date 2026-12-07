@@ -1,20 +1,9 @@
 # Ryft inference engine
 
-**Design review, November 20, 2026.** The first milestone is an embedded engine that loads the released Inkling 2 Mini
-checkpoint, takes text and image inputs, streams generated text, and returns the scores needed for rollout replay.
-The companion inventory specifies the model math, artifact contract, differentiable reference and training kernels.
-[Model inventory](plan-inkling-2-mini.md) · [Megakernels](plan-megakernels.md) · [First milestone](#17-first-milestone-and-execution-plan) · [Benchmark and acceptance](#18-benchmark-and-acceptance-strategy)
-
-**Revised December 6, 2026.** This revision merges the three proposed inference crates into one `ryft-inference`
-crate with an `xla` feature ([section 6](#6-crate-boundaries)) and updates section 4 for the crates that now exist.
-It replaces the thin prefill/decode section with a per-request placement design and a state-handoff contract
-([section 14](#aggregated-and-pd-modes), [section 8](#state-handoff)). It reworks speculation around fixed-width
-verification, block verification, a draft-free suffix proposer and processor rollback
-([section 12](#speculation)). It adds tenant-scoped cache keys, paused-sequence retention, typed request hints,
-low-bit state layouts and megakernel decode profiles. M1 is unchanged. The new work lands in Phases 2, 4 and 6,
-except for a few contracts that are cheap to fix now and expensive to retrofit. Those are listed in
-[section 22](#22-decisions-to-validate-early). [Section 21](#21-implementation-size-estimate) estimates the size of
-the whole plan in production, test and documentation lines.
+The first milestone is an embedded engine that loads the released Inkling 2 Mini checkpoint, takes text and image
+inputs, streams generated text, and returns the scores needed for rollout replay. The companion inventory specifies
+the model math, artifact contract, differentiable reference and training kernels.
+[Model inventory](plan-inkling-2-mini.md) · [Megakernels](plan-megakernels.md) · [First milestone](#17-first-milestone-and-execution-plan) · [Benchmark and acceptance](#18-benchmark-and-acceptance-strategy) · [Size estimate](#21-implementation-size-estimate)
 
 ## 1. Architecture decision
 
@@ -65,10 +54,6 @@ latency objectives and the post-training system by useful rollouts accepted afte
 
 ## 3. What the leading systems teach us
 
-The initial survey dates to August 2026, with updates in September and October for SkySynth, ZML/LLMD, DeepInfer
-and MAX. The November review adds Baseten, recent post-training results, and model-matched Mini comparisons. The
-December review adds disaggregated serving, speculation under load, agentic traces, cache isolation and megakernels.
-
 Headline benchmark numbers below are not cross-system rankings. They use different dates, models, hardware, request
 distributions, feature sets, and SLOs. They are evidence for architectural mechanisms, not a basis for claiming one
 universal winner.
@@ -105,27 +90,27 @@ ZML/LLMD is a close compiler-backed architectural peer. Its alpha advertises fiv
 and direct remote model loading. These are useful directions, but neither platform coverage nor its up-to-10x per-user
 DFlash claim establishes comparative SLO goodput. The launch tables lack a matched non-speculative comparison and a
 complete workload/configuration manifest. Add it as an optional measured peer when a pinned artifact supports our
-contract; retain the established baselines. The concrete additions below are parallel-draft capability, bounded model
-loading, deployment artifacts, and startup/streaming measurements. They do not expand the initial hardware scope.
-The inspected ZML source revision contains compiler and loading infrastructure, but no LLMD server or DFlash
+contract; retain the established baselines. This plan takes parallel-draft capability, bounded model loading,
+deployment artifacts, and startup/streaming measurements from it. They do not expand the initial hardware scope.
+The pinned ZML source revision contains compiler and loading infrastructure, but no LLMD server or DFlash
 implementation; its LLM CLI is not evidence for the server's scheduling or feature-combination correctness.
 
 ### DeepInfer: execution mechanisms and release boundary
 
-The October 20 review pins DeepInfer to `774ce244b87cc0eb8d4b94ab9f5de2ab22049f01`. The release supports
+This plan evaluates DeepInfer at `774ce244b87cc0eb8d4b94ab9f5de2ab22049f01`. The release supports
 DeepSeek-V4.1-Flash offline execution on NVIDIA SM100 and Ascend 950; the complete cache service, stage disaggregation,
 and replica load balancing are not included. Its published prefill/decode curves use different deployments: four and
 64 SM100 GPUs respectively. These are specialized execution measurements, not a matched serving comparison with Ryft.
 
-The useful additions are confidence-aware verification budgets, explicit exact-versus-approximate state reconstruction,
-time-budgeted scheduling, and topology-aware MoE experiments. Existing async execution, portable provider, numerical
-contract, and state-service designs remain appropriate. DeepInfer's deployment guidance also motivates measuring cache
+This plan takes confidence-aware verification budgets, explicit exact-versus-approximate state reconstruction,
+time-budgeted scheduling, and topology-aware MoE experiments from it. They fit the async execution, portable provider,
+numerical contract, and state-service designs here. DeepInfer's deployment guidance also motivates measuring cache
 lookup/fetch costs independently and comparing locality routing with shared storage. Its companion `deepseek-recipe`
 illustrates a separate protocol/conversation/token adapter boundary. Use those mechanisms where the measured Mini workload and deployment topology justify them.
 
 ### Baseten DeepSeek Ultrafast and the cost of a decode step
 
-Baseten's November release specializes Rust and CUDA for DeepSeek-V4.1-Flash on Blackwell. Baseten reports 2,060
+Baseten's release specializes Rust and CUDA for DeepSeek-V4.1-Flash on Blackwell. Baseten reports 2,060
 output tokens/s on eight B300s at 2.71 ms per speculative verification step and about 5.6 emitted tokens/step. The
 decode test used one coding prompt with thinking disabled. A separate eight-GPU prefill processed 1M tokens in
 11.7 seconds. The public server runs one generation job per rank group at a time, fixes temperature and top-p at
@@ -155,7 +140,7 @@ restricts providing its functionality as a managed service. Plan independent Ryf
 
 ### A numerical contract for the rollout and learner
 
-Google's November Tunix prototype compared the sampled action's logprob at identical weights across incremental
+Google's Tunix prototype compared the sampled action's logprob at identical weights across incremental
 decode, serving prefill and the differentiated trainer forward. Its bitwise result covers Qwen3-8B on 64 v5p TPU
 chips, with MoE support under development. The technique fixes accumulation, casts, cross-shard summation and the
 scoring tail, then supplies backward rules for the shared forward. Baseten's Serverless Loops separately demonstrates
@@ -175,12 +160,10 @@ numerical tests. These sources motivate two implementation gates.
    continuing on their pinned policy, and a new session seeing the updated weights. Measure time from optimizer step
    to the first trainer-accepted rollout and useful action tokens per GPU-second under an explicit staleness bound.
 
-### Disaggregated serving in December 2026
+### Disaggregated serving
 
-The December 6 review read the current vLLM, Dynamo and TensorRT-LLM disaggregation documents and the 2026 papers on
-multi-turn traffic. Unmarked entries here and in the next two subsections were read on the primary page during the
-review. Entries marked *reported* come from a search summary or an abstract only. Read each of those first-hand
-before it carries a design decision.
+Entries marked *reported* in this and the next two subsections rest on an abstract or a secondary summary. Read
+each of those first-hand before it carries a design decision.
 
 - **Two handoff flows exist.** In vLLM the proxy calls the prefill instance with one output token. The prefill side
   holds the blocks under a lease that the decode side renews by heartbeat, and the decode side pulls them over NIXL.
@@ -195,7 +178,7 @@ before it carries a design decision.
   The router needs state events from decode workers to compute the uncached length.
   [Dynamo conditional disaggregation](https://docs.nvidia.com/dynamo/latest/advanced-customizations/conditional-disaggregation)
 - **Multi-turn traffic changes the answer.** After the first turn the conversation's state lives on the decode
-  worker, so a remote prefill must fetch it back. vLLM added a bidirectional transfer for this. Two 2026 papers
+  worker, so a remote prefill must fetch it back. vLLM added a bidirectional transfer for this. Two papers
   reach the simpler conclusion that later turns should prefill only the appended tokens on the decode worker. PPD
   reports that an append prefill disturbs decode about ten times less than a full prefill. ConServe pins a
   conversation to one decoder after a single first-turn transfer (*reported*, abstracts only).
@@ -204,22 +187,22 @@ before it carries a design decision.
   169 ms collocated on 8k prompts. The same guide reports a case without GPU peer-to-peer transfer where moving
   470 MB took 1.3 s and median TTFT tripled (*reported*). Dynamo's documents note that adding prefill replicas can
   lower capacity when decode state is the bottleneck (*reported*). TaiChi and "Beyond the Buzz" find wins mainly for
-  prefill-heavy traffic on large models (*reported*). The review found no matched 2026 goodput study.
+  prefill-heavy traffic on large models (*reported*). No published study compares goodput on matched hardware.
   [vLLM disaggregation guide](https://vllm.ai/blog/2026-09-29-disaggregated-serving-guide)
 - **The transferred state is more than KV.** vLLM and TensorRT-LLM both move Mamba and convolution state for hybrid
   models, and TensorRT-LLM supports different parallelism on each side. Its guide describes cancellation as
   cooperative, with no abort after submission and undefined page reclamation after an ambiguous failure (*reported*).
-  The systems read transfer a whole prompt after prefill finishes. A layer range exists as a field that nothing sets.
+  These systems transfer a whole prompt after prefill finishes. A layer range exists as a field that nothing sets.
 - **Further splits remain experimental.** SGLang ships an encoder/prefill/decode split for multimodal inputs. An
   attention/FFN split in vLLM did not reliably beat collocated execution in its own tests. Draft and verify on
   separate nodes exists only in papers. Role switching without a weight reload is research. All *reported*.
-- **Phase-specific hardware is arriving.** NVIDIA paired a Groq-based decode rack with GPU prefill in March 2026 and
-  introduced a network flash tier for KV state between host memory and shared storage (*reported*, vendor figures).
+- **Phase-specific hardware is arriving.** NVIDIA pairs a Groq-based decode rack with GPU prefill and has introduced
+  a network flash tier for KV state between host memory and shared storage (*reported*, vendor figures).
   Both raise the value of a phase-neutral handoff. Neither changes the first deployment.
 
-### Speculation in December 2026
+### Speculative decoding under load
 
-- **Verification cost decides the outcome under load.** Two 2026 studies find that target verification dominates
+- **Verification cost decides the outcome under load.** Two studies find that target verification dominates
   and that real speedups fall well below acceptance-rate arithmetic. vLLM's GPU suffix decoding reports 1.04x over
   no speculation at 256 concurrent requests, where its CPU predecessor reached 0.84x, and 1.47x on RL rollouts. It
   pads every draft to a fixed width for graph capture and trims the verified slots with smoothed acceptance counters.
@@ -237,7 +220,7 @@ before it carries a design decision.
 - **Block verification beats token-by-token verification.** It preserves the target distribution, is provably never
   worse in expected accepted tokens, and its authors measured 5% to 8% wall-clock gains.
   [Block verification](https://arxiv.org/abs/2403.10444)
-- **Processor state is the common bug.** A November 2026 study found logits processors that read unverified draft
+- **Processor state is the common bug.** One study found logits processors that read unverified draft
   tokens, or advance without rollback, in two widely used libraries. Its differential tests against enumerated tiny
   models detected every bug family it tried. A second paper merges grammar-forced tokens into the verify row and
   states that this can change the output distribution, because a grammar constrains text and several tokenizations
@@ -252,12 +235,12 @@ before it carries a design decision.
   and rollback, and pays only for the traffic that asks for it.
   [Drafter-invariant speculation](https://arxiv.org/abs/2408.07978) · [LLM-42](https://arxiv.org/abs/2601.17768)
 
-### Other December findings
+### Decode kernels, state formats, agent workloads and isolation
 
 - **Megakernels ship for small-batch decode.** Cohere runs a whole decode step of a 30B MoE as one persistent kernel
   on one H100 and reports 1.25x to 1.41x end to end over vLLM. It covers decode only, batches of at most eight and
   one GPU, and it pauses when batch membership changes. The Mirage persistent kernel appeared at OSDI 2026. The
-  [megakernel plan](plan-megakernels.md) already treats a megakernel as a provider-owned region with declared limits.
+  [megakernel plan](plan-megakernels.md) treats a megakernel as a provider-owned region with declared limits.
   [Cohere megakernels](https://cohere.com/blog/megakernels) · [Mirage at OSDI](https://www.usenix.org/conference/osdi26/presentation/cheng)
 - **Low-bit state is ordinary.** vLLM 0.32 to 0.34 shipped NVFP4 and FP8 KV and ties the draft KV dtype to the
   target's. SGLang's HiSparse keeps the full KV of sparse-attention models in host memory with a hot buffer on
@@ -306,7 +289,7 @@ before it carries a design decision.
 
 ## 4. What Ryft can run today
 
-The checkout as of December 6 holds the full-sequence Inkling 2 decoder, its release importer, tokenizer and
+The repository holds the full-sequence Inkling 2 decoder, its release importer, tokenizer and
 renderer, and a resumable trainer. It has no inference engine. The first full Inkling generation still needs the
 vision tower and image processor, incremental sequence state, a forward step measured on the full checkpoint, and
 everything in `ryft-inference`. These are separate deliverables from tuning or production serving.
@@ -464,7 +447,7 @@ xla = ["dep:ryft-pjrt", "dep:ryft-xla"]
 cuda-13 = ["xla", "ryft-xla/cuda-13"]   # likewise cuda-12, rocm-10, tpu, neuron, metal, mps
 ```
 
-A feature gives a weaker boundary than a crate, so three rules replace the one that separate packages enforced:
+A feature gives a weaker boundary than a crate, so three rules keep the boundary:
 
 - **Dependency direction.** The `xla` module depends on the neutral modules and never the reverse. Neutral code
   reaches a backend only through the `executors` traits. No public item outside `xla` names `ryft_xla::Array`, a raw
@@ -676,7 +659,7 @@ depends on it. Implement it first as a loopback between two pools in one process
 - **Ownership moves once.** The source owns the sequence until the destination acknowledges the attach. A source
   that keeps a copy keeps it as immutable prefix state under its own key.
 - **Readiness is per group.** Fences and layouts are expressed per layer group, so a later provider can stream
-  groups while prefill still runs. No engine read in December ships that. The first provider moves a whole bundle
+  groups while prefill still runs. No surveyed engine ships that. The first provider moves a whole bundle
   after its producing launch completes.
 
 ### Storage tiers
@@ -1020,7 +1003,7 @@ Use a protocol, not one draft-model flag:
 - adaptive controller: enablement and verified width from acceptance, concurrency, and memory cost.
 
 Speculation is allowed to turn itself off. It often helps low-concurrency latency and can hurt saturated throughput.
-The 2026 measurements agree that target verification dominates the cost, so the controller budgets verified slots
+Published measurements agree that target verification dominates the cost, so the controller budgets verified slots
 and treats proposal quality as an input.
 
 **Baseline shape.** Pad every draft to the profile's fixed width and mark unused slots inactive. Compute acceptance
@@ -1537,7 +1520,7 @@ include a multi-turn agent trace in which most turns append to resident state.
 ### Optional future extension — MAX backend evaluation
 
 Keep MAX as a potential backend alongside XLA, not a prerequisite for the phases above. XLA remains the primary
-implementation. The October 23 review inspected Modular revision `da0db31d422e19ad5952d8d106b6da1d6899cf0a`, following
+implementation. This assessment is pinned to Modular revision `da0db31d422e19ad5952d8d106b6da1d6899cf0a`, from
 the MAX 26.7 source release. Native embedding is plausible through its C API; production integration and a performance
 advantage over Ryft/XLA remain unproven. A MAX Serve comparison can begin independently of any backend implementation.
 
@@ -1580,7 +1563,7 @@ MAX's serving lessons also merit experiments within the XLA implementation:
   readiness. Extend hybrid-cache tests so KV blocks and recurrent checkpoints remain coherent across tier eviction.
 
 These experiments refine existing Phases 0–5; a second production backend is a separate future decision and does not
-expand their exit gates. No MAX performance result has been reproduced as part of this architecture review.
+expand their exit gates. No MAX performance result has been reproduced.
 
 ## 18. Benchmark and acceptance strategy
 
@@ -1764,7 +1747,7 @@ rollouts at fixed policy lag and quality. Bring up a second architecture after t
 
 ## 21. Implementation size estimate
 
-**Estimated December 6, 2026.** The whole plan is about 160k production lines, 245k test lines and 55k documentation
+The whole plan is about 160k production lines, 245k test lines and 55k documentation
 lines. M1 (Phases 0 and 1) is about 44k, 86k and 15k. Counts are non-blank lines. Production is Rust outside test
 code. Test covers `#[cfg(test)]` modules, `tests/` and examples. Documentation is rustdoc plus Markdown guides and
 runbooks. This is a sizing aid for sequencing and staffing. It is not a budget, and a phase that lands smaller while
@@ -1783,13 +1766,12 @@ passing its exit gate is a better result.
 |       | **Total**                                                                    |       160k | 245k |  55k |
 
 Phase 1 splits into about 3k for incremental model state, the vision path and the scorer in `ryft-models`, 11k for
-the backend-neutral engine, 11k for the `xla` module and 5k for kernels. The December revision adds about 11k
-production lines (7%), mostly the handoff contract, the speculation runtime and conditional placement. Merging the
-three crates is size-neutral.
+the backend-neutral engine, 11k for the `xla` module and 5k for kernels. Across the phases, the state-handoff
+contract, the speculation runtime and conditional placement together account for about 11k production lines.
 
 ### Basis
 
-Test and documentation ratios come from this repository, measured on December 6. Each is lines per production line.
+Test and documentation ratios are measured in this repository. Each is lines per production line.
 
 | Code                                                          | Test per production | Rustdoc per production |
 |---------------------------------------------------------------|--------------------:|-----------------------:|
@@ -1803,8 +1785,8 @@ state, executor and kernel code. Documentation is rustdoc at about 0.3 per produ
 Markdown.
 
 Component sizes were checked against physical line counts of comparable parts of vLLM, SGLang, Dynamo, TokenSpeed,
-TGI, mistral.rs, llguidance, xgrammar and Baseten's DeepSeek engine. These are approximate and were taken from
-repository sizes during the December review.
+TGI, mistral.rs, llguidance, xgrammar and Baseten's DeepSeek engine. These are approximate and come from
+repository sizes.
 
 | Component                           | External size                                                    |
 |-------------------------------------|------------------------------------------------------------------|
@@ -1940,13 +1922,13 @@ Replace the ratios with measured counts at the Phase 0 exit and revise the later
 - [FlashInfer cascade attention](https://docs.flashinfer.ai/api/cascade.html)
 - [ZML/LLMD product and platform overview](https://zml.ai/llmd/)
 - [ZML/LLMD alpha announcement and performance tables](https://zml.ai/posts/llmd/)
-- [ZML inspected source revision](https://github.com/zml/zml/tree/c6530f08d39d9c502bd2b3c7035d73bbaf7196c9)
+- [ZML pinned source revision](https://github.com/zml/zml/tree/c6530f08d39d9c502bd2b3c7035d73bbaf7196c9)
 - [ZML bounded, shard-aware loading](https://github.com/zml/zml/blob/c6530f08d39d9c502bd2b3c7035d73bbaf7196c9/zml/io.zig)
 - [ZML backend compilation policy](https://github.com/zml/zml/blob/c6530f08d39d9c502bd2b3c7035d73bbaf7196c9/zml/Compiler.zig)
 - [DFlash paper](https://arxiv.org/abs/2602.06036)
 - [DFlash implementation and supported draft checkpoints](https://github.com/z-lab/dflash)
 
-### DeepInfer release review (2026-10-20)
+### DeepInfer
 
 - [Pinned release scope](https://github.com/deepseek-ai/DeepInfer/blob/774ce244b87cc0eb8d4b94ab9f5de2ab22049f01/README.md)
 - [Deployment design and limitations](https://github.com/deepseek-ai/DeepInfer/blob/774ce244b87cc0eb8d4b94ab9f5de2ab22049f01/doc/inference_deployment_qa.md)
@@ -1958,10 +1940,10 @@ Replace the ratios with measured counts at the Phase 0 exit and revise the later
 - [Device-side verification metadata](https://github.com/deepseek-ai/DeepInfer/blob/774ce244b87cc0eb8d4b94ab9f5de2ab22049f01/deepinfer/model_executor/layers/tilelang_ops/cuda/schedule_mtp_varlen.py)
 - [Request-local random sampling](https://github.com/deepseek-ai/DeepInfer/blob/774ce244b87cc0eb8d4b94ab9f5de2ab22049f01/deepinfer/model_executor/layers/tilelang_ops/cuda/random_sampling.py)
 
-### December review (2026-12-06)
+### Disaggregated serving, speculation and agentic workloads
 
-Section 3 links each source next to the claim it supports and marks the ones this review did not open. The pages
-below were read on the primary source during the review.
+Section 3 links each source next to the claim it supports and marks the ones that rest on an abstract or a
+secondary summary. The pages below were read in full.
 
 - [vLLM NIXL lease design](https://docs.vllm.ai/en/latest/design/nixl_kv_cache_lease/)
 - [vLLM NIXL connector usage](https://docs.vllm.ai/en/latest/features/nixl_connector_usage/)
@@ -1983,7 +1965,7 @@ below were read on the primary source during the review.
 - [vLLM prefix caching and cache salt](https://docs.vllm.ai/en/latest/design/prefix_caching.html)
 - [vLLM batch invariance](https://docs.vllm.ai/en/latest/features/batch_invariance/)
 
-### MAX future-backend review (2026-10-23)
+### MAX backend evaluation
 
 - [MAX source release and licensing boundary](https://www.modular.com/blog/max-license)
 - [MAX License](https://www.modular.com/legal/max-license)

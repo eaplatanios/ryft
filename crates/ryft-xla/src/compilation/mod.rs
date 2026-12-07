@@ -446,6 +446,18 @@ pub enum ProgramBoundaryPosition {
     RetainedArray(usize),
 }
 
+impl ProgramBoundaryPosition {
+    /// Classifies the logical input at `index` in a signature whose first `capture_count` entries are captures.
+    /// Public input indices start at zero after the capture prefix.
+    #[inline]
+    pub(crate) fn from_logical_input(index: usize, capture_count: usize) -> Self {
+        match index.checked_sub(capture_count) {
+            Some(index) => Self::Input(index),
+            None => Self::Capture(index),
+        }
+    }
+}
+
 impl Display for ProgramBoundaryPosition {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -469,6 +481,8 @@ mod tests {
     use crate::compilation::programs::CompiledProgram;
     use crate::sessions::tests::program_array;
     use crate::{Array, Constant, Operation, Session, Type, Value};
+
+    use super::*;
 
     /// Sessions that share native code on the same device while differing in whether they assign that device locally
     /// or as a shared mesh.
@@ -556,5 +570,12 @@ mod tests {
         builder
             .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
             .unwrap()
+    }
+
+    #[test]
+    fn test_program_boundary_position_from_logical_input() {
+        assert_eq!(ProgramBoundaryPosition::from_logical_input(1, 2), ProgramBoundaryPosition::Capture(1));
+        assert_eq!(ProgramBoundaryPosition::from_logical_input(2, 2), ProgramBoundaryPosition::Input(0));
+        assert_eq!(ProgramBoundaryPosition::from_logical_input(4, 2), ProgramBoundaryPosition::Input(2));
     }
 }

@@ -885,7 +885,7 @@ impl Session {
                              of the function introduces a pending reduction along the mesh axes {:?}, which padding \
                              does not support; pass it at its bound or declare the input without the pending \
                              reduction",
-                            logical_input_position(logical_input_index, capture_count),
+                            ProgramBoundaryPosition::from_logical_input(logical_input_index, capture_count),
                             actual_shape.as_slice(),
                             bound_shape.as_slice(),
                             expected.unreduced_axes(),
@@ -1316,7 +1316,7 @@ impl Session {
             {
                 continue;
             }
-            let position = logical_input_position(logical_input_index, capture_count);
+            let position = ProgramBoundaryPosition::from_logical_input(logical_input_index, capture_count);
             let executable_input_index = boundary_mapping.input_mapping()[logical_input_index].unwrap();
             let physical_type = &executable_input_types[executable_input_index];
             let physical_shape = physical_type.static_shape().ok_or_else(|| ProgramError::InvalidArgument {
@@ -1392,7 +1392,7 @@ impl Session {
             let element_size = data_type.size_in_bytes()?;
             let bound_byte_count =
                 bound_extents.iter().try_fold(element_size, |count, extent| count.checked_mul(*extent));
-            if bound_byte_count.is_some_and(|count| count <= self.host_padding_byte_limit())
+            if let Some(bound_byte_count) = bound_byte_count.filter(|&count| count <= self.host_padding_byte_limit())
                 && input.validate_host_readback().is_ok()
             {
                 let source = input.clone();
@@ -1405,7 +1405,36 @@ impl Session {
                     input.host_readback_fence()?,
                     move || {
                         let bytes = source.copy_to_host_bytes()?;
-                        Ok(pad_row_major_bytes(&bytes, element_size, &actual_extents, &bound_extents))
+                        let mut padded = vec![0u8; bound_byte_count];
+                        if bytes.is_empty() {
+                            return Ok(padded);
+                        }
+
+                        // The last padded axis and every axis after it form one contiguous run of source elements.
+                        let Some(last_padded_axis) =
+                            actual_extents.iter().zip(&bound_extents).rposition(|(actual, bound)| actual != bound)
+                        else {
+                            padded.copy_from_slice(&bytes);
+                            return Ok(padded);
+                        };
+                        let run = actual_extents[last_padded_axis..].iter().product::<usize>() * element_size;
+                        let strides = (0..last_padded_axis)
+                            .map(|axis| bound_extents[axis + 1..].iter().product::<usize>() * element_size)
+                            .collect::<Vec<_>>();
+                        let mut index = vec![0usize; last_padded_axis];
+                        for source in bytes.chunks_exact(run) {
+                            let offset =
+                                index.iter().zip(&strides).map(|(index, stride)| index * stride).sum::<usize>();
+                            padded[offset..offset + run].copy_from_slice(source);
+                            for axis in (0..last_padded_axis).rev() {
+                                index[axis] += 1;
+                                if index[axis] < actual_extents[axis] {
+                                    break;
+                                }
+                                index[axis] = 0;
+                            }
+                        }
+                        Ok(padded)
                     },
                     Error::into_pjrt_error,
                 )?;
@@ -1715,7 +1744,10 @@ impl StatefulCompilationDomain for Session {
                     unreachable!("the kind of every input was validated above")
                 };
                 let reference = reference.handle();
-                let position = logical_input_position(logical_input_index, program.invocation().capture_count());
+                let position = ProgramBoundaryPosition::from_logical_input(
+                    logical_input_index,
+                    program.invocation().capture_count(),
+                );
                 let executable_input_index =
                     program.invocation().boundary_mapping().input_mapping()[logical_input_index].unwrap();
                 let expected_sharding = &program.invocation().executable_input_shardings()[executable_input_index];
@@ -1783,9 +1815,15 @@ impl StatefulCompilationDomain for Session {
                 read_only_guards,
                 prepared_replacements,
             ) = 'snapshot: loop {
+                // Keep reference lifecycle failures classified as reference errors at the execution boundary.
                 let guards = bindings
                     .iter()
-                    .map(|(_, reference)| lock_reference(reference))
+                    .map(|(_, reference)| {
+                        reference.lock_storage().map_err(|error| match error.downcast_custom::<ReferenceError>() {
+                            Some(reference_error) => Error::from(reference_error.clone()),
+                            None => Error::from(error),
+                        })
+                    })
                     .collect::<Result<Vec<ReadyOrPendingReferenceGuard<'_, Array>>, Error>>()?;
                 let observations =
                     guards.iter().map(ReadyOrPendingReferenceGuard::observe).collect::<Result<Vec<_>, _>>()?;
@@ -1800,7 +1838,10 @@ impl StatefulCompilationDomain for Session {
                         return Err(Error::from(ProgramError::InvalidArgument {
                             message: format!(
                                 "external state {} reference mesh does not match the compiled device mesh",
-                                logical_input_position(logical_input_index, program.invocation().capture_count()),
+                                ProgramBoundaryPosition::from_logical_input(
+                                    logical_input_index,
+                                    program.invocation().capture_count(),
+                                ),
                             ),
                         }));
                     }
@@ -1818,7 +1859,12 @@ impl StatefulCompilationDomain for Session {
 
                 let guards = bindings
                     .iter()
-                    .map(|(_, reference)| lock_reference(reference))
+                    .map(|(_, reference)| {
+                        reference.lock_storage().map_err(|error| match error.downcast_custom::<ReferenceError>() {
+                            Some(reference_error) => Error::from(reference_error.clone()),
+                            None => Error::from(error),
+                        })
+                    })
                     .collect::<Result<Vec<ReadyOrPendingReferenceGuard<'_, Array>>, Error>>()?;
                 if !guards.iter().zip(&observations).all(|(guard, observation)| observation.is_current(guard)) {
                     continue;
@@ -2112,7 +2158,7 @@ pub(crate) fn validate_input_reduction(
     let without_auto_axes = sharding.without_auto_reduction_axes();
     if !same_reduction(&without_auto_axes, expected) {
         return Err(ExecutionError::PendingReductionMismatch {
-            position: logical_input_position(logical_input_index, capture_count),
+            position: ProgramBoundaryPosition::from_logical_input(logical_input_index, capture_count),
             actual: Box::new(sharding.clone()),
             expected: Box::new(expected.clone()),
         });
@@ -2244,26 +2290,6 @@ impl PreparedExecution {
     }
 }
 
-/// Returns the position in the signature of a program with `capture_count` captures of its logical input at `index`,
-/// which is how diagnostics name an input to the caller.
-fn logical_input_position(index: usize, capture_count: usize) -> ProgramBoundaryPosition {
-    match index.checked_sub(capture_count) {
-        Some(index) => ProgramBoundaryPosition::Input(index),
-        None => ProgramBoundaryPosition::Capture(index),
-    }
-}
-
-/// Locks `reference` while preserving reference lifecycle errors through [`Error::Core`].
-fn lock_reference(reference: &ArrayReference<Array>) -> Result<ReadyOrPendingReferenceGuard<'_, Array>, Error> {
-    reference.lock_storage().map_err(|error| {
-        if let Some(reference_error) = error.downcast_custom::<ReferenceError>().cloned() {
-            Error::from(reference_error)
-        } else {
-            Error::from(error)
-        }
-    })
-}
-
 /// Validates reconstructed logical outputs against the runtime input refinements.
 fn validate_output_refinements(
     program: &CompiledProgram,
@@ -2291,40 +2317,6 @@ fn validate_output_refinements(
         )
         .map_err(ProgramError::from)
         .map_err(Into::into)
-}
-
-/// Returns the dense row-major bytes of an array with the extents `bound` that holds the array with the extents
-/// `actual` and the dense row-major `bytes` at its origin and zeros everywhere else. Every extent of `actual` must be
-/// at most the extent of `bound` along the same axis, and `element_size` is the size of one element in bytes.
-fn pad_row_major_bytes(bytes: &[u8], element_size: usize, actual: &[usize], bound: &[usize]) -> Vec<u8> {
-    let mut padded = vec![0u8; bound.iter().product::<usize>() * element_size];
-    if bytes.is_empty() {
-        return padded;
-    }
-
-    // The elements along the axes that follow the last padded axis are contiguous in both arrays, so they are
-    // copied together with the elements along that axis.
-    let Some(last_padded_axis) = actual.iter().zip(bound).rposition(|(actual, bound)| actual != bound) else {
-        padded.copy_from_slice(bytes);
-        return padded;
-    };
-    let run = actual[last_padded_axis..].iter().product::<usize>() * element_size;
-    let strides = (0..last_padded_axis)
-        .map(|axis| bound[axis + 1..].iter().product::<usize>() * element_size)
-        .collect::<Vec<_>>();
-    let mut index = vec![0usize; last_padded_axis];
-    for source in bytes.chunks_exact(run) {
-        let offset = index.iter().zip(&strides).map(|(index, stride)| index * stride).sum::<usize>();
-        padded[offset..offset + run].copy_from_slice(source);
-        for axis in (0..last_padded_axis).rev() {
-            index[axis] += 1;
-            if index[axis] < actual[axis] {
-                break;
-            }
-            index[axis] = 0;
-        }
-    }
-    padded
 }
 
 #[cfg(test)]
@@ -5160,6 +5152,42 @@ mod tests {
     }
 
     #[test]
+    fn test_session_materialize_bounded_dynamic_inputs_pads_middle_axis_on_host() -> Result<(), Error> {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build()?;
+        let sharding = Sharding::replicated(mesh.logical_mesh().clone(), 3);
+        let rows = DimensionVariable::new("rows", DimensionBounds::new(0, Some(3))?);
+        let shape = Shape::new(vec![Dimension::Static(2), rows.into(), Dimension::Static(2)]);
+        let declared_types = [ArrayType::new(DataType::U16, shape).with_sharding(sharding.clone())?];
+        let boundary_mapping = MlirProgramBoundaryMapping::new(&declared_types, &[]);
+        let executable_input_types = boundary_mapping.executable_input_types(&declared_types)?;
+
+        // Whole rows stay contiguous during the copy, and an empty input produces an all-zero array.
+        let cases = [
+            (1, [0x0101u16, 0x0202, 0x0303, 0x0404].as_slice(), [0x0101, 0x0202, 0, 0, 0x0303, 0x0404, 0, 0]),
+            (0, &[], [0; 8]),
+        ];
+        for (rows, values, expected) in cases {
+            let actual_type = ArrayType::new_static(DataType::U16, [2, rows, 2]).with_sharding(sharding.clone())?;
+            let input =
+                Array::from_host_buffer(&session, actual_type.clone(), mesh.clone(), None, values_to_bytes(values))?;
+            let padded = session.materialize_bounded_dynamic_inputs(
+                &mesh,
+                &boundary_mapping,
+                0,
+                &executable_input_types,
+                &[actual_type],
+                vec![input],
+            )?;
+            assert_eq!(padded[0].shape().as_slice(), &[2, 2, 2]);
+            assert_eq!(padded[0].copy_to_host()?.elements::<u16>()?, expected);
+        }
+        assert_eq!(session.cached_program_count(), 0);
+        Ok(())
+    }
+
+    #[test]
     fn test_session_materialize_bounded_dynamic_inputs_pads_sharded_inputs() {
         let client = cpu_client(4);
         // Executable signatures record placement over explicit mesh axes only, so the sharded input uses one.
@@ -7298,24 +7326,5 @@ mod tests {
                 ),
             })),
         );
-    }
-
-    #[test]
-    fn test_pad_row_major_bytes() {
-        // The elements stay at the origin and zeros follow them along every padded axis.
-        assert_eq!(pad_row_major_bytes(&[1, 2], 1, &[2], &[4]), vec![1, 2, 0, 0]);
-        assert_eq!(pad_row_major_bytes(&[1, 2, 3, 4], 1, &[2, 2], &[3, 4]), vec![1, 2, 0, 0, 3, 4, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(pad_row_major_bytes(&[1, 2, 3, 4], 1, &[2, 2], &[3, 2]), vec![1, 2, 3, 4, 0, 0]);
-        assert_eq!(pad_row_major_bytes(&[1, 2, 3, 4], 1, &[2, 2], &[2, 3]), vec![1, 2, 0, 3, 4, 0]);
-
-        // Elements of several bytes move as a whole, also when only an axis in the middle is padded.
-        assert_eq!(
-            pad_row_major_bytes(&[1, 1, 2, 2, 3, 3, 4, 4], 2, &[2, 1, 2], &[2, 2, 2]),
-            vec![1, 1, 2, 2, 0, 0, 0, 0, 3, 3, 4, 4, 0, 0, 0, 0],
-        );
-
-        // An array at its bound keeps its bytes, and an array without elements becomes all zeros.
-        assert_eq!(pad_row_major_bytes(&[1, 2, 3, 4], 1, &[2, 2], &[2, 2]), vec![1, 2, 3, 4]);
-        assert_eq!(pad_row_major_bytes(&[], 1, &[0, 2], &[2, 2]), vec![0, 0, 0, 0]);
     }
 }
