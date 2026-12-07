@@ -19,9 +19,10 @@ pub enum CompilationArtifactExchangeError {
 }
 
 impl CompilationArtifactExchangeError {
-    /// Returns whether the exchange may succeed when it is repeated for the same key. A timeout and a transport or
-    /// protocol failure are transient. An incompatibility and a terminal failure that the leader published are not,
-    /// because the record for a key never changes once it is published.
+    /// Returns whether the exchange may succeed when it is repeated for the same key. A timeout and a transport failure
+    /// are transient. An incompatibility, which includes a published record that this process cannot use, and a
+    /// terminal failure that the leader published are not, because the record for a key never changes once it is
+    /// published.
     #[inline]
     pub fn is_transient(&self) -> bool {
         matches!(self, Self::TimedOut | Self::Failed { .. })
@@ -98,8 +99,11 @@ pub trait CompilationArtifactExchange: Send + Sync {
 
     /// Publishes `artifact` for `key` so that follower processes can receive it. Publication must not wait for
     /// followers to receive the artifact, because a follower may never call [`Self::receive`] for `key`. The first
-    /// record published for `key` is authoritative. A later publication for `key` keeps it and still succeeds, so
-    /// every process that receives `key` receives the same record, including a process that published another one.
+    /// record published for `key` is authoritative. A later publication for `key` keeps it, so every process that
+    /// receives `key` receives the same record, including a process that published another one. That publication
+    /// succeeds when the record is an artifact. When the record is a terminal failure, which includes one that was
+    /// published while this publication was in progress, it returns [`CompilationArtifactExchangeError::LeaderFailed`]
+    /// as a receiver of `key` would, so that the publisher never reports an artifact that no process can receive.
     fn publish(&self, key: &[u8], artifact: &[u8]) -> Result<(), CompilationArtifactExchangeError>;
 
     /// Publishes a terminal leader failure for `key` so that followers do not wait until their deadline. The leader
@@ -115,12 +119,16 @@ pub trait CompilationArtifactExchange: Send + Sync {
 
     /// Waits up to `timeout` to receive an artifact published for `key`. `Ok(None)` means that no artifact became
     /// available before the deadline. A zero `timeout` looks `key` up without waiting, so it returns an artifact that
-    /// was already published and `Ok(None)` otherwise. Transport and protocol failures are returned explicitly, and a
-    /// terminal failure published by the leader is returned as [`CompilationArtifactExchangeError::LeaderFailed`]. A
-    /// follower calls this function only when it cannot restore the artifact from a cheaper tier, so a follower whose
-    /// persistent cache already holds the artifact never receives it. Implementations must therefore not require every
-    /// follower to receive each published artifact, which rules out transports that implement [`Self::publish`] and
-    /// this function as a collective operation such as a broadcast in which every process must take part.
+    /// was already published and `Ok(None)` otherwise. Transport failures are returned as
+    /// [`CompilationArtifactExchangeError::Failed`]. A published record that this process cannot use (e.g., one of
+    /// another protocol version or one that fails its integrity check) is returned as
+    /// [`CompilationArtifactExchangeError::Incompatible`], because the record never changes and reading it again cannot
+    /// succeed. A terminal failure published by the leader is returned as
+    /// [`CompilationArtifactExchangeError::LeaderFailed`]. A follower calls this function only when it cannot restore
+    /// the artifact from a cheaper tier, so a follower whose persistent cache already holds the artifact never receives
+    /// it. Implementations must therefore not require every follower to receive each published artifact, which rules
+    /// out transports that implement [`Self::publish`] and this function as a collective operation such as a broadcast
+    /// in which every process must take part.
     fn receive(&self, key: &[u8], timeout: Duration) -> Result<Option<Vec<u8>>, CompilationArtifactExchangeError>;
 }
 

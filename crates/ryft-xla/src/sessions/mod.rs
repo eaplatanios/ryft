@@ -127,7 +127,7 @@ use crate::arrays::placement::place_operation_bindings;
 use crate::arrays::retained::SessionConstant;
 use crate::arrays::statistics::ArrayTracker;
 use crate::compilation::keys::{EagerDispatchKey, EagerDispatchQuery};
-use crate::compilation::profiling::validate_profile_guided_client;
+use crate::compilation::profiling::{ProfileGuidedOptimizationSingleProcessRegistry, validate_profile_guided_client};
 use crate::compilation::programs::EagerDispatch;
 use crate::lowering::programs::{
     CallTraversal, ProgramSessionConstants, RegionLoweringExtension, RegionPlacementRequestsExtension,
@@ -599,6 +599,13 @@ impl Session {
     #[inline]
     pub(crate) fn array_tracker(&self) -> &Arc<ArrayTracker> {
         &self.state.array_tracker
+    }
+
+    /// Returns the registry of the profile-guided optimization states of the programs that this session optimizes on
+    /// one process.
+    #[inline]
+    pub(crate) fn profile_guided_optimization_states(&self) -> &ProfileGuidedOptimizationSingleProcessRegistry {
+        &self.state.profile_guided_optimization_states
     }
 
     /// Returns the [`Target`] of this [`Session`]'s [`Client`].
@@ -2760,6 +2767,10 @@ struct SessionState {
     /// if any. Refer to [`SessionBuilder::profile_guided_optimization`] for more information.
     profile_guided_optimization: Option<ProfileGuidedOptimizationOptions>,
 
+    /// Profile-guided optimization states of the programs that this session optimizes on one process, which the
+    /// handles of programs with the same compilation key and policy share.
+    profile_guided_optimization_states: ProfileGuidedOptimizationSingleProcessRegistry,
+
     /// [`LoweringRule`]s that everything that the session lowers uses, which are the built-in rules unless
     /// [`SessionBuilder::lowering_rule`] or [`SessionBuilder::named_composite_lowering_rule`] registered others.
     lowering_rules: LoweringRules,
@@ -2942,9 +2953,11 @@ impl SessionBuilder {
     /// `runtime` for its process, and only the devices are taken from `runtime`. Sharing compiled programs between the
     /// processes remains a choice of [`Self::compilation_cache`], which takes the exchange of `runtime` (refer to
     /// [`DistributedRuntime::new_compilation_artifact_exchange`]). Without it, every process compiles every program
-    /// itself. On CUDA and ROCm, a cache that shares compiled programs also turns the sharded autotuning of XLA off
-    /// (i.e., the option `xla_gpu_shard_autotuning`, unless the compilation options set it), because with it the
-    /// compiling process would wait for the autotuning results of processes that wait for its program instead.
+    /// itself. On CUDA and ROCm, multi-process compilations turn the sharded auto-tuning of XLA off by default (i.e.,
+    /// the option `xla_gpu_shard_autotuning`, unless the compilation options explicitly set it), because with it any
+    /// compiling process waits for auto-tuning results from peers that may satisfy the compilation from cache or skip
+    /// it. Multi-process profile-guided optimization also coordinates through `runtime` whenever it is attached,
+    /// falling back to [`CompilationCache::shared_artifact_exchange`] only on sessions without a distributed runtime.
     ///
     /// # Errors
     ///
@@ -3185,22 +3198,25 @@ impl SessionBuilder {
     /// Makes every function that [`jit`](crate::jit) creates in the session optimize itself with profiles of its own
     /// executions, as [`CompiledFunction::profile_guided`](crate::CompiledFunction::profile_guided) does for one
     /// compiled function and as JAX does for every `jax.jit` function under `jax_enable_pgle`. Each executable
-    /// specialization that such a function compiles gets its own lifecycle with the policy `options`. Its first
-    /// executions run under the profiler and wait for their own completion, the execution that collects the last
-    /// required profile recompiles the specialization with the aggregated profile before it returns, and the later
-    /// executions run the optimized executable. Refer to [`ProfileGuidedFunction`](crate::ProfileGuidedFunction) for
-    /// the lifecycle, including the persisted profiles that it restores and the agreement among the processes of a
-    /// program whose mesh includes devices of several of them. By default, a session has no policy.
+    /// specialization that such a function compiles follows a shared lifecycle for its compilation contract and
+    /// `options`. Synchronous executions run under the profiler and wait for their own completion, the execution that
+    /// collects the last required profile recompiles the specialization with the aggregated profile before it returns,
+    /// and later executions run the optimized executable. Refer to
+    /// [`CompiledFunction::profile_guided`](crate::CompiledFunction::profile_guided) and
+    /// [`crate::compilation::profiling`] for the lifecycle, including the persisted profiles that it restores and the
+    /// agreement among the processes of a program whose mesh includes devices of several of them. By default, a session
+    /// has no policy.
     ///
-    /// [`jit`](crate::jit) gives the policy to the options of its function when they have none, so a function with
-    /// a policy of its own (i.e., through [`CompilationOptions::with_profile_guided_optimization`]) follows that one
-    /// in every session. Only [`CompiledFunctionDispatcher::execute`](crate::CompiledFunctionDispatcher::execute)
-    /// follows the policy of the session. The following keep their behavior:
+    /// [`jit`](crate::jit) and [`jit_statefully`](crate::jit_statefully) give the policy to the options of their
+    /// functions when they have none, so a function with a policy of its own (i.e., through
+    /// [`CompilationOptions::with_profile_guided_optimization`]) follows that one in every session. Synchronous
+    /// executions collect runtime profiles, while asynchronous submissions execute the active baseline or optimized
+    /// executable without blocking on device completion. The following keep their behavior:
     ///
-    ///   - Functions that [`compile`](crate::compile) creates, which optimize themselves only with a policy of their
-    ///     own options or through [`CompiledFunction::profile_guided`](crate::CompiledFunction::profile_guided).
-    ///   - Functions that bind external references (e.g., the ones that [`jit_statefully`](crate::jit_statefully)
-    ///     creates).
+    ///   - Functions that [`compile`](crate::compile) and [`compile_statefully`](crate::compile_statefully) create,
+    ///     which optimize themselves only with a policy of their own options or through
+    ///     [`CompiledFunction::profile_guided`](crate::CompiledFunction::profile_guided) and
+    ///     [`StatefulCompiledFunction::profile_guided`](crate::StatefulCompiledFunction::profile_guided).
     ///   - Calls of a function inside a trace or a transform (e.g.,
     ///     [`CompiledFunctionDispatcher::call`](crate::CompiledFunctionDispatcher::call)), which become part of the
     ///     enclosing program, and operations that the session applies eagerly.
@@ -3330,6 +3346,7 @@ impl SessionBuilder {
                 host_upload_workers: HostUploadWorkers::default(),
                 host_padding_byte_limit: self.host_padding_byte_limit,
                 profile_guided_optimization: self.profile_guided_optimization,
+                profile_guided_optimization_states: ProfileGuidedOptimizationSingleProcessRegistry::default(),
                 lowering_rules: self.lowering_rules,
                 value_comparison: ValueComparisonState {
                     enabled: self.value_comparison,

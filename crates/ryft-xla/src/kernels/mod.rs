@@ -64,6 +64,7 @@ pub use aot::{KernelAotBundle, KernelAotError, KernelCompilationReport, LoadedKe
 pub use distributed::{DistributedKernel, DistributedKernelError, DistributedKernelOptions};
 pub use tuning::{
     KernelTuner, KernelTuningBudget, KernelTuningError, KernelTuningRequest, KernelTuningResult, KernelTuningRunner,
+    SessionKernelTuningRunner,
 };
 
 pub(crate) use staging::select_kernels;

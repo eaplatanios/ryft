@@ -1773,7 +1773,7 @@ fn input_types<V: Value<Type = Type>>(inputs: &[V]) -> Vec<Type> {
 /// Builds the ordinary functional primal region shared by canonical composite carriers, which applies `definition` to
 /// inputs of `input_types`. These are its declared input types up to their shardings (e.g., the local shards of a
 /// manual region).
-fn kernel_program<Extension: PortableKernelExtension + Into<KernelExtension>>(
+pub(super) fn kernel_program<Extension: PortableKernelExtension + Into<KernelExtension>>(
     definition: &KernelDefinition<Extension>,
     input_types: Vec<Type>,
 ) -> Result<FlatProgram<Session>, ProgramError> {

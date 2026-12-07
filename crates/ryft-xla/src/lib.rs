@@ -43,7 +43,7 @@ pub use compilation::{
     AnalysisValue, ArrayCompilationTracer, CompilationAnalysis, CompilationError, CompilationKey, CompilationOptions,
     CompiledFunction, CompiledFunctionDispatcher, CompiledProgram, DispatchKey, ExecutableFunction, ExtentBucketing,
     FeedbackDirectedProfile, InputExtentBucketing, LoweredProgram, MemoryAnalysis, OptimizedProgram,
-    OptimizedProgramFormat, ProfileGuidedFunction, ProfileGuidedOptimizationOptions, ProfileGuidedOptimizationPhase,
+    OptimizedProgramFormat, ProfileGuidedOptimizationOptions, ProfileGuidedOptimizationPhase,
     ProfileGuidedOptimizationStatistics, ProgramBoundaryPosition, ProgramBoundarySide, ProgramInvocationMetadata,
     SessionCompilationOptions, StagedFunction, StatefulCompiledFunction, StatefulCompiledFunctionDispatcher, compile,
     compile_statefully, infer_output_types, jit, jit_statefully, stage, with_input_shardings,
@@ -57,7 +57,8 @@ pub use kernels::{
     KernelAotError, KernelCompilationReport, KernelCompilerBinding, KernelDeviceFacts, KernelEmbeddingError,
     KernelExecutionFacts, KernelExtension, KernelOperation, KernelOutputEmbedding, KernelTarget, KernelTuner,
     KernelTuningBudget, KernelTuningError, KernelTuningRequest, KernelTuningResult, KernelTuningRunner, LoadedKernel,
-    stage_kernel, stage_kernel_with_fallback, stage_kernel_with_jvp, stage_kernel_with_rules, stage_kernel_with_vjp,
+    SessionKernelTuningRunner, stage_kernel, stage_kernel_with_fallback, stage_kernel_with_jvp,
+    stage_kernel_with_rules, stage_kernel_with_vjp,
 };
 pub use lowering::{
     ArrayTypeLoweringExtension, CompositeReplacement, DataTypeLoweringExtension, DimensionExtension,
