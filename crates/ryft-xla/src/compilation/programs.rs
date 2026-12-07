@@ -4,8 +4,10 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use ryft_core::macros::check_count;
 use ryft_core::{
-    ArrayType, CallOperation, DeviceMesh, ExternalReferenceBinding, Memory, ProgramError, Sharding, TypedProgram,
+    ArrayType, CallOperation, DeviceMesh, ExternalReferenceBinding, Memory, ProgramError, Sharding, Type as CoreType,
+    TypeRefinements, Typed, TypedProgram,
 };
 use ryft_pjrt::protos::{CompilationOptions as PjrtCompilationOptions, ExecutableCompilationOptions};
 use ryft_pjrt::{ExecutionFence, LoadedExecutable};
@@ -502,6 +504,53 @@ impl CompiledProgram {
     #[inline]
     pub(crate) fn requires_stateful_call(&self) -> bool {
         !self.invocation_metadata.reference_states.is_empty()
+    }
+
+    /// Validates the count and types of the public `outputs`, including their shardings.
+    pub(crate) fn validate_output_types(&self, outputs: &[Array]) -> Result<(), Error> {
+        let declared = self.output_types();
+        check_count!("output", outputs, declared.len(), ProgramError);
+        for (declared, actual) in declared.iter().zip(outputs.iter().map(Typed::r#type)) {
+            if declared != actual.as_ref() && !declared.is_refined_by(actual.as_ref()) {
+                return Err(ProgramError::InvalidArgument {
+                    message: format!("runtime output type `{actual}` does not refine declared type `{declared}`"),
+                }
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates the reconstructed `outputs` against runtime input refinements. `declared_output_types` supplies the
+    /// corresponding public or full logical output types. Dimension identities come from the full signature in either
+    /// case.
+    pub(crate) fn validate_output_refinements(
+        &self,
+        input_refinements: &<ArrayType as CoreType>::Refinements,
+        declared_output_types: &[ArrayType],
+        outputs: &[Array],
+    ) -> Result<(), Error> {
+        let mut closed_identities = Vec::new();
+        for (_, identity) in self
+            .invocation()
+            .logical_input_types()
+            .iter()
+            .chain(self.logical_output_types().iter())
+            .flat_map(CoreType::identities)
+        {
+            if !closed_identities.contains(identity) {
+                closed_identities.push(identity.clone());
+            }
+        }
+
+        input_refinements
+            .validate_refinement(
+                declared_output_types.iter(),
+                outputs.iter().map(|output| output.r#type().into_owned()),
+                closed_identities.as_slice(),
+            )
+            .map_err(ProgramError::from)
+            .map_err(Into::into)
     }
 
     /// Returns whether this executable has no captures, needs no stateful call, and has a public boundary that matches
@@ -1262,7 +1311,7 @@ mod tests {
 
     use crate::compilation::functions::{compile_statefully, stage};
     use crate::lowering::programs::MlirProgramBoundaryMapping;
-    use crate::sessions::tests::{domain_mesh, two_device_mesh};
+    use crate::sessions::tests::{domain_mesh, f32_vector, two_device_mesh};
     use crate::tests::{cpu_client, device_mesh_2x2, execution_client};
     use crate::{Array, CompilationOptions, Error, ProfileGuidedOptimizationOptions, Session, StagedFunction};
 
@@ -1599,6 +1648,62 @@ mod tests {
         let program = stateful.executable().compiled_program();
         assert_eq!(program.invocation().logical_output_shardings().len(), 2);
         assert_eq!(program.output_shardings(), &program.invocation().logical_output_shardings()[..1]);
+    }
+
+    #[test]
+    fn test_compiled_program_validate_output_types() {
+        let compile_identity = |session: &Session, mesh: &DeviceMesh, input_type: ArrayType| {
+            let staged =
+                stage::<ArrayType, ArrayType, _>(|input| input, input_type, CompilationOptions::new(mesh.clone()))
+                    .unwrap();
+            let lowered = session.lower_staged_program(staged.staged_program(), None).unwrap();
+            session.compile_program(&lowered).unwrap()
+        };
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let output = f32_vector(&session, &mesh, &[1.0, 2.0]);
+        let outputs = std::slice::from_ref(&output);
+        let program = compile_identity(&session, &mesh, output.r#type().into_owned());
+        let extent = DimensionVariable::new("extent", DimensionBounds::non_negative(Some(9)).unwrap());
+        let bounded_type = ArrayType::new(DataType::F32, Shape::new(vec![extent.into()]))
+            .with_sharding(output.sharding().clone())
+            .unwrap();
+        let bounded = compile_identity(&session, &mesh, bounded_type);
+
+        // The public result can have its declared type or refine a dynamic extent within its bound.
+        assert_eq!(program.validate_output_types(outputs), Ok(()));
+        assert_eq!(bounded.validate_output_types(outputs), Ok(()));
+
+        assert_eq!(
+            program.validate_output_types(&[]),
+            Err(ProgramError::InvalidOutputCount { expected: 1, actual: 0 }.into()),
+        );
+        let wrong_shape = f32_vector(&session, &mesh, &[1.0, 2.0, 3.0]);
+        let rejection = |program: &CompiledProgram, output: &Array| {
+            Err(Error::from(ProgramError::InvalidArgument {
+                message: format!(
+                    "runtime output type `{}` does not refine declared type `{}`",
+                    output.r#type(),
+                    program.output_types()[0],
+                ),
+            }))
+        };
+        assert_eq!(
+            program.validate_output_types(std::slice::from_ref(&wrong_shape)),
+            rejection(&program, &wrong_shape),
+        );
+
+        // The public result must have the declared sharding over explicit mesh axes.
+        let client = cpu_client(2);
+        let mesh = two_device_mesh(client, MeshAxisType::Explicit);
+        let session = Session::builder().client(client).build().unwrap();
+        let replicated = f32_vector(&session, &mesh, &[1.0, 2.0]);
+        let split = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let declared = ArrayType::new_static(DataType::F32, [2]).with_sharding(split).unwrap();
+        let sharded = compile_identity(&session, &mesh, declared);
+        let outputs = std::slice::from_ref(&replicated);
+        assert_eq!(sharded.validate_output_types(outputs), rejection(&sharded, &replicated));
     }
 
     #[test]

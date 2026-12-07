@@ -24,7 +24,7 @@ use crate::compilation::profiling::{
 };
 use crate::compilation::programs::CompiledProgram;
 use crate::compilation::{CompilationError, ProgramBoundarySide};
-use crate::execution::{validate_input_type, validate_output_types};
+use crate::execution::validate_input_type;
 use crate::{Array, Constant, Error, ExecutionError, Operation, Session, Type, Value};
 
 /// Tracer exposed by the public XLA compilation facade over arrays.
@@ -850,7 +850,7 @@ where
         let execution = session.execute_program_async(self.function.compiled_program(), inputs)?;
         let (flat_outputs, fence) = execution.into_parts();
 
-        validate_output_types(self.function.compiled_program().output_types(), flat_outputs.as_slice())?;
+        self.function.compiled_program().validate_output_types(flat_outputs.as_slice())?;
 
         let outputs = ProgramParameterValues::<Output, Value>::from_parameters(
             self.function.output_structure().clone(),

@@ -128,7 +128,7 @@ use ryft_mlir::{
 };
 
 use crate::compilation::domains::commits_public_outputs;
-use crate::execution::{validate_committed_input_devices, validate_input_clients, validate_input_reduction};
+use crate::execution::{validate_committed_input_devices, validate_input_reduction};
 use crate::lowering::contexts::{PrivateFunctionBody, PrivateFunctionProgram, ProgramLoweringContext};
 use crate::lowering::programs::{
     CallTraversal, ProgramInlineLoweringExtension, ProgramLoweringAnalysisExtension, ProgramSessionConstants,
@@ -422,7 +422,7 @@ impl<'o> PreparedEagerCall<'o> {
         let unread = unread_inputs.as_deref();
         let read_arrays = inputs.iter().enumerate().map(|(index, input)| read_array(unread, index, input));
 
-        validate_input_clients(session, read_arrays, call.capture_count())?;
+        session.validate_input_clients(read_arrays, call.capture_count())?;
 
         let interface = callee.interface();
         let declared = interface.input_types();

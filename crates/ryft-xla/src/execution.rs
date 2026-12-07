@@ -605,6 +605,22 @@ impl Session {
         }
     }
 
+    /// Validates that each array among `logical_inputs` belongs to this session's PJRT client. The first
+    /// `capture_count` positions are captures, and [`None`] skips a position. Distinct clients can use the same
+    /// device IDs, so both eager calls and executable invocations check client identity before passing buffers to PJRT.
+    pub(crate) fn validate_input_clients<'o>(
+        &self,
+        logical_inputs: impl IntoIterator<Item = Option<&'o Array>>,
+        capture_count: usize,
+    ) -> Result<(), ExecutionError> {
+        let foreign = |input: Option<&Array>| input.is_some_and(|input| !std::ptr::eq(input.client(), self.client()));
+        match logical_inputs.into_iter().position(foreign) {
+            Some(index) if index < capture_count => Err(ExecutionError::CaptureClientMismatch { index }),
+            Some(index) => Err(ExecutionError::InputClientMismatch { index: index - capture_count }),
+            None => Ok(()),
+        }
+    }
+
     /// Enqueues a stateless `program` and returns its possibly still pending flat outputs together with the fence of
     /// the whole execution, which also reports a failure of the producer of an input (refer to
     /// `Self::submit_executable`). Programs with external reference state must flow through the stateful call
@@ -642,7 +658,7 @@ impl Session {
         // Static outputs cannot disagree with the input refinements, so only builds with debug assertions re-validate
         // them.
         if program.execution_metadata().logical_output_metadata.is_none() || cfg!(debug_assertions) {
-            validate_output_refinements(program, &input_refinements, program.logical_output_types(), &outputs)?;
+            program.validate_output_refinements(&input_refinements, program.logical_output_types(), &outputs)?;
         }
         if executable_outputs.iter().any(Option::is_some) {
             return Err(ProgramError::MalformedProgram("executable returned an unclaimed output".to_string()).into());
@@ -687,7 +703,7 @@ impl Session {
             execution.fence().block_until_ready()?;
         }
         let (outputs, fence) = execution.into_parts();
-        validate_output_types(program.output_types(), &outputs)?;
+        program.validate_output_types(&outputs)?;
         Ok((outputs.into_iter().map(Value::Array).collect(), fence))
     }
 
@@ -737,7 +753,7 @@ impl Session {
         // Check every input, captures included, before anything observes, erases, converts, or donates it. The session
         // owns the program (refer to `Self::validate_program_owner`).
         let checked = logical_inputs.iter().enumerate().map(|(index, input)| (!is_unread(index)).then_some(input));
-        validate_input_clients(self, checked, program.invocation().capture_count())?;
+        self.validate_input_clients(checked, program.invocation().capture_count())?;
         // Outputs are committed when a public input is (refer to `Self::reconstruct_outputs`), which is decided here,
         // once, for every execution path. An input that the executable never reads (refer to
         // `CompilationOptions::with_keep_unused` and `CompilationOptions::with_unread_inputs`) commits nothing.
@@ -2062,42 +2078,20 @@ impl StatefulCompilationDomain for Session {
                     0..program.invocation().output_count(),
                     output_commitment,
                 )?;
-                validate_output_refinements(program, &input_refinements, program.output_types(), &public_outputs)?;
+                program.validate_output_refinements(&input_refinements, program.output_types(), &public_outputs)?;
                 if executable_outputs.iter().any(Option::is_some) {
                     return Err(
                         ProgramError::MalformedProgram("executable returned an unclaimed output".to_string()).into()
                     );
                 }
-                validate_output_types(program.output_types(), &public_outputs)?;
+                program.validate_output_types(&public_outputs)?;
                 Ok(public_outputs.into_iter().map(Value::Array).collect())
             })();
             Ok(StatefulExecution::pending(public_result, completion, |reason| {
                 Error::Execution(ExecutionError::AsynchronousFailure { reason })
             }))
         })();
-        match prepared {
-            Ok(execution) => execution,
-            Err(error) => StatefulExecution::ready(Err(error)),
-        }
-    }
-}
-
-/// Checks that every array among `logical_inputs`, whose first `capture_count` positions are captures, belongs to the
-/// PJRT client of `session`, where [`None`] marks an input that is not an array. The buffers of an array of another
-/// client must never reach PJRT, and nothing else tells them apart, because two clients can number their devices alike,
-/// so that the mesh, the sharding, and the layout of such an array can match those that a call expects. This is the
-/// client admission of every call boundary, of an execution and of an eager call, so that they reject such an array
-/// alike.
-pub(crate) fn validate_input_clients<'o>(
-    session: &Session,
-    logical_inputs: impl IntoIterator<Item = Option<&'o Array>>,
-    capture_count: usize,
-) -> Result<(), ExecutionError> {
-    let foreign = |input: Option<&Array>| input.is_some_and(|input| !std::ptr::eq(input.client(), session.client()));
-    match logical_inputs.into_iter().position(foreign) {
-        Some(index) if index < capture_count => Err(ExecutionError::CaptureClientMismatch { index }),
-        Some(index) => Err(ExecutionError::InputClientMismatch { index: index - capture_count }),
-        None => Ok(()),
+        prepared.unwrap_or_else(|error| StatefulExecution::ready(Err(error)))
     }
 }
 
@@ -2200,20 +2194,6 @@ pub(crate) fn validate_input_type(declared: &ArrayType, actual: &ArrayType) -> R
     }
 }
 
-/// Validates output arity and refinement of the declared logical output types, including sharding.
-pub(crate) fn validate_output_types(declared: &[ArrayType], outputs: &[Array]) -> Result<(), Error> {
-    check_count!("output", outputs, declared.len(), ProgramError);
-    for (declared, actual) in declared.iter().zip(outputs.iter().map(Typed::r#type)) {
-        if declared != actual.as_ref() && !declared.is_refined_by(actual.as_ref()) {
-            return Err(ProgramError::InvalidArgument {
-                message: format!("runtime output type `{actual}` does not refine declared type `{declared}`"),
-            }
-            .into());
-        }
-    }
-    Ok(())
-}
-
 /// Completion adapter for one submitted PJRT execution that implements the backend neutral
 /// [`ReferenceCompletionBackend`].
 struct ExecutionCompletion {
@@ -2288,35 +2268,6 @@ impl PreparedExecution {
         )?;
         Ok((arguments, input_fences, self.input_refinements))
     }
-}
-
-/// Validates reconstructed logical outputs against the runtime input refinements.
-fn validate_output_refinements(
-    program: &CompiledProgram,
-    input_refinements: &<ArrayType as CoreType>::Refinements,
-    declared_output_types: &[ArrayType],
-    outputs: &[Array],
-) -> Result<(), Error> {
-    let mut closed_identities = Vec::new();
-    for (_, identity) in program
-        .invocation()
-        .logical_input_types()
-        .iter()
-        .chain(program.logical_output_types().iter())
-        .flat_map(CoreType::identities)
-    {
-        if !closed_identities.contains(identity) {
-            closed_identities.push(identity.clone());
-        }
-    }
-    input_refinements
-        .validate_refinement(
-            declared_output_types.iter(),
-            outputs.iter().map(|output| output.r#type().into_owned()),
-            closed_identities.as_slice(),
-        )
-        .map_err(ProgramError::from)
-        .map_err(Into::into)
 }
 
 #[cfg(test)]
@@ -3304,6 +3255,118 @@ mod tests {
             other_session.validate_program_owner(compiled.program()),
             Err(Error::Execution(ExecutionError::ExecutableClientMismatch)),
         );
+    }
+
+    #[test]
+    fn test_session_validate_input_clients() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let other_client = other_cpu_client(1);
+        let other_session = Session::builder().client(other_client).build().unwrap();
+        let own = f32_scalar(&session, &mesh, 1.0);
+        let foreign = f32_scalar(&other_session, &domain_mesh(other_client, "x", 1), 2.0);
+
+        // A position without an array is never foreign, and the first foreign array is named by its position among
+        // the captures or among the public inputs that follow them.
+        assert_eq!(session.validate_input_clients([Some(&own), None, Some(&own)], 1), Ok(()));
+        assert_eq!(session.validate_input_clients([None, Some(&own)], 1), Ok(()));
+        assert_eq!(
+            session.validate_input_clients([Some(&own), None, Some(&foreign)], 1),
+            Err(ExecutionError::InputClientMismatch { index: 1 }),
+        );
+        assert_eq!(
+            session.validate_input_clients([Some(&foreign), Some(&foreign)], 1),
+            Err(ExecutionError::CaptureClientMismatch { index: 0 }),
+        );
+    }
+
+    #[test]
+    fn test_session_validate_input_clients_at_every_call_boundary() {
+        let client = cpu_client(1);
+        let other_client = other_cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let other_session = Session::builder().client(other_client).build().unwrap();
+
+        // Both clients number their only device 0 in process 0, so an array of the other client has the mesh, the
+        // sharding, and the layout that an executable of this client expects, and nothing but its client tells it
+        // apart from an array of this client.
+        let foreign_mesh = domain_mesh(other_client, "x", 1);
+        assert_eq!(foreign_mesh, mesh);
+        let local = f32_scalar(&session, &mesh, 1.0);
+        let foreign = f32_scalar(&other_session, &foreign_mesh, 2.0);
+        let input_error = Error::from(ExecutionError::InputClientMismatch { index: 0 });
+        let capture_error = Error::from(ExecutionError::CaptureClientMismatch { index: 0 });
+
+        // A program with one capture and one public input, which enter it as hidden and public inputs.
+        let scalar_type = replicated_scalar_type(&mesh, DataType::F32);
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let capture = builder.add_input(scalar_type.clone().into());
+        let input = builder.add_input(scalar_type.clone().into());
+        let program = builder
+            .build::<Vec<Constant>, Vec<Constant>>(vec![capture, input], vec![Placeholder; 2], vec![Placeholder; 2])
+            .unwrap();
+        let lowered = session.lower_program(&program, 1, &CompilationOptions::new(mesh.clone())).unwrap();
+        let compiled = session.compile_program(&lowered).unwrap();
+
+        // A public input of the other client.
+        let inputs = vec![local.clone(), foreign.clone()];
+        assert_eq!(session.prepare_execution(&compiled, inputs.clone(), &[]).err(), Some(input_error.clone()));
+        assert_eq!(session.execute_program_async(&compiled, inputs.clone()).err(), Some(input_error.clone()));
+        let values = inputs.into_iter().map(Value::Array).collect::<Vec<_>>();
+        assert_eq!(session.execute_statefully(&compiled, values).r#await().err(), Some(input_error.clone()));
+
+        // A capture of the other client.
+        let inputs = vec![foreign.clone(), local.clone()];
+        assert_eq!(session.prepare_execution(&compiled, inputs.clone(), &[]).err(), Some(capture_error.clone()));
+        assert_eq!(session.execute_program_async(&compiled, inputs.clone()).err(), Some(capture_error.clone()));
+        let values = inputs.into_iter().map(Value::Array).collect::<Vec<_>>();
+        assert_eq!(session.execute_statefully(&compiled, values).r#await().err(), Some(capture_error));
+
+        // Direct and asynchronous executions of a compiled function reject the input the same way. An eager call runs
+        // in the session of its first input, so the input of the other client comes second, and the placement decision
+        // of the call rejects it with the error of an execution before anything moves.
+        let add = compile::<(ArrayType, ArrayType), ArrayType, _>(
+            |(left, right)| left + right,
+            (scalar_type.clone(), scalar_type.clone()),
+            &session,
+            CompilationOptions::new(mesh.clone()),
+        )
+        .unwrap();
+        let second_error = ExecutionError::InputClientMismatch { index: 1 };
+        assert_eq!(
+            add.executable().execute(&session, (local.clone(), foreign.clone())).err(),
+            Some(Error::from(second_error.clone())),
+        );
+        assert_eq!(
+            add.executable().execute_async(&session, (local.clone(), foreign.clone())).err(),
+            Some(Error::from(second_error.clone())),
+        );
+        assert_eq!(
+            add.call((local.clone(), foreign.clone())).unwrap_err(),
+            ProgramError::InvalidArgument { message: second_error.to_string() },
+        );
+
+        // A stateful execution rejects a public input of the other client before it binds its references, which
+        // keep their state.
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let reference = builder.add_input(Type::Reference(ReferenceType::new(scalar_type.clone())));
+        let update = builder.add_input(Type::Array(scalar_type));
+        builder
+            .add_instruction(ReferenceAddUpdateOperation::new(), Vec::new(), vec![reference, update], None)
+            .unwrap();
+        let program: FlatProgram<Session> =
+            builder.build::<Vec<Constant>, Vec<Constant>>(Vec::new(), vec![Placeholder; 2], Vec::new()).unwrap();
+        let lowered = session.lower_program(&program, 1, &CompilationOptions::new(mesh.clone())).unwrap();
+        let compiled = session.compile_program(&lowered).unwrap();
+        let holder = ArrayReference::new(f32_scalar(&session, &mesh, 1.0));
+        let reference = Value::Reference(Reference::new(holder.clone(), session.clone()));
+        assert_eq!(
+            session.execute_statefully(&compiled, vec![reference, Value::Array(foreign)]).r#await().err(),
+            Some(input_error),
+        );
+        assert_eq!(read_first_shard::<f32>(client, &holder.read().unwrap()), vec![1.0]);
     }
 
     #[test]
@@ -6925,118 +6988,6 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_input_clients() {
-        let client = cpu_client(1);
-        let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap();
-        let other_client = other_cpu_client(1);
-        let other_session = Session::builder().client(other_client).build().unwrap();
-        let own = f32_scalar(&session, &mesh, 1.0);
-        let foreign = f32_scalar(&other_session, &domain_mesh(other_client, "x", 1), 2.0);
-
-        // A position without an array is never foreign, and the first foreign array is named by its position among
-        // the captures or among the public inputs that follow them.
-        assert_eq!(validate_input_clients(&session, [Some(&own), None, Some(&own)], 1), Ok(()));
-        assert_eq!(validate_input_clients(&session, [None, Some(&own)], 1), Ok(()));
-        assert_eq!(
-            validate_input_clients(&session, [Some(&own), None, Some(&foreign)], 1),
-            Err(ExecutionError::InputClientMismatch { index: 1 }),
-        );
-        assert_eq!(
-            validate_input_clients(&session, [Some(&foreign), Some(&foreign)], 1),
-            Err(ExecutionError::CaptureClientMismatch { index: 0 }),
-        );
-    }
-
-    #[test]
-    fn test_validate_input_clients_at_every_call_boundary() {
-        let client = cpu_client(1);
-        let other_client = other_cpu_client(1);
-        let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap();
-        let other_session = Session::builder().client(other_client).build().unwrap();
-
-        // Both clients number their only device 0 in process 0, so an array of the other client has the mesh, the
-        // sharding, and the layout that an executable of this client expects, and nothing but its client tells it
-        // apart from an array of this client.
-        let foreign_mesh = domain_mesh(other_client, "x", 1);
-        assert_eq!(foreign_mesh, mesh);
-        let local = f32_scalar(&session, &mesh, 1.0);
-        let foreign = f32_scalar(&other_session, &foreign_mesh, 2.0);
-        let input_error = Error::from(ExecutionError::InputClientMismatch { index: 0 });
-        let capture_error = Error::from(ExecutionError::CaptureClientMismatch { index: 0 });
-
-        // A program with one capture and one public input, which enter it as hidden and public inputs.
-        let scalar_type = replicated_scalar_type(&mesh, DataType::F32);
-        let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let capture = builder.add_input(scalar_type.clone().into());
-        let input = builder.add_input(scalar_type.clone().into());
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![capture, input], vec![Placeholder; 2], vec![Placeholder; 2])
-            .unwrap();
-        let lowered = session.lower_program(&program, 1, &CompilationOptions::new(mesh.clone())).unwrap();
-        let compiled = session.compile_program(&lowered).unwrap();
-
-        // A public input of the other client.
-        let inputs = vec![local.clone(), foreign.clone()];
-        assert_eq!(session.prepare_execution(&compiled, inputs.clone(), &[]).err(), Some(input_error.clone()));
-        assert_eq!(session.execute_program_async(&compiled, inputs.clone()).err(), Some(input_error.clone()));
-        let values = inputs.into_iter().map(Value::Array).collect::<Vec<_>>();
-        assert_eq!(session.execute_statefully(&compiled, values).r#await().err(), Some(input_error.clone()));
-
-        // A capture of the other client.
-        let inputs = vec![foreign.clone(), local.clone()];
-        assert_eq!(session.prepare_execution(&compiled, inputs.clone(), &[]).err(), Some(capture_error.clone()));
-        assert_eq!(session.execute_program_async(&compiled, inputs.clone()).err(), Some(capture_error.clone()));
-        let values = inputs.into_iter().map(Value::Array).collect::<Vec<_>>();
-        assert_eq!(session.execute_statefully(&compiled, values).r#await().err(), Some(capture_error));
-
-        // Direct and asynchronous executions of a compiled function reject the input the same way. An eager call runs
-        // in the session of its first input, so the input of the other client comes second, and the placement decision
-        // of the call rejects it with the error of an execution before anything moves.
-        let add = compile::<(ArrayType, ArrayType), ArrayType, _>(
-            |(left, right)| left + right,
-            (scalar_type.clone(), scalar_type.clone()),
-            &session,
-            CompilationOptions::new(mesh.clone()),
-        )
-        .unwrap();
-        let second_error = ExecutionError::InputClientMismatch { index: 1 };
-        assert_eq!(
-            add.executable().execute(&session, (local.clone(), foreign.clone())).err(),
-            Some(Error::from(second_error.clone())),
-        );
-        assert_eq!(
-            add.executable().execute_async(&session, (local.clone(), foreign.clone())).err(),
-            Some(Error::from(second_error.clone())),
-        );
-        assert_eq!(
-            add.call((local.clone(), foreign.clone())).unwrap_err(),
-            ProgramError::InvalidArgument { message: second_error.to_string() },
-        );
-
-        // A stateful execution rejects a public input of the other client before it binds its references, which
-        // keep their state.
-        let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let reference = builder.add_input(Type::Reference(ReferenceType::new(scalar_type.clone())));
-        let update = builder.add_input(Type::Array(scalar_type));
-        builder
-            .add_instruction(ReferenceAddUpdateOperation::new(), Vec::new(), vec![reference, update], None)
-            .unwrap();
-        let program: FlatProgram<Session> =
-            builder.build::<Vec<Constant>, Vec<Constant>>(Vec::new(), vec![Placeholder; 2], Vec::new()).unwrap();
-        let lowered = session.lower_program(&program, 1, &CompilationOptions::new(mesh.clone())).unwrap();
-        let compiled = session.compile_program(&lowered).unwrap();
-        let holder = ArrayReference::new(f32_scalar(&session, &mesh, 1.0));
-        let reference = Value::Reference(Reference::new(holder.clone(), session.clone()));
-        assert_eq!(
-            session.execute_statefully(&compiled, vec![reference, Value::Array(foreign)]).r#await().err(),
-            Some(input_error),
-        );
-        assert_eq!(read_first_shard::<f32>(client, &holder.read().unwrap()), vec![1.0]);
-    }
-
-    #[test]
     fn test_validate_committed_input_devices() {
         let client = cpu_client(2);
         let mesh = two_device_mesh(client, MeshAxisType::Auto);
@@ -7279,52 +7230,5 @@ mod tests {
         assert_eq!(validate_input_type(&declared, &actual), rejection(&declared, &actual));
         let (declared, actual) = (vector_type(2, &replicated), vector_type(3, &replicated));
         assert_eq!(validate_input_type(&declared, &actual), rejection(&declared, &actual));
-    }
-
-    #[test]
-    fn test_validate_output_types() {
-        let client = cpu_client(1);
-        let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap();
-        let output = f32_vector(&session, &mesh, &[1.0, 2.0]);
-        let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
-
-        // An output of the declared type or of one that refines it is admitted.
-        assert_eq!(validate_output_types(&[replicated_vector_type(&mesh, 2)], std::slice::from_ref(&output)), Ok(()));
-        assert_eq!(validate_output_types(&[bounded_vector_type(replicated)], std::slice::from_ref(&output)), Ok(()));
-
-        // The count and the refinement of every output are checked.
-        assert_eq!(
-            validate_output_types(&[], std::slice::from_ref(&output)),
-            Err(Error::from(ProgramError::InvalidOutputCount { expected: 0, actual: 1 })),
-        );
-        let declared = replicated_vector_type(&mesh, 3);
-        assert_eq!(
-            validate_output_types(std::slice::from_ref(&declared), std::slice::from_ref(&output)),
-            Err(Error::from(ProgramError::InvalidArgument {
-                message: format!(
-                    "runtime output type `{}` does not refine declared type `{declared}`",
-                    output.r#type(),
-                ),
-            })),
-        );
-
-        // Unlike an input type, an output type is checked with its sharding, so an output that is replicated where its
-        // declared type is split over an explicit axis is rejected.
-        let client = cpu_client(2);
-        let mesh = two_device_mesh(client, MeshAxisType::Explicit);
-        let session = Session::builder().client(client).build().unwrap();
-        let output = f32_vector(&session, &mesh, &[1.0, 2.0]);
-        let split = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
-        let declared = ArrayType::new_static(DataType::F32, [2]).with_sharding(split).unwrap();
-        assert_eq!(
-            validate_output_types(std::slice::from_ref(&declared), std::slice::from_ref(&output)),
-            Err(Error::from(ProgramError::InvalidArgument {
-                message: format!(
-                    "runtime output type `{}` does not refine declared type `{declared}`",
-                    output.r#type(),
-                ),
-            })),
-        );
     }
 }
