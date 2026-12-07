@@ -19,6 +19,7 @@ use thiserror::Error;
 use crate::compilation::domains::CompilationCacheDomain;
 use crate::compilation::exchange::{
     CompilationArtifactExchange, CompilationArtifactExchangeError, CompilationArtifactExchangePolicy,
+    CompilationArtifactExchangeRequirementError,
 };
 use crate::compilation::functions::accumulate_duration;
 use crate::programs::ProgramError;
@@ -941,7 +942,10 @@ impl<'o, C: CompilationCacheDomain> CompilationCache<'o, C> {
                         },
                         duration: Duration::ZERO,
                     });
-                    self.require_exchange_or_record_fallback("domain does not provide a persistent compilation key")?;
+                    self.require_exchange_or_record_fallback(
+                        "domain does not provide a persistent compilation key",
+                        false,
+                    )?;
                     None
                 }
                 (Some((exchange, timeout)), Some(key)) => {
@@ -1023,7 +1027,7 @@ impl<'o, C: CompilationCacheDomain> CompilationCache<'o, C> {
             CompilationArtifactExchangeError::Incompatible { .. } => {
                 (&self.statistics.exchange_errors, CompilationStepError::Incompatible { message: message.clone() })
             }
-            CompilationArtifactExchangeError::Failed { .. } => {
+            CompilationArtifactExchangeError::Failed { .. } | CompilationArtifactExchangeError::LeaderFailed { .. } => {
                 (&self.statistics.exchange_errors, CompilationStepError::ExchangeFailed { message: message.clone() })
             }
         };
@@ -1032,6 +1036,7 @@ impl<'o, C: CompilationCacheDomain> CompilationCache<'o, C> {
             CompilationStep::ExchangeCompatibilityValidation { outcome: CompilationStepOutcome::Failed(reason) },
             compatibility_start,
             message.as_str(),
+            error.is_transient(),
         )?;
         Ok(false)
     }
@@ -1105,6 +1110,7 @@ impl<'o, C: CompilationCacheDomain> CompilationCache<'o, C> {
                     },
                     exchange_start,
                     "timed out waiting for a compilation artifact",
+                    true,
                 )?;
                 return Ok(None);
             }
@@ -1118,6 +1124,7 @@ impl<'o, C: CompilationCacheDomain> CompilationCache<'o, C> {
                     },
                     exchange_start,
                     message.as_str(),
+                    false,
                 )?;
                 return Ok(None);
             }
@@ -1131,6 +1138,23 @@ impl<'o, C: CompilationCacheDomain> CompilationCache<'o, C> {
                     },
                     exchange_start,
                     message.as_str(),
+                    true,
+                )?;
+                return Ok(None);
+            }
+            Err(error @ CompilationArtifactExchangeError::LeaderFailed { .. }) => {
+                // The failure that the leader published is the record for this key, so waiting again cannot help.
+                let message = error.to_string();
+                self.record_exchange_fallback(
+                    &self.statistics.exchange_errors,
+                    CompilationStep::ExchangeReceive {
+                        outcome: CompilationLookupOutcome::Failed(CompilationStepError::ReadFailed {
+                            message: message.clone(),
+                        }),
+                    },
+                    exchange_start,
+                    message.as_str(),
+                    false,
                 )?;
                 return Ok(None);
             }
@@ -1149,6 +1173,7 @@ impl<'o, C: CompilationCacheDomain> CompilationCache<'o, C> {
                         );
                         self.require_exchange_or_record_fallback(
                             format!("received compilation artifact is incompatible: {error}").as_str(),
+                            false,
                         )?;
                         return Ok(None);
                     }
@@ -1169,7 +1194,7 @@ impl<'o, C: CompilationCacheDomain> CompilationCache<'o, C> {
                     exchange_start.elapsed(),
                     &self.statistics.exchange_nanoseconds,
                 );
-                self.require_exchange_or_record_fallback("received compilation artifact is incompatible")?;
+                self.require_exchange_or_record_fallback("received compilation artifact is incompatible", false)?;
                 Ok(None)
             }
             Err(error) => {
@@ -1218,7 +1243,7 @@ impl<'o, C: CompilationCacheDomain> CompilationCache<'o, C> {
                     },
                     duration: publish_start.elapsed(),
                 });
-                self.require_exchange_or_record_fallback(error.to_string().as_str())
+                self.require_exchange_or_record_fallback(error.to_string().as_str(), error.is_transient())
             }
         }
     }
@@ -1370,7 +1395,7 @@ impl<'o, C: CompilationCacheDomain> CompilationCache<'o, C> {
                         duration,
                     });
                     self.publish_failure_to_exchange(exchange, CompilationStepError::Unsupported, message);
-                    self.require_exchange_or_record_fallback(message)?;
+                    self.require_exchange_or_record_fallback(message, false)?;
                 }
             }
             Err(error) => {
@@ -1418,28 +1443,32 @@ impl<'o, C: CompilationCacheDomain> CompilationCache<'o, C> {
     ///   - `step`: Exchange step and its lookup or completion result.
     ///   - `start`: Instant at which the exchange step started.
     ///   - `message`: Description of the miss used in the error returned when the policy requires sharing.
+    ///   - `is_transient`: Whether repeating the compilation may obtain the artifact, as recorded in that error.
     fn record_exchange_fallback(
         &self,
         counter: &AtomicU64,
         step: CompilationStep,
         start: Instant,
         message: &str,
+        is_transient: bool,
     ) -> Result<(), C::Error> {
         counter.fetch_add(1, Ordering::Relaxed);
         self.record_duration(step, start.elapsed(), &self.statistics.exchange_nanoseconds);
-        self.require_exchange_or_record_fallback(message)
+        self.require_exchange_or_record_fallback(message, is_transient)
     }
 
-    /// Returns an error describing `message` when the exchange policy requires sharing,
-    /// and otherwise counts a fallback to local compilation.
-    fn require_exchange_or_record_fallback(&self, message: &str) -> Result<(), C::Error> {
+    /// Returns a [`CompilationArtifactExchangeRequirementError`] describing `message` when the exchange policy requires
+    /// sharing, and otherwise counts a fallback to local compilation. `is_transient` records in that error whether
+    /// repeating the compilation may satisfy the requirement.
+    fn require_exchange_or_record_fallback(&self, message: &str, is_transient: bool) -> Result<(), C::Error> {
         if self.artifact_exchange_policy.permits_local_fallback() {
             self.statistics.exchange_fallbacks.fetch_add(1, Ordering::Relaxed);
             Ok(())
         } else {
-            Err(ProgramError::InvalidArgument {
-                message: format!("compilation artifact exchange requirement was not satisfied: {message}"),
-            }
+            Err(ProgramError::custom(CompilationArtifactExchangeRequirementError {
+                message: message.to_string(),
+                is_transient,
+            })
             .into())
         }
     }
@@ -2372,7 +2401,7 @@ mod tests {
             match artifacts.get(key).cloned() {
                 None => Ok(None),
                 Some(Ok(artifact)) => Ok(Some(artifact)),
-                Some(Err(message)) => Err(CompilationArtifactExchangeError::Failed { message }),
+                Some(Err(message)) => Err(CompilationArtifactExchangeError::LeaderFailed { message }),
             }
         }
     }
@@ -3130,9 +3159,10 @@ mod tests {
         let start = Instant::now();
         assert_eq!(
             compile_with(&follower_context, &TestDomain::persistent(), 9, move || Ok(TestCompiledProgram(59))).err(),
-            Some(ProgramError::InvalidArgument {
-                message: format!("compilation artifact exchange requirement was not satisfied: {producer_error}"),
-            }),
+            Some(ProgramError::custom(CompilationArtifactExchangeRequirementError {
+                message: format!("compilation artifact exchange leader failed: {producer_error}"),
+                is_transient: false,
+            })),
         );
         assert!(start.elapsed() < Duration::from_secs(1));
         assert_eq!(follower_context.statistics().exchange_errors, 1);
@@ -3169,9 +3199,9 @@ mod tests {
                 CompilationStep::ExchangeCompatibilityValidation { outcome: CompilationStepOutcome::Succeeded },
                 CompilationStep::ExchangeReceive {
                     outcome: CompilationLookupOutcome::Failed(CompilationStepError::ReadFailed {
-                        message:
-                            "compilation artifact exchange failed: encountered malformed program: expected test failure"
-                                .to_string()
+                        message: "compilation artifact exchange leader failed: encountered malformed program: \
+                            expected test failure"
+                            .to_string(),
                     }),
                 },
             ],
@@ -3573,11 +3603,10 @@ mod tests {
 
         assert_eq!(
             result.err(),
-            Some(ProgramError::InvalidArgument {
-                message: "compilation artifact exchange requirement was not satisfied: \
-                    compilation artifact exchange is incompatible: expected exchange incompatibility"
-                    .to_string(),
-            }),
+            Some(ProgramError::custom(CompilationArtifactExchangeRequirementError {
+                message: "compilation artifact exchange is incompatible: expected exchange incompatibility".to_string(),
+                is_transient: false,
+            })),
         );
         assert_eq!(context.statistics().exchange_errors, 1);
         assert_eq!(context.statistics().compilations, 0);
@@ -3674,11 +3703,10 @@ mod tests {
 
         assert_eq!(
             result.err(),
-            Some(ProgramError::InvalidArgument {
-                message: "compilation artifact exchange requirement was not satisfied: \
-                    domain does not provide a persistent compilation key"
-                    .to_string(),
-            }),
+            Some(ProgramError::custom(CompilationArtifactExchangeRequirementError {
+                message: "domain does not provide a persistent compilation key".to_string(),
+                is_transient: false,
+            })),
         );
         assert!(start.elapsed() < Duration::from_secs(1));
         assert_eq!(context.statistics().compilations, 0);
@@ -3715,11 +3743,10 @@ mod tests {
 
         assert_eq!(
             result.err(),
-            Some(ProgramError::InvalidArgument {
-                message: "compilation artifact exchange requirement was not satisfied: \
-                    timed out waiting for a compilation artifact"
-                    .to_string(),
-            }),
+            Some(ProgramError::custom(CompilationArtifactExchangeRequirementError {
+                message: "timed out waiting for a compilation artifact".to_string(),
+                is_transient: true,
+            })),
         );
         assert_eq!(context.statistics().compilations, 0);
         assert_eq!(context.statistics().exchange_timeouts, 1);
@@ -4158,11 +4185,11 @@ mod tests {
             follower_context(CompilationArtifactExchangePolicy::RequireSharing { timeout: Duration::from_secs(1) });
         assert_eq!(
             context.compile(&TestDomain::persistent(), &lowered),
-            Err(ProgramError::InvalidArgument {
-                message: "compilation artifact exchange requirement was not satisfied: received compilation artifact \
-                    is incompatible: cached program 2 cannot serve 1 outputs"
+            Err(ProgramError::custom(CompilationArtifactExchangeRequirementError {
+                message: "received compilation artifact is incompatible: cached program 2 cannot serve 1 outputs"
                     .to_string(),
-            }),
+                is_transient: false,
+            })),
         );
         assert_eq!(context.statistics().compilations, 0);
     }

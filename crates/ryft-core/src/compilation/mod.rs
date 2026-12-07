@@ -191,7 +191,10 @@ pub use domains::{
     AnalyzableCompilationDomain, CompilationCacheDomain, CompilationDomain, Compile, DispatchInputs,
     DispatchKeyDifference, StatefulCompilationDomain, jit, jit_with_options, jit_with_options_and_capacity, stage,
 };
-pub use exchange::{CompilationArtifactExchange, CompilationArtifactExchangeError, CompilationArtifactExchangePolicy};
+pub use exchange::{
+    CompilationArtifactExchange, CompilationArtifactExchangeError, CompilationArtifactExchangePolicy,
+    CompilationArtifactExchangeRequirementError,
+};
 pub use functions::{
     CompilationTracer, CompiledFunction, CompiledFunctionDispatcher, DispatchCacheKind, DispatchMissExplanation,
     DispatchMissReason, DispatcherStatistics, ExecutableFunction, LoweredFunction, StagedFunction, StagedProgram,

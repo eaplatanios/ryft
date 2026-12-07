@@ -53,6 +53,7 @@ use ryft_pjrt::{
     DistributedRuntimeServiceOptions, KeyValueStore, Plugin,
 };
 
+use crate::compilation::profiling::ProfileGuidedOptimizationAgreementRegistry;
 use crate::{Error, FromPjrt};
 
 /// Maximum number of artifact bytes that one key-value store record of a compilation artifact exchange holds.
@@ -211,6 +212,7 @@ impl DistributedRuntime {
                 key_value_store,
                 launch_id,
                 key_prefix_counts: Mutex::new(HashMap::new()),
+                profile_guided_optimization_agreements: ProfileGuidedOptimizationAgreementRegistry::default(),
                 process_index: process_index as ProcessIndex,
                 process_count: process_count as usize,
                 request_timeout,
@@ -274,10 +276,10 @@ impl DistributedRuntime {
     /// observes an announcement for its key. Its compatibility validation then times out, and the configured
     /// exchange policy decides whether it compiles locally.
     ///
-    /// The sharded auto-tuning of XLA on CUDA and ROCm makes every process that compiles a program wait for
-    /// the auto-tuning results of the other processes, which they only produce when they compile it too. A
-    /// [`Session`](crate::Session) whose compilation cache shares compiled artifacts therefore turns sharded
-    /// auto-tuning off, unless its compilation options set the option `xla_gpu_shard_autotuning`.
+    /// The sharded auto-tuning of XLA on CUDA and ROCm makes every process that compiles a program wait for the
+    /// auto-tuning results of the other processes, which they only produce when they compile it too. Multi-process GPU
+    /// compilations in a [`Session`](crate::Session) therefore turn sharded auto-tuning off by default, unless the
+    /// compilation options explicitly set the option `xla_gpu_shard_autotuning`.
     #[inline]
     pub fn new_compilation_artifact_exchange(&self) -> Arc<dyn CompilationArtifactExchange> {
         Arc::new(DistributedCompilationArtifactExchange {
@@ -317,6 +319,13 @@ impl DistributedRuntime {
     #[inline]
     pub(crate) fn is_same_runtime(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.state, &other.state)
+    }
+
+    /// Returns the registry of the profile-guided optimization agreements of the programs whose processes agree
+    /// through this runtime, which all of its sessions share.
+    #[inline]
+    pub(crate) fn profile_guided_optimization_agreements(&self) -> &ProfileGuidedOptimizationAgreementRegistry {
+        &self.state.profile_guided_optimization_agreements
     }
 
     /// Reserves a key prefix in the key-value store of this runtime for one instance of the coordination protocol
@@ -468,6 +477,10 @@ struct DistributedRuntimeState {
     /// Number of key prefixes that [`DistributedRuntime::reserve_key_prefix`] reserved so far for each protocol.
     key_prefix_counts: Mutex<HashMap<&'static str, u64>>,
 
+    /// Profile-guided optimization agreements of the programs whose processes agree through this runtime, which all
+    /// of its sessions share.
+    profile_guided_optimization_agreements: ProfileGuidedOptimizationAgreementRegistry,
+
     /// Index of this process among the processes of the job.
     process_index: ProcessIndex,
 
@@ -539,6 +552,17 @@ impl DistributedCompilationArtifactExchange {
             Err(error) => Err(CompilationArtifactExchangeError::Failed { message: error.to_string() }),
         }
     }
+
+    /// Reads the value stored under `key`, waiting up to `timeout` for it. A zero `timeout` reads without waiting,
+    /// because the blocking read of the coordination store reports an expired deadline for a zero timeout even when
+    /// the value is stored.
+    fn get(&self, key: &[u8], timeout: Duration) -> Result<Vec<u8>, ryft_pjrt::Error> {
+        if timeout.is_zero() {
+            self.runtime.key_value_store.try_get(key)
+        } else {
+            self.runtime.key_value_store.get(key, timeout)
+        }
+    }
 }
 
 impl CompilationArtifactExchange for DistributedCompilationArtifactExchange {
@@ -594,10 +618,19 @@ impl CompilationArtifactExchange for DistributedCompilationArtifactExchange {
             return self.put_if_absent(&self.key(key, b"preflight/manifest"), manifest.as_slice());
         }
 
+        // A zero timeout looks the announcement up without waiting, and a positive one bounds both reads together.
         let start = Instant::now();
         let get = |suffix: &[u8]| -> Result<Vec<u8>, CompilationArtifactExchangeError> {
-            let remaining = timeout.checked_sub(start.elapsed()).ok_or(CompilationArtifactExchangeError::TimedOut)?;
-            self.runtime.key_value_store.get(&self.key(key, suffix), remaining).map_err(|error| match error {
+            let remaining = if timeout.is_zero() {
+                Duration::ZERO
+            } else {
+                timeout
+                    .checked_sub(start.elapsed())
+                    .filter(|remaining| !remaining.is_zero())
+                    .ok_or(CompilationArtifactExchangeError::TimedOut)?
+            };
+
+            self.get(&self.key(key, suffix), remaining).map_err(|error| match error {
                 ryft_pjrt::Error::NotFound { .. } | ryft_pjrt::Error::DeadlineExceeded { .. } => {
                     CompilationArtifactExchangeError::TimedOut
                 }
@@ -653,7 +686,8 @@ impl CompilationArtifactExchange for DistributedCompilationArtifactExchange {
 
         // Every artifact published for one key is interchangeable, so a key whose artifact is already published (e.g.,
         // because the leader compiled it again after evicting it) needs no new publication. A terminal failure that
-        // was already published for the key cannot be replaced, because the store never overwrites values.
+        // was already published for the key cannot be replaced, because the store never overwrites values, so the
+        // publication reports that failure as a receiver of the key would.
         match self.runtime.key_value_store.try_get(&self.key(key, b"manifest")) {
             Ok(manifest) => {
                 let manifest: CompilationArtifactManifest =
@@ -664,9 +698,7 @@ impl CompilationArtifactExchange for DistributedCompilationArtifactExchange {
                     })?;
                 return match manifest.failure {
                     None => Ok(()),
-                    Some(_) => Err(CompilationArtifactExchangeError::Failed {
-                        message: "a terminal failure was already published for this compilation key".to_string(),
-                    }),
+                    Some(message) => Err(CompilationArtifactExchangeError::LeaderFailed { message }),
                 };
             }
             Err(ryft_pjrt::Error::NotFound { .. }) => {}
@@ -714,7 +746,7 @@ impl CompilationArtifactExchange for DistributedCompilationArtifactExchange {
 
     fn receive(&self, key: &[u8], timeout: Duration) -> Result<Option<Vec<u8>>, CompilationArtifactExchangeError> {
         let start = Instant::now();
-        let manifest = match self.runtime.key_value_store.get(&self.key(key, b"manifest"), timeout) {
+        let manifest = match self.get(&self.key(key, b"manifest"), timeout) {
             Ok(manifest) => manifest,
             Err(ryft_pjrt::Error::NotFound { .. } | ryft_pjrt::Error::DeadlineExceeded { .. }) => return Ok(None),
             Err(error) => return Err(CompilationArtifactExchangeError::Failed { message: error.to_string() }),
@@ -731,9 +763,7 @@ impl CompilationArtifactExchange for DistributedCompilationArtifactExchange {
         }
 
         if let Some(message) = manifest.failure {
-            return Err(CompilationArtifactExchangeError::Failed {
-                message: format!("compilation producer failed: {message}"),
-            });
+            return Err(CompilationArtifactExchangeError::LeaderFailed { message });
         }
 
         let size = usize::try_from(manifest.size).map_err(|_| CompilationArtifactExchangeError::Failed {
@@ -751,11 +781,18 @@ impl CompilationArtifactExchange for DistributedCompilationArtifactExchange {
             });
         }
 
+        // The chunks are published before the manifest, so they are stored once the manifest is, and a lookup with a
+        // zero `timeout` reads them all without waiting. A positive `timeout` bounds the whole transfer, so no chunk
+        // read starts once it has passed.
         let mut artifact = Vec::with_capacity(size);
         for index in 0..chunk_count {
-            let remaining = timeout.checked_sub(start.elapsed()).ok_or(CompilationArtifactExchangeError::TimedOut)?;
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() && !timeout.is_zero() {
+                return Err(CompilationArtifactExchangeError::TimedOut);
+            }
+
             let chunk_key = self.chunk_key(key, &manifest.checksum, index);
-            let chunk = self.runtime.key_value_store.get(&chunk_key, remaining).map_err(|error| match error {
+            let chunk = self.get(&chunk_key, remaining).map_err(|error| match error {
                 ryft_pjrt::Error::NotFound { .. } | ryft_pjrt::Error::DeadlineExceeded { .. } => {
                     CompilationArtifactExchangeError::TimedOut
                 }
@@ -1449,6 +1486,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_distributed_compilation_artifact_exchange_validate_compatibility_with_a_zero_timeout() {
+        // A zero timeout accepts an announcement that the leader already published, and it reports a missing one
+        // without waiting for it.
+        let runtime = single_process_runtime();
+        let (leader, follower) = (exchange(&runtime, 0, 2), exchange(&runtime, 1, 2));
+        assert_eq!(
+            follower.validate_compatibility(b"key", 0, Duration::ZERO),
+            Err(CompilationArtifactExchangeError::TimedOut),
+        );
+        assert_eq!(leader.validate_compatibility(b"key", 0, Duration::ZERO), Ok(()));
+        assert_eq!(follower.validate_compatibility(b"key", 0, Duration::ZERO), Ok(()));
+    }
+
+    #[test]
     fn test_distributed_compilation_artifact_exchange_validate_compatibility_rejects_process_count_disagreement() {
         let runtime = single_process_runtime();
         assert_eq!(exchange(&runtime, 0, 2).validate_compatibility(b"key", 0, Duration::from_secs(1)), Ok(()));
@@ -1532,9 +1583,7 @@ pub(crate) mod tests {
         assert_eq!(leader.publish_failure(b"key", "backend compilation failed"), Ok(()));
         assert_eq!(
             exchange(&runtime, 1, 2).receive(b"key", Duration::from_secs(1)),
-            Err(CompilationArtifactExchangeError::Failed {
-                message: "compilation producer failed: backend compilation failed".to_string(),
-            }),
+            Err(CompilationArtifactExchangeError::LeaderFailed { message: "backend compilation failed".to_string() }),
         );
     }
 
@@ -1545,18 +1594,12 @@ pub(crate) mod tests {
         let leader = exchange(&runtime, 0, 2);
         assert_eq!(leader.publish_failure(b"key", "backend compilation failed"), Ok(()));
         assert_eq!(leader.publish_failure(b"key", "backend compilation failed again"), Ok(()));
-        assert_eq!(
-            leader.publish(b"key", b"artifact"),
-            Err(CompilationArtifactExchangeError::Failed {
-                message: "a terminal failure was already published for this compilation key".to_string(),
-            }),
-        );
-        assert_eq!(
-            exchange(&runtime, 1, 2).receive(b"key", Duration::from_secs(1)),
-            Err(CompilationArtifactExchangeError::Failed {
-                message: "compilation producer failed: backend compilation failed".to_string(),
-            }),
-        );
+        // A publisher and a receiver of the key report the same failure, which no later call can change.
+        let failure =
+            CompilationArtifactExchangeError::LeaderFailed { message: "backend compilation failed".to_string() };
+        assert!(!failure.is_transient());
+        assert_eq!(leader.publish(b"key", b"artifact"), Err(failure.clone()));
+        assert_eq!(exchange(&runtime, 1, 2).receive(b"key", Duration::from_secs(1)), Err(failure));
 
         // A failure that follows an artifact leaves the artifact in place as well.
         assert_eq!(leader.publish(b"other-key", b"artifact"), Ok(()));
@@ -1583,6 +1626,38 @@ pub(crate) mod tests {
         let (leader, follower) = (exchange(&runtime, 0, 2), exchange(&runtime, 1, 2));
         assert_eq!(leader.validate_compatibility(b"key", 0, Duration::from_secs(1)), Ok(()));
         assert_eq!(follower.receive(b"key", Duration::from_millis(20)), Ok(None));
+    }
+
+    #[test]
+    fn test_distributed_compilation_artifact_exchange_receive_looks_up_without_waiting_for_a_zero_timeout() {
+        // A zero timeout returns an artifact that is already published, including one that spans several chunks,
+        // and it reports a key without an artifact as missing instead of waiting for one.
+        let runtime = single_process_runtime();
+        let (leader, follower) = (exchange(&runtime, 0, 2), exchange(&runtime, 1, 2));
+        let artifact = vec![7u8; 3 * leader.chunk_size + 1];
+        assert_eq!(follower.receive(b"key", Duration::ZERO), Ok(None));
+        assert_eq!(leader.publish(b"key", artifact.as_slice()), Ok(()));
+        assert_eq!(follower.receive(b"key", Duration::ZERO), Ok(Some(artifact)));
+    }
+
+    #[test]
+    fn test_distributed_compilation_artifact_exchange_receive_stops_reading_chunks_at_a_positive_deadline() {
+        // A positive timeout bounds the whole transfer. The artifact spans thousands of chunks, so reading it takes
+        // far longer than the timeout, and the chunks that remain once it has passed are not read. A lookup without
+        // a deadline still returns the artifact.
+        let runtime = single_process_runtime();
+        let exchange = |process_index| DistributedCompilationArtifactExchange {
+            maximum_artifact_size: 18_000,
+            ..exchange(&runtime, process_index, 2)
+        };
+        let (leader, follower) = (exchange(0), exchange(1));
+        let artifact = vec![7u8; 6000 * leader.chunk_size];
+        assert_eq!(leader.publish(b"key", artifact.as_slice()), Ok(()));
+        assert_eq!(
+            follower.receive(b"key", Duration::from_millis(20)),
+            Err(CompilationArtifactExchangeError::TimedOut),
+        );
+        assert_eq!(follower.receive(b"key", Duration::ZERO), Ok(Some(artifact)));
     }
 
     #[test]

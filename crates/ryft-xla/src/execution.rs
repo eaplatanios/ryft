@@ -626,112 +626,68 @@ impl Session {
         program: &CompiledProgram,
         logical_inputs: Vec<Array>,
     ) -> Result<Execution<Vec<Array>>, Error> {
+        self.execute_program_with_profiler(program, logical_inputs, None::<fn(&Session) -> Option<()>>).0
+    }
+
+    /// Submits a stateless `program` as [`Self::execute_program_async`] does and, when `start_profiler` is given,
+    /// starts a profiler right before the submission to PJRT. The profiled submission first waits for the producer
+    /// execution fences, the addressable input shard buffers, and the ordered predecessor tokens of this process, so
+    /// that the profiler observes only this execution. It does not wait for the send fences of outgoing arrays, which
+    /// depend on other processes. `start_profiler` runs only when all of those inputs succeeded. The executable is
+    /// submitted even when one failed, so the processes that take part in its collectives are never left waiting and
+    /// the failure reaches the outputs as it does without a profiler.
+    ///
+    /// Returns the submission together with whatever `start_profiler` returned, so that the caller can stop a started
+    /// profiler on every path, including a submission that failed after the profiler started.
+    pub(crate) fn execute_program_with_profiler<P, F>(
+        &self,
+        program: &CompiledProgram,
+        logical_inputs: Vec<Array>,
+        start_profiler: Option<F>,
+    ) -> (Result<Execution<Vec<Array>>, Error>, Option<P>)
+    where
+        F: FnOnce(&Session) -> Option<P>,
+    {
         // Public call surfaces screen stateful programs out before reaching this entry point, because only the
         // stateful call path owns holder leases and pending generations. A stateful program arriving here must
         // therefore already carry state values as plain arrays (e.g., as ABI tests do), and its hidden outputs that
         // carry final reference states are returned verbatim.
-        let mut resources = self.prepare_execution_resources(program)?;
-        let prepared = self.prepare_execution(program, logical_inputs, &[])?;
-        let output_commitment = prepared.output_commitment;
-        let input_fences = prepared.input_fences();
-        let (arguments, input_refinements) = prepared.into_arguments()?;
-        let submission = self.prepare_submission(program, input_fences, &[])?;
-        let execution = self.submit_executable(program, arguments, submission, &mut resources, |_| {})?;
-        let (executable_outputs, fence) = execution.into_parts();
-        let mut executable_outputs = executable_outputs.into_iter().map(Some).collect::<Vec<_>>();
-        let outputs = self.reconstruct_outputs(
-            program,
-            &mut executable_outputs,
-            fence.clone(),
-            0..program.logical_output_types().len(),
-            output_commitment,
-        )?;
-        // Static outputs cannot disagree with the input refinements, so only builds with debug assertions re-validate
-        // them.
-        if program.execution_metadata().logical_output_metadata.is_none() || cfg!(debug_assertions) {
-            program.validate_output_refinements(&input_refinements, program.logical_output_types(), &outputs)?;
-        }
-        if executable_outputs.iter().any(Option::is_some) {
-            return Err(ProgramError::MalformedProgram("executable returned an unclaimed output".to_string()).into());
-        }
-        Ok(Execution::new(outputs, fence))
-    }
-
-    /// Enqueues a stateless `program` for synchronous profiling: after validating and preparing all execution
-    /// arguments, waits locally on producer execution fences, addressable input shard buffers, and ordered predecessor
-    /// tokens (without waiting on outgoing `Array` `send_fence`s) before invoking `start_profiler` immediately prior to
-    /// PJRT submission.
-    ///
-    /// If any input validation, preparation, or local readiness check fails, that error is returned before
-    /// `start_profiler` is called.
-    pub(crate) fn execute_program_with_profiler<P>(
-        &self,
-        program: &CompiledProgram,
-        logical_inputs: Vec<Array>,
-        start_profiler: impl FnOnce(&Session) -> Option<P>,
-    ) -> Result<(Execution<Vec<Array>>, Option<P>), Error> {
-        let mut resources = self.prepare_execution_resources(program)?;
-        let prepared = self.prepare_execution(program, logical_inputs, &[])?;
-        let output_commitment = prepared.output_commitment;
-        let input_fences = prepared.input_fences();
-        let (arguments, input_refinements) = prepared.into_arguments()?;
-        let mut submission = self.prepare_submission(program, input_fences, &[])?;
-        wait_for_local_inputs(
-            std::mem::take(&mut submission.input_fences),
-            &arguments,
-            submission.ordered_tokens.as_deref(),
-            &mut submission.effects,
-        )?;
-        let profiler_state = start_profiler(self);
-        let execution = self.submit_executable(program, arguments, submission, &mut resources, |_| {})?;
-        let (executable_outputs, fence) = execution.into_parts();
-        let mut executable_outputs = executable_outputs.into_iter().map(Some).collect::<Vec<_>>();
-        let outputs = self.reconstruct_outputs(
-            program,
-            &mut executable_outputs,
-            fence.clone(),
-            0..program.logical_output_types().len(),
-            output_commitment,
-        )?;
-        if program.execution_metadata().logical_output_metadata.is_none() || cfg!(debug_assertions) {
-            program.validate_output_refinements(&input_refinements, program.logical_output_types(), &outputs)?;
-        }
-        if executable_outputs.iter().any(Option::is_some) {
-            return Err(ProgramError::MalformedProgram("executable returned an unclaimed output".to_string()).into());
-        }
-        Ok((Execution::new(outputs, fence), profiler_state))
-    }
-
-    /// Submits a compiled program without external reference state on flat `inputs` after waiting for local input
-    /// readiness, invoking `start_profiler` immediately before PJRT submission.
-    pub(crate) fn execute_stateless_with_profiler<P>(
-        &self,
-        program: &CompiledProgram,
-        inputs: Vec<Value>,
-        start_profiler: impl FnOnce(&Session) -> Option<P>,
-    ) -> Result<(Execution<Vec<Value>>, Option<P>), Error> {
-        if program.requires_stateful_call() {
-            return Err(Error::Execution(ExecutionError::StatefulInvocationRequired));
-        }
-        check_count!("input", inputs, program.invocation().logical_input_types().len(), ProgramError);
-        for (declared, input) in program.invocation().logical_input_types().iter().zip(&inputs) {
-            match input {
-                Value::Array(array) => validate_input_type(declared, &array.r#type())?,
-                input => validate_input_type(
-                    declared,
-                    <&ArrayType>::try_from(input.r#type().as_ref()).map_err(ProgramError::from)?,
-                )?,
+        let mut profiler_state = None;
+        let result = (|| -> Result<Execution<Vec<Array>>, Error> {
+            let mut resources = self.prepare_execution_resources(program)?;
+            let prepared = self.prepare_execution(program, logical_inputs, &[])?;
+            let output_commitment = prepared.output_commitment;
+            let input_fences = prepared.input_fences();
+            let (arguments, input_refinements) = prepared.into_arguments()?;
+            let submission = self.prepare_submission(program, input_fences, &[])?;
+            if let Some(start_profiler) = start_profiler
+                && wait_for_local_inputs(&submission.input_fences, &arguments, submission.ordered_tokens.as_deref())
+            {
+                profiler_state = start_profiler(self);
             }
-        }
-        let inputs = inputs
-            .into_iter()
-            .map(ValueProjection::<ArrayType>::into_projected)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(ProgramError::from)?;
-        let (execution, profiler_state) = self.execute_program_with_profiler(program, inputs, start_profiler)?;
-        let (outputs, fence) = execution.into_parts();
-        program.validate_output_types(&outputs)?;
-        Ok((Execution::new(outputs.into_iter().map(Value::Array).collect(), fence), profiler_state))
+            let execution = self.submit_executable(program, arguments, submission, &mut resources, |_| {})?;
+            let (executable_outputs, fence) = execution.into_parts();
+            let mut executable_outputs = executable_outputs.into_iter().map(Some).collect::<Vec<_>>();
+            let outputs = self.reconstruct_outputs(
+                program,
+                &mut executable_outputs,
+                fence.clone(),
+                0..program.logical_output_types().len(),
+                output_commitment,
+            )?;
+            // Static outputs cannot disagree with the input refinements, so only builds with debug assertions
+            // re-validate them.
+            if program.execution_metadata().logical_output_metadata.is_none() || cfg!(debug_assertions) {
+                program.validate_output_refinements(&input_refinements, program.logical_output_types(), &outputs)?;
+            }
+            if executable_outputs.iter().any(Option::is_some) {
+                return Err(
+                    ProgramError::MalformedProgram("executable returned an unclaimed output".to_string()).into()
+                );
+            }
+            Ok(Execution::new(outputs, fence))
+        })();
+        (result, profiler_state)
     }
 
     /// Submits a compiled program without external reference state on flat `inputs`. The returned [`Execution`]
@@ -741,28 +697,51 @@ impl Session {
         program: &CompiledProgram,
         inputs: Vec<Value>,
     ) -> Result<Execution<Vec<Value>>, Error> {
-        if program.requires_stateful_call() {
-            return Err(Error::Execution(ExecutionError::StatefulInvocationRequired));
-        }
-        check_count!("input", inputs, program.invocation().logical_input_types().len(), ProgramError);
-        for (declared, input) in program.invocation().logical_input_types().iter().zip(&inputs) {
-            // Array inputs borrow their types, while the array IR type of other inputs is built only to report them.
-            match input {
-                Value::Array(array) => validate_input_type(declared, &array.r#type())?,
-                input => validate_input_type(
-                    declared,
-                    <&ArrayType>::try_from(input.r#type().as_ref()).map_err(ProgramError::from)?,
-                )?,
+        self.execute_stateless_with_profiler(program, inputs, None::<fn(&Session) -> Option<()>>).0
+    }
+
+    /// Submits a compiled program without external reference state on flat `inputs` as
+    /// [`Self::execute_stateless_async`] does and, when `start_profiler` is given, starts a profiler right before the
+    /// submission to PJRT. Refer to [`Self::execute_program_with_profiler`] for when the profiler starts and for what
+    /// this function returns.
+    pub(crate) fn execute_stateless_with_profiler<P, F>(
+        &self,
+        program: &CompiledProgram,
+        inputs: Vec<Value>,
+        start_profiler: Option<F>,
+    ) -> (Result<Execution<Vec<Value>>, Error>, Option<P>)
+    where
+        F: FnOnce(&Session) -> Option<P>,
+    {
+        let mut profiler_state = None;
+        let result = (|| -> Result<Execution<Vec<Value>>, Error> {
+            if program.requires_stateful_call() {
+                return Err(Error::Execution(ExecutionError::StatefulInvocationRequired));
             }
-        }
-        let inputs = inputs
-            .into_iter()
-            .map(ValueProjection::<ArrayType>::into_projected)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(ProgramError::from)?;
-        let (outputs, fence) = self.execute_program_async(program, inputs)?.into_parts();
-        program.validate_output_types(&outputs)?;
-        Ok(Execution::new(outputs.into_iter().map(Value::Array).collect(), fence))
+            check_count!("input", inputs, program.invocation().logical_input_types().len(), ProgramError);
+            for (declared, input) in program.invocation().logical_input_types().iter().zip(&inputs) {
+                // Array inputs borrow their types, while the array IR type of other inputs is built only to report
+                // them.
+                match input {
+                    Value::Array(array) => validate_input_type(declared, &array.r#type())?,
+                    input => validate_input_type(
+                        declared,
+                        <&ArrayType>::try_from(input.r#type().as_ref()).map_err(ProgramError::from)?,
+                    )?,
+                }
+            }
+            let inputs = inputs
+                .into_iter()
+                .map(ValueProjection::<ArrayType>::into_projected)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(ProgramError::from)?;
+            let (execution_result, started) = self.execute_program_with_profiler(program, inputs, start_profiler);
+            profiler_state = started;
+            let (outputs, fence) = execution_result?.into_parts();
+            program.validate_output_types(&outputs)?;
+            Ok(Execution::new(outputs.into_iter().map(Value::Array).collect(), fence))
+        })();
+        (result, profiler_state)
     }
 
     /// Returns the public outputs of a compiled program without external reference state for
@@ -1764,23 +1743,14 @@ impl Session {
         program: &CompiledProgram,
         inputs: Vec<Value>,
     ) -> StatefulExecution<Vec<Value>, Error> {
-        self.execute_program_statefully_internal(program, inputs, None::<fn(&Session) -> Option<()>>).0
+        self.execute_program_statefully_with_profiler(program, inputs, None::<fn(&Session) -> Option<()>>).0
     }
 
-    /// Submits a stateful `program` after unlocked pre-capture waits on reference dependencies, producer fences,
-    /// addressable shard buffers, and ordered tokens, invoking `start_profiler` immediately before PJRT submission.
-    pub(crate) fn execute_program_statefully_with_profiler<P>(
-        &self,
-        program: &CompiledProgram,
-        inputs: Vec<Value>,
-        start_profiler: impl FnOnce(&Session) -> Option<P>,
-    ) -> (StatefulExecution<Vec<Value>, Error>, Option<P>) {
-        self.execute_program_statefully_internal(program, inputs, Some(start_profiler))
-    }
-
-    /// Shared stateful execution implementation supporting both unprofiled non-blocking submission and synchronous
-    /// profiled submission.
-    fn execute_program_statefully_internal<P, F>(
+    /// Submits a stateful `program` as [`Self::execute_program_statefully`] does and, when `start_profiler` is given,
+    /// starts a profiler right before the submission to PJRT. The profiled submission first waits, before it locks
+    /// any reference, for the reference dependencies, the producer fences, the addressable shard buffers, and the
+    /// ordered tokens of this process. Returns the execution together with whatever `start_profiler` returned.
+    pub(crate) fn execute_program_statefully_with_profiler<P, F>(
         &self,
         program: &CompiledProgram,
         inputs: Vec<Value>,
@@ -1793,17 +1763,8 @@ impl Session {
             return (StatefulExecution::ready(Err(error)), None);
         }
         if program.invocation().reference_states().is_empty() {
-            let mut profiler_state = None;
-            let execution = match start_profiler.take() {
-                Some(start_profiler) => match self.execute_stateless_with_profiler(program, inputs, start_profiler) {
-                    Ok((execution, started)) => {
-                        profiler_state = started;
-                        Ok(execution)
-                    }
-                    Err(error) => Err(error),
-                },
-                None => self.execute_stateless_async(program, inputs),
-            };
+            let (execution, profiler_state) =
+                self.execute_stateless_with_profiler(program, inputs, start_profiler.take());
             let stateful = match execution {
                 Ok(execution) => {
                     let (outputs, fence) = execution.into_parts();
@@ -2475,39 +2436,38 @@ impl ReferenceCompletionBackend for ExecutionCompletion {
     }
 }
 
-/// Waits locally for `input_fences`, all addressable device buffers in `arguments`, and any `ordered_tokens` before a
-/// profiled submission starts its [`Profiler`](ryft_pjrt::extensions::profiler::Profiler) capture window. Outgoing
-/// cross-process `Array` `send_fence`s are intentionally excluded so multi-process pipelines never deadlock. When an
-/// effect reservation is active and a local input fails, that failure is published to the effect scope before
-/// returning.
+/// Waits for the `input_fences`, the addressable device buffers of `arguments`, and the `ordered_tokens` of this
+/// process, which a profiled submission does before it starts its
+/// [`Profiler`](ryft_pjrt::extensions::profiler::Profiler). Returns whether all of them succeeded. The send fences of
+/// outgoing arrays are left out, because they depend on other processes and waiting for them could deadlock a
+/// pipeline that spans processes. A caller that gets `false` skips the profiler and still submits the executable, so
+/// that the processes that take part in its collectives are never left waiting.
 fn wait_for_local_inputs(
-    input_fences: Vec<ExecutionFence>,
+    input_fences: &[ExecutionFence],
     arguments: &ExecutionArguments,
     ordered_tokens: Option<&[Arc<Buffer<'static>>]>,
-    effects: &mut Option<EffectReservation>,
-) -> Result<(), Error> {
-    let wait_result = (|| -> Result<(), Error> {
-        if !input_fences.is_empty() {
-            ExecutionFence::join(input_fences).block_until_ready()?;
+) -> bool {
+    let mut succeeded = true;
+    for fence in input_fences {
+        if fence.block_until_ready().is_err() {
+            succeeded = false;
         }
-        for device_inputs in arguments.inputs_by_device() {
-            for input in device_inputs {
-                input.buffer.ready()?.r#await()?;
-            }
-        }
-        if let Some(tokens) = ordered_tokens {
-            for token in tokens {
-                token.ready()?.r#await()?;
-            }
-        }
-        Ok(())
-    })();
-    if let Err(error) = &wait_result
-        && let Some(reservation) = effects.take()
-    {
-        reservation.publish(Err(Arc::from(error.to_string())), &ExecutionFence::new(Vec::new()));
     }
-    wait_result
+    for device_inputs in arguments.inputs_by_device() {
+        for input in device_inputs {
+            if input.buffer.ready().and_then(|ready| ready.r#await()).is_err() {
+                succeeded = false;
+            }
+        }
+    }
+    if let Some(tokens) = ordered_tokens {
+        for token in tokens {
+            if token.ready().and_then(|ready| ready.r#await()).is_err() {
+                succeeded = false;
+            }
+        }
+    }
+    succeeded
 }
 
 /// Waits for `execution` if nothing else can report its failure, which is the case of an execution of `program` that
@@ -6334,6 +6294,58 @@ mod tests {
             },
         );
         assert_eq!(stats_after_poison.profile_attempts(), 0);
+
+        // 3. Settled (`Failed` / `Optimized`) zero-reference guided `execute_statefully_and_wait` still awaits the
+        //    whole-invocation fence rather than returning outputs with a pending/failing producer fence.
+        let settled_zero_ref = compile_doubling_function(
+            &session,
+            replicated_scalar_type(&mesh, DataType::F32),
+            CompilationOptions::new(mesh.clone())
+                .with_profile_guided_optimization(ProfileGuidedOptimizationOptions::new(1, 1).unwrap()),
+        );
+        let _ = session
+            .execute_statefully_and_wait(
+                settled_zero_ref.program(),
+                vec![Value::Array(f32_scalar(&session, &mesh, 1.0))],
+            )
+            .unwrap();
+        let _ = session
+            .execute_statefully_and_wait(
+                settled_zero_ref.program(),
+                vec![Value::Array(f32_scalar(&session, &mesh, 1.0))],
+            )
+            .unwrap();
+        assert!(matches!(
+            settled_zero_ref.program().profile_guidance().unwrap().phase(),
+            ProfileGuidedOptimizationPhase::Failed { .. },
+        ));
+        let (delayed_event, delayed_promise) = client.event(()).unwrap();
+        let delayed_input =
+            f32_scalar(&session, &mesh, 2.0).with_execution_fence(ExecutionFence::new(vec![delayed_event]));
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            delayed_promise.set(Some(PjrtError::internal("delayed producer fence failed"))).unwrap();
+        });
+        assert!(matches!(
+            session.execute_statefully_and_wait(settled_zero_ref.program(), vec![Value::Array(delayed_input)]),
+            Err(Error::Execution(ExecutionError::AsynchronousFailure { reason }))
+                if reason.contains("delayed producer fence failed"),
+        ));
+
+        // 4. Stateless `CompilationDomain::execute` on a reference-bearing guided program rejects immediately with
+        //    `StatefulInvocationRequired` without incrementing `executions`.
+        let uninvoked_stateful = compile_statefully::<Type, Type, _>(
+            |reference| reference.read().map_err(Into::into),
+            Type::Reference(ReferenceType::new(replicated_scalar_type(&mesh, DataType::F32))),
+            &session,
+            CompilationOptions::new(mesh.clone()).with_profile_guided_optimization(policy),
+        )
+        .unwrap();
+        assert!(matches!(
+            uninvoked_stateful.executable().execute(&session, Value::Array(f32_scalar(&session, &mesh, 1.0))),
+            Err(Error::Execution(ExecutionError::StatefulInvocationRequired)),
+        ));
+        assert_eq!(uninvoked_stateful.profile_guided_optimization().unwrap().1.executions(), 0);
     }
 
     #[test]
