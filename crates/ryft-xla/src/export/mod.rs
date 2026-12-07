@@ -1,5 +1,5 @@
-//! Portable export of staged XLA functions, which is the counterpart of
-//! [`jax.export`](https://docs.jax.dev/en/latest/export/export.html) in Ryft.
+//! Portable export of staged XLA functions, which is the Ryft counterpart of JAX's
+//! [`jax.export`](https://docs.jax.dev/en/latest/export/export.html).
 //!
 //! An export turns a [`StagedFunction`](crate::StagedFunction) into an [`ExportedFunction`] that no longer depends on
 //! the process, the machine, or the StableHLO revision that produced it. [`Session::export_staged_function`] lowers the
@@ -22,23 +22,21 @@
 //!
 //! A serialized exported function is an envelope that consists of a fixed magic header, the little-endian length of a
 //! JSON record, that record, and a payload that holds the module followed by the bytes of the hidden inputs and, for a
-//! function exported with a positive VJP order (refer to [`ExportOptions::with_vjp_order`]), by the serialized
-//! exported function that computes its vector-Jacobian product, whose own envelope holds the higher orders. The
-//! envelope format is shared with the stored executables of
-//! [`compilation::persistence`](crate::compilation::persistence). The module is a
-//! [StableHLO portable artifact](https://openxla.org/stablehlo/compatibility) for the version that the four week
-//! compatibility requirement selects, as JAX uses, with the Shardy meshes, shardings, and operations of the module kept
-//! as plain MLIR bytecode next to the versioned StableHLO operations, which is what JAX calls mixed serialization. The
-//! record holds a schema version and a calling convention version, both of which are 1 in this version of Ryft, the
-//! StableHLO version of the module, the size and SHA-256 digest of the module, the logical types of all inputs, hidden
-//! ones first, and of the outputs with their shared dimension variables, the node and leaf paths of the parameter
-//! structures of the public inputs and outputs, the mapping between logical values and executable slots, the effects
-//! and runtime requirements, the target platforms, the logical mesh and the device count, the shardings of the inputs
-//! and outputs over that logical mesh, whether the module is partitioned by Shardy, the donation flags, the sharding,
-//! location in the payload, size, and SHA-256 digest of each hidden input, and the location, size, and SHA-256 digest
-//! of the serialized vector-Jacobian product, if any. It names no devices, and the shardings of the module are
-//! positional over the mesh, so an exported function runs on whatever devices the mesh that loads it provides, as the
-//! exported functions of JAX do.
+//! function exported with a positive Vector-Jacobian Product (VJP) order (i.e., via [`ExportOptions::with_vjp_order`]),
+//! by the serialized exported function that computes its VJP, whose own envelope holds the higher orders. The envelope
+//! format is shared with the stored executables of [`compilation::persistence`](crate::compilation::persistence). The
+//! module is a [StableHLO portable artifact](https://openxla.org/stablehlo/compatibility) for the version that the four
+//! week compatibility requirement selects, with the Shardy meshes, shardings, and operations of the module kept as
+//! plain MLIR bytecode next to the versioned StableHLO operations, which is what JAX calls mixed serialization. The
+//! record holds a schema version and a calling convention version, the StableHLO version of the module, the size and
+//! SHA-256 digest of the module, the logical types of all inputs, hidden ones first, and of the outputs with their
+//! shared dimension variables, the node and leaf paths of the parameter structures of the public inputs and outputs,
+//! the mapping between logical values and executable slots, the effects and runtime requirements, the target platforms,
+//! the logical mesh and the device count, the shardings of the inputs and outputs over that logical mesh, whether the
+//! module is partitioned by Shardy, the donation flags, the sharding, location in the payload, size, and SHA-256 digest
+//! of each hidden input, and the location, size, and SHA-256 digest of the serialized VJP, if any. It names no devices,
+//! and the shardings of the module are positional over the mesh, so an exported function runs on whatever devices the
+//! mesh that loads it provides.
 //!
 //! The hidden inputs are the arrays that the staged function captures, followed by the session constants that its
 //! lowering binds, as for the functions that a session compiles. Their dense row-major bytes are stored as payload
@@ -65,29 +63,27 @@
 //! The Rust structure of the inputs and outputs cannot be rebuilt from recorded data, because a parameter structure
 //! also carries fields that are not parameters, the lengths of vectors, and the variants of enums. The caller of
 //! [`Session::load_exported_function`] therefore supplies the structures, which loading checks against the recorded
-//! paths, and the flat view of one leaf per public input or output (refer to
-//! [`ExportedFunction::flat_input_structure`]) is accepted for every exported function. Export follows the options of
-//! the staged function, so by default the module drops the inputs that it never reads (refer to
-//! [`CompilationOptions::with_keep_unused`](crate::CompilationOptions::with_keep_unused)), as JAX records the indices
-//! of the arguments that it keeps. The loaded function still takes every declared input and ignores the dropped ones,
-//! so its signature is the declared one either way.
+//! paths, and the flat view of one leaf per public input or output is accepted for every exported function. Export
+//! follows the options of the staged function, so by default the module drops the inputs that it never reads. The
+//! loaded function still takes every declared input and ignores the dropped ones, so its signature is the declared
+//! one either way.
 //!
 //! # Validation
 //!
 //! Deserialization validates everything that it reads from the record without trusting any of it, because executions
 //! trust the result. It checks the versions, the sizes and digests of the module, of the hidden inputs, and of the
-//! vector-Jacobian product and that they fill the payload, the vector-Jacobian product itself and that it matches the
-//! signature, the platforms, and the mesh of the function, the internal consistency of the contract (i.e., that the
-//! slot mapping is the one that the logical types and effects determine, that shardings are over the logical mesh with
-//! its axis types, that effects declare their runtime requirements, that the platform index is present exactly when
-//! there are several platforms, and that the hidden inputs are static values of their types), and that the StableHLO
-//! version is one that this build reads. Loading rejects structures that are neither the recorded ones nor the flat
-//! view, a mesh with another device count or logical mesh, a session whose platform is not among the exported
-//! platforms, and a Shardy module on a platform without Shardy. It then deserializes the module and checks that the
-//! types and boundary shardings of its entry function are those that the contract describes, before compiling it with
-//! the compilation options of the session for the devices of the mesh. A module is therefore never compiled for a mesh,
-//! platform, or device count that its record does not describe. The body of the module is compiled as it is, so
-//! exported functions must come from trusted producers, like any executable code.
+//! VJP and that they fill the payload, the VJP itself and that it matches the signature, the platforms, and the mesh
+//! of the function, the internal consistency of the contract (i.e., that the slot mapping is the one that the logical
+//! types and effects determine, that shardings are over the logical mesh with its axis types, that effects declare
+//! their runtime requirements, that the platform index is present exactly when there are several platforms, and that
+//! the hidden inputs are static values of their types), and that the StableHLO version is one that this build reads.
+//! Loading rejects structures that are neither the recorded ones nor the flat view, a mesh with another device count
+//! or logical mesh, a session whose platform is not among the exported platforms, and a Shardy module on a platform
+//! without Shardy. It then deserializes the module and checks that the types and boundary shardings of its entry
+//! function are those that the contract describes, before compiling it with the compilation options of the session for
+//! the devices of the mesh. A module is therefore never compiled for a mesh, platform, or device count that its record
+//! does not describe. The body of the module is compiled as it is, so exported functions must come from trusted
+//! producers, like any executable code.
 //!
 //! # Limitations
 //!
@@ -100,24 +96,22 @@
 //! does not record), disabling safety checks, and device count polymorphism are not supported yet.
 //!
 //! An exported function can also be called inside another function, eagerly, and under transforms through
-//! [`ExportedFunction::call`], which binds an [`ExportedCallOperation`](crate::ExportedCallOperation) whose lowering
-//! imports the module of the exported function into the module of the caller. Such calls support reverse mode
+//! [`ExportedFunction::call`], which binds an [`ExportedCallOperation`](crate::ExportedCallOperation) whose
+//! lowering imports the module of the exported function into the module of the caller. Such calls support reverse mode
 //! differentiation to the VJP order that the function was exported with and reject forward mode differentiation and
-//! batching, as in JAX. The [`operations::calls`](crate::operations::calls) module describes their own limitations.
+//! batching. The [`operations::calls`](crate::operations::calls) module describes their own limitations.
 //!
 //! Shape polymorphism differs from JAX by design, because it belongs to the dimension system. JAX exports symbolic
 //! dimensions that can be unbounded, carry arithmetic relations between dimensions inside types, and take constraints
 //! from the user, and it specializes the module for the concrete shapes of each call. An exported Ryft function keeps
 //! the bounded dimension variables of its types with their shared identities and bounds, computes with first-class
-//! dimension values rather than with dimension expressions inside types, and checks the extents of its inputs when it
-//! runs.
+//! dimension values rather than with dimension expressions inside types, and checks the extents of its inputs when
+//! it runs.
 //!
 //! [`Session`]: crate::Session
 //! [`Session::export_staged_function`]: crate::Session::export_staged_function
 //! [`Session::load_exported_function`]: crate::Session::load_exported_function
 //! [`Session::compile_staged_function`]: crate::Session::compile_staged_function
-
-// TODO(eaplatanios): Review this module.
 
 use ryft_core::LogicalMesh;
 
@@ -126,7 +120,10 @@ pub mod serialization;
 
 pub use functions::{ExportOptions, ExportedFunction};
 
+// TODO(eaplatanios): Can we avoid this export and just use full paths in the users?
 use serialization::{EXPORT_CALLING_CONVENTION_VERSION, EXPORT_SCHEMA_VERSION};
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Represents errors produced while exporting a staged function, reading a serialized [`ExportedFunction`], or loading
 /// one into a [`Session`](crate::Session).
