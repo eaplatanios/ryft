@@ -2071,6 +2071,32 @@ mod tests {
     }
 
     #[test]
+    fn test_lowered_program_compilation_key_of_zero_data_type_identities() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
+        let zero_type = ArrayType::new_static(DataType::Zero, [3])
+            .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
+            .unwrap();
+        let lower = |input_type: ArrayType, options: CompilationOptions| {
+            let staged = stage::<ArrayType, ArrayType, _>(|input| input, input_type, options).unwrap().into_inner();
+            staged.lower(&session).unwrap().lowered_program().clone()
+        };
+        let identity = lower(zero_type.clone(), CompilationOptions::new(mesh.clone()));
+
+        // An input of the zero data type has no buffer to donate, so a request to donate it is dropped and leaves the
+        // compilation identity unchanged.
+        let donated = lower(zero_type.clone(), CompilationOptions::new(mesh.clone()).with_donation_flags(true));
+        assert_eq!(donated.invocation().donation_flags(), &[false]);
+        assert_eq!(session.compilation_key(&donated).unwrap(), session.compilation_key(&identity).unwrap());
+
+        // Boolean values retain executable `i1` inputs and outputs while the identity over the zero data type has an
+        // empty executable signature. Their retained logical metadata also keeps their compilation identities distinct.
+        let boolean = lower(zero_type.with_data_type(DataType::Boolean), CompilationOptions::new(mesh));
+        assert_ne!(session.compilation_key(&boolean).unwrap(), session.compilation_key(&identity).unwrap());
+    }
+
+    #[test]
     fn test_lowered_program_persistent_compilation_key() {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);

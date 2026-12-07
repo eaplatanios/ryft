@@ -4061,6 +4061,40 @@ mod tests {
     }
 
     #[test]
+    fn test_array_to_placement_completes_pending_sums_of_declared_layouts() {
+        // Borrowing and consuming placements of a pending sum whose type declares a column-major layout agree, as
+        // both complete the sum on the devices, over an auto and over an explicit mesh axis.
+        let client = cpu_client(2);
+        let session = Session::builder().client(client).build().unwrap();
+        let column_major = Layout::Tiled(TiledLayout::new(vec![0, 1], vec![]));
+        let contributions = [[0f32, 1., 2., 3.], [10., 20., 30., 40.]];
+        let sums = vec![10.0, 21.0, 32.0, 43.0];
+        for axis_type in [MeshAxisType::Auto, MeshAxisType::Explicit] {
+            let mesh = two_device_mesh(client, axis_type);
+            let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 2);
+            let pending = replicated.clone().with_unreduced_axes(["x"]).unwrap();
+            let shards = mesh
+                .devices()
+                .iter()
+                .zip(&contributions)
+                .map(|(device, values)| (device.id(), Arc::<[u8]>::from(values_to_bytes(values))));
+            let input = Array::from_host_shards(
+                &session,
+                ArrayType::new_static(DataType::F32, [2, 2]).with_layout(column_major.clone()),
+                mesh.clone(),
+                Some(pending),
+                shards,
+            )
+            .unwrap();
+            let target = Placement::new(mesh, replicated).unwrap();
+            let borrowed = input.to_placement(&session, target.clone()).unwrap();
+            let consumed = input.into_placement(&session, target).unwrap();
+            assert_eq!(borrowed.copy_to_host().unwrap().elements::<f32>().unwrap(), sums, "{axis_type:?}");
+            assert_eq!(consumed.copy_to_host().unwrap().elements::<f32>().unwrap(), sums, "{axis_type:?}");
+        }
+    }
+
+    #[test]
     fn test_array_to_placement_keeps_or_declines_reduction_state_changes() {
         // Placements of an `f32[4]` value on a 2x2 mesh whose axes `x` and `y` are explicit or auto, from and to
         // shardings with reduction state, with the number of programs that each entry point compiles in a session of

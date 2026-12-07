@@ -1477,8 +1477,7 @@ impl Context for Session {
         // compiles a program only when the shards themselves change. Reference inputs of any other operation, and
         // reference state carried by attached regions, are rejected because XLA eager execution lowers each operation.
 
-        validate_effect_dispatch()
-            .map_err(|error| ProgramError::InvalidArgument { message: error.to_string() })?;
+        validate_effect_dispatch().map_err(|error| ProgramError::InvalidArgument { message: error.to_string() })?;
 
         let operation = operation.into();
         let regions = regions.into();
@@ -6376,6 +6375,39 @@ pub(crate) mod tests {
                 assert_eq!(output.mesh().devices(), &[devices[0]]);
             }
         }
+    }
+
+    #[test]
+    fn test_session_bind_rejects_pending_reductions_over_auto_axes() {
+        // An eager operation receives its inputs placed as their runtime arrays are, but the types of the values that
+        // its program computes from them cannot record a pending reduction over an auto mesh axis, so the admission
+        // rule of executions rejects such an input of every eager operation that compiles a program, whether the eager
+        // dispatch cache of the session already holds that program or not. A placement without a target compiles
+        // nothing and returns the value as it is.
+        let client = cpu_client(2);
+        let session = Session::builder().client(client).build().unwrap();
+        let mesh = two_device_mesh(client, MeshAxisType::Auto);
+        let sharding = Sharding::replicated(mesh.logical_mesh().clone(), 0).with_unreduced_axes(["x"]).unwrap();
+        let shards = mesh
+            .devices()
+            .iter()
+            .zip([1f32, 2.])
+            .map(|(device, value)| (device.id(), Arc::<[u8]>::from(value.to_ne_bytes().as_slice())));
+        let unreduced =
+            Array::from_host_shards(&session, ArrayType::scalar(DataType::F32), mesh.clone(), Some(sharding), shards)
+                .unwrap();
+        let message = "input 0 is unreduced along the mesh axes [\"x\"], which the executable cannot receive because \
+                       a staged type does not record a pending reduction over auto mesh axes; reduce it (e.g., with \
+                       `Array::to_placement` onto a sharding without unreduced axes), or place it over explicit mesh \
+                       axes, before a compiled function or an eager operation receives it";
+        for _ in 0..2 {
+            assert_eq!(
+                unreduced.clone().sin().map(|_| ()),
+                Err(ProgramError::InvalidArgument { message: message.to_string() }),
+            );
+        }
+        assert_eq!(unreduced.clone().place(&None::<Placement>, None).unwrap().sharding(), unreduced.sharding());
+        assert_eq!(session.cached_program_count(), 1);
     }
 
     #[test]

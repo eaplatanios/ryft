@@ -588,14 +588,14 @@ mod tests {
         TiledLayout, Typed, batch, shard_map,
     };
     use ryft_pjrt::extensions::ffi::XLA_FFI_Buffer;
-    use ryft_pjrt::{ExecutionContext, ExecutionDeviceInputs, ExecutionInput, NamedValue, Program};
+    use ryft_pjrt::{ExecutionContext, ExecutionDeviceInputs, ExecutionFence, ExecutionInput, NamedValue, Program};
 
     #[cfg(feature = "cuda-13")]
     use ryft_pjrt::{ClientOptions, GpuClientOptions, GpuMemoryAllocator, GpuPlatform};
 
     use crate::lowering::tests::{ProgramBuilder, shard_map_module, test_sharding, unproject_plain_program};
     use crate::sessions::runtimes::RuntimeRegistry;
-    use crate::sessions::tests::{domain_mesh, f64_vector, read_first_shard};
+    use crate::sessions::tests::{domain_mesh, f32_scalar, f64_vector, read_first_shard};
     use crate::tests::{
         PrintCaptureExecution, cpu_client, execution_client, ffi_buffer, replicated_array, session_with_print_capture,
         test_compilation_options, values_from_bytes, values_to_bytes,
@@ -1151,6 +1151,37 @@ mod tests {
             })))
             .unwrap();
         assert_eager_bind_executes_print_effect(&client).unwrap();
+    }
+
+    #[test]
+    fn test_print_operation_lower_withholds_eager_prints_of_failed_inputs() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let (session, prints) = session_with_print_capture(client).unwrap();
+
+        // The input has healthy buffers and a failed fence, as an array whose value comparison across processes
+        // failed has. No eager print prints it, each returns the failure, and the barrier of its effect scope reports
+        // it, whatever the effect class of the print.
+        let failed_input = |session: &Session| {
+            let (event, promise) = client.event(()).unwrap();
+            promise.set(Some(PjrtError::failed_precondition("values differ"))).unwrap();
+            f32_scalar(session, &mesh, 41.0).with_execution_fence(ExecutionFence::new(vec![event]))
+        };
+        let barrier_failure =
+            Error::from(SessionError::EffectSubmissionFailures { failures: vec![(0, Arc::from("values differ"))] });
+        let scope = session.with_new_effect_scope();
+        assert_eq!(
+            failed_input(&scope).print("value").err(),
+            Some(ProgramError::InvalidArgument { message: "values differ".to_string() }),
+        );
+        assert_eq!(scope.effects_barrier(), Err(barrier_failure.clone()));
+        let scope = session.with_new_effect_scope();
+        assert_eq!(
+            failed_input(&scope).print_with_effect_class("value", EffectClass::UnorderedIo).err(),
+            Some(ProgramError::InvalidArgument { message: "values differ".to_string() }),
+        );
+        assert_eq!(scope.effects_barrier(), Err(barrier_failure));
+        assert_eq!(prints.take_lines(), Vec::<String>::new());
     }
 
     #[test]

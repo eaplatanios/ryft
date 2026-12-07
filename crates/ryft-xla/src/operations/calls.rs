@@ -2195,12 +2195,12 @@ mod tests {
         DotDimensionNumbers, DotOperation, DotsSavable, EagerInterpretationDriver, EmptyRegionDriver, Fill,
         GatherDimensionNumbers, ImportingContext, IotaOperation, Layout, Max, Memory, MeshAxis, MeshAxisType,
         MulOperation, NamedComposite, NothingSavable, PartialEvaluationContext, PartialEvaluationValue, PartialTracer,
-        Place, Placeholder, Print, PrintOperation, ProgramBuilder as CoreProgramBuilder, Reduce, ReductionKind,
-        ReferenceNewOperation, ReferenceReadOperation, RegionDriver, RematerializeOperation, ResidualInputSource,
-        ResidualPolicyReference, SaveOnlyTheseNames, ScanOptions, Shape, ShardMapBoundary, ShardMapError,
-        ShardMapOptions, ShardingDimension, Sin, SinOperation, StagingContext, StopGradient, TagOperation,
-        ThroughCapture, TiledLayout, UnreducedKind, ValueProjection, ZeroOperation, batch, rematerialize, scan,
-        shard_map,
+        Place, Placeholder, Placement, Print, PrintOperation, ProgramBuilder as CoreProgramBuilder, Reduce,
+        ReductionKind, ReferenceNewOperation, ReferenceReadOperation, RegionDriver, RematerializeOperation,
+        ResidualInputSource, ResidualPolicyReference, SaveOnlyTheseNames, ScanOptions, Shape, ShardMapBoundary,
+        ShardMapError, ShardMapOptions, ShardingDimension, Sin, SinOperation, StagingContext, StopGradient,
+        TagOperation, ThroughCapture, TiledLayout, UnreducedKind, ValueProjection, ZeroOperation, batch, rematerialize,
+        scan, shard_map,
     };
     use ryft_mlir::Location;
     use ryft_pjrt::{
@@ -4156,6 +4156,23 @@ mod tests {
             );
             assert!(function.call(input(&replicated)?).is_ok());
         }
+
+        // A callee compiled for a mesh of another topology (here, one device) runs on the devices of the input, so the
+        // call rejects the input for its reduction as well.
+        let single_device_mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![mesh.devices()[0]])?;
+        let other_topology: CompiledFunction<ArrayType, ArrayType> = compile(
+            |input: ArrayCompilationTracer| input.place(&None::<Placement>, None).unwrap(),
+            scalar_type.clone(),
+            &session,
+            CompilationOptions::new(single_device_mesh),
+        )?;
+        assert_eq!(
+            other_topology
+                .call(input(&replicated.clone().with_unreduced_axes(["x"])?)?)
+                .unwrap_err()
+                .to_string(),
+            expected,
+        );
 
         // A call that keeps the placement of its input receives it at its own sharding without the pending reductions
         // over auto mesh axes, which no type records, so it rejects the input as well.

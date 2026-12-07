@@ -2150,20 +2150,20 @@ mod tests {
         ArraySliceAxis, AttachedRegions, CaptureReference, CompilationArtifactExchange,
         CompilationArtifactExchangeError, CompilationArtifactExchangePolicy, CompilationCache, CompilationTracer,
         CompiledFunction as CoreCompiledFunction, CompositeKey, CompositeOperation, Condition, ConditionOperation,
-        ConstantOperation, Context, CotangentDestinationKind, CumulativeKind, CumulativeOperation, CustomCallOperation,
-        CustomRuleDefinition, CustomRuleRegistration, DataType, Differentiate, DimensionAddOperation, DimensionBounds,
-        DimensionFromScalar, DimensionOperation, DimensionSizeOperation, DimensionToScalarOperation, DimensionType,
-        DimensionValue, DynamicBroadcast, DynamicBroadcastOperation, DynamicReshapeOperation,
-        EagerInterpretationDriver, Error as CoreError, Exp, ImportingContext, InterpretableOperation, IotaOperation,
-        LinearCallOperation, Memory, MeshAxis, MeshAxisType, MulOperation, NamedComposite, NegOperation,
-        NestedTracingContext, OneOperation, Place, Placeholder, Placement, PrintOperation, ProgramBuilder,
-        RandomAlgorithm, Reduce, ReduceOperation, ReductionKind, ReferenceAddUpdate, ReferenceAddUpdateOperation,
-        ReferenceFreeze, ReferenceFreezeOperation, ReferenceNew, ReferenceNewOperation, ReferenceRead,
-        ReferenceReadOperation, ReferenceSwapOperation, ReferenceType, ReferenceWrite, ReferenceWriteOperation,
-        Reshard, RngBitGeneratorOperation, ScanOperation, ScanOptions, ScatterDimensionNumbers, ScatterOperation,
-        ScatterReductionKind, Shape, ShardMapBoundary, ShardMapOperation, ShardMapOptions, Sin, SliceOperation,
-        StagedFunction as CoreStagedFunction, ThroughCapture, Tracer, TracingContext, ValueProjection, WhileOperation,
-        composite, differentiate_at, scan, shard_map,
+        ConstantOperation, ConstrainSharding, Context, CotangentDestinationKind, CumulativeKind, CumulativeOperation,
+        CustomCallOperation, CustomRuleDefinition, CustomRuleRegistration, DataType, Differentiate,
+        DimensionAddOperation, DimensionBounds, DimensionFromScalar, DimensionOperation, DimensionSizeOperation,
+        DimensionToScalarOperation, DimensionType, DimensionValue, DynamicBroadcast, DynamicBroadcastOperation,
+        DynamicReshapeOperation, EagerInterpretationDriver, Error as CoreError, Exp, ImportingContext,
+        InterpretableOperation, IotaOperation, LinearCallOperation, Memory, MeshAxis, MeshAxisType, MulOperation,
+        NamedComposite, NegOperation, NestedTracingContext, OneOperation, Place, Placeholder, Placement,
+        PrintOperation, ProgramBuilder, RandomAlgorithm, Reduce, ReduceOperation, ReductionKind, ReferenceAddUpdate,
+        ReferenceAddUpdateOperation, ReferenceFreeze, ReferenceFreezeOperation, ReferenceNew, ReferenceNewOperation,
+        ReferenceRead, ReferenceReadOperation, ReferenceSwapOperation, ReferenceType, ReferenceWrite,
+        ReferenceWriteOperation, Reshard, RngBitGeneratorOperation, ScanOperation, ScanOptions,
+        ScatterDimensionNumbers, ScatterOperation, ScatterReductionKind, Shape, ShardMapBoundary, ShardMapOperation,
+        ShardMapOptions, Sin, SliceOperation, StagedFunction as CoreStagedFunction, ThroughCapture, Tracer,
+        TracingContext, UnreducedKind, ValueProjection, WhileOperation, composite, differentiate_at, scan, shard_map,
     };
     use ryft_mlir::dialects::stable_hlo;
     use ryft_mlir::{Block, Operation as MlirOperation, Value as MlirValue, ValueRef};
@@ -2772,6 +2772,47 @@ mod tests {
     }
 
     #[test]
+    fn test_session_lower_staged_program_rejects_used_captures_with_pending_reductions_over_auto_axes() {
+        // A captured array is admitted by the same rule as a public input, for a pending sum, maximum, or minimum
+        // alike, whether the function is compiled for the mesh of the array or for a mesh of another topology (here,
+        // one device), so that placing it on the mesh of the function never completes its reduction silently. Its
+        // placement is known when the function is compiled, so compilation rejects it.
+        let client = cpu_client(2);
+        let mesh = two_device_mesh(client, MeshAxisType::Auto);
+        let session = Session::builder().client(client).build().unwrap();
+        let scalar_type = ArrayType::scalar(DataType::F32);
+        let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 0);
+        let single_device_mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![mesh.devices()[0]]).unwrap();
+        let rejection = Error::from(ExecutionError::UnreducedAutoAxisInput {
+            position: ProgramBoundaryPosition::Capture(0),
+            axes: vec!["x".to_string()],
+        });
+        for kind in [UnreducedKind::Sum, UnreducedKind::Max, UnreducedKind::Min] {
+            let pending = replicated.clone().with_unreduced_axes(["x"]).unwrap().with_unreduced_kind(kind).unwrap();
+            for function_mesh in [mesh.clone(), single_device_mesh.clone()] {
+                let shards = mesh
+                    .devices()
+                    .iter()
+                    .zip([1f32, 2.])
+                    .map(|(device, value)| (device.id(), Arc::<[u8]>::from(value.to_ne_bytes().as_slice())));
+                let capture =
+                    Array::from_host_shards(&session, scalar_type.clone(), mesh.clone(), Some(pending.clone()), shards)
+                        .unwrap();
+                let compiled = CompiledFunction::<ArrayType, ArrayType>::compile(
+                    |_, captures: Vec<ArrayCompilationTracer>, input: ArrayCompilationTracer| {
+                        Ok(input + captures[0].clone())
+                    },
+                    vec![capture],
+                    scalar_type.clone(),
+                    &session,
+                    CompilationOptions::new(function_mesh.clone()),
+                );
+                assert_eq!(compiled.err(), Some(rejection.clone()), "{kind:?} on {:?}", function_mesh.logical_mesh());
+            }
+        }
+    }
+
+    #[test]
     fn test_session_lower_staged_program_skips_captures_that_only_omitted_regions_read() {
         // A split capture that only the body of a scan imports is checked when the scan admits an iteration, and not
         // when its length is zero, because lowering then emits nothing of that body and the executable has no input for
@@ -3208,6 +3249,118 @@ mod tests {
                 committed(CompilationOptions::new(mesh.clone()).with_output_shardings(vec![replicated])),
             ],
             [false, false, true],
+        );
+    }
+
+    #[test]
+    fn test_session_lower_staged_program_commits_outputs_for_placement_requests() {
+        // Every output of a function compiled for more than one device or for a named mesh is committed, so the
+        // functions are lowered for the anonymous mesh of one device here, where only an explicit placement request
+        // commits their outputs.
+        let client = cpu_client(1);
+        let session = Session::builder().client(client).build().unwrap();
+        let device = Device::from_pjrt(&client.addressable_devices().unwrap()[0]).unwrap();
+        let mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![device]).unwrap();
+        let sharded = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["device"])]).unwrap();
+
+        // Staged types record no placement over auto mesh axes, so overrides and runtime placements over them leave
+        // the same staged input type.
+        let staged_type = ArrayType::new_static(DataType::F32, [2]).with_sharding(sharded.without_auto_axes()).unwrap();
+        let lower = |function: fn(ArrayCompilationTracer, &Placement) -> ArrayCompilationTracer,
+                     options: CompilationOptions| {
+            let target = Placement::new(mesh.clone(), sharded.clone()).unwrap();
+            stage::<ArrayType, ArrayType, _>(move |input| function(input, &target), staged_type.clone(), options)
+                .unwrap()
+                .into_inner()
+                .lower(&session)
+                .unwrap()
+                .lowered_program()
+                .clone()
+        };
+        let double = |input: ArrayCompilationTracer, _: &Placement| input.clone() + input;
+        let double_and_place =
+            |input: ArrayCompilationTracer, target: &Placement| (input.clone() + input).place(target, None).unwrap();
+        let place_and_double = |input: ArrayCompilationTracer, target: &Placement| {
+            let placed = input.place(target, None).unwrap();
+            placed.clone() + placed
+        };
+        let constrain_and_double = |input: ArrayCompilationTracer, target: &Placement| {
+            let constrained = input.constrain_sharding(target.sharding()).unwrap();
+            constrained.clone() + constrained
+        };
+
+        // A function commits its outputs when it requests a placement explicitly anywhere, through a `place` with a
+        // target, a sharding constraint, or any sharding override, as in JAX, whether or not that request produces
+        // the outputs. Without an explicit request, the outputs keep the rule for the commitment of the inputs.
+        let options = || CompilationOptions::new(mesh.clone());
+        assert_eq!(
+            [
+                lower(double_and_place, options()),
+                lower(place_and_double, options()),
+                lower(constrain_and_double, options()),
+                lower(double, options().with_output_shardings(vec![sharded.clone()])),
+                lower(double, options().with_input_shardings(vec![sharded.clone()])),
+                lower(double, options()),
+            ]
+            .map(|lowered| lowered.invocation().logical_committed_outputs().to_vec()),
+            [vec![true], vec![true], vec![true], vec![true], vec![true], vec![false]],
+        );
+
+        // A request commits every output of the function, including outputs that it does not reach.
+        let target = Placement::new(mesh.clone(), sharded.clone()).unwrap();
+        let staged = stage::<ArrayType, (ArrayType, ArrayType), _>(
+            move |input: ArrayCompilationTracer| {
+                let placed = input.clone().place(&target, None).unwrap();
+                (placed.clone() + placed, input)
+            },
+            staged_type.clone(),
+            options(),
+        )
+        .unwrap()
+        .into_inner();
+        let lowered = staged.lower(&session).unwrap();
+        assert_eq!(lowered.lowered_program().invocation().logical_committed_outputs(), &[true, true]);
+
+        // A function that places its input as an override requests and one that places it as its runtime array is
+        // placed lower to the same module, but only the first one requests the placement of its output explicitly.
+        let requested = lower(double, options().with_input_shardings(vec![sharded.clone()]));
+        let observed = lower(double, options().with_input_placements(vec![Some(sharded.clone())].into()));
+        assert_eq!(requested.stable_hlo(), observed.stable_hlo());
+        assert_eq!(
+            (requested.invocation().logical_committed_outputs(), observed.invocation().logical_committed_outputs()),
+            (&[true][..], &[false][..]),
+        );
+
+        // A call of a compiled function with a sharding override requests the placement of the boundary of that
+        // function, like the shardings of a nested `jit` call in JAX, although a replicated override over an auto mesh
+        // axis stages nothing. Every output of the calling function is therefore committed, including one that the
+        // call does not produce. A call without overrides requests nothing.
+        let vector_type = ArrayType::new_static(DataType::I32, [2]);
+        let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
+        let committed_outputs = |options: CompilationOptions| {
+            let double = compile::<ArrayType, ArrayType, _>(
+                |input| input.clone() + input,
+                vector_type.clone(),
+                &session,
+                options,
+            )
+            .unwrap();
+            let wrapper = stage::<ArrayType, (ArrayType, ArrayType), _>(
+                |input| (double.call(input.clone()).unwrap(), input),
+                vector_type.clone(),
+                CompilationOptions::new(mesh.clone()),
+            )
+            .unwrap()
+            .into_inner();
+            wrapper.lower(&session).unwrap().lowered_program().invocation().logical_committed_outputs().to_vec()
+        };
+        assert_eq!(
+            [
+                committed_outputs(options().with_input_shardings(vec![replicated.clone()])),
+                committed_outputs(options().with_output_shardings(vec![replicated])),
+                committed_outputs(options()),
+            ],
+            [vec![true, true], vec![true, true], vec![false, false]],
         );
     }
 
@@ -5337,6 +5490,42 @@ mod tests {
             assert_eq!(outputs[0].sharding(), &sharded);
             assert_eq!(outputs[0].copy_to_host().unwrap().elements::<f32>().unwrap(), vec![8.0, 15.0]);
         }
+    }
+
+    #[test]
+    fn test_session_lower_program_uses_the_replica_path_for_bounded_dynamic_inputs() {
+        let client = cpu_client(4);
+        let mesh = domain_mesh(client, "x", 4);
+        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
+        let extent = DimensionVariable::new("extent", DimensionBounds::new(1, Some(8)).unwrap());
+        let input_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(4), extent.into()]));
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let input = builder.add_input(input_type.into());
+        let program: FlatProgram<Session> = builder.build(vec![input], vec![Placeholder], vec![Placeholder]).unwrap();
+
+        // A program with a bounded dynamic input runs as one fully replicated replica per device, without Shardy.
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
+        let executable_options =
+            lowered.invocation().pjrt_compilation_options().executable_build_options.as_ref().unwrap();
+        assert_eq!(executable_options.replica_count, 4);
+        assert_eq!(executable_options.partition_count, 1);
+        assert!(!executable_options.use_spmd_partitioning);
+        assert!(!executable_options.use_shardy_partitioner);
+
+        // Partitioning of dynamic arrays remains an explicit backend limitation rather than silently changing a user's
+        // requested placement to replication. Types record no placement over auto mesh axes, so that placement is an
+        // input sharding override.
+        let sharded = Sharding::new(
+            mesh.logical_mesh().clone(),
+            vec![ShardingDimension::sharded(["x"]), ShardingDimension::replicated()],
+        )
+        .unwrap();
+        assert!(matches!(
+            session.lower_program(&program, 0, &CompilationOptions::new(mesh).with_input_shardings(vec![sharded])),
+            Err(Error::Compilation(CompilationError::InvalidOptions { reason }))
+                if reason == "bounded dynamic multi-device programs currently require fully replicated shardings \
+                              because Shardy rejects dynamic tensors",
+        ));
     }
 
     #[test]
