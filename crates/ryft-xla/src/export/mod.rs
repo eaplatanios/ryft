@@ -49,16 +49,16 @@
 //!
 //! # Calling Convention
 //!
-//! Calling convention 1 is the executable boundary of the compiled functions of a [`Session`]. The entry function
-//! `main` of the module takes the arrays of the logical inputs that it reads, in logical order (i.e., the hidden
-//! inputs and then the public ones) and without the statically shaped arrays of the zero data type, then one `i32`
-//! extent for each bounded dynamic dimension of those inputs, then the ordered I/O token when the function has ordered
-//! effects, and then the index of the platform that executes the module, as an `i32` scalar, when it was exported for
-//! several platforms. It returns the arrays of the logical outputs, then one `i64` extent for each bounded dynamic
-//! dimension of those outputs, and then the ordered I/O token. Loading selects the position of the platform of the
-//! session among the exported platforms as the platform index, and every execution passes it. Loading also uploads
-//! the hidden inputs once with their recorded shardings, and every execution passes them before its public inputs.
-//! Hidden inputs are never donated.
+//! The export record stores `1` in `calling_convention_version` for Ryft's first executable calling convention.
+//! This version specifies the argument and result slots of a function compiled by a [`Session`]. The entry function
+//! `main` takes the arrays of the logical inputs that it reads, with the hidden inputs before the public ones and the
+//! statically shaped arrays of the zero data type omitted. The remaining arguments are one `i32` extent for each
+//! bounded dynamic input dimension, the ordered I/O token when the function has ordered effects, and an `i32` platform
+//! index when the module was exported for several platforms. It returns the arrays of the logical outputs, then one
+//! `i64` extent for each bounded dynamic output dimension, and then the ordered I/O token. Loading selects the session
+//! platform's position among the exported platforms as the platform index, and every execution passes it. Loading
+//! also uploads the hidden inputs once with their recorded shardings, and every execution passes them before its
+//! public inputs. Hidden inputs are never donated.
 //!
 //! The Rust structure of the inputs and outputs cannot be rebuilt from recorded data, because a parameter structure
 //! also carries fields that are not parameters, the lengths of vectors, and the variants of enums. The caller of
@@ -120,9 +120,6 @@ pub mod serialization;
 
 pub use functions::{ExportOptions, ExportedFunction};
 
-// TODO(eaplatanios): Can we avoid this export and just use full paths in the users?
-use serialization::{EXPORT_CALLING_CONVENTION_VERSION, EXPORT_SCHEMA_VERSION};
-
 // TODO(eaplatanios): Review from here onwards.
 
 /// Represents errors produced while exporting a staged function, reading a serialized [`ExportedFunction`], or loading
@@ -137,13 +134,13 @@ pub enum ExportError {
 
     #[error(
         "unsupported exported function schema version {version}; this build supports version {}",
-        EXPORT_SCHEMA_VERSION
+        serialization::EXPORT_SCHEMA_VERSION
     )]
     UnsupportedSchemaVersion { version: u32 },
 
     #[error(
         "unsupported exported function calling convention version {version}; this build supports version {}",
-        EXPORT_CALLING_CONVENTION_VERSION
+        serialization::EXPORT_CALLING_CONVENTION_VERSION
     )]
     UnsupportedCallingConventionVersion { version: u32 },
 
@@ -198,13 +195,7 @@ pub enum ExportError {
     CallMeshMismatch { expected: LogicalMesh, actual: LogicalMesh },
 
     #[error("the {side} structure does not match the {side} structure of the exported function: {reason}")]
-    StructureMismatch {
-        /// Side of the signature whose structure differs, which is `input` or `output`.
-        side: String,
-
-        /// Description of the first difference between the two structures.
-        reason: String,
-    },
+    StructureMismatch { side: String, reason: String },
 }
 
 #[cfg(test)]
