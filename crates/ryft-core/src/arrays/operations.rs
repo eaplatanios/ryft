@@ -11,6 +11,7 @@ use crate::arrays::types::arrays::{ArrayMemberType, ArrayType, SerializedArrayTy
 use crate::arrays::types::dimensions::{DimensionMemberType, DimensionType, SerializedDimension};
 use crate::arrays::types::ir::{ArrayIrType, SerializedArrayIrType};
 use crate::contexts::Context;
+use crate::macros::check_count;
 use crate::operations::{
     AbsOperation, Add, AddOperation, AndOperation, ArgMaxOperation, ArgMinOperation, ArithmeticOperations, Assert,
     AssertOperation, Atan2Operation, AxisIndexOperation, BroadcastLikeOperation, BroadcastOperation,
@@ -913,6 +914,44 @@ pub enum DimensionOperation<V: Value<Type = DimensionType>> {
     Div(DimensionDivOperation),
     Rem(DimensionRemOperation),
     Pow(DimensionPowOperation),
+}
+
+impl<V: Value<Type = DimensionType>> DimensionOperation<V> {
+    /// Returns this [`DimensionOperation`] reconstructed from `input_types`, recomputing stored bounds and runtime
+    /// assertion requirements for checked arithmetic variants while validating input arity and representable extent
+    /// ranges for every variant.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProgramError::InvalidInputCount`] when `input_types.len()` differs from the arity of `self` and
+    /// converts any [`DimensionError`](crate::DimensionError) from bounds validation or checked arithmetic construction
+    /// into a [`ProgramError`].
+    pub fn with_input_types(&self, input_types: &[DimensionType]) -> Result<Self, ProgramError> {
+        if matches!(self, Self::Constant(_)) {
+            check_count!("input", input_types, 0, ProgramError);
+            return Ok(self.clone());
+        }
+
+        check_count!("input", input_types, 2, ProgramError);
+        let [left, right] = input_types else { unreachable!() };
+
+        Ok(match self {
+            Self::Constant(_) => unreachable!(),
+            Self::Max(_) => Self::Max(DimensionMaxOperation::new(left, right)?),
+            Self::Min(_) => Self::Min(DimensionMinOperation::new(left, right)?),
+            Self::Add(_) => Self::Add(DimensionAddOperation::new(left, right)?),
+            Self::Sub(_) => Self::Sub(DimensionSubOperation::new(left, right)?),
+            Self::SaturatingSub(_) => {
+                left.bounds().representable_extent_range()?;
+                right.bounds().representable_extent_range()?;
+                self.clone()
+            }
+            Self::Mul(_) => Self::Mul(DimensionMulOperation::new(left, right)?),
+            Self::Div(_) => Self::Div(DimensionDivOperation::new(left, right)?),
+            Self::Rem(_) => Self::Rem(DimensionRemOperation::new(left, right)?),
+            Self::Pow(_) => Self::Pow(DimensionPowOperation::new(left, right)?),
+        })
+    }
 }
 
 impl SerializableOperation<DimensionValue> for DimensionOperation<DimensionValue> {
@@ -1905,7 +1944,8 @@ mod tests {
     use crate::arrays::types::arrays::ArrayType;
     use crate::arrays::types::data::DataType;
     use crate::arrays::types::dimensions::{
-        Dimension, DimensionBounds, DimensionError, DimensionMemberType, DimensionType, DimensionVariable, Shape,
+        Dimension, DimensionBounds, DimensionError, DimensionMemberType, DimensionType, DimensionVariable,
+        MAX_DIMENSION_EXTENT, Shape,
     };
     use crate::arrays::types::ir::ArrayIrType;
     use crate::arrays::types::layouts::{Layout, StridedLayout};
@@ -3547,6 +3587,124 @@ mod tests {
         ] {
             let key = operation.encode_operation_key(&[], &mut SemanticKeyEncoder::new()).unwrap();
             assert_eq!(serde_json::to_value(&key).unwrap(), expected_json);
+        }
+    }
+
+    #[test]
+    fn test_dimension_operation_with_input_types() {
+        let unbounded_left = DimensionType::new("left", DimensionBounds::unbounded());
+        let unbounded_right = DimensionType::new("right", DimensionBounds::unbounded());
+        let narrow_left = DimensionType::new("left", DimensionBounds::new(2, Some(5)).unwrap());
+        let narrow_right = DimensionType::new("right", DimensionBounds::new(1, Some(3)).unwrap());
+
+        // `Constant` requires zero inputs and returns an equal operation.
+        let constant = DimensionOperation::<DimensionValue>::Constant(ConstantOperation::new(
+            DimensionValue::constant(7).unwrap(),
+        ));
+        assert_eq!(constant.with_input_types(&[]), Ok(constant.clone()));
+        assert_eq!(
+            constant.with_input_types(std::slice::from_ref(&narrow_left)),
+            Err(ProgramError::InvalidInputCount { expected: 0, actual: 1 }),
+        );
+
+        // Every binary variant validates its two-input arity and rebuilds its checked metadata from `input_types`.
+        let binary_cases = [
+            (
+                DimensionOperation::<DimensionValue>::Max(
+                    DimensionMaxOperation::new(&unbounded_left, &unbounded_right).unwrap(),
+                ),
+                DimensionOperation::Max(DimensionMaxOperation::new(&narrow_left, &narrow_right).unwrap()),
+                false,
+            ),
+            (
+                DimensionOperation::Min(DimensionMinOperation::new(&unbounded_left, &unbounded_right).unwrap()),
+                DimensionOperation::Min(DimensionMinOperation::new(&narrow_left, &narrow_right).unwrap()),
+                false,
+            ),
+            (
+                DimensionOperation::Add(DimensionAddOperation::new(&unbounded_left, &unbounded_right).unwrap()),
+                DimensionOperation::Add(DimensionAddOperation::new(&narrow_left, &narrow_right).unwrap()),
+                true,
+            ),
+            (
+                DimensionOperation::Sub(DimensionSubOperation::new(&unbounded_left, &unbounded_right).unwrap()),
+                DimensionOperation::Sub(DimensionSubOperation::new(&narrow_left, &narrow_right).unwrap()),
+                true,
+            ),
+            (
+                DimensionOperation::SaturatingSub(SaturatingSubOperation::new()),
+                DimensionOperation::SaturatingSub(SaturatingSubOperation::new()),
+                false,
+            ),
+            (
+                DimensionOperation::Mul(DimensionMulOperation::new(&unbounded_left, &unbounded_right).unwrap()),
+                DimensionOperation::Mul(DimensionMulOperation::new(&narrow_left, &narrow_right).unwrap()),
+                true,
+            ),
+            (
+                DimensionOperation::Div(DimensionDivOperation::new(&unbounded_left, &unbounded_right).unwrap()),
+                DimensionOperation::Div(DimensionDivOperation::new(&narrow_left, &narrow_right).unwrap()),
+                true,
+            ),
+            (
+                DimensionOperation::Rem(DimensionRemOperation::new(&unbounded_left, &unbounded_right).unwrap()),
+                DimensionOperation::Rem(DimensionRemOperation::new(&narrow_left, &narrow_right).unwrap()),
+                true,
+            ),
+            (
+                DimensionOperation::Pow(DimensionPowOperation::new(&unbounded_left, &unbounded_right).unwrap()),
+                DimensionOperation::Pow(DimensionPowOperation::new(&narrow_left, &narrow_right).unwrap()),
+                true,
+            ),
+        ];
+
+        for (initial, expected, initially_asserting) in binary_cases {
+            let expected_initial_effects = if initially_asserting {
+                EffectClasses::single(EffectClass::OrderedAssertion)
+            } else {
+                EffectClasses::NONE
+            };
+            assert_eq!(initial.effects().classes(), expected_initial_effects);
+            assert_eq!(initial.with_input_types(&[]), Err(ProgramError::InvalidInputCount { expected: 2, actual: 0 }),);
+            assert_eq!(
+                initial.with_input_types(std::slice::from_ref(&narrow_left)),
+                Err(ProgramError::InvalidInputCount { expected: 2, actual: 1 }),
+            );
+            assert_eq!(
+                initial.with_input_types(&[narrow_left.clone(), narrow_right.clone(), narrow_left.clone()]),
+                Err(ProgramError::InvalidInputCount { expected: 2, actual: 3 }),
+            );
+
+            let rebuilt = initial.with_input_types(&[narrow_left.clone(), narrow_right.clone()]).unwrap();
+            assert_eq!(rebuilt, expected);
+            assert_eq!(rebuilt.effects().classes(), EffectClasses::NONE);
+        }
+
+        // Checked requirement violations and unrepresentable bounds convert into `ProgramError::Custom`.
+        let small = DimensionType::new("small", DimensionBounds::new(0, Some(2)).unwrap());
+        let large = DimensionType::new("large", DimensionBounds::new(3, Some(5)).unwrap());
+        let sub = DimensionOperation::<DimensionValue>::Sub(
+            DimensionSubOperation::new(&unbounded_left, &unbounded_right).unwrap(),
+        );
+        assert_eq!(
+            sub.with_input_types(&[small, large]),
+            Err(ProgramError::from(DimensionError::RequirementViolation {
+                message: "small >= large is impossible from declared bounds".to_string(),
+            })),
+        );
+
+        if let Some(unrepresentable) = MAX_DIMENSION_EXTENT.checked_add(1) {
+            let invalid = DimensionType::new("invalid", DimensionBounds::at_least(unrepresentable));
+            let saturating = DimensionOperation::<DimensionValue>::SaturatingSub(SaturatingSubOperation::new());
+            for inputs in [[invalid.clone(), narrow_right], [narrow_left, invalid]] {
+                assert_eq!(
+                    saturating.with_input_types(&inputs),
+                    Err(ProgramError::from(DimensionError::ExtentExceedsBackendWidth {
+                        value: unrepresentable,
+                        maximum: MAX_DIMENSION_EXTENT,
+                    })),
+                );
+            }
         }
     }
 
