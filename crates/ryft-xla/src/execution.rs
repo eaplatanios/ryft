@@ -3473,7 +3473,7 @@ mod tests {
         let lowered = session.lower_program(&program, 0, &options).unwrap();
         let compiled = session.compile_program(&lowered).unwrap();
 
-        // As in `test_session_convert_input_layout_converts_only_mismatching_shards_without_waiting`, the input
+        // As in `test_session_prepare_execution_converts_only_mismatching_shards_without_waiting`, the input
         // holds shards in another layout than the executable's, which preparation converts, and the fence of a
         // producer that fails after the execution was submitted, while every buffer of the input succeeds. Only the
         // fence carries that failure, so the outputs of the execution must carry it as well. Each submission runs on a
@@ -3527,18 +3527,7 @@ mod tests {
         ));
 
         // The stateful path reports it through the completion of the invocation and the state of its references.
-        let scalar_type = replicated_scalar_type(&mesh, DataType::F32);
-        let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let reference = builder.add_input(Type::Reference(ReferenceType::new(scalar_type.clone())));
-        let update = builder.add_input(Type::Array(scalar_type));
-        builder
-            .add_instruction(ReferenceAddUpdateOperation::new(), Vec::new(), vec![reference, update], None)
-            .unwrap();
-        let output =
-            builder.add_instruction(ReferenceReadOperation::new(), Vec::new(), vec![reference], None).unwrap()[0];
-        let program: FlatProgram<Session> = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
-            .unwrap();
+        let program = reference_add_update_program(replicated_scalar_type(&mesh, DataType::F32), true);
         let lowered = session.lower_program(&program, 1, &CompilationOptions::new(mesh.clone())).unwrap();
         let compiled = session.compile_program(&lowered).unwrap();
         let holder = ArrayReference::new(f32_scalar(&session, &mesh, 1.0));
