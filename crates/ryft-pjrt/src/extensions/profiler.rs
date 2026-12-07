@@ -1,4 +1,7 @@
 use std::fmt::Debug;
+use std::marker::PhantomData;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use prost::Message;
 
@@ -10,6 +13,10 @@ use ryft_xla_sys::profiler::{
 
 use crate::protos::{ProfileOptions, XSpace};
 use crate::{Api, Client, Error, Plugin, slice_from_c_api, str_from_c_api};
+
+/// Process-wide exclusivity flag guarding `PLUGIN_Profiler_Create` and `PLUGIN_Profiler_Destroy` so concurrent callers
+/// observe [`Error::Unavailable`] cleanly instead of racing global CUPTI / ROCProfiler tracer state.
+static PROFILER_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Helper macro for invoking PJRT profiler plugin API functions that may return
 /// [`PLUGIN_Profiler_Error`](ffi::PLUGIN_Profiler_Error) errors. This is analogous to
@@ -161,6 +168,11 @@ impl Api {
     /// [`Profiler`] for information on how to use the returned [`Profiler`].
     pub(crate) fn profiler(&self, options: &ProfileOptions) -> Result<Profiler, Error> {
         let extension = self.profiler_extension()?;
+
+        if PROFILER_ACTIVE.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return Err(Error::unavailable("another PJRT profiler session is already active"));
+        }
+
         let options = options.encode_to_vec();
         invoke_profiler_api_error_fn!(
             extension,
@@ -172,20 +184,28 @@ impl Api {
             { profiler },
         )
         .and_then(|handle| unsafe { Profiler::from_c_api(handle, extension) })
+        .inspect_err(|_| PROFILER_ACTIVE.store(false, Ordering::Release))
     }
 }
 
-/// Profiler that can be used to profile PJRT program execution. A [`Profiler`] captures trace data from PJRT
-/// [`Plugin`]s during program execution. The typical profiling workflow is as follows:
+/// Single-use profiler that captures host and device trace data from PJRT [`Plugin`]s during program execution.
+///
+/// At most one [`Profiler`] session may exist per process between [`Client::profiler`] (or [`Plugin::profiler`]) and
+/// [`Drop`]. Attempting to create a second [`Profiler`] while another is alive returns [`Error::Unavailable`]. A
+/// [`Profiler`] is [`Send`] so ownership can move between threads sequentially, and `!Sync` because the underlying
+/// `PLUGIN_Profiler` handle mutates internal trace buffers without synchronization during [`Profiler::results`].
+///
+/// Each [`Profiler`] instance supports a single capture lifecycle:
 ///
 ///   1. **Create** a [`Profiler`] via [`Client::profiler`] or [`Plugin::profiler`], providing [`ProfileOptions`]
 ///      to configure the profiling session (e.g., host tracing level, device tracing level, etc.).
-///   2. **Start** profiling via [`Profiler::start`]. All PJRT operations performed after this call (and before
-///      calling [`Profiler::stop`]) will be captured by registered host and device tracers.
-///   3. **Perform** PJRT operations (e.g., compile and execute programs, transfer buffers, etc.).
+///   2. **Start** profiling via [`Profiler::start`]. PJRT host and device tracers capture device-wide activity on a
+///      best-effort basis until [`Profiler::stop`] is called (concurrent device launches from other threads or sessions
+///      are not filtered by launch identifier).
+///   3. **Perform** PJRT operations (e.g., execute programs, transfer buffers, etc.) and wait for their completion.
 ///   4. **Stop** profiling via [`Profiler::stop`].
 ///   5. **Collect** the resulting trace data via [`Profiler::results`], which returns an [`XSpace`] Protocol buffer
-///      containing the profiling results.
+///      containing the profiling results, and **drop** the [`Profiler`] to release the process-wide profiler lease.
 ///
 /// The collected `XSpace` data can be saved as `.xplane.pb` files for visualization in
 /// [XProf](https://github.com/openxla/xprof) and [TensorBoard](https://www.tensorflow.org/tensorboard),
@@ -196,6 +216,9 @@ pub struct Profiler {
 
     /// [`ProfilerExtension`] used to create this [`Profiler`].
     extension: ProfilerExtension,
+
+    /// Opts [`Profiler`] out of [`Sync`] while preserving [`Send`] via the explicit implementation below.
+    _not_sync: PhantomData<Rc<()>>,
 }
 
 impl Profiler {
@@ -208,7 +231,7 @@ impl Profiler {
         if handle.is_null() {
             Err(Error::invalid_argument("the provided PJRT profiler handle is a null pointer"))
         } else {
-            Ok(Self { handle, extension })
+            Ok(Self { handle, extension, _not_sync: PhantomData })
         }
     }
 
@@ -261,12 +284,13 @@ impl Profiler {
 }
 
 unsafe impl Send for Profiler {}
-unsafe impl Sync for Profiler {}
 
 impl Drop for Profiler {
     fn drop(&mut self) {
-        invoke_profiler_api_error_fn!(self.extension, PLUGIN_Profiler_Destroy, { profiler = self.to_c_api() })
-            .expect("failed to destroy PJRT profiler");
+        let result =
+            invoke_profiler_api_error_fn!(self.extension, PLUGIN_Profiler_Destroy, { profiler = self.to_c_api() });
+        PROFILER_ACTIVE.store(false, Ordering::Release);
+        result.expect("failed to destroy PJRT profiler");
     }
 }
 
@@ -674,7 +698,7 @@ pub(crate) mod ffi {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex};
 
     use indoc::indoc;
 
@@ -685,6 +709,9 @@ mod tests {
     use crate::{BufferType, Error, ExecutionDeviceInputs, ExecutionInput, Program};
 
     use super::*;
+
+    /// Serializes tests in this module that acquire the process-wide `PROFILER_ACTIVE` lease.
+    static TEST_PROFILER_MUTEX: Mutex<()> = Mutex::new(());
 
     #[test]
     fn test_profiler_extension() {
@@ -704,18 +731,24 @@ mod tests {
 
     #[test]
     fn test_profiler() {
+        let _guard = TEST_PROFILER_MUTEX.lock().unwrap();
         test_for_each_platform!(|plugin, client, platform| {
             match platform {
                 TestPlatform::Cuda12 | TestPlatform::Cuda13 | TestPlatform::Rocm10 => {
-                    // Create a profiler and start profiling.
-                    let options = ProfileOptions {
+                    // Create a profiler and verify creation-time exclusivity until `drop`.
+                    let profile_options = ProfileOptions {
                         version: 1,
                         device_type: ProfileDeviceType::Cpu as i32,
                         host_tracing_level: 2,
                         device_tracing_level: 1,
                         ..Default::default()
                     };
-                    let profiler = client.profiler(&options).expect("failed to create PJRT profiler");
+                    let profiler = client.profiler(&profile_options).expect("failed to create PJRT profiler");
+                    assert!(matches!(
+                        client.profiler(&profile_options),
+                        Err(Error::Unavailable { message, .. })
+                            if message == "another PJRT profiler session is already active",
+                    ));
                     assert!(profiler.start().is_ok());
 
                     // Create, compile, and execute a simple StableHLO addition program, while profiling everything.
@@ -782,10 +815,18 @@ mod tests {
                     expected_output_bytes.extend_from_slice(&(-42i32).to_ne_bytes());
                     assert_eq!(output_bytes, expected_output_bytes);
 
-                    // Stop the profiling and verify that there were some profiling data that were collected.
+                    // Stop the profiling and verify that the exclusivity lease stays held until `drop(profiler)`.
                     assert!(profiler.stop().is_ok());
                     let results = profiler.results().expect("failed to collect profiling results");
                     assert!(results.errors.is_empty());
+                    assert!(matches!(
+                        client.profiler(&profile_options),
+                        Err(Error::Unavailable { message, .. })
+                            if message == "another PJRT profiler session is already active",
+                    ));
+                    drop(profiler);
+                    let second = client.profiler(&profile_options).expect("profiler lease should release on drop");
+                    drop(second);
                 }
                 TestPlatform::Mps => {
                     assert!(plugin.profiler_extension().is_ok());
@@ -797,11 +838,14 @@ mod tests {
                         device_tracing_level: 1,
                         ..Default::default()
                     };
-                    assert!(matches!(
-                        client.profiler(&options),
-                        Err(Error::Cancelled { message, .. })
-                            if message == "failed to invoke `PLUGIN_Profiler_Create`; MPS profiler not supported",
-                    ));
+                    // Calling `profiler` twice verifies that a failed `PLUGIN_Profiler_Create` releases `PROFILER_ACTIVE`.
+                    for _ in 0..2 {
+                        assert!(matches!(
+                            client.profiler(&options),
+                            Err(Error::Cancelled { message, .. })
+                                if message == "failed to invoke `PLUGIN_Profiler_Create`; MPS profiler not supported",
+                        ));
+                    }
                 }
                 _ => {
                     assert!(matches!(plugin.profiler_extension(), Err(Error::Unimplemented { .. })));
@@ -809,6 +853,99 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn test_profiler_exclusivity_and_thread_safety() {
+        fn assert_send<T: Send>() {}
+
+        trait AmbiguousIfSync<Invalid> {
+            fn is_not_sync() {}
+        }
+
+        impl<T: ?Sized> AmbiguousIfSync<()> for T {}
+        impl<T: ?Sized + Sync> AmbiguousIfSync<u8> for T {}
+
+        assert_send::<Profiler>();
+        <Profiler as AmbiguousIfSync<_>>::is_not_sync();
+
+        static CREATE_RETURNS_NULL: AtomicBool = AtomicBool::new(false);
+        static DESTROY_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+        unsafe extern "C" fn mock_create(
+            args: *mut ffi::PLUGIN_Profiler_Create_Args,
+        ) -> *mut ffi::PLUGIN_Profiler_Error {
+            unsafe {
+                (*args).profiler = if CREATE_RETURNS_NULL.load(Ordering::SeqCst) {
+                    std::ptr::null_mut()
+                } else {
+                    std::ptr::dangling_mut()
+                };
+            }
+            std::ptr::null_mut()
+        }
+
+        unsafe extern "C" fn mock_destroy(
+            _args: *mut ffi::PLUGIN_Profiler_Destroy_Args,
+        ) -> *mut ffi::PLUGIN_Profiler_Error {
+            DESTROY_COUNT.fetch_add(1, Ordering::SeqCst);
+            std::ptr::null_mut()
+        }
+
+        let _guard = TEST_PROFILER_MUTEX.lock().unwrap();
+        DESTROY_COUNT.store(0, Ordering::SeqCst);
+        CREATE_RETURNS_NULL.store(true, Ordering::SeqCst);
+
+        let mut profiler_api = ffi::PLUGIN_Profiler_Api {
+            struct_size: size_of::<ffi::PLUGIN_Profiler_Api>(),
+            state: std::ptr::null_mut(),
+            PLUGIN_Profiler_Error_Destroy: None,
+            PLUGIN_Profiler_Error_Message: None,
+            PLUGIN_Profiler_Error_GetCode: None,
+            PLUGIN_Profiler_Create: Some(mock_create),
+            PLUGIN_Profiler_Destroy: Some(mock_destroy),
+            PLUGIN_Profiler_Start: None,
+            PLUGIN_Profiler_Stop: None,
+            PLUGIN_Profiler_CollectData: None,
+        };
+        let mut extension = ffi::PJRT_Profiler_Extension {
+            base: crate::ffi::PJRT_Extension_Base {
+                struct_size: size_of::<ffi::PJRT_Profiler_Extension>(),
+                extension_type: crate::ffi::PJRT_Extension_Type_Profiler,
+                next: std::ptr::null_mut(),
+            },
+            profiler_api: &mut profiler_api,
+            trace_me_context_id: 0,
+        };
+        let mut pjrt_api: crate::ffi::PJRT_Api = unsafe { std::mem::zeroed() };
+        pjrt_api.struct_size = size_of::<crate::ffi::PJRT_Api>();
+        pjrt_api.extension_start = &mut extension.base;
+        let api = unsafe { Api::from_c_api(&pjrt_api) }.unwrap();
+        let options = ProfileOptions::default();
+
+        // A failed `from_c_api` (null handle from `Create`) releases `PROFILER_ACTIVE` immediately.
+        assert!(matches!(
+            api.profiler(&options),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "the provided PJRT profiler handle is a null pointer",
+        ));
+        assert!(!PROFILER_ACTIVE.load(Ordering::Acquire));
+
+        // While one `Profiler` exists, a second `profiler(&options)` returns `Error::Unavailable` until `Drop`.
+        CREATE_RETURNS_NULL.store(false, Ordering::SeqCst);
+        let first = api.profiler(&options).expect("first profiler should succeed");
+        assert!(matches!(
+            api.profiler(&options),
+            Err(Error::Unavailable { message, .. })
+                if message == "another PJRT profiler session is already active",
+        ));
+        drop(first);
+        assert_eq!(DESTROY_COUNT.load(Ordering::SeqCst), 1);
+        assert!(!PROFILER_ACTIVE.load(Ordering::Acquire));
+
+        let second = api.profiler(&options).expect("second profiler should succeed after first drops");
+        drop(second);
+        assert_eq!(DESTROY_COUNT.load(Ordering::SeqCst), 2);
     }
 
     #[test]
