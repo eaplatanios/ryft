@@ -11,6 +11,7 @@
 //! [`ExecutableFunction::execute`]: crate::ExecutableFunction::execute
 //! [`StatefulCompiledFunction::execute_statefully`]: crate::StatefulCompiledFunction::execute_statefully
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
@@ -34,7 +35,8 @@ use crate::arrays::metadata::OutputArrayMetadata;
 use crate::compilation::programs::OutputDeviceAssignment;
 use crate::devices::MemoryExtension;
 use crate::kernels::distributed::validate_kernel_participants;
-use crate::sessions::effects::validate_effect_dispatch;
+use crate::sessions::effects::{EffectReservation, validate_effect_dispatch};
+use crate::sessions::synchronization::WorkReservation;
 use crate::types::DataTypeExtension;
 use crate::{
     Array, ArrayError, ArrayShard, CompilationError, CompiledProgram, Error, ExecutionResources, FromPjrt,
@@ -139,7 +141,7 @@ pub(crate) struct ProgramExecutionMetadata {
 
     /// Placement of every logical output, present when every output has a static type, the program runs on a single
     /// device or declares a sharding without `Unconstrained` dimensions for every output, which XLA must then honor,
-    /// and the executable reports the memory of every output, which [`Self::new`] compares with the declared one. The
+    /// and [`Self::new`] verifies the memory kind of every executable array output against the declared one. The
     /// outputs of such programs are built directly from the returned buffers.
     logical_output_metadata: Option<Vec<OutputArrayMetadata>>,
 
@@ -258,10 +260,6 @@ impl ProgramExecutionMetadata {
         // the outputs to the validation of their returned buffers, which the output metadata below skips. Device
         // placement means the default memory of the plugin, whose kind depends on the platform.
         let devices = executable.addressable_devices()?;
-        let default_memory_kind = match devices.first() {
-            Some(device) => device.default_memory()?.kind()?.into_owned(),
-            None => Memory::Device.placement_kind().to_string(),
-        };
         let executable_input_memory_kinds = if executable_input_types.is_empty() {
             Some(Vec::new())
         } else {
@@ -280,34 +278,13 @@ impl ProgramExecutionMetadata {
                 Err(error) => return Err(error.into()),
             }
         };
-        for (side, types, memory_kinds) in [
-            (ProgramBoundarySide::Input, executable_input_types.as_slice(), &executable_input_memory_kinds),
-            (ProgramBoundarySide::Output, executable_output_types.as_slice(), &executable_output_memory_kinds),
-        ] {
-            let Some(memory_kinds) = memory_kinds else {
-                continue;
-            };
-            for (index, array_type) in types.iter().enumerate() {
-                let expected = match array_type.memory() {
-                    Memory::Device => default_memory_kind.as_str(),
-                    memory => memory.placement_kind(),
-                };
-                let actual = memory_kinds.get(index).ok_or_else(|| {
-                    Error::Compilation(CompilationError::IncompatibleExecutable {
-                        reason: format!("executable {side} {index} has no memory kind"),
-                    })
-                })?;
-                if actual.as_ref() != expected {
-                    return Err(CompilationError::ExecutableMemoryKindMismatch {
-                        side,
-                        index,
-                        expected: expected.to_string(),
-                        actual: actual.to_string(),
-                    }
-                    .into());
-                }
-            }
-        }
+        let verified_output_memories = Self::validate_memory_kinds(
+            &executable_input_types,
+            executable_input_memory_kinds.as_deref(),
+            &executable_output_types,
+            executable_output_memory_kinds.as_deref(),
+            || devices.first().map(|device| device.default_memory()?.kind().map(Cow::into_owned)).transpose(),
+        )?;
         // These types describe the executable signature, including layouts chosen for unconstrained logical inputs.
         // Keep the logical declarations unchanged so they still admit other representations.
         if let Some(executable_input_layouts) = &executable_input_layouts {
@@ -343,25 +320,24 @@ impl ProgramExecutionMetadata {
                 && logical_output_shardings.iter().all(|sharding| {
                     !sharding.dimensions().iter().any(|dimension| matches!(dimension, ShardingDimension::Unconstrained))
                 });
-        let logical_output_metadata =
-            if static_outputs && declared_placement && executable_output_memory_kinds.is_some() {
-                Some(
-                    logical_output_types
-                        .iter()
-                        .zip(logical_output_shardings)
-                        .map(|(output_type, sharding)| {
-                            OutputArrayMetadata::new(
-                                output_type.clone(),
-                                Some(sharding.clone()),
-                                mesh,
-                                &addressable_device_ids,
-                            )
-                        })
-                        .collect::<Result<Vec<_>, Error>>()?,
-                )
-            } else {
-                None
-            };
+        let logical_output_metadata = if static_outputs && declared_placement && verified_output_memories {
+            Some(
+                logical_output_types
+                    .iter()
+                    .zip(logical_output_shardings)
+                    .map(|(output_type, sharding)| {
+                        OutputArrayMetadata::new(
+                            output_type.clone(),
+                            Some(sharding.clone()),
+                            mesh,
+                            &addressable_device_ids,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, Error>>()?,
+            )
+        } else {
+            None
+        };
         let metadata = Self {
             executable_input_logical_indices,
             executable_input_types,
@@ -397,10 +373,74 @@ impl ProgramExecutionMetadata {
         self.platform_index_buffers = Some(buffers);
         Ok(self)
     }
+
+    /// Validates the memory kinds reported by PJRT and returns whether every executable output memory was verified.
+    /// Queries the default device memory only when a reported kind must be compared with it.
+    fn validate_memory_kinds(
+        executable_input_types: &[ArrayType],
+        executable_input_memory_kinds: Option<&[Cow<'_, str>]>,
+        executable_output_types: &[ArrayType],
+        executable_output_memory_kinds: Option<&[Cow<'_, str>]>,
+        default_memory_kind: impl FnOnce() -> Result<Option<String>, PjrtError>,
+    ) -> Result<bool, Error> {
+        let sides = [
+            (ProgramBoundarySide::Input, executable_input_types, executable_input_memory_kinds),
+            (ProgramBoundarySide::Output, executable_output_types, executable_output_memory_kinds),
+        ];
+        let default_memory_kind = if sides.iter().any(|(_, types, kinds)| {
+            kinds.is_some() && types.iter().any(|array_type| array_type.memory() == Memory::Device)
+        }) {
+            match default_memory_kind() {
+                Ok(kind) => kind,
+                Err(PjrtError::Unimplemented { .. } | PjrtError::MissingFunction { .. }) => None,
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            None
+        };
+        let mut verified_output_memories = executable_output_memory_kinds.is_some();
+        for (side, types, memory_kinds) in sides {
+            let Some(memory_kinds) = memory_kinds else { continue };
+            for (index, array_type) in types.iter().enumerate() {
+                let actual = memory_kinds.get(index).ok_or_else(|| {
+                    Error::Compilation(CompilationError::IncompatibleExecutable {
+                        reason: format!("executable {side} {index} has no memory kind"),
+                    })
+                })?;
+                let expected = match array_type.memory() {
+                    Memory::Device => match default_memory_kind.as_deref() {
+                        Some(kind) => kind,
+                        None => {
+                            if side == ProgramBoundarySide::Output {
+                                verified_output_memories = false;
+                            }
+                            continue;
+                        }
+                    },
+                    memory => memory.placement_kind(),
+                };
+                if actual.as_ref() != expected {
+                    return Err(CompilationError::ExecutableMemoryKindMismatch {
+                        side,
+                        index,
+                        expected: expected.to_string(),
+                        actual: actual.to_string(),
+                    }
+                    .into());
+                }
+            }
+        }
+        Ok(verified_output_memories)
+    }
 }
 
-/// Input buffers of one PJRT execution, grouped by addressable device in the order in which
-/// [`LoadedExecutable::execute`] consumes them.
+/// Input buffers of one PJRT execution. Device groups follow [`Self::addressable_device_ids`], and buffers within
+/// each group follow the order of the input arrays.
+///
+/// For direct calls to [`LoadedExecutable::execute`], the caller is responsible for observing the completion of the
+/// input arrays' producers. These arguments retain only the buffers, and a producer's [`Array::execution_fence`] can
+/// report a failure even when its buffers are ready. Call [`Array::block_until_ready`] before converting the arrays,
+/// or retain their fences and wait for them before submitting effects or reporting successful completion.
 pub struct ExecutionArguments {
     /// Addressable devices in the same order as [`Self::inputs_by_device`].
     addressable_device_ids: Arc<[DeviceId]>,
@@ -411,10 +451,9 @@ pub struct ExecutionArguments {
 
 impl ExecutionArguments {
     /// Creates execution arguments that pass `arrays` to [`LoadedExecutable::execute`] without donating any of them.
-    /// The inputs of each device are in `addressable_device_ids` order, and [`Self::as_execution_device_inputs`]
-    /// converts the result to the form that PJRT consumes. Every array must belong to the PJRT client of the first
-    /// one, which must also own the executable that the arguments are passed to, because PJRT cannot use the buffers
-    /// of another client. Refer to [`Self::from_arrays_with_donation`] for the errors.
+    /// Each entry in `addressable_device_ids` selects one device group, with one buffer per array in `arrays` order.
+    /// The executable and all arrays must belong to the same PJRT client. Refer to [`ExecutionArguments`] for producer
+    /// fences and [`Self::from_arrays_with_donation`] for the errors.
     pub fn from_arrays(arrays: Vec<Array>, addressable_device_ids: &[DeviceId]) -> Result<Self, Error> {
         let donation_flags = vec![false; arrays.len()];
         Self::from_arrays_with_donation(arrays, addressable_device_ids.into(), donation_flags.as_slice())
@@ -449,9 +488,12 @@ impl ExecutionArguments {
                 actual: donation_flags.len(),
             }));
         }
-        for (position, &device_id) in addressable_device_ids.iter().enumerate() {
-            if addressable_device_ids[..position].contains(&device_id) {
-                return Err(ShardingError::DuplicateDeviceId { id: device_id }.into());
+        if !addressable_device_ids.is_sorted_by(|left, right| left < right) {
+            let mut seen = BTreeSet::new();
+            for &device_id in addressable_device_ids.iter() {
+                if !seen.insert(device_id) {
+                    return Err(ShardingError::DuplicateDeviceId { id: device_id }.into());
+                }
             }
         }
 
@@ -511,7 +553,8 @@ impl ExecutionArguments {
         &self.addressable_device_ids
     }
 
-    /// Returns execution inputs grouped by device.
+    /// Returns one group per device in [`Self::addressable_device_ids`] order. Each group's inputs follow the array
+    /// order passed to [`Self::from_arrays`] or [`Self::from_arrays_with_donation`].
     pub fn inputs_by_device(&self) -> &[Vec<ExecutionInput<'static>>] {
         self.inputs_by_device.as_slice()
     }
@@ -590,11 +633,13 @@ impl Session {
         // stateful call path owns holder leases and pending generations. A stateful program arriving here must
         // therefore already carry state values as plain arrays (e.g., as ABI tests do), and its hidden outputs that
         // carry final reference states are returned verbatim.
-        let mut resources = Some(self.prepare_execution_resources(program)?);
+        let mut resources = self.prepare_execution_resources(program)?;
         let prepared = self.prepare_execution(program, logical_inputs, &[])?;
         let output_commitment = prepared.output_commitment;
-        let (arguments, input_fences, input_refinements) = prepared.into_arguments()?;
-        let execution = self.submit_executable(program, arguments, input_fences, &mut resources, |_| {})?;
+        let input_fences = prepared.input_fences();
+        let (arguments, input_refinements) = prepared.into_arguments()?;
+        let submission = self.prepare_submission(program, input_fences, &[])?;
+        let execution = self.submit_executable(program, arguments, submission, &mut resources, |_| {})?;
         let (executable_outputs, fence) = execution.into_parts();
         let mut executable_outputs = executable_outputs.into_iter().map(Some).collect::<Vec<_>>();
         let outputs = self.reconstruct_outputs(
@@ -615,19 +660,13 @@ impl Session {
         Ok(Execution::new(outputs, fence))
     }
 
-    /// Executes a compiled program without external reference state on flat `inputs`, which implements
-    /// [`CompilationDomain::execute`](ryft_core::CompilationDomain::execute), and returns its public outputs together
-    /// with the completion fence of the whole execution.
-    ///
-    /// The returned output arrays already carry the fence individually, so `CompilationDomain::execute` drops the
-    /// returned fence. The stateful asynchronous surface threads it into a completion instead, so that awaiting an
-    /// invocation without references still observes asynchronous execution errors. When the program has no outputs,
-    /// the effect scope retains effectful completion. Only pure calls without outputs explicitly wait.
-    pub(crate) fn execute_stateless(
+    /// Submits a compiled program without external reference state on flat `inputs`. The returned [`Execution`]
+    /// carries completion even when the program returns no outputs.
+    pub(crate) fn execute_stateless_async(
         &self,
         program: &CompiledProgram,
         inputs: Vec<Value>,
-    ) -> Result<(Vec<Value>, ExecutionFence), Error> {
+    ) -> Result<Execution<Vec<Value>>, Error> {
         if program.requires_stateful_call() {
             return Err(Error::Execution(ExecutionError::StatefulInvocationRequired));
         }
@@ -647,11 +686,18 @@ impl Session {
             .map(ValueProjection::<ArrayType>::into_projected)
             .collect::<Result<Vec<_>, _>>()
             .map_err(ProgramError::from)?;
-        let execution = self.execute_program_async(program, inputs)?;
-        wait_for_unobservable_execution(program, &execution)?;
-        let (outputs, fence) = execution.into_parts();
+        let (outputs, fence) = self.execute_program_async(program, inputs)?.into_parts();
         program.validate_output_types(&outputs)?;
-        Ok((outputs.into_iter().map(Value::Array).collect(), fence))
+        Ok(Execution::new(outputs.into_iter().map(Value::Array).collect(), fence))
+    }
+
+    /// Returns the public outputs of a compiled program without external reference state for
+    /// [`CompilationDomain::execute`](ryft_core::CompilationDomain::execute). Output arrays carry their execution
+    /// fence, and the effect scope tracks effectful calls. A pure call with no outputs waits here to report failures.
+    pub(crate) fn execute_stateless(&self, program: &CompiledProgram, inputs: Vec<Value>) -> Result<Vec<Value>, Error> {
+        let execution = self.execute_stateless_async(program, inputs)?;
+        wait_for_unobservable_execution(program, &execution)?;
+        Ok(execution.into_output())
     }
 
     /// Executes a program with array inputs. Output arrays retain completion, while an execution without outputs or
@@ -970,74 +1016,39 @@ impl Session {
         })
     }
 
-    /// Submits at the common executable boundary and transposes array outputs, retaining hidden effect tokens in the
-    /// active scope. No scope lock is held across PJRT, which may execute callbacks inline on this thread.
-    ///
-    /// # Parameters
-    ///
-    ///   - `program`: Compiled program to execute.
-    ///   - `arguments`: Executable array inputs grouped by device, to which this function appends the hidden effect
-    ///     tokens of ordered programs and then the platform index of programs lowered for several platforms.
-    ///   - `input_fences`: Execution fences of the inputs that are pending or failed. The fence that this function
-    ///     returns and passes to `after_submission` joins them with the completion of the execution, so that the
-    ///     outputs and the reference states that it produces report a failure of the producer of an input. The session
-    ///     work and the effect scope track the completion of the execution alone. PJRT cannot order an execution after
-    ///     these fences, so a program with effects waits for them on this thread before it is submitted, and it is
-    ///     not submitted when one of them failed. An effect therefore never observes an input that failed (e.g., one
-    ///     whose value comparison across processes failed), and the failure is recorded in the effect scope, so that
-    ///     its barrier reports it. Programs without effects never wait for them.
-    ///   - `resources`: Resources that `Self::prepare_execution_resources` prepared for `program`, which has also
-    ///     admitted its platform index and the device assignment of its ordered I/O. This function takes them at the
-    ///     PJRT handoff so the caller can release any reference guards before dropping the resources after an earlier
-    ///     failure.
-    ///   - `after_submission`: Callback that runs synchronously on this thread, exactly once, with the fence of the
-    ///     whole execution right after PJRT accepts the submission and before the outputs are checked. It does not
-    ///     run when submission fails.
-    fn submit_executable(
+    /// Reserves this invocation in the session and its effect scope. An effectful invocation waits for input
+    /// dependencies before preparing its ordered I/O tokens. A stateful caller retains the reservations and tokens
+    /// across snapshot retries, so barriers and subsequent ordered calls track the whole invocation.
+    fn prepare_submission(
         &self,
         program: &CompiledProgram,
-        mut arguments: ExecutionArguments,
         input_fences: Vec<ExecutionFence>,
-        resources: &mut Option<ExecutionResources>,
-        after_submission: impl FnOnce(&ExecutionFence),
-    ) -> Result<Execution<Vec<Vec<Buffer<'static>>>>, Error> {
+        reference_dependencies: &[ReferenceCompletion],
+    ) -> Result<PreparedSubmission, Error> {
         validate_effect_dispatch()?;
-        let addressable_device_count = arguments.addressable_device_ids().len();
-        // `Self::prepare_execution_resources`, which produced `resources`, has admitted the platform index and the
-        // device assignment of ordered I/O.
-        let platform_index_buffers = match program.invocation().boundary_mapping().platform_index_input_index() {
-            Some(_) => Some(program.execution_metadata().platform_index_buffers.as_ref().unwrap()),
-            None => None,
-        };
-        let ordered = program.invocation().boundary_mapping().has_ordered_io();
-        let devices = ordered.then_some(arguments.addressable_device_ids());
-        let mut work = self.reserve_work();
-        let mut reservation = if program.invocation().boundary_mapping().has_effects() {
-            Some(self.reserve_effects(devices)?)
+        let work = self.reserve_work();
+        let boundary = program.invocation().boundary_mapping();
+        let ordered = boundary.has_ordered_io();
+        let device_ids = &program.execution_metadata().addressable_device_ids;
+        let effects = if boundary.has_effects() {
+            Some(self.reserve_effects(ordered.then_some(device_ids.as_ref()))?)
         } else {
             None
         };
-        if reservation.is_some()
-            && !input_fences.is_empty()
-            && let Err(error) = ExecutionFence::join(input_fences.iter().cloned()).block_until_ready()
-        {
-            let error = Error::from(error);
-            let reservation = reservation.take().unwrap();
-            reservation.publish(Err(Arc::from(error.to_string())), &ExecutionFence::new(Vec::new()));
-            return Err(error);
-        }
-        if let Some(reservation) = &reservation
+        let mut submission = PreparedSubmission { work, effects, ordered_tokens: None, input_fences: Vec::new() };
+        submission.prepare_dependencies(input_fences, reference_dependencies)?;
+        if let Some(reservation) = &submission.effects
             && ordered
         {
             let predecessor_tokens = reservation.wait_for_predecessor_tokens().map_err(asynchronous_failure)?;
-            let tokens = match predecessor_tokens {
+            submission.ordered_tokens = Some(match predecessor_tokens {
                 Some(tokens) => tokens,
                 None => {
                     let client = self.client();
                     let devices = client.addressable_devices()?;
                     let process_index = client.process_index()?;
-                    let mut tokens = Vec::with_capacity(addressable_device_count);
-                    for &device_id in arguments.addressable_device_ids() {
+                    let mut tokens = Vec::with_capacity(device_ids.len());
+                    for &device_id in device_ids.iter() {
                         let selected = devices
                             .iter()
                             .find(|candidate| {
@@ -1056,7 +1067,45 @@ impl Session {
                     }
                     tokens
                 }
-            };
+            });
+        }
+        Ok(submission)
+    }
+
+    /// Submits at the common executable boundary and transposes array outputs, retaining hidden effect tokens in the
+    /// active scope. No scope lock is held across PJRT, which may execute callbacks inline on this thread.
+    ///
+    /// # Parameters
+    ///
+    ///   - `program`: Compiled program to execute.
+    ///   - `arguments`: Executable array inputs grouped by device, to which this function appends the hidden effect
+    ///     tokens of ordered programs and then the platform index of programs lowered for several platforms.
+    ///   - `submission`: Work and effect reservations, ordered I/O tokens and pending input fences from
+    ///     `Self::prepare_submission`. The returned fence joins any input fences with the executable's own completion.
+    ///   - `resources`: Resources that `Self::prepare_execution_resources` prepared for `program`, which has also
+    ///     admitted its platform index and the device assignment of its ordered I/O. The caller owns these resources
+    ///     until it releases its reference guards so their destructors can access the same references.
+    ///   - `after_submission`: Callback that runs synchronously on this thread, exactly once, with the fence of the
+    ///     whole execution right after PJRT accepts the submission and before the outputs are checked. It does not
+    ///     run when submission fails.
+    fn submit_executable(
+        &self,
+        program: &CompiledProgram,
+        mut arguments: ExecutionArguments,
+        submission: PreparedSubmission,
+        resources: &mut ExecutionResources,
+        after_submission: impl FnOnce(&ExecutionFence),
+    ) -> Result<Execution<Vec<Vec<Buffer<'static>>>>, Error> {
+        validate_effect_dispatch()?;
+        let addressable_device_count = arguments.addressable_device_ids().len();
+        // `Self::prepare_execution_resources`, which produced `resources`, has admitted the platform index and the
+        // device assignment of ordered I/O.
+        let platform_index_buffers = match program.invocation().boundary_mapping().platform_index_input_index() {
+            Some(_) => Some(program.execution_metadata().platform_index_buffers.as_ref().unwrap()),
+            None => None,
+        };
+        let PreparedSubmission { mut work, effects, ordered_tokens, input_fences } = submission;
+        if let Some(tokens) = ordered_tokens {
             arguments.push_input_buffers(tokens);
         }
         // The platform index is the last executable input, after the ordered I/O token.
@@ -1074,16 +1123,16 @@ impl Session {
             return Err(Error::Pjrt(PjrtError::internal("injected failure before execution submission".to_string())));
         }
         // The custom options mark exactly the executions that carry a context, for native handlers to check.
-        let (context, custom_options, retained_resources) = resources.take().unwrap().into_parts();
-        // These leases stay in this stack frame on every error path. PJRT destroys the context before returning an
-        // error, and if submission succeeded it first waits for every device, so the leases outlive all native use.
+        let (context, custom_options, retained_resources) = resources.take_for_submission();
+        // On error PJRT destroys the context before returning, and if submission succeeded it first waits for every
+        // device. The caller still owns the resources that the context borrows.
         let (mut device_outputs, fence) = program
             .executable()
             .execute(arguments.as_execution_device_inputs(), Vec::new(), 0, context, None, None, None, &custom_options)?
             .into_parts();
         work.track_fence(fence.clone());
-        // The fence releases the context before it reports readiness, and the session releases these leases only after
-        // that, so pointees of the context's user data outlive native context destruction.
+        // The fence releases the context before it reports readiness. Completed resources return to the caller, whose
+        // scope outlives this work reservation and the locks held during stateful submission.
         self.runtimes().retain(&fence, retained_resources);
         let joined_fence = (!input_fences.is_empty())
             .then(|| ExecutionFence::join(std::iter::once(fence.clone()).chain(input_fences)));
@@ -1101,10 +1150,10 @@ impl Session {
             work.track_error(error.clone());
             error
         });
-        if let Some(reservation) = reservation {
+        if let Some(reservation) = effects {
             let tokens = if let Some(message) = invalid_outputs {
                 Err(Arc::from(message))
-            } else if ordered {
+            } else if program.invocation().boundary_mapping().has_ordered_io() {
                 Ok(Some(
                     device_outputs
                         .iter_mut()
@@ -1141,16 +1190,13 @@ impl Session {
         Ok(Execution::new(executable_output_buffers, joined_fence.unwrap_or(fence)))
     }
 
-    /// Returns `input`, an input of an execution that its executable has admitted, with every addressable shard stored
-    /// in `layout`, and with the type, the placement (including the splits along auto mesh axes and the contributions
-    /// along unreduced axes, which its type may not record), the commitment, and the [locally assigned
-    /// devices](Array::is_locally_assigned) of `input`. This is the one storage conversion of input preparation. It
-    /// converts each mismatching shard on the device of that shard, or through host memory in the background, and
-    /// keeps the others, so that preparation never waits for the producer of a shard, and the result joins the
-    /// execution fence of `input` with the completion of every conversion. It never goes through an operation with an
-    /// admission of its own (e.g., a cast of the whole array through `Session::bind`), which could reject or alter what
-    /// the admission of the executable accepted (e.g., a pending sum over an auto mesh axis that an input sharding
-    /// override states), because a conversion of storage changes none of the logical facts of the input.
+    /// Returns `input` with `layout` recorded in its type and used by every addressable shard. The conversion preserves
+    /// the input's data type, shape, memory, mesh, sharding, commitment, and [locally assigned
+    /// devices](Array::is_locally_assigned). Converting individual shards preserves splits over auto mesh axes and
+    /// contributions along unreduced axes, even when the input type omits them.
+    ///
+    /// Only shards with a different layout need conversion. Their buffers are converted on their devices or through
+    /// host memory in the background. The result's execution fence covers the input's producer and these conversions.
     fn convert_input_layout(&self, input: Array, layout: &Layout) -> Result<Array, Error> {
         let (committed, locally_assigned) = (input.is_committed(), input.is_locally_assigned());
         // A placement onto the mesh and the sharding of an array only places its storage (refer to
@@ -1250,11 +1296,11 @@ impl Session {
     ///
     ///   - `mesh`: Device mesh on which the executable receives its inputs.
     ///   - `boundary_mapping`: Boundary mapping of the program.
-    ///   - `capture_count`: Number of leading `inputs` that are captures, which only diagnostics read.
+    ///   - `capture_count`: Number of leading `logical_inputs` that are captures, used to identify them in diagnostics.
     ///   - `executable_input_types`: Physical types of the executable array inputs of the program (refer to
     ///     [`MlirProgramBoundaryMapping::executable_input_types`]).
-    ///   - `actual_types`: Runtime type of each of the `inputs`.
-    ///   - `inputs`: Logical inputs of the execution.
+    ///   - `logical_input_types`: Runtime type of each logical input before placement and padding.
+    ///   - `logical_inputs`: Captures followed by public inputs.
     ///
     /// # Errors
     ///
@@ -1268,13 +1314,13 @@ impl Session {
         boundary_mapping: &MlirProgramBoundaryMapping,
         capture_count: usize,
         executable_input_types: &[ArrayType],
-        actual_types: &[ArrayType],
-        inputs: Vec<Array>,
+        logical_input_types: &[ArrayType],
+        logical_inputs: Vec<Array>,
     ) -> Result<Vec<Array>, Error> {
         assert_eq!(executable_input_types.len(), boundary_mapping.input_array_count());
-        assert_eq!(actual_types.len(), inputs.len());
-        let mut executable_inputs = boundary_mapping.select_input_entries(inputs.as_slice())?;
-        for logical_input_index in 0..inputs.len() {
+        assert_eq!(logical_input_types.len(), logical_inputs.len());
+        let mut executable_inputs = boundary_mapping.select_input_entries(logical_inputs.as_slice())?;
+        for (logical_input_index, input) in logical_inputs.iter().enumerate() {
             if !boundary_mapping
                 .input_dimensions()
                 .iter()
@@ -1288,7 +1334,7 @@ impl Session {
             let physical_shape = physical_type.static_shape().ok_or_else(|| ProgramError::InvalidArgument {
                 message: format!("bounded dynamic {position} has no static upper shape"),
             })?;
-            let actual_shape = actual_types[logical_input_index].static_shape().ok_or_else(|| {
+            let actual_shape = logical_input_types[logical_input_index].static_shape().ok_or_else(|| {
                 ProgramError::InvalidArgument { message: format!("runtime {position} must have a static shape") }
             })?;
 
@@ -1298,7 +1344,6 @@ impl Session {
                 continue;
             }
 
-            let input = &inputs[logical_input_index];
             if !input.shards().iter().all(ArrayShard::is_addressable) {
                 // Padding below runs on the devices of this process alone. Reject an input with a shard in another
                 // process explicitly instead of failing deep inside the execution of the padding.
@@ -1433,10 +1478,8 @@ impl Session {
         }
 
         for input_dimension in boundary_mapping.input_dimensions() {
-            let extent = actual_types[input_dimension.logical_input_index()].shape().dimensions()
-                [input_dimension.axis()]
-            .value()
-            .unwrap();
+            let shape = logical_input_types[input_dimension.logical_input_index()].shape();
+            let extent = shape.dimensions()[input_dimension.axis()].value().unwrap();
             let extent = i32::try_from(extent).map_err(|_| ProgramError::InvalidArgument {
                 message: format!("runtime dimension extent {extent} does not fit in a StableHLO `i32` scalar"),
             })?;
@@ -1466,12 +1509,12 @@ impl Session {
         &self,
         mesh: &DeviceMesh,
         executable_input_types: &[ArrayType],
-        inputs: Vec<Array>,
+        executable_inputs: Vec<Array>,
     ) -> Result<Vec<Array>, Error> {
-        assert_eq!(executable_input_types.len(), inputs.len());
+        assert_eq!(executable_input_types.len(), executable_inputs.len());
         executable_input_types
             .iter()
-            .zip(inputs)
+            .zip(executable_inputs)
             .map(|(physical_type, input)| {
                 if !physical_type.data_type().is_zero() {
                     return Ok(input);
@@ -1652,16 +1695,19 @@ impl StatefulCompilationDomain for Session {
         if let Err(error) = validate_effect_dispatch() {
             return StatefulExecution::ready(Err(error));
         }
+        if program.profile_guidance().is_some() {
+            return StatefulExecution::ready(Err(ExecutionError::SynchronousInvocationRequired.into()));
+        }
         if program.invocation().reference_states().is_empty() {
-            // An invocation without references binds no holders, but the completion contract still promises that
-            // awaiting the result observes completion of the whole invocation, so the execution fence rides along as
-            // the completion.
-            return match self.execute_stateless(program, inputs) {
-                Ok((output, fence)) => StatefulExecution::pending(
-                    Ok(output),
-                    ReferenceCompletion::new(ExecutionCompletion { fence }),
-                    asynchronous_failure,
-                ),
+            return match self.execute_stateless_async(program, inputs) {
+                Ok(execution) => {
+                    let (outputs, fence) = execution.into_parts();
+                    StatefulExecution::pending(
+                        Ok(outputs),
+                        ReferenceCompletion::new(ExecutionCompletion { fence }),
+                        asynchronous_failure,
+                    )
+                }
                 Err(error) => StatefulExecution::ready(Err(error)),
             };
         }
@@ -1705,7 +1751,9 @@ impl StatefulCompilationDomain for Session {
             let mut bindings = Vec::<(ReferenceId, ArrayReference<Array>)>::with_capacity(
                 program.invocation().reference_states().len(),
             );
-            for &logical_input_index in &reference_state_input_indices {
+            for (state, &logical_input_index) in
+                program.invocation().reference_states().iter().zip(&reference_state_input_indices)
+            {
                 let Value::Reference(reference) = &inputs[logical_input_index] else {
                     unreachable!("the kind of every input was validated above")
                 };
@@ -1732,6 +1780,18 @@ impl StatefulCompilationDomain for Session {
                             actual_type.referent(),
                         ),
                     }));
+                }
+                // The hidden output of a mutation has the effective compiled state type. Its holder requires an
+                // exact type match when storing the replacement, even for a layout that the input leaves open.
+                if state.is_mutated() && &effective_type != actual_type.referent() {
+                    return Err(ProgramError::InvalidArgument {
+                        message: format!(
+                            "mutated external state {position} requires reference type `{effective_type}` for its \
+                             replacement, but got `{}`",
+                            actual_type.referent(),
+                        ),
+                    }
+                    .into());
                 }
                 if !reference.is_storage_root() {
                     return Err(Error::from(ProgramError::InvalidArgument {
@@ -1766,7 +1826,7 @@ impl StatefulCompilationDomain for Session {
             let mut inputs = Some(inputs);
 
             // Snapshot retries reuse the same invocation resources. Prepare them before acquiring reference guards.
-            let mut resources = Some(self.prepare_execution_resources(program)?);
+            let mut resources = self.prepare_execution_resources(program)?;
             let donation_overrides =
                 reference_state_input_indices.iter().map(|&index| (index, false)).collect::<Vec<_>>();
 
@@ -1786,6 +1846,7 @@ impl StatefulCompilationDomain for Session {
             // Each attempt derives its output commitment from its public inputs, including reference snapshots,
             // before it can be submitted.
             let mut output_commitment;
+            let mut submission: Option<PreparedSubmission> = None;
             let (
                 execution,
                 input_refinements,
@@ -1826,6 +1887,13 @@ impl StatefulCompilationDomain for Session {
                     .map_err(ProgramError::from)?;
                 let prepared_execution = self.prepare_execution(program, arrays, donation_overrides.as_slice())?;
                 output_commitment = prepared_execution.output_commitment;
+                let dependencies =
+                    observations.iter().filter_map(|observation| observation.dependency().cloned()).collect::<Vec<_>>();
+                let input_fences = prepared_execution.input_fences();
+                match &mut submission {
+                    Some(submission) => submission.prepare_dependencies(input_fences, &dependencies)?,
+                    None => submission = Some(self.prepare_submission(program, input_fences, &dependencies)?),
+                }
 
                 let guards = lock_bindings()?;
                 if !guards.iter().zip(&observations).all(|(guard, observation)| observation.is_current(guard)) {
@@ -1859,22 +1927,17 @@ impl StatefulCompilationDomain for Session {
                     continue;
                 }
 
-                // Current observations still describe these snapshots. A pending observation may have become ready at
-                // the same generation. Retaining its dependency, which has now completed, is harmless and keeps the
-                // value, generation, and dependency of each observation coherent throughout the retry attempt.
-                let dependencies =
-                    observations.iter().filter_map(|observation| observation.dependency().cloned()).collect::<Vec<_>>();
                 // Observation validation under the ordered guards commits this attempt. Dropping the original logical
                 // inputs here releases only retry ownership, allowing ordinary inputs to remain donatable.
                 drop(inputs.take());
                 // Nothing has been submitted or published yet, so a failed projection simply releases the guards.
-                let (arguments, input_fences, input_refinements) = prepared_execution.into_arguments()?;
+                let (arguments, input_refinements) = prepared_execution.into_arguments()?;
                 let read_only_guard_storage = RefCell::new(read_only_guards);
                 let prepared_replacement_storage = RefCell::new(prepared_replacements);
                 let publication: RefCell<Option<ReferenceCompletion>> = RefCell::new(None);
                 let replacement_transactions = RefCell::new(Vec::with_capacity(mutated_outputs.len()));
                 let after_submission = |fence: &ExecutionFence| {
-                    let mut completions = dependencies.clone();
+                    let mut completions = dependencies;
                     completions.push(ReferenceCompletion::new(ExecutionCompletion { fence: fence.clone() }));
                     #[cfg(test)]
                     if let Some(injected) = tests::take_stateful_completion_injection() {
@@ -1892,8 +1955,13 @@ impl StatefulCompilationDomain for Session {
                     }
                     *publication.borrow_mut() = Some(completion);
                 };
-                let execution =
-                    self.submit_executable(program, arguments, input_fences, &mut resources, after_submission);
+                let execution = self.submit_executable(
+                    program,
+                    arguments,
+                    submission.take().unwrap(),
+                    &mut resources,
+                    after_submission,
+                );
                 break 'snapshot (
                     execution,
                     input_refinements,
@@ -2097,6 +2165,7 @@ pub(crate) fn validate_input_type(declared: &ArrayType, actual: &ArrayType) -> R
     if declared == actual {
         return Ok(());
     }
+    /// Returns the mesh axes and reduction kind of any pending reduction recorded by the array type.
     fn pending_reduction(r#type: &ArrayType) -> Option<(&BTreeSet<String>, UnreducedKind)> {
         r#type
             .sharding()
@@ -2137,31 +2206,72 @@ struct PreparedExecution {
 }
 
 impl PreparedExecution {
-    /// Consumes the materialized arrays into PJRT arguments grouped by device, and returns them together with the
-    /// execution fences of those arrays (i.e., of the public inputs and the captures) that are pending or failed, and
-    /// the input refinements.
-    ///
-    /// An execution fence of an input can carry the failure of work that no buffer of the input depends on (e.g., of a
-    /// storage conversion or of an effect of its producer), which PJRT therefore cannot order the execution after, so
-    /// the fence of the outputs of the execution joins these fences (refer to `Session::submit_executable`). Fences
-    /// that completed successfully carry nothing, and an input without a fence (e.g., a host upload) costs only that
-    /// check.
-    fn into_arguments(
-        self,
-    ) -> Result<(ExecutionArguments, Vec<ExecutionFence>, <ArrayType as CoreType>::Refinements), Error> {
-        let input_fences = self
-            .executable_inputs
+    /// Collects producer fences that can still fail, including work on which the input buffers do not depend.
+    fn input_fences(&self) -> Vec<ExecutionFence> {
+        self.executable_inputs
             .iter()
             .filter_map(Array::execution_fence)
             .filter(|fence| !matches!(fence.is_ready(), Ok(true)))
             .cloned()
-            .collect();
+            .collect()
+    }
+
+    /// Consumes the materialized arrays into PJRT arguments grouped by device, together with the input refinements.
+    fn into_arguments(self) -> Result<(ExecutionArguments, <ArrayType as CoreType>::Refinements), Error> {
         let arguments = ExecutionArguments::from_arrays_with_donation(
             self.executable_inputs,
             self.addressable_device_ids,
             self.executable_donation_flags.as_slice(),
         )?;
-        Ok((arguments, input_fences, self.input_refinements))
+        Ok((arguments, self.input_refinements))
+    }
+}
+
+/// Reservations and dependencies for one invocation of an executable.
+struct PreparedSubmission {
+    /// Tracks the execution for session synchronization.
+    work: WorkReservation,
+
+    /// Tracks effect completion and publishes ordered tokens for the next execution in this scope.
+    effects: Option<EffectReservation>,
+
+    /// Initial or predecessor tokens in addressable device order for a program with ordered I/O.
+    ordered_tokens: Option<Vec<Arc<Buffer<'static>>>>,
+
+    /// Producer fences to join with the outputs of a pure execution. Effectful calls await them before submission.
+    input_fences: Vec<ExecutionFence>,
+}
+
+impl PreparedSubmission {
+    /// Waits for the dependencies of an effectful invocation before its reference guards are reacquired. A producer
+    /// can need one of those guards to finish. A dependency failure reaches the effect barrier before any effects run.
+    /// Pure invocations carry the producer fences on their outputs and can submit immediately.
+    fn prepare_dependencies(
+        &mut self,
+        input_fences: Vec<ExecutionFence>,
+        reference_dependencies: &[ReferenceCompletion],
+    ) -> Result<(), Error> {
+        if self.effects.is_none() {
+            self.input_fences = input_fences;
+            return Ok(());
+        }
+        if !reference_dependencies.is_empty()
+            && let Err(reason) = ReferenceCompletion::joined(reference_dependencies.iter().cloned()).r#await()
+        {
+            self.effects.take().unwrap().publish(Err(Arc::clone(&reason)), &ExecutionFence::new(Vec::new()));
+            return Err(asynchronous_failure(reason));
+        }
+        if !input_fences.is_empty()
+            && let Err(error) = ExecutionFence::join(input_fences).block_until_ready()
+        {
+            let error = Error::from(error);
+            self.effects
+                .take()
+                .unwrap()
+                .publish(Err(Arc::from(error.to_string())), &ExecutionFence::new(Vec::new()));
+            return Err(error);
+        }
+        Ok(())
     }
 }
 
@@ -2196,7 +2306,7 @@ impl ReferenceCompletionBackend for ExecutionCompletion {
 /// Waits for `execution` if nothing else can report its failure, which is the case of an execution of `program` that
 /// returns no output and has no effect. No output array then carries the execution fence out of a synchronous call,
 /// and no effect scope tracks it, so an asynchronous failure would otherwise be unobservable.
-fn wait_for_unobservable_execution(program: &CompiledProgram, execution: &Execution<Vec<Array>>) -> Result<(), Error> {
+fn wait_for_unobservable_execution<T>(program: &CompiledProgram, execution: &Execution<Vec<T>>) -> Result<(), Error> {
     if execution.output().is_empty() && !program.invocation().boundary_mapping().has_effects() {
         execution.fence().block_until_ready()?;
     }
@@ -2213,7 +2323,7 @@ fn asynchronous_failure(reason: Arc<str>) -> Error {
 mod tests {
     use std::cell::Cell;
     use std::collections::HashMap;
-    use std::sync::{Barrier, Condvar, Mutex, mpsc};
+    use std::sync::{Barrier, Condvar, Mutex, Weak, mpsc};
     use std::time::Duration;
 
     use indoc::formatdoc;
@@ -2222,7 +2332,7 @@ mod tests {
         ArrayReferenceTransform, ArrayReferenceTransformIndex, CastOperation, CompiledFunction, Context,
         ConvertElementTypeOperation, DimensionBounds, DimensionFromScalarOperation, DimensionValue, DimensionVariable,
         DynamicBroadcastOperation, DynamicSliceOperation, Error as CoreError, FlatProgram, LogicalMesh, MeshAxis,
-        MeshAxisType, Place, Placeholder, PrintOperation, ProgramBuilder, ReduceOperation, ReductionKind,
+        MeshAxisType, Place, Placeholder, Print, PrintOperation, ProgramBuilder, ReduceOperation, ReductionKind,
         ReferenceAddUpdate, ReferenceAddUpdateOperation, ReferenceRead, ReferenceReadOperation, ShardMapBoundary, Sin,
         StaticShape, TiledLayout,
     };
@@ -2232,8 +2342,9 @@ mod tests {
 
     use crate::lowering::tests::static_sharded_array_type;
     use crate::sessions::tests::{
-        boolean_vector, domain_mesh, f32_scalar, f32_vector, program_array, read_first_shard, read_sharded_f32_array,
-        replicated_scalar_type, replicated_vector_type, two_device_mesh,
+        SkipProfileGuidedClientValidation, boolean_vector, domain_mesh, f32_scalar, f32_vector, program_array,
+        read_first_shard, read_sharded_f32_array, replicated_scalar_type, replicated_vector_type,
+        session_work_snapshot, two_device_mesh,
     };
     use crate::tests::{
         cpu_client, execution_client, other_cpu_client, read_addressable_f32s, session_with_print_capture,
@@ -2241,9 +2352,10 @@ mod tests {
     };
     use crate::{
         ArrayCompilationTracer, CompilationOptions, Constant, KernelEmbeddingError, KernelExecutionFacts,
-        LogicalMeshExtension, OpenDimensions, Operation, PRINT_CUSTOM_CALL_TARGET, Reference, RetainedArray,
-        RuntimeError, RuntimeExtension, RuntimeExtensions, RuntimeProvider, RuntimeRequirement, SessionError,
-        ShardingExtension, StatefulCompiledFunction, compile, compile_statefully, stage,
+        LogicalMeshExtension, OpenDimensions, Operation, PRINT_CUSTOM_CALL_TARGET, ProfileGuidedOptimizationOptions,
+        Reference, RetainedArray, RuntimeError, RuntimeExtension, RuntimeExtensions, RuntimeProvider,
+        RuntimeRequirement, SessionError, ShardingExtension, StatefulCompiledFunction, compile, compile_statefully,
+        stage,
     };
 
     use super::*;
@@ -2755,6 +2867,59 @@ mod tests {
     }
 
     #[test]
+    fn test_program_execution_metadata_validate_memory_kinds() {
+        let device = [ArrayType::scalar(DataType::F32)];
+        let host = [device[0].clone().with_memory(Memory::Host { pinned: true })];
+        let host_kinds = [Cow::Borrowed("pinned_host")];
+        let unexpected_query = || panic!("unexpected default memory query");
+
+        // No default memory is needed for an absent input report, an empty boundary, or explicit host memory.
+        let validate = ProgramExecutionMetadata::validate_memory_kinds;
+        assert_eq!(validate(&[], Some(&[]), &[], Some(&[]), unexpected_query), Ok(true));
+        assert_eq!(validate(&device, None, &host, Some(&host_kinds), unexpected_query), Ok(true));
+    }
+
+    #[test]
+    fn test_program_execution_metadata_validate_memory_kinds_without_default_memory() {
+        let device = [ArrayType::scalar(DataType::F32)];
+        let host = [device[0].clone().with_memory(Memory::Host { pinned: true })];
+        let device_kinds = [Cow::Borrowed("device")];
+        let host_kinds = [Cow::Borrowed("pinned_host")];
+        let unsupported = || Err(PjrtError::unimplemented("default memory is unavailable"));
+        let validate = ProgramExecutionMetadata::validate_memory_kinds;
+
+        // An unverified device input does not prevent planning a verified host output.
+        assert_eq!(validate(&device, Some(&device_kinds), &host, Some(&host_kinds), unsupported), Ok(true));
+
+        // An unverified device output must be checked when its buffers arrive.
+        assert_eq!(validate(&[], Some(&[]), &device, Some(&device_kinds), unsupported), Ok(false));
+
+        // Explicit host memory still has to match, and genuine errors from PJRT still propagate.
+        assert_eq!(
+            validate(&device, Some(&device_kinds), &host, Some(&device_kinds), unsupported),
+            Err(CompilationError::ExecutableMemoryKindMismatch {
+                side: ProgramBoundarySide::Output,
+                index: 0,
+                expected: "pinned_host".to_string(),
+                actual: "device".to_string(),
+            }
+            .into()),
+        );
+        let error = PjrtError::aborted("default memory query failed");
+        let failing_query = || Err(error.clone());
+        assert_eq!(
+            ProgramExecutionMetadata::validate_memory_kinds(
+                &[],
+                Some(&[]),
+                &device,
+                Some(&device_kinds),
+                failing_query,
+            ),
+            Err(Error::Pjrt(error)),
+        );
+    }
+
+    #[test]
     fn test_execution_arguments_from_arrays() {
         let client = cpu_client(8);
         let session = Session::builder().client(client).build().unwrap();
@@ -3130,14 +3295,14 @@ mod tests {
         // value taken out of the reference can be donated, and only when no other array retains its buffers.
         let unique = ArrayReference::new(f32_scalar(&session, &mesh, 1.0));
         let unique_guard = unique.lock_storage().unwrap();
-        let mut inputs = vec![unique_guard.observe().unwrap().snapshot().clone()];
+        let snapshot = unique_guard.observe().unwrap().snapshot().clone();
         let arguments =
-            ExecutionArguments::from_arrays_with_donation(inputs.clone(), [device_id].into(), &[true]).unwrap();
+            ExecutionArguments::from_arrays_with_donation(vec![snapshot], [device_id].into(), &[true]).unwrap();
         assert!(!arguments.inputs_by_device()[0][0].donatable);
         drop(arguments);
         let (value, unique_taken) = unique_guard.wait_until_ready().unwrap().take().unwrap();
-        inputs[0] = value;
-        let arguments = ExecutionArguments::from_arrays_with_donation(inputs, [device_id].into(), &[true]).unwrap();
+        let arguments =
+            ExecutionArguments::from_arrays_with_donation(vec![value], [device_id].into(), &[true]).unwrap();
         assert!(arguments.inputs_by_device()[0][0].donatable);
         unique_taken.poison("test transaction consumed unique input");
 
@@ -3146,14 +3311,14 @@ mod tests {
         let retained = shared_value.clone();
         let shared = ArrayReference::new(shared_value);
         let shared_guard = shared.lock_storage().unwrap();
-        let mut inputs = vec![shared_guard.observe().unwrap().snapshot().clone()];
+        let snapshot = shared_guard.observe().unwrap().snapshot().clone();
         let arguments =
-            ExecutionArguments::from_arrays_with_donation(inputs.clone(), [device_id].into(), &[true]).unwrap();
+            ExecutionArguments::from_arrays_with_donation(vec![snapshot], [device_id].into(), &[true]).unwrap();
         assert!(!arguments.inputs_by_device()[0][0].donatable);
         drop(arguments);
         let (value, shared_taken) = shared_guard.wait_until_ready().unwrap().take().unwrap();
-        inputs[0] = value;
-        let arguments = ExecutionArguments::from_arrays_with_donation(inputs, [device_id].into(), &[true]).unwrap();
+        let arguments =
+            ExecutionArguments::from_arrays_with_donation(vec![value], [device_id].into(), &[true]).unwrap();
         assert!(!arguments.inputs_by_device()[0][0].donatable);
         assert!(Arc::ptr_eq(retained.shards()[0].buffer().unwrap(), &arguments.inputs_by_device()[0][0].buffer));
         shared_taken.poison("test transaction consumed shared input");
@@ -3171,6 +3336,13 @@ mod tests {
     fn test_execution_arguments_from_arrays_with_donation_rejects_duplicate_devices() {
         assert!(matches!(
             ExecutionArguments::from_arrays_with_donation(Vec::new(), Arc::from([7, 7]), &[]),
+            Err(Error::Core(core_error)) if matches!(
+                core_error.as_ref(),
+                CoreError::Sharding(ShardingError::DuplicateDeviceId { id: 7 }),
+            ),
+        ));
+        assert!(matches!(
+            ExecutionArguments::from_arrays_with_donation(Vec::new(), Arc::from([7, 3, 7, 3]), &[]),
             Err(Error::Core(core_error)) if matches!(
                 core_error.as_ref(),
                 CoreError::Sharding(ShardingError::DuplicateDeviceId { id: 7 }),
@@ -3374,9 +3546,8 @@ mod tests {
 
     #[test]
     fn test_session_execute_program_async() {
-        let client = cpu_client(1);
-        let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap();
+        let session = Session::builder().client(execution_client()).build().unwrap();
+        let mesh = session.device_mesh_for(&[], None).unwrap();
         let input = f32_vector(&session, &mesh, &[1.0, 2.0, 3.0]);
         let compiled =
             compile_doubling_function(&session, input.r#type().into_owned(), CompilationOptions::new(mesh.clone()));
@@ -3592,21 +3763,45 @@ mod tests {
     }
 
     #[test]
-    fn test_session_execute_stateless() {
-        let client = cpu_client(1);
-        let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap();
+    fn test_session_execute_stateless_async() {
+        let session = Session::builder().client(execution_client()).build().unwrap();
+        let mesh = session.device_mesh_for(&[], None).unwrap();
         let input = f32_vector(&session, &mesh, &[1.0, 2.0, 3.0]);
         let compiled =
             compile_doubling_function(&session, input.r#type().into_owned(), CompilationOptions::new(mesh.clone()));
 
         // The public outputs are returned as values together with the fence of the whole execution.
-        let (outputs, fence) = session.execute_stateless(compiled.program(), vec![Value::Array(input)]).unwrap();
-        fence.block_until_ready().unwrap();
+        let execution = session.execute_stateless_async(compiled.program(), vec![Value::Array(input)]).unwrap();
+        let outputs = execution.block_until_ready().unwrap();
         assert_eq!(outputs.len(), 1);
         let output = program_array(&outputs[0]);
         assert_eq!(output.mesh(), &mesh);
         assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![2.0, 4.0, 6.0]);
+    }
+
+    #[test]
+    fn test_session_execute_stateless() {
+        let client = execution_client();
+        let session = Session::builder().client(client).build().unwrap();
+        let mesh = session.device_mesh_for(&[], None).unwrap();
+        let input = f32_scalar(&session, &mesh, 1.0);
+        let compiled = compile::<ArrayType, (), _>(
+            |_| (),
+            input.r#type().into_owned(),
+            &session,
+            CompilationOptions::new(mesh).with_keep_unused(true),
+        )
+        .unwrap()
+        .into_executable();
+
+        // With no outputs or effects, the synchronous call itself must report the input producer's failure.
+        let (producer, promise) = client.event(()).unwrap();
+        promise.set(Some(PjrtError::aborted("producer failed"))).unwrap();
+        let input = input.with_execution_fence(ExecutionFence::new(vec![producer]));
+        assert!(matches!(
+            session.execute_stateless(compiled.compiled_program(), vec![Value::Array(input)]),
+            Err(Error::Pjrt(PjrtError::Aborted { message, .. })) if message == "producer failed",
+        ));
     }
 
     #[test]
@@ -3630,10 +3825,9 @@ mod tests {
 
         // The input and the output of the zero data type have no executable slot, so the output of the zero data type
         // has no buffer, and the other output keeps the values of its input.
-        let (outputs, fence) = session
+        let outputs = session
             .execute_stateless(compiled.program(), vec![Value::Array(value), Value::Array(zero)])
             .unwrap();
-        fence.block_until_ready().unwrap();
         assert_eq!(outputs.len(), 2);
         let (zero_output, value_output) = (program_array(&outputs[0]), program_array(&outputs[1]));
         assert_eq!(zero_output.r#type().as_ref(), &zero_type);
@@ -3659,8 +3853,7 @@ mod tests {
         // The identity over the zero data type has an empty executable signature, so its output is rebuilt from its
         // type alone.
         let input = Array::from_host_buffer(&session, input_type.clone(), mesh, None, []).unwrap();
-        let (outputs, fence) = session.execute_stateless(compiled.program(), vec![Value::Array(input)]).unwrap();
-        fence.block_until_ready().unwrap();
+        let outputs = session.execute_stateless(compiled.program(), vec![Value::Array(input)]).unwrap();
         assert_eq!(outputs.len(), 1);
         let output = program_array(&outputs[0]);
         assert_eq!(output.r#type().as_ref(), &input_type);
@@ -3725,9 +3918,8 @@ mod tests {
 
     #[test]
     fn test_session_execute_program() {
-        let client = cpu_client(1);
-        let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap();
+        let session = Session::builder().client(execution_client()).build().unwrap();
+        let mesh = session.device_mesh_for(&[], None).unwrap();
         let input = f32_vector(&session, &mesh, &[1.0, 2.0]);
         let compiled =
             compile_doubling_function(&session, input.r#type().into_owned(), CompilationOptions::new(mesh.clone()));
@@ -3800,9 +3992,9 @@ mod tests {
         let program = session.compile_program(&lowered).unwrap();
 
         // A program without runtime requirements needs neither an execution context nor custom options.
-        let resources = session.prepare_execution_resources(&program).unwrap();
+        let mut resources = session.prepare_execution_resources(&program).unwrap();
         assert!(std::ptr::eq(resources.client(), client));
-        let (context, custom_options, _) = resources.into_parts();
+        let (context, custom_options, _) = resources.take_for_submission();
         assert!(context.is_none());
         assert!(custom_options.is_empty());
 
@@ -4553,23 +4745,23 @@ mod tests {
         let compiled: CompiledFunction<Session, Type, (Type, Type)> =
             staged.lower(&session).unwrap().compile(&session).unwrap();
         let program = compiled.program();
-        let mut resources = Some(session.prepare_execution_resources(program).unwrap());
+        let mut resources = session.prepare_execution_resources(program).unwrap();
         let prepared = session.prepare_execution(program, vec![input], &[]).unwrap();
-        let (arguments, input_fences, _) = prepared.into_arguments().unwrap();
+        let submission = session.prepare_submission(program, prepared.input_fences(), &[]).unwrap();
+        let (arguments, _) = prepared.into_arguments().unwrap();
         let device_ids = arguments.addressable_device_ids().to_vec();
         assert_eq!(device_ids, mesh.devices().iter().map(Device::id).collect::<Vec<_>>());
-        assert!(input_fences.is_empty());
+        assert!(submission.input_fences.is_empty());
 
-        // The callback runs once, after PJRT accepts the submission, the resources are taken at the handoff, and the
-        // buffers are returned per output and, within each output, per device in the order of the arguments.
+        // The callback runs once after PJRT accepts the submission, and the buffers are returned per output and,
+        // within each output, per device in the order of the arguments.
         let submissions = Cell::new(0);
         let execution = session
-            .submit_executable(program, arguments, input_fences, &mut resources, |_| {
+            .submit_executable(program, arguments, submission, &mut resources, |_| {
                 submissions.set(submissions.get() + 1)
             })
             .unwrap();
         assert_eq!(submissions.get(), 1);
-        assert!(resources.is_none());
         let (outputs, fence) = execution.into_parts();
         fence.block_until_ready().unwrap();
         let read = |buffer: &Buffer<'static>| {
@@ -4584,6 +4776,64 @@ mod tests {
                 vec![(device_ids[0], vec![1.0, 2.0]), (device_ids[1], vec![1.0, 2.0])],
             ],
         );
+    }
+
+    #[test]
+    fn test_session_submit_executable_releases_resources_after_publishing_work() {
+        /// An extension resource whose destructor waits for this session's outstanding submissions.
+        struct SynchronizeOnDrop(Weak<Session>, mpsc::Sender<Result<(), Error>>);
+
+        impl Drop for SynchronizeOnDrop {
+            fn drop(&mut self) {
+                self.1.send(self.0.upgrade().unwrap().synchronize()).unwrap();
+            }
+        }
+
+        let client = execution_client();
+        let session = Arc::new(Session::builder().client(client).build().unwrap());
+        let mesh = session.device_mesh_for(&[], None).unwrap();
+        let input = f32_vector(&session, &mesh, &[1.0, 2.0]);
+        let source = identity_program(input.r#type().into_owned());
+        let lowered = session.lower_program(&source, 0, &CompilationOptions::new(mesh)).unwrap();
+        let program = session.compile_program(&lowered).unwrap();
+
+        // Make a completed resource available for the next successful submission to collect.
+        let (finished, completion) = mpsc::channel();
+        let mut previous = session.prepare_execution_resources(&program).unwrap();
+        previous.retain(SynchronizeOnDrop(Arc::downgrade(&session), finished.clone()));
+        let (_, _, retained) = previous.take_for_submission();
+        let (event, promise) = client.event(()).unwrap();
+        let fence = ExecutionFence::new(vec![event]);
+        session.runtimes().retain(&fence, retained);
+        promise.set(None).unwrap();
+        fence.block_until_ready().unwrap();
+        drop(previous);
+
+        let worker = std::thread::spawn(move || {
+            let mut resources = session.prepare_execution_resources(&program).unwrap();
+            resources.retain(());
+            let prepared = session.prepare_execution(&program, vec![input.clone()], &[]).unwrap();
+            let submission = session.prepare_submission(&program, prepared.input_fences(), &[]).unwrap();
+            let (arguments, _) = prepared.into_arguments().unwrap();
+            let execution = session.submit_executable(&program, arguments, submission, &mut resources, |_| {}).unwrap();
+            drop(resources);
+            execution.block_until_ready().unwrap();
+
+            // PJRT rejects the device count after the context has been taken. This submission's own resources must
+            // also be released after its work reservation has been canceled.
+            let mut resources = session.prepare_execution_resources(&program).unwrap();
+            resources.retain(SynchronizeOnDrop(Arc::downgrade(&session), finished));
+            let prepared = session.prepare_execution(&program, vec![input], &[]).unwrap();
+            let submission = session.prepare_submission(&program, prepared.input_fences(), &[]).unwrap();
+            let arguments = ExecutionArguments::from_arrays(Vec::new(), &[]).unwrap();
+            let result = session.submit_executable(&program, arguments, submission, &mut resources, |_| {});
+            assert!(matches!(result, Err(Error::Pjrt(PjrtError::InvalidArgument { message, .. }))
+                if message == "expected inputs for 1 device(s) but got inputs for 0 device(s)"));
+            drop(resources);
+        });
+        assert_eq!(completion.recv_timeout(Duration::from_secs(10)).unwrap(), Ok(()));
+        assert_eq!(completion.recv_timeout(Duration::from_secs(10)).unwrap(), Ok(()));
+        worker.join().unwrap();
     }
 
     #[test]
@@ -4884,10 +5134,10 @@ mod tests {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
-        let declared_type = bounded_vector_type(Sharding::replicated(mesh.logical_mesh().clone(), 1));
+        let sharding = Sharding::replicated(mesh.logical_mesh().clone(), 1);
         let left = f32_vector(&session, &mesh, &[1.0, 2.0, 3.0, 4.0]);
         let right = f32_vector(&session, &mesh, &[5.0, 6.0]);
-        let declared_types = [declared_type.clone(), declared_type];
+        let declared_types = [bounded_vector_type(sharding.clone()), bounded_vector_type(sharding)];
         let boundary_mapping = MlirProgramBoundaryMapping::new(&declared_types, &[]);
 
         // The padded inputs come first, in input order, followed by one extent scalar per bounded dimension.
@@ -5499,11 +5749,11 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let input = f32_scalar(&session, &mesh, 1.0);
         let submit = |program: &CompiledProgram| {
-            let mut resources = Some(session.prepare_execution_resources(program).unwrap());
+            let mut resources = session.prepare_execution_resources(program).unwrap();
             let prepared = session.prepare_execution(program, vec![input.clone()], &[]).unwrap();
-            let (arguments, input_fences, _) = prepared.into_arguments().unwrap();
-            let execution =
-                session.submit_executable(program, arguments, input_fences, &mut resources, |_| {}).unwrap();
+            let submission = session.prepare_submission(program, prepared.input_fences(), &[]).unwrap();
+            let (arguments, _) = prepared.into_arguments().unwrap();
+            let execution = session.submit_executable(program, arguments, submission, &mut resources, |_| {}).unwrap();
             let (executable_outputs, fence) = execution.into_parts();
             (executable_outputs.into_iter().map(Some).collect::<Vec<_>>(), fence)
         };
@@ -5663,6 +5913,61 @@ mod tests {
             assert_eq!(read_first_shard::<f32>(client, program_array(&outputs[0])), vec![3.0]);
             assert_eq!(read_first_shard::<f32>(client, &holder.read().unwrap()), vec![3.0]);
         }
+    }
+
+    #[test]
+    fn test_session_execute_statefully_without_references_or_outputs() {
+        let client = execution_client();
+        let session = Session::builder().client(client).build().unwrap();
+        let mesh = session.device_mesh_for(&[], None).unwrap();
+        let input = f32_scalar(&session, &mesh, 1.0);
+        let compiled = compile::<ArrayType, (), _>(
+            |_| (),
+            input.r#type().into_owned(),
+            &session,
+            CompilationOptions::new(mesh).with_keep_unused(true),
+        )
+        .unwrap()
+        .into_executable();
+
+        // The executable retains the input so its producer's fence reaches the call even though it returns nothing.
+        // Fail the producer after receiving the handle to distinguish submission from completion.
+        let (producer, promise) = client.event(()).unwrap();
+        let input = Value::Array(input.with_execution_fence(ExecutionFence::new(vec![producer])));
+        let (submitted, result) = mpsc::channel();
+        std::thread::spawn(move || {
+            submitted.send(session.execute_statefully(compiled.compiled_program(), vec![input])).unwrap();
+        });
+        let execution = result.recv_timeout(Duration::from_secs(10));
+        promise.set(Some(PjrtError::aborted("producer failed"))).unwrap();
+        assert!(matches!(
+            execution.unwrap().r#await(),
+            Err(Error::Execution(ExecutionError::AsynchronousFailure { reason })) if &*reason == "producer failed",
+        ));
+    }
+
+    #[test]
+    fn test_session_execute_statefully_rejects_profile_guided_programs() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let policy = ProfileGuidedOptimizationOptions::default();
+        let session = Session::builder()
+            .client(client)
+            .profile_guided_optimization(policy)
+            .without_profile_guided_client_validation()
+            .build()
+            .unwrap();
+        let input = f32_scalar(&session, &mesh, 1.0);
+        let compiled = compile_doubling_function(
+            &session,
+            input.r#type().into_owned(),
+            CompilationOptions::new(mesh).with_profile_guided_optimization(policy),
+        );
+        assert!(matches!(
+            session.execute_statefully(compiled.program(), vec![Value::Array(input)]).r#await(),
+            Err(Error::Execution(ExecutionError::SynchronousInvocationRequired)),
+        ));
+        assert_eq!(compiled.program().profile_guidance().unwrap().statistics().executions(), 0);
     }
 
     #[test]
@@ -5860,6 +6165,48 @@ mod tests {
             ),
         ));
         assert_eq!(read_first_shard::<f32>(client, &reference.read().unwrap()), vec![1.0, 2.0]);
+    }
+
+    #[test]
+    fn test_session_execute_statefully_checks_replacement_layouts_before_submission() {
+        let client = execution_client();
+        let session = Session::builder().client(client).build().unwrap();
+        let mesh = session.device_mesh_for(&[], None).unwrap();
+        let declared = replicated_vector_type(&mesh, 2);
+        let reference_type = Type::Reference(ReferenceType::new(declared.clone()));
+        let compiled = compile_statefully::<(Type, Type), (), _>(
+            |(target, source)| target.add_update(&source.read()?).map_err(Into::into),
+            (reference_type.clone(), reference_type),
+            &session,
+            CompilationOptions::new(mesh.clone()),
+        )
+        .unwrap();
+        let plain = ArrayReference::new(f32_vector(&session, &mesh, &[1.0, 2.0]));
+        let concrete = declared.clone().with_layout(Layout::Tiled(TiledLayout::new(vec![0], vec![])));
+        let placed = ArrayReference::new(
+            Array::from_host_buffer(&session, concrete.clone(), mesh, None, &values_to_bytes(&[3f32, 4.0])).unwrap(),
+        );
+        let plain_input = Value::Reference(Reference::new(plain.clone(), session.clone()));
+        let placed_input = Value::Reference(Reference::new(placed.clone(), session.clone()));
+
+        // A concrete layout refines the read-only input. The same layout on the mutation target requires a
+        // replacement of that exact type, which this executable cannot return.
+        compiled.execute_statefully_and_wait(&session, (plain_input.clone(), placed_input.clone())).unwrap();
+        assert!(matches!(
+            compiled.execute_statefully_and_wait(&session, (placed_input, plain_input)),
+            Err(Error::Core(error)) if matches!(
+                error.as_ref(),
+                CoreError::Program(ProgramError::InvalidArgument { message })
+                    if *message == format!(
+                        "mutated external state input 0 requires reference type `{declared}` for its replacement, \
+                         but got `{concrete}`",
+                    ),
+            ),
+        ));
+        assert_eq!(read_first_shard::<f32>(client, &plain.read().unwrap()), vec![4.0, 6.0]);
+        let value = placed.read().unwrap();
+        assert_eq!(value.r#type().as_ref(), &concrete);
+        assert_eq!(read_first_shard::<f32>(client, &value), vec![3.0, 4.0]);
     }
 
     #[test]
@@ -6121,33 +6468,27 @@ mod tests {
         let second_read =
             read.execute_statefully(&session, Value::Reference(Reference::new(reference.clone(), session.clone())));
 
-        // The observations are recorded while both gates are completed in order, and asserted only after the scope
-        // joins the mutation, so that a failed expectation cannot leave the mutation waiting on a gate.
+        // A detached worker lets the test report a timeout even if the mutation deadlocks. Release both gates before
+        // checking the observations so a failed assertion cannot strand the worker on a test gate.
         let update = f32_scalar(&session, &mesh, 2.0);
-        let observations = std::thread::scope(|scope| {
-            let (mutation_finished, mutation_result) = mpsc::channel();
-            let mutation_reference = reference.clone();
-            let session = &session;
-            let mutate = &mutate;
-            scope.spawn(move || {
-                mutation_finished
-                    .send(mutate.execute_statefully_and_wait(
-                        session,
-                        (Value::Reference(Reference::new(mutation_reference, session.clone())), Value::Array(update)),
-                    ))
-                    .unwrap();
-            });
-
-            let first_awaited = await_observed.recv_timeout(Duration::from_secs(5));
-            let pending_after_first_await = matches!(mutation_result.try_recv(), Err(mpsc::TryRecvError::Empty));
-            first_gate.complete(Ok(()));
-            let second_awaited = await_observed.recv_timeout(Duration::from_secs(5));
-            let pending_after_second_await = matches!(mutation_result.try_recv(), Err(mpsc::TryRecvError::Empty));
-            second_gate.complete(Ok(()));
-            let mutation_finished = matches!(mutation_result.recv_timeout(Duration::from_secs(5)), Ok(Ok(())));
-            (first_awaited, pending_after_first_await, second_awaited, pending_after_second_await, mutation_finished)
+        let (mutation_finished, mutation_result) = mpsc::channel();
+        let mutation_reference = reference.clone();
+        std::thread::spawn(move || {
+            let inputs = (Value::Reference(Reference::new(mutation_reference, session.clone())), Value::Array(update));
+            mutation_finished.send(mutate.execute_statefully_and_wait(&session, inputs)).unwrap();
         });
-        assert_eq!(observations, (Ok("first read"), true, Ok("second read"), true, true));
+
+        let first_awaited = await_observed.recv_timeout(Duration::from_secs(5));
+        let pending_after_first_await = mutation_result.try_recv();
+        first_gate.complete(Ok(()));
+        let second_awaited = await_observed.recv_timeout(Duration::from_secs(5));
+        let pending_after_second_await = mutation_result.try_recv();
+        second_gate.complete(Ok(()));
+        assert_eq!(first_awaited, Ok("first read"));
+        assert_eq!(pending_after_first_await, Err(mpsc::TryRecvError::Empty));
+        assert_eq!(second_awaited, Ok("second read"));
+        assert_eq!(pending_after_second_await, Err(mpsc::TryRecvError::Empty));
+        assert_eq!(mutation_result.recv_timeout(Duration::from_secs(5)), Ok(Ok(())));
         assert_eq!(read_first_shard::<f32>(client, program_array(&first_read.r#await().unwrap())), vec![1.0]);
         assert_eq!(read_first_shard::<f32>(client, program_array(&second_read.r#await().unwrap())), vec![1.0]);
         assert_eq!(read_first_shard::<f32>(client, &reference.read().unwrap()), vec![3.0]);
@@ -6363,6 +6704,121 @@ mod tests {
             error.downcast_custom::<ReferenceError>(),
             Some(&ReferenceError::ExecutionPoisoned { reason: "injected predecessor failure".to_string() }),
         );
+    }
+
+    #[test]
+    fn test_session_execute_statefully_withholds_effects_from_failed_reference_updates() {
+        let client = execution_client();
+        let (session, prints) = session_with_print_capture(client).unwrap();
+        let mesh = session.device_mesh_for(&[], None).unwrap();
+        let array_type = replicated_scalar_type(&mesh, DataType::F32);
+        let reference_type = Type::Reference(ReferenceType::new(array_type.clone()));
+        let mutate = compile_statefully::<(Type, Type), (), _>(
+            |(reference, update)| reference.add_update(&update).map_err(Into::into),
+            (reference_type.clone(), Type::Array(array_type)),
+            &session,
+            CompilationOptions::new(mesh.clone()),
+        )
+        .unwrap();
+        let print = compile_statefully::<Type, Type, _>(
+            |reference| reference.read()?.print("state").map_err(Into::into),
+            reference_type,
+            &session,
+            CompilationOptions::new(mesh.clone()),
+        )
+        .unwrap();
+        let holder = ArrayReference::new(f32_scalar(&session, &mesh, 1.0));
+        let reference = Value::Reference(Reference::new(holder, session.clone()));
+
+        // The update produces a healthy array, but its reference transaction has an independent failed dependency.
+        // The next call must observe that failure before it prints the array.
+        let dependency = ControlledReferenceCompletion::new();
+        inject_stateful_completion(ReferenceCompletion::new(dependency.clone()));
+        let update =
+            mutate.execute_statefully(&session, (reference.clone(), Value::Array(f32_scalar(&session, &mesh, 2.0))));
+        let reason = Arc::<str>::from("reference update failed");
+        dependency.complete(Err(Arc::clone(&reason)));
+        let failure = Error::Execution(ExecutionError::AsynchronousFailure { reason: Arc::clone(&reason) });
+        assert_eq!(print.execute_statefully_and_wait(&session, reference), Err(failure.clone()));
+        assert_eq!(update.r#await(), Err(failure));
+        assert_eq!(
+            session.effects_barrier(),
+            Err(Error::from(SessionError::EffectSubmissionFailures { failures: vec![(0, reason)] })),
+        );
+        assert_eq!(prints.take_lines(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn test_session_execute_statefully_rechecks_the_holder_after_waiting_for_an_input_fence() {
+        let client = execution_client();
+        let (session, prints) = session_with_print_capture(client).unwrap();
+        let mesh = session.device_mesh_for(&[], None).unwrap();
+        let array_type = replicated_scalar_type(&mesh, DataType::F32);
+        let compiled = compile_statefully::<(Type, Type), Type, _>(
+            |(reference, update)| {
+                reference.add_update(&update)?;
+                reference.read()?.print("state").map_err(Into::into)
+            },
+            (Type::Reference(ReferenceType::new(array_type.clone())), Type::Array(array_type)),
+            &session,
+            CompilationOptions::new(mesh.clone()),
+        )
+        .unwrap();
+        let state = f32_scalar(&session, &mesh, 1.0);
+        let holder = ArrayReference::new(state.clone());
+        let (started, observed) = mpsc::channel();
+        let predecessor = ControlledReferenceCompletion::with_await_notification("snapshot", started);
+        let ReferenceReplacementPreparation::Prepared(replacement) =
+            holder.lock_storage().unwrap().prepare_replacement().unwrap()
+        else {
+            panic!("a new holder has no read leases");
+        };
+        drop(replacement.begin(ReferenceCompletion::new(predecessor.clone())).validate(state).unwrap().commit());
+
+        // The predecessor signals once the invocation has observed the old value. Even after that predecessor
+        // completes, the separate array input keeps submission pending until its producer releases the fence.
+        let (event, promise) = client.event(()).unwrap();
+        let update = f32_scalar(&session, &mesh, 2.0).with_execution_fence(ExecutionFence::new(vec![event]));
+        let new_state = f32_scalar(&session, &mesh, 10.0);
+        let work_before = session_work_snapshot(&session);
+        let (finished, result) = mpsc::channel();
+        let submitting_session = session.clone();
+        let reference = Value::Reference(Reference::new(holder.clone(), session.clone()));
+        std::thread::spawn(move || {
+            let output = compiled.execute_statefully_and_wait(&submitting_session, (reference, Value::Array(update)));
+            finished.send(output).unwrap();
+        });
+        let observed = observed.recv_timeout(Duration::from_secs(5));
+        let work_during = session_work_snapshot(&session);
+        // An ordered successor reserved during the first attempt must receive the token from this invocation.
+        let successor = session.reserve_effects(Some(&[mesh.devices()[0].id()])).unwrap();
+        let (tokens, predecessor_tokens) = mpsc::channel();
+        std::thread::spawn(move || {
+            let result = successor.wait_for_predecessor_tokens().map(|tokens| tokens.map(|tokens| tokens.len()));
+            tokens.send(result).unwrap();
+        });
+        predecessor.complete(Ok(()));
+
+        // The writer must finish before the producer of the array input can proceed. Release the producer even if
+        // the writer blocks, so a regression cannot leave the two workers waiting for one another.
+        let (written, write_result) = mpsc::channel();
+        let writer = holder.clone();
+        std::thread::spawn(move || {
+            written.send(writer.write(new_state)).unwrap();
+        });
+        let write_result = write_result.recv_timeout(Duration::from_secs(5));
+        promise.set(None).unwrap();
+        let result = result.recv_timeout(Duration::from_secs(5));
+        assert_eq!(observed, Ok("snapshot"));
+        assert_eq!(write_result, Ok(Ok(())));
+        let output = result.unwrap().unwrap();
+        assert_eq!(predecessor_tokens.recv_timeout(Duration::from_secs(5)), Ok(Ok(Some(1))));
+        // A synchronization snapshot taken during the first attempt also covers the retried execution.
+        assert_eq!(work_during, work_before + 1);
+        assert_eq!(session_work_snapshot(&session), work_during);
+        assert_eq!(read_first_shard::<f32>(client, program_array(&output)), vec![12.0]);
+        assert_eq!(prints.take_lines(), vec!["state: 12.0"]);
+        assert_eq!(read_first_shard::<f32>(client, &holder.read().unwrap()), vec![12.0]);
     }
 
     #[test]

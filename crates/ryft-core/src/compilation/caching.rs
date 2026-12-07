@@ -608,7 +608,7 @@ pub struct CompilationCache<'o, C: CompilationCacheDomain> {
     in_flight: Mutex<HashMap<C::CacheKey, Arc<InFlightCompilation<C::CompiledProgram>>>>,
 
     /// Optional disk-backed persistent tier.
-    disk_cache: Option<DiskCache>,
+    disk_cache: Option<Arc<DiskCache>>,
 
     /// Optional exchange for sharing serialized programs across processes.
     artifact_exchange: Option<Arc<dyn 'o + CompilationArtifactExchange>>,
@@ -661,7 +661,7 @@ impl<'o, C: CompilationCacheDomain> CompilationCache<'o, C> {
     /// degrade to the in-memory path.
     #[inline]
     pub fn with_disk_cache(mut self, disk_cache: DiskCache) -> Self {
-        self.disk_cache = Some(disk_cache);
+        self.disk_cache = Some(Arc::new(disk_cache));
         self
     }
 
@@ -674,7 +674,7 @@ impl<'o, C: CompilationCacheDomain> CompilationCache<'o, C> {
     #[inline]
     pub fn with_disk_cache_from_env(mut self) -> std::io::Result<Self> {
         if let Some(disk_cache) = DiskCache::from_env()? {
-            self.disk_cache = Some(disk_cache);
+            self.disk_cache = Some(Arc::new(disk_cache));
         }
         Ok(self)
     }
@@ -717,13 +717,27 @@ impl<'o, C: CompilationCacheDomain> CompilationCache<'o, C> {
     /// Returns the attached [`DiskCache`], if any.
     #[inline]
     pub fn disk_cache(&self) -> Option<&DiskCache> {
-        self.disk_cache.as_ref()
+        self.disk_cache.as_deref()
+    }
+
+    /// Returns a shared handle to the attached [`DiskCache`], if any, so auxiliary subsystems (e.g., kernel schedule
+    /// tuners) can persist records alongside compiled executables without borrowing this cache.
+    #[inline]
+    pub fn shared_disk_cache(&self) -> Option<Arc<DiskCache>> {
+        self.disk_cache.as_ref().map(Arc::clone)
     }
 
     /// Returns the attached distributed artifact exchange, if any.
     #[inline]
     pub fn artifact_exchange(&self) -> Option<&(dyn 'o + CompilationArtifactExchange)> {
         self.artifact_exchange.as_deref()
+    }
+
+    /// Returns a shared handle to the attached distributed artifact exchange, if any, so backend coordination
+    /// protocols can retain the exchange across calls without borrowing this cache.
+    #[inline]
+    pub fn shared_artifact_exchange(&self) -> Option<Arc<dyn 'o + CompilationArtifactExchange>> {
+        self.artifact_exchange.as_ref().map(Arc::clone)
     }
 
     /// Returns the configured distributed artifact exchange policy.
@@ -912,7 +926,7 @@ impl<'o, C: CompilationCacheDomain> CompilationCache<'o, C> {
 
             let persistent = self
                 .disk_cache
-                .as_ref()
+                .as_deref()
                 .zip(persistent_key.as_deref())
                 .map(|(disk_cache, key)| (disk_cache, DiskCacheDigest::from_key(key)));
 
@@ -3833,6 +3847,38 @@ mod tests {
                 },
             ],
         );
+    }
+
+    #[test]
+    fn test_compilation_cache_shared_disk_cache() {
+        let unattached = CompilationCache::<TestDomain>::new();
+        assert!(unattached.disk_cache().is_none());
+        assert!(unattached.shared_disk_cache().is_none());
+
+        let directory = tempfile::tempdir().unwrap();
+        let attached =
+            CompilationCache::<TestDomain>::new().with_disk_cache(DiskCache::open(directory.path()).unwrap());
+        let shared = attached.shared_disk_cache().unwrap();
+        assert!(std::ptr::eq(shared.as_ref(), attached.disk_cache().unwrap()));
+        assert!(Arc::ptr_eq(&shared, &attached.shared_disk_cache().unwrap()));
+    }
+
+    #[test]
+    fn test_compilation_cache_shared_artifact_exchange() {
+        let unattached = CompilationCache::<TestDomain>::new();
+        assert!(unattached.artifact_exchange().is_none());
+        assert!(unattached.shared_artifact_exchange().is_none());
+
+        let exchange: Arc<dyn CompilationArtifactExchange> =
+            Arc::new(TestExchange::new(0, Arc::new(TestExchangeState::default())));
+        let attached = CompilationCache::<TestDomain>::new()
+            .with_artifact_exchange(Arc::clone(&exchange), CompilationArtifactExchangePolicy::Disabled);
+        let shared = attached.shared_artifact_exchange().unwrap();
+        assert!(Arc::ptr_eq(&shared, &exchange));
+        assert!(std::ptr::eq(
+            shared.as_ref() as *const _ as *const (),
+            attached.artifact_exchange().unwrap() as *const _ as *const ()
+        ));
     }
 
     #[test]

@@ -3689,6 +3689,11 @@ pub(crate) mod tests {
         DeviceMesh::new(logical_mesh, devices).unwrap()
     }
 
+    /// Returns the upper bound of the work that a session synchronization started now would cover.
+    pub(crate) fn session_work_snapshot(session: &Session) -> u64 {
+        session.state.work.snapshot()
+    }
+
     /// Returns a mesh with one axis `x` of type `axis_type` over the first two addressable devices of `client`.
     pub(crate) fn two_device_mesh(client: &Client<'_>, axis_type: MeshAxisType) -> DeviceMesh {
         let devices: Vec<Device> = client
@@ -9424,12 +9429,14 @@ pub(crate) mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let requirements = [RuntimeRequirement::builtin(PRINT_CUSTOM_CALL_TARGET)];
         let session = Session::builder().client(client).build()?;
-        let (context, options, retained) = session.runtimes().prepare(&requirements, &mesh)?.into_parts();
+        let mut resources = session.runtimes().prepare(&requirements, &mesh)?;
+        let (context, options, retained) = resources.take_for_submission();
         assert!(context.is_none());
         assert_eq!(options, Vec::new());
         assert!(retained.is_none());
         let session = Session::builder().client(client).print_sink(PrintCapture::new()).build()?;
-        let (context, options, _) = session.runtimes().prepare(&requirements, &mesh)?.into_parts();
+        let mut resources = session.runtimes().prepare(&requirements, &mesh)?;
+        let (context, options, _) = resources.take_for_submission();
         assert!(context.is_some());
         assert_eq!(options.len(), 1);
         Ok(())
@@ -9446,7 +9453,8 @@ pub(crate) mod tests {
             .runtime_extensions(RuntimeExtensions::empty())
             .print_sink(PrintCapture::new())
             .build()?;
-        let (context, _, _) = session.runtimes().prepare(&requirements, &mesh)?.into_parts();
+        let mut resources = session.runtimes().prepare(&requirements, &mesh)?;
+        let (context, _, _) = resources.take_for_submission();
         assert!(context.is_some());
         Ok(())
     }

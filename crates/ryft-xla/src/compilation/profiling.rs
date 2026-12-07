@@ -14,6 +14,7 @@ use crate::compilation::CompilationError;
 use crate::compilation::functions::ExecutableFunction;
 use crate::compilation::options::FeedbackDirectedProfile;
 use crate::compilation::programs::{CompiledProgram, LoweredProgram};
+use crate::sessions::effects::validate_effect_dispatch;
 use crate::{Array, Constant, Error, Session, Type, Value};
 
 /// Namespace of the auxiliary disk cache entries that persist aggregated profiles.
@@ -519,9 +520,10 @@ where
 /// a [`CompiledFunction`](crate::CompiledFunction) whose options have a policy, and behind every executable
 /// specialization that a [`jit`](crate::jit) dispatcher compiles with a policy (including one from
 /// [`SessionBuilder::profile_guided_optimization`](crate::SessionBuilder::profile_guided_optimization)).
-/// A [`CompiledProgram`] handle carries it, and executing that handle through the
-/// [`CompilationDomain::execute`](ryft_core::CompilationDomain::execute) of its session calls [`Self::execute`].
-/// The baseline and optimized programs that it executes carry no lifecycle themselves. Clones share their state.
+/// A [`CompiledProgram`] handle carries it. [`CompilationDomain::execute`](ryft_core::CompilationDomain::execute)
+/// dispatches the active executable through the invoking [`Session`], while the session that created the lifecycle
+/// owns its recompilation and cross-process agreement. The baseline and optimized programs carry no lifecycle
+/// themselves. Clones share their state.
 #[derive(Clone)]
 pub(crate) struct ProfileGuidedProgram {
     /// State shared by all clones of this program.
@@ -673,20 +675,24 @@ impl ProfileGuidedProgram {
         self.state.statistics.snapshot()
     }
 
-    /// Executes the active executable on the flat `inputs`, which start with the captures of the program as
-    /// [`CompilationDomain::execute`](ryft_core::CompilationDomain::execute) specifies, and returns its public
-    /// outputs. When this call claims a profiling attempt, it executes the baseline under the profiler and, if it
-    /// collects the last required profile, recompiles before returning. For a program whose mesh includes devices of
-    /// several processes, a call that is a checkpoint first agrees with the other processes on the executable to
-    /// execute.
+    /// Executes the active program through `session` and returns its public outputs. The flat `inputs` start with the
+    /// captures, as [`CompilationDomain::execute`](ryft_core::CompilationDomain::execute) specifies. A call that
+    /// claims a profiling attempt executes the baseline under the profiler and, if it collects the last required
+    /// profile, recompiles before returning. For a program that spans several processes, a checkpoint first agrees
+    /// with the other processes on which executable to run.
     ///
     /// # Errors
     ///
-    /// Returns the error of the execution. Also returns an error without executing anything when this process may have
-    /// voted to switch to the optimized executable but cannot read the decision of the processes, in which case the
-    /// next call reads it again. Profiling, aggregation, recompilation, and agreement failures are recorded in
-    /// [`Self::phase`] and [`Self::statistics`] instead.
-    pub(crate) fn execute(&self, inputs: Vec<Value>) -> Result<Vec<Value>, Error> {
+    /// Rejects reentrant dispatch from a managed callback and returns
+    /// [`ExecutionError::ExecutableClientMismatch`](crate::ExecutionError::ExecutableClientMismatch) for a foreign
+    /// client. Both checks precede any profiling or cross-process agreement. Execution errors propagate to
+    /// the caller. A process that may have voted to switch but cannot read the decision returns an error before
+    /// execution and retries the read on its next call. Profiling, aggregation, recompilation, and other agreement
+    /// failures are recorded in [`Self::phase`] and [`Self::statistics`].
+    pub(crate) fn execute(&self, session: &Session, inputs: Vec<Value>) -> Result<Vec<Value>, Error> {
+        validate_effect_dispatch()?;
+        session.validate_program_owner(&self.state.baseline)?;
+
         self.state.statistics.executions.fetch_add(1, Ordering::Relaxed);
         if self.state.processes.len() > 1 {
             self.checkpoint()?;
@@ -696,15 +702,15 @@ impl ProfileGuidedProgram {
         match dispatch {
             ProfileGuidedProgramDispatch::ProfiledBaseline => {
                 self.state.statistics.baseline_executions.fetch_add(1, Ordering::Relaxed);
-                self.execute_with_profiling(&executable, inputs)
+                self.execute_with_profiling(session, &executable, inputs)
             }
             ProfileGuidedProgramDispatch::Baseline => {
                 self.state.statistics.baseline_executions.fetch_add(1, Ordering::Relaxed);
-                Ok(self.state.session.execute_stateless(&executable, inputs)?.0)
+                session.execute_stateless(&executable, inputs)
             }
             ProfileGuidedProgramDispatch::Optimized => {
                 self.state.statistics.optimized_executions.fetch_add(1, Ordering::Relaxed);
-                Ok(self.state.session.execute_stateless(&executable, inputs)?.0)
+                session.execute_stateless(&executable, inputs)
             }
         }
     }
@@ -921,14 +927,18 @@ impl ProfileGuidedProgram {
         Ok(())
     }
 
-    /// Executes `executable`, which is the baseline, under the profiler and records the resulting profile. The call
-    /// that collects the last required profile aggregates the profiles, and then a process that profiles on its own
-    /// compiles and installs the optimized executable, while a process of an agreement among processes holds the
-    /// aggregated profile as its contribution. A profiler that cannot be created or started fails the attempt, and the
-    /// call then executes without it. A failed execution releases the attempt without counting it, unless stopping the
-    /// profiler fails as well.
-    fn execute_with_profiling(&self, executable: &CompiledProgram, inputs: Vec<Value>) -> Result<Vec<Value>, Error> {
-        let session = &self.state.session;
+    /// Executes the baseline `executable` through `session` under the profiler and records the resulting profile. The
+    /// call that collects the last required profile aggregates the profiles. A process that profiles on its own then
+    /// compiles and installs the optimized executable. A process in a cross-process agreement holds the aggregated
+    /// profile as its contribution. A profiler that cannot be created or started fails the attempt, and the call then
+    /// executes without it. A failed execution releases the attempt without counting it, unless stopping the profiler
+    /// fails as well.
+    fn execute_with_profiling(
+        &self,
+        session: &Session,
+        executable: &CompiledProgram,
+        inputs: Vec<Value>,
+    ) -> Result<Vec<Value>, Error> {
         let profile_options = ProfileOptions {
             version: 1,
             device_type: ProfileDeviceType::Gpu as i32,
@@ -944,19 +954,18 @@ impl ProfileGuidedProgram {
             Ok(profiler) => profiler,
             Err(error) => {
                 self.record_profiling_failure(error.to_string());
-                return Ok(session.execute_stateless(executable, inputs)?.0);
+                return session.execute_stateless(executable, inputs);
             }
         };
 
         if let Err(error) = profiler.start() {
             self.record_profiling_failure(error.to_string());
-            return Ok(session.execute_stateless(executable, inputs)?.0);
+            return session.execute_stateless(executable, inputs);
         }
 
-        let outputs = session.execute_stateless(executable, inputs).and_then(|(outputs, fence)| {
-            fence.block_until_ready()?;
-            Ok(outputs)
-        });
+        let outputs = session
+            .execute_stateless_async(executable, inputs)
+            .and_then(|execution| execution.block_until_ready().map_err(Error::from));
 
         let outputs = match outputs {
             Ok(outputs) => outputs,
@@ -1128,7 +1137,8 @@ impl ProfileGuidedProgram {
 /// therefore always executes the executable that its dispatch names. The `checkpoint` mutex is held for the whole
 /// checkpoint of a call, including exchange waits and compilation, but never while an executable executes.
 struct ProfileGuidedProgramState {
-    /// [`Session`] that executes and recompiles the program.
+    /// [`Session`] that owns recompilation and cross-process agreement. An explicit [`ProfileGuidedFunction`] also
+    /// executes through this session.
     session: Session,
 
     /// Unprofiled baseline executable, which also defines the invocation contract of every replacement.
@@ -1816,7 +1826,9 @@ mod tests {
     use crate::compilation::functions::{CompiledFunction, compile, stage};
     use crate::compilation::options::CompilationOptions;
     use crate::distributed::tests::{run_cpu_processes, test_process};
-    use crate::sessions::tests::{SkipProfileGuidedClientValidation, domain_mesh, replicated_vector_type};
+    use crate::sessions::tests::{
+        SkipProfileGuidedClientValidation, domain_mesh, replicated_vector_type, shares_effect_scope,
+    };
     use crate::tests::{cpu_client, hash_of, values_to_bytes};
     use crate::{DistributedRuntime, Platform};
 
@@ -2784,6 +2796,7 @@ mod tests {
             ProfileGuidedProgram::new(session.clone(), baseline, lowered_program.clone(), options).unwrap()
         };
         let values = [0.5f32, 1.0];
+        let caller = Session::builder().client(client).build().unwrap();
         let execute = |program: &ProfileGuidedProgram| {
             let input = Array::from_host_buffer(
                 &session,
@@ -2793,8 +2806,9 @@ mod tests {
                 values_to_bytes::<f32>(&values).as_slice(),
             )
             .unwrap();
-            let outputs = program.execute(vec![Value::Array(input)]).unwrap();
+            let outputs = program.execute(&caller, vec![Value::Array(input)]).unwrap();
             let [Value::Array(output)] = outputs.as_slice() else { panic!("expected one array output") };
+            assert!(shares_effect_scope(output.session(), &caller));
             let output = output.copy_to_host().unwrap().elements::<f32>().unwrap();
             assert_eq!(output.len(), values.len());
             assert!(output.iter().zip(values).all(|(output, value)| (output - value.sin()).abs() < 1e-5));
@@ -2844,7 +2858,7 @@ mod tests {
 
         // The inputs of a call are validated against the program whatever the phase.
         assert_eq!(
-            restored.execute(Vec::new()).map(|_| ()),
+            restored.execute(&session, Vec::new()).map(|_| ()),
             Err(Error::from(ProgramError::InvalidInputCount { expected: 1, actual: 0 })),
         );
     }

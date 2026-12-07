@@ -244,11 +244,11 @@ where
 /// The dispatcher retains one compiled specialization per combination of static parameters and input types, exactly
 /// like [`CompiledFunctionDispatcher`], but its boundary is the heterogeneous [`Value`] family, whose leaves of
 /// reference type bind live [`ArrayReference`](ryft_core::ArrayReference) values at call time instead of immutable
-/// arrays. Every reference leaf must be an un-renamed root handle whose type refines the effective compiled boundary,
-/// including its declared sharding and memory. A read-only bounded dynamic reference may refine its finite replicated
-/// declaration. The runtime snapshots every reference, releases its state locks at the backend submission handoff, and
-/// publishes read leases that carry the completion of the call, or hidden final states, before public outputs are
-/// exposed.
+/// arrays. Every reference must be a root handle that uses its allocation's stored type identities. A read-only
+/// reference may refine the declared type, including by supplying a concrete layout or a runtime extent for a bounded
+/// dimension of a replicated array. A mutated reference must have the exact type of its compiled replacement, including
+/// its effective sharding, memory, and optional layout. The runtime snapshots the references before submission and
+/// publishes read leases and replacement values before exposing public outputs.
 pub struct StatefulCompiledFunctionDispatcher<
     Static: Clone + Debug + Eq + Hash,
     Input: Parameterized<Type>,
@@ -355,11 +355,8 @@ where
 }
 
 /// Compiled heterogeneous XLA function whose invocation may bind external references. This is the counterpart of
-/// [`StatefulCompiledFunctionDispatcher`] for a fixed signature. Its input leaves of reference type bind un-renamed
-/// root [`ryft_core::ArrayReference`] handles whose types refine the effective compiled boundary, including its
-/// declared sharding and memory. Read-only bounded dynamic references may refine finite replicated declarations.
-/// Each invocation uses the same snapshot, generation revalidation, asynchronous publication, and completion
-/// protocol as the retained dispatcher.
+/// [`StatefulCompiledFunctionDispatcher`] for a fixed signature. Its reference inputs follow the same rules for
+/// binding, updating, and awaiting external references as the dispatcher.
 pub struct StatefulCompiledFunction<Input: Parameterized<Type>, Output: Parameterized<Type>>
 where
     Input::Family: ParameterizedFamily<Constant>,

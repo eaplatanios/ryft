@@ -1793,8 +1793,8 @@ impl CompilationDomain for Session {
     #[inline]
     fn execute(&self, program: &CompiledProgram, inputs: Vec<Value>) -> Result<Vec<Value>, Self::Error> {
         match program.profile_guidance() {
-            Some(guidance) => guidance.execute(inputs),
-            None => self.execute_stateless(program, inputs).map(|(outputs, _)| outputs),
+            Some(guidance) => guidance.execute(self, inputs),
+            None => self.execute_stateless(program, inputs),
         }
     }
 }
@@ -2156,7 +2156,7 @@ mod tests {
         DimensionToScalarOperation, DimensionType, DimensionValue, DynamicBroadcast, DynamicBroadcastOperation,
         DynamicReshapeOperation, EagerInterpretationDriver, Error as CoreError, Exp, ImportingContext,
         InterpretableOperation, IotaOperation, LinearCallOperation, Memory, MeshAxis, MeshAxisType, MulOperation,
-        NamedComposite, NegOperation, NestedTracingContext, OneOperation, Place, Placeholder, Placement,
+        NamedComposite, NegOperation, NestedTracingContext, OneOperation, Place, Placeholder, Placement, Print,
         PrintOperation, ProgramBuilder, RandomAlgorithm, Reduce, ReduceOperation, ReductionKind, ReferenceAddUpdate,
         ReferenceAddUpdateOperation, ReferenceFreeze, ReferenceFreezeOperation, ReferenceNew, ReferenceNewOperation,
         ReferenceRead, ReferenceReadOperation, ReferenceSwapOperation, ReferenceType, ReferenceWrite,
@@ -2184,16 +2184,19 @@ mod tests {
     };
     use crate::compilation::tests::{OutputAssignmentFixture, external_reference_read_program};
     use crate::lowering::rules::tests::test_lowering_rules;
+    use crate::sessions::effects::EffectCallbackGuard;
     use crate::sessions::tests::{
         SkipProfileGuidedClientValidation, boolean_scalar, domain_mesh, f32_scalar, f32_vector, read_first_shard,
         replicated_scalar_type, replicated_vector_type, two_device_mesh,
     };
     use crate::tests::{
-        cpu_client, execution_client, other_cpu_client, session_with_remote_devices, values_from_bytes, values_to_bytes,
+        cpu_client, execution_client, other_cpu_client, session_with_print_capture, session_with_remote_devices,
+        values_from_bytes, values_to_bytes,
     };
     use crate::{
         Array, ArrayError, CompositeReplacement, ExecutionError, ExportOptions, ExportedCallOperation, FromPjrt,
-        LoweringRule, LoweringRuleContext, PlacementOptions, ProfileGuidedOptimizationOptions, ThroughSession,
+        LoweringRule, LoweringRuleContext, PlacementOptions, PrintCapture, ProfileGuidedOptimizationOptions,
+        SessionError, ThroughSession,
     };
 
     #[cfg(feature = "cuda-13")]
@@ -7518,6 +7521,56 @@ mod tests {
         let statistics = guidance.statistics();
         assert_eq!((statistics.executions(), statistics.baseline_executions()), (2, 2));
         assert_eq!((statistics.profile_attempts(), statistics.profiling_failures()), (2, 2));
+    }
+
+    #[test]
+    fn test_session_execute_uses_invoking_session_for_profile_guided_programs() -> Result<(), Error> {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let policy = ProfileGuidedOptimizationOptions::new(1, 1)?;
+        let compiler_prints = PrintCapture::new();
+        let compiler = Session::builder()
+            .client(client)
+            .print_sink(compiler_prints.clone())
+            .profile_guided_optimization(policy)
+            .without_profile_guided_client_validation()
+            .build()?;
+        let executable = compile::<ArrayType, ArrayType, _>(
+            |input| input.print("input").unwrap(),
+            replicated_scalar_type(&mesh, DataType::F32),
+            &compiler,
+            CompilationOptions::new(mesh.clone()).with_profile_guided_optimization(policy),
+        )?
+        .into_executable();
+        let guidance = executable.compiled_program().profile_guidance().unwrap();
+
+        // The input belongs to the executable's client. Only the invoking session belongs to another client.
+        let foreign = Session::builder().client(other_cpu_client(1)).build()?;
+        let input = f32_scalar(&compiler, &mesh, 1.5);
+        assert_eq!(
+            executable.execute(&foreign, input.clone()),
+            Err(Error::from(ExecutionError::ExecutableClientMismatch)),
+        );
+        {
+            let _callback = EffectCallbackGuard::enter();
+            assert_eq!(executable.execute(&compiler, input.clone()), Err(Error::from(SessionError::ReentrantDispatch)));
+        }
+        assert_eq!(guidance.statistics().executions(), 0);
+
+        // The first call falls back when CPU profiling fails. The second runs the baseline after the attempt budget
+        // is exhausted. Both must publish their effects to the caller's scope and use its print sink.
+        let (caller, caller_prints) = session_with_print_capture(client)?;
+        executable.execute(&caller, input)?;
+        executable.execute(&caller, f32_scalar(&caller, &mesh, 2.5))?;
+        caller.effects_barrier()?;
+        assert_eq!(caller_prints.take_lines(), vec!["input: 1.5", "input: 2.5"]);
+        assert_eq!(compiler_prints.take_lines(), Vec::<String>::new());
+        let statistics = guidance.statistics();
+        assert_eq!(
+            (statistics.executions(), statistics.baseline_executions(), statistics.profile_attempts()),
+            (2, 2, 1),
+        );
+        Ok(())
     }
 
     #[test]

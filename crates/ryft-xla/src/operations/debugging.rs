@@ -80,8 +80,9 @@ pub(crate) const PRINT_SINK_TYPE_ID: FfiTypeId = FfiTypeId::from_name(PRINT_SINK
 ///   - Must not wait for its session or for arrays that depend on the printing execution. Executing programs,
 ///     synchronizing, and waiting at or acknowledging effect barriers fail with
 ///     [`SessionError::ReentrantDispatch`](crate::SessionError::ReentrantDispatch), but a read such as
-///     [`Array::copy_to_host`](crate::Array::copy_to_host) waits for an execution that cannot complete before
-///     the sink returns.
+///     [`Array::copy_to_host`](crate::Array::copy_to_host) waits for an execution that cannot complete before the sink
+///     returns. Accessing an external reference bound to the printing execution can likewise wait for that execution to
+///     release the reference.
 ///   - Cannot report errors, so it handles recoverable failures itself. A sink that panics fails its print, and with it
 ///     the execution, with an error that carries the panic message, and the panic never unwinds into XLA.
 ///   - Should not own its session or an array of it, because the session owns the sink, and that cycle keeps the
@@ -778,7 +779,8 @@ mod tests {
         // The default sink attaches nothing, so an execution that prints needs no execution context.
         let extensions = RuntimeExtensions::empty().with_provider(print_runtime_provider(None))?;
         let registry = RuntimeRegistry::new(client, extensions);
-        let (context, options, retained) = registry.prepare(&requirements, &mesh)?.into_parts();
+        let mut resources = registry.prepare(&requirements, &mesh)?;
+        let (context, options, retained) = resources.take_for_submission();
         assert!(context.is_none());
         assert_eq!(options, Vec::new());
         assert!(retained.is_none());
@@ -787,7 +789,8 @@ mod tests {
         let sink: Arc<dyn PrintSink> = Arc::new(PrintCapture::new());
         let extensions = RuntimeExtensions::empty().with_provider(print_runtime_provider(Some(sink)))?;
         let registry = RuntimeRegistry::new(client, extensions);
-        let (context, options, retained) = registry.prepare(&requirements, &mesh)?.into_parts();
+        let mut resources = registry.prepare(&requirements, &mesh)?;
+        let (context, options, retained) = resources.take_for_submission();
         assert!(context.is_some());
         assert_eq!(options, vec![NamedValue::new(EXECUTION_CONTEXT_OPTION, true)]);
         assert_eq!(retained.map(|retained| retained.len()), Some(0));

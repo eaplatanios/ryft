@@ -881,7 +881,11 @@ impl<C: CompilationDomain, Input: Parameterized<C::Type>, Output: Parameterized<
         Output::To<C::Value>:
             Parameterized<C::Value, Family = Output::Family, ParameterStructure = Output::ParameterStructure>,
     {
-        self.execute_statefully(domain, inputs).r#await()
+        let inputs = inputs.into_parameters().collect::<Vec<_>>();
+        self.validate_input_count(inputs.len())?;
+        let outputs = domain.execute_statefully_and_wait(self.compiled_program(), self.inputs_with_captures(inputs))?;
+        Ok(Output::To::<C::Value>::from_parameters(self.state.output_structure.clone(), outputs)
+            .map_err(ProgramError::from)?)
     }
 
     /// Validates that `input_count` matches the number of flat public inputs, excluding hidden captures.
@@ -3263,6 +3267,74 @@ mod tests {
 
     #[test]
     fn test_executable_function_execute_statefully_and_wait() {
+        #[derive(Clone)]
+        struct OverriddenStatefulDomain {
+            inner: CarriedDomain,
+            wait_calls: Arc<AtomicUsize>,
+        }
+
+        impl Domain for OverriddenStatefulDomain {
+            type Type = <CarriedDomain as Domain>::Type;
+            type Value = <CarriedDomain as Domain>::Value;
+            type Constant = <CarriedDomain as Domain>::Constant;
+            type Operation = <CarriedDomain as Domain>::Operation;
+        }
+
+        impl CompilationDomain for OverriddenStatefulDomain {
+            type DispatchKey = <CarriedDomain as CompilationDomain>::DispatchKey;
+            type LoweredProgram = <CarriedDomain as CompilationDomain>::LoweredProgram;
+            type CompiledProgram = <CarriedDomain as CompilationDomain>::CompiledProgram;
+            type Options = <CarriedDomain as CompilationDomain>::Options;
+            type Error = <CarriedDomain as CompilationDomain>::Error;
+
+            fn dispatch_signature(
+                inputs: DispatchInputs<'_, Self::Value>,
+                options: &Self::Options,
+            ) -> Result<(Self::DispatchKey, Arc<[Self::Type]>, Option<Self::Options>), Self::Error> {
+                CarriedDomain::dispatch_signature(inputs, options)
+            }
+
+            fn lower(&self, staged: &StagedProgram<Self>) -> Result<Self::LoweredProgram, Self::Error> {
+                let _ = staged;
+                unreachable!("executable test compiles through `CarriedDomain`")
+            }
+
+            fn compile(
+                &self,
+                program: &Self::LoweredProgram,
+            ) -> Result<(Arc<Self::CompiledProgram>, Vec<Self::Value>), Self::Error> {
+                self.inner.compile(program)
+            }
+
+            fn execute(
+                &self,
+                program: &Self::CompiledProgram,
+                inputs: Vec<Self::Value>,
+            ) -> Result<Vec<Self::Value>, Self::Error> {
+                self.inner.execute(program, inputs)
+            }
+        }
+
+        impl StatefulCompilationDomain for OverriddenStatefulDomain {
+            fn execute_statefully(
+                &self,
+                program: &Self::CompiledProgram,
+                inputs: Vec<Self::Value>,
+            ) -> StatefulExecution<Vec<Self::Value>, Self::Error> {
+                let _ = (program, inputs);
+                panic!("`execute_statefully_and_wait` must delegate to the domain's synchronous override")
+            }
+
+            fn execute_statefully_and_wait(
+                &self,
+                program: &Self::CompiledProgram,
+                inputs: Vec<Self::Value>,
+            ) -> Result<Vec<Self::Value>, Self::Error> {
+                self.wait_calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.execute_statefully_and_wait(program, inputs)
+            }
+        }
+
         let domain = CarriedDomain::new();
         let staged: StagedFunction<CarriedDomain, ArrayType, ArrayType> = domain
             .stage(
@@ -3271,8 +3343,24 @@ mod tests {
                 CarriedOptions::default(),
             )
             .unwrap();
-        let executable = staged.lower(&domain).unwrap().compile(&domain).unwrap().into_executable();
+        let compiled = staged.lower(&domain).unwrap().compile(&domain).unwrap();
+        let executable = compiled.clone().into_executable();
         assert_eq!(executable.execute_statefully_and_wait(&domain, domain.scalar(2.0)), Ok(domain.scalar(-2.0)));
+
+        let wait_calls = Arc::new(AtomicUsize::new(0));
+        let overridden = OverriddenStatefulDomain { inner: domain.clone(), wait_calls: Arc::clone(&wait_calls) };
+        let overridden_executable: ExecutableFunction<OverriddenStatefulDomain, ArrayType, ArrayType> =
+            ExecutableFunction::new(
+                Arc::new(compiled.program().clone()),
+                Vec::new(),
+                vec![ArrayType::scalar(DataType::F64)],
+                executable.output_structure().clone(),
+            );
+        assert_eq!(
+            overridden_executable.execute_statefully_and_wait(&overridden, domain.scalar(3.0)),
+            Ok(domain.scalar(-3.0)),
+        );
+        assert_eq!(wait_calls.load(Ordering::Relaxed), 1);
     }
 
     #[test]

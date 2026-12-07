@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fmt::{Debug, Display};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1230,32 +1231,37 @@ impl ReferenceCompletion {
         Self::new(ReadyReferenceCompletion(result))
     }
 
-    /// Returns a new [`ReferenceCompletion`] that completes after every input token and reports the first failure in
-    /// input order. Nested joins are flattened. Inputs that have already succeeded are discarded because their terminal
-    /// result cannot change. Pending and failed inputs are retained in order. The join remains pending until every
-    /// retained input is terminal, and waiting on it waits for every input even after observing a failure.
+    /// Returns a new [`ReferenceCompletion`] that completes after every input token and reports the first failure
+    /// in input order. Nested joins are flattened and inputs that have already succeeded are discarded. When several
+    /// inputs share a dependency, only its first occurrence is retained. The join remains pending until every retained
+    /// dependency is terminal, and waiting on it waits for each dependency even after observing a failure.
     pub fn joined<C: IntoIterator<Item = Self>>(completions: C) -> Self {
+        let mut retained_addresses = HashSet::new();
         let mut flattened = Vec::new();
         for completion in completions {
-            // Keep primitive order while removing dependencies whose immutable terminal result is already success.
-            // Failed completions must remain because the earliest one determines the joined result.
-            match &completion.storage {
-                ReferenceCompletionStorage::Backend(_) => {
-                    if !matches!(completion.is_ready(), Ok(true)) {
-                        flattened.push(completion);
-                    }
+            let backends = match &completion.storage {
+                ReferenceCompletionStorage::Backend(backend) => std::slice::from_ref(backend),
+                ReferenceCompletionStorage::Joined(joined) => joined.completions.as_slice(),
+            };
+
+            for backend in backends {
+                // Only record addresses that `flattened` keeps alive. A later input of a lazy iterator may reuse
+                // the address of an already released success.
+                let identity = Arc::as_ptr(backend).cast::<()>();
+                if !retained_addresses.contains(&identity) && !matches!(backend.is_ready(), Ok(true)) {
+                    retained_addresses.insert(identity);
+                    flattened.push(Arc::clone(backend));
                 }
-                ReferenceCompletionStorage::Joined(joined) => flattened.extend(
-                    joined.completions.iter().filter(|completion| !matches!(completion.is_ready(), Ok(true))).cloned(),
-                ),
             }
         }
-        let completions = flattened;
-        match completions.len() {
+
+        match flattened.len() {
             0 => Self::ready(Ok(())),
-            1 => completions.into_iter().next().unwrap(),
+            1 => Self { storage: ReferenceCompletionStorage::Backend(flattened.pop().unwrap()) },
             _ => Self {
-                storage: ReferenceCompletionStorage::Joined(Arc::new(JoinedReferenceCompletion { completions })),
+                storage: ReferenceCompletionStorage::Joined(Arc::new(JoinedReferenceCompletion {
+                    completions: flattened,
+                })),
             },
         }
     }
@@ -1301,7 +1307,7 @@ enum ReferenceCompletionStorage {
     /// Wraps a [`ReferenceCompletionBackend`].
     Backend(Arc<dyn ReferenceCompletionBackend>),
 
-    /// Ordered list of [`ReferenceCompletion`]s flattened from one or more joins.
+    /// Distinct backend dependencies from one or more joins, in order of first occurrence.
     Joined(Arc<JoinedReferenceCompletion>),
 }
 
@@ -1334,8 +1340,8 @@ impl ReferenceCompletionBackend for ReadyReferenceCompletion {
 
 /// Flattened and ordered [`ReferenceCompletion`] join created by [`ReferenceCompletion::joined`].
 struct JoinedReferenceCompletion {
-    /// Flat, input-ordered primitive [`ReferenceCompletion`]s.
-    completions: Vec<ReferenceCompletion>,
+    /// Distinct backend completions in the order of their first occurrence.
+    completions: Vec<Arc<dyn ReferenceCompletionBackend>>,
 }
 
 impl ReferenceCompletionBackend for JoinedReferenceCompletion {
@@ -2067,26 +2073,25 @@ mod tests {
         state: Arc<(Mutex<ControlledCompletionState>, Condvar)>,
     }
 
+    /// Waits observed by the test and the terminal result supplied by the producer.
     struct ControlledCompletionState {
-        awaiting: bool,
+        /// Number of times a consumer has awaited the completion.
+        waits: usize,
+
+        /// Terminal result, once the producer has completed.
         result: Option<Result<(), Arc<str>>>,
     }
 
     impl ControlledCompletion {
         fn new() -> Self {
-            Self {
-                state: Arc::new((
-                    Mutex::new(ControlledCompletionState { awaiting: false, result: None }),
-                    Condvar::new(),
-                )),
-            }
+            Self { state: Arc::new((Mutex::new(ControlledCompletionState { waits: 0, result: None }), Condvar::new())) }
         }
 
         fn wait_until_awaited(&self) {
             let (state, changed) = &*self.state;
             let state = state.lock().unwrap();
-            let (state, _) = changed.wait_timeout_while(state, TEST_TIMEOUT, |state| !state.awaiting).unwrap();
-            assert!(state.awaiting, "completion was not awaited within {TEST_TIMEOUT:?}");
+            let (state, _) = changed.wait_timeout_while(state, TEST_TIMEOUT, |state| state.waits == 0).unwrap();
+            assert!(state.waits > 0, "completion was not awaited within {TEST_TIMEOUT:?}");
         }
 
         fn complete(&self, result: Result<(), Arc<str>>) {
@@ -2102,7 +2107,7 @@ mod tests {
         fn r#await(&self) -> Result<(), Arc<str>> {
             let (state, changed) = &*self.state;
             let mut state = state.lock().unwrap();
-            state.awaiting = true;
+            state.waits += 1;
             changed.notify_all();
             let (state, _) = changed.wait_timeout_while(state, TEST_TIMEOUT, |state| state.result.is_none()).unwrap();
             assert!(state.result.is_some(), "completion was not resolved within {TEST_TIMEOUT:?}");
@@ -3061,6 +3066,25 @@ mod tests {
         ]);
         assert_eq!(completion.is_ready(), Err(Arc::<str>::from("first failure")));
         assert_eq!(completion.r#await(), Err(Arc::<str>::from("first failure")));
+    }
+
+    #[test]
+    fn test_reference_completion_joined_waits_once_for_shared_dependencies() {
+        let first = ControlledCompletion::new();
+        let second = ControlledCompletion::new();
+        let failed = ReferenceCompletion::new(first.clone());
+        let pending = ReferenceCompletion::new(second.clone());
+        first.complete(Err("first failure".into()));
+
+        // Two holders carry the same predecessor, and its dependencies also appear directly in the call.
+        let predecessor = ReferenceCompletion::joined([pending.clone(), failed.clone()]);
+        let joined = ReferenceCompletion::joined([failed, predecessor.clone(), predecessor, pending]);
+        assert_eq!(joined.is_ready(), Ok(false));
+        second.complete(Err("second failure".into()));
+        assert_eq!(joined.is_ready(), Err(Arc::<str>::from("first failure")));
+        assert_eq!(joined.r#await(), Err(Arc::<str>::from("first failure")));
+        assert_eq!(first.state.0.lock().unwrap().waits, 1);
+        assert_eq!(second.state.0.lock().unwrap().waits, 1);
     }
 
     #[test]

@@ -280,6 +280,20 @@ pub trait StatefulCompilationDomain: CompilationDomain {
         program: &Self::CompiledProgram,
         inputs: Vec<Self::Value>,
     ) -> StatefulExecution<Vec<Self::Value>, Self::Error>;
+
+    /// Executes a compiled program that binds external mutable references and waits for the whole invocation to
+    /// complete before returning its flat outputs. Backends whose synchronous stateful executions perform additional
+    /// work (e.g., runtime profile capture) override this function while keeping [`Self::execute_statefully`]
+    /// non-blocking. Callers use [`ExecutableFunction::execute_statefully_and_wait`] rather than calling this
+    /// function directly.
+    #[inline]
+    fn execute_statefully_and_wait(
+        &self,
+        program: &Self::CompiledProgram,
+        inputs: Vec<Self::Value>,
+    ) -> Result<Vec<Self::Value>, Self::Error> {
+        self.execute_statefully(program, inputs).r#await()
+    }
 }
 
 /// Optional capability for caching backend-compiled programs in a [`CompilationCache`](crate::CompilationCache).

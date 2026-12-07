@@ -506,7 +506,8 @@ pub struct ExecutionResources {
     /// Type identifiers installed for this invocation.
     user_data: HashSet<FfiTypeId>,
 
-    /// Additional resources held through execution.
+    /// Additional resources held through execution. After submission this holds resources of completed executions
+    /// until the caller has released its work reservations and reference guards.
     retained: RetainedExecutionResources,
 }
 
@@ -517,9 +518,10 @@ impl ExecutionResources {
         self.client
     }
 
-    /// Retains a resource until the whole execution completes. When native user data points into the resource, use
-    /// an allocation such as `Arc` or `Box` to keep the pointee's address stable when moving the resource into this
-    /// method.
+    /// Keeps a resource alive until the whole execution completes. The session collects completed resources during
+    /// later submissions or at teardown. If the resource needs to refer back to its owning session, use a weak
+    /// reference to avoid an ownership cycle. When native user data points into the resource, use an allocation such
+    /// as [`Arc`] or [`Box`] to keep the pointee's address stable when moving the resource into this method.
     #[inline]
     pub fn retain<T: 'static + Send + Sync>(&mut self, resource: T) {
         self.retained.push(Box::new(resource));
@@ -562,15 +564,16 @@ impl ExecutionResources {
         Ok(())
     }
 
-    /// Returns the optional [`ExecutionContext`] and the custom execute options for PJRT submission, and the resources
-    /// the session keeps alive until the execution fence is ready. The options mark an invocation with a context
-    /// (refer to [`EXECUTION_CONTEXT_OPTION`]) and are empty without one, so that the caller submits them together.
-    /// The third value is `Some` when the invocation has a context or additional resources. A context can borrow from
-    /// the session's runtime instance, so even a context with no additional resources requires retaining the fence.
-    pub(crate) fn into_parts(self) -> (Option<ExecutionContext>, Vec<NamedValue>, Option<RetainedExecutionResources>) {
-        let Self { context, retained, .. } = self;
+    /// Takes the native context and its execute options for submission. The resources it borrows stay with this
+    /// invocation if submission fails. On success, pass the returned borrow to [`RuntimeRegistry::retain`] so they
+    /// outlive the fence. Even a context without additional resources needs tracking because it can borrow from a
+    /// runtime instance.
+    pub(crate) fn take_for_submission(
+        &mut self,
+    ) -> (Option<ExecutionContext>, Vec<NamedValue>, Option<&mut RetainedExecutionResources>) {
+        let context = self.context.take();
         let options = if context.is_some() { execution_context_options().into() } else { Vec::new() };
-        let resources = (context.is_some() || !retained.is_empty()).then_some(retained);
+        let resources = (context.is_some() || !self.retained.is_empty()).then_some(&mut self.retained);
         (context, options, resources)
     }
 }
@@ -743,16 +746,16 @@ impl RuntimeRegistry {
     }
 
     /// Retains invocation resources after a successful submission. Call this before reconstructing outputs so that the
-    /// resources outlive native execution even if reconstruction fails. [`ExecutionResources::into_parts`] supplies
-    /// [`Some`] when the invocation has resources or an execution context. The context can borrow from an extension
-    /// instance, so it needs tracking even without additional resources. [`None`] skips tracking. When given [`Some`],
-    /// this function also polls the tracked [`ExecutionFence`]s and releases resources for completed submissions.
-    pub(crate) fn retain(&self, fence: &ExecutionFence, resources: Option<RetainedExecutionResources>) {
+    /// resources outlive native execution even if reconstruction fails. [`ExecutionResources::take_for_submission`]
+    /// supplies [`Some`] when the invocation has resources or an execution context. The context can borrow from an
+    /// extension instance, so it needs tracking even without additional resources. This function moves the resources
+    /// of completed submissions into the caller's storage. Their destructors can synchronize the session or access a
+    /// reference, so the caller releases that storage after publishing the submission and releasing its guards.
+    pub(crate) fn retain(&self, fence: &ExecutionFence, resources: Option<&mut RetainedExecutionResources>) {
         let Some(resources) = resources else {
             return;
         };
 
-        let mut completed = Vec::new();
         let mut pending = self.pending.lock().unwrap_or_else(|poisoned| {
             // An interrupted pass leaves unfinished submissions in the list with their resources.
             self.pending.clear_poison();
@@ -760,11 +763,10 @@ impl RuntimeRegistry {
         });
 
         // Record the submission before polling fences so the registry still owns its resources if a poll panics.
-        pending.push(PendingExecution { fence: fence.clone(), _resources: resources });
-        completed.extend(pending.extract_if(.., |execution| !matches!(execution.fence.is_ready(), Ok(false))));
-
-        // Release the lock before running destructors for completed executions' retained resources.
-        drop(pending);
+        pending.push(PendingExecution { fence: fence.clone(), resources: std::mem::take(resources) });
+        for execution in pending.extract_if(.., |execution| !matches!(execution.fence.is_ready(), Ok(false))) {
+            resources.extend(execution.resources);
+        }
     }
 
     /// Returns the cached instance for `requirement` or initializes it through the matching [`RuntimeProvider`]. The
@@ -940,7 +942,7 @@ struct PendingExecution {
     fence: ExecutionFence,
 
     /// Borrowed invocation resources retained until the fence is terminal.
-    _resources: RetainedExecutionResources,
+    resources: RetainedExecutionResources,
 }
 
 /// Returns the custom execute options that mark an execution that carries an [`ExecutionContext`].
@@ -1315,10 +1317,11 @@ mod tests {
     }
 
     #[test]
-    fn test_execution_resources_into_parts() {
+    fn test_execution_resources_take_for_submission() {
         let client = execution_client();
         let registry = RuntimeRegistry::new(client, RuntimeExtensions::empty());
-        let (context, options, retained) = prepare_without_requirements(&registry).into_parts();
+        let mut resources = prepare_without_requirements(&registry);
+        let (context, options, retained) = resources.take_for_submission();
         assert!(context.is_none());
         assert_eq!(options, Vec::new());
         assert!(retained.is_none());
@@ -1327,7 +1330,7 @@ mod tests {
         // that mark it come with it.
         let mut resources = prepare_without_requirements(&registry);
         resources.context = Some(client.execution_context().unwrap());
-        let (context, options, retained) = resources.into_parts();
+        let (context, options, retained) = resources.take_for_submission();
         assert!(context.is_some());
         assert_eq!(options, vec![NamedValue::new(EXECUTION_CONTEXT_OPTION, true)]);
         assert!(retained.unwrap().is_empty());
@@ -1335,13 +1338,13 @@ mod tests {
         let mut resources = prepare_without_requirements(&registry);
         let drops = Arc::new(AtomicUsize::new(0));
         resources.retain(DropCounter(Arc::clone(&drops)));
-        let (context, options, retained) = resources.into_parts();
+        let (context, options, retained) = resources.take_for_submission();
         assert!(context.is_none());
         assert_eq!(options, Vec::new());
         let retained = retained.unwrap();
         assert_eq!(retained.len(), 1);
         assert_eq!(drops.load(Ordering::SeqCst), 0);
-        drop(retained);
+        drop(resources);
         assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 
@@ -1676,7 +1679,8 @@ mod tests {
         let configuration = RuntimeExtensions::empty().with_provider(provider.clone()).unwrap();
         let registry = RuntimeRegistry::new(client, configuration);
         let requirements = [RuntimeRequirement::builtin("test.provider")];
-        let (context, _, retained) = registry.prepare(&requirements, &mesh).unwrap().into_parts();
+        let mut resources = registry.prepare(&requirements, &mesh).unwrap();
+        let (context, _, retained) = resources.take_for_submission();
 
         // A registration-only extension still initializes, but its invocation needs no context or retained resources.
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
@@ -1740,7 +1744,7 @@ mod tests {
         let drops = Arc::new(AtomicUsize::new(0));
         let mut resources = prepare_without_requirements(&registry);
         resources.retain(DropCounter(Arc::clone(&drops)));
-        let (_, _, retained) = resources.into_parts();
+        let (_, _, retained) = resources.take_for_submission();
         let (event, promise) = client.event(()).unwrap();
         let fence = ExecutionFence::new(vec![event]);
 
@@ -1761,8 +1765,10 @@ mod tests {
         // Retaining a new submission releases completed resources, including the new ones if its fence is ready.
         let mut resources = prepare_without_requirements(&registry);
         resources.retain(DropCounter(Arc::clone(&drops)));
-        let (_, _, retained) = resources.into_parts();
+        let (_, _, retained) = resources.take_for_submission();
         registry.retain(&ExecutionFence::new(vec![]), retained);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(resources);
         assert_eq!(drops.load(Ordering::SeqCst), 2);
         assert!(registry.pending.lock().unwrap().is_empty());
     }
@@ -1773,7 +1779,7 @@ mod tests {
         let registry = RuntimeRegistry::new(client, RuntimeExtensions::empty());
         let mut resources = prepare_without_requirements(&registry);
         resources.context = Some(client.execution_context().unwrap());
-        let (_context, _, retained) = resources.into_parts();
+        let (_context, _, retained) = resources.take_for_submission();
 
         let (event, promise) = client.event(()).unwrap();
         let fence = ExecutionFence::new(vec![event]);
@@ -1791,7 +1797,7 @@ mod tests {
         let drops = Arc::new(AtomicUsize::new(0));
         let mut resources = prepare_without_requirements(&registry);
         resources.retain(DropCounter(Arc::clone(&drops)));
-        let (_, _, retained) = resources.into_parts();
+        let (_, _, retained) = resources.take_for_submission();
         let (first, first_promise) = client.event(()).unwrap();
         let (second, second_promise) = client.event(()).unwrap();
         let fence = ExecutionFence::new(vec![first, second]);
