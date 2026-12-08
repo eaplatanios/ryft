@@ -871,16 +871,11 @@ impl ProfileGuidedProgram {
         }
     }
 
-    // TODO(eaplatanios): Is `logical_inputs` here the same as `inputs` in `execute`? If so, rename to `inputs`.
     /// Submits the active stateless executable asynchronously through `session` without claiming a blocking warmup or
-    /// profiling slot. `logical_inputs` covers the whole logical boundary, with the captures first and the public
-    /// inputs after them. A program that spans several processes still runs its checkpoint, so all processes select
-    /// the same executable.
-    pub(crate) fn execute_async(
-        &self,
-        session: &Session,
-        logical_inputs: Vec<Array>,
-    ) -> Result<Execution<Vec<Array>>, Error> {
+    /// profiling slot. The flat `inputs` start with the captures, as in [`Self::execute`], and all inputs must be
+    /// arrays. A program that spans several processes still runs its checkpoint, so all processes select the same
+    /// executable.
+    pub(crate) fn execute_async(&self, session: &Session, inputs: Vec<Array>) -> Result<Execution<Vec<Array>>, Error> {
         validate_effect_dispatch()?;
 
         if self.state.baseline.requires_stateful_call() {
@@ -891,7 +886,7 @@ impl ProfileGuidedProgram {
 
         let (_, executable, call) = self.claim_execution_dispatch(false)?;
         let (unprofiled, submitted) = (None::<fn(&Session) -> Option<()>>, || call.submitted());
-        session.execute_program_with_profiler(&executable, logical_inputs, unprofiled, submitted).0
+        session.execute_program_with_profiler(&executable, inputs, unprofiled, submitted).0
     }
 
     /// Submits the active stateful executable asynchronously through `session` without blocking for device completion
@@ -1239,40 +1234,36 @@ impl ProfileGuidedProgram {
         let agreement = self.agreement().unwrap();
         let process = agreement.exchange.process_index();
 
-        // TODO(eaplatanios): Inline this closure.
-        let decision_error = |error: CompilationArtifactExchangeError| -> Error {
-            ProgramError::InvalidArgument { message: format!("{UNREADABLE_DECISION_MESSAGE}: {error}") }.into()
-        };
-
         // A pending runtime decision is resolved against the same record below, where a leader that commits also
         // persists the profile, so only that step skips these lookups. A vote that the records hold for this process
         // may come from another handle of the program, whatever call or pending step this handle is at.
         let pending = agreement_state.lifecycle().pending_record.clone();
         if !matches!(pending, Some(ProfileGuidedOptimizationPendingRecord::RuntimeDecision { .. })) {
-            match agreement.receive("/decision", Duration::ZERO) {
-                Ok(Some(decision)) => {
-                    match decision.into_decision().map_err(decision_error)? {
-                        Ok(committed_suffix) => agreement_state.commit(committed_suffix),
-                        Err(reason) => {
-                            self.pending_candidate().take();
-                            agreement_state.abort(reason);
-                        }
+            let decision = agreement
+                .receive("/decision", Duration::ZERO)
+                .and_then(|decision| decision.map(ProfileGuidedOptimizationRecord::into_decision).transpose())
+                .map_err(|error| ProgramError::InvalidArgument {
+                    message: format!("{UNREADABLE_DECISION_MESSAGE}: {error}"),
+                })?;
+            if let Some(decision) = decision {
+                match decision {
+                    Ok(committed_suffix) => agreement_state.commit(committed_suffix),
+                    Err(reason) => {
+                        self.pending_candidate().take();
+                        agreement_state.abort(reason);
                     }
-                    *next_call += 1;
-                    return Ok(());
                 }
-                Ok(None) => {}
-                Err(error) => return Err(decision_error(error)),
+                *next_call += 1;
+                return Ok(());
             }
 
             if !agreement.is_leader() {
-                match agreement.receive(&format!("/vote/{process}"), Duration::ZERO) {
-                    Ok(Some(_)) => {
-                        agreement_state.lifecycle().pending_record =
-                            Some(ProfileGuidedOptimizationPendingRecord::RuntimeDecision { decision: None });
-                    }
-                    Ok(None) => {}
-                    Err(error) => return Err(decision_error(error)),
+                let vote = agreement.receive(&format!("/vote/{process}"), Duration::ZERO).map_err(|error| {
+                    ProgramError::InvalidArgument { message: format!("{UNREADABLE_DECISION_MESSAGE}: {error}") }
+                })?;
+                if vote.is_some() {
+                    agreement_state.lifecycle().pending_record =
+                        Some(ProfileGuidedOptimizationPendingRecord::RuntimeDecision { decision: None });
                 }
             }
         }
@@ -1283,7 +1274,7 @@ impl ProfileGuidedProgram {
             agreement.publish("/init", &ProfileGuidedOptimizationRecord::Abort { reason }).map_err(|error| {
                 agreement_state.lifecycle().pending_record =
                     Some(ProfileGuidedOptimizationPendingRecord::InitialRecord);
-                decision_error(error)
+                ProgramError::InvalidArgument { message: format!("{UNREADABLE_DECISION_MESSAGE}: {error}") }
             })
         };
 
@@ -2302,7 +2293,7 @@ impl ProfileGuidedOptimizationAgreementState {
         lifecycle.local.phase = ProfileGuidedOptimizationPhase::Optimized { profiles_collected, profile_attempts };
         self.settled.store(true, Ordering::Release);
 
-        // TODO(eaplatanios): Add code comment explaining why we need this `drop`.
+        // Release the lifecycle mutex before updating the atomic statistic, which needs no lock.
         drop(lifecycle);
 
         self.statistics.executable_replacements.fetch_add(1, Ordering::Relaxed);
