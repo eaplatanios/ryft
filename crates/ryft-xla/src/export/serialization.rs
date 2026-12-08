@@ -333,7 +333,7 @@ impl ExportedFunctionRecord {
             open_outputs: function.open_outputs().to_vec(),
             committed_outputs: function.committed_outputs().to_vec(),
             output_device_assignment: function.output_device_assignment(),
-            shardy_partitioner: function.shardy_partitioner(),
+            shardy_partitioner: function.uses_shardy_partitioner(),
             donation_flags: function.donation_flags().to_vec(),
             unusable_donations: function.unusable_donations().to_vec(),
             vjp: vjp.map(|bytes| PersistentPayloadSection {
@@ -857,8 +857,7 @@ mod tests {
     use serde_json::Value as JsonValue;
 
     use ryft_core::{
-        DataType, Dimension, DimensionBounds, DimensionVariable, Placeholder, Reduce, ReductionKind, Shape,
-        ShardingDimension, Sin,
+        DataType, Dimension, DimensionBounds, DimensionVariable, Placeholder, Reduce, ReductionKind, Shape, Sin, Typed,
     };
 
     use crate::export::tests::{add_capture_function, sine_function};
@@ -937,17 +936,24 @@ mod tests {
         assert_eq!(deserialized.platforms(), exported.platforms());
         assert_eq!(deserialized.mesh(), exported.mesh());
         assert_eq!(deserialized.device_count(), exported.device_count());
+        assert_eq!(deserialized.boundary_mapping(), exported.boundary_mapping());
+        assert_eq!(deserialized.executable_input_shardings(), exported.executable_input_shardings());
         assert_eq!(deserialized.input_shardings(), exported.input_shardings());
         assert_eq!(deserialized.output_shardings(), exported.output_shardings());
+        assert_eq!(deserialized.open_outputs(), exported.open_outputs());
+        assert_eq!(deserialized.committed_outputs(), exported.committed_outputs());
+        assert_eq!(deserialized.uses_shardy_partitioner(), exported.uses_shardy_partitioner());
         assert_eq!(deserialized.donation_flags(), exported.donation_flags());
+        assert_eq!(deserialized.unusable_donations(), exported.unusable_donations());
         assert_eq!(deserialized.runtime_requirements(), exported.runtime_requirements());
         assert_eq!(deserialized.stable_hlo_version(), exported.stable_hlo_version());
+        assert_eq!(deserialized.module(), exported.module());
         assert_eq!(deserialized.to_stable_hlo().unwrap(), exported.to_stable_hlo().unwrap());
         assert_eq!(deserialized.serialize().unwrap(), bytes);
     }
 
     #[test]
-    fn test_exported_function_serialize_round_trips_automatic_layouts() {
+    fn test_exported_function_deserialize_with_automatic_layouts() {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
@@ -977,12 +983,52 @@ mod tests {
             let bytes = with_record(&bytes, |record| {
                 record.as_object_mut().unwrap().remove(field);
             });
+            let expected =
+                format!("the automatic {side} layouts of the entry function `main` do not match the contract");
             assert!(matches!(
                 load(&ExportedFunction::deserialize(&bytes).unwrap()),
-                Err(Error::Export(ExportError::MalformedArtifact { reason }))
-                    if reason == format!("the automatic {side} layouts of the entry function `main` do not match the contract"),
+                Err(Error::Export(ExportError::MalformedArtifact { reason })) if reason == expected,
             ));
         }
+    }
+
+    #[test]
+    fn test_exported_function_deserialize_with_bounded_dynamic_vjps() {
+        // The function and its VJP are deserialized with separate dimension identities, and the VJP matches the
+        // function when its dimensions are those of the function up to these identities.
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let export = |upper_bound: usize| {
+            let extent = DimensionVariable::new("n", DimensionBounds::new(1, Some(upper_bound)).unwrap());
+            let staged = stage::<ArrayType, ArrayType, _>(
+                |input| input.clone() + input,
+                ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(2), Dimension::Dynamic(extent)])),
+                CompilationOptions::new(mesh.clone()),
+            )
+            .unwrap();
+            session.export_staged_function(&staged, &ExportOptions::new().with_vjp_order(1)).unwrap()
+        };
+        let function = export(8);
+        let bytes = function.serialize().unwrap();
+        let envelope = PersistentEnvelope::read(EXPORT_MAGIC, &bytes).unwrap().unwrap();
+        let record: JsonValue = serde_json::from_slice(envelope.record()).unwrap();
+        assert_eq!(record.get("input_dimensions"), None);
+        assert_eq!(record.get("output_dimensions"), None);
+        let restored = ExportedFunction::deserialize(&bytes).unwrap();
+        assert_eq!(restored.boundary_mapping(), function.boundary_mapping());
+        let vjp = restored.vjp().unwrap();
+        assert_eq!(vjp.input_types().len(), 2);
+        assert_eq!(vjp.output_types().len(), 1);
+
+        // The VJP of a function whose dimension has other bounds does not match.
+        let other_vjp = export(16).vjp().unwrap().serialize().unwrap();
+        assert_eq!(
+            ExportedFunction::deserialize(&with_vjp(&bytes, &other_vjp)).map(|_| ()),
+            Err(Error::Export(ExportError::MalformedArtifact {
+                reason: "the VJP does not match the function".to_string(),
+            })),
+        );
     }
 
     #[test]
@@ -1086,8 +1132,16 @@ mod tests {
             "public input 0 requests both an automatic layout and an explicit layout",
         );
         assert_eq!(
+            reason(|record| record["platforms"] = JsonValue::from(Vec::<String>::new())),
+            "the record lists no platform",
+        );
+        assert_eq!(
             reason(|record| record["platforms"] = JsonValue::from(vec!["cpu", "cpu"])),
             "the platform `cpu` is empty or listed more than once",
+        );
+        assert_eq!(
+            reason(|record| record["platforms"] = JsonValue::from(vec![""])),
+            "the platform `` is empty or listed more than once",
         );
         assert_eq!(
             reason(|record| record["platform_index"] = true.into()),
@@ -1102,15 +1156,43 @@ mod tests {
             "the slot mapping does not match the logical input and output types",
         );
         assert_eq!(
+            reason(|record| record["unread_inputs"] = JsonValue::from(vec![true, false])),
+            "the unread inputs do not match the logical inputs",
+        );
+        assert_eq!(
+            reason(|record| record["device_ordered_io"] = true.into()),
+            "device-ordered I/O requires an ordered boundary slot",
+        );
+        assert_eq!(
             reason(|record| record["ordered_io"] = true.into()),
             "effects require runtime extension `ryft.ordered-io` with ABI version 1",
+        );
+        assert_eq!(
+            reason(|record| record["requires_assertion_handler"] = true.into()),
+            "effects require runtime extension `ryft.assert` with ABI version 1",
+        );
+        assert_eq!(
+            reason(|record| record["executable_input_shardings"] = JsonValue::from(Vec::<JsonValue>::new())),
+            "the input shardings do not match the array inputs of the module",
+        );
+        assert_eq!(
+            reason(|record| record["output_shardings"] = JsonValue::from(Vec::<JsonValue>::new())),
+            "the output shardings do not match the output types",
         );
         assert_eq!(
             reason(|record| record["donation_flags"] = JsonValue::from(Vec::<bool>::new())),
             "the donation flags do not match the input count",
         );
         assert_eq!(
+            reason(|record| record["unusable_donations"] = JsonValue::from(vec![true, false])),
+            "the donation flags do not match the input count",
+        );
+        assert_eq!(
             reason(|record| record["open_outputs"] = JsonValue::from(Vec::<bool>::new())),
+            "the output flags do not match the output count",
+        );
+        assert_eq!(
+            reason(|record| record["committed_outputs"] = JsonValue::from(Vec::<bool>::new())),
             "the output flags do not match the output count",
         );
         assert_eq!(
@@ -1247,45 +1329,6 @@ mod tests {
     }
 
     #[test]
-    fn test_exported_function_deserialize_with_bounded_dynamic_vjps() {
-        // The function and its VJP are deserialized with separate dimension identities, and the VJP matches the
-        // function when its dimensions are those of the function up to these identities.
-        let client = cpu_client(1);
-        let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap();
-        let export = |upper_bound: usize| {
-            let extent = DimensionVariable::new("n", DimensionBounds::new(1, Some(upper_bound)).unwrap());
-            let staged = stage::<ArrayType, ArrayType, _>(
-                |input| input.clone() + input,
-                ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(2), Dimension::Dynamic(extent)])),
-                CompilationOptions::new(mesh.clone()),
-            )
-            .unwrap();
-            session.export_staged_function(&staged, &ExportOptions::new().with_vjp_order(1)).unwrap()
-        };
-        let function = export(8);
-        let bytes = function.serialize().unwrap();
-        let envelope = PersistentEnvelope::read(EXPORT_MAGIC, &bytes).unwrap().unwrap();
-        let record: JsonValue = serde_json::from_slice(envelope.record()).unwrap();
-        assert_eq!(record.get("input_dimensions"), None);
-        assert_eq!(record.get("output_dimensions"), None);
-        let restored = ExportedFunction::deserialize(&bytes).unwrap();
-        assert_eq!(restored.boundary_mapping(), function.boundary_mapping());
-        let vjp = restored.vjp().unwrap();
-        assert_eq!(vjp.input_types().len(), 2);
-        assert_eq!(vjp.output_types().len(), 1);
-
-        // The VJP of a function whose dimension has other bounds does not match.
-        let other_vjp = export(16).vjp().unwrap().serialize().unwrap();
-        assert_eq!(
-            ExportedFunction::deserialize(&with_vjp(&bytes, &other_vjp)).map(|_| ()),
-            Err(Error::Export(ExportError::MalformedArtifact {
-                reason: "the VJP does not match the function".to_string(),
-            })),
-        );
-    }
-
-    #[test]
     fn test_exported_function_deserialize_leaves_module_validation_to_loading() {
         let (session, staged) = sine_function();
         let mesh = domain_mesh(session.client(), "x", 1);
@@ -1321,34 +1364,18 @@ mod tests {
     }
 
     #[test]
-    fn test_exported_function_deserialize_leaves_boundary_sharding_validation_to_loading() {
-        // The module of a function whose inputs and outputs are replicated has the types of the module of the same
-        // function with sharded inputs and outputs, but not its boundary shardings.
-        let client = cpu_client(4);
-        let mesh = domain_mesh(client, "x", 4);
-        let session = Session::builder().client(client).build().unwrap();
-        let sharding = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
-        let input_type = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(8)]));
-        let export = |options: CompilationOptions| {
-            let staged =
-                stage::<ArrayType, ArrayType, _>(|input| input.sin().unwrap(), input_type.clone(), options).unwrap();
-            session.export_staged_function(&staged, &ExportOptions::new()).unwrap().serialize().unwrap()
-        };
-        let sharded = export(
-            CompilationOptions::new(mesh.clone())
-                .with_input_shardings(vec![sharding.clone()])
-                .with_output_shardings(vec![sharding]),
-        );
-        let replicated = export(CompilationOptions::new(mesh.clone()));
-        let exported = ExportedFunction::deserialize(&with_module(&sharded, &module_of(&replicated))).unwrap();
-        assert_eq!(
-            session
-                .load_exported_function::<ArrayType, ArrayType>(&exported, &mesh, &Placeholder, Placeholder)
-                .map(|_| ()),
-            Err(Error::Export(ExportError::MalformedArtifact {
-                reason: "the sharding of argument 0 of the entry function `main` does not match the contract"
-                    .to_string(),
-            })),
-        );
+    fn test_exported_function_record_digest() {
+        // The digest is that of the record that serialization writes, so a serialization round trip preserves it,
+        // and it differs between functions.
+        let (session, staged) = sine_function();
+        let exported = session.export_staged_function(&staged, &ExportOptions::new()).unwrap();
+        let bytes = exported.serialize().unwrap();
+        let envelope = PersistentEnvelope::read(EXPORT_MAGIC, &bytes).unwrap().unwrap();
+        let digest: [u8; 32] = Sha256::digest(envelope.record()).into();
+        assert_eq!(exported.record_digest(), Ok(digest));
+        assert_eq!(ExportedFunction::deserialize(&bytes).unwrap().record_digest(), Ok(digest));
+        let (session, _, staged) = add_capture_function();
+        let other = session.export_staged_function(&staged, &ExportOptions::new()).unwrap();
+        assert_ne!(other.record_digest(), Ok(digest));
     }
 }

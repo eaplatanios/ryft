@@ -1756,7 +1756,7 @@ impl LowerableOperation for ExportedCallOperation {
 
         // The shardings of the imported functions refer to the mesh of the module of the caller, which must therefore
         // have the topology of the logical mesh of the exported function.
-        let shardy_partitioner = function.shardy_partitioner();
+        let shardy_partitioner = function.uses_shardy_partitioner();
         if shardy_partitioner {
             context.require_mesh(function.mesh()).map_err(|error| match error {
                 Error::Lowering(LoweringError::MeshTopologyMismatch { expected, .. }) => {

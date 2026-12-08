@@ -201,11 +201,15 @@ pub enum ExportError {
 
 #[cfg(test)]
 mod tests {
-    use ryft_core::{ArrayType, DataType, DeviceMesh, Dimension, Shape, Sin};
+    use pretty_assertions::assert_eq;
+
+    use ryft_core::{ArrayType, DataType, DeviceMesh, Dimension, MeshAxis, MeshAxisType, Shape, Sin};
 
     use crate::sessions::tests::{domain_mesh, f32_vector};
     use crate::tests::cpu_client;
     use crate::{CompilationOptions, Session, StagedFunction, stage};
+
+    use super::*;
 
     /// Returns a session of a CPU client with one device and a function staged on the mesh `x` of that device, which
     /// computes the elementwise sine of an `f32` vector with four elements.
@@ -236,5 +240,80 @@ mod tests {
         )
         .unwrap();
         (session, mesh, staged)
+    }
+
+    #[test]
+    fn test_export_error_display() {
+        assert_eq!(
+            ExportError::InvalidPlatforms { reason: "a platform name is empty".to_string() }.to_string(),
+            "invalid export platforms: a platform name is empty",
+        );
+        assert_eq!(
+            ExportError::UnsupportedCaptures { count: 2 }.to_string(),
+            "cannot export a function with 2 capture(s) that are not arrays, because exported functions store only \
+             array captures",
+        );
+        assert_eq!(
+            ExportError::UnsupportedDynamicShapes { device_count: 4 }.to_string(),
+            "cannot export a function with bounded dynamic shapes on 4 devices, because Shardy cannot partition \
+             dynamic shapes",
+        );
+
+        // The messages of unsupported versions name the version that this build supports.
+        assert_eq!(
+            ExportError::UnsupportedSchemaVersion { version: 2 }.to_string(),
+            "unsupported exported function schema version 2; this build supports version 1",
+        );
+        assert_eq!(
+            ExportError::UnsupportedCallingConventionVersion { version: 2 }.to_string(),
+            "unsupported exported function calling convention version 2; this build supports version 1",
+        );
+        assert_eq!(
+            ExportError::UnsupportedStableHloVersion {
+                version: "999.0.0".to_string(),
+                minimum: "1.0.0".to_string(),
+                current: "1.13.0".to_string(),
+            }
+            .to_string(),
+            "the exported module targets StableHLO version `999.0.0`, but this build reads the versions from `1.0.0` \
+             to `1.13.0`",
+        );
+
+        // The messages of mismatches name the side, the meshes, and the platforms that they compare.
+        assert_eq!(
+            ExportError::StructureMismatch {
+                side: BoundarySide::Input,
+                reason: "it has 2 leaves, but the exported structure has 3".to_string(),
+            }
+            .to_string(),
+            "the input structure does not match the input structure of the exported function: it has 2 leaves, but the \
+             exported structure has 3",
+        );
+        assert_eq!(
+            ExportError::DeviceCountMismatch { expected: 4, actual: 2 }.to_string(),
+            "the function was exported for 4 device(s), but the mesh that loads it has 2",
+        );
+        let expected = LogicalMesh::new(vec![MeshAxis::new("x", 4, MeshAxisType::Auto).unwrap()]).unwrap();
+        let actual = LogicalMesh::new(vec![MeshAxis::new("y", 4, MeshAxisType::Auto).unwrap()]).unwrap();
+        assert_eq!(
+            ExportError::MeshMismatch { expected: expected.clone(), actual: actual.clone() }.to_string(),
+            format!(
+                "the function was exported for the logical mesh `{expected}`, which does not match the mesh `{actual}` \
+                 that loads or calls it",
+            ),
+        );
+        assert_eq!(
+            ExportError::UnsupportedPlatform {
+                platform: "rocm".to_string(),
+                exported_platforms: vec!["cuda".to_string(), "cpu".to_string()],
+            }
+            .to_string(),
+            "the function was exported for the platforms [`cuda`, `cpu`], which do not include platform `rocm` of this \
+             session",
+        );
+        assert_eq!(
+            ExportError::UnsupportedShardy { platform: "metal".to_string() }.to_string(),
+            "the exported module is partitioned by Shardy, which the plugin for platform `metal` cannot compile with",
+        );
     }
 }

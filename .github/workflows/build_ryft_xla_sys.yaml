@@ -98,7 +98,7 @@ jobs:
             architecture: amd64
             device: rocm-10
             platform: linux_x86_64
-            runner: runs-on=${{ github.run_id }}/runner=64cpu-linux-x64/image=ubuntu24-gpu-x64/volume=120g/spot=true/extras=s3-cache
+            runner: runs-on=${{ github.run_id }}/runner=64cpu-linux-x64/image=ubuntu24-gpu-x64/volume=180g/spot=true/extras=s3-cache
           - os: macos
             architecture: arm64
             device: cpu
