@@ -73,6 +73,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Generated the native compiler's XLA, JAX, and Triton version metadata from the `WORKSPACE` pins, with Bazel
   verifying the Triton revision against OpenXLA.
 
+### Fixed
+
+- Fixed the distributed runtime key-value lookups (i.e., `PJRT_Distributed_Runtime_Client_Blocking_Key_Value_Get` and
+  `PJRT_Distributed_Runtime_Client_Key_Value_Try_Get`) returning a native value that their caller could not release.
+  Their argument structs now return a `value_deleter` for it.
+
 ## [0.0.2] - 2026-03-02
 
 ### Changed

@@ -170,6 +170,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Fixed process aborts in `HostToDeviceTransferManager` for sequences of calls that the PJRT plugin enforces with fatal
   checks (e.g., setting an error twice, transferring data after an error, or transferring a literal after a partial
   raw data transfer), which now return an `Error` instead.
+- Fixed `DistributedRuntimeClient::blocking_key_value_get` and `DistributedRuntimeClient::key_value_try_get` leaking
+  the native copy of every value that they returned, which also affected `DistributedKeyValueStore`. They now release
+  it with the deleter that the native lookup returns, which requires native archives that include this fix.
 
 ### Removed
 
