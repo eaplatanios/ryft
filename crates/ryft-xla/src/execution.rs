@@ -1295,10 +1295,10 @@ impl Session {
 
         Ok(PreparedExecution {
             executable_inputs,
-            addressable_device_ids: Arc::clone(&metadata.addressable_device_ids),
             executable_donation_flags,
             input_refinements,
             output_commitment: OutputCommitment { committed, locally_assigned },
+            addressable_device_ids: Arc::clone(&metadata.addressable_device_ids),
         })
     }
 
@@ -1791,19 +1791,15 @@ impl Session {
         Ok(executable_inputs)
     }
 
-    // TODO(eaplatanios): Review from here onwards.
-
-    /// Materializes private carriers of false predicates for inputs of the zero data type that remain in the
-    /// executable signature, currently because their declared type contains dynamic dimensions. Static inputs of the
-    /// zero data type are erased before this point and never allocate a carrier.
-    ///
-    /// Each carrier is allocated at the *physical* type of the input (i.e., its type padded to its bounds) from
-    /// `executable_input_types`, not at the runtime type of the value. The compiled module declares the `i1` argument
-    /// at the bounds and the hidden extent scalar transports the logical size, so an input of the zero data type that
-    /// is smaller than its bounds must still hand PJRT a buffer of the bounded shape. Each carrier is built on `mesh`,
-    /// on which the executable receives it, and not on the devices of the input, which may be elsewhere because an
-    /// input of the zero data type is not placed before this point. The carrier is built only after the input
-    /// completes.
+    /// Materializes private carriers of false predicates for inputs of the zero data type that remain in the executable
+    /// signature, currently because their declared type contains dynamic dimensions. Static inputs of the zero data
+    /// type are erased before this point and never allocate a carrier. Each carrier is allocated at the _physical_ type
+    /// of the input (i.e., its type padded to its bounds) from `executable_input_types`, not at the runtime type of the
+    /// value. The compiled module declares the `i1` argument at the bounds and the hidden extent scalar transports the
+    /// logical size, so an input of the zero data type that is smaller than its bounds must still hand PJRT a buffer of
+    /// the bounded shape. Each carrier is built on `mesh`, on which the executable receives it, and not on the devices
+    /// of the input, which may be elsewhere because an input of the zero data type is not placed before this point.
+    /// The carrier is built only after the input completes.
     fn materialize_zero_space_carriers(
         &self,
         mesh: &DeviceMesh,
@@ -1818,8 +1814,11 @@ impl Session {
                 if !physical_type.data_type().is_zero() {
                     return Ok(input);
                 }
+
                 input.block_until_ready()?;
+
                 let carrier_type = physical_type.clone().with_data_type(DataType::Boolean);
+
                 // A dimension without an upper bound has no hidden extent scalar, so nothing has rejected it yet.
                 let element_count = carrier_type.element_count()?.ok_or_else(|| ProgramError::InvalidArgument {
                     message: format!(
@@ -1827,19 +1826,19 @@ impl Session {
                          for its carrier",
                     ),
                 })?;
+
                 Array::from_host_buffer(self, carrier_type, mesh.clone(), None, vec![0u8; element_count])
             })
             .collect()
     }
 
     /// Reconstructs selected logical outputs from one submitted execution's output buffers. The outputs are
-    /// [committed](Array::is_committed) when `commitment` records a committed public input. The arrays that the
-    /// program captures never commit them. The outputs that `InvocationMetadata::logical_committed_outputs`
-    /// flags (e.g., the public outputs of a program that requests a placement explicitly or of a function compiled
-    /// for a named mesh, or all of them when the program runs on more than one device, refer to
-    /// `commits_public_outputs`) are committed in either case, which both the plain and the stateful execution paths
-    /// rely on. Public outputs also retain whether the executable's devices were chosen by this process. Eager
-    /// operations and compiled reshards set these properties for their own outputs.
+    /// [committed](Array::is_committed) when `commitment` records a committed public input. The arrays that the program
+    /// captures never commit them. The outputs that `InvocationMetadata::logical_committed_outputs` flags (e.g., the
+    /// public outputs of a program that requests a placement explicitly or of a function compiled for a named mesh, or
+    /// all of them when the program runs on more than one device) are committed in either case, which both the plain
+    /// and the stateful execution paths rely on. Public outputs also retain whether the executable's devices were
+    /// chosen by this process. Eager operations and compiled reshards set these properties for their own outputs.
     fn reconstruct_outputs(
         &self,
         program: &CompiledProgram,
@@ -1849,10 +1848,7 @@ impl Session {
         commitment: OutputCommitment,
     ) -> Result<Vec<Array>, Error> {
         let invocation = program.invocation();
-        let committed =
-            |logical_index: usize| commitment.committed || invocation.logical_committed_outputs()[logical_index];
-        let locally_assigned =
-            |logical_index| commitment.locally_assigned && logical_index < program.output_types().len();
+
         // Programs with only static outputs build each output directly from its metadata, without querying the returned
         // buffers or re-deriving their placement.
         if let Some(logical_output_metadata) = &program.execution_metadata().logical_output_metadata {
@@ -1870,20 +1866,26 @@ impl Session {
                         }
                         None => Vec::new(),
                     };
+
                     let output = Array::from_execution_output(
                         self,
                         &logical_output_metadata[logical_index],
                         buffers,
                         fence.clone(),
                     );
+
                     Ok(output
-                        .with_committed(committed(logical_index))
-                        .with_locally_assigned(locally_assigned(logical_index)))
+                        .with_committed(commitment.committed || invocation.logical_committed_outputs()[logical_index])
+                        .with_locally_assigned(
+                            commitment.locally_assigned && logical_index < program.output_types().len(),
+                        ))
                 })
                 .collect();
         }
+
         let logical_indices = logical_indices.into_iter().collect::<Vec<_>>();
         let scalar_type = ArrayType::scalar(DataType::I64).replicated(invocation.mesh())?;
+
         let mut output_extents = BTreeMap::new();
         for output_dimension in program
             .invocation()
@@ -1896,8 +1898,9 @@ impl Session {
             let executable_output =
                 executable_outputs.get_mut(executable_output_index).and_then(Option::take).ok_or_else(|| {
                     ProgramError::MalformedProgram(format!(
-                        "executable output {executable_output_index} for runtime extent of output {} axis {} is \
+                        "executable output {} for runtime extent of output {} axis {} is \
                          missing or was claimed twice",
+                        executable_output_index,
                         output_dimension.logical_output_index(),
                         output_dimension.axis(),
                     ))
@@ -1929,7 +1932,7 @@ impl Session {
             .into_iter()
             .map(|logical_index| {
                 let output_type = &program.logical_output_types()[logical_index];
-                match invocation.boundary_mapping().output_mapping()[logical_index] {
+                let output = match invocation.boundary_mapping().output_mapping()[logical_index] {
                     Some(executable_index) => {
                         let dimensions = output_type
                             .shape()
@@ -1952,7 +1955,7 @@ impl Session {
                             })
                             .collect::<Result<Vec<_>, _>>()?;
                         let output_type = output_type.clone().with_shape(Shape::new(dimensions));
-                        Ok(Array::from_canonical_addressable_buffers(
+                        Array::from_canonical_addressable_buffers(
                             self,
                             output_type,
                             Some(invocation.logical_output_shardings()[logical_index].clone()),
@@ -1964,20 +1967,19 @@ impl Session {
                                 ))
                             })?,
                         )?
-                        .with_execution_fence(fence.clone())
-                        .with_committed(committed(logical_index))
-                        .with_locally_assigned(locally_assigned(logical_index)))
                     }
-                    None => Ok(Array::zero(
+                    None => Array::zero(
                         self,
                         output_type.clone(),
                         Some(invocation.logical_output_shardings()[logical_index].clone()),
                         invocation.mesh().clone(),
-                    )?
+                    )?,
+                };
+
+                Ok(output
                     .with_execution_fence(fence.clone())
-                    .with_committed(committed(logical_index))
-                    .with_locally_assigned(locally_assigned(logical_index))),
-                }
+                    .with_committed(commitment.committed || invocation.logical_committed_outputs()[logical_index])
+                    .with_locally_assigned(commitment.locally_assigned && logical_index < program.output_types().len()))
             })
             .collect()
     }
@@ -2317,9 +2319,6 @@ struct PreparedExecution {
     /// Fully materialized arrays in executable input order.
     executable_inputs: Vec<Array>,
 
-    /// Addressable devices in executable order.
-    addressable_device_ids: Arc<[DeviceId]>,
-
     /// Effective donation request for every executable input.
     executable_donation_flags: Vec<bool>,
 
@@ -2329,6 +2328,9 @@ struct PreparedExecution {
     /// Commitment and local assignment of the outputs, derived from the logical inputs before their buffers are
     /// prepared.
     output_commitment: OutputCommitment,
+
+    /// Addressable devices in executable order.
+    addressable_device_ids: Arc<[DeviceId]>,
 }
 
 impl PreparedExecution {
@@ -2381,12 +2383,14 @@ impl PreparedSubmission {
             self.input_fences = input_fences;
             return Ok(());
         }
+
         if !reference_dependencies.is_empty()
             && let Err(reason) = ReferenceCompletion::joined(reference_dependencies.iter().cloned()).r#await()
         {
             self.effects.take().unwrap().publish(Err(Arc::clone(&reason)), &ExecutionFence::new(Vec::new()));
             return Err(asynchronous_failure(reason));
         }
+
         if !input_fences.is_empty()
             && let Err(error) = ExecutionFence::join(input_fences).block_until_ready()
         {
@@ -2397,12 +2401,13 @@ impl PreparedSubmission {
                 .publish(Err(Arc::from(error.to_string())), &ExecutionFence::new(Vec::new()));
             return Err(error);
         }
+
         Ok(())
     }
 }
 
 /// Facts of the inputs of a prepared execution that decide whether its outputs are committed and whether they are
-/// locally assigned (refer to `Session::reconstruct_outputs`).
+/// locally assigned.
 #[derive(Copy, Clone)]
 struct OutputCommitment {
     /// Whether a public input is committed, which commits every output of the execution.
@@ -2428,6 +2433,8 @@ impl ReferenceCompletionBackend for ExecutionCompletion {
         self.fence.is_ready().map_err(|error| Arc::from(error.to_string()))
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Checks the commitment of a public input against the physical devices of a fixed call boundary. The order identifies
 /// the device assigned to each partition. Logical mesh names and shardings can differ.
