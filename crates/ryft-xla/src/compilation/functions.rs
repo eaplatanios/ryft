@@ -905,7 +905,7 @@ where
             .map_err(ProgramError::from)?;
         let program = self.function.compiled_program();
         let execution = match program.profile_guidance() {
-            Some(guidance) => guidance.execute_program_async(session, inputs)?,
+            Some(guidance) => guidance.execute_async(session, inputs)?,
             None => session.execute_program_async(program, inputs)?,
         };
         let (flat_outputs, fence) = execution.into_parts();

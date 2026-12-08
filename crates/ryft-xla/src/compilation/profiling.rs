@@ -49,6 +49,11 @@ use crate::execution::wait_for_unobservable_execution;
 use crate::sessions::effects::validate_effect_dispatch;
 use crate::{Array, Error, ExecutionError, Session, Value};
 
+#[cfg(not(test))]
+use self::start_gpu_profiler as start_profile_capture;
+#[cfg(test)]
+use self::tests::start_gpu_profiler_with_injection as start_profile_capture;
+
 /// Namespace of the auxiliary disk cache entries that persist aggregated profiles.
 const PROFILE_CACHE_NAMESPACE: &str = "xla-aggregated-profile-v1";
 
@@ -75,6 +80,10 @@ const MAXIMUM_RECOMPILATION_ATTEMPTS: usize = 3;
 
 /// Default value for [`ProfileGuidedOptimizationOptions::agreement_timeout`].
 const DEFAULT_AGREEMENT_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+
+/// Shared diagnostic prefix for calls that cannot dispatch until they know the collective decision.
+const UNREADABLE_DECISION_MESSAGE: &str = "profile-guided optimization executed nothing, because this process \
+    cannot read the decision of the processes of the program";
 
 /// Policy of the profiling and recompilation lifecycle of an [`ExecutableFunction`](crate::ExecutableFunction)
 /// returned by [`CompiledFunction::profile_guided`](crate::CompiledFunction::profile_guided), of a
@@ -862,12 +871,12 @@ impl ProfileGuidedProgram {
         }
     }
 
-    // TODO(eaplatanios): Should this be renamed to `execute_async` for consistency with `execute`? Also, why
-    //  `logical_inputs` while the other functions use `inputs`?
+    // TODO(eaplatanios): Is `logical_inputs` here the same as `inputs` in `execute`? If so, rename to `inputs`.
     /// Submits the active stateless executable asynchronously through `session` without claiming a blocking warmup or
-    /// profiling slot. A program that spans several processes still runs its checkpoint, so all processes select the
-    /// same executable.
-    pub(crate) fn execute_program_async(
+    /// profiling slot. `logical_inputs` covers the whole logical boundary, with the captures first and the public
+    /// inputs after them. A program that spans several processes still runs its checkpoint, so all processes select
+    /// the same executable.
+    pub(crate) fn execute_async(
         &self,
         session: &Session,
         logical_inputs: Vec<Array>,
@@ -944,7 +953,7 @@ impl ProfileGuidedProgram {
 
                 match stateful_execution.r#await() {
                     Ok(outputs) => {
-                        self.finish_profile_collection(&mut attempt_guard, collect_profile(profiler));
+                        self.finish_profile_collection(&mut attempt_guard, profiler);
                         Ok(outputs)
                     }
                     Err(error) => {
@@ -1230,6 +1239,11 @@ impl ProfileGuidedProgram {
         let agreement = self.agreement().unwrap();
         let process = agreement.exchange.process_index();
 
+        // TODO(eaplatanios): Inline this closure.
+        let decision_error = |error: CompilationArtifactExchangeError| -> Error {
+            ProgramError::InvalidArgument { message: format!("{UNREADABLE_DECISION_MESSAGE}: {error}") }.into()
+        };
+
         // A pending runtime decision is resolved against the same record below, where a leader that commits also
         // persists the profile, so only that step skips these lookups. A vote that the records hold for this process
         // may come from another handle of the program, whatever call or pending step this handle is at.
@@ -1237,7 +1251,7 @@ impl ProfileGuidedProgram {
         if !matches!(pending, Some(ProfileGuidedOptimizationPendingRecord::RuntimeDecision { .. })) {
             match agreement.receive("/decision", Duration::ZERO) {
                 Ok(Some(decision)) => {
-                    match decision.into_decision().map_err(unreadable_decision_error)? {
+                    match decision.into_decision().map_err(decision_error)? {
                         Ok(committed_suffix) => agreement_state.commit(committed_suffix),
                         Err(reason) => {
                             self.pending_candidate().take();
@@ -1248,7 +1262,7 @@ impl ProfileGuidedProgram {
                     return Ok(());
                 }
                 Ok(None) => {}
-                Err(error) => return Err(unreadable_decision_error(error)),
+                Err(error) => return Err(decision_error(error)),
             }
 
             if !agreement.is_leader() {
@@ -1258,7 +1272,7 @@ impl ProfileGuidedProgram {
                             Some(ProfileGuidedOptimizationPendingRecord::RuntimeDecision { decision: None });
                     }
                     Ok(None) => {}
-                    Err(error) => return Err(unreadable_decision_error(error)),
+                    Err(error) => return Err(decision_error(error)),
                 }
             }
         }
@@ -1269,7 +1283,7 @@ impl ProfileGuidedProgram {
             agreement.publish("/init", &ProfileGuidedOptimizationRecord::Abort { reason }).map_err(|error| {
                 agreement_state.lifecycle().pending_record =
                     Some(ProfileGuidedOptimizationPendingRecord::InitialRecord);
-                unreadable_decision_error(error)
+                decision_error(error)
             })
         };
 
@@ -1507,7 +1521,9 @@ impl ProfileGuidedProgram {
     ) -> Result<(), Error> {
         agreement_state.lifecycle().pending_record = Some(ProfileGuidedOptimizationPendingRecord::Join);
 
-        if agreement.join(&agreement_state.identity).map_err(unreadable_decision_error)? {
+        if agreement.join(&agreement_state.identity).map_err(|error| ProgramError::InvalidArgument {
+            message: format!("{UNREADABLE_DECISION_MESSAGE}: {error}"),
+        })? {
             agreement_state.lifecycle().pending_record = None;
             *next_call += 1;
             return Ok(());
@@ -1690,7 +1706,7 @@ impl ProfileGuidedProgram {
             (Ok(execution), Some(profiler)) => {
                 return match execution.block_until_ready() {
                     Ok(outputs) => {
-                        self.finish_profile_collection(&mut attempt_guard, collect_profile(profiler));
+                        self.finish_profile_collection(&mut attempt_guard, profiler);
                         Ok(outputs)
                     }
                     Err(error) => {
@@ -1716,21 +1732,7 @@ impl ProfileGuidedProgram {
     /// `attempt_guard`, as a deferral when another profiler session is active and as a failed attempt otherwise, and
     /// the baseline execution proceeds without it.
     fn start_profiler(&self, session: &Session, attempt_guard: &mut ProfileAttemptGuard<'_>) -> Option<Profiler> {
-        // TODO(eaplatanios): I don't like `#[cfg(test)]` in production code but ok to keep if not avaoidable in a nice way.
-        #[cfg(test)]
-        let injected = tests::take_injected_profiler_error();
-        #[cfg(not(test))]
-        let injected = None;
-
-        let started = match injected {
-            Some(error) => Err(error),
-            None => session
-                .client()
-                .profiler(&default_gpu_profile_options())
-                .and_then(|profiler| profiler.start().map(|()| profiler)),
-        };
-
-        match started {
+        match start_profile_capture(session.client()) {
             Ok(profiler) => Some(profiler),
             Err(error @ PjrtError::Unavailable { .. }) => {
                 attempt_guard.defer_unavailable(error.to_string());
@@ -1743,21 +1745,27 @@ impl ProfileGuidedProgram {
         }
     }
 
-    /// Resolves `attempt_guard` with `profile`. The profile that completes the required count is aggregated with the
-    /// others, and a program on one process then recompiles right away, while a process of a program that spans
-    /// several keeps the aggregate as its contribution to the next checkpoint.
-    fn finish_profile_collection(
-        &self,
-        attempt_guard: &mut ProfileAttemptGuard<'_>,
-        profile: Result<PjrtFeedbackDirectedProfile, String>,
-    ) {
+    /// Stops `profiler` and resolves `attempt_guard` with the instruction costs from its trace or the collection
+    /// failure. The profile that completes the required count is aggregated with the others, and a program on one
+    /// process then recompiles right away, while a process of a program that spans several keeps the aggregate as its
+    /// contribution to the next checkpoint.
+    fn finish_profile_collection(&self, attempt_guard: &mut ProfileAttemptGuard<'_>, profiler: Profiler) {
+        let trace = profiler.stop().and_then(|()| profiler.results());
+
+        // Release the profiler lease before converting the trace and possibly recompiling.
+        drop(profiler);
+
         let options = self.options();
 
-        let profiles = match profile {
-            Ok(profile) => attempt_guard.succeed(profile, options),
-            Err(reason) => {
-                attempt_guard.fail(reason);
-                None
+        let profiles = match trace.and_then(|trace| PjrtFeedbackDirectedProfile::from_x_space(&trace)) {
+            Ok(profile) if !profile.bytes().is_empty() => attempt_guard.succeed(profile, options),
+            Ok(_) => {
+                attempt_guard.fail("profiler trace contains no instruction costs".to_string());
+                return;
+            }
+            Err(error) => {
+                attempt_guard.fail(error.to_string());
+                return;
             }
         };
 
@@ -1811,7 +1819,7 @@ impl ProfileGuidedProgram {
                 self.persist_profile(&profile);
             }
             Err(error) => {
-                let retry = is_transient_recompilation_error(&error)
+                let retry = error.is_transient_recompilation_error()
                     && single_process_state.lifecycle().compilation_deferred(profile);
                 if !retry {
                     statistics.recompilation_failures.fetch_add(1, Ordering::Relaxed);
@@ -1919,7 +1927,7 @@ impl ProfileGuidedProgram {
     /// this handle can only join them once its compilation succeeds. Any other failure is recorded for good, so
     /// later calls fail with it without compiling again.
     fn record_replacement_failure(&self, error: &Error) {
-        if !is_transient_recompilation_error(error) {
+        if !error.is_transient_recompilation_error() {
             self.state.replacement_failure.get_or_init(|| error.clone());
         }
     }
@@ -2284,18 +2292,19 @@ impl ProfileGuidedOptimizationAgreementState {
 
     /// Settles this agreement on the candidate that the record under `record_suffix` holds.
     fn commit(&self, record_suffix: String) {
-        // TODO(eaplatanios): I don't like nested scopes like this. Can we avoid it?
-        {
-            let mut lifecycle = self.lifecycle();
-            let (profiles_collected, profile_attempts) = lifecycle.local.phase.counts();
-            lifecycle.local.profiles.clear();
-            lifecycle.restored_profile = None;
-            lifecycle.contribution = None;
-            lifecycle.pending_record = None;
-            lifecycle.committed_record_suffix = Some(record_suffix);
-            lifecycle.local.phase = ProfileGuidedOptimizationPhase::Optimized { profiles_collected, profile_attempts };
-            self.settled.store(true, Ordering::Release);
-        }
+        let mut lifecycle = self.lifecycle();
+        let (profiles_collected, profile_attempts) = lifecycle.local.phase.counts();
+        lifecycle.local.profiles.clear();
+        lifecycle.restored_profile = None;
+        lifecycle.contribution = None;
+        lifecycle.pending_record = None;
+        lifecycle.committed_record_suffix = Some(record_suffix);
+        lifecycle.local.phase = ProfileGuidedOptimizationPhase::Optimized { profiles_collected, profile_attempts };
+        self.settled.store(true, Ordering::Release);
+
+        // TODO(eaplatanios): Add code comment explaining why we need this `drop`.
+        drop(lifecycle);
+
         self.statistics.executable_replacements.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -2816,13 +2825,12 @@ enum ProfileGuidedOptimizationRecord {
     /// Vote to switch to the proposed candidate.
     Commit,
 
-    /// Proposal, vote, or decision to stop and keep executing the baseline, for `reason`.
-    Abort { reason: String },
-
-    // TODO(eaplatanios): Should this be moved higher up? What's the best logical ordering of these variants?
     /// Decision that commits all processes to the candidate that the record under `suffix` holds (i.e., `/init` or
     /// `/proposal/{call}`).
     CommitCandidate { suffix: String },
+
+    /// Proposal, vote, or decision to stop and keep executing the baseline, for `reason`.
+    Abort { reason: String },
 }
 
 impl ProfileGuidedOptimizationRecord {
@@ -2832,15 +2840,16 @@ impl ProfileGuidedOptimizationRecord {
     ///
     /// Returns [`CompilationArtifactExchangeError::Incompatible`] when `bytes` do not encode a record.
     fn from_bytes(bytes: &[u8]) -> Result<Self, CompilationArtifactExchangeError> {
+        // Tag values are part of the wire protocol.
         match bytes {
             [0] => Some(Self::Continue),
             [1, profile @ ..] => Some(Self::Candidate { profile: profile.to_vec() }),
             [2] => Some(Self::Commit),
-            [3, reason @ ..] => {
-                std::str::from_utf8(reason).ok().map(|reason| Self::Abort { reason: reason.to_string() })
-            }
             [4, suffix @ ..] if !suffix.is_empty() => {
                 std::str::from_utf8(suffix).ok().map(|suffix| Self::CommitCandidate { suffix: suffix.to_string() })
+            }
+            [3, reason @ ..] => {
+                std::str::from_utf8(reason).ok().map(|reason| Self::Abort { reason: reason.to_string() })
             }
             _ => None,
         }
@@ -2855,8 +2864,8 @@ impl ProfileGuidedOptimizationRecord {
             Self::Continue => vec![0],
             Self::Candidate { profile } => [&[1], profile.as_slice()].concat(),
             Self::Commit => vec![2],
-            Self::Abort { reason } => [&[3], reason.as_bytes()].concat(),
             Self::CommitCandidate { suffix } => [&[4], suffix.as_bytes()].concat(),
+            Self::Abort { reason } => [&[3], reason.as_bytes()].concat(),
         }
     }
 
@@ -3084,7 +3093,33 @@ impl<'o> ProfileGuidedOptimizationAgreement<'o> {
             },
         };
 
-        decided.and_then(ProfileGuidedOptimizationRecord::into_decision).map_err(unreadable_decision_error)
+        decided.and_then(ProfileGuidedOptimizationRecord::into_decision).map_err(|error| {
+            ProgramError::InvalidArgument { message: format!("{UNREADABLE_DECISION_MESSAGE}: {error}") }.into()
+        })
+    }
+}
+
+impl Error {
+    /// Returns whether profile-guided recompilation may succeed when a later call repeats it. A compilation cache
+    /// that must share artifacts indicates this when its exchange did not supply one. A timeout or transport failure
+    /// can go away, while an incompatible artifact and a failure that the leader published cannot.
+    fn is_transient_recompilation_error(&self) -> bool {
+        match self {
+            Self::Core(error) => matches!(
+                error.as_ref(),
+                CoreError::Program(error) if error
+                    .downcast_custom::<CompilationArtifactExchangeRequirementError>()
+                    .is_some_and(|requirement| requirement.is_transient),
+            ),
+            Self::Pjrt(
+                PjrtError::Unavailable { .. }
+                | PjrtError::ResourceExhausted { .. }
+                | PjrtError::DeadlineExceeded { .. }
+                | PjrtError::Aborted { .. },
+            )
+            | Self::Io(_) => true,
+            _ => false,
+        }
     }
 }
 
@@ -3100,6 +3135,13 @@ pub(crate) fn default_gpu_profile_options() -> ProfileOptions {
         raise_error_on_start_failure: true,
         ..ProfileOptions::default()
     }
+}
+
+/// Creates and starts the GPU profiler for `client`.
+fn start_gpu_profiler(client: &Client<'_>) -> Result<Profiler, PjrtError> {
+    let profiler = client.profiler(&default_gpu_profile_options())?;
+    profiler.start()?;
+    Ok(profiler)
 }
 
 /// Validates that `client` can collect the profiles that profile-guided optimization recompiles with, which requires
@@ -3188,22 +3230,6 @@ fn validate_rebound_replacement(
     Ok(rebound)
 }
 
-// TODO(eaplatanios): Should this be moved to a private function on `Profiler`?
-/// Stops `profiler` and returns the instruction costs of its trace, or the reason why the trace yields none.
-fn collect_profile(profiler: Profiler) -> Result<PjrtFeedbackDirectedProfile, String> {
-    let results = profiler.stop().and_then(|()| profiler.results());
-    drop(profiler);
-
-    let profile = results
-        .and_then(|results| PjrtFeedbackDirectedProfile::from_x_space(&results))
-        .map_err(|error| error.to_string())?;
-    if profile.bytes().is_empty() {
-        return Err("profiler trace contains no instruction costs".to_string());
-    }
-
-    Ok(profile)
-}
-
 /// Returns whether `exchange` covers its own process and every process in the sorted `processes` of a mesh that spans
 /// several processes.
 fn is_valid_profile_guided_exchange(exchange: &dyn CompilationArtifactExchange, processes: &[usize]) -> bool {
@@ -3211,42 +3237,6 @@ fn is_valid_profile_guided_exchange(exchange: &dyn CompilationArtifactExchange, 
     process_count > 1
         && exchange.process_index() < process_count
         && processes.last().is_none_or(|&process| process < process_count)
-}
-
-// TODO(eaplatanios): Should this be moved to a private function on `Error`?
-/// Returns whether a recompilation that failed with `error` may succeed when a later call repeats it. A compilation
-/// cache that must share artifacts says so itself when its exchange did not supply one. A timeout or a transport
-/// failure can go away, while an incompatible artifact and a failure that the leader published cannot.
-fn is_transient_recompilation_error(error: &Error) -> bool {
-    match error {
-        Error::Io(_)
-        | Error::Pjrt(
-            PjrtError::Unavailable { .. }
-            | PjrtError::ResourceExhausted { .. }
-            | PjrtError::DeadlineExceeded { .. }
-            | PjrtError::Aborted { .. },
-        ) => true,
-        Error::Core(error) => matches!(
-            error.as_ref(),
-            CoreError::Program(error) if error
-                .downcast_custom::<CompilationArtifactExchangeRequirementError>()
-                .is_some_and(|requirement| requirement.is_transient),
-        ),
-        _ => false,
-    }
-}
-
-// TODO(eaplatanios): Inline this function.
-/// Returns the error of a call that executes nothing because this process can neither publish nor read a record that
-/// decides what the processes of the program execute.
-fn unreadable_decision_error(error: CompilationArtifactExchangeError) -> Error {
-    ProgramError::InvalidArgument {
-        message: format!(
-            "profile-guided optimization executed nothing, because this process cannot read the decision of the \
-             processes of the program: {error}",
-        ),
-    }
-    .into()
 }
 
 #[cfg(test)]
@@ -3300,14 +3290,16 @@ mod tests {
     use super::*;
 
     thread_local! {
-        /// Optional profiler creation error injected into the next `ProfileGuidedProgram::start_profiler` call on the
-        /// current thread.
+        /// Optional error returned by the next attempt to start a GPU profiler on the current thread.
         static INJECTED_PROFILER_ERROR: Cell<Option<PjrtError>> = const { Cell::new(None) };
     }
 
-    /// Returns and clears any profiler creation error injected on the current thread.
-    pub(super) fn take_injected_profiler_error() -> Option<PjrtError> {
-        INJECTED_PROFILER_ERROR.with(Cell::take)
+    /// Starts a GPU profiler unless the current thread has an injected startup error.
+    pub(super) fn start_gpu_profiler_with_injection(client: &Client<'_>) -> Result<Profiler, PjrtError> {
+        match INJECTED_PROFILER_ERROR.with(Cell::take) {
+            Some(error) => Err(error),
+            None => start_gpu_profiler(client),
+        }
     }
 
     impl ProfileGuidedProgram {
@@ -6131,7 +6123,7 @@ mod tests {
                     Value::Array(input) => input,
                     _ => panic!("expected an array input"),
                 });
-                program.execute_program_async(session, inputs.collect()).map(|_| ())
+                program.execute_async(session, inputs.collect()).map(|_| ())
             },
             |program, session, inputs| program.execute_statefully(session, inputs).r#await().map(|_| ()),
             |program, session, inputs| program.execute_statefully_and_wait(session, inputs).map(|_| ()),
@@ -7393,9 +7385,9 @@ mod tests {
             ProfileGuidedOptimizationRecord::Candidate { profile: Vec::new() },
             ProfileGuidedOptimizationRecord::Candidate { profile: vec![7, 8] },
             ProfileGuidedOptimizationRecord::Commit,
+            ProfileGuidedOptimizationRecord::CommitCandidate { suffix: "/proposal/3".to_string() },
             ProfileGuidedOptimizationRecord::Abort { reason: String::new() },
             ProfileGuidedOptimizationRecord::Abort { reason: "stopped".to_string() },
-            ProfileGuidedOptimizationRecord::CommitCandidate { suffix: "/proposal/3".to_string() },
         ];
         for record in records {
             assert_eq!(ProfileGuidedOptimizationRecord::from_bytes(&record.to_bytes()), Ok(record));
@@ -7420,12 +7412,12 @@ mod tests {
         assert_eq!(ProfileGuidedOptimizationRecord::Candidate { profile: Vec::new() }.to_bytes(), vec![1]);
         assert_eq!(ProfileGuidedOptimizationRecord::Candidate { profile: vec![7, 8] }.to_bytes(), vec![1, 7, 8]);
         assert_eq!(ProfileGuidedOptimizationRecord::Commit.to_bytes(), vec![2]);
-        assert_eq!(ProfileGuidedOptimizationRecord::Abort { reason: String::new() }.to_bytes(), vec![3]);
-        assert_eq!(ProfileGuidedOptimizationRecord::Abort { reason: "no".to_string() }.to_bytes(), vec![3, b'n', b'o']);
         assert_eq!(
             ProfileGuidedOptimizationRecord::CommitCandidate { suffix: "/init".to_string() }.to_bytes(),
             vec![4, b'/', b'i', b'n', b'i', b't'],
         );
+        assert_eq!(ProfileGuidedOptimizationRecord::Abort { reason: String::new() }.to_bytes(), vec![3]);
+        assert_eq!(ProfileGuidedOptimizationRecord::Abort { reason: "no".to_string() }.to_bytes(), vec![3, b'n', b'o']);
     }
 
     #[test]
@@ -7937,12 +7929,12 @@ mod tests {
             .unwrap();
             let signal_key = b"ryft/test/rank0-execute-async-returned";
             if process_index == 0 {
-                let execution = async_guided.execute_program_async(&session, Vec::new()).unwrap();
+                let execution = async_guided.execute_async(&session, Vec::new()).unwrap();
                 runtime.key_value_store().put(signal_key, b"returned").unwrap();
                 assert_eq!(execution.block_until_ready().unwrap().len(), 0);
             } else {
                 assert_eq!(runtime.key_value_store().get(signal_key, timeout).unwrap(), b"returned");
-                let execution = async_guided.execute_program_async(&session, Vec::new()).unwrap();
+                let execution = async_guided.execute_async(&session, Vec::new()).unwrap();
                 assert_eq!(execution.block_until_ready().unwrap().len(), 0);
             }
             assert_eq!(async_guided.statistics().warmup_executions(), 0);
@@ -8253,11 +8245,11 @@ mod tests {
     }
 
     #[test]
-    fn test_is_transient_recompilation_error() {
+    fn test_error_is_transient_recompilation_error() {
         // Failures of the runtime that can go away are transient, and a program that the compiler rejects is not.
-        assert!(is_transient_recompilation_error(&Error::Pjrt(PjrtError::unavailable("restarting"))));
-        assert!(is_transient_recompilation_error(&Error::Pjrt(PjrtError::resource_exhausted("temporary"))));
-        assert!(!is_transient_recompilation_error(&Error::Pjrt(PjrtError::invalid_argument("bad HLO"))));
+        assert!(Error::Pjrt(PjrtError::unavailable("restarting")).is_transient_recompilation_error());
+        assert!(Error::Pjrt(PjrtError::resource_exhausted("temporary")).is_transient_recompilation_error());
+        assert!(!Error::Pjrt(PjrtError::invalid_argument("bad HLO")).is_transient_recompilation_error());
 
         // A cache that must share artifacts reports whether its exchange may still supply the artifact. Every other
         // core error is a failure of the compilation itself.
@@ -8267,13 +8259,13 @@ mod tests {
                 is_transient,
             }))
         };
-        assert!(is_transient_recompilation_error(&requirement("timed out waiting for a compilation artifact", true)));
-        assert!(!is_transient_recompilation_error(&requirement(
-            "received compilation artifact is incompatible",
-            false
-        )));
-        assert!(!is_transient_recompilation_error(&Error::from(ProgramError::InvalidArgument {
-            message: "expected failure".to_string(),
-        })));
+        assert!(requirement("timed out waiting for a compilation artifact", true).is_transient_recompilation_error());
+        assert!(
+            !requirement("received compilation artifact is incompatible", false).is_transient_recompilation_error()
+        );
+        assert!(
+            !Error::from(ProgramError::InvalidArgument { message: "expected failure".to_string() })
+                .is_transient_recompilation_error(),
+        );
     }
 }
