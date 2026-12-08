@@ -4401,8 +4401,8 @@ mod tests {
             compile(|x| x.sin().unwrap(), input_type.clone(), &bypass_session, CompilationOptions::new(mesh.clone()))
                 .unwrap();
 
-        // 1. Admission checks: foreign client, ordinary non-GPU client, guided function, already-profiled function, and
-        //    multi-process mesh are all rejected before execution or input consumption.
+        // 1. Admission checks: foreign client, ordinary non-GPU client, guided function, already-profiled function,
+        //    and multi-process mesh are all rejected before execution or input consumption.
         assert!(matches!(
             baseline.execute_with_profiling(&foreign_session, make_input()),
             Err(Error::Execution(ExecutionError::ExecutableClientMismatch)),

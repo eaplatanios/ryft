@@ -543,24 +543,8 @@ impl DistributedCompilationArtifactExchange {
         self.key(key, format!("chunk/{}/{index:016x}", hex::encode(checksum)).as_bytes())
     }
 
-    /// Returns whether an artifact is published for `key`, which looks its manifest up without waiting.
-    ///
-    /// # Errors
-    ///
-    /// Returns the error that [`Self::artifact_manifest`] reports for a stored manifest that holds no artifact which
-    /// this process can receive. The store never overwrites values, so no artifact can replace that manifest, and a
-    /// publication for `key` reports it as a receiver of the key would.
-    fn is_published(&self, key: &[u8]) -> Result<bool, CompilationArtifactExchangeError> {
-        match self.runtime.key_value_store.try_get(&self.key(key, b"manifest")) {
-            Ok(manifest) => self.artifact_manifest(manifest.as_slice()).map(|_| true),
-            Err(ryft_pjrt::Error::NotFound { .. }) => Ok(false),
-            Err(error) => Err(CompilationArtifactExchangeError::Failed { message: error.to_string() }),
-        }
-    }
-
     /// Decodes the stored `manifest` of a key and returns it when it describes an artifact that this process can
-    /// receive. A publisher and a receiver of the key both judge the stored manifest through this function, so they
-    /// report the same outcome for it.
+    /// receive.
     ///
     /// # Errors
     ///
@@ -738,8 +722,10 @@ impl CompilationArtifactExchange for DistributedCompilationArtifactExchange {
     fn publish(&self, key: &[u8], artifact: &[u8]) -> Result<(), CompilationArtifactExchangeError> {
         // Every artifact published for one key is interchangeable, so a key whose artifact is already published (e.g.,
         // because the leader compiled it again after evicting it) needs no new publication. The stored record is the
-        // one that the receivers of the key read, whatever this publication offers, so it is judged before the offer.
-        if self.is_published(key)? {
+        // one that the receivers of the key read, whatever this publication offers, and the store never overwrites it.
+        // This publication therefore receives the stored artifact, manifest and chunks, before it judges its offer,
+        // and reports what a receiver of the key observes.
+        if self.receive(key, Duration::ZERO)?.is_some() {
             return Ok(());
         }
 
@@ -776,7 +762,7 @@ impl CompilationArtifactExchange for DistributedCompilationArtifactExchange {
         // the key read, so this publication reports the outcome that they observe.
         match self.runtime.key_value_store.put(&self.key(key, b"manifest"), manifest.as_slice()) {
             Ok(()) => Ok(()),
-            Err(ryft_pjrt::Error::AlreadyExists { .. }) => self.is_published(key).map(|_| ()),
+            Err(ryft_pjrt::Error::AlreadyExists { .. }) => self.receive(key, Duration::ZERO).map(|_| ()),
             Err(error) => Err(CompilationArtifactExchangeError::Failed { message: error.to_string() }),
         }
     }

@@ -2088,17 +2088,6 @@ impl<Output, Error> StatefulExecution<Output, Error> {
         Self { result, completion: None }
     }
 
-    /// Returns the failure of an invocation that failed before its backend submitted any work, which is one that
-    /// [`Self::ready`] created with an error. Returns [`None`] for an invocation that completed or whose work is
-    /// submitted, including one whose submitted work fails.
-    #[inline]
-    pub fn failure_before_submission(&self) -> Option<&Error> {
-        match &self.completion {
-            None => self.result.as_ref().err(),
-            Some(_) => None,
-        }
-    }
-
     /// Creates a submitted invocation whose public result is already reconstructed but whose execution remains pending.
     /// Completion failure takes precedence over `result` because it may invalidate every pending output. Backends must
     /// pass a `completion` that covers the whole invocation, which usually means [`ReferenceCompletion::joined`] over
@@ -4566,20 +4555,6 @@ mod tests {
             StatefulExecution::ready(Err(ProgramError::MalformedProgram("specialization failed".to_string())));
         let expected = Err(ProgramError::MalformedProgram("specialization failed".to_string()));
         assert_eq!(execution.r#await(), expected);
-    }
-
-    #[test]
-    fn test_stateful_execution_failure_before_submission() {
-        // Only a ready execution that holds an error failed before its backend submitted any work. A failure of a
-        // pending execution belongs to work that was submitted.
-        let failure = ProgramError::MalformedProgram("specialization failed".to_string());
-        let execution: StatefulExecution<u32, ProgramError> = StatefulExecution::ready(Err(failure.clone()));
-        assert_eq!(execution.failure_before_submission(), Some(&failure));
-        let execution: StatefulExecution<u32, ProgramError> = StatefulExecution::ready(Ok(7));
-        assert_eq!(execution.failure_before_submission(), None);
-        let execution: StatefulExecution<u32, ProgramError> =
-            StatefulExecution::pending(Err(failure), ReferenceCompletion::ready(Ok(())), reference_completion_error);
-        assert_eq!(execution.failure_before_submission(), None);
     }
 
     #[test]
