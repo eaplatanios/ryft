@@ -173,11 +173,10 @@ impl TileLoadOperation {
         self.requires_runtime_assertion = true;
         self.infer_output_types(input_types, &[])?;
         let source = self.source_type(input_types)?;
-        self.requires_runtime_assertion = !has_valid_windows(
-            self.boundary_policy,
+        self.requires_runtime_assertion = !self.boundary_policy.has_total_windows(
             &input_types[1..self.block_shape.len() + 1],
             &self.block_shape,
-            &source,
+            source.shape(),
         );
         Ok(self)
     }
@@ -302,7 +301,7 @@ impl Operation for TileLoadOperation {
             )));
         }
         if !self.requires_runtime_assertion
-            && !has_valid_windows(self.boundary_policy, &input_types[1..rank + 1], &self.block_shape, &source)
+            && !self.boundary_policy.has_total_windows(&input_types[1..rank + 1], &self.block_shape, source.shape())
         {
             return Err(TypeError::invalid(format!(
                 "`{TILE_LOAD_OPERATION_NAME}` was constructed without a runtime window check but these input types \
@@ -582,11 +581,10 @@ impl TileStoreOperation {
         self.requires_runtime_assertion = true;
         self.infer_output_types(input_types, &[])?;
         let destination = self.destination_type(input_types)?;
-        self.requires_runtime_assertion = !has_valid_windows(
-            self.boundary_policy,
+        self.requires_runtime_assertion = !self.boundary_policy.has_total_windows(
             &input_types[1..self.block_shape.len() + 1],
             &self.block_shape,
-            &destination,
+            destination.shape(),
         );
         Ok(self)
     }
@@ -711,7 +709,11 @@ impl Operation for TileStoreOperation {
             )));
         }
         if !self.requires_runtime_assertion
-            && !has_valid_windows(self.boundary_policy, &input_types[1..rank + 1], &self.block_shape, &destination)
+            && !self.boundary_policy.has_total_windows(
+                &input_types[1..rank + 1],
+                &self.block_shape,
+                destination.shape(),
+            )
         {
             return Err(TypeError::invalid(format!(
                 "`{TILE_STORE_OPERATION_NAME}` was constructed without a runtime window check but these input types \
@@ -914,20 +916,6 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
         target.write(valid_tile)?;
         Ok(vec![])
     }
-}
-
-/// Returns whether the upper bounds of a validated tile operation's start types prove every window valid.
-/// Each limit increases with its start, so checking the largest admitted start on an axis covers smaller starts.
-fn has_valid_windows(
-    boundary: BoundaryPolicy,
-    starts: &[ArrayIrType],
-    block_shape: &[usize],
-    view: &ArrayType,
-) -> bool {
-    starts.iter().zip(block_shape).zip(view.shape().dimensions()).all(|((start, &block), extent)| {
-        let ArrayIrType::Dimension(start) = start else { unreachable!() };
-        boundary.has_total_axis_window(start, block, extent)
-    })
 }
 
 #[cfg(test)]

@@ -202,6 +202,21 @@ impl BoundaryPolicy {
                     && (self == Self::Masked || limit <= minimum)
             })
     }
+
+    /// Returns whether the bounds of `start_types` prove every window of `block_shape` valid for `array_shape` under
+    /// this policy. The ranks must agree, and every start must have a dimension type.
+    pub(crate) fn has_total_windows(
+        self,
+        start_types: &[ArrayIrType],
+        block_shape: &[usize],
+        array_shape: &Shape,
+    ) -> bool {
+        start_types.len() == block_shape.len()
+            && block_shape.len() == array_shape.rank()
+            && start_types.iter().zip(block_shape).zip(array_shape.dimensions()).all(|((start, &block), extent)| {
+                matches!(start, ArrayIrType::Dimension(start) if self.has_total_axis_window(start, block, extent))
+            })
+    }
 }
 
 impl Display for BoundaryPolicy {
@@ -330,16 +345,9 @@ impl BlockMapping {
     /// a division by zero), which the effects of the program declare. For example, the whole array windows of
     /// [`whole_array_parameter`](crate::whole_array_parameter) and the tiles `i * 2` of a `[4]` array over a grid
     /// of two programs pass, while the same tiles over a grid of three programs pass only when masked.
+    #[inline]
     pub fn has_total_windows(&self, array_shape: &Shape) -> bool {
-        array_shape.rank() == self.block_shape.len()
-            && self.program.output_types().iter().zip(&self.block_shape).zip(array_shape.dimensions()).all(
-                |((r#type, &size), extent)| {
-                    let ArrayIrType::Dimension(r#type) = r#type else {
-                        unreachable!("validated mapping outputs are dimensions");
-                    };
-                    self.boundary_policy.has_total_axis_window(r#type, size, extent)
-                },
-            )
+        self.boundary_policy.has_total_windows(&self.program.output_types(), &self.block_shape, array_shape)
     }
 
     /// Recognizes separable tiling and returns one entry per block axis. `Some(i)` means that the element start is
@@ -1351,6 +1359,27 @@ mod tests {
         let max_start = DimensionType::from(Dimension::Static(MAX_DIMENSION_EXTENT));
         assert!(BoundaryPolicy::Masked.has_total_axis_window(&max_start, 0, &Dimension::Static(MAX_DIMENSION_EXTENT)));
         assert!(!BoundaryPolicy::Masked.has_total_axis_window(&max_start, 1, &Dimension::Static(MAX_DIMENSION_EXTENT)));
+    }
+
+    #[test]
+    fn test_boundary_policy_has_total_windows() {
+        let shape = Shape::new(vec![Dimension::Static(4), Dimension::Static(5)]);
+        let block_shape = [2, 3];
+        let starts = [
+            ArrayIrType::Dimension(DimensionType::from(Dimension::Static(2))),
+            ArrayIrType::Dimension(DimensionType::from(Dimension::Static(2))),
+        ];
+        assert!(BoundaryPolicy::InBounds.has_total_windows(&starts, &block_shape, &shape));
+        assert!(BoundaryPolicy::InBounds.has_total_windows(&[], &[], &Shape::new(vec![])));
+
+        assert!(!BoundaryPolicy::Masked.has_total_windows(&starts[..1], &block_shape, &shape));
+        assert!(!BoundaryPolicy::Masked.has_total_windows(
+            &starts,
+            &block_shape,
+            &Shape::new(vec![Dimension::Static(4)])
+        ));
+        let non_dimension_start = [starts[0].clone(), ArrayIrType::Array(ArrayType::scalar(DataType::I32))];
+        assert!(!BoundaryPolicy::Masked.has_total_windows(&non_dimension_start, &block_shape, &shape));
     }
 
     #[test]
