@@ -1200,10 +1200,7 @@ mod tests {
                 .unwrap(),
         );
         compiled
-            .execute_statefully_and_wait(
-                &session,
-                vec![Value::Reference(Reference::new(reference.clone(), session.clone()))],
-            )
+            .execute(&session, vec![Value::Reference(Reference::new(reference.clone(), session.clone()))])
             .unwrap();
         assert_eq!(read_addressable_f32s(&reference.read().unwrap()), vec![vec![2.0, 4.0]; local_positions.len()]);
         let materialized = reference.read().unwrap().copy_to_host_bytes().unwrap();
@@ -3287,7 +3284,7 @@ mod tests {
         };
         let reference = ArrayReference::new(array(&[2.0, 3.0, 5.0, 7.0])?);
         let tangent_reference = ArrayReference::new(array(&[23.0, 29.0, 31.0, 37.0])?);
-        let outputs = compiled.execute_statefully_and_wait(
+        let outputs = compiled.execute(
             &session,
             vec![
                 Value::Reference(Reference::new(reference.clone(), session.clone())),
@@ -3345,7 +3342,7 @@ mod tests {
         };
         let reference = ArrayReference::new(array(&reference_type, &[2.0, 3.0])?);
         let destination = ArrayReference::new(array(&reference_type, &[5.0, 7.0])?);
-        let outputs = compiled.execute_statefully_and_wait(
+        let outputs = compiled.execute(
             &session,
             vec![
                 Value::Reference(Reference::new(reference.clone(), session.clone())),
@@ -3424,7 +3421,7 @@ mod tests {
             .map_err(Error::from)
         };
         let destination = ArrayReference::new(array(&[5.0, 7.0])?);
-        compiled.execute_statefully_and_wait(
+        compiled.execute(
             &session,
             vec![
                 Value::Array(array(&[1.0, 2.0])?),
@@ -3465,10 +3462,7 @@ mod tests {
             None,
             values_to_bytes(&[5f32, 7.0]).as_slice(),
         )?);
-        compiled.execute_statefully_and_wait(
-            &session,
-            vec![Value::Reference(Reference::new(destination.clone(), session.clone()))],
-        )?;
+        compiled.execute(&session, vec![Value::Reference(Reference::new(destination.clone(), session.clone()))])?;
         let destination = destination.read()?;
         assert_eq!(read_sharded_f32_array(&destination), vec![10.0, 14.0, 0.0, 0.0]);
         assert_eq!(destination.copy_to_host()?.elements::<f32>()?, vec![10.0, 14.0]);
@@ -3540,7 +3534,7 @@ mod tests {
             None,
             values_to_bytes::<f32>(&[10.0, 20.0, 30.0, 40.0]).as_slice(),
         )?;
-        let Value::Array(output) = compiled.execute_statefully_and_wait(
+        let Value::Array(output) = compiled.execute(
             &session,
             (Value::Reference(Reference::new(reference.clone(), session.clone())), Value::Array(update)),
         )?
@@ -3629,7 +3623,7 @@ mod tests {
             None,
             values_to_bytes::<f32>(&[1.0, 2.0, 3.0, 4.0]).as_slice(),
         )?;
-        let Value::Array(output) = compiled.execute_statefully_and_wait(
+        let Value::Array(output) = compiled.execute(
             &session,
             (Value::Reference(Reference::new(reference.clone(), session.clone())), Value::Array(update)),
         )?

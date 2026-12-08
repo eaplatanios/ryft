@@ -12689,7 +12689,7 @@ mod tests {
             let executions = (0..3)
                 .map(|_| {
                     let statistics = session.array_statistics();
-                    let output = function.execute_statefully_and_wait(&session, Value::Array(input.clone())).unwrap();
+                    let output = function.execute(&session, Value::Array(input.clone())).unwrap();
                     let created = session.array_statistics().created_arrays - statistics.created_arrays;
                     let Value::Array(output) = output else { panic!("expected an array output") };
                     (created, output.copy_to_host().unwrap().elements::<f32>().unwrap())

@@ -35,11 +35,11 @@ use sha2::{Digest, Sha256};
 
 use ryft_core::{
     CompilationArtifactExchange, CompilationArtifactExchangeError, CompilationArtifactExchangeRequirementError,
-    CompilationCacheDomain, Device, DeviceMesh, Error as CoreError, ProgramError, StatefulExecution,
+    CompilationCacheDomain, Device, DeviceMesh, Error as CoreError, Execution, ProgramError,
 };
 use ryft_pjrt::extensions::profiler::{FeedbackDirectedProfile as PjrtFeedbackDirectedProfile, Profiler};
 use ryft_pjrt::protos::{ProfileDeviceType, ProfileOptions};
-use ryft_pjrt::{Client, Error as PjrtError, Execution};
+use ryft_pjrt::{Client, Error as PjrtError};
 
 use crate::compilation::CompilationError;
 use crate::compilation::keys::CompilationKey;
@@ -47,7 +47,7 @@ use crate::compilation::options::FeedbackDirectedProfile;
 use crate::compilation::programs::{CompiledProgram, LoweredProgram};
 use crate::execution::wait_for_unobservable_execution;
 use crate::sessions::effects::validate_effect_dispatch;
-use crate::{Array, Error, ExecutionError, Session, Value};
+use crate::{Error, Session, Value};
 
 #[cfg(not(test))]
 use self::start_gpu_profiler as start_profile_capture;
@@ -824,7 +824,8 @@ impl ProfileGuidedProgram {
     /// captures, as [`CompilationDomain::execute`](ryft_core::CompilationDomain::execute) specifies. A call that claims
     /// a profiling attempt executes the baseline under the profiler and, if it collects the last required profile,
     /// recompiles before returning. For a program that spans several processes, a checkpoint first agrees with the
-    /// other processes on which executable to run.
+    /// other processes on which executable to run. A call of a program that binds external references waits for the
+    /// completion of its whole reference transaction on every path.
     ///
     /// # Errors
     ///
@@ -839,117 +840,41 @@ impl ProfileGuidedProgram {
     /// recorded in [`Self::phase`] and [`Self::statistics`].
     pub(crate) fn execute(&self, session: &Session, inputs: Vec<Value>) -> Result<Vec<Value>, Error> {
         validate_effect_dispatch()?;
-
-        if self.state.baseline.requires_stateful_call() {
-            return Err(ExecutionError::StatefulInvocationRequired.into());
-        }
-
         session.validate_program_owner(&self.state.baseline)?;
 
+        // No output reports what a call does to the references that it binds, so such a call always waits for the
+        // completion of its whole reference transaction. Any other call returns outputs that may still be pending.
+        let binds_references = self.state.baseline.requires_stateful_call();
         let (dispatch, executable, call) = self.claim_execution_dispatch(true)?;
         let (unprofiled, submitted) = (None::<fn(&Session) -> Option<()>>, || call.submitted());
         match dispatch {
             ProfileGuidedProgramDispatch::WarmupBaseline => {
                 let mut attempt_guard = ProfileAttemptGuard::warmup(self);
-                let (execution, _) = session.execute_with_profiler(&executable, inputs, unprofiled, submitted);
-                let execution = execution?;
-                execution.fence().block_until_ready()?;
-                attempt_guard.warmup_succeeded();
-                Ok(execution.into_output())
-            }
-            ProfileGuidedProgramDispatch::ProfiledBaseline => {
-                self.execute_with_profiling(session, &executable, inputs, &call)
-            }
-            ProfileGuidedProgramDispatch::Baseline | ProfileGuidedProgramDispatch::Optimized => {
-                let (execution, _) = session.execute_with_profiler(&executable, inputs, unprofiled, submitted);
-                let execution = execution?;
-                wait_for_unobservable_execution(&executable, &execution)?;
-                Ok(execution.into_output())
-            }
-        }
-    }
-
-    /// Submits the active stateless executable asynchronously through `session` without claiming a blocking warmup or
-    /// profiling slot. The flat `inputs` start with the captures, as in [`Self::execute`], and all inputs must be
-    /// arrays. A program that spans several processes still runs its checkpoint, so all processes select the same
-    /// executable.
-    pub(crate) fn execute_async_using_arrays(
-        &self,
-        session: &Session,
-        inputs: Vec<Array>,
-    ) -> Result<Execution<Vec<Array>>, Error> {
-        validate_effect_dispatch()?;
-
-        if self.state.baseline.requires_stateful_call() {
-            return Err(ExecutionError::StatefulInvocationRequired.into());
-        }
-
-        session.validate_program_owner(&self.state.baseline)?;
-
-        let (_, executable, call) = self.claim_execution_dispatch(false)?;
-        let (unprofiled, submitted) = (None::<fn(&Session) -> Option<()>>, || call.submitted());
-
-        session.execute_with_profiler_using_arrays(&executable, inputs, unprofiled, submitted).0
-    }
-
-    /// Submits the active stateful executable asynchronously through `session` without blocking for device completion
-    /// or claiming a profiling slot. A program that spans several processes still runs its checkpoint.
-    pub(crate) fn execute_statefully(
-        &self,
-        session: &Session,
-        inputs: Vec<Value>,
-    ) -> StatefulExecution<Vec<Value>, Error> {
-        if let Err(error) = validate_effect_dispatch() {
-            return StatefulExecution::ready(Err(error));
-        }
-
-        if let Err(error) = session.validate_program_owner(&self.state.baseline) {
-            return StatefulExecution::ready(Err(error));
-        }
-
-        let (executable, call) = match self.claim_execution_dispatch(false) {
-            Ok((_, executable, call)) => (executable, call),
-            Err(error) => return StatefulExecution::ready(Err(error)),
-        };
-        let (unprofiled, submitted) = (None::<fn(&Session) -> Option<()>>, || call.submitted());
-        session.execute_statefully_with_profiler(&executable, inputs, unprofiled, submitted).0
-    }
-
-    /// Executes the active stateful executable synchronously through `session`. Every path awaits the completion of
-    /// the whole invocation, including for a program without references. Calls that claim a profiling attempt collect
-    /// a runtime profile, and the call that collects the last required profile recompiles before returning.
-    pub(crate) fn execute_statefully_and_wait(
-        &self,
-        session: &Session,
-        inputs: Vec<Value>,
-    ) -> Result<Vec<Value>, Error> {
-        validate_effect_dispatch()?;
-        session.validate_program_owner(&self.state.baseline)?;
-
-        let (dispatch, executable, call) = self.claim_execution_dispatch(true)?;
-        let (unprofiled, submitted) = (None::<fn(&Session) -> Option<()>>, || call.submitted());
-        match dispatch {
-            ProfileGuidedProgramDispatch::WarmupBaseline => {
-                let mut attempt_guard = ProfileAttemptGuard::warmup(self);
-                let (execution, _) =
-                    session.execute_statefully_with_profiler(&executable, inputs, unprofiled, submitted);
-                let outputs = execution.r#await()?;
+                let outputs = if binds_references {
+                    session.execute_async_with_profiler(&executable, inputs, unprofiled, submitted).0.r#await()?
+                } else {
+                    let (execution, _) =
+                        session.execute_without_references_with_profiler(&executable, inputs, unprofiled, submitted);
+                    let execution = execution?;
+                    execution.fence().block_until_ready()?;
+                    execution.into_output()
+                };
                 attempt_guard.warmup_succeeded();
                 Ok(outputs)
             }
-            ProfileGuidedProgramDispatch::ProfiledBaseline => {
+            ProfileGuidedProgramDispatch::ProfiledBaseline if binds_references => {
                 let mut attempt_guard = ProfileAttemptGuard::profile(self);
-                let (stateful_execution, profiler) = session.execute_statefully_with_profiler(
+                let (execution, profiler) = session.execute_async_with_profiler(
                     &executable,
                     inputs,
                     Some(|session: &Session| self.start_profiler(session, &mut attempt_guard)),
                     submitted,
                 );
                 let Some(profiler) = profiler else {
-                    return stateful_execution.r#await();
+                    return execution.r#await();
                 };
 
-                match stateful_execution.r#await() {
+                match execution.r#await() {
                     Ok(outputs) => {
                         self.finish_profile_collection(&mut attempt_guard, profiler);
                         Ok(outputs)
@@ -960,12 +885,43 @@ impl ProfileGuidedProgram {
                     }
                 }
             }
+            ProfileGuidedProgramDispatch::ProfiledBaseline => {
+                self.execute_with_profiling(session, &executable, inputs, &call)
+            }
+            ProfileGuidedProgramDispatch::Baseline | ProfileGuidedProgramDispatch::Optimized if binds_references => {
+                session.execute_async_with_profiler(&executable, inputs, unprofiled, submitted).0.r#await()
+            }
             ProfileGuidedProgramDispatch::Baseline | ProfileGuidedProgramDispatch::Optimized => {
                 let (execution, _) =
-                    session.execute_statefully_with_profiler(&executable, inputs, unprofiled, submitted);
-                execution.r#await()
+                    session.execute_without_references_with_profiler(&executable, inputs, unprofiled, submitted);
+                let execution = execution?;
+                wait_for_unobservable_execution(&executable, &execution)?;
+                Ok(execution.into_output())
             }
         }
+    }
+
+    /// Submits the active executable through `session` and returns its public outputs together with the completion of
+    /// the whole call, without blocking for device completion and without claiming a warmup or a profiling attempt.
+    /// The flat `inputs` start with the captures, as in [`Self::execute`]. A program that spans several processes
+    /// still runs its checkpoint, so all processes select the same executable.
+    pub(crate) fn execute_async(&self, session: &Session, inputs: Vec<Value>) -> Execution<Vec<Value>, Error> {
+        if let Err(error) = validate_effect_dispatch() {
+            return Execution::ready(Err(error));
+        }
+
+        if let Err(error) = session.validate_program_owner(&self.state.baseline) {
+            return Execution::ready(Err(error));
+        }
+
+        let (executable, call) = match self.claim_execution_dispatch(false) {
+            Ok((_, executable, call)) => (executable, call),
+            Err(error) => return Execution::ready(Err(error)),
+        };
+
+        let (unprofiled, submitted) = (None::<fn(&Session) -> Option<()>>, || call.submitted());
+
+        session.execute_async_with_profiler(&executable, inputs, unprofiled, submitted).0
     }
 
     /// Claims the dispatch and the executable of one call. While the agreement of a program that spans processes is
@@ -1689,7 +1645,7 @@ impl ProfileGuidedProgram {
         call: &ProfileGuidedProgramCall<'_>,
     ) -> Result<Vec<Value>, Error> {
         let mut attempt_guard = ProfileAttemptGuard::profile(self);
-        let (execution, profiler) = session.execute_with_profiler(
+        let (execution, profiler) = session.execute_without_references_with_profiler(
             executable,
             inputs,
             Some(|session: &Session| self.start_profiler(session, &mut attempt_guard)),
@@ -3268,7 +3224,7 @@ mod tests {
         replicated_vector_type, shares_effect_scope,
     };
     use crate::tests::{cpu_client, hash_of, other_cpu_client, session_with_print_capture, values_to_bytes};
-    use crate::{DistributedRuntime, ExecutionError, Platform};
+    use crate::{Array, DistributedRuntime, ExecutionError, Platform};
 
     #[cfg(feature = "cuda-13")]
     use crate::compilation::functions::{ArrayCompilationTracer, CompiledFunctionDispatcher, compile_statefully, jit};
@@ -6033,9 +5989,9 @@ mod tests {
             let leader_exchange = leader_exchange.lock().unwrap().take().unwrap();
             leader_exchange.lookup_fails.store(lookup_fails, Ordering::SeqCst);
             let leader_session = if lookup_fails { &leader.state.creation_session } else { &foreign_session };
-            let leader_error = leader.execute_statefully(leader_session, Vec::new()).r#await().unwrap_err();
+            let leader_error = leader.execute_async(leader_session, Vec::new()).r#await().unwrap_err();
             let follower_error =
-                follower.execute_statefully(&follower.state.creation_session, Vec::new()).r#await().unwrap_err();
+                follower.execute_async(&follower.state.creation_session, Vec::new()).r#await().unwrap_err();
             assert_eq!(
                 matches!(leader_error, Error::Execution(ExecutionError::ExecutableClientMismatch { .. })),
                 !lookup_fails,
@@ -6110,17 +6066,9 @@ mod tests {
         // a warmup, a profiling attempt, or neither. The calls below the first checkpoint at which the process
         // exchanges records still dispatch, and that checkpoint stops the agreement.
         type Execute = fn(&ProfileGuidedProgram, &Session, Vec<Value>) -> Result<(), Error>;
-        let executions: [Execute; 4] = [
+        let executions: [Execute; 2] = [
             |program, session, inputs| program.execute(session, inputs).map(|_| ()),
-            |program, session, inputs| {
-                let inputs = inputs.into_iter().map(|input| match input {
-                    Value::Array(input) => input,
-                    _ => panic!("expected an array input"),
-                });
-                program.execute_async_using_arrays(session, inputs.collect()).map(|_| ())
-            },
-            |program, session, inputs| program.execute_statefully(session, inputs).r#await().map(|_| ()),
-            |program, session, inputs| program.execute_statefully_and_wait(session, inputs).map(|_| ()),
+            |program, session, inputs| program.execute_async(session, inputs).r#await().map(|_| ()),
         ];
         for execute in executions {
             for warmup_executions in [0, 1] {
@@ -7900,8 +7848,8 @@ mod tests {
                 assert_eq!(agreement.decide(None), Ok(Ok(())));
             }
 
-            // Two-process non-blocking `execute_async_using_arrays` over `DistributedRuntime`: rank 0 submits and
-            // signals via the distributed key-value store before rank 1 even enters `execute_async_using_arrays`,
+            // Two-process non-blocking `execute_async` over `DistributedRuntime`: rank 0 submits and
+            // signals via the distributed key-value store before rank 1 even enters `execute_async`,
             // proving call-0 `/init` and async submission return without blocking for peer execution.
             let zero_lowered =
                 stage::<(), (), _>(|()| (), (), CompilationOptions::new(domain_mesh(session.client(), "x", 2)))
@@ -7923,13 +7871,13 @@ mod tests {
             .unwrap();
             let signal_key = b"ryft/test/rank0-execute-async-returned";
             if process_index == 0 {
-                let execution = async_guided.execute_async_using_arrays(&session, Vec::new()).unwrap();
+                let execution = async_guided.execute_async(&session, Vec::new());
                 runtime.key_value_store().put(signal_key, b"returned").unwrap();
-                assert_eq!(execution.block_until_ready().unwrap().len(), 0);
+                assert_eq!(execution.r#await().unwrap().len(), 0);
             } else {
                 assert_eq!(runtime.key_value_store().get(signal_key, timeout).unwrap(), b"returned");
-                let execution = async_guided.execute_async_using_arrays(&session, Vec::new()).unwrap();
-                assert_eq!(execution.block_until_ready().unwrap().len(), 0);
+                let execution = async_guided.execute_async(&session, Vec::new());
+                assert_eq!(execution.r#await().unwrap().len(), 0);
             }
             assert_eq!(async_guided.statistics().warmup_executions(), 0);
             assert_eq!(async_guided.statistics().profile_attempts(), 0);
@@ -7957,7 +7905,7 @@ mod tests {
 
     #[cfg(feature = "cuda-13")]
     #[test]
-    fn test_stateful_compiled_function_execute_statefully_and_wait_on_cuda() {
+    fn test_stateful_compiled_function_execute_on_cuda() {
         let client = cuda_client();
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
@@ -7984,10 +7932,7 @@ mod tests {
         );
         for _ in 0..3 {
             let output = read_only
-                .execute_statefully_and_wait(
-                    &session,
-                    Value::Reference(Reference::new(read_reference.clone(), session.clone())),
-                )
+                .execute(&session, Value::Reference(Reference::new(read_reference.clone(), session.clone())))
                 .unwrap();
             let Value::Array(output) = output else { panic!("expected array output") };
             let actual = read_first_shard::<f32>(client, &output);
@@ -8043,7 +7988,7 @@ mod tests {
             )
             .unwrap();
             let _ = mutating
-                .execute_statefully_and_wait(
+                .execute(
                     &session,
                     (Value::Reference(Reference::new(mutated_reference.clone(), session.clone())), Value::Array(delta)),
                 )
@@ -8135,10 +8080,10 @@ mod tests {
                     values_to_bytes::<f32>(&[1.0, 2.0, 3.0, 4.0]),
                 )
                 .unwrap();
-                let execution = executable.execute_async(&session, ready).unwrap();
+                let execution = executable.execute_async(&session, ready);
                 runtime.key_value_store().put(rank0_returned, b"returned").unwrap();
                 assert_eq!(runtime.key_value_store().get(rank1_returned, timeout).unwrap(), b"returned");
-                let output = execution.block_until_ready().unwrap();
+                let output = execution.r#await().unwrap();
                 assert_eq!(read_first_shard::<f32>(client, &output), vec![4.0, 6.0]);
             } else {
                 let (pending_event, pending_promise) = client.event(()).unwrap();
@@ -8151,12 +8096,12 @@ mod tests {
                 )
                 .unwrap()
                 .with_execution_fence(ExecutionFence::new(vec![pending_event]));
-                let execution = executable.execute_async(&session, pending_input).unwrap();
-                assert!(!execution.fence().is_ready().unwrap());
+                let execution = executable.execute_async(&session, pending_input);
+                assert!(matches!(execution.is_ready(), Ok(false)));
                 runtime.key_value_store().put(rank1_returned, b"returned").unwrap();
                 assert_eq!(runtime.key_value_store().get(rank0_returned, timeout).unwrap(), b"returned");
                 pending_promise.set(None).unwrap();
-                let output = execution.block_until_ready().unwrap();
+                let output = execution.r#await().unwrap();
                 assert_eq!(read_first_shard::<f32>(client, &output), vec![4.0, 6.0]);
             }
 

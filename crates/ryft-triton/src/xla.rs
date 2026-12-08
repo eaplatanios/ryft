@@ -123,7 +123,7 @@ mod tests {
     use std::time::Duration;
 
     use pretty_assertions::assert_eq;
-    use ryft_core::{ArrayType, CustomCallAttribute, DataType, DiskCache, StatefulExecution};
+    use ryft_core::{ArrayType, CustomCallAttribute, DataType, DiskCache, Execution};
     use ryft_kernels::{KernelCompilationError, KernelCompiler, KernelSchedule, kernel};
     use ryft_xla::{
         KernelCompilerBinding, KernelDeviceFacts, KernelTuner, KernelTuningBudget, KernelTuningError,
@@ -419,8 +419,8 @@ mod tests {
                 Ok(())
             }
 
-            fn execute(&mut self) -> StatefulExecution<(), KernelTuningError> {
-                StatefulExecution::ready(Ok(()))
+            fn execute(&mut self) -> Execution<(), KernelTuningError> {
+                Execution::ready(Ok(()))
             }
         }
 

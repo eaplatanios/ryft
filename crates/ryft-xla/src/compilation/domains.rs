@@ -6,10 +6,10 @@ use std::time::Instant;
 use ryft_core::{
     ArrayOperation, ArrayType, CALL_OPERATION_NAME, CallOperation, CapturePlacement, CompilationCacheDomain,
     CompilationDomain, Device, DeviceMesh, Dimension, DimensionFromScalarOperation, DimensionVariable, DispatchInputs,
-    DispatchKeyDifference, ExternalReferenceBinding, FlatProgram, LogicalMesh, Operation as CoreOperation,
+    DispatchKeyDifference, Execution, ExternalReferenceBinding, FlatProgram, LogicalMesh, Operation as CoreOperation,
     OperationPayloadProjection, PLACE_OPERATION_NAME, Parameterized, PlaceOperation, PlacementRequest, ProgramError,
-    SHARD_MAP_OPERATION_NAME, Sharding, ShardingDimension, ShardingError, StagedProgram, StatefulCompilationDomain,
-    StatefulExecution, Type as CoreType, TypeError, Typed, TypedProgram,
+    SHARD_MAP_OPERATION_NAME, Sharding, ShardingDimension, ShardingError, StagedProgram, Type as CoreType, TypeError,
+    Typed, TypedProgram,
 };
 use ryft_pjrt::Program as PjrtProgram;
 use ryft_pjrt::protos::{CompilationOptions as PjrtCompilationOptions, OpShardingType, OptionOverride, OptionValue};
@@ -1811,13 +1811,32 @@ impl CompilationDomain for Session {
             None => {
                 // A program without profile guidance starts no profiler and has nothing to tell about its submission.
                 let unprofiled = None::<fn(&Session) -> Option<()>>;
-                let execution = self.execute_with_profiler(program, inputs, unprofiled, || {}).0?;
+
+                if program.requires_stateful_call() {
+                    // No output reports what a call does to the references that it binds, so the call waits for the
+                    // completion of its whole reference transaction.
+                    return self.execute_async_with_profiler(program, inputs, unprofiled, || {}).0.r#await();
+                }
+
+                let execution = self.execute_without_references_with_profiler(program, inputs, unprofiled, || {}).0?;
 
                 // Output arrays carry their execution fence and the effect scope tracks effectful calls, so only a
                 // pure call with no outputs waits here to report its failures.
                 wait_for_unobservable_execution(program, &execution)?;
 
                 Ok(execution.into_output())
+            }
+        }
+    }
+
+    #[inline]
+    fn execute_async(&self, program: &CompiledProgram, inputs: Vec<Value>) -> Execution<Vec<Value>, Self::Error> {
+        match program.profile_guidance() {
+            Some(guidance) => guidance.execute_async(self, inputs),
+            None => {
+                // A program without profile guidance starts no profiler and has nothing to tell about its submission.
+                let unprofiled = None::<fn(&Session) -> Option<()>>;
+                self.execute_async_with_profiler(program, inputs, unprofiled, || {}).0
             }
         }
     }
@@ -1878,39 +1897,6 @@ impl CompilationCacheDomain for Session {
         bytes: &[u8],
     ) -> Result<Option<Self::CompiledProgram>, Self::Error> {
         self.restore_compiled_program(program, bytes)
-    }
-}
-
-impl StatefulCompilationDomain for Session {
-    #[inline]
-    fn execute_statefully(
-        &self,
-        program: &CompiledProgram,
-        inputs: Vec<Value>,
-    ) -> StatefulExecution<Vec<Value>, Self::Error> {
-        match program.profile_guidance() {
-            Some(guidance) => guidance.execute_statefully(self, inputs),
-            None => {
-                // A program without profile guidance starts no profiler and has nothing to tell about its submission.
-                let unprofiled = None::<fn(&Session) -> Option<()>>;
-                self.execute_statefully_with_profiler(program, inputs, unprofiled, || {}).0
-            }
-        }
-    }
-
-    #[inline]
-    fn execute_statefully_and_wait(
-        &self,
-        program: &CompiledProgram,
-        inputs: Vec<Value>,
-    ) -> Result<Vec<Value>, Self::Error> {
-        match program.profile_guidance() {
-            Some(guidance) => guidance.execute_statefully_and_wait(self, inputs),
-            None => {
-                // Only profile guidance does more for a call that waits (e.g., it collects a runtime profile).
-                self.execute_statefully(program, inputs).r#await()
-            }
-        }
     }
 }
 
@@ -3292,7 +3278,7 @@ mod tests {
                 options,
             )
             .unwrap();
-            let Value::Array(output) = function.execute_statefully_and_wait(&session, ()).unwrap() else {
+            let Value::Array(output) = function.execute(&session, ()).unwrap() else {
                 unreachable!("the function returns an array")
             };
             assert_eq!(output.copy_to_host().unwrap().elements::<f32>().unwrap(), vec![3.0]);

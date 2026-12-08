@@ -49,32 +49,31 @@
 //!     directly to the retained executable. [`CompiledFunctionDispatcher::call`] and
 //!     [`CompiledFunctionDispatcher::call_in_context`] instead invoke a staged specialization in the active context,
 //!     which composes the dispatcher with enclosing transforms and compilations.
-//!   - Execute an [`ExecutableFunction`] through [`ExecutableFunction::execute`]. Domains with transactional
-//!     external state implement [`StatefulCompilationDomain`], and their executable functions are invoked through
-//!     [`ExecutableFunction::execute_statefully`] or [`ExecutableFunction::execute_statefully_and_wait`]. Retained
-//!     dispatchers expose corresponding invocation functions (e.g.,
-//!     [`CompiledFunctionDispatcher::execute_statefully_and_wait`]).
+//!   - Execute an [`ExecutableFunction`] through [`ExecutableFunction::execute`], or submit it without waiting through
+//!     [`ExecutableFunction::execute_async`], which returns an [`Execution`] that carries the completion of the whole
+//!     invocation. Both run any function, including one that binds transactional external state. Retained dispatchers
+//!     expose corresponding invocation functions (e.g., [`CompiledFunctionDispatcher::execute_async`]).
 //!
 //! Backend-facing crates normally wrap these generic entry points with value- and option-specific APIs.
 //! New backend-neutral code can call them directly.
 //!
 //! # Transactional External State
 //!
-//! [`StatefulCompilationDomain`] is an opt-in execution capability, not a relaxation of the ordinary pure call
-//! contract. A stateful backend snapshots each external reference, chains that reference's cumulative predecessor
-//! dependency into the new invocation's joined completion instead of blocking on it, publishes read leases and
-//! submitted mutations atomically after successful submission, and installs hidden final state without exposing it as
-//! a public function result. Calls involving the same mutated reference allocation therefore serialize by generation
-//! without any host wait, read-only calls may overlap, and calls involving independent allocations do not acquire a
-//! global lock.
+//! A program that binds external mutable references is executed as a transaction, which adds to the ordinary pure call
+//! contract and does not relax it. Programs without such references keep that contract unchanged, and a backend that
+//! does not support references rejects the programs that bind them. A backend that does support them snapshots each
+//! external reference, chains that reference's cumulative predecessor dependency into the new invocation's joined
+//! completion instead of blocking on it, publishes read leases and submitted mutations atomically after successful
+//! submission, and installs hidden final state without exposing it as a public function result. Calls involving the
+//! same mutated reference allocation therefore serialize by generation without any host wait, read-only calls may
+//! overlap, and calls involving independent allocations do not acquire a global lock.
 //!
-//! [`StatefulExecution`] owns whole-invocation completion. Its blocking `r#await` observes execution failure before
-//! returning the reconstructed public output, while dropping it never cancels submitted work. A failure before
-//! submission leaves every reference unchanged. After submission, a failure that makes the final state ambiguous
-//! poisons the complete affected mutation group; later reference access reports that stored cause. Read-only
-//! references are leased rather than donated and remain usable after a failed reader. Concrete backends may support
-//! only a subset of shapes, memory placements, shardings, and process topologies and must reject the rest before
-//! launch.
+//! [`Execution`] owns whole-invocation completion. Its blocking `r#await` observes execution failure before returning
+//! the reconstructed public output, while dropping it never cancels submitted work. A failure before submission leaves
+//! every reference unchanged. After submission, a failure that makes the final state ambiguous poisons the complete
+//! affected mutation group; later reference access reports that stored cause. Read-only references are leased rather
+//! than donated and remain usable after a failed reader. Concrete backends may support only a subset of shapes, memory
+//! placements, shardings, and process topologies and must reject the rest before launch.
 //!
 //! # Lifecycle Handles
 //!
@@ -86,8 +85,8 @@
 //!   2. [`LoweredFunction`] owns the backend's [`CompilationDomain::LoweredProgram`], the source handle, and the
 //!      options used to lower it. Compilation computes the domain's exact key and consults its [`CompilationCache`].
 //!   3. [`CompiledFunction`] combines the executable with the staged and lowered metadata required for inspection and
-//!      transformations. Pure runtime execution uses [`ExecutableFunction::execute`]; transactional external state uses
-//!      [`ExecutableFunction::execute_statefully`].
+//!      transformations. [`ExecutableFunction::execute`] and [`ExecutableFunction::execute_async`] run it, with or
+//!      without transactional external state.
 //!   4. [`ExecutableFunction`] retains only the executable, captures, signatures, and output structure. Use
 //!      [`CompiledFunction::into_executable`] when transform metadata is no longer needed. This runtime-only
 //!      handle gains [`Send`] and [`Sync`] structurally whenever its backend fields do.
@@ -189,7 +188,7 @@ pub use caching::{
 };
 pub use domains::{
     AnalyzableCompilationDomain, CompilationCacheDomain, CompilationDomain, Compile, DispatchInputs,
-    DispatchKeyDifference, StatefulCompilationDomain, jit, jit_with_options, jit_with_options_and_capacity, stage,
+    DispatchKeyDifference, jit, jit_with_options, jit_with_options_and_capacity, stage,
 };
 pub use exchange::{
     CompilationArtifactExchange, CompilationArtifactExchangeError, CompilationArtifactExchangePolicy,
@@ -197,8 +196,8 @@ pub use exchange::{
 };
 pub use functions::{
     CompilationTracer, CompiledFunction, CompiledFunctionDispatcher, DispatchCacheKind, DispatchMissExplanation,
-    DispatchMissReason, DispatcherStatistics, ExecutableFunction, LoweredFunction, StagedFunction, StagedProgram,
-    StatefulExecution,
+    DispatchMissReason, DispatcherStatistics, ExecutableFunction, Execution, LoweredFunction, StagedFunction,
+    StagedProgram,
 };
 
 #[cfg(test)]
@@ -213,9 +212,8 @@ mod tests {
     use crate::compilation::caching::CompilationCache;
     use crate::compilation::domains::{
         CompilationCacheDomain, CompilationDomain, Compile, DispatchInputs, DispatchKeyDifference,
-        StatefulCompilationDomain,
     };
-    use crate::compilation::functions::{CompiledFunction, StagedProgram, StatefulExecution};
+    use crate::compilation::functions::{CompiledFunction, StagedProgram};
     use crate::contexts::Domain;
     use crate::macros::check_count;
     use crate::operations::NegOperation;
@@ -529,16 +527,6 @@ mod tests {
                 |_, inputs: &[Array]| Ok(vec![-inputs[0].clone()]),
             )?;
             Ok(outputs.into_iter().map(|array| CarriedArray { array, domain: self.clone() }).collect())
-        }
-    }
-
-    impl StatefulCompilationDomain for CarriedDomain {
-        fn execute_statefully(
-            &self,
-            program: &Self::CompiledProgram,
-            inputs: Vec<CarriedArray>,
-        ) -> StatefulExecution<Vec<CarriedArray>, ProgramError> {
-            StatefulExecution::ready(self.execute(program, inputs))
         }
     }
 

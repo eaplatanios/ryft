@@ -2,14 +2,16 @@
 //!
 //! A [`CompiledProgram`] retains its input types and device assignment across calls. A [`Session`] checks the input
 //! arrays against those types and prepares their buffers for the assigned devices. [`ExecutableFunction::execute`]
-//! returns the output arrays, which may still have pending device work. For programs that read or update external
-//! array references, [`StatefulCompiledFunction::execute_statefully`] returns a handle for awaiting the whole call.
+//! returns the output arrays, which may still have pending device work, and [`ExecutableFunction::execute_async`]
+//! returns a handle for awaiting the whole call. Programs that read or update external array references run through
+//! the same two functions of a [`StatefulCompiledFunction`], whose inputs can be references.
 //!
 //! For direct PJRT calls, [`ExecutionArguments`] groups input buffers by addressable device and records which buffers
 //! the executable may reuse. [`ExecutionError`] describes failures specific to invoking a compiled program.
 //!
 //! [`ExecutableFunction::execute`]: crate::ExecutableFunction::execute
-//! [`StatefulCompiledFunction::execute_statefully`]: crate::StatefulCompiledFunction::execute_statefully
+//! [`ExecutableFunction::execute_async`]: crate::ExecutableFunction::execute_async
+//! [`StatefulCompiledFunction`]: crate::StatefulCompiledFunction
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -19,16 +21,16 @@ use std::sync::Arc;
 
 use ryft_core::macros::check_count;
 use ryft_core::{
-    ArrayReference, ArrayType, DataType, Device, DeviceId, DeviceMesh, Dimension, Layout, Memory, Pad, Placement,
-    ProgramError, ReadyOrPendingReferenceGuard, ReferenceCompletion, ReferenceCompletionBackend, ReferenceError,
-    ReferenceId, ReferenceReplacementPreparation, ReferenceType, Shape, Sharding, ShardingDimension, ShardingError,
-    StatefulExecution, Type as CoreType, TypeRefinements, Typed, UnreducedKind, ValueProjection,
+    ArrayReference, ArrayType, DataType, Device, DeviceId, DeviceMesh, Dimension, Execution, Layout, Memory, Pad,
+    Placement, ProgramError, ReadyOrPendingReferenceGuard, ReferenceCompletion, ReferenceCompletionBackend,
+    ReferenceError, ReferenceId, ReferenceReplacementPreparation, ReferenceType, Shape, Sharding, ShardingDimension,
+    ShardingError, Type as CoreType, TypeRefinements, Typed, UnreducedKind, ValueProjection,
     validate_reference_boundary,
 };
 use ryft_pjrt::extensions::layouts::Layout as PjrtExecutableLayout;
 use ryft_pjrt::{
-    Buffer, BufferSpecification, BufferType, Client, Error as PjrtError, Execution, ExecutionDeviceInputs,
-    ExecutionFence, ExecutionInput, LoadedExecutable,
+    Buffer, BufferSpecification, BufferType, Client, Error as PjrtError, Execution as PjrtExecution,
+    ExecutionDeviceInputs, ExecutionFence, ExecutionInput, LoadedExecutable,
 };
 
 use crate::arrays::metadata::OutputArrayMetadata;
@@ -91,7 +93,7 @@ pub enum ExecutionError {
     #[error("input array #{index} has an unexpected addressable shard for device {device_id}")]
     UnexpectedInputShard { index: usize, device_id: DeviceId },
 
-    #[error("external reference state requires the stateful invocation API")]
+    #[error("external reference state requires an invocation that takes references")]
     StatefulInvocationRequired,
 
     #[error(
@@ -312,7 +314,7 @@ impl Session {
         &self,
         program: &CompiledProgram,
         logical_inputs: Vec<Array>,
-    ) -> Result<Execution<Vec<Array>>, Error> {
+    ) -> Result<PjrtExecution<Vec<Array>>, Error> {
         self.execute_with_profiler_using_arrays(program, logical_inputs, None::<fn(&Session) -> Option<()>>, || {})
             .0
     }
@@ -346,7 +348,7 @@ impl Session {
         logical_inputs: Vec<Array>,
         start_profiler: Option<F>,
         after_submission: impl FnOnce(),
-    ) -> (Result<Execution<Vec<Array>>, Error>, Option<P>)
+    ) -> (Result<PjrtExecution<Vec<Array>>, Error>, Option<P>)
     where
         F: FnOnce(&Session) -> Option<P>,
     {
@@ -358,7 +360,7 @@ impl Session {
 
         // The closure lets the steps below return early with `?` while this function still returns the profiler state
         // on every path, so that the caller can stop a profiler that started before a failure.
-        let result = (|| -> Result<Execution<Vec<Array>>, Error> {
+        let result = (|| -> Result<PjrtExecution<Vec<Array>>, Error> {
             let mut resources = self.prepare_execution_resources(program)?;
             let prepared = self.prepare_execution(program, logical_inputs, &[])?;
             let output_commitment = prepared.output_commitment;
@@ -397,23 +399,26 @@ impl Session {
                 );
             }
 
-            Ok(Execution::new(outputs, fence))
+            Ok(PjrtExecution::new(outputs, fence))
         })();
 
         (result, profiler_state)
     }
 
-    /// Submits a compiled program without external reference state on flat `inputs` and, when `start_profiler` is
-    /// given, starts a profiler right before the submission to PJRT. The returned [`Execution`] carries completion
-    /// even when the program returns no outputs. Refer to [`Self::execute_with_profiler_using_arrays`] for when the
-    /// profiler starts, for when `after_submission` runs, and for what this function returns.
-    pub(crate) fn execute_with_profiler<P, F>(
+    /// Submits a compiled program that binds no external reference on flat `inputs` and, when
+    /// `start_profiler` is given, starts a profiler right before the submission to PJRT. This is the part of
+    /// [`Self::execute_async_with_profiler`] for such programs. Callers that know that their program binds no
+    /// reference use it directly, because the returned [`PjrtExecution`] allocates no completion and reports a failed
+    /// wait as the error of its fence. It carries completion even when the program returns no outputs. Refer to
+    /// [`Self::execute_with_profiler_using_arrays`] for when the profiler starts, for when `after_submission` runs,
+    /// and for what this function returns.
+    pub(crate) fn execute_without_references_with_profiler<P, F>(
         &self,
         program: &CompiledProgram,
         inputs: Vec<Value>,
         start_profiler: Option<F>,
         after_submission: impl FnOnce(),
-    ) -> (Result<Execution<Vec<Value>>, Error>, Option<P>)
+    ) -> (Result<PjrtExecution<Vec<Value>>, Error>, Option<P>)
     where
         F: FnOnce(&Session) -> Option<P>,
     {
@@ -421,7 +426,7 @@ impl Session {
 
         // The closure lets the steps below return early with `?` while this function still returns the profiler state
         // on every path, so that the caller can stop a profiler that started before a failure.
-        let result = (|| -> Result<Execution<Vec<Value>>, Error> {
+        let result = (|| -> Result<PjrtExecution<Vec<Value>>, Error> {
             if program.requires_stateful_call() {
                 return Err(Error::Execution(ExecutionError::StatefulInvocationRequired));
             }
@@ -454,45 +459,48 @@ impl Session {
 
             program.validate_output_types(&outputs)?;
 
-            Ok(Execution::new(outputs.into_iter().map(Value::Array).collect(), fence))
+            Ok(PjrtExecution::new(outputs.into_iter().map(Value::Array).collect(), fence))
         })();
 
         (result, profiler_state)
     }
 
-    /// Submits a stateful `program` without profile-guidance dispatch and, when `start_profiler` is given,
-    /// starts a profiler right before the submission to PJRT. The profiled submission first waits, before it locks any
-    /// reference, for the reference dependencies, the producer fences, the addressable shard buffers, and the ordered
-    /// tokens of this process. `after_submission` runs as it does for [`Self::execute_with_profiler_using_arrays`],
-    /// before any reference state is published. Returns the execution together with whatever `start_profiler` returned.
-    pub(crate) fn execute_statefully_with_profiler<P, F>(
+    /// Submits `program` on flat `inputs` without profile-guidance dispatch and returns an [`Execution`] that carries
+    /// the completion of the whole call. A program that binds external references runs as a reference transaction,
+    /// and any other program runs through [`Self::execute_without_references_with_profiler`]. When `start_profiler`
+    /// is given, a profiler starts right before the submission to PJRT. The profiled submission first waits, before
+    /// it locks any reference, for the reference dependencies, the producer fences, the addressable shard buffers,
+    /// and the ordered tokens of this process. `after_submission` runs as it does for
+    /// [`Self::execute_with_profiler_using_arrays`], before any reference state is published. Returns the execution
+    /// together with whatever `start_profiler` returned.
+    pub(crate) fn execute_async_with_profiler<P, F>(
         &self,
         program: &CompiledProgram,
         inputs: Vec<Value>,
         mut start_profiler: Option<F>,
         after_submission: impl FnOnce(),
-    ) -> (StatefulExecution<Vec<Value>, Error>, Option<P>)
+    ) -> (Execution<Vec<Value>, Error>, Option<P>)
     where
         F: FnOnce(&Session) -> Option<P>,
     {
         if let Err(error) = validate_effect_dispatch() {
-            return (StatefulExecution::ready(Err(error)), None);
+            return (Execution::ready(Err(error)), None);
         }
 
         if program.invocation().reference_states().is_empty() {
             let (execution, profiler_state) =
-                self.execute_with_profiler(program, inputs, start_profiler.take(), after_submission);
+                self.execute_without_references_with_profiler(program, inputs, start_profiler.take(), after_submission);
 
             let stateful = match execution {
                 Ok(execution) => {
                     let (outputs, fence) = execution.into_parts();
-                    StatefulExecution::pending(
+                    Execution::pending(
                         Ok(outputs),
                         ReferenceCompletion::new(ExecutionCompletion { fence }),
                         asynchronous_failure,
                     )
                 }
-                Err(error) => StatefulExecution::ready(Err(error)),
+                Err(error) => Execution::ready(Err(error)),
             };
 
             return (stateful, profiler_state);
@@ -899,7 +907,7 @@ impl Session {
                     for (_, transaction) in replacement_transactions {
                         transaction.poison(reason.clone());
                     }
-                    return Ok(StatefulExecution::pending(Err(error), completion, asynchronous_failure));
+                    return Ok(Execution::pending(Err(error), completion, asynchronous_failure));
                 }
             };
 
@@ -916,7 +924,7 @@ impl Session {
                         for ((_, transaction), _) in submitted_replacements {
                             transaction.poison(reason.clone());
                         }
-                        return Ok(StatefulExecution::pending(Err(error.into()), completion, asynchronous_failure));
+                        return Ok(Execution::pending(Err(error.into()), completion, asynchronous_failure));
                     }
                 }
             }
@@ -958,10 +966,10 @@ impl Session {
                 Ok(public_outputs.into_iter().map(Value::Array).collect())
             })();
 
-            Ok(StatefulExecution::pending(public_result, completion, asynchronous_failure))
+            Ok(Execution::pending(public_result, completion, asynchronous_failure))
         })();
 
-        (prepared.unwrap_or_else(|error| StatefulExecution::ready(Err(error))), profiler_state)
+        (prepared.unwrap_or_else(|error| Execution::ready(Err(error))), profiler_state)
     }
 
     // TODO(eaplatanios): Review from here onwards.
@@ -1349,7 +1357,7 @@ impl Session {
         submission: PreparedSubmission,
         resources: &mut ExecutionResources,
         after_submission: impl FnOnce(&ExecutionFence),
-    ) -> Result<Execution<Vec<Vec<Buffer<'static>>>>, Error> {
+    ) -> Result<PjrtExecution<Vec<Vec<Buffer<'static>>>>, Error> {
         validate_effect_dispatch()?;
         let addressable_device_count = arguments.addressable_device_ids().len();
         // `Self::prepare_execution_resources`, which produced `resources`, has admitted the platform index and the
@@ -1441,7 +1449,7 @@ impl Session {
                 executable_output_buffers[output_index].push(buffer);
             }
         }
-        Ok(Execution::new(executable_output_buffers, joined_fence.unwrap_or(fence)))
+        Ok(PjrtExecution::new(executable_output_buffers, joined_fence.unwrap_or(fence)))
     }
 
     /// Returns `input` with `layout` recorded in its type and used by every addressable shard. The conversion preserves
@@ -2517,7 +2525,7 @@ fn wait_for_local_inputs(
 /// and no effect scope tracks it, so an asynchronous failure would otherwise be unobservable.
 pub(crate) fn wait_for_unobservable_execution<T>(
     program: &CompiledProgram,
-    execution: &Execution<Vec<T>>,
+    execution: &PjrtExecution<Vec<T>>,
 ) -> Result<(), Error> {
     if execution.output().is_empty() && !program.invocation().boundary_mapping().has_effects() {
         execution.fence().block_until_ready()?;
@@ -2547,7 +2555,7 @@ pub(crate) mod tests {
         DimensionVariable, DynamicBroadcastOperation, DynamicSliceOperation, Error as CoreError, FlatProgram,
         LogicalMesh, MeshAxis, MeshAxisType, Place, Placeholder, Print, PrintOperation, ProgramBuilder,
         ReduceOperation, ReductionKind, ReferenceAddUpdate, ReferenceAddUpdateOperation, ReferenceRead,
-        ReferenceReadOperation, ShardMapBoundary, Sin, StatefulCompilationDomain, StaticShape, TiledLayout,
+        ReferenceReadOperation, ShardMapBoundary, Sin, StaticShape, TiledLayout,
     };
     use ryft_mlir::{Block, Context as MlirContext};
     use ryft_pjrt::Program;
@@ -3435,14 +3443,14 @@ pub(crate) mod tests {
         assert_eq!(session.prepare_execution(&compiled, inputs.clone(), &[]).err(), Some(input_error.clone()));
         assert_eq!(session.execute_async_using_arrays(&compiled, inputs.clone()).err(), Some(input_error.clone()));
         let values = inputs.into_iter().map(Value::Array).collect::<Vec<_>>();
-        assert_eq!(session.execute_statefully(&compiled, values).r#await().err(), Some(input_error.clone()));
+        assert_eq!(session.execute_async(&compiled, values).r#await().err(), Some(input_error.clone()));
 
         // A capture of the other client.
         let inputs = vec![foreign.clone(), local.clone()];
         assert_eq!(session.prepare_execution(&compiled, inputs.clone(), &[]).err(), Some(capture_error.clone()));
         assert_eq!(session.execute_async_using_arrays(&compiled, inputs.clone()).err(), Some(capture_error.clone()));
         let values = inputs.into_iter().map(Value::Array).collect::<Vec<_>>();
-        assert_eq!(session.execute_statefully(&compiled, values).r#await().err(), Some(capture_error));
+        assert_eq!(session.execute_async(&compiled, values).r#await().err(), Some(capture_error));
 
         // Direct and asynchronous executions of a compiled function reject the input the same way. An eager call runs
         // in the session of its first input, so the input of the other client comes second, and the placement decision
@@ -3460,7 +3468,7 @@ pub(crate) mod tests {
             Some(Error::from(second_error.clone())),
         );
         assert_eq!(
-            add.executable().execute_async(&session, (local.clone(), foreign.clone())).err(),
+            add.executable().execute_async(&session, (local.clone(), foreign.clone())).r#await().err(),
             Some(Error::from(second_error.clone())),
         );
         assert_eq!(
@@ -3476,7 +3484,7 @@ pub(crate) mod tests {
         let holder = ArrayReference::new(f32_scalar(&session, &mesh, 1.0));
         let reference = Value::Reference(Reference::new(holder.clone(), session.clone()));
         assert_eq!(
-            session.execute_statefully(&compiled, vec![reference, Value::Array(foreign)]).r#await().err(),
+            session.execute_async(&compiled, vec![reference, Value::Array(foreign)]).r#await().err(),
             Some(input_error),
         );
         assert_eq!(read_first_shard::<f32>(client, &holder.read().unwrap()), vec![1.0]);
@@ -3643,7 +3651,7 @@ pub(crate) mod tests {
         let update = f32_scalar(&session, &mesh, 2.0).with_execution_fence(ExecutionFence::new(vec![producer]));
         let submitting_session = session.clone();
         let execution = submit_on_thread(move || {
-            submitting_session.execute_statefully(&compiled, vec![reference, Value::Array(update)])
+            submitting_session.execute_async(&compiled, vec![reference, Value::Array(update)])
         });
         producer_promise.set(Some(PjrtError::aborted("producer failed"))).unwrap();
         assert!(matches!(
@@ -3767,7 +3775,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_execute_with_profiler() {
+    fn test_session_execute_without_references_with_profiler() {
         let session = Session::builder().client(execution_client()).build().unwrap();
         let mesh = session.device_mesh_for(&[], None).unwrap();
         let input = f32_vector(&session, &mesh, &[1.0, 2.0, 3.0]);
@@ -3776,8 +3784,12 @@ pub(crate) mod tests {
 
         // The public outputs are returned as values together with the fence of the whole execution.
         let unprofiled = None::<fn(&Session) -> Option<()>>;
-        let (execution, _) =
-            session.execute_with_profiler(compiled.program(), vec![Value::Array(input)], unprofiled, || {});
+        let (execution, _) = session.execute_without_references_with_profiler(
+            compiled.program(),
+            vec![Value::Array(input)],
+            unprofiled,
+            || {},
+        );
         let execution = execution.unwrap();
         let outputs = execution.block_until_ready().unwrap();
         assert_eq!(outputs.len(), 1);
@@ -3866,7 +3878,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_execute_rejects_stateful_programs() {
+    fn test_session_execute_waits_for_reference_transactions() {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
@@ -3876,11 +3888,10 @@ pub(crate) mod tests {
         let holder = ArrayReference::new(f32_scalar(&session, &mesh, 1.0));
         let reference = Value::Reference(Reference::new(holder.clone(), session.clone()));
         let update = Value::Array(f32_scalar(&session, &mesh, 2.0));
-        assert!(matches!(
-            session.execute(&compiled, vec![reference, update]),
-            Err(Error::Execution(ExecutionError::StatefulInvocationRequired)),
-        ));
-        assert_eq!(read_first_shard::<f32>(client, &holder.read().unwrap()), vec![1.0]);
+
+        // The program returns no output, and the call runs the whole reference transaction all the same.
+        assert!(session.execute(&compiled, vec![reference, update]).unwrap().is_empty());
+        assert_eq!(read_first_shard::<f32>(client, &holder.read().unwrap()), vec![3.0]);
     }
 
     #[test]
@@ -3920,7 +3931,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_execute_statefully() {
+    fn test_session_execute_async() {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
@@ -3942,7 +3953,7 @@ pub(crate) mod tests {
                 reference.r#type(),
             );
             assert!(matches!(
-                session.execute_statefully(program, vec![update.clone(), update.clone()]).r#await(),
+                session.execute_async(program, vec![update.clone(), update.clone()]).r#await(),
                 Err(Error::Core(core_error)) if matches!(
                     core_error.as_ref(),
                     CoreError::Program(ProgramError::InvalidArgument { message })
@@ -3955,7 +3966,7 @@ pub(crate) mod tests {
                 update.r#type(),
             );
             assert!(matches!(
-                session.execute_statefully(program, vec![reference.clone(), reference.clone()]).r#await(),
+                session.execute_async(program, vec![reference.clone(), reference.clone()]).r#await(),
                 Err(Error::Core(core_error)) if matches!(
                     core_error.as_ref(),
                     CoreError::Program(ProgramError::InvalidArgument { message })
@@ -3963,7 +3974,7 @@ pub(crate) mod tests {
                 ),
             ));
             assert!(matches!(
-                session.execute_statefully(program, Vec::new()).r#await(),
+                session.execute_async(program, Vec::new()).r#await(),
                 Err(Error::Core(core_error)) if matches!(
                     core_error.as_ref(),
                     CoreError::Program(ProgramError::InvalidInputCount { expected: 2, actual: 0 }),
@@ -3973,14 +3984,14 @@ pub(crate) mod tests {
 
             // Inputs of the stored kinds update the holder, and the program reads the updated value, also through the
             // restored executable.
-            let outputs = session.execute_statefully(program, vec![reference, update]).r#await().unwrap();
+            let outputs = session.execute_async(program, vec![reference, update]).r#await().unwrap();
             assert_eq!(read_first_shard::<f32>(client, program_array(&outputs[0])), vec![3.0]);
             assert_eq!(read_first_shard::<f32>(client, &holder.read().unwrap()), vec![3.0]);
         }
     }
 
     #[test]
-    fn test_session_execute_statefully_without_references_or_outputs() {
+    fn test_session_execute_async_without_references_or_outputs() {
         let client = execution_client();
         let session = Session::builder().client(client).build().unwrap();
         let mesh = session.device_mesh_for(&[], None).unwrap();
@@ -4000,7 +4011,7 @@ pub(crate) mod tests {
         let input = Value::Array(input.with_execution_fence(ExecutionFence::new(vec![producer])));
         let (submitted, result) = mpsc::channel();
         std::thread::spawn(move || {
-            submitted.send(session.execute_statefully(compiled.compiled_program(), vec![input])).unwrap();
+            submitted.send(session.execute_async(compiled.compiled_program(), vec![input])).unwrap();
         });
         let execution = result.recv_timeout(Duration::from_secs(10));
         promise.set(Some(PjrtError::aborted("producer failed"))).unwrap();
@@ -4011,7 +4022,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_execute_statefully_and_ordered_async_on_profile_guided_programs() {
+    fn test_session_execute_async_on_profile_guided_programs() {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
         let policy = ProfileGuidedOptimizationOptions::new(1, 2).unwrap();
@@ -4056,18 +4067,18 @@ pub(crate) mod tests {
         let thread_executable = ordered_print.clone();
         let ready_second = f32_scalar(&scope, &mesh, 2.0);
         std::thread::spawn(move || {
-            let call_a = thread_executable.execute_async(&thread_scope, deferred_input).unwrap();
-            let call_b = thread_executable.execute_async(&thread_scope, ready_second).unwrap();
+            let call_a = thread_executable.execute_async(&thread_scope, deferred_input);
+            let call_b = thread_executable.execute_async(&thread_scope, ready_second);
             sender.send((call_a, call_b)).unwrap();
         });
         let (call_a, call_b) = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
         manager.transfer_data(0, Arc::new(1.0f32.to_ne_bytes()), 0, true).unwrap().r#await().unwrap();
-        call_a.block_until_ready().unwrap();
-        call_b.block_until_ready().unwrap();
+        call_a.r#await().unwrap();
+        call_b.r#await().unwrap();
         scope.effects_barrier().unwrap();
         assert_eq!(prints.take_lines(), vec!["ordered: 1.0", "ordered: 2.0"]);
 
-        // 2. Non-blocking `execute_statefully` vs. synchronous `execute_statefully_and_wait` across zero-reference,
+        // 2. Non-blocking `execute_async` vs. synchronous `execute` across zero-reference,
         //    read-only `Reference`, and mutated `Reference` functions, including failed-producer poisoning parity and
         //    invoking-scope effect barriers!
         let zero_ref = compile_doubling_function(
@@ -4076,7 +4087,7 @@ pub(crate) mod tests {
             CompilationOptions::new(mesh.clone()).with_profile_guided_optimization(policy),
         );
         let async_out = session
-            .execute_statefully(zero_ref.program(), vec![Value::Array(f32_scalar(&session, &mesh, 3.0))])
+            .execute_async(zero_ref.program(), vec![Value::Array(f32_scalar(&session, &mesh, 3.0))])
             .r#await()
             .unwrap();
         let [Value::Array(async_out)] = async_out.as_slice() else { panic!("expected one array output") };
@@ -4084,12 +4095,10 @@ pub(crate) mod tests {
         assert_eq!(zero_ref.program().profile_guidance().unwrap().statistics().warmup_executions(), 0);
         assert_eq!(zero_ref.program().profile_guidance().unwrap().statistics().profile_attempts(), 0);
 
-        let sync_zero_a = session
-            .execute_statefully_and_wait(zero_ref.program(), vec![Value::Array(f32_scalar(&session, &mesh, 4.0))])
-            .unwrap();
-        let sync_zero_b = session
-            .execute_statefully_and_wait(zero_ref.program(), vec![Value::Array(f32_scalar(&session, &mesh, 5.0))])
-            .unwrap();
+        let sync_zero_a =
+            session.execute(zero_ref.program(), vec![Value::Array(f32_scalar(&session, &mesh, 4.0))]).unwrap();
+        let sync_zero_b =
+            session.execute(zero_ref.program(), vec![Value::Array(f32_scalar(&session, &mesh, 5.0))]).unwrap();
         let [Value::Array(sync_zero_a)] = sync_zero_a.as_slice() else { panic!("expected one array output") };
         let [Value::Array(sync_zero_b)] = sync_zero_b.as_slice() else { panic!("expected one array output") };
         assert_eq!(sync_zero_a.copy_to_host_bytes().unwrap(), 8.0f32.to_ne_bytes());
@@ -4112,7 +4121,7 @@ pub(crate) mod tests {
         let state_scope = base_session.with_new_effect_scope();
         let reference = ArrayReference::new(f32_scalar(&state_scope, &mesh, 10.0));
         let warm = mutating
-            .execute_statefully_and_wait(
+            .execute(
                 &state_scope,
                 (
                     Value::Reference(Reference::new(reference.clone(), state_scope.clone())),
@@ -4126,7 +4135,7 @@ pub(crate) mod tests {
         assert_eq!(prints.take_lines(), vec!["stateful: 2.5"]);
         assert_eq!(mutating.profile_guided_optimization().unwrap().1.warmup_executions(), 1);
 
-        // Inject an asynchronous failure on a pending mutation, then run `execute_statefully_and_wait` (which claims
+        // Inject an asynchronous failure on a pending mutation, then run `execute` (which claims
         // `ProfiledBaseline`): the failed producer poisons `reference`, propagates through `state_scope.effects_barrier()`,
         // and preserves the profiling attempt budget (`profile_attempts == 0`, `profile_in_flight == false`)!
         let pure_mutating = compile_statefully::<(Type, Type), Type, _>(
@@ -4144,7 +4153,7 @@ pub(crate) mod tests {
         .unwrap();
         let poisoned_ref = ArrayReference::new(f32_scalar(&session, &mesh, 1.0));
         let _ = pure_mutating
-            .execute_statefully_and_wait(
+            .execute(
                 &session,
                 (
                     Value::Reference(Reference::new(poisoned_ref.clone(), session.clone())),
@@ -4158,7 +4167,7 @@ pub(crate) mod tests {
         inject_stateful_completion(ReferenceCompletion::new(ExecutionCompletion {
             fence: ExecutionFence::new(vec![fail_event]),
         }));
-        let pending_fail = pure_mutating.execute_statefully(
+        let pending_fail = pure_mutating.execute_async(
             &session,
             (
                 Value::Reference(Reference::new(poisoned_ref.clone(), session.clone())),
@@ -4167,7 +4176,7 @@ pub(crate) mod tests {
         );
         fail_promise.set(Some(PjrtError::internal("injected producer failure"))).unwrap();
 
-        let profiled_on_failed_producer = pure_mutating.execute_statefully_and_wait(
+        let profiled_on_failed_producer = pure_mutating.execute(
             &session,
             (
                 Value::Reference(Reference::new(poisoned_ref.clone(), session.clone())),
@@ -4189,8 +4198,8 @@ pub(crate) mod tests {
         );
         assert_eq!(stats_after_poison.profile_attempts(), 0);
 
-        // 3. Settled (`Failed` / `Optimized`) zero-reference guided `execute_statefully_and_wait` still awaits the
-        //    whole-invocation fence rather than returning outputs with a pending/failing producer fence.
+        // 3. Settled (`Failed` / `Optimized`) zero-reference guided `execute` returns its outputs without waiting for
+        //    the call, so the output reports the failure of a producer that fails after the submission.
         let settled_zero_ref = compile_doubling_function(
             &session,
             replicated_scalar_type(&mesh, DataType::F32),
@@ -4198,16 +4207,10 @@ pub(crate) mod tests {
                 .with_profile_guided_optimization(ProfileGuidedOptimizationOptions::new(1, 1).unwrap()),
         );
         let _ = session
-            .execute_statefully_and_wait(
-                settled_zero_ref.program(),
-                vec![Value::Array(f32_scalar(&session, &mesh, 1.0))],
-            )
+            .execute(settled_zero_ref.program(), vec![Value::Array(f32_scalar(&session, &mesh, 1.0))])
             .unwrap();
         let _ = session
-            .execute_statefully_and_wait(
-                settled_zero_ref.program(),
-                vec![Value::Array(f32_scalar(&session, &mesh, 1.0))],
-            )
+            .execute(settled_zero_ref.program(), vec![Value::Array(f32_scalar(&session, &mesh, 1.0))])
             .unwrap();
         assert!(matches!(
             settled_zero_ref.program().profile_guidance().unwrap().phase(),
@@ -4220,30 +4223,14 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(15));
             delayed_promise.set(Some(PjrtError::internal("delayed producer fence failed"))).unwrap();
         });
-        assert!(matches!(
-            session.execute_statefully_and_wait(settled_zero_ref.program(), vec![Value::Array(delayed_input)]),
-            Err(Error::Execution(ExecutionError::AsynchronousFailure { reason }))
-                if reason.contains("delayed producer fence failed"),
-        ));
-
-        // 4. Stateless `CompilationDomain::execute` on a reference-bearing guided program rejects immediately with
-        //    `StatefulInvocationRequired` without incrementing `executions`.
-        let uninvoked_stateful = compile_statefully::<Type, Type, _>(
-            |reference| reference.read().map_err(Into::into),
-            Type::Reference(ReferenceType::new(replicated_scalar_type(&mesh, DataType::F32))),
-            &session,
-            CompilationOptions::new(mesh.clone()).with_profile_guided_optimization(policy),
-        )
-        .unwrap();
-        assert!(matches!(
-            uninvoked_stateful.executable().execute(&session, Value::Array(f32_scalar(&session, &mesh, 1.0))),
-            Err(Error::Execution(ExecutionError::StatefulInvocationRequired)),
-        ));
-        assert_eq!(uninvoked_stateful.profile_guided_optimization().unwrap().1.executions(), 0);
+        let delayed_out = session.execute(settled_zero_ref.program(), vec![Value::Array(delayed_input)]).unwrap();
+        let [Value::Array(delayed_out)] = delayed_out.as_slice() else { panic!("expected one array output") };
+        let delayed_failure = delayed_out.copy_to_host_bytes().unwrap_err();
+        assert!(delayed_failure.to_string().contains("delayed producer fence failed"), "{delayed_failure}");
     }
 
     #[test]
-    fn test_session_execute_statefully_without_public_outputs() {
+    fn test_session_execute_async_without_public_outputs() {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
@@ -4264,7 +4251,7 @@ pub(crate) mod tests {
         let (await_started, await_observed) = mpsc::channel();
         let completion = ControlledReferenceCompletion::with_await_notification("execution", await_started);
         inject_stateful_completion(ReferenceCompletion::new(completion.clone()));
-        let execution = compiled.execute_statefully(
+        let execution = compiled.execute_async(
             &session,
             (Value::Reference(Reference::new(reference.clone(), session.clone())), Value::Array(update)),
         );
@@ -4279,7 +4266,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_execute_statefully_updates_sharded_holders() {
+    fn test_session_execute_async_updates_sharded_holders() {
         let client = cpu_client(2);
         // Types record placement over explicit mesh axes only, so the statically sharded state uses an explicit axis.
         let mesh = two_device_mesh(client, MeshAxisType::Explicit);
@@ -4316,7 +4303,7 @@ pub(crate) mod tests {
         .unwrap();
 
         let output = compiled
-            .execute_statefully_and_wait(
+            .execute(
                 &session,
                 (Value::Reference(Reference::new(reference.clone(), session.clone())), Value::Array(update)),
             )
@@ -4327,7 +4314,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_execute_statefully_rejects_capture_aliasing_input() {
+    fn test_session_execute_async_rejects_capture_aliasing_input() {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
@@ -4347,7 +4334,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(matches!(
-            compiled.execute_statefully_and_wait(
+            compiled.execute(
                 &session,
                 Value::Reference(Reference::new(reference.clone(), session.clone())),
             ),
@@ -4361,7 +4348,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_execute_statefully_rejects_holders_that_do_not_refine_the_state_type() {
+    fn test_session_execute_async_rejects_holders_that_do_not_refine_the_state_type() {
         let client = execution_client();
         // Types record placement over explicit mesh axes only, so the alternate static sharding uses an explicit axis.
         let device = Device::from_pjrt(&client.addressable_devices().unwrap()[0]).unwrap();
@@ -4398,7 +4385,7 @@ pub(crate) mod tests {
             .unwrap(),
         );
         let output = sharded
-            .execute_statefully_and_wait(&session, Value::Reference(Reference::new(reference.clone(), session.clone())))
+            .execute(&session, Value::Reference(Reference::new(reference.clone(), session.clone())))
             .unwrap();
         assert_eq!(read_first_shard::<f32>(client, program_array(&output)), vec![1.0, 2.0]);
 
@@ -4423,7 +4410,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(matches!(
-            compiled.execute_statefully_and_wait(
+            compiled.execute(
                 &session,
                 (Value::Reference(Reference::new(reference.clone(), session.clone())), Value::Array(update)),
             ),
@@ -4440,7 +4427,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_execute_statefully_checks_replacement_layouts_before_submission() {
+    fn test_session_execute_async_checks_replacement_layouts_before_submission() {
         let client = execution_client();
         let session = Session::builder().client(client).build().unwrap();
         let mesh = session.device_mesh_for(&[], None).unwrap();
@@ -4463,9 +4450,9 @@ pub(crate) mod tests {
 
         // A concrete layout refines the read-only input. The same layout on the mutation target requires a
         // replacement of that exact type, which this executable cannot return.
-        compiled.execute_statefully_and_wait(&session, (plain_input.clone(), placed_input.clone())).unwrap();
+        compiled.execute(&session, (plain_input.clone(), placed_input.clone())).unwrap();
         assert!(matches!(
-            compiled.execute_statefully_and_wait(&session, (placed_input, plain_input)),
+            compiled.execute(&session, (placed_input, plain_input)),
             Err(Error::Core(error)) if matches!(
                 error.as_ref(),
                 CoreError::Program(ProgramError::InvalidArgument { message })
@@ -4482,7 +4469,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_execute_statefully_rejects_non_root_views() {
+    fn test_session_execute_async_rejects_non_root_views() {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
@@ -4499,7 +4486,7 @@ pub(crate) mod tests {
             .with_transform(ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Static(1) })
             .unwrap();
         assert!(matches!(
-            compiled.execute_statefully_and_wait(&session, Value::Reference(Reference::new(view, session.clone()))),
+            compiled.execute(&session, Value::Reference(Reference::new(view, session.clone()))),
             Err(Error::Core(core_error)) if matches!(
                 core_error.as_ref(),
                 CoreError::Program(ProgramError::InvalidArgument { message })
@@ -4512,7 +4499,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_execute_statefully_rejects_frozen_holders() {
+    fn test_session_execute_async_rejects_frozen_holders() {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
@@ -4537,7 +4524,7 @@ pub(crate) mod tests {
         // Locking the frozen holder fails before anything is submitted, which leaves its peer unchanged and the frozen
         // holder frozen.
         assert!(matches!(
-            compiled.execute_statefully_and_wait(
+            compiled.execute(
                 &session,
                 (
                     Value::Reference(Reference::new(first.clone(), session.clone())),
@@ -4555,7 +4542,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_execute_statefully_rejects_holders_on_reordered_meshes() {
+    fn test_session_execute_async_rejects_holders_on_reordered_meshes() {
         let client = cpu_client(2);
         // Types record placement over explicit mesh axes only, so the statically sharded state uses an explicit axis.
         let mesh = two_device_mesh(client, MeshAxisType::Explicit);
@@ -4596,7 +4583,7 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(matches!(
-            compiled.execute_statefully_and_wait(
+            compiled.execute(
                 &session,
                 (
                     Value::Reference(Reference::new(reversed_reference.clone(), session.clone())),
@@ -4613,7 +4600,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_execute_statefully_commits_references_presented_out_of_identity_order() {
+    fn test_session_execute_async_commits_references_presented_out_of_identity_order() {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
@@ -4638,7 +4625,7 @@ pub(crate) mod tests {
 
         // The holders are presented in descending identity order, and each one receives its own final state.
         let (higher_output, lower_output) = compiled
-            .execute_statefully_and_wait(
+            .execute(
                 &session,
                 (
                     Value::Reference(Reference::new(higher_reference.clone(), session.clone())),
@@ -4656,7 +4643,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_execute_statefully_completes_overlapping_calls_on_shared_holders() {
+    fn test_session_execute_async_completes_overlapping_calls_on_shared_holders() {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
@@ -4693,7 +4680,7 @@ pub(crate) mod tests {
                     Value::Reference(Reference::new(right, session.clone())),
                     Value::Array(update),
                 );
-                finished.send(compiled.execute_statefully_and_wait(&session, inputs)).unwrap();
+                finished.send(compiled.execute(&session, inputs)).unwrap();
             });
         }
         drop(finished);
@@ -4706,7 +4693,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_execute_statefully_read_leases_overlap_and_block_mutation() {
+    fn test_session_execute_async_read_leases_overlap_and_block_mutation() {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
@@ -4733,12 +4720,12 @@ pub(crate) mod tests {
         let first_gate = ControlledReferenceCompletion::with_await_notification("first read", await_started.clone());
         inject_stateful_completion(ReferenceCompletion::new(first_gate.clone()));
         let first_read =
-            read.execute_statefully(&session, Value::Reference(Reference::new(reference.clone(), session.clone())));
+            read.execute_async(&session, Value::Reference(Reference::new(reference.clone(), session.clone())));
         // The second read starts while the read lease of the first one is still published, without waiting for it.
         let second_gate = ControlledReferenceCompletion::with_await_notification("second read", await_started);
         inject_stateful_completion(ReferenceCompletion::new(second_gate.clone()));
         let second_read =
-            read.execute_statefully(&session, Value::Reference(Reference::new(reference.clone(), session.clone())));
+            read.execute_async(&session, Value::Reference(Reference::new(reference.clone(), session.clone())));
 
         // A detached worker lets the test report a timeout even if the mutation deadlocks. Release both gates before
         // checking the observations so a failed assertion cannot strand the worker on a test gate.
@@ -4747,7 +4734,7 @@ pub(crate) mod tests {
         let mutation_reference = reference.clone();
         std::thread::spawn(move || {
             let inputs = (Value::Reference(Reference::new(mutation_reference, session.clone())), Value::Array(update));
-            mutation_finished.send(mutate.execute_statefully_and_wait(&session, inputs)).unwrap();
+            mutation_finished.send(mutate.execute(&session, inputs)).unwrap();
         });
 
         let first_awaited = await_observed.recv_timeout(Duration::from_secs(5));
@@ -4767,7 +4754,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_execute_statefully_at_every_failure_boundary() {
+    fn test_session_execute_async_at_every_failure_boundary() {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
@@ -4800,7 +4787,7 @@ pub(crate) mod tests {
             wrong_update.r#type(),
         );
         assert!(matches!(
-            compiled.execute_statefully_and_wait(
+            compiled.execute(
                 &session,
                 (
                     Value::Reference(Reference::new(invalid_first.clone(), session.clone())),
@@ -4826,7 +4813,7 @@ pub(crate) mod tests {
         let update = f32_scalar(&session, &mesh, 2.0);
         inject_stateful_failure(StatefulFailureInjection::BeforeSubmission);
         assert!(matches!(
-            compiled.execute_statefully_and_wait(
+            compiled.execute(
                 &session,
                 (
                     Value::Reference(Reference::new(pre_submission_first.clone(), session.clone())),
@@ -4850,7 +4837,7 @@ pub(crate) mod tests {
         let update = f32_scalar(&session, &mesh, 2.0);
         inject_stateful_failure(StatefulFailureInjection::AfterHandoff);
         assert!(matches!(
-            compiled.execute_statefully_and_wait(
+            compiled.execute(
                 &session,
                 (
                     Value::Reference(Reference::new(post_handoff_first.clone(), session.clone())),
@@ -4877,7 +4864,7 @@ pub(crate) mod tests {
         let update = f32_scalar(&session, &mesh, 2.0);
         inject_stateful_failure(StatefulFailureInjection::BeforeHiddenReplacementCommit);
         assert!(matches!(
-            compiled.execute_statefully_and_wait(
+            compiled.execute(
                 &session,
                 (
                     Value::Reference(Reference::new(pre_commit_first.clone(), session.clone())),
@@ -4896,7 +4883,7 @@ pub(crate) mod tests {
         assert_eq!(pre_commit_second.read().unwrap_err().downcast_custom::<ReferenceError>(), Some(&poisoned));
         assert_eq!(read_first_shard::<f32>(client, &pre_commit_read_only.read().unwrap()), vec![20.0]);
         compiled
-            .execute_statefully_and_wait(
+            .execute(
                 &session,
                 (
                     Value::Reference(Reference::new(pre_commit_read_only.clone(), session.clone())),
@@ -4921,7 +4908,7 @@ pub(crate) mod tests {
         let update = f32_scalar(&session, &mesh, 2.0);
         inject_stateful_failure(StatefulFailureInjection::BeforePublicReconstruction);
         assert!(matches!(
-            compiled.execute_statefully_and_wait(
+            compiled.execute(
                 &session,
                 (
                     Value::Reference(Reference::new(committed_first.clone(), session.clone())),
@@ -4939,7 +4926,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_execute_statefully_chains_unawaited_mutations_and_preserves_prior_failure() {
+    fn test_session_execute_async_chains_unawaited_mutations_and_preserves_prior_failure() {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
@@ -4955,12 +4942,12 @@ pub(crate) mod tests {
         let predecessor = ControlledReferenceCompletion::new();
         inject_stateful_completion(ReferenceCompletion::new(predecessor.clone()));
         let first_update = f32_scalar(&session, &mesh, 2.0);
-        let first = compiled.execute_statefully(
+        let first = compiled.execute_async(
             &session,
             (Value::Reference(Reference::new(reference.clone(), session.clone())), Value::Array(first_update)),
         );
         let second_update = f32_scalar(&session, &mesh, 2.0);
-        let second = compiled.execute_statefully(
+        let second = compiled.execute_async(
             &session,
             (Value::Reference(Reference::new(reference.clone(), session.clone())), Value::Array(second_update)),
         );
@@ -4979,7 +4966,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_execute_statefully_withholds_effects_from_failed_reference_updates() {
+    fn test_session_execute_async_withholds_effects_from_failed_reference_updates() {
         let client = execution_client();
         let (session, prints) = session_with_print_capture(client).unwrap();
         let mesh = session.device_mesh_for(&[], None).unwrap();
@@ -5007,11 +4994,11 @@ pub(crate) mod tests {
         let dependency = ControlledReferenceCompletion::new();
         inject_stateful_completion(ReferenceCompletion::new(dependency.clone()));
         let update =
-            mutate.execute_statefully(&session, (reference.clone(), Value::Array(f32_scalar(&session, &mesh, 2.0))));
+            mutate.execute_async(&session, (reference.clone(), Value::Array(f32_scalar(&session, &mesh, 2.0))));
         let reason = Arc::<str>::from("reference update failed");
         dependency.complete(Err(Arc::clone(&reason)));
         let failure = Error::Execution(ExecutionError::AsynchronousFailure { reason: Arc::clone(&reason) });
-        assert_eq!(print.execute_statefully_and_wait(&session, reference), Err(failure.clone()));
+        assert_eq!(print.execute(&session, reference), Err(failure.clone()));
         assert_eq!(update.r#await(), Err(failure));
         assert_eq!(
             session.effects_barrier(),
@@ -5021,7 +5008,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_execute_statefully_rechecks_the_holder_after_waiting_for_an_input_fence() {
+    fn test_session_execute_async_rechecks_the_holder_after_waiting_for_an_input_fence() {
         let client = execution_client();
         let (session, prints) = session_with_print_capture(client).unwrap();
         let mesh = session.device_mesh_for(&[], None).unwrap();
@@ -5057,7 +5044,7 @@ pub(crate) mod tests {
         let submitting_session = session.clone();
         let reference = Value::Reference(Reference::new(holder.clone(), session.clone()));
         std::thread::spawn(move || {
-            let output = compiled.execute_statefully_and_wait(&submitting_session, (reference, Value::Array(update)));
+            let output = compiled.execute(&submitting_session, (reference, Value::Array(update)));
             finished.send(output).unwrap();
         });
         let observed = observed.recv_timeout(Duration::from_secs(5));
@@ -5094,7 +5081,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_execute_statefully_drop_reconciles_pending_holder_on_access() {
+    fn test_session_execute_async_drop_reconciles_pending_holder_on_access() {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
@@ -5110,7 +5097,7 @@ pub(crate) mod tests {
         let completion = ControlledReferenceCompletion::new();
         inject_stateful_completion(ReferenceCompletion::new(completion.clone()));
         let update = f32_scalar(&session, &mesh, 2.0);
-        drop(compiled.execute_statefully(
+        drop(compiled.execute_async(
             &session,
             (Value::Reference(Reference::new(reference.clone(), session.clone())), Value::Array(update)),
         ));
@@ -7338,11 +7325,14 @@ pub(crate) mod tests {
             axes: vec!["x".to_string()],
         });
         assert_eq!(function.executable().execute(&session, unreduced.clone()).err(), Some(rejection.clone()));
-        assert_eq!(function.executable().execute_async(&session, unreduced.clone()).err(), Some(rejection.clone()));
+        assert_eq!(
+            function.executable().execute_async(&session, unreduced.clone()).r#await().err(),
+            Some(rejection.clone()),
+        );
         let holder = ArrayReference::new(f32_scalar(&session, &mesh, 1.0));
         let reference = Value::Reference(Reference::new(holder.clone(), session.clone()));
         let stateful_inputs = vec![reference.clone(), Value::Array(unreduced)];
-        assert_eq!(session.execute_statefully(&stateful, stateful_inputs).r#await().err(), Some(rejection));
+        assert_eq!(session.execute_async(&stateful, stateful_inputs).r#await().err(), Some(rejection));
         assert_eq!(read_first_shard::<f32>(client, &holder.read().unwrap()), vec![1.0]);
 
         // A direct execution of a function compiled for a mesh of another topology (here, one device) checks the
@@ -7371,7 +7361,7 @@ pub(crate) mod tests {
         let reduced = f32_scalar_per_device(&session, &mesh, &reduced, [1.0, 1.0]);
         let output = function.executable().execute(&session, reduced.clone()).unwrap();
         assert_eq!(output.copy_to_host_bytes().unwrap(), 1f32.to_ne_bytes().to_vec());
-        let outputs = session.execute_statefully(&stateful, vec![reference, Value::Array(reduced)]).r#await().unwrap();
+        let outputs = session.execute_async(&stateful, vec![reference, Value::Array(reduced)]).r#await().unwrap();
         assert_eq!(read_first_shard::<f32>(client, program_array(&outputs[0])), vec![2.0]);
     }
 

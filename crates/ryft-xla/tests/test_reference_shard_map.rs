@@ -142,10 +142,7 @@ fn test_batched_shard_map_mutates_mapped_reference_items_on_cpu() {
     );
     let update = Array::from_host_buffer(&session, batched_type, mesh, None, to_bytes(&update_values)).unwrap();
     let Value::Array(output) = compiled
-        .execute_statefully_and_wait(
-            &session,
-            (Value::Reference(Reference::new(reference.clone(), session.clone())), Value::Array(update)),
-        )
+        .execute(&session, (Value::Reference(Reference::new(reference.clone(), session.clone())), Value::Array(update)))
         .unwrap()
     else {
         panic!("the batched shard-map output must be an array")

@@ -17,7 +17,7 @@
 //! an extension on an accelerator platform does not change its transport or imply native collective qualification.
 //! External references and observable I/O are rejected.
 //!
-//! [`DistributedKernel::call_async`] returns the existing [`StatefulExecution`]. Preflight and host transfers block
+//! [`DistributedKernel::call_async`] returns the existing [`Execution`]. Preflight and host transfers block
 //! before submission, and its completion retains the existing native fence and runtime. Awaiting completes the
 //! distributed readiness barrier. No background worker advances that barrier, and readiness queries only report cached
 //! terminal results. Blocking [`DistributedKernel::call`] delegates to this same path.
@@ -36,9 +36,9 @@ use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
 use ryft_core::{
-    ArrayAddressing, Device, DeviceMesh, ReferenceCompletion, ReferenceCompletionBackend, StatefulExecution, Typed,
+    ArrayAddressing, Device, DeviceMesh, Execution, ReferenceCompletion, ReferenceCompletionBackend, Typed,
 };
-use ryft_pjrt::{Client, Execution, ExecutionFence, KeyValueStore};
+use ryft_pjrt::{Client, Execution as PjrtExecution, ExecutionFence, KeyValueStore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -314,7 +314,7 @@ impl<'o> DistributedKernel<'o> {
     }
 
     /// Starts a call after bounded host preflight and transfers, returning a pending native completion.
-    /// Outputs remain private inside the existing [`StatefulExecution`] until all participants complete successfully.
+    /// Outputs remain private inside the existing [`Execution`] until all participants complete successfully.
     /// A later call first awaits this call. Dropping the coordinator and all completion handles drains native work
     /// and reports abandonment, while dropping only the returned handle does not cancel work retained by the
     /// coordinator.
@@ -323,7 +323,7 @@ impl<'o> DistributedKernel<'o> {
         inputs: Vec<Array>,
         sources: &[usize],
         cancelled: Arc<AtomicBool>,
-    ) -> Result<StatefulExecution<Vec<Array>, DistributedKernelError>, DistributedKernelError> {
+    ) -> Result<Execution<Vec<Array>, DistributedKernelError>, DistributedKernelError> {
         if let Some(previous) = self.previous.take() {
             previous.r#await().map_err(|message| DistributedKernelError::Completion { message })?;
         }
@@ -352,9 +352,7 @@ impl<'o> DistributedKernel<'o> {
             terminal: Mutex::new(None),
         });
         self.previous = Some(completion.clone());
-        Ok(StatefulExecution::pending(Ok(outputs), completion, |message| DistributedKernelError::Completion {
-            message,
-        }))
+        Ok(Execution::pending(Ok(outputs), completion, |message| DistributedKernelError::Completion { message }))
     }
 
     /// Waits for the existing pending call surface and returns only globally ready functional outputs.
@@ -375,7 +373,7 @@ impl<'o> DistributedKernel<'o> {
         sources: &[usize],
         cancelled: &AtomicBool,
         deadline: Instant,
-    ) -> Result<Execution<Vec<Array>>, DistributedKernelError> {
+    ) -> Result<PjrtExecution<Vec<Array>>, DistributedKernelError> {
         self.coordination.validate_progress(cancelled, deadline)?;
         let (session, types, mesh, identity, execution) = self.kernel.distributed_parts();
         if inputs.len() != types.len()
@@ -656,7 +654,7 @@ struct KernelTerminal {
     failure: Option<String>,
 }
 
-/// Existing native completion plus owned host coordination. Outputs remain in [`StatefulExecution`].
+/// Existing native completion plus owned host coordination. Outputs remain in [`Execution`].
 struct KernelCompletion {
     /// Coordination ownership retained independently of the public output handle.
     coordination: Arc<KernelCoordination>,

@@ -21,11 +21,11 @@
 //! and with other compilations.
 //!
 //! [`jit_statefully`] and [`compile_statefully`] expose the heterogeneous boundary used by external array
-//! references. Asynchronous stateful calls atomically publish read leases and pending mutation generations immediately
-//! after submission, commit hidden final states without holding host mutexes through device execution, and return a
-//! [`StatefulExecution`](ryft_core::StatefulExecution) that reports completion failures.
-//! [`StatefulCompiledFunctionDispatcher::execute_statefully`] returns that completion, and
-//! [`StatefulCompiledFunctionDispatcher::execute_statefully_and_wait`] waits for it before returning public outputs.
+//! references. Calls that bind references atomically publish read leases and pending mutation generations immediately
+//! after submission, commit hidden final states without holding host mutexes through device execution, and report
+//! completion failures through an [`Execution`](ryft_core::Execution).
+//! [`StatefulCompiledFunctionDispatcher::execute_async`] returns that completion, and
+//! [`StatefulCompiledFunctionDispatcher::execute`] waits for it before returning public outputs.
 //! [`StatefulCompiledFunction`] supplies the corresponding entry points with a fixed signature.
 //!
 //! # Compilation Lifecycle, Placement, Caching, and Diagnostics
@@ -270,7 +270,7 @@
 //!     return old
 //! })
 //!
-//! execute_statefully_and_wait((reference, update))
+//! execute((reference, update))
 //!     -> execute(array(reference), update)
 //!     -> receive(old, hidden_final_state)
 //!     -> commit hidden_final_state into reference
@@ -280,14 +280,14 @@
 //!     |_, captures, input| captures[0].add_update(input),
 //!     captures = [reference],
 //! )
-//! execute_statefully_and_wait(input)
+//! execute(input)
 //!     -> lift reference as the leading executable input
 //!     -> commit its hidden final state through the same transaction
 //! ```
 //!
 //! Captured references use the same protocol after capture lifting and cannot also appear as public inputs. Calls
 //! that use the same mutable reference chain their generations through dependencies, while read-only calls publish
-//! leases and may overlap. Dropping [`StatefulExecution`](ryft_core::StatefulExecution) does not cancel work. Awaiting
+//! leases and may overlap. Dropping an [`Execution`](ryft_core::Execution) does not cancel work. Awaiting
 //! it reports a failure of the whole invocation. A failure between the submission handoff and the commit of the hidden
 //! state replacements poisons the complete affected mutation group, so later reference access cannot silently observe
 //! stale state. Poisoning is terminal there because no buffer can be proven current after that boundary, and recovery

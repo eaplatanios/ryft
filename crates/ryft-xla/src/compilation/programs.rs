@@ -245,8 +245,8 @@ impl TypedProgram for LoweredProgram {
 /// handles in [`functions`](crate::compilation::functions) retain the Rust container structures separately. Reused and
 /// replacement executables must preserve the complete invocation contract before execution. The invoking [`Session`]
 /// validates inputs, resolves placement and runtime resources, materializes bounded dynamic inputs, and reconstructs
-/// logical outputs. Ordinary calls carry completion through their outputs. Stateful calls coordinate external
-/// references through [`ryft_core::StatefulExecution`], publishing mutations only after submission and tracking
+/// logical outputs. Ordinary calls carry completion through their outputs. Calls that bind external references
+/// coordinate them through [`ryft_core::Execution`], publishing mutations only after submission and tracking
 /// completion of the whole invocation.
 #[derive(Clone)]
 pub struct CompiledProgram {

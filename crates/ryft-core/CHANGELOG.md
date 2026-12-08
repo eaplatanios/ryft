@@ -64,7 +64,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   - A shared `CompilationCache` that deduplicates backend compilation, with caching in memory, optional persistent
     caching via `DiskCache`, and optional artifact exchange among processes via `CompilationArtifactExchange`, and
     which reports `CompilationCacheStatistics` and `CompilationEvent`s.
-  - Execution with transactional external state for backends that implement `StatefulCompilationDomain`.
+  - Execution with transactional external state through the same `CompilationDomain::execute` and
+    `CompilationDomain::execute_async` that run every other program, where `execute_async` returns an `Execution`
+    that carries the completion of the whole invocation.
 - Added arrays and array programs in `ryft_core::arrays`. `ArrayType`s model data types, shapes with static or symbolic
   bounded `Dimension`s, layouts, memory spaces, and shardings over `LogicalMesh`es and `DeviceMesh`es, which are
   defined in `ryft_core::arrays::sharding` and support unreduced axes (i.e., `UnreducedKind`). A `Placement` names

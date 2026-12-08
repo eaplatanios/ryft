@@ -62,8 +62,8 @@ pub use compilation::{
     CompilationLookupOutcome, CompilationMissReason, CompilationSkipReason, CompilationStep, CompilationStepError,
     CompilationStepOutcome, CompilationTracer, Compile, CompiledFunction, CompiledFunctionDispatcher, DiskCache,
     DispatchCacheKind, DispatchInputs, DispatchKeyDifference, DispatchMissExplanation, DispatchMissReason,
-    DispatcherStatistics, ExecutableFunction, LoweredFunction, StagedFunction, StagedProgram,
-    StatefulCompilationDomain, StatefulExecution, jit, jit_with_options, jit_with_options_and_capacity, stage,
+    DispatcherStatistics, ExecutableFunction, Execution, LoweredFunction, StagedFunction, StagedProgram, jit,
+    jit_with_options, jit_with_options_and_capacity, stage,
 };
 pub use contexts::{
     Context, ContextProjection, Domain, DomainProjection, EagerContext, ProjectedContext, StagingContext,

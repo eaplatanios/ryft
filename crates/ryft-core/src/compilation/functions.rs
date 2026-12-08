@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::axes::{MeshContext, NamedAxes};
 use crate::captures::{CapturePlacementContext, CapturingContext, ClosedProgram, ImportingContext};
-use crate::compilation::domains::{CompilationDomain, DispatchInputs, StatefulCompilationDomain};
+use crate::compilation::domains::{CompilationDomain, DispatchInputs};
 use crate::contexts::{Context, Domain, StagingContext};
 use crate::macros::{check_builders, check_count};
 use crate::operations::CallOperation;
@@ -818,8 +818,9 @@ impl<C: CompilationDomain, Input: Parameterized<C::Type>, Output: Parameterized<
     }
 
     /// Executes this function on the structured runtime `inputs` through `domain` and returns its structured outputs.
-    /// Backend output values may still represent pending execution. Functions that bind external mutable references
-    /// must use [`Self::execute_statefully`] or [`Self::execute_statefully_and_wait`].
+    /// Backend output values may still represent pending execution. A function that binds external mutable references
+    /// instead waits for the completion of the whole invocation, as [`CompilationDomain::execute`] describes. Use
+    /// [`Self::execute_async`] to submit any function without waiting.
     #[inline]
     pub fn execute(&self, domain: &C, inputs: Input::To<C::Value>) -> Result<Output::To<C::Value>, C::Error>
     where
@@ -836,17 +837,12 @@ impl<C: CompilationDomain, Input: Parameterized<C::Type>, Output: Parameterized<
             .map_err(ProgramError::from)?)
     }
 
-    /// Submits this function on structured runtime `inputs` through the stateful `domain` and returns a
-    /// [`StatefulExecution`] tracking completion of the whole invocation. Submission happens before this function
-    /// returns. Await the result to observe execution failures. Dropping it does not cancel submitted work. Reference
-    /// state publication follows [`StatefulCompilationDomain::execute_statefully`].
-    pub fn execute_statefully(
-        &self,
-        domain: &C,
-        inputs: Input::To<C::Value>,
-    ) -> StatefulExecution<Output::To<C::Value>, C::Error>
+    /// Submits this function on structured runtime `inputs` through `domain` and returns an [`Execution`] tracking
+    /// completion of the whole invocation. Submission happens before this function returns. Await the result to
+    /// observe execution failures. Dropping it does not cancel submitted work. Reference state publication follows
+    /// [`CompilationDomain::execute_async`].
+    pub fn execute_async(&self, domain: &C, inputs: Input::To<C::Value>) -> Execution<Output::To<C::Value>, C::Error>
     where
-        C: StatefulCompilationDomain,
         Input::Family: ParameterizedFamily<C::Value>,
         Input::To<C::Value>: Parameterized<C::Value>,
         Output::Family: ParameterizedFamily<C::Value>,
@@ -855,37 +851,14 @@ impl<C: CompilationDomain, Input: Parameterized<C::Type>, Output: Parameterized<
     {
         let inputs = inputs.into_parameters().collect::<Vec<_>>();
         if let Err(error) = self.validate_input_count(inputs.len()) {
-            return StatefulExecution::ready(Err(error.into()));
+            return Execution::ready(Err(error.into()));
         }
         domain
-            .execute_statefully(self.compiled_program(), self.inputs_with_captures(inputs))
+            .execute_async(self.compiled_program(), self.inputs_with_captures(inputs))
             .and_then(|outputs| {
                 Ok(Output::To::<C::Value>::from_parameters(self.state.output_structure.clone(), outputs)
                     .map_err(ProgramError::from)?)
             })
-    }
-
-    /// Executes this function on the structured runtime `inputs` through the stateful `domain` and waits for the whole
-    /// invocation to complete. This is the blocking convenience form of [`Self::execute_statefully`].
-    #[inline]
-    pub fn execute_statefully_and_wait(
-        &self,
-        domain: &C,
-        inputs: Input::To<C::Value>,
-    ) -> Result<Output::To<C::Value>, C::Error>
-    where
-        C: StatefulCompilationDomain,
-        Input::Family: ParameterizedFamily<C::Value>,
-        Input::To<C::Value>: Parameterized<C::Value>,
-        Output::Family: ParameterizedFamily<C::Value>,
-        Output::To<C::Value>:
-            Parameterized<C::Value, Family = Output::Family, ParameterStructure = Output::ParameterStructure>,
-    {
-        let inputs = inputs.into_parameters().collect::<Vec<_>>();
-        self.validate_input_count(inputs.len())?;
-        let outputs = domain.execute_statefully_and_wait(self.compiled_program(), self.inputs_with_captures(inputs))?;
-        Ok(Output::To::<C::Value>::from_parameters(self.state.output_structure.clone(), outputs)
-            .map_err(ProgramError::from)?)
     }
 
     /// Validates that `input_count` matches the number of flat public inputs, excluding hidden captures.
@@ -1470,18 +1443,17 @@ where
         executable.execute(domain, inputs)
     }
 
-    /// Executes a specialization through its domain's stateful execution capability and returns a [`StatefulExecution`]
-    /// tracking completion of the whole invocation. Submission publishes the domain's reference dependencies before
-    /// this function returns. The returned completion must be awaited to observe asynchronous failure, and dropping
-    /// it does not cancel the invocation.
+    /// Submits a specialization, compiling it on a specialization miss, and returns an [`Execution`] tracking
+    /// completion of the whole invocation. Submission publishes the domain's reference dependencies before this
+    /// function returns. The returned completion must be awaited to observe asynchronous failure, and dropping it
+    /// does not cancel the invocation.
     #[inline]
-    pub fn execute_statefully(
+    pub fn execute_async(
         &self,
         static_parameters: Static,
         inputs: Input::To<C::Value>,
-    ) -> StatefulExecution<Output::To<C::Value>, C::Error>
+    ) -> Execution<Output::To<C::Value>, C::Error>
     where
-        C: StatefulCompilationDomain,
         C::Options: Clone,
         Input::Family: ParameterizedFamily<C::Value> + ParameterizedFamily<CompilationTracer<C>>,
         Input::To<C::Value>: Parameterized<
@@ -1501,42 +1473,9 @@ where
     {
         let (domain, executable) = match self.executable_specialization(static_parameters, &inputs) {
             Ok(specialization) => specialization,
-            Err(error) => return StatefulExecution::ready(Err(error)),
+            Err(error) => return Execution::ready(Err(error)),
         };
-        executable.execute_statefully(domain, inputs)
-    }
-
-    /// Executes a specialization statefully and waits for the whole invocation to complete. This is the blocking
-    /// convenience form of [`Self::execute_statefully`]. This routes through
-    /// [`ExecutableFunction::execute_statefully_and_wait`], preserving the domain's reference
-    /// sequencing and reporting asynchronous execution errors before returning.
-    #[inline]
-    pub fn execute_statefully_and_wait(
-        &self,
-        static_parameters: Static,
-        inputs: Input::To<C::Value>,
-    ) -> Result<Output::To<C::Value>, C::Error>
-    where
-        C: StatefulCompilationDomain,
-        C::Options: Clone,
-        Input::Family: ParameterizedFamily<C::Value> + ParameterizedFamily<CompilationTracer<C>>,
-        Input::To<C::Value>: Parameterized<
-                C::Value,
-                Family = Input::Family,
-                ParameterStructure = Input::ParameterStructure,
-                To<C::Type> = Input,
-            >,
-        Output::Family: ParameterizedFamily<C::Value> + ParameterizedFamily<CompilationTracer<C>>,
-        Output::To<C::Value>:
-            Parameterized<C::Value, Family = Output::Family, ParameterStructure = Output::ParameterStructure>,
-        Output::To<CompilationTracer<C>>:
-            Parameterized<CompilationTracer<C>, To<C::Type> = Output, To<C::Constant> = Output::To<C::Constant>>,
-        F: Fn(Static, Input::To<CompilationTracer<C>>) -> Result<Output::To<CompilationTracer<C>>, C::Error>,
-        DomainTracingContext<C, C::Value>:
-            StagingContext<Type = C::Type, Constant = C::Constant, Operation = C::Operation>,
-    {
-        let (domain, executable) = self.executable_specialization(static_parameters, &inputs)?;
-        executable.execute_statefully_and_wait(domain, inputs)
+        executable.execute_async(domain, inputs)
     }
 
     /// Calls the specialization of this dispatcher for `static_parameters` and the abstract types of `inputs` in the
@@ -2061,15 +2000,15 @@ struct StagedInputTypes<T, Structure> {
     types: Vec<Option<T>>,
 }
 
-/// Completion-bearing result of one externally stateful [`CompiledFunction`] invocation. The public result may be
-/// reconstructed immediately from pending backend values, but [`Self::await`] always observes the whole invocation
-/// completion before exposing that result. Completion includes every predecessor dependency of the references used by
-/// the invocation, not only the most recently submitted backend event. Dropping this wrapper never cancels submitted
-/// work or rolls reference state back, so callers that need to observe asynchronous failure must await it. A backend
-/// may also record a failure that happens after submission on the affected mutated references, so that later accesses
-/// report the same cause for their poisoned state.
-#[must_use = "stateful execution errors are observed by awaiting this completion"]
-pub struct StatefulExecution<Output, Error> {
+/// Completion-bearing result of one submitted [`CompiledFunction`] invocation. The public result may be reconstructed
+/// immediately from pending backend values, and [`Self::await`] always observes the whole invocation completion before
+/// exposing that result. Completion includes every predecessor dependency of the references used by the invocation,
+/// not only the most recently submitted backend event. Dropping this wrapper never cancels submitted work or rolls
+/// reference state back, so callers that need to observe asynchronous failure must await it. A backend may also record
+/// a failure that happens after submission on the affected mutated references, so that later accesses report the same
+/// cause for their poisoned state.
+#[must_use = "execution errors are observed by awaiting this completion"]
+pub struct Execution<Output, Error> {
     /// Public output or reconstruction failure prepared after submission.
     result: Result<Output, Error>,
 
@@ -2077,9 +2016,19 @@ pub struct StatefulExecution<Output, Error> {
     completion: Option<(ReferenceCompletion, fn(Arc<str>) -> Error)>,
 }
 
-impl<Output, Error> StatefulExecution<Output, Error> {
-    /// Creates an already-completed stateful invocation result, which returns `result` without waiting when awaited.
-    /// Backends use it when a stateful call finishes synchronously or fails before submitting any work. A backend must
+impl<Output, Error> Execution<Output, Error> {
+    /// Checks whether the whole execution and its cumulative dependencies have completed, without blocking.
+    /// Returns `Ok(false)` while any of that work is pending, `Ok(true)` once it has succeeded, or its failure.
+    #[inline]
+    pub fn is_ready(&self) -> Result<bool, Error> {
+        match &self.completion {
+            Some((completion, completion_error)) => completion.is_ready().map_err(completion_error),
+            None => Ok(true),
+        }
+    }
+
+    /// Creates an already-completed invocation result, which returns `result` without waiting when awaited.
+    /// Backends use it when a call finishes synchronously or fails before submitting any work. A backend must
     /// not use this function once work that reads or replaces a [`Reference`](crate::Reference) has been submitted,
     /// because the result would then hide the completion of that work and any asynchronous failure that it reports.
     /// Use [`Self::pending`] for submitted work instead.
@@ -2123,8 +2072,17 @@ impl<Output, Error> StatefulExecution<Output, Error> {
 
     /// Applies `function` to the output of this invocation without changing its completion status.
     #[inline]
-    pub fn and_then<T>(self, function: impl FnOnce(Output) -> Result<T, Error>) -> StatefulExecution<T, Error> {
-        StatefulExecution { result: self.result.and_then(function), completion: self.completion }
+    pub fn and_then<T>(self, function: impl FnOnce(Output) -> Result<T, Error>) -> Execution<T, Error> {
+        Execution { result: self.result.and_then(function), completion: self.completion }
+    }
+
+    /// Returns the output of this invocation without waiting for its completion. The output may consist of pending
+    /// backend values, which are immediately usable (e.g., as the inputs of further invocations). The failure of
+    /// an invocation that is still pending is then reported only by those values and by the references that the
+    /// invocation mutated.
+    #[inline]
+    pub fn into_output(self) -> Result<Output, Error> {
+        self.result
     }
 }
 
@@ -2756,7 +2714,7 @@ mod tests {
         CompiledFunction::from_parts(LoweredFunction { program: program.clone(), staged }, program, Vec::new())
     }
 
-    /// Converts a reference completion failure into the error type of the [`StatefulExecution`] tests.
+    /// Converts a reference completion failure into the error type of the [`Execution`] tests.
     fn reference_completion_error(reason: Arc<str>) -> ProgramError {
         ProgramError::InvalidArgument { message: reason.to_string() }
     }
@@ -3252,7 +3210,7 @@ mod tests {
     }
 
     #[test]
-    fn test_executable_function_execute_statefully() {
+    fn test_executable_function_execute_async() {
         let domain = CarriedDomain::new();
         let staged: StagedFunction<CarriedDomain, ArrayType, ArrayType> = domain
             .stage(
@@ -3262,25 +3220,29 @@ mod tests {
             )
             .unwrap();
         let executable = staged.lower(&domain).unwrap().compile(&domain).unwrap().into_executable();
-        assert_eq!(executable.execute_statefully(&domain, domain.scalar(2.0)).r#await(), Ok(domain.scalar(-2.0)));
+
+        // The domain does not override the submission, so it returns the result of its `execute` as completed.
+        let execution = executable.execute_async(&domain, domain.scalar(2.0));
+        assert_eq!(execution.is_ready(), Ok(true));
+        assert_eq!(execution.r#await(), Ok(domain.scalar(-2.0)));
     }
 
     #[test]
-    fn test_executable_function_execute_statefully_and_wait() {
+    fn test_executable_function_execute_async_delegates_to_domain_overrides() {
         #[derive(Clone)]
-        struct OverriddenStatefulDomain {
+        struct OverriddenDomain {
             inner: CarriedDomain,
-            wait_calls: Arc<AtomicUsize>,
+            submissions: Arc<AtomicUsize>,
         }
 
-        impl Domain for OverriddenStatefulDomain {
+        impl Domain for OverriddenDomain {
             type Type = <CarriedDomain as Domain>::Type;
             type Value = <CarriedDomain as Domain>::Value;
             type Constant = <CarriedDomain as Domain>::Constant;
             type Operation = <CarriedDomain as Domain>::Operation;
         }
 
-        impl CompilationDomain for OverriddenStatefulDomain {
+        impl CompilationDomain for OverriddenDomain {
             type DispatchKey = <CarriedDomain as CompilationDomain>::DispatchKey;
             type LoweredProgram = <CarriedDomain as CompilationDomain>::LoweredProgram;
             type CompiledProgram = <CarriedDomain as CompilationDomain>::CompiledProgram;
@@ -3311,27 +3273,17 @@ mod tests {
                 program: &Self::CompiledProgram,
                 inputs: Vec<Self::Value>,
             ) -> Result<Vec<Self::Value>, Self::Error> {
-                self.inner.execute(program, inputs)
-            }
-        }
-
-        impl StatefulCompilationDomain for OverriddenStatefulDomain {
-            fn execute_statefully(
-                &self,
-                program: &Self::CompiledProgram,
-                inputs: Vec<Self::Value>,
-            ) -> StatefulExecution<Vec<Self::Value>, Self::Error> {
                 let _ = (program, inputs);
-                panic!("`execute_statefully_and_wait` must delegate to the domain's synchronous override")
+                panic!("`execute_async` must delegate to the domain's override")
             }
 
-            fn execute_statefully_and_wait(
+            fn execute_async(
                 &self,
                 program: &Self::CompiledProgram,
                 inputs: Vec<Self::Value>,
-            ) -> Result<Vec<Self::Value>, Self::Error> {
-                self.wait_calls.fetch_add(1, Ordering::Relaxed);
-                self.inner.execute_statefully_and_wait(program, inputs)
+            ) -> Execution<Vec<Self::Value>, Self::Error> {
+                self.submissions.fetch_add(1, Ordering::Relaxed);
+                self.inner.execute_async(program, inputs)
             }
         }
 
@@ -3345,22 +3297,19 @@ mod tests {
             .unwrap();
         let compiled = staged.lower(&domain).unwrap().compile(&domain).unwrap();
         let executable = compiled.clone().into_executable();
-        assert_eq!(executable.execute_statefully_and_wait(&domain, domain.scalar(2.0)), Ok(domain.scalar(-2.0)));
-
-        let wait_calls = Arc::new(AtomicUsize::new(0));
-        let overridden = OverriddenStatefulDomain { inner: domain.clone(), wait_calls: Arc::clone(&wait_calls) };
-        let overridden_executable: ExecutableFunction<OverriddenStatefulDomain, ArrayType, ArrayType> =
-            ExecutableFunction::new(
-                Arc::new(compiled.program().clone()),
-                Vec::new(),
-                vec![ArrayType::scalar(DataType::F64)],
-                executable.output_structure().clone(),
-            );
+        let submissions = Arc::new(AtomicUsize::new(0));
+        let overridden = OverriddenDomain { inner: domain.clone(), submissions: Arc::clone(&submissions) };
+        let overridden_executable: ExecutableFunction<OverriddenDomain, ArrayType, ArrayType> = ExecutableFunction::new(
+            Arc::new(compiled.program().clone()),
+            Vec::new(),
+            vec![ArrayType::scalar(DataType::F64)],
+            executable.output_structure().clone(),
+        );
         assert_eq!(
-            overridden_executable.execute_statefully_and_wait(&overridden, domain.scalar(3.0)),
+            overridden_executable.execute_async(&overridden, domain.scalar(3.0)).r#await(),
             Ok(domain.scalar(-3.0)),
         );
-        assert_eq!(wait_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(submissions.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -4370,26 +4319,14 @@ mod tests {
     }
 
     #[test]
-    fn test_compiled_function_dispatcher_execute_statefully() {
+    fn test_compiled_function_dispatcher_execute_async() {
         let first_domain = CarriedDomain::new();
         let second_domain = CarriedDomain::new();
         let function: CompiledFunctionDispatcher<CarriedDomain, (), ArrayType, ArrayType, _> =
             jit(|(), input: CompilationTracer<CarriedDomain>| Ok(input.unary(NegOperation::new())));
-        assert_eq!(function.execute_statefully((), first_domain.scalar(1.0)).r#await(), Ok(first_domain.scalar(-1.0)));
+        assert_eq!(function.execute_async((), first_domain.scalar(1.0)).r#await(), Ok(first_domain.scalar(-1.0)));
         assert_eq!(function.domain(), Some(&first_domain));
-        assert_eq!(function.execute_statefully((), second_domain.scalar(2.0)).r#await(), Ok(first_domain.scalar(-2.0)));
-        assert_eq!(function.statistics().dispatch_hits, 1);
-    }
-
-    #[test]
-    fn test_compiled_function_dispatcher_execute_statefully_and_wait() {
-        let first_domain = CarriedDomain::new();
-        let second_domain = CarriedDomain::new();
-        let function: CompiledFunctionDispatcher<CarriedDomain, (), ArrayType, ArrayType, _> =
-            jit(|(), input: CompilationTracer<CarriedDomain>| Ok(input.unary(NegOperation::new())));
-        assert_eq!(function.execute_statefully_and_wait((), first_domain.scalar(1.0)), Ok(first_domain.scalar(-1.0)));
-        assert_eq!(function.domain(), Some(&first_domain));
-        assert_eq!(function.execute_statefully_and_wait((), second_domain.scalar(2.0)), Ok(first_domain.scalar(-2.0)));
+        assert_eq!(function.execute_async((), second_domain.scalar(2.0)).r#await(), Ok(first_domain.scalar(-2.0)));
         assert_eq!(function.statistics().dispatch_hits, 1);
     }
 
@@ -4546,29 +4483,29 @@ mod tests {
     }
 
     #[test]
-    fn test_stateful_execution_ready() {
+    fn test_execution_ready() {
         // A ready execution carries no completion at all, so awaiting it just yields the stored result.
-        let execution: StatefulExecution<u32, ProgramError> = StatefulExecution::ready(Ok(7));
+        let execution: Execution<u32, ProgramError> = Execution::ready(Ok(7));
         assert_eq!(execution.r#await(), Ok(7));
 
-        let execution: StatefulExecution<u32, ProgramError> =
-            StatefulExecution::ready(Err(ProgramError::MalformedProgram("specialization failed".to_string())));
+        let execution: Execution<u32, ProgramError> =
+            Execution::ready(Err(ProgramError::MalformedProgram("specialization failed".to_string())));
         let expected = Err(ProgramError::MalformedProgram("specialization failed".to_string()));
         assert_eq!(execution.r#await(), expected);
     }
 
     #[test]
-    fn test_stateful_execution_pending() {
+    fn test_execution_pending() {
         // A successful completion never rewrites the reconstructed public output.
-        let execution: StatefulExecution<u32, ProgramError> =
-            StatefulExecution::pending(Ok(11), ReferenceCompletion::ready(Ok(())), reference_completion_error);
+        let execution: Execution<u32, ProgramError> =
+            Execution::pending(Ok(11), ReferenceCompletion::ready(Ok(())), reference_completion_error);
         assert_eq!(execution.r#await(), Ok(11));
     }
 
     #[test]
-    fn test_stateful_execution_await_prioritizes_completion_failure() {
+    fn test_execution_await_prioritizes_completion_failure() {
         // A completion failure may invalidate every pending output, so it replaces the reconstruction error.
-        let execution: StatefulExecution<(), ProgramError> = StatefulExecution::pending(
+        let execution: Execution<(), ProgramError> = Execution::pending(
             Err(ProgramError::MalformedProgram("public reconstruction failed".to_string())),
             ReferenceCompletion::ready(Err("execution failed".into())),
             reference_completion_error,
@@ -4578,12 +4515,27 @@ mod tests {
     }
 
     #[test]
-    fn test_stateful_execution_and_then() {
-        let execution: StatefulExecution<u32, ProgramError> = StatefulExecution::ready(Ok(7));
+    fn test_execution_into_output() {
+        // The output is returned as it is, without consulting the completion.
+        let execution: Execution<u32, ProgramError> = Execution::pending(
+            Ok(7),
+            ReferenceCompletion::ready(Err("execution failed".into())),
+            reference_completion_error,
+        );
+        assert_eq!(execution.into_output(), Ok(7));
+
+        let execution: Execution<u32, ProgramError> =
+            Execution::ready(Err(ProgramError::MalformedProgram("specialization failed".to_string())));
+        assert_eq!(execution.into_output(), Err(ProgramError::MalformedProgram("specialization failed".to_string())),);
+    }
+
+    #[test]
+    fn test_execution_and_then() {
+        let execution: Execution<u32, ProgramError> = Execution::ready(Ok(7));
         assert_eq!(execution.and_then(|output| Ok(output + 1)).r#await(), Ok(8));
 
         // The mapped execution keeps the completion, whose failure still replaces the mapped output.
-        let execution: StatefulExecution<u32, ProgramError> = StatefulExecution::pending(
+        let execution: Execution<u32, ProgramError> = Execution::pending(
             Ok(7),
             ReferenceCompletion::ready(Err("execution failed".into())),
             reference_completion_error,

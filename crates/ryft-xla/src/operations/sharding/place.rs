@@ -848,7 +848,7 @@ mod tests {
             CompilationOptions::new(mesh.clone()),
         )?;
         let input = Array::from_host_buffer(&session, input_type, mesh.clone(), None, values_to_bytes(&[1f32, 2.]))?;
-        let Value::Array(output) = compiled.execute_statefully_and_wait(&session, Value::Array(input))? else {
+        let Value::Array(output) = compiled.execute(&session, Value::Array(input))? else {
             panic!("placing an array must produce an array");
         };
         assert_eq!(output.mesh(), &mesh);
@@ -2130,10 +2130,8 @@ mod tests {
                         pullback.apply_materialized(lift(seed.clone())).map(into_array).map(observe_placement);
                     assert_eq!(gradient, Ok((vec![source], vec![5., 6., 7., 8.], true)));
                 }
-                let gradient = pullback
-                    .apply_materialized(lift(mismatched_seed.clone()))
-                    .map(into_array)
-                    .map(observe_placement);
+                let gradient =
+                    pullback.apply_materialized(lift(mismatched_seed.clone())).map(into_array).map(observe_placement);
                 assert_eq!(
                     gradient,
                     Err(ProgramError::MalformedProgram(format!(

@@ -2917,7 +2917,7 @@ mod tests {
             &session,
             CompilationOptions::new(mesh.clone()),
         )?;
-        let failed = double.executable().execute_async(&session, pending)?.into_output();
+        let failed = double.executable().execute_async(&session, pending).into_output()?;
         manager.set_error(0, ryft_pjrt::Error::aborted("upload failed"))?;
         let scalar = Array::from_host_buffer(&session, scalar_type.clone(), mesh.clone(), None, 4f32.to_ne_bytes())?;
         // XLA prefixes the failure of an input with "Error dispatching computation: " once for each dispatch that reads

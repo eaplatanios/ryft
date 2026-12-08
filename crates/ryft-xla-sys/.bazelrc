@@ -30,6 +30,8 @@ build:posix --cxxopt=-fvisibility-inlines-hidden
 
 # Linux Configuration
 build:linux --config=posix
+# `cc_static_library` archives both object variants when available. Rust whole-archive links require one per source.
+build:linux --force_pic
 build:linux --repo_env BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN=1
 build:linux --repo_env=LLVM_VERSION=22
 # This is the oldest hermetic sysroot with a C++20 standard library on both Linux architectures.

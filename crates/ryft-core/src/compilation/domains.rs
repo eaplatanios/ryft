@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use crate::captures::{CaptureConstant, CapturePlacement};
 use crate::compilation::functions::{
-    CompilationTracer, CompiledFunctionDispatcher, ExecutableFunction, StagedFunction, StagedProgram, StatefulExecution,
+    CompilationTracer, CompiledFunctionDispatcher, ExecutableFunction, Execution, StagedFunction, StagedProgram,
 };
 use crate::contexts::{Domain, StagingContext};
 use crate::operations::CallOperation;
@@ -255,6 +255,12 @@ pub trait CompilationDomain: Domain<Constant: CaptureConstant> + Clone {
     /// [`ExecutableFunction::execute`] rather than calling this function directly. The backend retains any declaration
     /// metadata it needs in [`Self::CompiledProgram`] and validates inputs according to its execution contract.
     ///
+    /// The returned values may still represent pending work, whose failure they report later. A program that binds
+    /// external mutable references has effects that no output reports, so the backend waits for the completion of
+    /// the whole invocation before it returns. It must also keep hidden state results out of the outputs that it
+    /// returns and preserve its reference transaction guarantees even when the public output has no leaves or fails
+    /// reconstruction. A backend that does not support such programs must reject them.
+    ///
     /// # Parameters
     ///
     ///   - `program`: Compiled program to execute.
@@ -265,34 +271,23 @@ pub trait CompilationDomain: Domain<Constant: CaptureConstant> + Clone {
         program: &Self::CompiledProgram,
         inputs: Vec<Self::Value>,
     ) -> Result<Vec<Self::Value>, Self::Error>;
-}
 
-/// Optional execution capability for compiled functions that bind external mutable references. Implementations must
-/// keep hidden state results out of the outputs that they return and preserve their reference transaction guarantees
-/// even when the public output has no leaves or fails reconstruction.
-pub trait StatefulCompilationDomain: CompilationDomain {
-    /// Executes a compiled program that binds external mutable references and returns its flat outputs together with
-    /// the completion of the whole invocation, _without_ waiting for that completion. The parameters are the same as
-    /// for [`CompilationDomain::execute`]. Callers use [`ExecutableFunction::execute_statefully`] rather than calling
-    /// this function directly.
-    fn execute_statefully(
-        &self,
-        program: &Self::CompiledProgram,
-        inputs: Vec<Self::Value>,
-    ) -> StatefulExecution<Vec<Self::Value>, Self::Error>;
-
-    /// Executes a compiled program that binds external mutable references and waits for the whole invocation to
-    /// complete before returning its flat outputs. Backends whose synchronous stateful executions perform additional
-    /// work (e.g., runtime profile capture) override this function while keeping [`Self::execute_statefully`]
-    /// non-blocking. Callers use [`ExecutableFunction::execute_statefully_and_wait`] rather than calling this
-    /// function directly.
+    /// Submits a compiled program on flat runtime `inputs` and returns its flat outputs together with the
+    /// completion of the whole invocation, _without_ waiting for that completion. The parameters are the same as for
+    /// [`Self::execute`], and so are the guarantees for a program that binds external mutable references. Callers use
+    /// [`ExecutableFunction::execute_async`] rather than calling this function directly.
+    ///
+    /// The default implementation returns the result of [`Self::execute`] as an [`Execution`] that has already
+    /// completed. A backend whose values can represent pending work must override this function, so that the returned
+    /// completion covers that work. A backend may also do less here than in [`Self::execute`] when the additional
+    /// work has to wait for the invocation (e.g., runtime profile capture).
     #[inline]
-    fn execute_statefully_and_wait(
+    fn execute_async(
         &self,
         program: &Self::CompiledProgram,
         inputs: Vec<Self::Value>,
-    ) -> Result<Vec<Self::Value>, Self::Error> {
-        self.execute_statefully(program, inputs).r#await()
+    ) -> Execution<Vec<Self::Value>, Self::Error> {
+        Execution::ready(self.execute(program, inputs))
     }
 }
 

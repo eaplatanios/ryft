@@ -2118,8 +2118,8 @@ mod tuning {
 
     use pretty_assertions::assert_eq;
     use ryft_core::{
-        ArrayIrType, CompilationTracer, Device, DeviceMesh, ExecutableFunction as CoreExecutableFunction, LogicalMesh,
-        MeshAxis, MeshAxisType, StagedFunction as CoreStagedFunction, StatefulExecution,
+        ArrayIrType, CompilationTracer, Device, DeviceMesh, ExecutableFunction as CoreExecutableFunction, Execution,
+        LogicalMesh, MeshAxis, MeshAxisType, StagedFunction as CoreStagedFunction,
     };
     use ryft_kernels::{KernelCompiler, KernelSchedule, VerifiedKernel};
     use ryft_xla::kernels::{
@@ -2177,13 +2177,14 @@ mod tuning {
             Ok(())
         }
 
-        fn execute(&mut self) -> StatefulExecution<(), KernelTuningError> {
+        fn execute(&mut self) -> Execution<(), KernelTuningError> {
             let result = (|| {
                 let outputs = self
                     .executable
                     .as_ref()
                     .unwrap()
-                    .execute_statefully_and_wait(&self.session, self.inputs.clone())
+                    .execute_async(&self.session, self.inputs.clone())
+                    .r#await()
                     .map_err(error)?;
                 let Value::Array(output) = &outputs[0] else {
                     return Err(KernelTuningError::Invalid { message: "expected an ordinary array output".into() });
@@ -2209,7 +2210,7 @@ mod tuning {
                 Ok(())
             })();
             // Every native invocation and readback has really completed before this ready wrapper is returned.
-            StatefulExecution::ready(result)
+            Execution::ready(result)
         }
     }
 

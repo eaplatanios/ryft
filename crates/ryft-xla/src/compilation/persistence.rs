@@ -1108,8 +1108,8 @@ mod tests {
         CompiledFunction as CoreCompiledFunction, DataType, Dimension, DimensionBounds, DimensionVariable, DiskCache,
         Error as CoreError, FlatProgram, Layout, Memory, MeshAxis, MeshAxisType, Place, Placeholder, Placement,
         PrintOperation, ProgramBuilder, ProgramError, ReferenceAddUpdateOperation, ReferenceReadOperation,
-        ReferenceType, Shape, ShardingDimension, Sin, StagedFunction as CoreStagedFunction, StatefulCompilationDomain,
-        TiledLayout, Typed, ValueProjection,
+        ReferenceType, Shape, ShardingDimension, Sin, StagedFunction as CoreStagedFunction, TiledLayout, Typed,
+        ValueProjection,
     };
     use ryft_pjrt::protos::{OptionOverride, OptionValue};
     use ryft_pjrt::{BufferSpecification, Error as PjrtError};
@@ -2295,7 +2295,7 @@ mod tests {
         .unwrap();
         let holder = ArrayReference::new(array);
         let reference = Value::Reference(Reference::new(holder, session.clone()));
-        let outputs = session.execute_statefully(&restored, vec![reference]).r#await().unwrap();
+        let outputs = session.execute_async(&restored, vec![reference]).r#await().unwrap();
         assert_eq!(read_first_shard::<f32>(client, program_array(&outputs[0])), vec![1.0, 2.0, 3.0]);
     }
 
@@ -2820,7 +2820,7 @@ mod tests {
         assert_eq!(loaded.invocation().mesh(), &writer_mesh);
         let array = f32_scalar(&writer, &writer_mesh, 6.0);
         let reference = Value::Reference(Reference::new(ArrayReference::new(array), writer.clone()));
-        let outputs = writer.execute_statefully(&loaded, vec![reference]).r#await().unwrap();
+        let outputs = writer.execute_async(&loaded, vec![reference]).r#await().unwrap();
         assert_eq!(program_array(&outputs[0]).mesh().devices(), &[second_device]);
         assert_eq!(program_array(&outputs[0]).copy_to_host().unwrap().elements::<f32>().unwrap(), vec![6.0]);
 

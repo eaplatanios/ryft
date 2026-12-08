@@ -678,13 +678,11 @@ impl CompilationOptions {
     /// lifecycle and for the executions that follow it. The policy is not part of the cache key of a compilation,
     /// so functions with and without one share their baseline executables.
     ///
-    /// Synchronous calls (i.e., [`ExecutableFunction::execute`](crate::ExecutableFunction::execute) and
-    /// [`Session::execute_statefully_and_wait`](crate::Session::execute_statefully_and_wait)) run warmup and collect
-    /// runtime profiles, while asynchronous submissions (i.e.,
-    /// [`ExecutableFunction::execute_async`](crate::ExecutableFunction::execute_async) and
-    /// [`Session::execute_statefully`](crate::Session::execute_statefully)) participate in cross-process executable
-    /// selection and submit the active baseline or optimized executable without blocking on device completion.
-    /// [`CompiledFunction::profile_guided`](crate::CompiledFunction::profile_guided) and
+    /// Synchronous calls (e.g., [`ExecutableFunction::execute`](crate::ExecutableFunction::execute)) run warmup and
+    /// collect runtime profiles, while asynchronous submissions (e.g.,
+    /// [`ExecutableFunction::execute_async`](crate::ExecutableFunction::execute_async)) participate in cross-process
+    /// executable selection and submit the active baseline or optimized executable without blocking on device
+    /// completion. [`CompiledFunction::profile_guided`](crate::CompiledFunction::profile_guided) and
     /// [`StatefulCompiledFunction::profile_guided`](crate::StatefulCompiledFunction::profile_guided) attach the same
     /// lifecycle to functions compiled without a policy. In a session without a policy, compiling fails when the client
     /// of the session cannot profile, which requires a CUDA or ROCm platform and the PJRT profiler extension.

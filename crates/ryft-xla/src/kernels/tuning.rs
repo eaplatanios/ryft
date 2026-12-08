@@ -1,6 +1,6 @@
 //! Bounded schedule measurements using completion of whole invocations and the existing auxiliary disk cache.
 //!
-//! Samples measure host submission through [`StatefulExecution::await`], including dispatch and synchronization.
+//! Samples measure host submission through [`Execution::await`], including dispatch and synchronization.
 //! They are not device timestamps. Preparation and warmup are excluded from samples but included in the deadline.
 //! Cancellation and deadlines are cooperative, so submitted work is always awaited, and its buffers must remain owned
 //! by the runner until completion. Share one [`KernelTuner`] for a device to serialize measurements. Other processes
@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use ryft_core::programs::serialization::SerializationEncoder;
 use ryft_core::{
-    ArrayType, DiskCache, EffectClass, FlatProgram, ProgramError, ReferenceCompletion, ReferenceCompletionBackend,
-    Sharding, ShardingDimension, StatefulExecution, Typed, Zero,
+    ArrayType, DiskCache, EffectClass, Execution, FlatProgram, ProgramError, ReferenceCompletion,
+    ReferenceCompletionBackend, Sharding, ShardingDimension, Typed, Zero,
 };
 use ryft_kernels::{
     DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS, KernelCompilationError, KernelCompiler,
@@ -268,7 +268,7 @@ pub trait KernelTuningRunner {
     fn prepare(&mut self, schedule: &KernelSchedule) -> Result<(), KernelTuningError>;
 
     /// Submits one equivalent invocation with its actual completion and error chain.
-    fn execute(&mut self) -> StatefulExecution<(), KernelTuningError>;
+    fn execute(&mut self) -> Execution<(), KernelTuningError>;
 }
 
 /// Complete measurements in candidate order. Loading validates the complete private persistence record.
@@ -437,7 +437,7 @@ impl KernelTuner {
 /// candidate preparation (inside [`KernelTuner::run`]'s gate, cooperative cancellation check, and `maximum_time`
 /// budget), each candidate's [`KernelCompilerBinding::configuration`] is verified against the fingerprinted request
 /// before compilation, and trials submit asynchronously via [`Session`] wrapping the whole-invocation
-/// [`ExecutionFence`] in [`StatefulExecution`]. [`Self::new`] rejects a kernel that writes no parameter and has no
+/// [`ExecutionFence`] in [`Execution`]. [`Self::new`] rejects a kernel that writes no parameter and has no
 /// effect other than the local reference state that its embedding discharges, because nothing would then use the
 /// embedded call, so lowering or XLA removes it, and no trial would run the kernel.
 pub struct SessionKernelTuningRunner {
@@ -759,27 +759,27 @@ impl SessionKernelTuningRunner {
 
     /// Submits one asynchronous trial of the currently prepared candidate, retaining input and output buffers until the
     /// whole-invocation [`ExecutionFence`] completes.
-    fn execute_candidate(&mut self) -> StatefulExecution<(), KernelTuningError> {
+    fn execute_candidate(&mut self) -> Execution<(), KernelTuningError> {
         let Some(program) = self.prepared_program.as_ref() else {
-            return StatefulExecution::ready(Err(KernelTuningError::Invalid {
+            return Execution::ready(Err(KernelTuningError::Invalid {
                 message: "no candidate executable has been prepared".into(),
             }));
         };
         let Some(seeds) = self.seed_inputs.as_ref() else {
-            return StatefulExecution::ready(Err(KernelTuningError::Invalid {
+            return Execution::ready(Err(KernelTuningError::Invalid {
                 message: "seed input arrays have not been initialized".into(),
             }));
         };
         match self.session.execute_async_using_arrays(program, seeds.clone()) {
             Ok(execution) => {
                 let (outputs, fence) = execution.into_parts();
-                StatefulExecution::pending(
+                Execution::pending(
                     Ok(()),
                     ReferenceCompletion::new(TrialCompletion { fence, _outputs: outputs }),
                     |message| KernelTuningError::Execution { message: message.to_string() },
                 )
             }
-            Err(error) => StatefulExecution::ready(Err(map_execution_error(error))),
+            Err(error) => Execution::ready(Err(map_execution_error(error))),
         }
     }
 }
@@ -811,7 +811,7 @@ impl KernelTuningRunner for SessionKernelTuningRunnerAdapter<'_> {
         self.runner.prepare_candidate(schedule, self.started, self.maximum_time, self.cancelled)
     }
 
-    fn execute(&mut self) -> StatefulExecution<(), KernelTuningError> {
+    fn execute(&mut self) -> Execution<(), KernelTuningError> {
         self.runner.execute_candidate()
     }
 }
@@ -1221,12 +1221,10 @@ mod tests {
             Ok(())
         }
 
-        fn execute(&mut self) -> StatefulExecution<(), KernelTuningError> {
-            StatefulExecution::pending(
-                Ok(()),
-                ReferenceCompletion::new(Completion(self.completed.clone())),
-                |message| KernelTuningError::Invalid { message: message.to_string() },
-            )
+        fn execute(&mut self) -> Execution<(), KernelTuningError> {
+            Execution::pending(Ok(()), ReferenceCompletion::new(Completion(self.completed.clone())), |message| {
+                KernelTuningError::Invalid { message: message.to_string() }
+            })
         }
     }
 
@@ -1651,7 +1649,7 @@ mod tests {
                 Ok(())
             }
 
-            fn execute(&mut self) -> StatefulExecution<(), KernelTuningError> {
+            fn execute(&mut self) -> Execution<(), KernelTuningError> {
                 panic!("expired preparation must not submit work")
             }
         }
@@ -1674,12 +1672,10 @@ mod tests {
                 Ok(())
             }
 
-            fn execute(&mut self) -> StatefulExecution<(), KernelTuningError> {
-                StatefulExecution::pending(
-                    Ok(()),
-                    ReferenceCompletion::ready(Err("execution failed".into())),
-                    |message| KernelTuningError::Invalid { message: message.to_string() },
-                )
+            fn execute(&mut self) -> Execution<(), KernelTuningError> {
+                Execution::pending(Ok(()), ReferenceCompletion::ready(Err("execution failed".into())), |message| {
+                    KernelTuningError::Invalid { message: message.to_string() }
+                })
             }
         }
         let directory = tempfile::tempdir().unwrap();
@@ -1711,13 +1707,11 @@ mod tests {
                 Ok(())
             }
 
-            fn execute(&mut self) -> StatefulExecution<(), KernelTuningError> {
+            fn execute(&mut self) -> Execution<(), KernelTuningError> {
                 self.cancelled.store(true, Ordering::Release);
-                StatefulExecution::pending(
-                    Ok(()),
-                    ReferenceCompletion::new(Completion(self.completed.clone())),
-                    |message| KernelTuningError::Invalid { message: message.to_string() },
-                )
+                Execution::pending(Ok(()), ReferenceCompletion::new(Completion(self.completed.clone())), |message| {
+                    KernelTuningError::Invalid { message: message.to_string() }
+                })
             }
         }
         let cancelled = AtomicBool::new(false);
@@ -1746,8 +1740,8 @@ mod tests {
                 Ok(())
             }
 
-            fn execute(&mut self) -> StatefulExecution<(), KernelTuningError> {
-                StatefulExecution::ready(Ok(()))
+            fn execute(&mut self) -> Execution<(), KernelTuningError> {
+                Execution::ready(Ok(()))
             }
         }
         let tuner = KernelTuner::new(None);
