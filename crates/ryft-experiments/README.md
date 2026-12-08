@@ -17,8 +17,8 @@ These features change what it includes:
   statistics of traced programs for the comparison with JAX under [`python`](../../python).
 - `differential-testing` (disabled by default) builds the `differential_testing` binary, which emits what Ryft
   stages and computes for the cases that the same comparison runs through JAX.
-- `performance-benchmarking` (disabled by default) builds the `compilation_benchmark`, `dispatch_benchmark`, and
-  `rematerialization_benchmark` binaries.
+- `performance-benchmarking` (disabled by default) builds the `compilation_benchmark` and `dispatch_benchmark`
+  binaries.
 - `cuda-12`, `cuda-13`, `rocm-10`, `tpu`, `neuron`, `metal`, and `mps` select the platform of the XLA backend and are
   forwarded to `ryft-xla`.
 

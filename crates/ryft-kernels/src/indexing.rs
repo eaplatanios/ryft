@@ -1,7 +1,7 @@
-//! Dynamically positioned tile loads and stores over canonical reference views.
+//! Dynamically positioned tile load and store operations over canonical reference views.
 //!
-//! A tile load reads and a tile store writes a fixed size window of a reference view whose start along each axis is a
-//! runtime dimension value, so a kernel can access the tile that its grid point or loop iteration selects without
+//! A tile load reads and a tile store writes a fixed size window of a reference view whose start along each axis is
+//! a runtime dimension value, so a kernel can access the tile that its grid point or loop iteration selects without
 //! knowing the tile position statically. [`TileLoadOperation`] (i.e., the `tile_load` operation) reads a window as an
 //! ordinary dense array, and an explicit [`BoundaryPolicy`] and padding value determine its contents where the window
 //! extends beyond the edge of the source view. [`TileStoreOperation`] (i.e., the `tile_store` operation) writes a tile
@@ -11,11 +11,11 @@
 //! # Inputs and Types
 //!
 //! The inputs of a tile load are the source reference, one dimension start per tile axis, and a rank-0 padding value
-//! with the data type and memory placement of the source, followed by the bindings of the source transforms. The
-//! inputs of a tile store are the destination reference, one dimension start per tile axis, and a tile value with the
-//! static block shape, data type, and memory placement of the destination, followed by the bindings of the destination
-//! transforms. In both operations, the transforms select a reference view before the tile window applies, and that view
-//! must have a physical element data type and a static shape with the rank of the tile.
+//! with the data type and memory placement of the source, followed by the bindings of the source transforms. The inputs
+//! of a tile store are the destination reference, one dimension start per tile axis, and a tile value with the static
+//! block shape, data type, and memory placement of the destination, followed by the bindings of the destination
+//! transforms. In both operations, the transforms select a reference view before the tile window applies,
+//! and that view must have a physical element data type and a static shape with the rank of the tile.
 //!
 //! For a tile load, the padding value must match the distributed dependencies and manual variation of the selected
 //! source view even when the tile has rank-0 or a zero extent, and the dense result preserves the memory placement and
@@ -35,16 +35,16 @@
 //! writes only the clipped prefix of the tile value and leaves storage untouched when the clipped window is empty.
 //! Both policies require the view extent and the exclusive window limit on each axis to fit [`MAX_DIMENSION_EXTENT`].
 //! Eager loads and stores validate every axis before reading or writing the clipped view. They wrap the same
-//! [`BlockMappingError`](crate::mappings::BlockMappingError) as mapping evaluation in [`ProgramError::custom`].
-//! A failure is observable even when a loaded tile is unused or a clipped store window is empty. Each operation
-//! declares an ordered assertion unless [`TileLoadOperation::with_input_types`] or
-//! [`TileStoreOperation::with_input_types`] proves that every window is valid. Initialization validation conservatively
-//! requires the entire source view of a tile load to be initialized, because the selected window is dynamic.
+//! [`BlockMappingError`](crate::BlockMappingError) as mapping evaluation in [`ProgramError::custom`]. A failure is
+//! observable even when a loaded tile is unused or a clipped store window is empty. Each operation declares an ordered
+//! assertion unless [`TileLoadOperation::with_input_types`] or [`TileStoreOperation::with_input_types`] proves that
+//! every window is valid. Initialization validation conservatively requires the entire source view of a tile load
+//! to be initialized, because the selected window is dynamic.
 //!
 //! # Authoring
 //!
-//! In a `#[kernel]` body, `input.tiles(shape).pad(value)` declares a tiled view of an input, which generates no code by
-//! itself. Each `load(indices)` of that view lowers to the [`tile_load`](crate::authoring::tile_load) authoring
+//! In a `#[kernel]` body, `input.tiles(shape).pad(value)` declares a tiled view of an input, which generates no code
+//! by itself. Each `load(indices)` of that view lowers to the [`tile_load`](crate::authoring::tile_load) authoring
 //! function, which accepts every non-negative tile index. An index at or beyond the number of tiles that cover an axis
 //! selects a tile that lies entirely beyond the source and contains only the padding value, so that function first
 //! clamps every index whose type does not bound it by that number. It then converts integer scalar tile indices into
@@ -76,6 +76,8 @@ use std::borrow::Cow;
 use std::fmt::Display;
 use std::sync::LazyLock;
 
+use serde::{Deserialize, Serialize};
+
 use ryft_core::macros::check_count;
 use ryft_core::programs::serialization::deserialize_bounded_records;
 use ryft_core::{
@@ -85,11 +87,8 @@ use ryft_core::{
     ReferenceAccessOperation, ReferenceEffect, ReferenceTransform, RegionInterface, Sharding, ShardingDimension, Slice,
     TypeError, Typed, UnreducedKind, infer_reference_view_type,
 };
-use serde::{Deserialize, Serialize};
 
 use crate::mappings::BoundaryPolicy;
-
-// TODO(eaplatanios): Review this module.
 
 /// Canonical operation name for [`TileLoadOperation`].
 pub const TILE_LOAD_OPERATION_NAME: &str = "tile_load";
@@ -107,8 +106,7 @@ pub const TILE_LOAD_OPERATION_NAME: &str = "tile_load";
 /// Note that the wire record of a [`TileLoadOperation`] omits its source transforms, which a serialized program stores
 /// with the reference accesses of the instruction and reattaches after decoding. A deserialized [`TileLoadOperation`]
 /// is untrusted until type inference accepts it. Inference rejects a block extent that exceeds the canonical dimension
-/// width, and it rejects an operation without a runtime window check whose input types do not prove every window
-/// valid.
+/// width, and it rejects an operation without a runtime window check whose input types do not prove every window valid.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TileLoadOperation {
@@ -129,9 +127,9 @@ pub struct TileLoadOperation {
 }
 
 impl TileLoadOperation {
-    /// Declares a tile shape and boundary policy, checking each extent against the canonical dimension width. The
-    /// operation initially retains a runtime window check. Use [`TileLoadOperation::with_input_types`] to remove it
-    /// when the input types prove that every window is valid.
+    /// Creates a new [`TileLoadOperation`] by declaring a tile shape and boundary policy, checking each
+    /// extent against the canonical dimension width. The operation initially retains a runtime window check. Use
+    /// [`TileLoadOperation::with_input_types`] to remove it when the input types prove that every window is valid.
     ///
     /// # Errors
     ///
@@ -163,8 +161,8 @@ impl TileLoadOperation {
     /// retains the check.
     ///
     /// An operation without the check rejects subsequent type inference requests that would require it, rather than
-    /// silently changing its effects. Calling this function again recomputes the requirement for a different
-    /// signature and can restore the check.
+    /// silently changing its effects. Calling this function again recomputes the requirement for a different signature
+    /// and can restore the check.
     ///
     /// # Errors
     ///
@@ -227,6 +225,7 @@ impl TileLoadOperation {
 }
 
 impl Display for TileLoadOperation {
+    #[inline]
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.render(formatter, 0)
     }
@@ -235,6 +234,7 @@ impl Display for TileLoadOperation {
 impl Operation for TileLoadOperation {
     type Type = ArrayIrType;
 
+    #[inline]
     fn name(&self) -> &'static str {
         TILE_LOAD_OPERATION_NAME
     }
@@ -249,57 +249,71 @@ impl Operation for TileLoadOperation {
                 "`{TILE_LOAD_OPERATION_NAME}` block shape exceeds the canonical dimension width",
             )));
         }
+
         let rank = self.block_shape.len();
         let binding_count = self.transforms.iter().map(|transform| transform.binding_count()).sum::<usize>();
+
         check_count!("input", input_types, rank + 2 + binding_count, TypeError);
         check_count!("region", region_interfaces, 0, TypeError);
+
         let source = self.source_type(input_types)?;
+
         if matches!(source.data_type(), DataType::Token | DataType::Zero) {
             return Err(TypeError::invalid(format!(
-                "`{TILE_LOAD_OPERATION_NAME}` source element data type `{}` must be physical",
+                "`{}` source element data type `{}` must be physical",
+                TILE_LOAD_OPERATION_NAME,
                 source.data_type(),
             )));
         }
+
         let Some(source_shape) = source.static_shape() else {
             return Err(TypeError::invalid(format!(
                 "`{TILE_LOAD_OPERATION_NAME}` source requires a static shape with the block rank",
             )));
         };
+
         if source.rank() != rank {
             return Err(TypeError::invalid(format!(
                 "`{TILE_LOAD_OPERATION_NAME}` source requires a static shape with the block rank",
             )));
         }
+
         if input_types[1..rank + 1].iter().any(|r#type| !matches!(r#type, ArrayIrType::Dimension(_))) {
             return Err(TypeError::invalid(format!(
                 "`{TILE_LOAD_OPERATION_NAME}` starts must be canonical dimensions",
             )));
         }
+
         let ArrayIrType::Array(other) = &input_types[rank + 1] else {
             return Err(TypeError::invalid(format!(
                 "`{TILE_LOAD_OPERATION_NAME}` padding value must be a scalar array",
             )));
         };
+
         if other.rank() != 0 {
             return Err(TypeError::invalid(format!(
                 "`{TILE_LOAD_OPERATION_NAME}` padding value must be a scalar array but got `{other}`",
             )));
         }
+
         if other.data_type() != source.data_type() {
             return Err(TypeError::invalid(format!(
-                "`{TILE_LOAD_OPERATION_NAME}` source data type `{}` does not match padding value data type `{}`",
+                "`{}` source data type `{}` does not match padding value data type `{}`",
+                TILE_LOAD_OPERATION_NAME,
                 source.data_type(),
                 other.data_type(),
             )));
         }
+
         if other.memory() != source.memory() {
             return Err(TypeError::invalid(format!(
-                "`{TILE_LOAD_OPERATION_NAME}` source and padding value must share one memory space but reside in `{}` \
-                 and `{}`",
+                "`{}` source and padding value must share one memory space but reside in `{}` and `{}`",
+                TILE_LOAD_OPERATION_NAME,
                 source.memory(),
                 other.memory(),
             )));
         }
+
         if !self.requires_runtime_assertion
             && !self.boundary_policy.has_total_windows(&input_types[1..rank + 1], &self.block_shape, source.shape())
         {
@@ -308,6 +322,7 @@ impl Operation for TileLoadOperation {
                  require one",
             )));
         }
+
         if let (Some(source_sharding), Some(other_sharding)) = (source.sharding(), other.sharding())
             && source_sharding.mesh() != other_sharding.mesh()
         {
@@ -315,41 +330,48 @@ impl Operation for TileLoadOperation {
                 "`{TILE_LOAD_OPERATION_NAME}` source and padding value must use the same mesh",
             )));
         }
+
         if source.unreduced_axes() != other.unreduced_axes() || source.reduced_axes() != other.reduced_axes() {
             return Err(TypeError::invalid(format!(
                 "`{TILE_LOAD_OPERATION_NAME}` source and padding value must have matching reduced and unreduced mesh \
                  axes but got source type `{source}` and padding value type `{other}`",
             )));
         }
+
         if source.unreduced_kind() != other.unreduced_kind() {
             return Err(TypeError::invalid(format!(
-                "`{TILE_LOAD_OPERATION_NAME}` source and padding value must have matching unreduced kinds but got `{}` \
-                 and `{}`",
+                "`{}` source and padding value must have matching unreduced kinds but got `{}` and `{}`",
+                TILE_LOAD_OPERATION_NAME,
                 source.unreduced_kind(),
                 other.unreduced_kind(),
             )));
         }
+
         if self.boundary_policy == BoundaryPolicy::Masked && source.unreduced_kind() != UnreducedKind::Sum {
             return Err(TypeError::invalid(format!(
-                "`{TILE_LOAD_OPERATION_NAME}` with masked boundary policy does not support `{}`-unreduced inputs, so \
-                 reduce them before loading",
+                "`{}` with masked boundary policy does not support `{}`-unreduced inputs, \
+                 so reduce them before loading",
+                TILE_LOAD_OPERATION_NAME,
                 source.unreduced_kind(),
             )));
         }
+
         if source.sharding().map(Sharding::varying_manual_axes).cloned().unwrap_or_default()
             != other.sharding().map(Sharding::varying_manual_axes).cloned().unwrap_or_default()
         {
             return Err(TypeError::invalid(format!(
-                "`{TILE_LOAD_OPERATION_NAME}` source and padding value must have matching varying manual axes but got \
-                 source type `{source}` and padding value type `{other}`",
+                "`{TILE_LOAD_OPERATION_NAME}` source and padding value must have matching varying manual axes \
+                 but got source type `{source}` and padding value type `{other}`",
             )));
         }
+
         if other.sharding().is_some() && source.sharding().is_none() {
             return Err(TypeError::invalid(format!(
                 "`{TILE_LOAD_OPERATION_NAME}` padding value type `{other}` cannot be sharded when source type \
                  `{source}` is unsharded",
             )));
         }
+
         if let Some(sharding) = source.sharding() {
             for (axis, (&source_extent, &block_extent)) in
                 source_shape.dimensions().iter().zip(&self.block_shape).enumerate()
@@ -357,17 +379,20 @@ impl Operation for TileLoadOperation {
                 let ShardingDimension::Sharded(axis_names) = &sharding.dimensions()[axis] else {
                     continue;
                 };
+
                 let explicit_axis_product = axis_names
                     .iter()
                     .filter(|name| sharding.mesh().axis_type(name) == Some(MeshAxisType::Explicit))
                     .filter_map(|name| sharding.mesh().axis_size(name))
                     .product::<usize>();
+
                 if self.boundary_policy == BoundaryPolicy::Masked && block_extent > 0 && explicit_axis_product > 1 {
                     return Err(TypeError::invalid(format!(
                         "`{TILE_LOAD_OPERATION_NAME}` with masked boundary policy cannot shard non-empty tile axis \
                          {axis} over explicit mesh axes of size {explicit_axis_product}",
                     )));
                 }
+
                 if source_extent != block_extent
                     && explicit_axis_product > 1
                     && block_extent % explicit_axis_product != 0
@@ -380,12 +405,14 @@ impl Operation for TileLoadOperation {
                 }
             }
         }
+
         let output_type = ArrayType::new_static(source.data_type(), self.block_shape.clone())
             .with_memory(source.memory())
             .with_sharding(source.sharding().cloned())
             .map_err(|error| {
                 TypeError::invalid(format!("`{TILE_LOAD_OPERATION_NAME}` output type is invalid: {error}"))
             })?;
+
         Ok(vec![ArrayIrType::Array(output_type)])
     }
 
@@ -397,6 +424,7 @@ impl Operation for TileLoadOperation {
                     .unwrap()
             })
         });
+
         Cow::Borrowed(&EFFECTS[usize::from(self.requires_runtime_assertion)])
     }
 
@@ -443,7 +471,7 @@ impl ReferenceAccessOperation for TileLoadOperation {
     ) -> Result<Self, ProgramError> {
         if input_index != 0 {
             return Err(ProgramError::InvalidArgument {
-                message: format!("`{}` has no reference access at input {input_index}", self.name()),
+                message: format!("`{}` has no reference access at input {}", self.name(), input_index),
             });
         }
         Ok(self.clone().with_transforms(transforms))
@@ -462,13 +490,18 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
         let _ = (context, driver);
         let output_types =
             self.infer_output_types(&inputs.iter().map(|value| value.r#type().into_owned()).collect::<Vec<_>>(), &[])?;
+
+        // Inference returns one array output type and checks for a source reference, one dimension start per axis,
+        // and a scalar padding array. Each input value reports the corresponding type variant.
+        let rank = self.block_shape.len();
         let ArrayIrType::Array(output_type) = &output_types[0] else { unreachable!() };
         let ArrayIrValue::Reference(source) = &inputs[0] else { unreachable!() };
-        let rank = self.block_shape.len();
         let ArrayIrValue::Array(other) = &inputs[rank + 1] else { unreachable!() };
+
         let source = source.with_transforms(&self.transforms, &inputs[rank + 2..])?;
         let source_type = source.r#type();
         let shape = source_type.referent().static_shape().unwrap();
+
         let mut axes = Vec::with_capacity(self.block_shape.len());
         let mut padding = Vec::with_capacity(self.block_shape.len());
         for (axis, ((start, &block), &extent)) in
@@ -482,6 +515,7 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
             padding.push((block - slice.size()) as i64);
             axes.push(slice);
         }
+
         let selected = source.with_transform(ArrayReferenceTransform::Slice { axes })?.read()?;
         let unsharded_selected = Array::new_unchecked(
             selected.r#type().as_ref().clone().with_sharding(None).unwrap(),
@@ -497,6 +531,7 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
         } else {
             Array::from_logical_bytes(output_type.clone(), &padded.logical_bytes())?
         };
+
         Ok(vec![ArrayIrValue::Array(output)])
     }
 }
@@ -509,13 +544,12 @@ pub const TILE_STORE_OPERATION_NAME: &str = "tile_store";
 /// The inputs are the destination reference, one checked dimension start per tile axis, and a tile array whose static
 /// shape equals the block shape and whose data type and memory placement match the destination, followed by the
 /// bindings of the destination transforms, which apply before the tile window. Under [`BoundaryPolicy::Masked`], the
-/// operation writes only the clipped prefix that intersects the destination view and leaves storage untouched when
-/// that intersection is empty. No out-of-bounds reference is constructed or accessed. The operation declares an
-/// ordered assertion for its window check unless [`TileStoreOperation::with_input_types`] proves that check
-/// unnecessary.
+/// operation writes only the clipped prefix that intersects the destination view and leaves storage untouched when that
+/// intersection is empty. No out-of-bounds reference is constructed or accessed. The operation declares an ordered
+/// assertion for its window check unless [`TileStoreOperation::with_input_types`] proves that check unnecessary.
 ///
-/// Note that the wire record of a [`TileStoreOperation`] omits its destination transforms, which a serialized program
-/// stores with the reference accesses of the instruction and reattaches after decoding. A deserialized
+/// Note that the wire record of a [`TileStoreOperation`] omits its destination transforms, which a serialized
+/// program stores with the reference accesses of the instruction and reattaches after decoding. A deserialized
 /// [`TileStoreOperation`] is untrusted until type inference accepts it. Inference rejects a block extent that exceeds
 /// the canonical dimension width, and it rejects an operation without a runtime window check whose input types do not
 /// prove every window valid.
@@ -539,9 +573,9 @@ pub struct TileStoreOperation {
 }
 
 impl TileStoreOperation {
-    /// Declares a tile shape and boundary policy, checking each extent against the canonical dimension width. The
-    /// operation initially retains a runtime window check. Use [`TileStoreOperation::with_input_types`] to remove it
-    /// when the input types prove that every window is valid.
+    /// Creates a new [`TileStoreOperation`] by declaring a tile shape and boundary policy, checking each
+    /// extent against the canonical dimension width. The operation initially retains a runtime window check. Use
+    /// [`TileStoreOperation::with_input_types`] to remove it when the input types prove that every window is valid.
     ///
     /// # Errors
     ///
@@ -562,17 +596,18 @@ impl TileStoreOperation {
         self
     }
 
-    /// Returns this [`TileStoreOperation`] with its runtime window check requirement recomputed from the provided
-    /// input types, after validating the complete input signature.
+    /// Returns this [`TileStoreOperation`] with its runtime window check requirement recomputed from the provided input
+    /// types, after validating the complete input signature.
     ///
     /// The destination extent and the largest possible window limit on each axis must fit [`MAX_DIMENSION_EXTENT`].
     /// Under [`BoundaryPolicy::InBounds`], that limit must also fit the destination extent. When the bounds of the
     /// start types prove these conditions on every axis, the returned operation is free of
-    /// [`EffectClass::OrderedAssertion`]. Otherwise, it retains that effect because its execution can fail.
+    /// [`EffectClass::OrderedAssertion`]. Otherwise, it retains that effect because its
+    /// execution can fail.
     ///
     /// An operation without the check rejects subsequent type inference requests that would require it, rather than
-    /// silently changing its effects. Calling this function again recomputes the requirement for a different
-    /// signature and can restore the check.
+    /// silently changing its effects. Calling this function again recomputes the requirement for a different signature
+    /// and can restore the check.
     ///
     /// # Errors
     ///
@@ -607,8 +642,8 @@ impl TileStoreOperation {
         &self.transforms
     }
 
-    /// Returns whether execution must check that the window of each axis fits the canonical dimension width and,
-    /// under [`BoundaryPolicy::InBounds`], lies inside the destination view.
+    /// Returns whether execution must check that the window of each axis fits the canonical dimension width and, under
+    /// [`BoundaryPolicy::InBounds`], lies inside the destination view.
     ///
     /// When `true`, the operation carries [`EffectClass::OrderedAssertion`], so a failing check is observable even
     /// when a clipped window writes no elements. This is the conservative initial state, not a claim that a window is
@@ -635,6 +670,7 @@ impl TileStoreOperation {
 }
 
 impl Display for TileStoreOperation {
+    #[inline]
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.render(formatter, 0)
     }
@@ -643,6 +679,7 @@ impl Display for TileStoreOperation {
 impl Operation for TileStoreOperation {
     type Type = ArrayIrType;
 
+    #[inline]
     fn name(&self) -> &'static str {
         TILE_STORE_OPERATION_NAME
     }
@@ -657,57 +694,72 @@ impl Operation for TileStoreOperation {
                 "`{TILE_STORE_OPERATION_NAME}` block shape exceeds the canonical dimension width",
             )));
         }
+
         let rank = self.block_shape.len();
         let binding_count = self.transforms.iter().map(|transform| transform.binding_count()).sum::<usize>();
+
         check_count!("input", input_types, rank + 2 + binding_count, TypeError);
         check_count!("region", region_interfaces, 0, TypeError);
+
         let destination = self.destination_type(input_types)?;
+
         if matches!(destination.data_type(), DataType::Token | DataType::Zero) {
             return Err(TypeError::invalid(format!(
-                "`{TILE_STORE_OPERATION_NAME}` destination element data type `{}` must be physical",
+                "`{}` destination element data type `{}` must be physical",
+                TILE_STORE_OPERATION_NAME,
                 destination.data_type(),
             )));
         }
+
         let Some(destination_shape) = destination.static_shape() else {
             return Err(TypeError::invalid(format!(
                 "`{TILE_STORE_OPERATION_NAME}` destination requires a static shape with the block rank",
             )));
         };
+
         if destination.rank() != rank {
             return Err(TypeError::invalid(format!(
                 "`{TILE_STORE_OPERATION_NAME}` destination requires a static shape with the block rank",
             )));
         }
+
         if input_types[1..rank + 1].iter().any(|r#type| !matches!(r#type, ArrayIrType::Dimension(_))) {
             return Err(TypeError::invalid(format!(
                 "`{TILE_STORE_OPERATION_NAME}` starts must be canonical dimensions",
             )));
         }
+
         let ArrayIrType::Array(tile) = &input_types[rank + 1] else {
-            return Err(TypeError::invalid(format!("`{TILE_STORE_OPERATION_NAME}` tile value must be an array",)));
+            return Err(TypeError::invalid(format!("`{TILE_STORE_OPERATION_NAME}` tile value must be an array")));
         };
+
         if tile.static_shape().is_none_or(|shape| shape.dimensions() != self.block_shape.as_slice()) {
             return Err(TypeError::invalid(format!(
-                "`{TILE_STORE_OPERATION_NAME}` tile value shape `{}` must match block shape `{:?}`",
+                "`{}` tile value shape `{}` must match block shape `{:?}`",
+                TILE_STORE_OPERATION_NAME,
                 tile.shape(),
                 self.block_shape,
             )));
         }
+
         if tile.data_type() != destination.data_type() {
             return Err(TypeError::invalid(format!(
-                "`{TILE_STORE_OPERATION_NAME}` destination data type `{}` does not match tile value data type `{}`",
+                "`{}` destination data type `{}` does not match tile value data type `{}`",
+                TILE_STORE_OPERATION_NAME,
                 destination.data_type(),
                 tile.data_type(),
             )));
         }
+
         if tile.memory() != destination.memory() {
             return Err(TypeError::invalid(format!(
-                "`{TILE_STORE_OPERATION_NAME}` destination and tile value must share one memory space but reside in \
-                 `{}` and `{}`",
+                "`{}` destination and tile value must share one memory space but reside in `{}` and `{}`",
+                TILE_STORE_OPERATION_NAME,
                 destination.memory(),
                 tile.memory(),
             )));
         }
+
         if !self.requires_runtime_assertion
             && !self.boundary_policy.has_total_windows(
                 &input_types[1..rank + 1],
@@ -720,6 +772,7 @@ impl Operation for TileStoreOperation {
                  require one",
             )));
         }
+
         if let (Some(destination_sharding), Some(tile_sharding)) = (destination.sharding(), tile.sharding())
             && destination_sharding.mesh() != tile_sharding.mesh()
         {
@@ -727,20 +780,23 @@ impl Operation for TileStoreOperation {
                 "`{TILE_STORE_OPERATION_NAME}` destination and tile value must use the same mesh",
             )));
         }
+
         if destination.unreduced_axes() != tile.unreduced_axes() || destination.reduced_axes() != tile.reduced_axes() {
             return Err(TypeError::invalid(format!(
                 "`{TILE_STORE_OPERATION_NAME}` destination and tile value must have matching reduced and unreduced \
                  mesh axes but got destination type `{destination}` and tile value type `{tile}`",
             )));
         }
+
         if destination.unreduced_kind() != tile.unreduced_kind() {
             return Err(TypeError::invalid(format!(
-                "`{TILE_STORE_OPERATION_NAME}` destination and tile value must have matching unreduced kinds but got \
-                 `{}` and `{}`",
+                "`{}` destination and tile value must have matching unreduced kinds but got `{}` and `{}`",
+                TILE_STORE_OPERATION_NAME,
                 destination.unreduced_kind(),
                 tile.unreduced_kind(),
             )));
         }
+
         if let Some(tile_sharding) = tile.sharding() {
             for axis in tile_sharding.varying_manual_axes() {
                 if !destination.sharding().is_some_and(|sharding| sharding.varying_manual_axes().contains(axis)) {
@@ -751,25 +807,28 @@ impl Operation for TileStoreOperation {
                 }
             }
         }
+
         if tile.sharding().is_some() && destination.sharding().is_none() {
             return Err(TypeError::invalid(format!(
                 "`{TILE_STORE_OPERATION_NAME}` tile value type `{tile}` cannot be sharded when destination type \
                  `{destination}` is unsharded",
             )));
         }
-        let destination_dimension = |axis| {
-            destination
+
+        if (0..rank).any(|axis| {
+            let destination_dimension = destination
                 .sharding()
-                .map_or(&ShardingDimension::Replicated, |sharding| &sharding.dimensions()[axis])
-        };
-        let tile_dimension =
-            |axis| tile.sharding().map_or(&ShardingDimension::Replicated, |sharding| &sharding.dimensions()[axis]);
-        if (0..rank).any(|axis| destination_dimension(axis) != tile_dimension(axis)) {
+                .map_or(&ShardingDimension::Replicated, |sharding| &sharding.dimensions()[axis]);
+            let tile_dimension =
+                tile.sharding().map_or(&ShardingDimension::Replicated, |sharding| &sharding.dimensions()[axis]);
+            destination_dimension != tile_dimension
+        }) {
             return Err(TypeError::invalid(format!(
                 "`{TILE_STORE_OPERATION_NAME}` destination and tile value must have matching dimension shardings but \
                  got destination type `{destination}` and tile value type `{tile}`",
             )));
         }
+
         if let Some(sharding) = destination.sharding() {
             for (axis, (&destination_extent, &block_extent)) in
                 destination_shape.dimensions().iter().zip(&self.block_shape).enumerate()
@@ -777,6 +836,7 @@ impl Operation for TileStoreOperation {
                 let ShardingDimension::Sharded(axis_names) = &sharding.dimensions()[axis] else {
                     continue;
                 };
+
                 let explicit_axis_product = axis_names
                     .iter()
                     .filter(|name| sharding.mesh().axis_type(name) == Some(MeshAxisType::Explicit))
@@ -788,6 +848,7 @@ impl Operation for TileStoreOperation {
                          {axis} over explicit mesh axes of size {explicit_axis_product}",
                     )));
                 }
+
                 if destination_extent != block_extent
                     && explicit_axis_product > 1
                     && block_extent % explicit_axis_product != 0
@@ -800,6 +861,7 @@ impl Operation for TileStoreOperation {
                 }
             }
         }
+
         Ok(vec![])
     }
 
@@ -815,6 +877,7 @@ impl Operation for TileStoreOperation {
                 .unwrap()
             })
         });
+
         Cow::Borrowed(&EFFECTS[usize::from(self.requires_runtime_assertion)])
     }
 
@@ -861,7 +924,7 @@ impl ReferenceAccessOperation for TileStoreOperation {
     ) -> Result<Self, ProgramError> {
         if input_index != 0 {
             return Err(ProgramError::InvalidArgument {
-                message: format!("`{}` has no reference access at input {input_index}", self.name()),
+                message: format!("`{}` has no reference access at input {}", self.name(), input_index),
             });
         }
         Ok(self.clone().with_transforms(transforms))
@@ -878,13 +941,19 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
         inputs: &[ArrayIrValue<Array>],
     ) -> Result<Vec<ArrayIrValue<Array>>, ProgramError> {
         let _ = (context, driver);
+
         self.infer_output_types(&inputs.iter().map(|value| value.r#type().into_owned()).collect::<Vec<_>>(), &[])?;
-        let ArrayIrValue::Reference(destination) = &inputs[0] else { unreachable!() };
+
+        // Inference checks the destination reference, dimension starts, and array tile in these same inputs.
+        // Each value reports a type with the matching enum variant.
         let rank = self.block_shape.len();
+        let ArrayIrValue::Reference(destination) = &inputs[0] else { unreachable!() };
         let ArrayIrValue::Array(tile) = &inputs[rank + 1] else { unreachable!() };
+
         let selected = destination.with_transforms(&self.transforms, &inputs[rank + 2..])?;
         let selected_type = selected.r#type();
         let shape = selected_type.referent().static_shape().unwrap();
+
         let mut axes = Vec::with_capacity(rank);
         let mut valid_sizes = Vec::with_capacity(rank);
         for (axis, ((start, &block), &extent)) in
@@ -898,9 +967,11 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
             valid_sizes.push(slice.size());
             axes.push(slice);
         }
+
         if valid_sizes.contains(&0) {
             return Ok(vec![]);
         }
+
         let target = selected.with_transform(ArrayReferenceTransform::Slice { axes })?;
         let target_type = target.r#type().referent().clone();
         let sliced_tile = if valid_sizes == self.block_shape {
@@ -913,10 +984,14 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
         } else {
             Array::from_logical_bytes(target_type, &sliced_tile.logical_bytes())?
         };
+
         target.write(valid_tile)?;
+
         Ok(vec![])
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 #[cfg(test)]
 mod tests {
