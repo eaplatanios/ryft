@@ -924,18 +924,10 @@ fn has_valid_windows(
     block_shape: &[usize],
     view: &ArrayType,
 ) -> bool {
-    let shape = view.static_shape().unwrap();
-    starts
-        .iter()
-        .zip(block_shape)
-        .zip(shape.dimensions())
-        .enumerate()
-        .all(|(axis, ((start, &block), &extent))| {
-            let ArrayIrType::Dimension(start) = start else { unreachable!() };
-            start
-                .maximum_extent()
-                .is_some_and(|maximum| boundary.window_axis(axis, maximum, block, extent).is_ok())
-        })
+    starts.iter().zip(block_shape).zip(view.shape().dimensions()).all(|((start, &block), extent)| {
+        let ArrayIrType::Dimension(start) = start else { unreachable!() };
+        boundary.has_total_axis_window(start, block, extent)
+    })
 }
 
 #[cfg(test)]

@@ -100,16 +100,20 @@ pub trait CompilationArtifactExchange: Send + Sync {
     /// Publishes `artifact` for `key` so that follower processes can receive it. Publication must not wait for
     /// followers to receive the artifact, because a follower may never call [`Self::receive`] for `key`. The first
     /// record published for `key` is authoritative. A later publication for `key` keeps it, so every process that
-    /// receives `key` receives the same record, including a process that published another one. That publication
-    /// succeeds when the record is an artifact. When the record is a terminal failure, which includes one that was
-    /// published while this publication was in progress, it returns [`CompilationArtifactExchangeError::LeaderFailed`]
-    /// as a receiver of `key` would, so that the publisher never reports an artifact that no process can receive.
+    /// receives `key` receives the same record, including a process that published another one. Implementations judge
+    /// the record that `key` already holds before the artifact that a publication offers, so a publisher and a receiver
+    /// of `key` report the same outcome. The publication succeeds when the record is an artifact that this process can
+    /// receive, whatever it offers. When the record is a terminal failure, which includes one that was published while
+    /// this publication was in progress, it returns [`CompilationArtifactExchangeError::LeaderFailed`] as a receiver of
+    /// `key` would, so that the publisher never reports an artifact that no process can receive.
     fn publish(&self, key: &[u8], artifact: &[u8]) -> Result<(), CompilationArtifactExchangeError>;
 
     /// Publishes a terminal leader failure for `key` so that followers do not wait until their deadline. The leader
-    /// calls this function whenever it cannot publish an artifact for `key`, which includes failed compilations as well
-    /// as compiled programs that cannot be serialized. Transports that cannot represent terminal failures may keep the
-    /// default no-op behavior, in which case followers follow their configured timeout policy.
+    /// calls this function whenever it cannot publish an artifact for `key`, which includes failed compilations,
+    /// compiled programs that cannot be serialized, and artifacts that [`Self::publish`] rejects with an error that is
+    /// not transient. It does not call this function after a transient publication failure, because the failure could
+    /// not be replaced once the artifact can be published. Transports that cannot represent terminal failures may keep
+    /// the default no-op behavior, in which case followers follow their configured timeout policy.
     #[inline]
     fn publish_failure(&self, key: &[u8], message: &str) -> Result<(), CompilationArtifactExchangeError> {
         let _ = key;

@@ -183,11 +183,7 @@ impl LoweredProgram {
     /// Refer to [`Self::with_feedback_directed_profile`] for more information.
     #[inline]
     pub(crate) fn has_feedback_directed_profile(&self) -> bool {
-        self.invocation_metadata
-            .pjrt_compilation_options
-            .executable_build_options
-            .as_ref()
-            .is_some_and(|build_options| !build_options.fdo_profile.is_empty())
+        self.invocation_metadata.has_feedback_directed_profile()
     }
 
     /// Returns the policy with which the session that compiles this program for a function gives the compiled program
@@ -487,8 +483,8 @@ impl CompiledProgram {
     /// other description and execution of this handle is of its own executable. The lifecycle executes and recompiles
     /// through the session handle that created it, whichever handle is asked to execute this one. Only the handles that
     /// the session compiles for a lowering with a policy and the handle inside a
-    /// [`ProfileGuidedFunction`](crate::ProfileGuidedFunction) carry a lifecycle. The programs in the compilation cache
-    /// and the ones that a lifecycle executes never do.
+    /// [`CompiledFunction::profile_guided`](crate::CompiledFunction::profile_guided) carry a lifecycle.
+    /// The programs in the compilation cache and the ones that a lifecycle executes never do.
     #[inline]
     pub(crate) fn profile_guidance(&self) -> Option<&ProfileGuidedProgram> {
         self.profile_guidance.as_ref()
@@ -504,6 +500,12 @@ impl CompiledProgram {
     #[inline]
     pub(crate) fn requires_stateful_call(&self) -> bool {
         !self.invocation_metadata.reference_states.is_empty()
+    }
+
+    /// Returns whether this compiled program's PJRT compilation options carry a feedback-directed profile.
+    #[inline]
+    pub(crate) fn has_feedback_directed_profile(&self) -> bool {
+        self.invocation_metadata.has_feedback_directed_profile()
     }
 
     /// Validates the count and types of the public `outputs`, including their shardings.
@@ -804,6 +806,15 @@ impl ProgramInvocationMetadata {
     #[inline]
     pub fn pjrt_compilation_options(&self) -> &PjrtCompilationOptions {
         &self.pjrt_compilation_options
+    }
+
+    /// Returns whether the PJRT compilation options of this invocation carry a feedback-directed profile.
+    #[inline]
+    pub(crate) fn has_feedback_directed_profile(&self) -> bool {
+        self.pjrt_compilation_options
+            .executable_build_options
+            .as_ref()
+            .is_some_and(|build_options| !build_options.fdo_profile.is_empty())
     }
 
     /// Returns the device mesh that the program is compiled for and executes on.

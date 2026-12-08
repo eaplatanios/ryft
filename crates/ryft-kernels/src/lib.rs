@@ -211,12 +211,15 @@
 //! Verification (i.e., [`VerifiedKernel::new`], [`validate_kernel_initialization`], and the qualification that every
 //! host interpretation performs first) takes a `maximum_programs` argument, which bounds the work of enumerating grid
 //! points and is not part of the identity of a kernel. After prefetch specialization, a parameter is qualified without
-//! enumeration only when [`BlockMapping::tiling_axes`] recognizes its mapping and each grid coordinate supplies at
-//! most one block axis. For example, diagonal element starts `(i, i)` with blocks of one element yield
-//! `Some(vec![Some(0), Some(0)])`. Both block axes use coordinate `i`, so verification evaluates the
-//! mapping at every grid point. When any parameter requires enumeration, exceeding `maximum_programs` raises
-//! [`KernelInitializationError::QualificationLimit`]. When every parameter qualifies without enumeration, the grid
-//! may exceed `maximum_programs`.
+//! enumeration at every budget when [`BlockMapping::tiling_axes`] recognizes its mapping and each grid coordinate
+//! supplies at most one block axis. When the grid exceeds `maximum_programs`, a read-only or read-write parameter also
+//! qualifies without enumeration when its mapping starts are each affine in at most one input (i.e., built from
+//! `Constant`, `Add`, and `Mul` without dead instructions) and its non-atomic mutations leave at most one varying grid
+//! axis unseparated, which must then be sequential. For example, diagonal element starts `(i, i)` with blocks of one
+//! element yield `Some(vec![Some(0), Some(0)])`. That mapping qualifies without enumeration on a read-only input but
+//! still requires enumeration on a write-only output, because both block axes use coordinate `i`. When any parameter
+//! requires enumeration, exceeding `maximum_programs` raises [`KernelInitializationError::QualificationLimit`]. When
+//! every parameter qualifies without enumeration, the grid may exceed `maximum_programs`.
 //!
 //! Execution has separate bounds. [`KernelDefinition::interpret`], which the [`kernel`] callable uses for host arrays
 //! and which ordinary [`Program::interpret`](ryft_core::Program::interpret) of a [`KernelCallOperation`] uses with

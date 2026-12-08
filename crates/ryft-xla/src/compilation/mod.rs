@@ -68,20 +68,20 @@
 //!     [`AnalyzableCompilationDomain`](ryft_core::AnalyzableCompilationDomain) implementation of
 //!     [`Session`](crate::Session) caches each analysis on its program, and [`OptimizedProgram`] exposes the backend's
 //!     optimized program on explicit inspection.
-//!   - **Profile-Guided Recompilation (i.e., [`profiling`]):** [`ProfileGuidedFunction`], which
-//!     [`CompiledFunction::profile_guided`] creates, mirrors JAX's automatic Profile-Guided Latency Estimator flow
-//!     while keeping its policy (i.e., [`ProfileGuidedOptimizationOptions`]) and its
-//!     [`ProfileGuidedOptimizationPhase`] explicit. One caller at a time profiles the baseline executable while other
-//!     callers keep executing without waiting, compilation runs without holding the lifecycle lock, a compatible
-//!     optimized executable is installed only after compilation succeeds, and failure paths are bounded and observable
-//!     through [`ProfileGuidedOptimizationStatistics`]. When the mesh of a program includes devices of several
-//!     processes, every one of them profiles, and they agree through an artifact exchange (i.e., that of the
-//!     compilation cache or that of the distributed runtime of the session) on the merge of their profiles and on one
-//!     call at which all of them switch to the optimized executable, or all keep the baseline, because processes that
-//!     executed different executables for one call could hang. Every executable specialization of a function that
-//!     [`jit`] creates follows the same lifecycle on its own when the options of the function have a policy (i.e.,
-//!     through [`CompilationOptions::with_profile_guided_optimization`]), which [`jit`] takes from the session when
-//!     they have none (i.e., one set using
+//!   - **Profile-Guided Recompilation (i.e., [`profiling`]):** [`ExecutableFunction`]s returned by
+//!     [`CompiledFunction::profile_guided`] mirror JAX's automatic Profile-Guided Latency Estimator flow while keeping
+//!     its policy (i.e., [`ProfileGuidedOptimizationOptions`]) and its [`ProfileGuidedOptimizationPhase`] explicit.
+//!     One caller at a time profiles the baseline executable while other callers keep executing without waiting,
+//!     compilation runs without holding the lifecycle lock, a compatible optimized executable is installed only after
+//!     compilation succeeds, and failure paths are bounded and observable through
+//!     [`ProfileGuidedOptimizationStatistics`]. When the mesh of a program includes devices of several processes, every
+//!     one of them profiles, and they agree through an artifact exchange (i.e., that of the distributed runtime of the
+//!     session or, without one, that of the compilation cache) on the merge of their profiles and on one call at which
+//!     all of them switch to the optimized executable, or all keep the baseline, because processes that executed
+//!     different executables for one call could hang. Every executable specialization of a function that [`jit`]
+//!     creates follows the same lifecycle on its own when the options of the function have a policy (i.e., through
+//!     [`CompilationOptions::with_profile_guided_optimization`]), which [`jit`] takes from the session when they have
+//!     none (i.e., one set using
 //!     [`SessionBuilder::profile_guided_optimization`](crate::SessionBuilder::profile_guided_optimization)).
 //!     A function that [`compile`] creates follows the lifecycle when its own options have a policy.
 //!
@@ -331,8 +331,7 @@ pub use options::{
     CompilationOptions, ExtentBucketing, FeedbackDirectedProfile, InputExtentBucketing, SessionCompilationOptions,
 };
 pub use profiling::{
-    ProfileGuidedFunction, ProfileGuidedOptimizationOptions, ProfileGuidedOptimizationPhase,
-    ProfileGuidedOptimizationStatistics,
+    ProfileGuidedOptimizationOptions, ProfileGuidedOptimizationPhase, ProfileGuidedOptimizationStatistics,
 };
 pub use programs::{
     CompiledProgram, LoweredProgram, OptimizedProgram, OptimizedProgramFormat, ProgramInvocationMetadata,
@@ -403,6 +402,9 @@ pub enum CompilationError {
          `{expected}`"
     )]
     ExecutableMemoryKindMismatch { side: ProgramBoundarySide, index: usize, expected: String, actual: String },
+
+    #[error("feedback-directed profile collection failed: {reason}")]
+    ProfileCollectionFailed { reason: String },
 
     #[error("failed to encode compilation data: {reason}")]
     EncodingFailed { reason: String },

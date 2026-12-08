@@ -81,8 +81,10 @@
 //!     bounded loops. Its `maximum_programs` argument bounds only grid enumeration during qualification. After scalar
 //!     prefetch specialization, qualification evaluates a parameter's mapping at every grid point when
 //!     [`BlockMapping::tiling_axes`](crate::mappings::BlockMapping::tiling_axes) cannot recognize it or when multiple
-//!     block axes use the same grid coordinate (e.g., the diagonal element starts `(i, i)`). Ordinary
-//!     [`Program::interpret`](ryft_core::Program::interpret) of a `kernel_call` takes the same path with
+//!     block axes use the same grid coordinate (e.g., the diagonal element starts `(i, i)`). A grid larger than
+//!     `maximum_programs` is not enumerated for a parameter that is not write-only and whose starts are single-input
+//!     affine, as the diagonal ones are, under the conditions of [launch qualification](crate::initialization).
+//!     Ordinary [`Program::interpret`](ryft_core::Program::interpret) of a `kernel_call` takes the same path with
 //!     [`DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS`].
 //!   - [`KernelDefinition::interpret_with_limits`] caps both the number of grid points, whether or not qualification
 //!     enumerates them, and the number of replay steps (i.e., operation bindings and region entries) across the whole
@@ -513,11 +515,14 @@ where
     /// no input and [`KernelParameterAccess::ReadOnly`] parameters produce no result. A failure never publishes a
     /// partially updated array or mutates an input. After scalar prefetch specialization, qualification enumerates
     /// the grid for a parameter only when [`BlockMapping::tiling_axes`](crate::mappings::BlockMapping::tiling_axes)
-    /// cannot recognize its mapping or when multiple block axes use the same grid coordinate. For example, with unit
-    /// blocks and diagonal element starts `(i, i)`, both block axes use `i`, so qualification enumerates the grid.
-    /// Grid points are not capped when no parameter requires enumeration, and replay has no step limit because kernel
-    /// bodies admit only bounded loops. Use [`Self::interpret_with_limits`] or [`Self::interpret_with_options`] to
-    /// bound both.
+    /// cannot recognize its mapping or when multiple block axes use the same grid coordinate. Even then, a grid larger
+    /// than `maximum_programs` is not enumerated for a parameter that is not write-only and whose starts are
+    /// single-input affine, under the conditions of [launch qualification](crate::initialization). For example, with
+    /// unit blocks and diagonal element starts `(i, i)`, both block axes use `i`. A read-only parameter with that
+    /// mapping qualifies with any `maximum_programs`, while a write-only one requires enumerating the grid, because
+    /// the union of its windows must cover the output. Grid points are not capped when no parameter requires
+    /// enumeration, and replay has no step limit because kernel bodies admit only bounded loops. Use
+    /// [`Self::interpret_with_limits`] or [`Self::interpret_with_options`] to bound both.
     ///
     /// # Parameters
     ///
@@ -1952,7 +1957,7 @@ mod tests {
         WhileOperation,
     };
 
-    use crate::authoring::{MappingExpression, ParameterWindow, mapped_call, whole_array_parameter};
+    use crate::authoring::{MappingExpression, ParameterWindow, mapped_call, whole_array_parameter, zeros};
     use crate::calls::{KernelError, KernelParameter};
     use crate::grids::{Grid, GridAxis, GridExecution};
     use crate::mappings::BlockMapping;
@@ -2914,8 +2919,8 @@ mod tests {
 
     #[test]
     fn test_kernel_definition_interpret_budget_repeated_axes() {
-        // Copies the diagonal of a 3 by 3 matrix into a 3 by 1 matrix. Both block axes of the source use the grid
-        // coordinate `i` in their recognized element starts `(i, i)`, so qualification enumerates the 3 grid points.
+        // Copies the diagonal of a 3 by 3 matrix into a 3 by 1 matrix. The read-only source qualifies via single-input
+        // affine starts even when `maximum_programs` is zero.
         let operation = mapped_call(
             Grid::new(vec![GridAxis::new(Dimension::Static(3), GridExecution::Parallel)]).unwrap(),
             vec![
@@ -2949,15 +2954,41 @@ mod tests {
         })
         .unwrap();
 
-        // The grid is accepted at the bound and rejected below it.
         let input = Array::matrix(3, 3, vec![1i32, 2, 3, 4, 5, 6, 7, 8, 9]).unwrap();
         assert_eq!(
-            definition.interpret(vec![input.clone()], 3),
+            definition.interpret(vec![input.clone()], 0),
             Ok(vec![Array::matrix(3, 1, vec![1i32, 5, 9]).unwrap()]),
         );
+
+        // A write-only output whose block axes repeat a grid coordinate still requires enumeration and fails below the
+        // grid size.
+        let diagonal_write = mapped_call(
+            Grid::new(vec![GridAxis::new(Dimension::Static(3), GridExecution::Parallel)]).unwrap(),
+            vec![(
+                ArrayType::new_static(DataType::I32, [3, 3]),
+                KernelParameterAccess::WriteOnly,
+                ParameterWindow::ElementStarts {
+                    block_shape: vec![1, 1],
+                    boundary: BoundaryPolicy::InBounds,
+                    starts: vec![MappingExpression::GridCoordinate(0), MappingExpression::GridCoordinate(0)],
+                },
+            )],
+            vec![],
+        )
+        .unwrap();
+        let diagonal_write_definition: KernelDefinition =
+            KernelDefinition::trace(diagonal_write, |(references, _coordinates)| {
+                let zero = zeros::<i32, _>(references[0].context(), [1, 1])?;
+                references[0].write(&zero)
+            })
+            .unwrap();
         assert_eq!(
-            definition.interpret(vec![input], 2),
+            diagonal_write_definition.interpret(vec![], 2),
             Err(ProgramError::custom(KernelInitializationError::QualificationLimit { programs: 3, maximum: 2 })),
+        );
+        assert_eq!(
+            diagonal_write_definition.interpret(vec![], 3),
+            Err(ProgramError::custom(KernelInitializationError::IncompleteOutput { parameter: 0 })),
         );
     }
 

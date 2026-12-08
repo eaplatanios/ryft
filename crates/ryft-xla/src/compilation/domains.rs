@@ -4,12 +4,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use ryft_core::{
-    ArrayOperation, ArrayType, CALL_OPERATION_NAME, CallOperation, CapturePlacement, CompilationArtifactExchangePolicy,
-    CompilationCacheDomain, CompilationDomain, Device, DeviceMesh, Dimension, DimensionFromScalarOperation,
-    DimensionVariable, DispatchInputs, DispatchKeyDifference, ExternalReferenceBinding, FlatProgram, LogicalMesh,
-    Operation as CoreOperation, OperationPayloadProjection, PLACE_OPERATION_NAME, Parameterized, PlaceOperation,
-    PlacementRequest, ProgramError, SHARD_MAP_OPERATION_NAME, Sharding, ShardingDimension, ShardingError,
-    StagedProgram, Type as CoreType, TypeError, Typed, TypedProgram,
+    ArrayOperation, ArrayType, CALL_OPERATION_NAME, CallOperation, CapturePlacement, CompilationCacheDomain,
+    CompilationDomain, Device, DeviceMesh, Dimension, DimensionFromScalarOperation, DimensionVariable, DispatchInputs,
+    DispatchKeyDifference, ExternalReferenceBinding, FlatProgram, LogicalMesh, Operation as CoreOperation,
+    OperationPayloadProjection, PLACE_OPERATION_NAME, Parameterized, PlaceOperation, PlacementRequest, ProgramError,
+    SHARD_MAP_OPERATION_NAME, Sharding, ShardingDimension, ShardingError, StagedProgram, Type as CoreType, TypeError,
+    Typed, TypedProgram,
 };
 use ryft_pjrt::Program as PjrtProgram;
 use ryft_pjrt::protos::{CompilationOptions as PjrtCompilationOptions, OpShardingType, OptionOverride, OptionValue};
@@ -398,17 +398,33 @@ impl Session {
         Ok((dispatch, constants))
     }
 
-    /// Adds the PJRT compilation option overrides that sharing compiled artifacts through the compilation cache of this
-    /// session requires to `options`. `Lowering calls this before it derives the keys of a program, so that the keys
-    /// cover these overrides.
-    pub(crate) fn resolve_artifact_sharing_options(&self, options: &mut PjrtCompilationOptions) {
+    /// Adds the PJRT compilation option overrides required for multi-process GPU compilations to `options`. Lowering
+    /// calls this before it derives the keys of a program, so that every rank computes identical keys.
+    pub(crate) fn resolve_multi_process_gpu_options(&self, mesh: &DeviceMesh, options: &mut PjrtCompilationOptions) {
         let cache = self.compilation_cache();
         let platform = self.client().platform_name();
-        disable_sharded_auto_tuning_for_artifact_sharing(
+
+        let shares_artifacts = cache.artifact_exchange_policy().timeout().is_some()
+            && cache.artifact_exchange().is_some_and(|exchange| exchange.process_count() > 1);
+
+        let runtime_is_multi_process = self.distributed_runtime().is_some_and(|runtime| runtime.process_count() > 1);
+
+        let mesh_is_multi_process = mesh.devices().first().is_some_and(|first| {
+            mesh.devices()[1..].iter().any(|device| device.process_index() != first.process_index())
+        });
+
+        let target_is_multi_process = self.target().ok().is_some_and(|target| {
+            target.devices().first().is_some_and(|first| {
+                target.devices()[1..]
+                    .iter()
+                    .any(|device| device.device().process_index() != first.device().process_index())
+            })
+        });
+
+        disable_sharded_auto_tuning_for_multi_process_gpu(
             options,
             platform.as_deref().unwrap_or_default(),
-            cache.artifact_exchange().map(|exchange| exchange.process_count()),
-            cache.artifact_exchange_policy(),
+            shares_artifacts || runtime_is_multi_process || mesh_is_multi_process || target_is_multi_process,
         );
     }
 
@@ -660,7 +676,7 @@ impl Session {
         );
 
         self.client().resolve_shardy_debug_options(&mut compilation_options);
-        self.resolve_artifact_sharing_options(&mut compilation_options);
+        self.resolve_multi_process_gpu_options(options.mesh(), &mut compilation_options);
 
         // The program is already pruned, and its boundary is the one that the phases above resolved.
         let lowered_capture_count = inputs.capture_count();
@@ -1771,11 +1787,10 @@ impl CompilationDomain for Session {
         let compiled = self.compilation_cache().compile(self, program)?;
 
         // A lowering with a profile-guided optimization policy gets its own profiling and recompilation lifecycle over
-        // the executable of the cache, which keeps the plain program. A program with reference states executes through
-        // the stateful call surface, which does not follow a lifecycle, and a lowering that already carries a profile
-        // keeps the profile that its caller chose.
+        // the executable of the cache, which keeps the plain program. A lowering that already carries a profile keeps
+        // the profile that its caller chose.
         let compiled = match program.profile_guided_optimization() {
-            Some(options) if !compiled.requires_stateful_call() && !program.has_feedback_directed_profile() => {
+            Some(options) if !program.has_feedback_directed_profile() => {
                 // A session with a policy of its own validated its client when it was built.
                 if self.profile_guided_optimization().is_none() {
                     validate_profile_guided_client(self.client())?;
@@ -2113,23 +2128,19 @@ fn validate_even_sharding(
 /// Name of the XLA option that splits the auto-tuning of a GPU compilation among the processes that compile it.
 const SHARDED_AUTO_TUNING_OPTION: &str = "xla_gpu_shard_autotuning";
 
-/// Turns sharded auto-tuning off in `options` when the compilation cache shares compiled artifacts between processes
-/// (i.e., when its artifact exchange spans `exchange_process_count` processes, more than one, and `policy` is not
-/// [`CompilationArtifactExchangePolicy::Disabled`]) and `platform` is CUDA or ROCm, unless `options` already sets that
-/// option. With sharded auto-tuning, which XLA enables by default, every process auto-tunes a share of the fusions of a
-/// module and waits during its compilation for the results of the other processes, which they only produce when they
-/// compile the same module. When compiled artifacts are shared, only the leader compiles while the other processes wait
-/// for its artifact, so the leader would wait for them until their exchange timeout. The leader therefore auto-tunes
-/// every fusion itself.
-fn disable_sharded_auto_tuning_for_artifact_sharing(
+/// Turns sharded auto-tuning off in `options` when `multi_process` is `true` and `platform` is CUDA or ROCm, unless
+/// `options` already sets that option. With sharded auto-tuning, which XLA enables by default, every process auto-tunes
+/// a share of the fusions of a module and waits during its compilation for the results of the other processes through
+/// the distributed key-value store, which they only produce when they compile the same module. Any asymmetric cache
+/// hit, artifact-sharing follower wait, or single-rank compilation would therefore stall in `ConfigAssigner` unless
+/// sharded auto-tuning is disabled uniformly across ranks.
+fn disable_sharded_auto_tuning_for_multi_process_gpu(
     options: &mut PjrtCompilationOptions,
     platform: &str,
-    exchange_process_count: Option<usize>,
-    policy: CompilationArtifactExchangePolicy,
+    multi_process: bool,
 ) {
-    let shares_artifacts = policy.timeout().is_some() && exchange_process_count.is_some_and(|count| count > 1);
     let auto_tunes_on_gpu = platform.eq_ignore_ascii_case("cuda") || platform.eq_ignore_ascii_case("rocm");
-    if shares_artifacts && auto_tunes_on_gpu {
+    if multi_process && auto_tunes_on_gpu {
         options
             .environment_option_overrides
             .entry(SHARDED_AUTO_TUNING_OPTION.to_string())
@@ -7460,15 +7471,14 @@ mod tests {
         let (compiled, _) = CompilationDomain::compile(&session, &lowered).unwrap();
         assert!(compiled.profile_guidance().is_none());
 
-        // A program that binds external references executes through the stateful call surface, which follows no
-        // lifecycle.
+        // A program that binds external references also receives a profile-guided optimization lifecycle.
         let program = external_reference_read_program(replicated_vector_type(&mesh, 2));
         let lowered = session
             .lower_program(&program, 0, &CompilationOptions::new(mesh.clone()))
             .unwrap()
             .with_profile_guided_optimization(Some(policy));
         let (compiled, _) = CompilationDomain::compile(&session, &lowered).unwrap();
-        assert!(compiled.profile_guidance().is_none());
+        assert_eq!(compiled.profile_guidance().map(ProfileGuidedProgram::options), Some(policy));
 
         // A session without a policy has not validated its client, so compiling validates it.
         let session = Session::builder().client(client).build().unwrap();
@@ -7513,14 +7523,15 @@ mod tests {
             assert!((output[0] - 0.5f32.sin()).abs() < 1e-5 && (output[1] - 1.0f32.sin()).abs() < 1e-5);
         };
 
-        // Only executions of the handle that carries the lifecycle go through it. The CPU client cannot profile, so
-        // they execute the baseline.
+        // Only executions of the handle that carries the lifecycle go through it. Call 0 warms up the baseline, and
+        // Call 1 attempts profiling (which fails on CPU).
         execute(&dispatched);
         execute(&dispatched);
         execute(&compiled);
         let statistics = guidance.statistics();
         assert_eq!((statistics.executions(), statistics.baseline_executions()), (2, 2));
-        assert_eq!((statistics.profile_attempts(), statistics.profiling_failures()), (2, 2));
+        assert_eq!(statistics.warmup_executions(), 1);
+        assert_eq!((statistics.profile_attempts(), statistics.profiling_failures()), (1, 1));
     }
 
     #[test]
@@ -7685,9 +7696,9 @@ mod tests {
             staged.lower(&required_consumer).unwrap().compile(&required_consumer),
             Err(Error::Core(core_error)) if matches!(
                 core_error.as_ref(),
-                CoreError::Program(ProgramError::InvalidArgument { message })
-                    if *message == "compilation artifact exchange requirement was not satisfied: received compilation \
-                        artifact is incompatible: incompatible XLA executable: cached executable has \
+                CoreError::Program(error)
+                    if error.to_string() == "compilation artifact exchange requirement was not satisfied: received \
+                        compilation artifact is incompatible: incompatible XLA executable: cached executable has \
                         incompatible donation flags",
             ),
         ));
@@ -7771,12 +7782,9 @@ mod tests {
     }
 
     #[test]
-    fn test_disable_sharded_auto_tuning_for_artifact_sharing() {
-        let prefer = CompilationArtifactExchangePolicy::PreferSharing { timeout: Duration::from_secs(1) };
-        let require = CompilationArtifactExchangePolicy::RequireSharing { timeout: Duration::from_secs(1) };
-        let disabled = CompilationArtifactExchangePolicy::Disabled;
-        let resolve = |mut options: PjrtCompilationOptions, platform, exchange_process_count, policy| {
-            disable_sharded_auto_tuning_for_artifact_sharing(&mut options, platform, exchange_process_count, policy);
+    fn test_disable_sharded_auto_tuning_for_multi_process_gpu() {
+        let resolve = |mut options: PjrtCompilationOptions, platform, multi_process| {
+            disable_sharded_auto_tuning_for_multi_process_gpu(&mut options, platform, multi_process);
             options
         };
         let with_sharded_auto_tuning = |enabled| {
@@ -7789,23 +7797,22 @@ mod tests {
         };
         let default = PjrtCompilationOptions::default();
 
-        // Sharing compiled artifacts between processes on a GPU turns sharded auto-tuning off.
-        assert_eq!(resolve(default.clone(), "cuda", Some(2), prefer), with_sharded_auto_tuning(false));
-        assert_eq!(resolve(default.clone(), "ROCm", Some(3), require), with_sharded_auto_tuning(false));
+        // Multi-process compilations on CUDA or ROCm turn sharded auto-tuning off by default.
+        assert_eq!(resolve(default.clone(), "cuda", true), with_sharded_auto_tuning(false));
+        assert_eq!(resolve(default.clone(), "ROCm", true), with_sharded_auto_tuning(false));
 
-        // Sessions that do not share compiled artifacts between processes, and other platforms, keep their options.
-        assert_eq!(resolve(default.clone(), "cuda", Some(2), disabled), default);
-        assert_eq!(resolve(default.clone(), "cuda", Some(1), require), default);
-        assert_eq!(resolve(default.clone(), "cuda", None, require), default);
-        assert_eq!(resolve(default.clone(), "cpu", Some(2), require), default);
+        // Single-process compilations and non-GPU platforms keep their options.
+        assert_eq!(resolve(default.clone(), "cuda", false), default);
+        assert_eq!(resolve(default.clone(), "ROCm", false), default);
+        assert_eq!(resolve(default.clone(), "cpu", true), default);
 
         // A value that the caller set wins.
-        assert_eq!(resolve(with_sharded_auto_tuning(true), "cuda", Some(2), require), with_sharded_auto_tuning(true));
+        assert_eq!(resolve(with_sharded_auto_tuning(true), "cuda", true), with_sharded_auto_tuning(true));
     }
 
     #[test]
-    fn test_session_resolve_artifact_sharing_options() {
-        // Lowering for a CPU session that shares compiled artifacts leaves the options of its programs unchanged.
+    fn test_session_resolve_multi_process_gpu_options() {
+        // Lowering for a CPU session that spans processes leaves the options of its programs unchanged.
         struct UnusedExchange;
 
         impl CompilationArtifactExchange for UnusedExchange {
@@ -7827,13 +7834,19 @@ mod tests {
         }
 
         let policy = CompilationArtifactExchangePolicy::RequireSharing { timeout: Duration::from_secs(1) };
+        let client = cpu_client(1);
+        let mesh = DeviceMesh::new(
+            LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Auto).unwrap()]).unwrap(),
+            vec![Device::new(0, 0), Device::new(1, 1)],
+        )
+        .unwrap();
         let session = Session::builder()
-            .client(cpu_client(1))
+            .client(client)
             .compilation_cache(CompilationCache::new().with_artifact_exchange(Arc::new(UnusedExchange), policy))
             .build()
             .unwrap();
         let mut options = PjrtCompilationOptions::default();
-        session.resolve_artifact_sharing_options(&mut options);
+        session.resolve_multi_process_gpu_options(&mesh, &mut options);
         assert_eq!(options, PjrtCompilationOptions::default());
     }
 

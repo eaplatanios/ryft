@@ -1220,7 +1220,8 @@ impl<'o, C: CompilationCacheDomain> CompilationCache<'o, C> {
     }
 
     /// Publishes the serialized `artifact` through the exchange leader. Publication failures are fatal only when the
-    /// policy requires sharing. Publication durations deliberately stay out of the exchange duration counter, which
+    /// policy requires sharing. A failure that repeating the publication cannot lift is also published to the followers
+    /// as a terminal failure. Publication durations deliberately stay out of the exchange duration counter, which
     /// tracks time spent obtaining artifacts.
     fn publish_to_exchange(&self, exchange: ActiveExchange<'_>, artifact: &[u8]) -> Result<(), C::Error> {
         let publish_start = Instant::now();
@@ -1243,7 +1244,19 @@ impl<'o, C: CompilationCacheDomain> CompilationCache<'o, C> {
                     },
                     duration: publish_start.elapsed(),
                 });
-                self.require_exchange_or_record_fallback(error.to_string().as_str(), error.is_transient())
+
+                // A rejection that repeating the publication cannot lift would leave the followers waiting for an
+                // artifact that never arrives, and their timeout would tell them to try again. They are told the
+                // reason instead. A failure that the exchange already holds for the key needs no second record, and
+                // a transient failure gets none, because a record for the key cannot be replaced once the leader can
+                // publish again.
+                let message = error.to_string();
+                if !error.is_transient() && !matches!(error, CompilationArtifactExchangeError::LeaderFailed { .. }) {
+                    let cause = CompilationStepError::WriteFailed { message: message.clone() };
+                    self.publish_failure_to_exchange(exchange, cause, message.as_str());
+                }
+
+                self.require_exchange_or_record_fallback(message.as_str(), error.is_transient())
             }
         }
     }
@@ -2321,6 +2334,7 @@ mod tests {
         receive_fails: AtomicBool,
         receive_incompatible: AtomicBool,
         publish_fails: AtomicBool,
+        publish_incompatible: AtomicBool,
         failure_publish_fails: AtomicBool,
     }
 
@@ -2365,8 +2379,16 @@ mod tests {
                     message: "expected publish failure".to_string(),
                 });
             }
+
+            if self.state.publish_incompatible.load(Ordering::Relaxed) {
+                return Err(CompilationArtifactExchangeError::Incompatible {
+                    message: "expected publish incompatibility".to_string(),
+                });
+            }
+
             self.state.artifacts.lock().unwrap().insert(key.to_vec(), Ok(artifact.to_vec()));
             self.state.ready.notify_all();
+
             Ok(())
         }
 
@@ -3551,7 +3573,7 @@ mod tests {
         let state = Arc::new(TestExchangeState::default());
         state.publish_fails.store(true, Ordering::Relaxed);
         let context = CompilationCache::<TestDomain>::new().with_event_capacity(8).with_artifact_exchange(
-            Arc::new(TestExchange::new(0, state)),
+            Arc::new(TestExchange::new(0, Arc::clone(&state))),
             CompilationArtifactExchangePolicy::PreferSharing { timeout: Duration::from_secs(1) },
         );
         assert_eq!(
@@ -3579,6 +3601,56 @@ mod tests {
         );
         // Exchange duration includes compatibility validation and excludes the failed publication.
         assert_eq!(context.statistics().exchange_duration, context.recent_events()[1].duration);
+        // The failure is transient, so the leader leaves the key empty for a later publication.
+        assert!(state.artifacts.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_compilation_cache_with_artifact_exchange_publishes_leader_publication_rejection() {
+        // The exchange rejects the artifact of the leader for good (e.g., because it exceeds a size limit), so the
+        // leader publishes the reason. Its followers then fail with that reason, which they do not retry, instead of
+        // waiting for an artifact until their deadline.
+        let state = Arc::new(TestExchangeState::default());
+        state.publish_incompatible.store(true, Ordering::Relaxed);
+        let policy = CompilationArtifactExchangePolicy::RequireSharing { timeout: Duration::from_secs(30) };
+        let rejection = "compilation artifact exchange is incompatible: expected publish incompatibility";
+        let leader_context = CompilationCache::<TestDomain>::new()
+            .with_event_capacity(16)
+            .with_artifact_exchange(Arc::new(TestExchange::new(0, Arc::clone(&state))), policy);
+        assert_eq!(
+            compile_with(&leader_context, &TestDomain::persistent(), 9, move || Ok(TestCompiledProgram(59))).err(),
+            Some(ProgramError::custom(CompilationArtifactExchangeRequirementError {
+                message: rejection.to_string(),
+                is_transient: false,
+            })),
+        );
+        assert_eq!(
+            event_steps(&leader_context)[3..],
+            [
+                CompilationStep::ExchangePublish {
+                    outcome: CompilationStepOutcome::Failed(CompilationStepError::WriteFailed {
+                        message: rejection.to_string(),
+                    }),
+                },
+                CompilationStep::ExchangeFailureNotification {
+                    cause: CompilationStepError::WriteFailed { message: rejection.to_string() },
+                    outcome: CompilationStepOutcome::Succeeded,
+                },
+            ],
+        );
+
+        let follower_context =
+            CompilationCache::<TestDomain>::new().with_artifact_exchange(Arc::new(TestExchange::new(1, state)), policy);
+        let start = Instant::now();
+        assert_eq!(
+            compile_with(&follower_context, &TestDomain::persistent(), 9, move || Ok(TestCompiledProgram(59))).err(),
+            Some(ProgramError::custom(CompilationArtifactExchangeRequirementError {
+                message: format!("compilation artifact exchange leader failed: {rejection}"),
+                is_transient: false,
+            })),
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(follower_context.statistics().compilations, 0);
     }
 
     #[test]

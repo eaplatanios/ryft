@@ -8,9 +8,10 @@ use prost::Message;
 use sha2::{Digest, Sha256};
 
 use ryft_core::{Device, DeviceMesh, Parameterized, Sharding};
+use ryft_pjrt::extensions::profiler::FeedbackDirectedProfile as PjrtFeedbackDirectedProfile;
 use ryft_pjrt::protos::{
     AutoTuneReferenceKey, AutoTuneResultKey, CompilationOptions as PjrtCompilationOptions, ComputationDeviceAssignment,
-    DebugOptions, DeviceAssignment, ExecutableCompilationOptions, OptionOverride, OptionValue,
+    DebugOptions, DeviceAssignment, ExecutableCompilationOptions, OptionOverride, OptionValue, XSpace,
 };
 use ryft_pjrt::{Client, Error as PjrtError, Program};
 
@@ -67,10 +68,41 @@ impl FeedbackDirectedProfile {
         Self { bytes: bytes.into().into(), version: 0 }
     }
 
-    /// Loads a serialized [`FeedbackDirectedProfile`] from the provided [`Path`].
+    /// Loads a serialized [`FeedbackDirectedProfile`] from the provided [`Path`]. Saved `.pb` files hold raw XLA
+    /// `ProfiledInstructionsProto` bytes without framing, so the loaded profile has [`Self::version`] `0` until
+    /// [`Self::with_version`] is called.
     #[inline]
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, Error> {
         Ok(Self::new(std::fs::read(path)?))
+    }
+
+    /// Converts an XProf [`XSpace`] trace into a [`FeedbackDirectedProfile`] with [`Self::version`] `0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if OpenXLA cannot convert `x_space` or if `x_space` contains no measured instruction costs.
+    pub fn from_x_space(x_space: &XSpace) -> Result<Self, Error> {
+        let profile = PjrtFeedbackDirectedProfile::from_x_space(x_space)?;
+        if profile.bytes().is_empty() {
+            return Err(PjrtError::invalid_argument("profiler trace contains no instruction costs").into());
+        }
+        Ok(Self::new(profile.bytes().to_vec()))
+    }
+
+    /// Aggregates per-instruction costs across `profiles` at the `percentile`-th percentile (i.e., `0..=100`),
+    /// returning a [`FeedbackDirectedProfile`] with [`Self::version`] `0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `profiles` is empty, `percentile` exceeds `100`, or any profile payload cannot be parsed by
+    /// OpenXLA.
+    pub fn aggregate(profiles: &[Self], percentile: u8) -> Result<Self, Error> {
+        let pjrt_profiles = profiles
+            .iter()
+            .map(|profile| PjrtFeedbackDirectedProfile::from_bytes(profile.bytes()))
+            .collect::<Vec<_>>();
+        let aggregated = PjrtFeedbackDirectedProfile::aggregated(pjrt_profiles.as_slice(), percentile)?;
+        Ok(Self::new(aggregated.bytes().to_vec()))
     }
 
     /// Sets the XLA compilation profile version associated with this [`FeedbackDirectedProfile`].
@@ -98,7 +130,8 @@ impl FeedbackDirectedProfile {
         Sha256::digest(self.bytes()).into()
     }
 
-    /// Writes the opaque profile bytes to `path`.
+    /// Writes the raw opaque profile bytes to `path` without version framing (use [`Self::with_version`] after
+    /// [`Self::from_file`] when restoring a non-zero version).
     #[inline]
     pub fn write_to_file(&self, path: impl AsRef<Path>) -> Result<(), Error> {
         std::fs::write(path, self.bytes())?;
@@ -636,26 +669,25 @@ impl CompilationOptions {
         self
     }
 
-    /// Sets the policy with which a function that is compiled with these options profiles its own executions,
-    /// recompiles itself with the aggregated profile, and then executes the optimized executable. A function of
-    /// [`compile`](crate::compile) follows it, and so does every executable specialization of a function of
-    /// [`jit`](crate::jit), for which the policy replaces that of the session. Only a function of [`jit`](crate::jit)
-    /// follows the policy of its session when its options have none. Refer to
+    /// Sets the policy with which a function that is compiled with these options profiles its own synchronous
+    /// executions, recompiles itself with the aggregated profile, and then executes the optimized executable.
+    /// Functions of [`compile`](crate::compile) and [`compile_statefully`](crate::compile_statefully) follow it, and
+    /// so does every executable specialization of [`jit`](crate::jit) and [`jit_statefully`](crate::jit_statefully),
+    /// for which the policy replaces that of the session. Refer to
     /// [`SessionBuilder::profile_guided_optimization`](crate::SessionBuilder::profile_guided_optimization) for the
     /// lifecycle and for the executions that follow it. The policy is not part of the cache key of a compilation,
     /// so functions with and without one share their baseline executables.
     ///
-    /// A function of [`compile`](crate::compile) reports its lifecycle through
-    /// [`CompiledFunction::profile_guided_optimization`](crate::CompiledFunction::profile_guided_optimization) and
-    /// rejects [`ExecutableFunction::execute_async`](crate::ExecutableFunction::execute_async). The functions that it
-    /// derives (e.g., [`CompiledFunction::gradient`](crate::CompiledFunction::gradient)) keep the policy, and each
-    /// of them follows a lifecycle of its own.
-    /// [`CompiledFunction::profile_guided`](crate::CompiledFunction::profile_guided) gives the same lifecycle to a
-    /// function that was compiled without a policy. [`compile_statefully`](crate::compile_statefully) and
-    /// [`jit_statefully`](crate::jit_statefully) reject options that have a policy with
-    /// [`CompilationError::InvalidOptions`](crate::CompilationError::InvalidOptions), because stateful executions
-    /// follow no lifecycle. In a session without a policy, compiling fails when the client of the session cannot
-    /// profile, which requires a CUDA or ROCm platform and the PJRT profiler extension.
+    /// Synchronous calls (i.e., [`ExecutableFunction::execute`](crate::ExecutableFunction::execute) and
+    /// [`Session::execute_statefully_and_wait`](crate::Session::execute_statefully_and_wait)) run warmup and collect
+    /// runtime profiles, while asynchronous submissions (i.e.,
+    /// [`ExecutableFunction::execute_async`](crate::ExecutableFunction::execute_async) and
+    /// [`Session::execute_statefully`](crate::Session::execute_statefully)) participate in cross-process executable
+    /// selection and submit the active baseline or optimized executable without blocking on device completion.
+    /// [`CompiledFunction::profile_guided`](crate::CompiledFunction::profile_guided) and
+    /// [`StatefulCompiledFunction::profile_guided`](crate::StatefulCompiledFunction::profile_guided) attach the same
+    /// lifecycle to functions compiled without a policy. In a session without a policy, compiling fails when the client
+    /// of the session cannot profile, which requires a CUDA or ROCm platform and the PJRT profiler extension.
     #[inline]
     pub fn with_profile_guided_optimization(mut self, options: ProfileGuidedOptimizationOptions) -> Self {
         self.profile_guided_optimization = Some(options);
@@ -1401,9 +1433,49 @@ mod tests {
         let path = directory.path().join("profile.pb");
         let profile = FeedbackDirectedProfile::new(vec![1, 2, 3, 4]).with_version(7);
         profile.write_to_file(&path).unwrap();
-        let restored = FeedbackDirectedProfile::from_file(&path).unwrap().with_version(7);
+        let unversioned = FeedbackDirectedProfile::from_file(&path).unwrap();
+        assert_eq!(unversioned.version(), 0);
+        let restored = unversioned.with_version(7);
         assert_eq!(restored, profile);
         assert_eq!(restored.digest(), profile.digest());
+    }
+
+    #[test]
+    fn test_feedback_directed_profile_from_x_space_and_aggregate() {
+        // An empty `XSpace` contains no measured instruction costs and is rejected explicitly.
+        assert!(matches!(
+            FeedbackDirectedProfile::from_x_space(&XSpace::default()),
+            Err(Error::Pjrt(PjrtError::InvalidArgument { message, .. }))
+                if message == "profiler trace contains no instruction costs",
+        ));
+
+        // Aggregating profiles validates bounds and merges instruction costs at the requested percentile with version
+        // `0`.
+        assert!(matches!(
+            FeedbackDirectedProfile::aggregate(&[], 50),
+            Err(Error::Pjrt(PjrtError::InvalidArgument { message, .. }))
+                if message == "at least one feedback-directed optimization profile is required",
+        ));
+        assert!(matches!(
+            FeedbackDirectedProfile::aggregate(&[FeedbackDirectedProfile::new(Vec::new())], 101),
+            Err(Error::Pjrt(PjrtError::InvalidArgument { message, .. }))
+                if message == "feedback-directed optimization percentile must be in 0..=100",
+        ));
+
+        fn encode_instruction_cost(name: &str, cost: f64) -> FeedbackDirectedProfile {
+            let mut cost_entry = Vec::new();
+            prost::encoding::string::encode(1, &name.to_string(), &mut cost_entry);
+            prost::encoding::double::encode(2, &cost, &mut cost_entry);
+            let mut proto = Vec::new();
+            prost::encoding::bytes::encode(1, &cost_entry, &mut proto);
+            FeedbackDirectedProfile::new(proto)
+        }
+
+        let slow = encode_instruction_cost("fusion.1", 8.0);
+        let fast = encode_instruction_cost("fusion.1", 2.0);
+        let aggregated = FeedbackDirectedProfile::aggregate(&[fast, slow.clone()], 100).unwrap();
+        assert_eq!(aggregated.version(), 0);
+        assert_eq!(aggregated, FeedbackDirectedProfile::aggregate(std::slice::from_ref(&slow), 100).unwrap(),);
     }
 
     #[test]

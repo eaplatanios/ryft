@@ -547,26 +547,60 @@ impl DistributedCompilationArtifactExchange {
     ///
     /// # Errors
     ///
-    /// Returns [`CompilationArtifactExchangeError::LeaderFailed`] when a terminal failure is published for `key`. The
-    /// store never overwrites values, so no artifact can replace that failure, and a publication for `key` reports it
-    /// as a receiver of the key would.
+    /// Returns the error that [`Self::artifact_manifest`] reports for a stored manifest that holds no artifact which
+    /// this process can receive. The store never overwrites values, so no artifact can replace that manifest, and a
+    /// publication for `key` reports it as a receiver of the key would.
     fn is_published(&self, key: &[u8]) -> Result<bool, CompilationArtifactExchangeError> {
-        let manifest = match self.runtime.key_value_store.try_get(&self.key(key, b"manifest")) {
-            Ok(manifest) => manifest,
-            Err(ryft_pjrt::Error::NotFound { .. }) => return Ok(false),
-            Err(error) => return Err(CompilationArtifactExchangeError::Failed { message: error.to_string() }),
-        };
-
-        let manifest: CompilationArtifactManifest = serde_json::from_slice(manifest.as_slice()).map_err(|error| {
-            CompilationArtifactExchangeError::Incompatible {
-                message: format!("failed to decode artifact manifest: {error}"),
-            }
-        })?;
-
-        match manifest.failure {
-            None => Ok(true),
-            Some(message) => Err(CompilationArtifactExchangeError::LeaderFailed { message }),
+        match self.runtime.key_value_store.try_get(&self.key(key, b"manifest")) {
+            Ok(manifest) => self.artifact_manifest(manifest.as_slice()).map(|_| true),
+            Err(ryft_pjrt::Error::NotFound { .. }) => Ok(false),
+            Err(error) => Err(CompilationArtifactExchangeError::Failed { message: error.to_string() }),
         }
+    }
+
+    /// Decodes the stored `manifest` of a key and returns it when it describes an artifact that this process can
+    /// receive. A publisher and a receiver of the key both judge the stored manifest through this function, so they
+    /// report the same outcome for it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CompilationArtifactExchangeError::LeaderFailed`] for the manifest of a terminal failure, and
+    /// [`CompilationArtifactExchangeError::Incompatible`] for one that cannot be decoded, that uses another schema
+    /// version, or whose artifact exceeds the bounds of this exchange. The records of a key never change once they
+    /// are stored, so such a manifest stays unusable however often it is read, and callers do not retry it.
+    fn artifact_manifest(
+        &self,
+        manifest: &[u8],
+    ) -> Result<CompilationArtifactManifest, CompilationArtifactExchangeError> {
+        let manifest: CompilationArtifactManifest =
+            serde_json::from_slice(manifest).map_err(|error| CompilationArtifactExchangeError::Incompatible {
+                message: format!("failed to decode artifact manifest: {error}"),
+            })?;
+
+        if manifest.schema_version != ARTIFACT_EXCHANGE_SCHEMA_VERSION {
+            return Err(CompilationArtifactExchangeError::Incompatible {
+                message: format!("unsupported compiled artifact exchange schema {}", manifest.schema_version),
+            });
+        }
+
+        if let Some(message) = manifest.failure {
+            return Err(CompilationArtifactExchangeError::LeaderFailed { message });
+        }
+
+        let size = usize::try_from(manifest.size).map_err(|_| CompilationArtifactExchangeError::Incompatible {
+            message: "compiled artifact size overflows `usize`".to_string(),
+        })?;
+        let chunk_count =
+            usize::try_from(manifest.chunk_count).map_err(|_| CompilationArtifactExchangeError::Incompatible {
+                message: "compiled artifact chunk count overflows `usize`".to_string(),
+            })?;
+        if size > self.maximum_artifact_size || chunk_count != size.div_ceil(self.chunk_size) {
+            return Err(CompilationArtifactExchangeError::Incompatible {
+                message: "compiled artifact manifest exceeds configured bounds".to_string(),
+            });
+        }
+
+        Ok(manifest)
     }
 
     /// Stores `value` under `key` unless a value is already stored there, in which case the stored value is kept.
@@ -702,6 +736,13 @@ impl CompilationArtifactExchange for DistributedCompilationArtifactExchange {
     }
 
     fn publish(&self, key: &[u8], artifact: &[u8]) -> Result<(), CompilationArtifactExchangeError> {
+        // Every artifact published for one key is interchangeable, so a key whose artifact is already published (e.g.,
+        // because the leader compiled it again after evicting it) needs no new publication. The stored record is the
+        // one that the receivers of the key read, whatever this publication offers, so it is judged before the offer.
+        if self.is_published(key)? {
+            return Ok(());
+        }
+
         if artifact.len() > self.maximum_artifact_size {
             return Err(CompilationArtifactExchangeError::Incompatible {
                 message: format!(
@@ -710,12 +751,6 @@ impl CompilationArtifactExchange for DistributedCompilationArtifactExchange {
                     self.maximum_artifact_size,
                 ),
             });
-        }
-
-        // Every artifact published for one key is interchangeable, so a key whose artifact is already published (e.g.,
-        // because the leader compiled it again after evicting it) needs no new publication.
-        if self.is_published(key)? {
-            return Ok(());
         }
 
         // A chunk that an earlier publication of the same artifact already stored is kept, so a publication that
@@ -771,39 +806,10 @@ impl CompilationArtifactExchange for DistributedCompilationArtifactExchange {
             Err(error) => return Err(CompilationArtifactExchangeError::Failed { message: error.to_string() }),
         };
 
-        // The records of a key never change once they are stored, so one that this process cannot use stays unusable
-        // however often it is read. Those records are reported as incompatible, which callers do not retry, and only
-        // failures of the transport are reported as failures.
-        let manifest: CompilationArtifactManifest = serde_json::from_slice(manifest.as_slice()).map_err(|error| {
-            CompilationArtifactExchangeError::Incompatible {
-                message: format!("failed to decode artifact manifest: {error}"),
-            }
-        })?;
-
-        if manifest.schema_version != ARTIFACT_EXCHANGE_SCHEMA_VERSION {
-            return Err(CompilationArtifactExchangeError::Incompatible {
-                message: format!("unsupported compiled artifact exchange schema {}", manifest.schema_version),
-            });
-        }
-
-        if let Some(message) = manifest.failure {
-            return Err(CompilationArtifactExchangeError::LeaderFailed { message });
-        }
-
-        let size = usize::try_from(manifest.size).map_err(|_| CompilationArtifactExchangeError::Incompatible {
-            message: "compiled artifact size overflows `usize`".to_string(),
-        })?;
-
-        let chunk_count =
-            usize::try_from(manifest.chunk_count).map_err(|_| CompilationArtifactExchangeError::Incompatible {
-                message: "compiled artifact chunk count overflows `usize`".to_string(),
-            })?;
-
-        if size > self.maximum_artifact_size || chunk_count != size.div_ceil(self.chunk_size) {
-            return Err(CompilationArtifactExchangeError::Incompatible {
-                message: "compiled artifact manifest exceeds configured bounds".to_string(),
-            });
-        }
+        // The chunks of a key never change once they are stored, so chunks that differ from their manifest are
+        // reported as incompatible below, and only failures of the transport are reported as failures.
+        let manifest = self.artifact_manifest(manifest.as_slice())?;
+        let (size, chunk_count) = (manifest.size as usize, manifest.chunk_count as usize);
 
         // The chunks are published before the manifest, so they are stored once the manifest is, and a lookup with a
         // zero `timeout` reads them all without waiting. A positive `timeout` bounds the whole transfer, so no chunk
@@ -888,8 +894,9 @@ pub(crate) mod tests {
     use sha2::{Digest, Sha256};
 
     use ryft_core::{
-        ArrayType, CompilationArtifactExchange, CompilationArtifactExchangeError, DataType, Device, DeviceMesh,
-        LogicalMesh, MeshAxis, MeshAxisType, Sharding, ShardingDimension,
+        ArrayType, CompilationArtifactExchange, CompilationArtifactExchangeError, CompilationArtifactExchangePolicy,
+        CompilationArtifactExchangeRequirementError, CompilationCache, DataType, Device, DeviceMesh,
+        Error as CoreError, LogicalMesh, MeshAxis, MeshAxisType, Sharding, ShardingDimension, Sin,
     };
     use ryft_pjrt::{
         ClientOptions, CpuClientOptions, DistributedRuntimeClientOptions, DistributedRuntimeServiceOptions,
@@ -902,7 +909,10 @@ pub(crate) mod tests {
         Program as PjrtProgram, load_cuda_13_plugin,
     };
 
-    use crate::tests::{loopback_address, read_addressable_f32s, values_to_bytes};
+    use crate::compilation::functions::stage;
+    use crate::compilation::options::CompilationOptions;
+    use crate::sessions::tests::{domain_mesh, replicated_vector_type};
+    use crate::tests::{cpu_client, loopback_address, read_addressable_f32s, values_to_bytes};
     use crate::{Array, Error, Platform, Session};
 
     #[cfg(feature = "cuda-13")]
@@ -1592,10 +1602,75 @@ pub(crate) mod tests {
 
     #[test]
     fn test_distributed_compilation_artifact_exchange_publish_rejects_oversized_artifacts() {
+        let runtime = single_process_runtime();
+        let leader = exchange(&runtime, 0, 2);
         assert_eq!(
-            exchange(&single_process_runtime(), 0, 2).publish(b"key", &[0; 33]),
+            leader.publish(b"key", &[0; 33]),
             Err(CompilationArtifactExchangeError::Incompatible {
                 message: "compiled artifact size 33 exceeds configured maximum 32".to_string(),
+            }),
+        );
+        assert_eq!(exchange(&runtime, 1, 2).receive(b"key", Duration::ZERO), Ok(None));
+
+        // The artifact that a key already holds is the one that its receivers read, so an oversized artifact that is
+        // offered for that key later is not judged, and its publisher succeeds as every other later publisher does.
+        assert_eq!(leader.publish(b"other-key", b"first"), Ok(()));
+        assert_eq!(leader.publish(b"other-key", &[0; 33]), Ok(()));
+        assert_eq!(exchange(&runtime, 1, 2).receive(b"other-key", Duration::ZERO), Ok(Some(b"first".to_vec())));
+    }
+
+    #[test]
+    fn test_distributed_compilation_artifact_exchange_publish_rejection_reaches_followers() {
+        // The exchange of the leader rejects its compiled program for good, because the program exceeds the size
+        // limit. The leader publishes that reason, so a follower that requires sharing fails with it right away and
+        // does not retry, instead of timing out as if the artifact could still arrive.
+        let runtime = single_process_runtime();
+        let client = cpu_client(1);
+        let session = |process_index| {
+            let exchange = DistributedCompilationArtifactExchange {
+                maximum_artifact_size: 1,
+                maximum_compatibility_key_size: 1 << 20,
+                ..exchange(&runtime, process_index, 2)
+            };
+            let policy = CompilationArtifactExchangePolicy::RequireSharing { timeout: Duration::ZERO };
+            let cache = CompilationCache::new().with_artifact_exchange(Arc::new(exchange), policy);
+            Session::builder().client(client).compilation_cache(cache).build().unwrap()
+        };
+        let (leader, follower) = (session(0), session(1));
+        let mesh = domain_mesh(client, "x", 1);
+        let lowered = stage::<ArrayType, ArrayType, _>(
+            |input| input.sin().unwrap(),
+            replicated_vector_type(&mesh, 4),
+            CompilationOptions::new(mesh),
+        )
+        .unwrap()
+        .into_inner()
+        .lower(&leader)
+        .unwrap();
+        let requirement = |error: Error| match error {
+            Error::Core(error) => match error.as_ref() {
+                CoreError::Program(error) => {
+                    error.downcast_custom::<CompilationArtifactExchangeRequirementError>().cloned()
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+
+        let rejected =
+            requirement(leader.compilation_cache().compile(&leader, lowered.lowered_program()).err().unwrap()).unwrap();
+        assert!(
+            rejected
+                .message
+                .starts_with("compilation artifact exchange is incompatible: compiled artifact size")
+        );
+        assert!(rejected.message.ends_with("exceeds configured maximum 1"));
+        assert!(!rejected.is_transient);
+        assert_eq!(
+            requirement(follower.compilation_cache().compile(&follower, lowered.lowered_program()).err().unwrap()),
+            Some(CompilationArtifactExchangeRequirementError {
+                message: format!("compilation artifact exchange leader failed: {}", rejected.message),
+                is_transient: false,
             }),
         );
     }
@@ -1623,6 +1698,7 @@ pub(crate) mod tests {
             CompilationArtifactExchangeError::LeaderFailed { message: "backend compilation failed".to_string() };
         assert!(!failure.is_transient());
         assert_eq!(leader.publish(b"key", b"artifact"), Err(failure.clone()));
+        assert_eq!(leader.publish(b"key", &[0; 33]), Err(failure.clone()));
         assert_eq!(exchange(&runtime, 1, 2).receive(b"key", Duration::from_secs(1)), Err(failure));
 
         // A failure that follows an artifact leaves the artifact in place as well.
@@ -1770,23 +1846,37 @@ pub(crate) mod tests {
             Err(error)
         };
 
+        // A later publisher of each key reports the stored manifest as its receivers do, whatever it offers.
+        let leader = exchange(&runtime, 0, 2);
         publish(b"other-schema", 2, 6, 2);
         assert_eq!(
             follower.receive(b"other-schema", Duration::from_secs(1)),
             incompatible("unsupported compiled artifact exchange schema 2"),
+        );
+        assert_eq!(
+            leader.publish(b"other-schema", b"abc"),
+            incompatible("unsupported compiled artifact exchange schema 2").map(|_| ()),
         );
         publish(b"oversized", ARTIFACT_EXCHANGE_SCHEMA_VERSION, 33, 11);
         assert_eq!(
             follower.receive(b"oversized", Duration::from_secs(1)),
             incompatible("compiled artifact manifest exceeds configured bounds"),
         );
+        assert_eq!(
+            leader.publish(b"oversized", b"abc"),
+            incompatible("compiled artifact manifest exceeds configured bounds").map(|_| ()),
+        );
         publish(b"other-chunk-count", ARTIFACT_EXCHANGE_SCHEMA_VERSION, 6, 3);
         assert_eq!(
             follower.receive(b"other-chunk-count", Duration::from_secs(1)),
             incompatible("compiled artifact manifest exceeds configured bounds"),
         );
+        assert_eq!(
+            leader.publish(b"other-chunk-count", &[0; 33]),
+            incompatible("compiled artifact manifest exceeds configured bounds").map(|_| ()),
+        );
 
-        // A manifest that cannot be decoded is as permanent, for a receiver and for a later publisher of its key.
+        // A manifest that cannot be decoded is as permanent.
         runtime.key_value_store().put(&follower.key(b"malformed", b"manifest"), b"{").unwrap();
         let received = follower.receive(b"malformed", Duration::from_secs(1));
         assert!(matches!(
@@ -1794,7 +1884,7 @@ pub(crate) mod tests {
             Err(CompilationArtifactExchangeError::Incompatible { message })
                 if message.starts_with("failed to decode artifact manifest"),
         ));
-        assert_eq!(exchange(&runtime, 0, 2).publish(b"malformed", b"abc"), received.map(|_| ()));
+        assert_eq!(leader.publish(b"malformed", b"abc"), received.map(|_| ()));
     }
 
     // Worker of `test_distributed_compilation_artifact_exchange_shares_artifacts_between_two_cpu_processes`,

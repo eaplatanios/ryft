@@ -105,13 +105,18 @@
 //! # Launch Qualification
 //!
 //! The launch must have no scalar prefetch, static grid extents, and static full array shapes, and otherwise it fails
-//! with [`KernelInitializationError::UnsupportedLaunch`]. Qualification skips grid enumeration for a parameter when
-//! [`BlockMapping::tiling_axes`](crate::mappings::BlockMapping::tiling_axes) recognizes its mapping and each grid
-//! coordinate is used by at most one block axis. Interpreting the mapping at the maximal grid point checks every
-//! window's bounds and the coverage of a write-only output. Its mutable windows may repeat only along one sequential
-//! grid axis, which orders the grid points that share a window. Every other mapping is interpreted at every grid point,
-//! which requires the grid to have at most `maximum_programs` points, and otherwise the launch fails with
-//! [`KernelInitializationError::QualificationLimit`] before the body is analyzed. The overlapping mutable windows of
+//! with [`KernelInitializationError::UnsupportedLaunch`]. Qualification skips grid enumeration at every budget for a
+//! parameter when [`BlockMapping::tiling_axes`](crate::mappings::BlockMapping::tiling_axes) recognizes its mapping and
+//! each grid coordinate is used by at most one block axis. Interpreting the mapping at the maximal grid point checks
+//! every window's bounds and the coverage of a write-only output, and its mutable windows may repeat only along one
+//! sequential grid axis, which orders the grid points that share a window. When the grid exceeds `maximum_programs`,
+//! qualification also skips enumeration after structural validation and before coverage analysis for a read-only or
+//! read-write parameter whose mapping consists of single-input affine starts (`Constant`, `Add`, and `Mul` without dead
+//! instructions), provided any non-atomic, non-empty mutations have at most one unseparated varying grid axis and that
+//! axis is sequential, where a varying grid axis is separated when some block axis advances along it by at least its
+//! logical block extent. Every other mapping is interpreted at every grid point, which requires the grid to have at
+//! most `maximum_programs` points, and otherwise the launch fails with
+//! [`KernelInitializationError::QualificationLimit`] before coverage is analyzed. The overlapping mutable windows of
 //! such a mapping must belong to grid points that the grid orders, and the union of its windows must cover a
 //! write-only output. Mutable windows that are only accumulated atomically may overlap freely. Overlapping windows
 //! fail with [`KernelInitializationError::OverlappingWindows`] and uncovered outputs with
@@ -142,7 +147,7 @@ use thiserror::Error;
 
 use crate::calls::{KernelCallOperation, KernelError};
 use crate::grids::{GridError, GridExecution};
-use crate::mappings::{BlockMappingError, BoundaryPolicy};
+use crate::mappings::{AffineWindowAxis, BlockMappingError, BoundaryPolicy};
 use crate::memory::{KernelMemoryError, WAIT_OPERATION_NAME};
 use crate::operations::{
     KernelCompletionProtocol, KernelExtension, KernelExtensionMemory, KernelOperation, admits_completion,
@@ -253,10 +258,10 @@ pub enum KernelInitializationError {
 ///
 ///   - `region`: Actual attached body being qualified.
 ///   - `call`: Canonical grid, full array types, accesses, and mappings for `region`.
-///   - `maximum_programs`: Maximum grid size to enumerate when a mapping lacks a separable tiling proof or when
-///     multiple block axes use the same grid coordinate. Larger launches that require enumeration are rejected before
-///     body traversal. This resource limit is excluded from kernel semantic identity. Only the debug interpreter
-///     entry points (e.g.,
+///   - `maximum_programs`: Maximum grid size to enumerate when a parameter lacks a separable tiling or qualified
+///     affine-window proof. Larger launches that require enumeration are rejected after structural validation and
+///     before coverage analysis. This resource limit is excluded from kernel semantic identity. Only the debug
+///     interpreter entry points (e.g.,
 ///     [`KernelDefinition::interpret_with_limits`](crate::calls::KernelDefinition::interpret_with_limits)) also cap
 ///     grid points when no enumeration is needed here.
 ///
@@ -302,14 +307,49 @@ pub(crate) fn validated_kernel_references<Extension: KernelExtension>(
             axes.iter().flatten().all(|axis| used.insert(*axis)).then_some(axes)
         })
         .collect::<Vec<_>>();
-    if points.len() > maximum_programs && tiling_axes.iter().any(Option::is_none) {
-        return Err(KernelInitializationError::QualificationLimit {
-            programs: points.len(),
-            maximum: maximum_programs,
-        });
-    }
     let references = call.validate_body(region)?;
     let extensions = validate_structure(region, &references)?;
+    let mut affine_axes = vec![None; call.parameters().len()];
+    if points.len() > maximum_programs {
+        for (parameter, declaration) in call.parameters().iter().enumerate() {
+            if tiling_axes[parameter].is_some() {
+                continue;
+            }
+            let mapping = declaration.mapping();
+            if declaration.access() == KernelParameterAccess::WriteOnly {
+                return Err(KernelInitializationError::QualificationLimit {
+                    programs: points.len(),
+                    maximum: maximum_programs,
+                });
+            }
+            let Some(axes) = mapping.affine_axes() else {
+                return Err(KernelInitializationError::QualificationLimit {
+                    programs: points.len(),
+                    maximum: maximum_programs,
+                });
+            };
+            let summary = references.parameter(parameter).unwrap();
+            let mutable = summary.is_mutated();
+            let atomic_only =
+                mutable && summary.modes().iter().all(|mode| *mode == ReferenceAccessMode::AtomicAccumulate);
+            let addressing = ArrayAddressing::new(declaration.r#type().into_owned())?;
+            let empty = addressing.element_count() == 0 || mapping.block_shape().contains(&0);
+            if mutable && !atomic_only && !empty {
+                let unseparated = unseparated_axes(&extents, &axes, mapping.block_shape());
+                if unseparated.len() > 1
+                    || unseparated
+                        .first()
+                        .is_some_and(|&axis| call.grid().axes()[axis].execution() == GridExecution::Parallel)
+                {
+                    return Err(KernelInitializationError::QualificationLimit {
+                        programs: points.len(),
+                        maximum: maximum_programs,
+                    });
+                }
+            }
+            affine_axes[parameter] = Some(axes);
+        }
+    }
     let carry_axes = call
         .parameters()
         .iter()
@@ -463,6 +503,33 @@ pub(crate) fn validated_kernel_references<Extension: KernelExtension>(
                     .any(|((&start, &block), &extent)| (start + block).min(extent) != extent)
             {
                 return Err(KernelInitializationError::IncompleteOutput { parameter });
+            }
+            continue;
+        }
+        if affine_axes[parameter].is_some() {
+            // `affine_axes[parameter]` is populated only when `points.len() > maximum_programs`, so `points.len() > 0`
+            // and every `extent` in `extents` is positive. Every affine start is monotonically non-decreasing in the
+            // grid coordinates, and valid masked window extents are monotonically non-increasing in the start, so
+            // evaluating at the maximal grid point checks bounds and arithmetic for every grid point and yields the
+            // smallest valid window along each axis.
+            let maximal_inputs = mapping
+                .program()
+                .input_types()
+                .into_owned()
+                .into_iter()
+                .zip(&extents)
+                .map(|(r#type, extent)| {
+                    let ArrayIrType::Dimension(r#type) = r#type else { unreachable!() };
+                    DimensionValue::new(r#type, extent - 1).map_err(ProgramError::from)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let last = mapping.evaluate(&maximal_inputs, shape.dimensions())?;
+            if mapping.boundary_policy() == BoundaryPolicy::Masked {
+                let ArrayReferenceTransform::Slice { axes } = last.valid_transform() else { unreachable!() };
+                valid_shapes.insert(
+                    ReferenceRoot::RegionInput { region: region.id(), input_index: parameter },
+                    axes.iter().map(|axis| axis.size()).collect::<Vec<_>>(),
+                );
             }
             continue;
         }
@@ -1544,6 +1611,23 @@ fn repeated_axes(extents: &[usize], axes: &[Option<usize>]) -> Vec<usize> {
         .enumerate()
         .filter(|(axis, extent)| **extent > 1 && !axes.contains(&Some(*axis)))
         .map(|(axis, _)| axis)
+        .collect()
+}
+
+/// Returns, in increasing order, the grid axes with an extent greater than 1 that no block axis of `axes` separates by
+/// advancing at least its logical block extent in `block_shape`.
+fn unseparated_axes(extents: &[usize], axes: &[AffineWindowAxis], block_shape: &[usize]) -> Vec<usize> {
+    extents
+        .iter()
+        .enumerate()
+        .filter(|&(grid_axis, &extent)| {
+            extent > 1
+                && !axes
+                    .iter()
+                    .zip(block_shape)
+                    .any(|(axis, &block_extent)| axis.input() == Some(grid_axis) && axis.stride() >= block_extent)
+        })
+        .map(|(grid_axis, _)| grid_axis)
         .collect()
 }
 
@@ -5131,6 +5215,247 @@ mod tests {
             validate_kernel_initialization(diagonal.entry_region_ref(), &diagonal_call, 2),
             Err(KernelInitializationError::IncompleteOutput { parameter: 0 }),
         );
+    }
+
+    #[test]
+    fn test_validate_kernel_initialization_affine_windows() {
+        // 1. A 2x2 sequential grid with a non-zero constant start `1` and width `1` fails enumeration at
+        //    `maximum_programs = 4` with `OverlappingWindows` and stops at `QualificationLimit` at `3`.
+        let mut constant_builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        for axis in 0..2 {
+            constant_builder.add_input(
+                DimensionType::new(format!("coordinate_{axis}"), DimensionBounds::non_negative(None).unwrap()).into(),
+            );
+        }
+        let one_atom = constant_builder.add_constant(ArrayIrValue::Dimension(DimensionValue::constant(1).unwrap()));
+        let constant_mapping = BlockMapping::new(
+            constant_builder.build(vec![one_atom], vec![Placeholder; 2], vec![Placeholder]).unwrap(),
+            vec![1],
+            BoundaryPolicy::InBounds,
+        )
+        .unwrap();
+        let sequential_two_by_two = KernelCallOperation::new(
+            Grid::new(vec![GridAxis::new(Dimension::Static(2), GridExecution::Sequential); 2]).unwrap(),
+            vec![
+                KernelParameter::new(
+                    ArrayType::new_static(DataType::I32, vec![4]),
+                    KernelParameterAccess::ReadWrite,
+                    constant_mapping,
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        let mut body_builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+        let reference = body_builder.add_input(sequential_two_by_two.parameters()[0].body_type());
+        for coordinate in sequential_two_by_two.coordinate_types() {
+            body_builder.add_input(ArrayIrType::Dimension(coordinate.clone()));
+        }
+        let one_element = body_builder.add_constant(ArrayIrValue::Array(
+            Array::new(ArrayType::new_static(DataType::I32, vec![1]), vec![0; 4]).unwrap(),
+        ));
+        body_builder
+            .add_instruction(ReferenceWriteOperation::new(), vec![], vec![reference, one_element], None)
+            .unwrap();
+        let sequential_body = body_builder
+            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], vec![Placeholder; 3], vec![])
+            .unwrap();
+        assert_eq!(
+            validate_kernel_initialization(sequential_body.entry_region_ref(), &sequential_two_by_two, 4),
+            Err(KernelInitializationError::OverlappingWindows { parameter: 0 }),
+        );
+        assert_eq!(
+            validate_kernel_initialization(sequential_body.entry_region_ref(), &sequential_two_by_two, 3),
+            Err(KernelInitializationError::QualificationLimit { programs: 4, maximum: 3 }),
+        );
+
+        // 2. A mutated non-atomic `ReadWrite` parameter on a parallel axis of extent `2` with `BoundaryPolicy::Masked`,
+        //    block width `2`, array extent `2`, and start `1 + i` passes enumeration at `maximum_programs = 2` (since
+        //    clipped windows `[1, 2)` and empty are disjoint) and returns `QualificationLimit` at `1`.
+        let coordinate_type = DimensionType::new("coordinate", DimensionBounds::non_negative(None).unwrap());
+        let one_value = DimensionValue::constant(1).unwrap();
+        let mut shifted_builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        let coordinate = shifted_builder.add_input(coordinate_type.clone().into());
+        let one = shifted_builder.add_constant(ArrayIrValue::Dimension(one_value.clone()));
+        let shifted_start = shifted_builder
+            .add_instruction(
+                DimensionAddOperation::new(one_value.r#type().as_ref(), &coordinate_type).unwrap(),
+                vec![],
+                vec![one, coordinate],
+                None,
+            )
+            .unwrap()[0];
+        let masked_shifted = BlockMapping::new(
+            shifted_builder.build(vec![shifted_start], vec![Placeholder], vec![Placeholder]).unwrap(),
+            vec![2],
+            BoundaryPolicy::Masked,
+        )
+        .unwrap();
+        let clipped_call = KernelCallOperation::new(
+            Grid::new(vec![GridAxis::new(Dimension::Static(2), GridExecution::Parallel)]).unwrap(),
+            vec![
+                KernelParameter::new(
+                    ArrayType::new_static(DataType::I32, vec![2]),
+                    KernelParameterAccess::ReadWrite,
+                    masked_shifted.clone(),
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        let mut clipped_body_builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+        let reference = clipped_body_builder.add_input(clipped_call.parameters()[0].body_type());
+        clipped_body_builder.add_input(ArrayIrType::Dimension(clipped_call.coordinate_types()[0].clone()));
+        let mask = clipped_body_builder
+            .add_instruction(WindowMaskOperation::new(), vec![], vec![reference], None)
+            .unwrap()[0];
+        let two_elements = clipped_body_builder.add_constant(ArrayIrValue::Array(
+            Array::new(ArrayType::new_static(DataType::I32, vec![2]), vec![0; 8]).unwrap(),
+        ));
+        clipped_body_builder
+            .add_instruction(MaskedStoreOperation::new(), vec![], vec![reference, two_elements, mask], None)
+            .unwrap();
+        let clipped_body = clipped_body_builder
+            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], vec![Placeholder; 2], vec![])
+            .unwrap();
+        assert_eq!(validate_kernel_initialization(clipped_body.entry_region_ref(), &clipped_call, 2), Ok(()));
+        assert_eq!(
+            validate_kernel_initialization(clipped_body.entry_region_ref(), &clipped_call, 1),
+            Err(KernelInitializationError::QualificationLimit { programs: 2, maximum: 1 }),
+        );
+
+        // 3. An unmutated `ReadWrite` parameter qualifies via the read-only affine path even on an overlapping affine
+        //    mapping above `maximum_programs`.
+        let mut unmutated_builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+        let reference = unmutated_builder.add_input(clipped_call.parameters()[0].body_type());
+        unmutated_builder.add_input(ArrayIrType::Dimension(clipped_call.coordinate_types()[0].clone()));
+        let mask = unmutated_builder
+            .add_instruction(WindowMaskOperation::new(), vec![], vec![reference], None)
+            .unwrap()[0];
+        let zero_tile = unmutated_builder.add_constant(ArrayIrValue::Array(
+            Array::new(ArrayType::new_static(DataType::I32, vec![2]), vec![0; 8]).unwrap(),
+        ));
+        unmutated_builder
+            .add_instruction(MaskedLoadOperation::new(), vec![], vec![reference, mask, zero_tile], None)
+            .unwrap();
+        let unmutated_body = unmutated_builder
+            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], vec![Placeholder; 2], vec![])
+            .unwrap();
+        assert_eq!(validate_kernel_initialization(unmutated_body.entry_region_ref(), &clipped_call, 0), Ok(()));
+
+        // 4. Masked affine windows still reject unmasked body reads when the maximal grid point clips the window.
+        let mut unmasked_read_builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+        let reference = unmasked_read_builder.add_input(clipped_call.parameters()[0].body_type());
+        unmasked_read_builder.add_input(ArrayIrType::Dimension(clipped_call.coordinate_types()[0].clone()));
+        unmasked_read_builder
+            .add_instruction(ReferenceReadOperation::new(), vec![], vec![reference], None)
+            .unwrap();
+        let unmasked_read_body = unmasked_read_builder
+            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], vec![Placeholder; 2], vec![])
+            .unwrap();
+        assert_eq!(
+            validate_kernel_initialization(unmasked_read_body.entry_region_ref(), &clipped_call, 0),
+            Err(KernelMemoryError::UnmaskedWindowAccess { operation: REFERENCE_READ_OPERATION_NAME }.into()),
+        );
+
+        // 5. Large overlapping halo `ReadOnly` windows and separated strided `ReadWrite` (`stride >= block_extent`)
+        //    windows qualify in O(1) at `maximum_programs = 0`.
+        let large_count = 100_000usize;
+        let parallel_type = DimensionType::new("parallel", DimensionBounds::non_negative(None).unwrap());
+        let sequential_type = DimensionType::new("sequential", DimensionBounds::non_negative(None).unwrap());
+        let four_value = DimensionValue::constant(4).unwrap();
+        let mut strided_builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        let parallel_coordinate = strided_builder.add_input(parallel_type.clone().into());
+        strided_builder.add_input(sequential_type.clone().into());
+        let four = strided_builder.add_constant(ArrayIrValue::Dimension(four_value.clone()));
+        let scaled = strided_builder
+            .add_instruction(
+                DimensionMulOperation::new(&parallel_type, four_value.r#type().as_ref()).unwrap(),
+                vec![],
+                vec![parallel_coordinate, four],
+                None,
+            )
+            .unwrap()[0];
+        let ArrayIrType::Dimension(scaled_type) = strided_builder.atoms()[scaled.index()].r#type().into_owned() else {
+            unreachable!()
+        };
+        let one = strided_builder.add_constant(ArrayIrValue::Dimension(one_value.clone()));
+        let strided_start = strided_builder
+            .add_instruction(
+                DimensionAddOperation::new(&scaled_type, one_value.r#type().as_ref()).unwrap(),
+                vec![],
+                vec![scaled, one],
+                None,
+            )
+            .unwrap()[0];
+        let strided_mapping = BlockMapping::new(
+            strided_builder.build(vec![strided_start], vec![Placeholder; 2], vec![Placeholder]).unwrap(),
+            vec![2],
+            BoundaryPolicy::InBounds,
+        )
+        .unwrap();
+
+        let mut halo_builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        let halo_parallel = halo_builder.add_input(parallel_type.clone().into());
+        halo_builder.add_input(sequential_type.into());
+        let two_value = DimensionValue::constant(2).unwrap();
+        let two = halo_builder.add_constant(ArrayIrValue::Dimension(two_value.clone()));
+        let halo_start = halo_builder
+            .add_instruction(
+                DimensionMulOperation::new(&parallel_type, two_value.r#type().as_ref()).unwrap(),
+                vec![],
+                vec![halo_parallel, two],
+                None,
+            )
+            .unwrap()[0];
+        let halo_mapping = BlockMapping::new(
+            halo_builder.build(vec![halo_start], vec![Placeholder; 2], vec![Placeholder]).unwrap(),
+            vec![4],
+            BoundaryPolicy::InBounds,
+        )
+        .unwrap();
+
+        let large_call = KernelCallOperation::new(
+            Grid::new(vec![
+                GridAxis::new(Dimension::Static(large_count), GridExecution::Parallel),
+                GridAxis::new(Dimension::Static(2), GridExecution::Sequential),
+            ])
+            .unwrap(),
+            vec![
+                KernelParameter::new(
+                    ArrayType::new_static(DataType::I32, vec![large_count * 2 + 4]),
+                    KernelParameterAccess::ReadOnly,
+                    halo_mapping,
+                )
+                .unwrap(),
+                KernelParameter::new(
+                    ArrayType::new_static(DataType::I32, vec![large_count * 4 + 4]),
+                    KernelParameterAccess::ReadWrite,
+                    strided_mapping,
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+        let mut large_body_builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+        let halo_reference = large_body_builder.add_input(large_call.parameters()[0].body_type());
+        let destination_reference = large_body_builder.add_input(large_call.parameters()[1].body_type());
+        for coordinate in large_call.coordinate_types() {
+            large_body_builder.add_input(ArrayIrType::Dimension(coordinate.clone()));
+        }
+        large_body_builder
+            .add_instruction(ReferenceReadOperation::new(), vec![], vec![halo_reference], None)
+            .unwrap();
+        let update = large_body_builder.add_constant(ArrayIrValue::Array(
+            Array::new(ArrayType::new_static(DataType::I32, vec![2]), vec![0; 8]).unwrap(),
+        ));
+        large_body_builder
+            .add_instruction(ReferenceWriteOperation::new(), vec![], vec![destination_reference, update], None)
+            .unwrap();
+        let large_body = large_body_builder
+            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], vec![Placeholder; 4], vec![])
+            .unwrap();
+        assert_eq!(validate_kernel_initialization(large_body.entry_region_ref(), &large_call, 0), Ok(()));
     }
 
     #[test]
