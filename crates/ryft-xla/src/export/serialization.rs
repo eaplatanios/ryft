@@ -137,7 +137,7 @@ impl ExportedFunction {
     /// # Errors
     ///
     /// Returns [`ExportError::EncodingFailed`] when the record cannot be encoded.
-    fn record_digest(&self) -> Result<[u8; 32], Error> {
+    pub(crate) fn record_digest(&self) -> Result<[u8; 32], Error> {
         let vjp = self.vjp().map(Self::serialize).transpose()?;
         let record = ExportedFunctionRecord::encode(self, vjp.as_deref())?;
         let record = serde_json::to_vec(&record).map_err(|error| ExportError::EncodingFailed {
@@ -147,11 +147,9 @@ impl ExportedFunction {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
-/// Versions at the start of the record of an exported function, which deserialization reads before the rest of the
-/// record, whose other fields can differ between versions.
-#[derive(Deserialize)]
+/// Versions of the record of an exported function, which deserialization reads before the rest of the record, whose
+/// other fields can differ between versions.
+#[derive(Serialize, Deserialize)]
 struct ExportedFunctionRecordVersions {
     /// Version of the record schema.
     schema_version: u32,
@@ -164,11 +162,10 @@ struct ExportedFunctionRecordVersions {
 /// Rust enum discriminants.
 #[derive(Serialize, Deserialize)]
 struct ExportedFunctionRecord {
-    /// Version of this record schema.
-    schema_version: u32,
-
-    /// Version of the calling convention of the module.
-    calling_convention_version: u32,
+    /// Versions that govern how the rest of this record is read, stored as fields of the record itself so that
+    /// [`ExportedFunctionRecordVersions`] can be decoded from the same JSON object on its own.
+    #[serde(flatten)]
+    versions: ExportedFunctionRecordVersions,
 
     /// StableHLO version that the portable artifact of the module targets.
     stable_hlo_version: String,
@@ -195,11 +192,11 @@ struct ExportedFunctionRecord {
     /// Executable input slot of each logical input, or `None` for erased arrays.
     input_mapping: Vec<Option<u64>>,
 
-    /// Whether each logical input is erased because the module never reads it, or empty when every input is read.
-    unread_inputs: Vec<bool>,
-
     /// Executable output slot of each logical output, or `None` for erased arrays.
     output_mapping: Vec<Option<u64>>,
+
+    /// Whether each logical input is erased because the module never reads it, or empty when every input is read.
+    unread_inputs: Vec<bool>,
 
     /// Whether the module takes and returns an ordered I/O token after its array and extent slots.
     ordered_io: bool,
@@ -270,12 +267,6 @@ impl ExportedFunctionRecord {
     /// serialized exported function that computes the vector-Jacobian product of `function`, if any.
     fn encode(function: &ExportedFunction, vjp: Option<&[u8]>) -> Result<Self, Error> {
         let boundary_mapping = function.boundary_mapping();
-        let rewrap = |error: Error| match error {
-            Error::Compilation(CompilationError::EncodingFailed { reason }) => {
-                ExportError::EncodingFailed { reason }.into()
-            }
-            error => error,
-        };
         let mut offset = function.module().len() as u64;
         let hidden_inputs = function
             .hidden_inputs()
@@ -293,19 +284,36 @@ impl ExportedFunctionRecord {
             })
             .collect();
         Ok(Self {
-            schema_version: EXPORT_SCHEMA_VERSION,
-            calling_convention_version: EXPORT_CALLING_CONVENTION_VERSION,
+            versions: ExportedFunctionRecordVersions {
+                schema_version: EXPORT_SCHEMA_VERSION,
+                calling_convention_version: EXPORT_CALLING_CONVENTION_VERSION,
+            },
             stable_hlo_version: function.stable_hlo_version().to_string(),
             module_size: function.module().len() as u64,
             module_digest: hex::encode(Sha256::digest(function.module())),
             signature: PersistentArraySignature::encode(function.logical_input_types(), function.output_types(), false)
-                .map_err(rewrap)?,
+                .map_err(|error| match error {
+                    Error::Compilation(CompilationError::EncodingFailed { reason }) => {
+                        ExportError::EncodingFailed { reason }.into()
+                    }
+                    error => error,
+                })?,
             input_structure: function.input_structure().clone(),
             output_structure: function.output_structure().clone(),
             hidden_inputs,
-            input_mapping: persistent_mapping(boundary_mapping.input_mapping()).map_err(rewrap)?,
+            input_mapping: persistent_mapping(boundary_mapping.input_mapping()).map_err(|error| match error {
+                Error::Compilation(CompilationError::EncodingFailed { reason }) => {
+                    ExportError::EncodingFailed { reason }.into()
+                }
+                error => error,
+            })?,
+            output_mapping: persistent_mapping(boundary_mapping.output_mapping()).map_err(|error| match error {
+                Error::Compilation(CompilationError::EncodingFailed { reason }) => {
+                    ExportError::EncodingFailed { reason }.into()
+                }
+                error => error,
+            })?,
             unread_inputs: boundary_mapping.unread_inputs().to_vec(),
-            output_mapping: persistent_mapping(boundary_mapping.output_mapping()).map_err(rewrap)?,
             ordered_io: boundary_mapping.has_ordered_io(),
             device_ordered_io: boundary_mapping.has_device_ordered_io(),
             unordered_io: boundary_mapping.has_unordered_io(),
@@ -333,93 +341,127 @@ impl ExportedFunctionRecord {
         })
     }
 
-    /// Decodes this record and `payload` into an exported function after validating them (refer to
-    /// [`ExportedFunction::deserialize`] for what is validated).
+    /// Decodes this record and `payload` into an exported function after validating them.
     fn decode(self, payload: &[u8]) -> Result<ExportedFunction, Error> {
-        let malformed = |reason: String| Error::from(ExportError::MalformedArtifact { reason });
-        let rewrap = |error: Error| match error {
-            Error::Compilation(CompilationError::InvalidPersistentExecutable { reason }) => malformed(reason),
-            error => error,
-        };
-        let to_usize = |value: u64, name: &str| {
-            usize::try_from(value).map_err(|_| malformed(format!("the {name} {value} does not fit in `usize`")))
-        };
-
         // The payload consists of the module and then the bytes of each hidden input, contiguously and with nothing
         // after them, and each section has the recorded size and digest. The module must target a StableHLO version
         // that this build reads.
-        let module_size = to_usize(self.module_size, "module size")?;
+        let module_size = usize::try_from(self.module_size).map_err(|_| ExportError::MalformedArtifact {
+            reason: format!("the module size {} does not fit in `usize`", self.module_size),
+        })?;
+
         if payload.len() < module_size {
             return Err(ExportError::TruncatedArtifact {
                 reason: format!("the module has {} of its {module_size} bytes", payload.len()),
             }
             .into());
         }
+
         let module = &payload[..module_size];
         if hex::encode(Sha256::digest(module)) != self.module_digest {
-            return Err(malformed("the module does not have the recorded digest".to_string()));
+            return Err(ExportError::MalformedArtifact {
+                reason: "the module does not have the recorded digest".to_string(),
+            }
+            .into());
         }
+
         let mut end = module_size;
         let mut hidden_bytes = Vec::with_capacity(self.hidden_inputs.len());
         for (index, hidden_input) in self.hidden_inputs.iter().enumerate() {
-            let offset = to_usize(hidden_input.offset, "hidden input offset")?;
-            let size = to_usize(hidden_input.size, "hidden input size")?;
+            let offset = usize::try_from(hidden_input.offset).map_err(|_| ExportError::MalformedArtifact {
+                reason: format!("the hidden input offset {} does not fit in `usize`", hidden_input.offset),
+            })?;
+
+            let size = usize::try_from(hidden_input.size).map_err(|_| ExportError::MalformedArtifact {
+                reason: format!("the hidden input size {} does not fit in `usize`", hidden_input.size),
+            })?;
+
             if offset != end {
-                return Err(malformed(format!(
+                let reason = format!(
                     "hidden input {index} starts at byte {offset} instead of byte {end}, where the previous section \
                      ends",
-                )));
+                );
+                return Err(ExportError::MalformedArtifact { reason }.into());
             }
-            end = offset
-                .checked_add(size)
-                .ok_or_else(|| malformed(format!("hidden input {index} ends beyond the largest `usize`")))?;
+
+            end = offset.checked_add(size).ok_or_else(|| ExportError::MalformedArtifact {
+                reason: format!("hidden input {index} ends beyond the largest `usize`"),
+            })?;
+
             if payload.len() < end {
                 return Err(ExportError::TruncatedArtifact {
-                    reason: format!("hidden input {index} has {} of its {size} bytes", payload.len() - offset),
+                    reason: format!("hidden input {} has {} of its {} bytes", index, payload.len() - offset, size),
                 }
                 .into());
             }
+
             let bytes = &payload[offset..end];
             let digest: [u8; 32] = Sha256::digest(bytes).into();
             if hex::encode(digest) != hidden_input.digest {
-                return Err(malformed(format!("hidden input {index} does not have the recorded digest")));
+                return Err(ExportError::MalformedArtifact {
+                    reason: format!("hidden input {index} does not have the recorded digest"),
+                }
+                .into());
             }
+
             hidden_bytes.push((bytes, digest));
         }
+
         let vjp = match &self.vjp {
             Some(section) => {
-                let offset = to_usize(section.offset, "VJP offset")?;
-                let size = to_usize(section.size, "VJP size")?;
+                let offset = usize::try_from(section.offset).map_err(|_| ExportError::MalformedArtifact {
+                    reason: format!("the VJP offset {} does not fit in `usize`", section.offset),
+                })?;
+
+                let size = usize::try_from(section.size).map_err(|_| ExportError::MalformedArtifact {
+                    reason: format!("the VJP size {} does not fit in `usize`", section.size),
+                })?;
+
                 if offset != end {
-                    return Err(malformed(format!(
+                    let reason = format!(
                         "the VJP starts at byte {offset} instead of byte {end}, where the previous section ends",
-                    )));
+                    );
+                    return Err(ExportError::MalformedArtifact { reason }.into());
                 }
-                end = offset
-                    .checked_add(size)
-                    .ok_or_else(|| malformed("the VJP ends beyond the largest `usize`".into()))?;
+
+                end = offset.checked_add(size).ok_or_else(|| ExportError::MalformedArtifact {
+                    reason: "the VJP ends beyond the largest `usize`".to_string(),
+                })?;
+
                 if payload.len() < end {
                     return Err(ExportError::TruncatedArtifact {
-                        reason: format!("the VJP has {} of its {size} bytes", payload.len() - offset),
+                        reason: format!("the VJP has {} of its {} bytes", payload.len() - offset, size),
                     }
                     .into());
                 }
+
                 let bytes = &payload[offset..end];
                 if hex::encode(Sha256::digest(bytes)) != section.digest {
-                    return Err(malformed("the VJP does not have the recorded digest".to_string()));
+                    return Err(ExportError::MalformedArtifact {
+                        reason: "the VJP does not have the recorded digest".to_string(),
+                    }
+                    .into());
                 }
+
                 Some(ExportedFunction::deserialize(bytes)?)
             }
             None => None,
         };
+
         if payload.len() > end {
-            return Err(malformed(format!(
-                "the payload has {} bytes, but the module and the hidden inputs end at byte {end}",
-                payload.len(),
-            )));
+            return Err(ExportError::MalformedArtifact {
+                reason: format!(
+                    "the payload has {} bytes, but the module and the hidden inputs end at byte {}",
+                    payload.len(),
+                    end,
+                ),
+            }
+            .into());
         }
+
         let minimum = stable_hlo_minimum_version()?;
         let current = stable_hlo_current_version()?;
+
         let parse_version = |version: &str| {
             let components = version.split('.').map(str::parse::<u64>).collect::<Result<Vec<_>, _>>();
             match components.as_deref() {
@@ -427,8 +469,10 @@ impl ExportedFunctionRecord {
                 _ => None,
             }
         };
-        let version = parse_version(&self.stable_hlo_version)
-            .ok_or_else(|| malformed(format!("`{}` is not a StableHLO version", self.stable_hlo_version)))?;
+
+        let version = parse_version(&self.stable_hlo_version).ok_or_else(|| ExportError::MalformedArtifact {
+            reason: format!("`{}` is not a StableHLO version", self.stable_hlo_version),
+        })?;
         if parse_version(&minimum).is_none_or(|minimum| version < minimum)
             || parse_version(&current).is_none_or(|current| version > current)
         {
@@ -442,70 +486,110 @@ impl ExportedFunctionRecord {
 
         // The platforms select the platform index, which the module takes exactly when there are several of them.
         if self.platforms.is_empty() {
-            return Err(malformed("the record lists no platform".to_string()));
+            return Err(ExportError::MalformedArtifact { reason: "the record lists no platform".to_string() }.into());
         }
+
         for (index, platform) in self.platforms.iter().enumerate() {
             if platform.is_empty() || self.platforms[..index].contains(platform) {
-                return Err(malformed(format!("the platform `{platform}` is empty or listed more than once")));
+                return Err(ExportError::MalformedArtifact {
+                    reason: format!("the platform `{platform}` is empty or listed more than once"),
+                }
+                .into());
             }
         }
+
         if self.platform_index != (self.platforms.len() > 1) {
-            return Err(malformed("the module takes a platform index exactly when it has several platforms".into()));
+            return Err(ExportError::MalformedArtifact {
+                reason: "the module takes a platform index exactly when it has several platforms".to_string(),
+            }
+            .into());
         }
 
         // The device count is that of the logical mesh, and a module that Shardy does not partition runs as one
         // replica, which export admits on one device only.
         let mesh = self.mesh;
-        let device_count = to_usize(self.device_count, "device count")?;
+        let device_count = usize::try_from(self.device_count).map_err(|_| ExportError::MalformedArtifact {
+            reason: format!("the device count {} does not fit in `usize`", self.device_count),
+        })?;
         if device_count != mesh.device_count() {
-            return Err(malformed(format!(
-                "the device count {device_count} is not the device count {} of the logical mesh `{mesh}`",
-                mesh.device_count(),
-            )));
+            return Err(ExportError::MalformedArtifact {
+                reason: format!(
+                    "the device count {} is not the device count {} of the logical mesh `{}`",
+                    device_count,
+                    mesh.device_count(),
+                    mesh,
+                ),
+            }
+            .into());
         }
+
         if !self.shardy_partitioner && device_count > 1 {
-            return Err(malformed(format!(
-                "a module that Shardy does not partition cannot run on {device_count} devices",
-            )));
+            return Err(ExportError::MalformedArtifact {
+                reason: format!("a module that Shardy does not partition cannot run on {device_count} devices"),
+            }
+            .into());
         }
 
         // Effects declare the runtime extensions that they need.
-        let runtime_requirements = normalize_runtime_requirements(self.runtime_requirements)
-            .map_err(|error| malformed(format!("invalid runtime requirements: {error}")))?;
+        let runtime_requirements = normalize_runtime_requirements(self.runtime_requirements).map_err(|error| {
+            ExportError::MalformedArtifact { reason: format!("invalid runtime requirements: {error}") }
+        })?;
+
         if self.device_ordered_io && !self.ordered_io {
-            return Err(malformed("device-ordered I/O requires an ordered boundary slot".to_string()));
+            return Err(ExportError::MalformedArtifact {
+                reason: "device-ordered I/O requires an ordered boundary slot".to_string(),
+            }
+            .into());
         }
+
         for (required, identifier) in
             [(self.requires_assertion_handler, "ryft.assert"), (self.ordered_io, ORDERED_IO_RUNTIME_IDENTIFIER)]
         {
             if required && !runtime_requirements.contains(&RuntimeRequirement::builtin(identifier)) {
-                return Err(malformed(format!("effects require runtime extension `{identifier}` with ABI version 1")));
+                return Err(ExportError::MalformedArtifact {
+                    reason: format!("effects require runtime extension `{identifier}` with ABI version 1"),
+                }
+                .into());
             }
         }
 
-        // The slot mapping is the one that the logical types, the inputs that the module does not read, and the
-        // effects determine, and each unread input has a static shape (refer to
-        // `BoundaryMapping::with_unread_inputs`). A module that Shardy partitions has no dynamic shapes.
-        let (logical_input_types, output_types) = self.signature.decode().map_err(rewrap)?;
+        // The slot mapping is the one that the logical types, the inputs that the module does not read, and the effects
+        // determine, and each unread input has a static shape. A module that Shardy partitions has no dynamic shapes.
+        let (logical_input_types, output_types) = self.signature.decode().map_err(|error| match error {
+            Error::Compilation(CompilationError::InvalidPersistentExecutable { reason }) => {
+                ExportError::MalformedArtifact { reason }.into()
+            }
+            error => error,
+        })?;
+
         let hidden_input_count = self.hidden_inputs.len();
         if hidden_input_count > logical_input_types.len() {
-            return Err(malformed(format!(
-                "the record has {hidden_input_count} hidden input(s), but only {} input(s)",
-                logical_input_types.len(),
-            )));
+            return Err(ExportError::MalformedArtifact {
+                reason: format!(
+                    "the record has {} hidden input(s), but only {} input(s)",
+                    hidden_input_count,
+                    logical_input_types.len(),
+                ),
+            }
+            .into());
         }
+
         let public_input_count = logical_input_types.len() - hidden_input_count;
+
         self.input_structure.validate(BoundarySide::Input, public_input_count)?;
         self.output_structure.validate(BoundarySide::Output, output_types.len())?;
+
         let automatic_input_layouts = decode_automatic_layouts(
             self.automatic_input_layouts,
             &logical_input_types[hidden_input_count..],
             BoundarySide::Input,
         )
-        .map_err(malformed)?;
+        .map_err(|reason| ExportError::MalformedArtifact { reason })?;
+
         let automatic_output_layouts =
             decode_automatic_layouts(self.automatic_output_layouts, &output_types, BoundarySide::Output)
-                .map_err(malformed)?;
+                .map_err(|reason| ExportError::MalformedArtifact { reason })?;
+
         let unread_inputs = self.unread_inputs;
         if !unread_inputs.is_empty()
             && (unread_inputs.len() != logical_input_types.len()
@@ -514,27 +598,49 @@ impl ExportedFunctionRecord {
                     .zip(&logical_input_types)
                     .any(|(is_unread, r#type)| *is_unread && r#type.static_shape().is_none()))
         {
-            return Err(malformed("the unread inputs do not match the logical inputs".to_string()));
+            return Err(ExportError::MalformedArtifact {
+                reason: "the unread inputs do not match the logical inputs".to_string(),
+            }
+            .into());
         }
+
         let boundary_mapping = BoundaryMapping::new(logical_input_types.as_slice(), output_types.as_slice())
             .with_unread_inputs(&unread_inputs)
             .with_effects(self.ordered_io, self.unordered_io, self.requires_assertion_handler, self.device_ordered_io);
         let boundary_mapping =
             if self.platform_index { boundary_mapping.with_platform_index() } else { boundary_mapping };
-        if persistent_mapping(boundary_mapping.input_mapping()).map_err(rewrap)? != self.input_mapping
-            || persistent_mapping(boundary_mapping.output_mapping()).map_err(rewrap)? != self.output_mapping
+        let input_mapping = persistent_mapping(boundary_mapping.input_mapping()).map_err(|error| match error {
+            Error::Compilation(CompilationError::InvalidPersistentExecutable { reason }) => {
+                ExportError::MalformedArtifact { reason }.into()
+            }
+            error => error,
+        })?;
+
+        if input_mapping != self.input_mapping
+            || persistent_mapping(boundary_mapping.output_mapping()).map_err(|error| match error {
+                Error::Compilation(CompilationError::InvalidPersistentExecutable { reason }) => {
+                    ExportError::MalformedArtifact { reason }.into()
+                }
+                error => error,
+            })? != self.output_mapping
         {
-            return Err(malformed("the slot mapping does not match the logical input and output types".to_string()));
+            return Err(ExportError::MalformedArtifact {
+                reason: "the slot mapping does not match the logical input and output types".to_string(),
+            }
+            .into());
         }
+
         if self.shardy_partitioner
             && (!boundary_mapping.input_dimensions().is_empty() || !boundary_mapping.output_dimensions().is_empty())
         {
-            return Err(malformed("a module that Shardy partitions cannot have dynamic shapes".to_string()));
+            return Err(ExportError::MalformedArtifact {
+                reason: "a module that Shardy partitions cannot have dynamic shapes".to_string(),
+            }
+            .into());
         }
 
         // Shardings are over the logical mesh, with its axis types, one per array input, one per logical output, and
-        // one per hidden input, and the output types record the placements of the outputs without their auto mesh
-        // axes.
+        // one per hidden input, and the output types record the placements of the outputs without their auto mesh axes.
         let executable_input_shardings = self.executable_input_shardings;
         let output_shardings = self.output_shardings;
         let hidden_input_shardings =
@@ -548,17 +654,28 @@ impl ExportedFunctionRecord {
             .chain(&hidden_input_shardings)
             .any(|sharding| sharding.mesh() != &mesh)
         {
-            return Err(malformed(format!("a sharding is not over the logical mesh `{mesh}`")));
+            return Err(ExportError::MalformedArtifact {
+                reason: format!("a sharding is not over the logical mesh `{mesh}`"),
+            }
+            .into());
         }
+
         if executable_input_shardings.len() != boundary_mapping.input_array_count() {
-            return Err(malformed("the input shardings do not match the array inputs of the module".to_string()));
+            return Err(ExportError::MalformedArtifact {
+                reason: "the input shardings do not match the array inputs of the module".to_string(),
+            }
+            .into());
         }
+
         if output_shardings.len() != output_types.len()
             || output_types.iter().zip(&output_shardings).any(|(output_type, sharding)| {
                 output_type.sharding().is_some_and(|type_sharding| *type_sharding != sharding.without_auto_axes())
             })
         {
-            return Err(malformed("the output shardings do not match the output types".to_string()));
+            return Err(ExportError::MalformedArtifact {
+                reason: "the output shardings do not match the output types".to_string(),
+            }
+            .into());
         }
 
         // Each hidden input has a static type whose dense size is the size of its bytes, which encode valid elements
@@ -567,50 +684,80 @@ impl ExportedFunctionRecord {
         for (index, ((bytes, digest), sharding)) in hidden_bytes.into_iter().zip(hidden_input_shardings).enumerate() {
             let r#type = &logical_input_types[index];
             if r#type.static_shape().is_none() {
-                return Err(malformed(format!("hidden input {index} has the type `{type}`, which is not static")));
+                return Err(ExportError::MalformedArtifact {
+                    reason: format!("hidden input {index} has the type `{type}`, which is not static"),
+                }
+                .into());
             }
-            let size = r#type.dense_size_in_bytes().map_err(|error| malformed(format!("{error}")))?;
+
+            let size = r#type
+                .dense_size_in_bytes()
+                .map_err(|error| ExportError::MalformedArtifact { reason: format!("{error}") })?;
             if bytes.len() != size {
-                return Err(malformed(format!(
-                    "hidden input {index} has {} bytes, but its type `{type}` has {size}",
-                    bytes.len(),
-                )));
+                return Err(ExportError::MalformedArtifact {
+                    reason: format!(
+                        "hidden input {} has {} bytes, but its type `{}` has {}",
+                        index,
+                        bytes.len(),
+                        r#type,
+                        size,
+                    ),
+                }
+                .into());
             }
+
             if r#type.sharding().is_some_and(|type_sharding| *type_sharding != sharding.without_auto_axes()) {
-                return Err(malformed(format!("the sharding of hidden input {index} does not match its type")));
+                return Err(ExportError::MalformedArtifact {
+                    reason: format!("the sharding of hidden input {index} does not match its type"),
+                }
+                .into());
             }
+
             let value_type = ArrayType::new(r#type.data_type(), r#type.shape().clone());
-            let value = CoreArray::new(value_type, bytes.to_vec())
-                .map_err(|error| malformed(format!("hidden input {index} is not a value of type `{type}`: {error}")))?;
+            let value = CoreArray::new(value_type, bytes.to_vec()).map_err(|error| ExportError::MalformedArtifact {
+                reason: format!("hidden input {index} is not a value of type `{type}`: {error}"),
+            })?;
+
             hidden_inputs.push(HostConstant::new(value, r#type.clone(), sharding, digest));
         }
 
         // Flags have one entry per output or public input, so hidden inputs are never donated.
         if self.open_outputs.len() != output_types.len() || self.committed_outputs.len() != output_types.len() {
-            return Err(malformed("the output flags do not match the output count".to_string()));
+            return Err(ExportError::MalformedArtifact {
+                reason: "the output flags do not match the output count".to_string(),
+            }
+            .into());
         }
+
         if self.donation_flags.len() != public_input_count
             || !self.unusable_donations.is_empty() && self.unusable_donations.len() != public_input_count
         {
-            return Err(malformed("the donation flags do not match the input count".to_string()));
+            return Err(ExportError::MalformedArtifact {
+                reason: "the donation flags do not match the input count".to_string(),
+            }
+            .into());
         }
 
         // The VJP runs where the function runs, takes the public inputs followed by the output cotangents, and returns
         // the input cotangents, with the shapes and the data types of those values. The VJP is deserialized on its own,
         // so its bounded dynamic dimensions have identities of their own, and its shapes are compared with those of
-        // the function up to a renaming of these identities. Each signature must instantiate the other as a whole, so
-        // that the two have the same bounds and share their dimensions among the same values.
+        // the function up to a renaming of these identities. Each signature must instantiate the other as a whole,
+        // so that the two have the same bounds and share their dimensions among the same values.
         if let Some(vjp) = &vjp {
             let tangent_types = |types: &[ArrayType]| {
                 types
                     .iter()
-                    .map(|r#type| r#type.tangent().map_err(|error| malformed(format!("{error}"))))
+                    .map(|r#type| {
+                        r#type.tangent().map_err(|error| ExportError::MalformedArtifact { reason: format!("{error}") })
+                    })
                     .collect::<Result<Vec<_>, _>>()
             };
+
             let public_input_types = &logical_input_types[hidden_input_count..];
             let expected_input_types =
                 public_input_types.iter().cloned().chain(tangent_types(&output_types)?).collect::<Vec<_>>();
             let expected_output_types = tangent_types(public_input_types)?;
+
             let values = |input_types: &[ArrayType], output_types: &[ArrayType]| {
                 input_types
                     .iter()
@@ -618,6 +765,7 @@ impl ExportedFunctionRecord {
                     .map(|r#type| ArrayType::new(r#type.data_type(), r#type.shape().clone()))
                     .collect::<Vec<_>>()
             };
+
             let instantiates = |declared: &[ArrayType], actual: &[ArrayType]| {
                 ArrayType::derive_identity_renaming(declared, actual)
                     .and_then(|renaming| {
@@ -625,6 +773,7 @@ impl ExportedFunctionRecord {
                     })
                     .is_ok_and(|renamed| renamed == actual)
             };
+
             let actual_values = values(vjp.input_types(), vjp.output_types());
             let expected_values = values(&expected_input_types, &expected_output_types);
             if vjp.platforms() != self.platforms.as_slice()
@@ -634,7 +783,10 @@ impl ExportedFunctionRecord {
                 || !instantiates(&actual_values, &expected_values)
                 || !instantiates(&expected_values, &actual_values)
             {
-                return Err(malformed("the VJP does not match the function".to_string()));
+                return Err(ExportError::MalformedArtifact {
+                    reason: "the VJP does not match the function".to_string(),
+                }
+                .into());
             }
         }
 
@@ -666,20 +818,6 @@ impl ExportedFunctionRecord {
     }
 }
 
-/// Record of a section of the payload of an exported function that holds the serialized exported function that
-/// computes its vector-Jacobian product.
-#[derive(Serialize, Deserialize)]
-struct PersistentPayloadSection {
-    /// Offset of the bytes of the section from the start of the payload.
-    offset: u64,
-
-    /// Size of those bytes.
-    size: u64,
-
-    /// Hexadecimal SHA-256 digest of those bytes.
-    digest: String,
-}
-
 /// Record of a hidden input of an exported function, whose bytes the payload holds after the module.
 #[derive(Serialize, Deserialize)]
 struct PersistentHiddenInput {
@@ -696,14 +834,29 @@ struct PersistentHiddenInput {
     digest: String,
 }
 
+/// Record of a section of the payload of an exported function that holds the serialized exported function that
+/// computes its vector-Jacobian product.
+#[derive(Serialize, Deserialize)]
+struct PersistentPayloadSection {
+    /// Offset of the bytes of the section from the start of the payload.
+    offset: u64,
+
+    /// Size of those bytes.
+    size: u64,
+
+    /// Hexadecimal SHA-256 digest of those bytes.
+    digest: String,
+}
+
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
+    use serde_json::Value as JsonValue;
+
     use ryft_core::{
         DataType, Dimension, DimensionBounds, DimensionVariable, Placeholder, Reduce, ReductionKind, Shape,
         ShardingDimension, Sin,
     };
-    use serde_json::Value as JsonValue;
 
     use crate::export::tests::{add_capture_function, sine_function};
     use crate::sessions::tests::domain_mesh;
