@@ -941,8 +941,8 @@ pub trait Random<T = <Self as Capability>::Universe>: Capability + Sized {
     ///
     /// # Errors
     ///
-    /// Returns a [`ProgramError`] under the same conditions as [`Self::random_uniform`], except that `c64` and
-    /// `c128` outputs are also supported.
+    /// Returns a [`ProgramError`] under the same conditions as [`Self::random_uniform`]. Normal samples require
+    /// a signed format. Complex outputs of type `c64` and `c128` are also supported.
     fn random_normal(&self, r#type: &ArrayType) -> Result<(Self, Self), ProgramError>;
 
     /// Draws one categorical sample for every position of `logits` outside `axis`, using
@@ -1023,9 +1023,11 @@ impl<
                 (DataType::U32, 32, 3, DataType::F32)
             }
             DataType::F8E3M4 => (DataType::U32, 32, 5, DataType::F32),
-            DataType::F8E4M3 | DataType::F8E4M3FN | DataType::F8E4M3FNUZ | DataType::F8E4M3B11FNUZ => {
-                (DataType::U32, 32, 4, DataType::F32)
-            }
+            DataType::F8E4M3
+            | DataType::F8E4M3FN
+            | DataType::F8E4M3FNUZ
+            | DataType::F8E4M3B11FNUZ
+            | DataType::F8E5M3FNU => (DataType::U32, 32, 4, DataType::F32),
             DataType::BF16 => (DataType::U32, 32, 8, DataType::F32),
             DataType::F16 => (DataType::U32, 32, 11, DataType::F32),
             DataType::F32 => (DataType::U32, 32, 24, DataType::F32),
@@ -1061,6 +1063,11 @@ impl<
 
     fn random_normal(&self, r#type: &ArrayType) -> Result<(Self, Self), ProgramError> {
         let data_type = r#type.data_type();
+        if data_type == DataType::F8E5M3FNU {
+            return Err(
+                TypeError::invalid(format!("`random_normal` does not support output data type `{data_type}`")).into()
+            );
+        }
         if data_type.is_complex() {
             let part_type = r#type.clone().with_layout(None).with_data_type(if data_type == DataType::C64 {
                 DataType::F32
@@ -3044,6 +3051,7 @@ mod tests {
             (DataType::F8E4M3B11FNUZ, 4),
             (DataType::F8E5M2, 3),
             (DataType::F8E5M2FNUZ, 3),
+            (DataType::F8E5M3FNU, 4),
             (DataType::BF16, 8),
             (DataType::F16, 11),
             (DataType::F32, 24),
@@ -3126,6 +3134,11 @@ mod tests {
     #[test]
     fn test_random_normal_narrow_and_complex_types() {
         let state = threefry_state(42, 7);
+        assert!(matches!(
+            state.random_normal(&ArrayType::scalar(DataType::F8E5M3FNU)),
+            Err(ProgramError::Type(TypeError::Invalid { message }))
+                if message == "`random_normal` does not support output data type `f8e5m3fnu`",
+        ));
         let compute_type = ArrayType::new_static(DataType::F32, [128]);
         let (expected_state, expected) = state.random_normal(&compute_type).unwrap();
         for data_type in [

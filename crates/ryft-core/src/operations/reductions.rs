@@ -62,7 +62,7 @@ use crate::arrays::{
     ArrayIrType, ArrayType, DataType, Dimension, DimensionOperation, DimensionType, DimensionValue,
     FloatingPointArrayElement, LinearResiduals, MeshAxisType, NumericArrayElement, Shape, Sharding, ShardingDimension,
     UnreducedKind, f4e2m1fn, f6e2m3fn, f6e3m2fn, f8e3m4, f8e4m3, f8e4m3b11fnuz, f8e4m3fn, f8e4m3fnuz, f8e5m2,
-    f8e5m2fnuz, f8e8m0fnu, i1, i2, i4, u1, u2, u4,
+    f8e5m2fnuz, f8e5m3fnu, f8e8m0fnu, i1, i2, i4, u1, u2, u4,
 };
 use crate::axes::Axis;
 use crate::batching::{
@@ -1761,6 +1761,7 @@ impl_element_divide_by_count_for_low_precision_float!(f8e4m3fnuz);
 impl_element_divide_by_count_for_low_precision_float!(f8e4m3b11fnuz);
 impl_element_divide_by_count_for_low_precision_float!(f8e5m2);
 impl_element_divide_by_count_for_low_precision_float!(f8e5m2fnuz);
+impl_element_divide_by_count_for_low_precision_float!(f8e5m3fnu);
 impl_element_divide_by_count_for_low_precision_float!(f8e8m0fnu);
 
 /// Implements ordinary arithmetic for a native or half-precision real floating-point type.
@@ -4515,6 +4516,7 @@ mod tests {
             DataType::F8E4M3FN,
             DataType::F8E4M3FNUZ,
             DataType::F8E5M2FNUZ,
+            DataType::F8E5M3FNU,
         ] {
             assert_eq!(
                 ArrayType::new_static(data_type, [2, 3]).reduce(&[1], ReductionKind::LogSumExp),

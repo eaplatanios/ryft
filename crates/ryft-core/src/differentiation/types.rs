@@ -30,8 +30,8 @@ pub trait DifferentiableType: Type {
     /// not metadata about how one primal value is stored (e.g., the explicit layout of an array), because a tangent
     /// is another value that nothing requires to be stored in the same way. Most differentiable types use themselves,
     /// but specialized storage representations may use a wider differential representation. For example,
-    /// [`DataType::F8E8M0FNU`] uses [`DataType::F32`] because its unsigned power-of-two representation cannot represent
-    /// zero or negative linear contributions. Non-differentiable types return a first-class zero-space type, such as
+    /// [`DataType::F8E5M3FNU`] and [`DataType::F8E8M0FNU`] use [`DataType::F32`] because their unsigned formats cannot
+    /// represent negative linear contributions. Non-differentiable types return a first-class zero-space type, such as
     /// [`DataType::Zero`]. Generated linear programs are compact with respect to such types (i.e., where a program
     /// boundary would carry one tangent input or output per primal leaf, leaves whose tangent type
     /// [`is_zero_space`](Self::is_zero_space) get no boundary input or output at all). Structured callable transforms
@@ -108,7 +108,7 @@ impl DifferentiableType for DataType {
             | Self::F8E4M3B11FNUZ
             | Self::F8E5M2
             | Self::F8E5M2FNUZ => *self,
-            Self::F8E8M0FNU => Self::F32,
+            Self::F8E5M3FNU | Self::F8E8M0FNU => Self::F32,
             Self::BF16 | Self::F16 | Self::F32 | Self::F64 | Self::C64 | Self::C128 => *self,
         })
     }
@@ -1170,6 +1170,8 @@ mod tests {
             assert!(!data_type.is_zero_space());
         }
 
+        assert_eq!(F8E5M3FNU.tangent(), Ok(F32));
+        assert_eq!(F8E5M3FNU.cotangent(), Ok(F32));
         assert_eq!(F8E8M0FNU.tangent(), Ok(F32));
         assert_eq!(F8E8M0FNU.cotangent(), Ok(F32));
     }

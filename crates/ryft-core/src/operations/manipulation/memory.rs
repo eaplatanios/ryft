@@ -6,8 +6,8 @@ use ryft_macros::capability;
 
 use crate::arrays::{
     Array, ArrayBatch, ArrayBatchingPolicy, ArrayExtentBatchingPolicy, ArrayIrType, ArrayType, Complex, Memory, bf16,
-    f4e2m1fn, f6e2m3fn, f6e3m2fn, f8e3m4, f8e4m3, f8e4m3b11fnuz, f8e4m3fn, f8e4m3fnuz, f8e5m2, f8e5m2fnuz, f8e8m0fnu,
-    f16, i1, i2, i4, u1, u2, u4,
+    f4e2m1fn, f6e2m3fn, f6e3m2fn, f8e3m4, f8e4m3, f8e4m3b11fnuz, f8e4m3fn, f8e4m3fnuz, f8e5m2, f8e5m2fnuz, f8e5m3fnu,
+    f8e8m0fnu, f16, i1, i2, i4, u1, u2, u4,
 };
 use crate::batching::{BatchableOperation, BatchingContext, BatchingDriver, BatchingError};
 use crate::contexts::{Context, Domain, StagingContext};
@@ -307,6 +307,7 @@ impl_transfer_to_memory_identity!(f8e4m3fnuz);
 impl_transfer_to_memory_identity!(f8e4m3b11fnuz);
 impl_transfer_to_memory_identity!(f8e5m2);
 impl_transfer_to_memory_identity!(f8e5m2fnuz);
+impl_transfer_to_memory_identity!(f8e5m3fnu);
 impl_transfer_to_memory_identity!(f8e8m0fnu);
 impl_transfer_to_memory_identity!(bf16);
 impl_transfer_to_memory_identity!(f16);
@@ -442,6 +443,7 @@ mod tests {
             DataType::F8E4M3B11FNUZ,
             DataType::F8E5M2,
             DataType::F8E5M2FNUZ,
+            DataType::F8E5M3FNU,
             DataType::F8E8M0FNU,
             DataType::BF16,
             DataType::F16,

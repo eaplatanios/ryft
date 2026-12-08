@@ -726,7 +726,9 @@ impl ArrayType {
             CumulativeKind::Max | CumulativeKind::Min if !data_type.is_numeric() => {
                 Some(Cow::Borrowed("numeric inputs"))
             }
-            CumulativeKind::LogSumExp if matches!(data_type, DataType::F8E8M0FNU | DataType::F6E2M3FN) => {
+            CumulativeKind::LogSumExp
+                if matches!(data_type, DataType::F8E5M3FNU | DataType::F8E8M0FNU | DataType::F6E2M3FN) =>
+            {
                 Some(Cow::Owned(format!(
                     "a floating-point format whose lowest value is a `{LOG_ADD_EXP_OPERATION_NAME}` identity",
                 )))

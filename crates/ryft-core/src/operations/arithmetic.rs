@@ -4949,13 +4949,15 @@ mod tests {
 
     #[test]
     fn test_div_differentiation_low_precision_uses_widened_tangents() {
-        let left = Array::scalar(4.0f32).unwrap().convert_element_type(DataType::F8E8M0FNU).unwrap();
-        let right = Array::scalar(2.0f32).unwrap().convert_element_type(DataType::F8E8M0FNU).unwrap();
-        let (primal, tangent) = differentiate_at((left, right))
-            .jvp((Array::scalar(1.0f32).unwrap(), Array::scalar(1.0f32).unwrap()), |(left, right)| Ok(left / right))
-            .unwrap();
-        assert_eq!(primal, Array::scalar(2.0f32).unwrap().convert_element_type(DataType::F8E8M0FNU).unwrap());
-        assert_eq!(tangent, Array::scalar(-0.5f32).unwrap());
+        for data_type in [DataType::F8E5M3FNU, DataType::F8E8M0FNU] {
+            let left = Array::scalar(4.0f32).unwrap().convert_element_type(data_type).unwrap();
+            let right = Array::scalar(2.0f32).unwrap().convert_element_type(data_type).unwrap();
+            let (primal, tangent) = differentiate_at((left, right))
+                .jvp((Array::scalar(1.0f32).unwrap(), Array::scalar(1.0f32).unwrap()), |(left, right)| Ok(left / right))
+                .unwrap();
+            assert_eq!(primal, Array::scalar(2.0f32).unwrap().convert_element_type(data_type).unwrap());
+            assert_eq!(tangent, Array::scalar(-0.5f32).unwrap());
+        }
     }
 
     #[test]

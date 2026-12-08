@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::arrays::{
     ArrayType, Broadcastable, bf16, f4e2m1fn, f6e2m3fn, f6e3m2fn, f8e3m4, f8e4m3, f8e4m3b11fnuz, f8e4m3fn, f8e4m3fnuz,
-    f8e5m2, f8e5m2fnuz, f8e8m0fnu, f16, i1, i2, i4, u1, u2, u4,
+    f8e5m2, f8e5m2fnuz, f8e5m3fnu, f8e8m0fnu, f16, i1, i2, i4, u1, u2, u4,
 };
 use crate::macros::check_count;
 use crate::parameters::{Parameter, Parameterized, Parameterwise};
@@ -359,6 +359,7 @@ impl_host_capability!(f8e4m3fnuz);
 impl_host_capability!(f8e4m3b11fnuz);
 impl_host_capability!(f8e5m2);
 impl_host_capability!(f8e5m2fnuz);
+impl_host_capability!(f8e5m3fnu);
 impl_host_capability!(f8e8m0fnu);
 impl_host_capability!(bf16);
 impl_host_capability!(f16);
