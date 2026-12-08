@@ -1880,7 +1880,11 @@ impl StatefulCompilationDomain for Session {
     ) -> StatefulExecution<Vec<Value>, Self::Error> {
         match program.profile_guidance() {
             Some(guidance) => guidance.execute_statefully(self, inputs),
-            None => self.execute_program_statefully(program, inputs),
+            None => {
+                // A program without profile guidance starts no profiler and has nothing to tell about its submission.
+                let unprofiled = None::<fn(&Session) -> Option<()>>;
+                self.execute_statefully_with_profiler(program, inputs, unprofiled, || {}).0
+            }
         }
     }
 
@@ -1892,7 +1896,10 @@ impl StatefulCompilationDomain for Session {
     ) -> Result<Vec<Value>, Self::Error> {
         match program.profile_guidance() {
             Some(guidance) => guidance.execute_statefully_and_wait(self, inputs),
-            None => self.execute_program_statefully(program, inputs).r#await(),
+            None => {
+                // Only profile guidance does more for a call that waits (e.g., it collects a runtime profile).
+                self.execute_statefully(program, inputs).r#await()
+            }
         }
     }
 }

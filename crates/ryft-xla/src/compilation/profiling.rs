@@ -909,7 +909,7 @@ impl ProfileGuidedProgram {
             Err(error) => return StatefulExecution::ready(Err(error)),
         };
         let (unprofiled, submitted) = (None::<fn(&Session) -> Option<()>>, || call.submitted());
-        session.execute_program_statefully_with_profiler(&executable, inputs, unprofiled, submitted).0
+        session.execute_statefully_with_profiler(&executable, inputs, unprofiled, submitted).0
     }
 
     /// Executes the active stateful executable synchronously through `session`. Every path awaits the completion of
@@ -929,14 +929,14 @@ impl ProfileGuidedProgram {
             ProfileGuidedProgramDispatch::WarmupBaseline => {
                 let mut attempt_guard = ProfileAttemptGuard::warmup(self);
                 let (execution, _) =
-                    session.execute_program_statefully_with_profiler(&executable, inputs, unprofiled, submitted);
+                    session.execute_statefully_with_profiler(&executable, inputs, unprofiled, submitted);
                 let outputs = execution.r#await()?;
                 attempt_guard.warmup_succeeded();
                 Ok(outputs)
             }
             ProfileGuidedProgramDispatch::ProfiledBaseline => {
                 let mut attempt_guard = ProfileAttemptGuard::profile(self);
-                let (stateful_execution, profiler) = session.execute_program_statefully_with_profiler(
+                let (stateful_execution, profiler) = session.execute_statefully_with_profiler(
                     &executable,
                     inputs,
                     Some(|session: &Session| self.start_profiler(session, &mut attempt_guard)),
@@ -959,7 +959,7 @@ impl ProfileGuidedProgram {
             }
             ProfileGuidedProgramDispatch::Baseline | ProfileGuidedProgramDispatch::Optimized => {
                 let (execution, _) =
-                    session.execute_program_statefully_with_profiler(&executable, inputs, unprofiled, submitted);
+                    session.execute_statefully_with_profiler(&executable, inputs, unprofiled, submitted);
                 execution.r#await()
             }
         }
