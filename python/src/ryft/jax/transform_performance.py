@@ -393,7 +393,7 @@ def rust_transform_benchmark_command(case_ids: Sequence[str], iterations: int, w
         "run",
         "--release",
         "-p",
-        "ryft-xla",
+        "ryft-experiments",
         "--bin",
         "transform_benchmark",
         "--features",

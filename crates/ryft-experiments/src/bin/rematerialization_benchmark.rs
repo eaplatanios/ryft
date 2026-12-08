@@ -18,7 +18,7 @@
 //! Every rematerialized gradient is checked against the gradient without rematerialization. Deterministic centered
 //! weights have variance `1 / fan_in`, and every parameter matrix must have a finite, nonzero gradient norm.
 //!
-//! Run it with `cargo run --release -p ryft-xla --features performance-benchmarking --bin rematerialization_benchmark`.
+//! Run it with `cargo run --release -p ryft-experiments --features performance-benchmarking --bin rematerialization_benchmark`.
 //! Append `-- --smoke` to use small dimensions and two timed executions while retaining every benchmark variant, or
 //! `-- --dimensions <batch size>,<width>,<expanded width>,<layer count>` to use the provided model dimensions (e.g., to
 //! make the offloaded activations large on an accelerator).

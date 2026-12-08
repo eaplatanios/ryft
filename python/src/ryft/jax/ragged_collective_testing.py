@@ -14,7 +14,7 @@ from ryft.jax.collective_testing import validate_collective_arrays
 from ryft.jax.differential_testing import SCHEMA, DifferentialObservation, repo_root
 
 
-MANIFEST_PATH = repo_root() / "crates/ryft-xla/src/bin/differential_testing/ragged_cases.json"
+MANIFEST_PATH = repo_root() / "crates/ryft-experiments/src/bin/differential_testing/ragged_cases.json"
 
 
 def ragged_descriptors() -> tuple[dict[str, Any], ...]:

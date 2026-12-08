@@ -209,15 +209,26 @@ impl Debug for LoweringRules {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::any::TypeId;
+
     use indoc::indoc;
     use pretty_assertions::assert_eq;
 
-    use ryft_core::NEG_OPERATION_NAME;
+    use ryft_core::{
+        ADD_OPERATION_NAME, ArrayType, DataType, LogicalMesh, MUL_OPERATION_NAME, MeshAxis, MeshAxisType,
+        NEG_OPERATION_NAME, Placeholder, ProgramBuilder, TAG_OPERATION_NAME, TagOperation,
+    };
+    use ryft_mlir::dialects::stable_hlo;
+    use ryft_mlir::{Block, Operation as MlirOperation, Value as MlirValue};
 
     use crate::lowering::LoweringError;
+    use crate::lowering::operations::tests::{
+        ExtendedOperation, SquareOperation, TwiceOperation, twice_plus_input_program,
+    };
     use crate::lowering::programs::{LoweringOptions, ProgramLoweringExtension};
     use crate::lowering::tests::{neg_branch, test_vector_type, unproject_plain_program};
     use crate::operations::composites::tests::SquareLoweringRule;
+    use crate::{Constant, Operation, RuntimeRequirement};
 
     use super::*;
 
@@ -259,6 +270,21 @@ pub(crate) mod tests {
             context: &mut dyn LoweringRuleContext<'b, 'c, 't>,
         ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
             Ok(context.input_values().to_vec())
+        }
+    }
+
+    /// [`LoweringRule`] that lowers every instruction to a `stablehlo.subtract` of its two inputs.
+    struct SubtractLoweringRule;
+
+    impl LoweringRule for SubtractLoweringRule {
+        fn lower<'b, 'c: 'b, 't: 'c>(
+            &self,
+            context: &mut dyn LoweringRuleContext<'b, 'c, 't>,
+        ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+            let inputs = context.input_values();
+            let subtract = stable_hlo::subtract(inputs[0], inputs[1], context.location())?;
+            let subtract = context.block().append_operation(subtract)?;
+            Ok(vec![subtract.result(0).unwrap().as_ref()])
         }
     }
 
@@ -325,6 +351,143 @@ pub(crate) mod tests {
                   }
                 }
             "},
+        );
+    }
+
+    #[test]
+    fn test_lowering_rule_lower_in_downstream_operation_families() {
+        // The rule lowers the instruction of the operation that it is registered for, which a nested family of the
+        // downstream family holds here, and no other instruction, including the `stablehlo.add` that `twice` emits.
+        let options = LoweringOptions::new().with_lowering_rule(ADD_OPERATION_NAME, SubtractLoweringRule);
+        assert_eq!(
+            twice_plus_input_program().to_rendered_mlir("main", &options).unwrap(),
+            indoc! {"
+                module {
+                  func.func @main(%arg0: tensor<3xf32>) -> tensor<3xf32> {
+                    %0 = stablehlo.add %arg0, %arg0 : tensor<3xf32>
+                    %1 = stablehlo.subtract %0, %arg0 : tensor<3xf32>
+                    return %1 : tensor<3xf32>
+                  }
+                }
+            "},
+        );
+    }
+
+    #[test]
+    fn test_lowering_rule_lower_wraps_the_lowering_of_the_operation_family() {
+        /// [`LoweringRule`] that negates what the operation family lowers a [`TwiceOperation`] to, and that leaves
+        /// the instructions of every other operation as their family lowers them.
+        struct NegateTwiceLoweringRule;
+
+        impl LoweringRule for NegateTwiceLoweringRule {
+            fn lower<'b, 'c: 'b, 't: 'c>(
+                &self,
+                context: &mut dyn LoweringRuleContext<'b, 'c, 't>,
+            ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+                let outputs = context.lower_default()?;
+                if context.operation().project_payload(TypeId::of::<TwiceOperation>()).is_none() {
+                    return Ok(outputs);
+                }
+                let negate = stable_hlo::negate(outputs[0], context.location())?;
+                let negate = context.block().append_operation(negate)?;
+                Ok(vec![negate.result(0)?.as_ref()])
+            }
+        }
+
+        // The rule emits what the family lowers the instruction to and then adds to it, for the payload that it
+        // recognizes. Registered for another operation as well, it leaves the instructions of that operation alone.
+        let options = LoweringOptions::new()
+            .with_lowering_rule("twice", NegateTwiceLoweringRule)
+            .with_lowering_rule(ADD_OPERATION_NAME, NegateTwiceLoweringRule);
+        assert_eq!(
+            twice_plus_input_program().to_rendered_mlir("main", &options).unwrap(),
+            indoc! {"
+                module {
+                  func.func @main(%arg0: tensor<3xf32>) -> tensor<3xf32> {
+                    %0 = stablehlo.add %arg0, %arg0 : tensor<3xf32>
+                    %1 = stablehlo.negate %0 : tensor<3xf32>
+                    %2 = stablehlo.add %1, %arg0 : tensor<3xf32>
+                    return %2 : tensor<3xf32>
+                  }
+                }
+            "},
+        );
+    }
+
+    #[test]
+    fn test_lowering_rule_lower_declares_module_requirements() {
+        /// [`LoweringRule`] that lowers a tag to its input, and that declares a runtime requirement named after the
+        /// key of the tag and the mesh that it holds as requirements of the module.
+        struct TaggedRuntimeLoweringRule(LogicalMesh);
+
+        impl LoweringRule for TaggedRuntimeLoweringRule {
+            fn lower<'b, 'c: 'b, 't: 'c>(
+                &self,
+                context: &mut dyn LoweringRuleContext<'b, 'c, 't>,
+            ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+                let context: &dyn LoweringRuleContext<'b, 'c, 't> = context;
+                let key = TagOperation::<Type>::key_of(context.operation()).unwrap();
+                context.add_runtime_requirement(RuntimeRequirement::new(key, 1)?)?;
+                context.require_mesh(&self.0)?;
+                assert!(std::ptr::eq(context.mlir_context(), context.block().context()));
+                Ok(context.input_values().to_vec())
+            }
+        }
+
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let mut builder = ProgramBuilder::<Constant, ExtendedOperation>::new();
+        let input = builder.add_input(ArrayType::scalar(DataType::F32).into());
+        let tag = ExtendedOperation::Xla(Box::new(Operation::from(TagOperation::<ArrayType>::new("downstream.tag"))));
+        let output = builder.add_instruction(tag, Vec::new(), vec![input], None).unwrap()[0];
+        let program = builder
+            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
+            .unwrap();
+        let rule = TaggedRuntimeLoweringRule(mesh.clone());
+        let module = program
+            .to_mlir("main", &LoweringOptions::new().with_lowering_rule(TAG_OPERATION_NAME, rule))
+            .unwrap();
+        assert_eq!(module.mesh(), Some(&mesh));
+        let (stable_hlo, _, requirements) = module.into_parts();
+        assert_eq!(requirements.as_ref(), &[RuntimeRequirement::new("downstream.tag", 1).unwrap()]);
+        assert_eq!(
+            stable_hlo,
+            indoc! {r#"
+                module {
+                  sdy.mesh @mesh = <["x"=2]>
+                  func.func @main(%arg0: tensor<f32>) -> tensor<f32> {
+                    return %arg0 : tensor<f32>
+                  }
+                }
+            "#},
+        );
+    }
+
+    #[test]
+    fn test_lowering_rule_lower_applies_inside_private_functions() {
+        // The decomposition of `square` is a program over the operations of this backend, which the module lowers as
+        // a private function. The rule lowers its multiplication, although the lowered program is over another family.
+        let mut builder = ProgramBuilder::<Constant, ExtendedOperation>::new();
+        let input = builder.add_input(test_vector_type(3).into());
+        let square = ExtendedOperation::Square(SquareOperation);
+        let output = builder.add_instruction(square, Vec::new(), vec![input], None).unwrap()[0];
+        let program = builder
+            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
+            .unwrap();
+        let options = LoweringOptions::new().with_lowering_rule(MUL_OPERATION_NAME, SubtractLoweringRule);
+        assert_eq!(
+            program.to_rendered_mlir("main", &options).unwrap(),
+            indoc! {r#"
+                module {
+                  func.func private @downstream.square(%arg0: tensor<3xf32>) -> tensor<3xf32> {
+                    %0 = stablehlo.subtract %arg0, %arg0 : tensor<3xf32>
+                    return %0 : tensor<3xf32>
+                  }
+                  func.func @main(%arg0: tensor<3xf32>) -> tensor<3xf32> {
+                    %0 = stablehlo.composite "downstream.square" %arg0 {decomposition = @downstream.square, version = 1 : i32} : (tensor<3xf32>) -> tensor<3xf32>
+                    return %0 : tensor<3xf32>
+                  }
+                }
+            "#},
         );
     }
 

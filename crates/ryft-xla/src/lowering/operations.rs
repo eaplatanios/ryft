@@ -22,6 +22,105 @@ use crate::{Error, Type};
 ///
 /// Operations lower attached regions through methods such as [`LoweringContext::lower_region_inline`]. This keeps the
 /// bounds of a family's lowering implementation from depending recursively on its own lowering rules.
+///
+/// # Example
+///
+/// A downstream crate lowers an operation of its own by holding it in a family next to the operations of this backend,
+/// which the family declares as a nested family:
+///
+/// ```rust
+/// # use ryft_core::{
+/// #     AddOperation, ArrayType, DataType, Operation as CoreOperation, Placeholder, ProgramBuilder, RegionInterface,
+/// #     TypeError,
+/// # };
+/// # use ryft_mlir::dialects::stable_hlo;
+/// # use ryft_mlir::{Block, Operation as MlirOperation, Value as MlirValue, ValueRef};
+/// # use ryft_xla::{
+/// #     Constant, Error, LowerableOperation, LoweringContext, LoweringOptions, Operation, ProgramLoweringExtension,
+/// #     ProgramLoweringOperation, Type,
+/// # };
+///
+/// /// Operation that doubles its input.
+/// #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// struct TwiceOperation;
+///
+/// impl CoreOperation for TwiceOperation {
+///     type Type = Type;
+///
+///     fn name(&self) -> &'static str {
+///         "twice"
+///     }
+///
+///     fn infer_output_types(
+///         &self,
+///         input_types: &[Type],
+///         region_interfaces: &[RegionInterface<Type>],
+///     ) -> Result<Vec<Type>, TypeError> {
+///         let _ = region_interfaces;
+///         Ok(input_types.to_vec())
+///     }
+/// }
+///
+/// impl LowerableOperation for TwiceOperation {
+///     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+///         &self,
+///         context: &mut LoweringContext<'b, 'c, 't, O>,
+///         input_values: &[ValueRef<'b, 'c, 't>],
+///         input_types: &[Type],
+///         output_types: &[Type],
+///     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+///         let _ = (input_types, output_types);
+///         let add = stable_hlo::add(input_values[0], input_values[0], context.location())?;
+///         let add = context.block().append_operation(add)?;
+///         Ok(vec![add.result(0).unwrap().as_ref()])
+///     }
+/// }
+///
+/// /// Operation family that holds the operations of this backend and [`TwiceOperation`].
+/// #[derive(Clone, Debug, ryft_macros::Operation)]
+/// #[ryft(crate = "ryft_core", type(Type), constant(Constant))]
+/// enum ExtendedOperation {
+///     #[ryft(family)]
+///     Xla(Box<Operation>),
+///     Twice(TwiceOperation),
+/// }
+///
+/// impl LowerableOperation for ExtendedOperation {
+///     fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+///         &self,
+///         context: &mut LoweringContext<'b, 'c, 't, O>,
+///         input_values: &[ValueRef<'b, 'c, 't>],
+///         input_types: &[Type],
+///         output_types: &[Type],
+///     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+///         match self {
+///             Self::Xla(operation) => operation.lower(context, input_values, input_types, output_types),
+///             Self::Twice(operation) => operation.lower(context, input_values, input_types, output_types),
+///         }
+///     }
+/// }
+///
+/// // The program computes `twice(x) + x`.
+/// let mut builder = ProgramBuilder::<Constant, ExtendedOperation>::new();
+/// let input = builder.add_input(ArrayType::new_static(DataType::F32, [3]).into());
+/// let twice = ExtendedOperation::Twice(TwiceOperation);
+/// let doubled = builder.add_instruction(twice, Vec::new(), vec![input], None)?[0];
+/// let add = ExtendedOperation::Xla(Box::new(Operation::from(AddOperation::<ArrayType>::new())));
+/// let sum = builder.add_instruction(add, Vec::new(), vec![doubled, input], None)?[0];
+/// let program = builder.build::<Vec<Constant>, Vec<Constant>>(vec![sum], vec![Placeholder], vec![Placeholder])?;
+/// assert_eq!(
+///     program.to_rendered_mlir("main", &LoweringOptions::new())?,
+///     "module {\n  \
+///        func.func @main(%arg0: tensor<3xf32>) -> tensor<3xf32> {\n    \
+///          %0 = stablehlo.add %arg0, %arg0 : tensor<3xf32>\n    \
+///          %1 = stablehlo.add %0, %arg0 : tensor<3xf32>\n    \
+///          return %1 : tensor<3xf32>\n  \
+///        }\n\
+///      }\n",
+/// );
+///
+/// # Ok::<(), Error>(())
+/// ```
 pub trait LowerableOperation: CoreOperation {
     /// Lowers this operation to one or more StableHLO operations emitted into the block of `context`, returning one
     /// MLIR value per output.
@@ -114,20 +213,199 @@ impl<O: LowerableOperation<Type = Type> + OperationPayloadProjection + NamedComp
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::any::{Any, TypeId};
+    use std::collections::HashMap;
 
     use indoc::indoc;
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        ArrayType, CompositeKey, DataType, ErasedOperation, Placeholder, ProgramBuilder, RegionInterface, TypeError,
+        AddOperation, ArrayType, CompositeKey, DataType, EagerContext, ErasedOperation, FlatProgram, LogicalMesh,
+        MeshAxis, MeshAxisType, MulOperation, Placeholder, ProgramBuilder, ProgramError, RegionInterface,
+        SCAN_OPERATION_NAME, Sharding, TypeError,
     };
+    use ryft_mlir::dialects::stable_hlo;
+    use ryft_mlir::{AttributeRef, Block, Operation as MlirOperation, StringRef, Value as MlirValue};
 
+    use crate::lowering::contexts::NamedCompositionKey;
     use crate::lowering::programs::{LoweringOptions, ProgramLoweringExtension};
+    use crate::lowering::tests::test_vector_type;
     use crate::{Constant, Operation};
 
     use super::*;
+
+    /// Operation of a downstream family that doubles its input, which the operation family of this backend does not
+    /// hold.
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    pub(crate) struct TwiceOperation;
+
+    impl CoreOperation for TwiceOperation {
+        type Type = Type;
+
+        fn name(&self) -> &'static str {
+            "twice"
+        }
+
+        fn infer_output_types(
+            &self,
+            input_types: &[Type],
+            region_interfaces: &[RegionInterface<Type>],
+        ) -> Result<Vec<Type>, TypeError> {
+            let _ = region_interfaces;
+            Ok(input_types.to_vec())
+        }
+    }
+
+    impl LowerableOperation for TwiceOperation {
+        fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+            &self,
+            context: &mut LoweringContext<'b, 'c, 't, O>,
+            input_values: &[ValueRef<'b, 'c, 't>],
+            input_types: &[Type],
+            output_types: &[Type],
+        ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+            let _ = (input_types, output_types);
+            let add = stable_hlo::add(input_values[0], input_values[0], context.location())?;
+            let add = context.block().append_operation(add)?;
+            Ok(vec![add.result(0).unwrap().as_ref()])
+        }
+    }
+
+    /// Operation of a downstream family that squares its input and lowers to a `stablehlo.composite` named
+    /// `downstream.square`, whose decomposition it requests from the module that it is lowered into.
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    pub(crate) struct SquareOperation;
+
+    impl CoreOperation for SquareOperation {
+        type Type = Type;
+
+        fn name(&self) -> &'static str {
+            "square"
+        }
+
+        fn infer_output_types(
+            &self,
+            input_types: &[Type],
+            region_interfaces: &[RegionInterface<Type>],
+        ) -> Result<Vec<Type>, TypeError> {
+            let _ = region_interfaces;
+            Ok(input_types.to_vec())
+        }
+    }
+
+    impl LowerableOperation for SquareOperation {
+        fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+            &self,
+            context: &mut LoweringContext<'b, 'c, 't, O>,
+            input_values: &[ValueRef<'b, 'c, 't>],
+            input_types: &[Type],
+            output_types: &[Type],
+        ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+            let _ = output_types;
+            let Type::Array(array_type) = &input_types[0] else {
+                return Err(ProgramError::InvalidArgument { message: "`square` expects an array".to_string() }.into());
+            };
+            let composite = CompositeKey::new("downstream.square", 1);
+            let key = NamedCompositionKey::new(composite, vec![array_type.clone()], vec![array_type.clone()]);
+            let symbol = context.require_function(key, "downstream.square", || {
+                let mut builder = ProgramBuilder::<Constant, Operation>::new();
+                let input = builder.add_input(input_types[0].clone());
+                let multiply = Operation::from(MulOperation::<ArrayType>::new());
+                let output = builder.add_instruction(multiply, Vec::new(), vec![input, input], None)?[0];
+                Ok(builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?)
+            })?;
+            let result_type = context.lower_tensor_type(array_type)?;
+            let composite = context.block().append_operation(stable_hlo::composite(
+                "downstream.square",
+                1,
+                None::<&HashMap<StringRef, AttributeRef>>,
+                &[input_values[0]],
+                symbol.as_ref(),
+                Vec::new(),
+                &[result_type],
+                context.location(),
+            )?)?;
+            Ok(vec![composite.result(0).unwrap().as_ref()])
+        }
+    }
+
+    /// Identity of a downstream family that shares the diagnostic name of the built-in scan.
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    pub(crate) struct IdentityOperation;
+
+    impl CoreOperation for IdentityOperation {
+        type Type = Type;
+
+        fn name(&self) -> &'static str {
+            SCAN_OPERATION_NAME
+        }
+
+        fn infer_output_types(
+            &self,
+            input_types: &[Type],
+            region_interfaces: &[RegionInterface<Type>],
+        ) -> Result<Vec<Type>, TypeError> {
+            let _ = region_interfaces;
+            Ok(input_types.to_vec())
+        }
+    }
+
+    impl LowerableOperation for IdentityOperation {
+        fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+            &self,
+            context: &mut LoweringContext<'b, 'c, 't, O>,
+            input_values: &[ValueRef<'b, 'c, 't>],
+            input_types: &[Type],
+            output_types: &[Type],
+        ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+            let _ = (context, input_types, output_types);
+            Ok(input_values.to_vec())
+        }
+    }
+
+    /// Downstream operation family that holds the operations of this backend in a nested family, next to operations
+    /// of its own.
+    #[derive(Clone, Debug, ryft_macros::Operation)]
+    #[ryft(crate = "ryft_core", type(Type), constant(Constant))]
+    pub(crate) enum ExtendedOperation {
+        #[ryft(family)]
+        Xla(Box<Operation>),
+        Twice(TwiceOperation),
+        Square(SquareOperation),
+        Identity(IdentityOperation),
+    }
+
+    impl LowerableOperation for ExtendedOperation {
+        fn lower<'b, 'c: 'b, 't: 'c, O: ProgramLoweringOperation>(
+            &self,
+            context: &mut LoweringContext<'b, 'c, 't, O>,
+            input_values: &[ValueRef<'b, 'c, 't>],
+            input_types: &[Type],
+            output_types: &[Type],
+        ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
+            match self {
+                Self::Xla(operation) => operation.lower(context, input_values, input_types, output_types),
+                Self::Twice(operation) => operation.lower(context, input_values, input_types, output_types),
+                Self::Square(operation) => operation.lower(context, input_values, input_types, output_types),
+                Self::Identity(operation) => operation.lower(context, input_values, input_types, output_types),
+            }
+        }
+    }
+
+    /// Returns the program `f(x) = twice(x) + x` over [`ExtendedOperation`], whose input is an `f32` vector of
+    /// three elements.
+    pub(crate) fn twice_plus_input_program() -> FlatProgram<EagerContext<Constant, ExtendedOperation>> {
+        let mut builder = ProgramBuilder::<Constant, ExtendedOperation>::new();
+        let input = builder.add_input(test_vector_type(3).into());
+        let twice = ExtendedOperation::Twice(TwiceOperation);
+        let doubled = builder.add_instruction(twice, Vec::new(), vec![input], None).unwrap()[0];
+        let add = ExtendedOperation::Xla(Box::new(Operation::from(AddOperation::<ArrayType>::new())));
+        let sum = builder.add_instruction(add, Vec::new(), vec![doubled, input], None).unwrap()[0];
+        builder
+            .build::<Vec<Constant>, Vec<Constant>>(vec![sum], vec![Placeholder], vec![Placeholder])
+            .unwrap()
+    }
 
     /// Operation family whose operations borrow their configuration, which lowering admits for any lifetime of the
     /// borrow. Each operation returns the inputs at the positions that its configuration lists.
@@ -181,6 +459,56 @@ mod tests {
             let _ = (context, input_types, output_types);
             Ok(self.positions.iter().map(|position| input_values[*position]).collect())
         }
+    }
+
+    #[test]
+    fn test_lowerable_operation_lower() {
+        // A downstream family lowers the operations of its own next to those of this backend, which it holds in a
+        // nested family.
+        assert_eq!(
+            twice_plus_input_program().to_rendered_mlir("main", &LoweringOptions::new()).unwrap(),
+            indoc! {"
+                module {
+                  func.func @main(%arg0: tensor<3xf32>) -> tensor<3xf32> {
+                    %0 = stablehlo.add %arg0, %arg0 : tensor<3xf32>
+                    %1 = stablehlo.add %0, %arg0 : tensor<3xf32>
+                    return %1 : tensor<3xf32>
+                  }
+                }
+            "},
+        );
+    }
+
+    #[test]
+    fn test_lowerable_operation_lower_ignores_names_shared_with_built_in_operations() {
+        // The pending sum on the explicit axis may pass through an identity on a mixed mesh. The operation shares
+        // its diagnostic name with the built-in scan, whose region boundary would reject this input.
+        let mesh = LogicalMesh::new(vec![
+            MeshAxis::new("e", 2, MeshAxisType::Explicit).unwrap(),
+            MeshAxis::new("a", 2, MeshAxisType::Auto).unwrap(),
+        ])
+        .unwrap();
+        let sharding = Sharding::replicated(mesh, 0).with_unreduced_axes(["e"]).unwrap();
+        let input_type = ArrayType::scalar(DataType::F32).with_sharding(sharding).unwrap();
+        let mut builder = ProgramBuilder::<Constant, ExtendedOperation>::new();
+        let input = builder.add_input(input_type.into());
+        let identity = ExtendedOperation::Identity(IdentityOperation);
+        let output = builder.add_instruction(identity, Vec::new(), vec![input], None).unwrap()[0];
+        let program = builder
+            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
+            .unwrap();
+        assert_eq!(
+            program.to_rendered_mlir("main", &LoweringOptions::new().without_pruning()).unwrap(),
+            indoc! {r#"
+                module {
+                  sdy.mesh @mesh = <["e"=2, "a"=2]>
+                  func.func @main(%arg0: tensor<f32> {sdy.sharding = #sdy.sharding<@mesh, [], unreduced={"e"}>}) -> (tensor<f32> {sdy.sharding = #sdy.sharding<@mesh, [], unreduced={"e"}>}) {
+                    %0 = sdy.sharding_constraint %arg0 <@mesh, [], unreduced={"e"}> : tensor<f32>
+                    return %0 : tensor<f32>
+                  }
+                }
+            "#},
+        );
     }
 
     #[test]

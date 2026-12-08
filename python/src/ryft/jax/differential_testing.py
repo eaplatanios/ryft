@@ -1,6 +1,6 @@
 """Executable behavioral and StableHLO differential testing between Ryft and pinned JAX.
 
-The Rust side is emitted by `cargo run -p ryft-xla --features differential-testing --bin differential_testing`.
+The Rust side is emitted by `cargo run -p ryft-experiments --features differential-testing --bin differential_testing`.
 The JAX side runs in a fresh process so that its selected backend is configured before JAX is imported. Exact
 parity cases compare named values and declared semantic StableHLO contracts. Collective cases additionally compare
 each backend against an independent host reference. The bounded data-dependent case checks that eager values agree,
@@ -37,7 +37,7 @@ if TYPE_CHECKING:
 
 SCHEMA = "ryft-jax-differential-v1"
 PINNED_JAX_VERSION = "0.12.0.1"
-BUILD_HINT = "cargo build -p ryft-xla --features differential-testing --bin differential_testing"
+BUILD_HINT = "cargo build -p ryft-experiments --features differential-testing --bin differential_testing"
 SUBPROCESS_TIMEOUT_SECONDS = 300
 CUDA_SUITES = ("cuda-collectives", "cuda-distributed-collectives")
 
@@ -694,7 +694,7 @@ def collect_ryft_observations(
         "run",
         "--quiet",
         "-p",
-        "ryft-xla",
+        "ryft-experiments",
         "--features",
         features,
         "--bin",
@@ -704,7 +704,7 @@ def collect_ryft_observations(
     distributed = any(case.suite == "cuda-distributed-collectives" for case in cases)
     if distributed and binary is None:
         # Build once before rendezvous; concurrent `cargo run` workers can serialize on Cargo's build lock.
-        build = ["cargo", "build", "--quiet", "-p", "ryft-xla", "--features", features,
+        build = ["cargo", "build", "--quiet", "-p", "ryft-experiments", "--features", features,
                  "--bin", "differential_testing", "--message-format=json"]
         try:
             artifacts = [json.loads(line) for line in _run_emitter(build, root, timeout).splitlines() if line.strip()]

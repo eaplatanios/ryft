@@ -980,12 +980,28 @@ mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
 
-    use ryft_pjrt::extensions::ffi::FfiTypeInformation;
+    use ryft_core::{ArrayType, CompilationCacheDomain, CompilationDomain, CustomCall, DataType, StagedFunction};
+    use ryft_pjrt::extensions::ffi::{
+        FfiBufferType, FfiCallFrame, FfiError, FfiExecutionStage, FfiHandler, FfiHandlerTraits, FfiInput, FfiOutput,
+        FfiTypeInformation, XLA_FFI_CallFrame, XLA_FFI_Error, XLA_FFI_Handler,
+    };
 
-    use crate::sessions::tests::domain_mesh;
+    use crate::sessions::tests::{domain_mesh, program_array, read_first_shard};
     use crate::tests::{cpu_client, execution_client};
+    use crate::{Array, CompilationOptions, Session, Type, Value};
 
     use super::*;
+
+    /// Native target of the custom call that adds the states of both [`StateProvider`]s to its input.
+    const ADD_STATES_TARGET: &str = "ryft.test.runtime_extensions.add_states";
+
+    /// Identifier of the first runtime requirement of [`ADD_STATES_TARGET`], which is also the name of the native
+    /// type of its state.
+    const LEFT_STATE_IDENTIFIER: &str = "ryft.test.runtime_extensions.left";
+
+    /// Identifier of the second runtime requirement of [`ADD_STATES_TARGET`], which is also the name of the native
+    /// type of its state.
+    const RIGHT_STATE_IDENTIFIER: &str = "ryft.test.runtime_extensions.right";
 
     /// Provider that counts initialization attempts and can fail the next attempt.
     struct CountingProvider {
@@ -1053,6 +1069,214 @@ mod tests {
         });
         assert_eq!(panic.unwrap_err().downcast_ref::<&str>(), Some(&"fixture poisoned the mutex"));
         assert!(mutex.is_poisoned());
+    }
+
+    /// Lifecycle events of a [`StateProvider`], which the provider shares with the [`State`]s that it initializes.
+    #[derive(Default)]
+    struct StateStatistics {
+        /// Number of [`State`]s that the provider initialized.
+        initialized: AtomicUsize,
+
+        /// Number of invocations that a [`State`] of the provider prepared.
+        prepared: AtomicUsize,
+
+        /// Number of native calls that read a [`State`] of the provider.
+        called: AtomicUsize,
+    }
+
+    /// Provider of one of the two states that [`ADD_STATES_TARGET`] reads.
+    struct StateProvider {
+        /// Identifier of the runtime requirement that this provider implements.
+        identifier: &'static str,
+
+        /// Name of the native type under which the [`State`]s of this provider are bound.
+        type_name: &'static str,
+
+        /// Value of the first [`State`] of this provider. The state of initialization `n` holds `n` times this value,
+        /// so that states of different sessions differ.
+        weight: i32,
+
+        /// Lifecycle events of this provider and of its states.
+        statistics: Arc<StateStatistics>,
+    }
+
+    impl RuntimeProvider for StateProvider {
+        fn identifier(&self) -> &str {
+            self.identifier
+        }
+
+        fn initialize(
+            &self,
+            client: &'static Client<'static>,
+            requirement: &RuntimeRequirement,
+        ) -> Result<Arc<dyn RuntimeExtension>, Error> {
+            assert!(client.platform_name()?.eq_ignore_ascii_case("cpu"));
+            assert_eq!(requirement, &RuntimeRequirement::new(self.identifier, 1).unwrap());
+
+            // Both native types belong to the ABI of the handler, so each provider registers both of them before the
+            // handler. Registering them again for every session is accepted, because their identifiers are explicit.
+            for name in [LEFT_STATE_IDENTIFIER, RIGHT_STATE_IDENTIFIER] {
+                client.register_ffi_type(name, FfiTypeId::from_name(name), FfiTypeInformation::new(None))?;
+            }
+            client.register_ffi_handler(
+                ADD_STATES_TARGET,
+                "cpu",
+                FfiHandler::from(add_states_handler as XLA_FFI_Handler),
+                FfiHandlerTraits::NONE,
+            )?;
+            let generation = self.statistics.initialized.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(Arc::new(State {
+                type_id: FfiTypeId::from_name(self.type_name),
+                value: self.weight * generation as i32,
+                statistics: Arc::clone(&self.statistics),
+            }))
+        }
+    }
+
+    /// State of one session that [`ADD_STATES_TARGET`] borrows for one invocation.
+    struct State {
+        /// Identifier of the native type under which this state is bound.
+        type_id: FfiTypeId,
+
+        /// Value that the native call adds to its input.
+        value: i32,
+
+        /// Lifecycle events of the provider of this state.
+        statistics: Arc<StateStatistics>,
+    }
+
+    impl RuntimeExtension for State {
+        fn prepare(&self, resources: &mut ExecutionResources) -> Result<(), Error> {
+            self.statistics.prepared.fetch_add(1, Ordering::SeqCst);
+            // SAFETY: The session keeps this extension, and with it this state, alive until the execution completes.
+            unsafe {
+                resources.add_ffi_user_data(FfiUserData::new(self.type_id, (self as *const Self).cast_mut().cast()))
+            }
+        }
+    }
+
+    /// Adds the values of both [`State`]s of the invocation to the scalar `i32` input of `frame`.
+    fn add_states(frame: &FfiCallFrame<'_>) -> Result<(), FfiError> {
+        if frame.input_count() != 1 || frame.output_count() != 1 || frame.attributes().next().is_some() {
+            return Err(FfiError::invalid_argument("expected one input, one output, and no native attributes"));
+        }
+
+        let context = frame.context()?;
+        let mut increment = 0;
+        for name in [LEFT_STATE_IDENTIFIER, RIGHT_STATE_IDENTIFIER] {
+            let data = context.user_data(FfiTypeId::from_name(name))?.data;
+            if data.is_null() {
+                return Err(FfiError::invalid_argument("missing runtime state"));
+            }
+
+            // SAFETY: Only `State::prepare` binds user data of these types, and its session keeps the state alive
+            // until the execution completes.
+            let state = unsafe { &*data.cast::<State>() };
+            state.statistics.called.fetch_add(1, Ordering::SeqCst);
+            increment += state.value;
+        }
+
+        let FfiInput::Buffer { buffer: input } = frame.input(0)?;
+        let FfiOutput::Buffer { buffer: output } = frame.output(0)?;
+        if input.element_type() != FfiBufferType::I32
+            || output.element_type() != FfiBufferType::I32
+            || !input.dimensions().is_empty()
+            || !output.dimensions().is_empty()
+        {
+            return Err(FfiError::invalid_argument("expected scalar `i32` buffers"));
+        }
+
+        // SAFETY: The CPU handler receives one live and aligned `i32` in each buffer, and XLA makes the input ready
+        // and gives exclusive access to the output.
+        unsafe {
+            let input = input.data().cast::<i32>();
+            let output = output.data().cast::<i32>();
+            if input.is_null() || output.is_null() {
+                return Err(FfiError::invalid_argument("missing scalar buffer"));
+            }
+            *output = *input + increment;
+        }
+
+        Ok(())
+    }
+
+    /// Native entry point of [`ADD_STATES_TARGET`], which also answers the metadata query of its registration.
+    unsafe extern "C" fn add_states_handler(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
+        let Ok(frame) = (unsafe { FfiCallFrame::from_c_api(frame) }) else {
+            return std::ptr::null_mut();
+        };
+
+        if frame.register_metadata(FfiTypeId::UNKNOWN) || frame.stage() != FfiExecutionStage::Execution {
+            return std::ptr::null_mut();
+        }
+
+        match add_states(&frame) {
+            Ok(()) => std::ptr::null_mut(),
+            Err(error) => match frame.api() {
+                Ok(api) => unsafe { error.to_c_api(api) },
+                Err(_) => std::ptr::null_mut(),
+            },
+        }
+    }
+
+    /// Returns the two [`StateProvider`]s of [`ADD_STATES_TARGET`], whose states have the values 3 and 20 in the first
+    /// session that initializes them. With `duplicate_binding`, both providers bind their state under the native type
+    /// of the first one.
+    fn state_providers(
+        left: &Arc<StateStatistics>,
+        right: &Arc<StateStatistics>,
+        duplicate_binding: bool,
+    ) -> RuntimeExtensions {
+        RuntimeExtensions::empty()
+            .with_provider(Arc::new(StateProvider {
+                identifier: LEFT_STATE_IDENTIFIER,
+                type_name: LEFT_STATE_IDENTIFIER,
+                weight: 3,
+                statistics: Arc::clone(left),
+            }))
+            .unwrap()
+            .with_provider(Arc::new(StateProvider {
+                identifier: RIGHT_STATE_IDENTIFIER,
+                type_name: if duplicate_binding { LEFT_STATE_IDENTIFIER } else { RIGHT_STATE_IDENTIFIER },
+                weight: 20,
+                statistics: Arc::clone(right),
+            }))
+            .unwrap()
+    }
+
+    /// Returns the runtime requirements of [`ADD_STATES_TARGET`].
+    fn state_requirements() -> Vec<RuntimeRequirement> {
+        vec![
+            RuntimeRequirement::new(LEFT_STATE_IDENTIFIER, 1).unwrap(),
+            RuntimeRequirement::new(RIGHT_STATE_IDENTIFIER, 1).unwrap(),
+        ]
+    }
+
+    /// Stages a function over `mesh` that applies a custom call of [`ADD_STATES_TARGET`] with `requirements` to its
+    /// scalar `i32` input.
+    fn stage_add_states(
+        mesh: DeviceMesh,
+        requirements: Vec<RuntimeRequirement>,
+    ) -> StagedFunction<Session, Type, Type> {
+        let r#type = ArrayType::scalar(DataType::I32);
+        let operation = CustomCallOperation::new(ADD_STATES_TARGET, vec![r#type.clone()])
+            .with_runtime_requirements(requirements)
+            .unwrap();
+        StagedFunction::stage(
+            move |_, _, input| Ok(CustomCall::custom_call(&operation, [&input])?.remove(0)),
+            Vec::new(),
+            Type::Array(r#type),
+            CompilationOptions::new(mesh),
+        )
+        .unwrap()
+    }
+
+    /// Returns the scalar `i32` array of `session` that holds `value`.
+    fn i32_scalar(session: &Session, value: i32) -> Value {
+        Value::Array(
+            Array::from_host_buffer(session, ArrayType::scalar(DataType::I32), None, None, value.to_ne_bytes())
+                .unwrap(),
+        )
     }
 
     #[test]
@@ -1454,6 +1678,42 @@ mod tests {
     }
 
     #[test]
+    fn test_runtime_registry_ensure_preserves_custom_initializer_errors() {
+        /// Error of [`FailingProvider`].
+        #[derive(Debug, PartialEq, thiserror::Error)]
+        #[error("downstream provider is unavailable")]
+        struct ProviderFailure;
+
+        /// Provider whose initializer fails with a [`ProviderFailure`].
+        struct FailingProvider;
+
+        impl RuntimeProvider for FailingProvider {
+            fn identifier(&self) -> &str {
+                "ryft.test.runtime_extensions.failure"
+            }
+
+            fn initialize(
+                &self,
+                client: &'static Client<'static>,
+                requirement: &RuntimeRequirement,
+            ) -> Result<Arc<dyn RuntimeExtension>, Error> {
+                let _ = (client, requirement);
+                Err(Error::custom(ProviderFailure))
+            }
+        }
+
+        // Compilation initializes the provider, and it reports the error of the initializer as it is.
+        let client = cpu_client(1);
+        let configuration = RuntimeExtensions::empty().with_provider(Arc::new(FailingProvider)).unwrap();
+        let session = Session::builder().client(client).runtime_extensions(configuration).build().unwrap();
+        let requirement = RuntimeRequirement::new("ryft.test.runtime_extensions.failure", 1).unwrap();
+        let lowered = stage_add_states(domain_mesh(client, "x", 1), vec![requirement]).lower(&session).unwrap();
+        let error = lowered.compile(&session).err().unwrap();
+        assert_eq!(error.downcast_custom::<ProviderFailure>(), Some(&ProviderFailure));
+        assert_eq!(error.to_string(), "downstream provider is unavailable");
+    }
+
+    #[test]
     fn test_runtime_registry_ensure_initializes_once_under_concurrent_calls() {
         /// Provider whose first initializer waits for the test to allow publication.
         struct BlockingProvider {
@@ -1672,6 +1932,34 @@ mod tests {
     }
 
     #[test]
+    fn test_runtime_registry_ensure_rejects_missing_provider_before_compilation_and_submission() {
+        let client = cpu_client(1);
+        let left = Arc::new(StateStatistics::default());
+        let right = Arc::new(StateStatistics::default());
+        let configuration = state_providers(&left, &right, false);
+        let session = Session::builder().client(client).runtime_extensions(configuration).build().unwrap();
+        let lowered = stage_add_states(domain_mesh(client, "x", 1), state_requirements()).lower(&session).unwrap();
+        let missing = Session::builder().client(client).runtime_extensions(RuntimeExtensions::empty()).build().unwrap();
+
+        // A session without the providers rejects the compilation before any provider is initialized.
+        assert!(matches!(
+            lowered.compile(&missing),
+            Err(Error::Runtime(RuntimeError::MissingProvider { identifier })) if identifier == LEFT_STATE_IDENTIFIER,
+        ));
+        assert_eq!(left.initialized.load(Ordering::SeqCst), 0);
+        assert_eq!(right.initialized.load(Ordering::SeqCst), 0);
+
+        // It also rejects a program that another session compiled, before the native target is called.
+        let compiled = lowered.compile(&session).unwrap();
+        assert!(matches!(
+            missing.execute(compiled.program(), vec![i32_scalar(&missing, 7)]),
+            Err(Error::Runtime(RuntimeError::MissingProvider { identifier })) if identifier == LEFT_STATE_IDENTIFIER,
+        ));
+        assert_eq!(left.called.load(Ordering::SeqCst), 0);
+        assert_eq!(right.called.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
     fn test_runtime_registry_prepare() {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
@@ -1735,6 +2023,80 @@ mod tests {
             Err(error) if error.downcast_custom::<std::io::Error>()
                 .is_some_and(|error| error.to_string() == "fixture rejected the invocation mesh"),
         ));
+    }
+
+    #[test]
+    fn test_runtime_registry_prepare_binds_states_of_composed_providers() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let left = Arc::new(StateStatistics::default());
+        let right = Arc::new(StateStatistics::default());
+        let configuration = state_providers(&left, &right, false);
+        let first = Session::builder().client(client).runtime_extensions(configuration.clone()).build().unwrap();
+
+        // Lowering records the requirements, and compilation initializes one state for each provider.
+        let lowered = stage_add_states(mesh, state_requirements()).lower(&first).unwrap();
+        assert_eq!(lowered.lowered_program().invocation().runtime_requirements(), state_requirements());
+        assert_eq!(left.initialized.load(Ordering::SeqCst), 0);
+        assert_eq!(right.initialized.load(Ordering::SeqCst), 0);
+        let compiled = lowered.compile(&first).unwrap();
+        assert_eq!(compiled.program().invocation().runtime_requirements(), state_requirements());
+        assert_eq!(left.initialized.load(Ordering::SeqCst), 1);
+        assert_eq!(right.initialized.load(Ordering::SeqCst), 1);
+
+        // Every invocation binds both states, whose values are 3 and 20, and the native target reads them.
+        for _ in 0..2 {
+            let output = compiled.executable().execute(&first, i32_scalar(&first, 7)).unwrap();
+            assert_eq!(read_first_shard::<i32>(client, program_array(&output)), vec![30]);
+        }
+        assert_eq!(left.initialized.load(Ordering::SeqCst), 1);
+        assert_eq!(right.initialized.load(Ordering::SeqCst), 1);
+        assert_eq!(left.prepared.load(Ordering::SeqCst), 2);
+        assert_eq!(right.prepared.load(Ordering::SeqCst), 2);
+        assert_eq!(left.called.load(Ordering::SeqCst), 2);
+        assert_eq!(right.called.load(Ordering::SeqCst), 2);
+
+        // A second session with the same providers initializes states of its own when it loads the serialized
+        // program, before its first invocation. Their values are 6 and 40.
+        let bytes = first.serialize_program(compiled.program()).unwrap().unwrap();
+        let second = Session::builder().client(client).runtime_extensions(configuration).build().unwrap();
+        assert_eq!(left.initialized.load(Ordering::SeqCst), 1);
+        assert_eq!(right.initialized.load(Ordering::SeqCst), 1);
+        let restored = second.deserialize_program(lowered.lowered_program(), &bytes).unwrap().unwrap();
+        assert_eq!(restored.invocation().runtime_requirements(), state_requirements());
+        assert_eq!(left.initialized.load(Ordering::SeqCst), 2);
+        assert_eq!(right.initialized.load(Ordering::SeqCst), 2);
+        let output = second.execute(&restored, vec![i32_scalar(&second, 7)]).unwrap().remove(0);
+        assert_eq!(read_first_shard::<i32>(client, program_array(&output)), vec![53]);
+        assert_eq!(left.called.load(Ordering::SeqCst), 3);
+        assert_eq!(right.called.load(Ordering::SeqCst), 3);
+
+        // A session without the providers does not load the serialized program.
+        let missing = Session::builder().client(client).runtime_extensions(RuntimeExtensions::empty()).build().unwrap();
+        assert!(matches!(
+            missing.deserialize_program(lowered.lowered_program(), &bytes),
+            Err(Error::Runtime(RuntimeError::MissingProvider { identifier })) if identifier == LEFT_STATE_IDENTIFIER,
+        ));
+    }
+
+    #[test]
+    fn test_runtime_registry_prepare_rejects_duplicate_native_bindings_before_submission() {
+        // Both providers bind their state under the same native type, which the invocation rejects before the native
+        // target is called.
+        let client = cpu_client(1);
+        let left = Arc::new(StateStatistics::default());
+        let right = Arc::new(StateStatistics::default());
+        let configuration = state_providers(&left, &right, true);
+        let session = Session::builder().client(client).runtime_extensions(configuration).build().unwrap();
+        let lowered = stage_add_states(domain_mesh(client, "x", 1), state_requirements()).lower(&session).unwrap();
+        let compiled = lowered.compile(&session).unwrap();
+        let type_id = FfiTypeId::from_name(LEFT_STATE_IDENTIFIER);
+        assert!(matches!(
+            compiled.executable().execute(&session, i32_scalar(&session, 7)),
+            Err(Error::Runtime(RuntimeError::DuplicateUserData { type_id: actual })) if actual == i64::from(type_id),
+        ));
+        assert_eq!(left.called.load(Ordering::SeqCst), 0);
+        assert_eq!(right.called.load(Ordering::SeqCst), 0);
     }
 
     #[test]

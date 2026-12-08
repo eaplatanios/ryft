@@ -51,9 +51,6 @@ tempfile.workspace = true
 
 [features]
 default = []
-program-statistics = []
-differential-testing = []
-performance-benchmarking = []
 cuda-12 = ["ryft-pjrt/cuda-12"]
 cuda-13 = ["ryft-pjrt/cuda-13"]
 rocm-10 = ["ryft-pjrt/rocm-10"]
@@ -61,28 +58,3 @@ tpu = ["ryft-pjrt/tpu"]
 neuron = ["ryft-pjrt/neuron"]
 metal = ["ryft-pjrt/metal"]
 mps = ["ryft-pjrt/mps"]
-
-[[bin]]
-name = "program_statistics"
-path = "src/bin/program_statistics.rs"
-required-features = ["program-statistics"]
-
-[[bin]]
-name = "differential_testing"
-path = "src/bin/differential_testing.rs"
-required-features = ["differential-testing"]
-
-[[bin]]
-name = "compilation_benchmark"
-path = "src/bin/compilation_benchmark.rs"
-required-features = ["performance-benchmarking"]
-
-[[bin]]
-name = "dispatch_benchmark"
-path = "src/bin/dispatch_benchmark.rs"
-required-features = ["performance-benchmarking"]
-
-[[bin]]
-name = "rematerialization_benchmark"
-path = "src/bin/rematerialization_benchmark.rs"
-required-features = ["performance-benchmarking"]

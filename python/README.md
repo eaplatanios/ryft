@@ -66,7 +66,7 @@ barrier and a `dot_general`.
 
 ```bash
 # From the repository root:
-timeout 300 cargo build -p ryft-xla --features differential-testing --bin differential_testing
+timeout 300 cargo build -p ryft-experiments --features differential-testing --bin differential_testing
 
 # From python/:
 timeout 300 uv run python scripts/compare_behavior_with_jax.py \
@@ -84,7 +84,7 @@ From the repository root, build the Rust emitter once, then switch to the Python
 
 ```bash
 # From the repository root:
-timeout 300 cargo build -p ryft-xla --features differential-testing --bin differential_testing
+timeout 300 cargo build -p ryft-experiments --features differential-testing --bin differential_testing
 
 # From python/:
 cd python
@@ -99,10 +99,11 @@ sets a different budget explicitly. A cold build may need a separate build invoc
 The Rust binary also accepts `--suite collectives`, `--list`, and repeated `--case` arguments for direct investigation.
 
 The suite contains the three original collective workloads and 51 additional experiments described by the shared
-[`collective_cases.json`](../crates/ryft-xla/src/bin/differential_testing/collective_cases.json) manifest. Both framework
-emitters consume that manifest. Each backend is checked separately against independent NumPy reference semantics, so
-matching wrong results cannot pass. The references assemble participant-local arrays directly; reverse-mode references
-compute the transpose of the host linear map on basis vectors, rather than copying either backend's derivative rule.
+[`collective_cases.json`](../crates/ryft-experiments/src/bin/differential_testing/collective_cases.json) manifest.
+Both framework emitters consume that manifest. Each backend is checked separately against independent NumPy reference
+semantics, so matching wrong results cannot pass. The references assemble participant-local arrays directly;
+reverse-mode references compute the transpose of the host linear map on basis vectors, rather than copying either
+backend's derivative rule.
 
 | Coverage | Executed cases |
 | --- | --- |
@@ -149,7 +150,7 @@ actual array shapes and `f32` element types. VJP cases also check the adjoint in
 Build with CUDA 13 from the repository root, then run from `python/`:
 
 ```bash
-timeout 300 cargo build -p ryft-xla --features differential-testing,cuda-13 --bin differential_testing
+timeout 300 cargo build -p ryft-experiments --features differential-testing,cuda-13 --bin differential_testing
 cd python
 CUDA_VISIBLE_DEVICES=0 uv run --with 'jax[cuda13]==0.12.0.1' python -m ryft.jax.differential_testing \
     --suite cuda-collectives --ryft-binary ../target/debug/differential_testing
@@ -198,7 +199,7 @@ Seven cases check sum all-reduce, tiled all-gather, shape-changing all-to-all, a
 ragged metadata remain runtime arguments and seeded output holes are checked. Both frameworks must agree with an
 independent host reference after execution and host transfer complete. Actual local output shapes and element types
 are validated, and semantic StableHLO contracts are checked. These cases share
-[`distributed_collective_cases.json`](../crates/ryft-xla/src/bin/differential_testing/distributed_collective_cases.json).
+[`distributed_collective_cases.json`](../crates/ryft-experiments/src/bin/differential_testing/distributed_collective_cases.json).
 Use `--suite cuda-distributed-collectives --list` or repeated `--case` options to inspect or narrow the suite. It is
 excluded from default execution and runs separately from CPU and single-process CUDA cases.
 
@@ -245,7 +246,7 @@ uv run python scripts/compare_program_statistics_with_jax.py
 The Rust side of the comparison is the `program_statistics` binary, which can also be run directly:
 
 ```bash
-cargo run -p ryft-xla --features program-statistics --bin program_statistics -- --list
+cargo run -p ryft-experiments --features program-statistics --bin program_statistics -- --list
 ```
 
 The comparison reports per-region structural statistics (instruction, input, output, and constant counts, operation
@@ -264,8 +265,8 @@ uv run python scripts/compare_transform_performance_with_jax.py --iterations 100
 
 The runtime comparison uses JAX's eager transform APIs and reports the Ryft/JAX median runtime ratio for each case,
 exiting with a non-zero status if any selected case exceeds the configured `--max-ratio`. Note that the Rust side of
-this comparison references a `transform_benchmark` binary that is currently absent from `crates/ryft-xla`; restoring
-or retiring that binary is tracked separately, and until then only the JAX side of this comparison can run.
+this comparison references a `transform_benchmark` binary that is currently absent from `crates/ryft-experiments`;
+restoring or retiring that binary is tracked separately, and until then only the JAX side of this comparison can run.
 
 Run the matched compilation lifecycle and asynchronous-execution comparison with:
 

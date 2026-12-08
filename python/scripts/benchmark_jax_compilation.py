@@ -1,6 +1,6 @@
 """Matched JAX compilation and asynchronous-execution benchmark.
 
-The paired Ryft benchmark is the `ryft-xla` `compilation_benchmark` binary. Both
+The paired Ryft benchmark is the `ryft-experiments` `compilation_benchmark` binary. Both
 harnesses use `sin(x * x + x)` over one float32 vector and emit the same JSON
 schema. Timings are deliberately split at explicit lifecycle and readiness
 boundaries; enqueue-only samples never synchronize inside the timed region.

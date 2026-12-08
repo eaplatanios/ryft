@@ -13,6 +13,12 @@ These features change what it includes:
 - `safetensors` (enabled by default) stores the arrays of checkpoints in the safetensors file format and builds the
   `inkling2_checkpoint` binary.
 - `zarr` (disabled by default) stores the arrays of checkpoints as Zarr version 3 arrays.
+- `program-statistics` (disabled by default) builds the `program_statistics` binary, which reports structural
+  statistics of traced programs for the comparison with JAX under [`python`](../../python).
+- `differential-testing` (disabled by default) builds the `differential_testing` binary, which emits what Ryft
+  stages and computes for the cases that the same comparison runs through JAX.
+- `performance-benchmarking` (disabled by default) builds the `compilation_benchmark`, `dispatch_benchmark`, and
+  `rematerialization_benchmark` binaries.
 - `cuda-12`, `cuda-13`, `rocm-10`, `tpu`, `neuron`, `metal`, and `mps` select the platform of the XLA backend and are
   forwarded to `ryft-xla`.
 

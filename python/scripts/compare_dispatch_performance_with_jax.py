@@ -2,7 +2,7 @@
 
 Every case applies one tiny operation (an `f32[8]` add, or a `cond` over such adds) on a single CPU device, so the
 measured time is dispatch overhead rather than computation. Each case runs 100 warm-up calls and then several timed
-rounds without per-call synchronization, matching the `dispatch_benchmark` binary of `ryft-xla`, and reports the median
+rounds without per-call synchronization, matching the `dispatch_benchmark` binary of `ryft-experiments`, and reports the median
 and minimum per-call mean across rounds.
 """
 
@@ -71,7 +71,7 @@ def measure_ryft(iterations: int, rounds: int) -> dict[str, Any]:
         "--quiet",
         "--release",
         "-p",
-        "ryft-xla",
+        "ryft-experiments",
         "--features",
         "performance-benchmarking",
         "--bin",

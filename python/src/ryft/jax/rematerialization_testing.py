@@ -2,7 +2,7 @@
 
 Each case differentiates one function wrapped in `jax.checkpoint` with a residual policy from
 `jax.checkpoint_policies`, which the Rust emitter mirrors with `ryft_core::rematerialize` (refer to
-`crates/ryft-xla/src/bin/differential_testing/rematerialization.rs`). The functions take `x: f32[2, 3]` and
+`crates/ryft-experiments/src/bin/differential_testing/rematerialization.rs`). The functions take `x: f32[2, 3]` and
 `w: f32[3, 2]` (and, in the scan cases, stacked `layers: f32[2, 2, 2]`) and only multiply and add small integers, so
 every value is exact in `f32` and both frameworks must agree exactly. Each case records its output, its Jacobian-vector
 product, its input gradients, and the values that reverse mode differentiation saves. JAX reports the saved values

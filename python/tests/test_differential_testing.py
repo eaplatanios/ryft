@@ -513,7 +513,7 @@ class DifferentialTestingTest(unittest.TestCase):
         with patch("ryft.jax.differential_testing._run_emitter", return_value="[]") as emitter:
             self.assertEqual(differential_testing.collect_ryft_observations(repo_root(), (case_id,)), ())
         self.assertEqual(emitter.call_args.args[0], [
-            "cargo", "run", "--quiet", "-p", "ryft-xla", "--features", "differential-testing,cuda-13",
+            "cargo", "run", "--quiet", "-p", "ryft-experiments", "--features", "differential-testing,cuda-13",
             "--bin", "differential_testing", "--", "--case", case_id,
         ])
 

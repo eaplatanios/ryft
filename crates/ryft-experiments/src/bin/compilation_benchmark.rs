@@ -18,7 +18,7 @@
 //!     throughput of bf16 scaled dot-product attention, on the CPU or, with the `cuda-13` feature and
 //!     `RYFT_BENCHMARK_PLATFORM=cuda-13`, on a CUDA GPU, where it lowers to cuDNN's fused attention kernel.
 //!
-//! Run it with `cargo run --release -p ryft-xla --features performance-benchmarking --bin compilation_benchmark`, and
+//! Run it with `cargo run --release -p ryft-experiments --features performance-benchmarking --bin compilation_benchmark`, and
 //! append `-- --scenario <scenario>` to select a scenario and `--smoke` to use small dimensions and iteration counts.
 
 use std::env;

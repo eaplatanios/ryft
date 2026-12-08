@@ -14,7 +14,7 @@ from ryft.jax.collective_testing import collective_reference, validate_collectiv
 from ryft.jax.differential_testing import SCHEMA, DifferentialObservation, StableHloCollective, repo_root
 
 
-MANIFEST_PATH = repo_root() / "crates/ryft-xla/src/bin/differential_testing/distributed_collective_cases.json"
+MANIFEST_PATH = repo_root() / "crates/ryft-experiments/src/bin/differential_testing/distributed_collective_cases.json"
 
 
 def distributed_descriptors() -> tuple[dict[str, Any], ...]:

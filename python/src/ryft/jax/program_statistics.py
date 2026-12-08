@@ -2,7 +2,7 @@
 
 This module mirrors the Rust `ryft_core::programs::statistics` schema in Python, collects the same statistics from
 closed JAX jaxprs, and drives a structural comparison between the two sides. The Rust side is produced by
-`cargo run -p ryft-xla --features program-statistics --bin program_statistics`; the JAX side is produced by this
+`cargo run -p ryft-experiments --features program-statistics --bin program_statistics`; the JAX side is produced by this
 module itself, one fresh child process per case so that `XLA_FLAGS` is configured before JAX is imported.
 
 The comparison is a structural diff of program shape. It is not a performance measurement, and several statistics are
@@ -571,7 +571,7 @@ def rust_statistics_command_prefix() -> list[str]:
         "run",
         "--quiet",
         "-p",
-        "ryft-xla",
+        "ryft-experiments",
         "--features",
         "program-statistics",
         "--bin",

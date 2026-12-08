@@ -1199,13 +1199,14 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        DataType, Dimension, DomainTracingContext, MeshAxis, MeshAxisType, ParallelReduce, ProgramError,
-        ProvenanceScope, ReductionKind, Shape, ShardMapOptions, ShardingDimension, shard_map,
+        DataType, Dimension, DomainTracingContext, MeshAxis, MeshAxisType, ParallelReduce, Placeholder, ProgramBuilder,
+        ProgramError, ProvenanceScope, ReductionKind, Shape, ShardMapOptions, ShardingDimension, shard_map,
     };
     use ryft_mlir::{Operation as MlirOperation, Value as MlirValue};
 
+    use crate::lowering::operations::tests::{ExtendedOperation, SquareOperation};
     use crate::lowering::rules::tests::DefaultLoweringRule;
-    use crate::lowering::tests::test_matrix_type;
+    use crate::lowering::tests::{test_matrix_type, test_vector_type};
     use crate::lowering::types::ArrayTypeLoweringExtension;
     use crate::sessions::tests::{domain_mesh, f32_scalar};
     use crate::tests::{cpu_client, mixed_axis_matrix_type, mixed_axis_mesh};
@@ -1352,6 +1353,36 @@ mod tests {
         let child: LoweringContext = root.enter_manual_region(boundary, block.as_ref());
         assert!(child.session_constant_values().is_empty());
         assert_eq!(root.session_constant_values(), &[captures[1]]);
+    }
+
+    #[test]
+    fn test_lowering_context_require_function() {
+        // Both `square` instructions request the function of the same key while they are lowered, so the module
+        // holds one function for it, which is emitted ahead of the entry function.
+        let mut builder = ProgramBuilder::<Constant, ExtendedOperation>::new();
+        let input = builder.add_input(test_vector_type(3).into());
+        let square = || ExtendedOperation::Square(SquareOperation);
+        let squared = builder.add_instruction(square(), Vec::new(), vec![input], None).unwrap()[0];
+        let output = builder.add_instruction(square(), Vec::new(), vec![squared], None).unwrap()[0];
+        let program = builder
+            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
+            .unwrap();
+        assert_eq!(
+            program.to_rendered_mlir("main", &LoweringOptions::new()).unwrap(),
+            indoc! {r#"
+                module {
+                  func.func private @downstream.square(%arg0: tensor<3xf32>) -> tensor<3xf32> {
+                    %0 = stablehlo.multiply %arg0, %arg0 : tensor<3xf32>
+                    return %0 : tensor<3xf32>
+                  }
+                  func.func @main(%arg0: tensor<3xf32>) -> tensor<3xf32> {
+                    %0 = stablehlo.composite "downstream.square" %arg0 {decomposition = @downstream.square, version = 1 : i32} : (tensor<3xf32>) -> tensor<3xf32>
+                    %1 = stablehlo.composite "downstream.square" %0 {decomposition = @downstream.square, version = 1 : i32} : (tensor<3xf32>) -> tensor<3xf32>
+                    return %1 : tensor<3xf32>
+                  }
+                }
+            "#},
+        );
     }
 
     #[test]

@@ -13,7 +13,7 @@ from typing import Any
 from ryft.jax.differential_testing import SCHEMA, DifferentialObservation, StableHloCollective, repo_root
 
 
-MANIFEST_PATH = repo_root() / "crates/ryft-xla/src/bin/differential_testing/collective_cases.json"
+MANIFEST_PATH = repo_root() / "crates/ryft-experiments/src/bin/differential_testing/collective_cases.json"
 
 
 def collective_descriptors() -> tuple[dict[str, Any], ...]:

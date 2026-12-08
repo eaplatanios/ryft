@@ -53,7 +53,7 @@ def main() -> int:
             "run",
             "--quiet",
             "-p",
-            "ryft-xla",
+            "ryft-experiments",
             "--features",
             "performance-benchmarking",
             "--bin",
