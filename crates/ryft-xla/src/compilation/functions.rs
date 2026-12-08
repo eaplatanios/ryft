@@ -489,10 +489,10 @@ where
     }
 
     /// Returns a stateful executable handle wrapping this function as the baseline of a profile-guided optimization
-    /// lifecycle governed by `options`. Synchronous calls through [`Session::execute`] collect
-    /// runtime profiles and recompile inline once `options.profile_count()` profiles succeed, while non-blocking calls
-    /// through [`Session::execute_async`] run the active baseline or optimized executable without blocking to
-    /// capture profiles.
+    /// lifecycle governed by `options`. Calls through [`execute`](CoreExecutableFunction::execute) collect runtime
+    /// profiles and recompile inline once `options.profile_count()` profiles succeed, while calls through
+    /// [`execute_async`](CoreExecutableFunction::execute_async) run the active baseline or optimized executable
+    /// without blocking to capture profiles.
     ///
     /// # Errors
     ///

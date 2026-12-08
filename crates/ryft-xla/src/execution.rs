@@ -303,13 +303,13 @@ impl Session {
 
     /// Enqueues a stateless `program` and returns its possibly still pending flat outputs together with the fence of
     /// the whole execution, which also reports a failure of the producer of an input. Programs with external reference
-    /// state must flow through the stateful call surface instead, which owns the reference transaction and the hidden
-    /// outputs that carry final reference states. The backend may execute inline or return pending arrays and a
-    /// completion fence. This function adds no wait solely because public outputs are empty. Bounded dynamic boundaries
-    /// can introduce additional waits. Inputs below their bounds are padded to those bounds before launch, and each
-    /// dynamic output reads its hidden extent scalar before constructing the logical output type. Erased inputs of the
-    /// zero data type await producer completion before launch because they have no physical buffer to carry that
-    /// dependency.
+    /// state must flow through [`Self::execute_async_with_profiler`] instead, which owns the reference transaction and
+    /// the hidden outputs that carry final reference states. The backend may execute inline or return pending arrays
+    /// and a completion fence. This function adds no wait solely because public outputs are empty. Bounded dynamic
+    /// boundaries can introduce additional waits. Inputs below their bounds are padded to those bounds before launch,
+    /// and each dynamic output reads its hidden extent scalar before constructing the logical output type. Erased
+    /// inputs of the zero data type await producer completion before launch because they have no physical buffer to
+    /// carry that dependency.
     pub(crate) fn execute_async_using_arrays(
         &self,
         program: &CompiledProgram,
@@ -972,8 +972,6 @@ impl Session {
         (prepared.unwrap_or_else(|error| Execution::ready(Err(error))), profiler_state)
     }
 
-    // TODO(eaplatanios): Review from here onwards.
-
     /// Validates the program and prepares its runtime resources before input materialization and effect reservation.
     /// Everything that can reject the program from the program and this session alone is checked here, so that no
     /// input is observed, moved, or consumed for a program that cannot be submitted.
@@ -983,28 +981,32 @@ impl Session {
     /// Returns [`ExecutionError::MissingPlatformIndex`] if the executable takes a platform index that its program was
     /// not given, [`ExecutionError::UnsupportedOrderedIoDeviceAssignment`] if a program with ordered I/O does not run
     /// on a fully addressable mesh of one process, and [`ExecutionError::MissingDeviceOrderedIo`] if such a program
-    /// runs a replica on each of several devices without declaring an order per device. The errors of the owner
-    /// check, of the kernel participants, and of the runtime extensions are returned unchanged, and they come first.
+    /// runs a replica on each of several devices without declaring an order per device. The errors of the owner check,
+    /// of the kernel participants, and of the runtime extensions are returned unchanged, and they come first.
     fn prepare_execution_resources(&self, program: &CompiledProgram) -> Result<ExecutionResources, Error> {
         validate_effect_dispatch()?;
         self.validate_program_owner(program)?;
+
         let invocation = program.invocation();
         if invocation.kernel_execution_facts().is_some() {
             validate_kernel_participants(self.client(), invocation.mesh())?;
         }
+
         let resources = self.runtimes().prepare(invocation.runtime_requirements(), invocation.mesh())?;
         let boundary_mapping = invocation.boundary_mapping();
         let metadata = program.execution_metadata();
         if boundary_mapping.platform_index_input_index().is_some() && metadata.platform_index_buffers.is_none() {
             return Err(ExecutionError::MissingPlatformIndex.into());
         }
+
         if boundary_mapping.has_ordered_io() {
             if !self.target()?.is_fully_addressable_single_process_mesh(invocation.mesh()) {
                 return Err(ExecutionError::UnsupportedOrderedIoDeviceAssignment.into());
             }
-            // A program that is partitioned across its devices runs every `OrderedIo` effect on the first of them
-            // (refer to `lower_host_callbacks_on_first_device`), so one order spans the devices. Devices that each run
-            // a replica of the program provide an order only per device.
+
+            // A program that is partitioned across its devices runs every `OrderedIo` effect on the first of them,
+            // so one order spans the devices. Devices that each run a replica of the program provide an order only
+            // per device.
             let is_partitioned = invocation
                 .pjrt_compilation_options()
                 .executable_build_options
@@ -1015,6 +1017,7 @@ impl Session {
                 return Err(ExecutionError::MissingDeviceOrderedIo.into());
             }
         }
+
         Ok(resources)
     }
 
@@ -1027,18 +1030,20 @@ impl Session {
     ) -> Result<PreparedExecution, Error> {
         let mesh = program.invocation().mesh();
         check_count!("input", logical_inputs, program.invocation().logical_input_types().len(), ProgramError);
+
         // An input that the executable never reads has no executable input, and the boundary mapping records it as
-        // unread (refer to `unread_logical_inputs`), so it is neither checked, nor required to hold buffers, nor waited
-        // for, whatever its data type. An erased input of the zero data type that the executable reads is not unread,
-        // and its producer is still observed below.
+        // unread, so it is neither checked, nor required to hold buffers, nor waited for, whatever its data type.
+        // An erased input of the zero data type that the executable reads is not unread, and its producer is still
+        // observed below.
         let is_unread = |index: usize| program.invocation().boundary_mapping().is_unread_input(index);
-        // Check every input, captures included, before anything observes, erases, converts, or donates it. The session
-        // owns the program (refer to `Self::validate_program_owner`).
+
+        // Check every input, captures included, before anything observes, erases, converts, or donates it.
+        // The session owns the program.
         let checked = logical_inputs.iter().enumerate().map(|(index, input)| (!is_unread(index)).then_some(input));
         self.validate_input_clients(checked, program.invocation().capture_count())?;
-        // Outputs are committed when a public input is (refer to `Self::reconstruct_outputs`), which is decided here,
-        // once, for every execution path. An input that the executable never reads (refer to
-        // `CompilationOptions::with_keep_unused` and `CompilationOptions::with_unread_inputs`) commits nothing.
+
+        // Outputs are committed when a public input is, which is decided here, once, for every execution path.
+        // An input that the executable never reads commits nothing.
         let public_inputs = || {
             logical_inputs
                 .iter()
@@ -1046,7 +1051,9 @@ impl Session {
                 .skip(program.invocation().capture_count())
                 .filter_map(|(index, input)| (!is_unread(index)).then_some(input))
         };
+
         let committed = public_inputs().any(Array::is_committed);
+
         let locally_assigned = match program.invocation().output_device_assignment() {
             OutputDeviceAssignment::FromCaller if committed => {
                 // The committed inputs select the same devices as the executable, by admission below. Where an
@@ -1057,6 +1064,7 @@ impl Session {
             OutputDeviceAssignment::FromCaller => self.uses_local_default_device(mesh),
             OutputDeviceAssignment::Fixed => false,
         };
+
         let metadata = program.execution_metadata();
 
         // Static input types establish no refinements, so refining them reduces to comparing every component except
@@ -1077,27 +1085,30 @@ impl Session {
             (<ArrayType as CoreType>::Refinements::default(), None)
         } else {
             let actual_input_types = logical_inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
+
             let refinement_input_types = program
                 .invocation()
                 .logical_input_types()
                 .iter()
                 .zip(actual_input_types.iter())
                 .map(|(declared, actual)| {
-                    // Preserve every observed type component except the sharding, so that refinement still rejects a
-                    // wrong data type, layout, memory space, rank, or extent.
+                    // Preserve every observed type component except the sharding, so that refinement still rejects
+                    // a wrong data type, layout, memory space, rank, or extent.
                     actual.clone().with_sharding(declared.sharding().cloned()).map_err(Error::from)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+
             let input_refinements = <ArrayType as CoreType>::Refinements::from_local_declarations(
                 program.invocation().logical_input_types().iter(),
                 refinement_input_types.iter(),
             )
             .map_err(ProgramError::from)?;
+
             (input_refinements, Some(actual_input_types))
         };
 
-        // Validate the logical public inputs before padding, erasing, donating, or moving any buffers. Captures,
-        // including hidden session constants, are placed on the executable's mesh.
+        // Validate the logical public inputs before padding, erasing, donating, or moving any buffers.
+        // Captures, including hidden session constants, are placed on the executable's mesh.
         for (index, input) in logical_inputs.iter().skip(program.invocation().capture_count()).enumerate() {
             if !is_unread(program.invocation().capture_count() + index) {
                 validate_committed_input_devices(input, index, mesh)?;
@@ -1154,13 +1165,13 @@ impl Session {
         } else {
             // An input with a hidden extent scalar has a dynamic type, so the general path above collected the types.
             let actual_input_types = actual_input_types.unwrap();
+
             // Place every input on the sharding with which the executable receives it before padding it, as an eager
             // call does, because padding an input that arrives split unevenly would compile that uneven split. Inputs
             // of the zero data type carry no payload to pad, and `Self::materialize_zero_space_carriers` builds their
             // carriers on the receiving placement. Placing first would also introduce a pending reduction that the
             // receiving sharding has and an input below its bound does not, which padding then refuses. Such an input
-            // is rejected here, from global facts alone, so every process rejects it alike, before any input is
-            // placed.
+            // is rejected here, from global facts alone, so every process rejects it alike, before any input is placed.
             let capture_count = program.invocation().capture_count();
             for (logical_input_index, (input, executable_index)) in
                 logical_inputs.iter().zip(program.invocation().boundary_mapping().input_mapping()).enumerate()
@@ -1168,9 +1179,11 @@ impl Session {
                 let Some(executable_index) = executable_index else {
                     continue;
                 };
+
                 let expected = &program.invocation().executable_input_shardings()[*executable_index];
                 let actual_shape = actual_input_types[logical_input_index].static_shape();
                 let bound_shape = metadata.executable_input_types[*executable_index].static_shape();
+
                 if let (Some(actual_shape), Some(bound_shape)) = (actual_shape, bound_shape)
                     && actual_shape != bound_shape
                     && !input.data_type().is_zero()
@@ -1192,6 +1205,7 @@ impl Session {
                     .into());
                 }
             }
+
             let logical_inputs = logical_inputs
                 .into_iter()
                 .zip(program.invocation().boundary_mapping().input_mapping())
@@ -1204,6 +1218,7 @@ impl Session {
                     _ => Ok(input),
                 })
                 .collect::<Result<Vec<_>, Error>>()?;
+
             self.materialize_bounded_dynamic_inputs(
                 mesh,
                 program.invocation().boundary_mapping(),
@@ -1213,6 +1228,7 @@ impl Session {
                 logical_inputs,
             )?
         };
+
         let executable_inputs = if metadata.zero_space_inputs {
             self.materialize_zero_space_carriers(mesh, metadata.executable_input_types.as_slice(), executable_inputs)?
         } else {
@@ -1220,20 +1236,23 @@ impl Session {
         };
         let mut executable_inputs =
             self.reshard_inputs_if_needed(mesh, program.invocation().executable_input_shardings(), executable_inputs)?;
-        // A logical input without a layout constraint admits any physical representation. Match the compiled
-        // signature before handing buffers to PJRT, which otherwise reads their storage in its expected order. A
-        // declared layout that differs from the expected one always needs a conversion, and an input without a
-        // declared layout needs one only when the buffer of one of its shards has another layout, which requires
-        // observing the buffers. Either way the shards are converted on their own (refer to
-        // `Self::convert_input_layout`), because the input was admitted above and keeps every logical fact.
+
+        // A logical input without a layout constraint admits any physical representation. Match the compiled signature
+        // before handing buffers to PJRT, which otherwise reads their storage in its expected order. A declared layout
+        // that differs from the expected one always needs a conversion, and an input without a declared layout needs
+        // one only when the buffer of one of its shards has another layout, which requires observing the buffers.
+        // Either way the shards are converted on their own, because the input was admitted above and keeps every
+        // logical fact.
         for (input, physical_type) in executable_inputs.iter_mut().zip(&metadata.executable_input_types) {
             if input.data_type().is_zero() {
                 continue;
             }
+
             // The executable of a plugin without the layouts extension reports no layout to match.
             let Some(expected) = physical_type.layout() else {
                 continue;
             };
+
             let needs_conversion = match input.layout() {
                 Some(actual) => actual != expected,
                 None => {
@@ -1250,10 +1269,12 @@ impl Session {
                     needs_conversion
                 }
             };
+
             if needs_conversion {
                 *input = self.convert_input_layout(input.clone(), expected)?;
             }
         }
+
         // The defaults already never donate a capture, a hidden extent scalar, or an input of the zero data type, whose
         // carrier is private. An override changes the request of one logical input that has an executable input.
         let mut executable_donation_flags = metadata.default_executable_donation_flags.clone();
@@ -1269,6 +1290,7 @@ impl Session {
                     donation && !metadata.executable_input_types[executable_index].data_type().is_zero();
             }
         }
+
         Ok(PreparedExecution {
             executable_inputs,
             addressable_device_ids: Arc::clone(&metadata.addressable_device_ids),
@@ -1288,6 +1310,7 @@ impl Session {
         reference_dependencies: &[ReferenceCompletion],
     ) -> Result<PreparedSubmission, Error> {
         validate_effect_dispatch()?;
+
         let work = self.reserve_work();
         let boundary = program.invocation().boundary_mapping();
         let ordered = boundary.has_ordered_io();
@@ -1297,8 +1320,11 @@ impl Session {
         } else {
             None
         };
+
         let mut submission = PreparedSubmission { work, effects, ordered_tokens: None, input_fences: Vec::new() };
+
         submission.prepare_dependencies(input_fences, reference_dependencies)?;
+
         if let Some(reservation) = &submission.effects
             && ordered
         {
@@ -1317,20 +1343,25 @@ impl Session {
                                 Device::from_pjrt(*candidate).is_ok_and(|candidate| candidate.id() == device_id)
                             })
                             .ok_or(ArrayError::NonAddressableDevice { device_id, process_index })?;
+
                         let manager = client.host_to_device_transfer_manager(
                             vec![BufferSpecification::new(BufferType::Token, [])],
                             selected.default_memory()?,
                         )?;
+
                         let token = manager.retrieve_buffer(0)?;
+
                         // Only the initial creation of empty tokens is awaited. Predecessor token buffers can be used
                         // as pending inputs.
-                        manager.transfer_data(0, Arc::new([] as [u8; 0]), 0, true)?.r#await()?;
+                        manager.transfer_data(0, Arc::new([]), 0, true)?.r#await()?;
+
                         tokens.push(Arc::new(token));
                     }
                     tokens
                 }
             });
         }
+
         Ok(submission)
     }
 
@@ -1343,7 +1374,8 @@ impl Session {
     ///   - `arguments`: Executable array inputs grouped by device, to which this function appends the hidden effect
     ///     tokens of ordered programs and then the platform index of programs lowered for several platforms.
     ///   - `submission`: Work and effect reservations, ordered I/O tokens and pending input fences from
-    ///     [`Self::prepare_submission`]. The returned fence joins any input fences with the executable's own completion.
+    ///     [`Self::prepare_submission`]. The returned fence joins any input fences with the executable's own
+    ///     completion.
     ///   - `resources`: Resources that [`Self::prepare_execution_resources`] prepared for `program`, which has also
     ///     admitted its platform index and the device assignment of its ordered I/O. The caller owns these resources
     ///     until it releases its reference guards so their destructors can access the same references.
@@ -1359,7 +1391,9 @@ impl Session {
         after_submission: impl FnOnce(&ExecutionFence),
     ) -> Result<PjrtExecution<Vec<Vec<Buffer<'static>>>>, Error> {
         validate_effect_dispatch()?;
+
         let addressable_device_count = arguments.addressable_device_ids().len();
+
         // `Self::prepare_execution_resources`, which produced `resources`, has admitted the platform index and the
         // device assignment of ordered I/O.
         let platform_index_buffers = program
@@ -1367,14 +1401,18 @@ impl Session {
             .boundary_mapping()
             .platform_index_input_index()
             .map(|_| program.execution_metadata().platform_index_buffers.as_ref().unwrap());
+
         let PreparedSubmission { mut work, effects, ordered_tokens, input_fences } = submission;
+
         if let Some(tokens) = ordered_tokens {
             arguments.push_input_buffers(tokens);
         }
+
         // The platform index is the last executable input, after the ordered I/O token.
         if let Some(buffers) = platform_index_buffers {
             arguments.push_input_buffers(buffers.clone());
         }
+
         debug_assert!(
             arguments
                 .inputs_by_device()
@@ -1387,6 +1425,7 @@ impl Session {
 
         // The custom options mark exactly the executions that carry a context, for native handlers to check.
         let (context, custom_options, retained_resources) = resources.take_for_submission();
+
         // On error PJRT destroys the context before returning, and if submission succeeded it first waits for every
         // device. The caller still owns the resources that the context borrows.
         let (mut device_outputs, fence) = program
@@ -1394,25 +1433,31 @@ impl Session {
             .execute(arguments.as_execution_device_inputs(), Vec::new(), 0, context, None, None, None, &custom_options)?
             .into_parts();
         work.track_fence(fence.clone());
-        // The fence releases the context before it reports readiness. Completed resources return to the caller, whose
-        // scope outlives this work reservation and the locks held during stateful submission.
+
+        // The fence releases the context before it reports readiness. Completed resources return to the caller,
+        // whose scope outlives this work reservation and the locks held during stateful submission.
         self.runtimes().retain(&fence, retained_resources);
         let joined_fence = (!input_fences.is_empty())
             .then(|| ExecutionFence::join(std::iter::once(fence.clone()).chain(input_fences)));
+
         // Reference publication must happen after every successful handoff, including a subsequent marshalling error.
         after_submission(joined_fence.as_ref().unwrap_or(&fence));
+
         let executable_output_count = program.invocation().boundary_mapping().executable_output_count();
+
         let invalid_outputs = device_outputs
             .iter()
             .find(|outputs| outputs.outputs.len() != executable_output_count)
             .map(|outputs| {
-                format!("expected {executable_output_count} output(s) per device, but got {}", outputs.outputs.len())
+                format!("expected {} output(s) per device, but got {}", executable_output_count, outputs.outputs.len())
             });
+
         let boundary_error = invalid_outputs.as_ref().map(|message| {
             let error = Error::Pjrt(PjrtError::invalid_argument(message.clone()));
             work.track_error(error.clone());
             error
         });
+
         if let Some(reservation) = effects {
             let tokens = if let Some(message) = invalid_outputs {
                 Err(Arc::from(message))
@@ -1432,8 +1477,10 @@ impl Session {
             } else {
                 Ok(None)
             };
+
             reservation.publish(tokens, &fence);
         }
+
         if let Some(error) = boundary_error {
             return Err(error);
         }
@@ -1449,8 +1496,11 @@ impl Session {
                 executable_output_buffers[output_index].push(buffer);
             }
         }
+
         Ok(PjrtExecution::new(executable_output_buffers, joined_fence.unwrap_or(fence)))
     }
+
+    // TODO(eaplatanios): Review from here onwards.
 
     /// Returns `input` with `layout` recorded in its type and used by every addressable shard. The conversion preserves
     /// the input's data type, shape, memory, mesh, sharding, commitment, and [locally assigned

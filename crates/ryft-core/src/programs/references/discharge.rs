@@ -109,8 +109,8 @@
 //!
 //! Every reference-typed entry position is bound as its own allocation. Discharge rewrites a program and never sees
 //! the live references that will be supplied when the program is invoked, so it cannot detect two positions that the
-//! caller later binds to the same reference. The stateful invocation surface rejects that aliasing when it binds the
-//! live references, and the transform entry points that accept live references check it before tracing.
+//! caller later binds to the same reference. Execution rejects that aliasing when it binds the live references, and
+//! the transform entry points that accept live references check it before tracing.
 //!
 //! # Relation to Transforms
 //!
