@@ -51,7 +51,7 @@
 
 use std::borrow::Cow;
 use std::fmt::Display;
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -248,6 +248,17 @@ impl<C: Domain<Type = ArrayIrType>> InterpretableOperation<C> for ScratchOperati
     ) -> Result<Vec<C::Value>, ProgramError> {
         Err(ProgramError::custom(KernelMemoryError::RequiresKernelInvocation { operation: self.name() }))
     }
+}
+
+/// Wire representation of [`ScratchOperation`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SerializedScratchOperation {
+    /// Serialized type of the allocated scratch referent.
+    referent: SerializedArrayType,
+
+    /// Minimum native allocation alignment in bytes.
+    alignment: usize,
 }
 
 /// Canonical operation name for [`MaskedLoadOperation`].
@@ -837,8 +848,6 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
         _driver: &D,
         inputs: &[ArrayIrValue<Array>],
     ) -> Result<Vec<ArrayIrValue<Array>>, ProgramError> {
-        static ATOMIC_UPDATE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
-
         self.infer_output_types(&inputs.iter().map(|value| value.r#type().into_owned()).collect::<Vec<_>>(), &[])?;
 
         let [ArrayIrValue::Reference(reference), ArrayIrValue::Array(value), ArrayIrValue::Array(mask)] = &inputs[..3]
@@ -852,8 +861,6 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
             return Ok(vec![]);
         }
 
-        let _guard = ATOMIC_UPDATE_LOCK.lock().expect("masked atomic add update mutex should not be poisoned");
-
         let view_referent = reference.r#type().referent().clone();
         let updated = Array::from_logical_bytes(view_referent.clone(), &value.logical_bytes())?;
         if masks.iter().all(|&active| active) {
@@ -861,19 +868,18 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
             return Ok(vec![]);
         }
 
-        let current = reference.read()?;
-        let sum = current.add(&updated)?;
         let width = ArrayAddressing::element_byte_width_for_data_type(view_referent.data_type());
-        let mut blended = current.logical_bytes();
-        let sum_bytes = sum.logical_bytes();
-        for (element, &active) in masks.iter().enumerate() {
-            if active {
-                let range = element * width..(element + 1) * width;
-                blended[range.clone()].copy_from_slice(&sum_bytes[range]);
+        reference.update(|current| {
+            let sum_bytes = current.add(&updated)?.logical_bytes();
+            let mut blended = current.logical_bytes();
+            for (element, &active) in masks.iter().enumerate() {
+                if active {
+                    let range = element * width..(element + 1) * width;
+                    blended[range.clone()].copy_from_slice(&sum_bytes[range]);
+                }
             }
-        }
-
-        reference.write(Array::from_logical_bytes(view_referent, &blended)?)?;
+            Ok((Array::from_logical_bytes(view_referent, &blended)?, ()))
+        })?;
 
         Ok(vec![])
     }
@@ -1250,8 +1256,6 @@ impl<C: Domain<Type = ArrayIrType>> InterpretableOperation<C> for AsyncCopyOpera
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Canonical operation name for [`WaitOperation`].
 pub const WAIT_OPERATION_NAME: &str = "wait";
 
@@ -1263,13 +1267,13 @@ pub struct WaitOperation;
 
 impl WaitOperation {
     /// Creates a new [`WaitOperation`].
-    #[inline]
     pub const fn new() -> Self {
         Self
     }
 }
 
 impl Display for WaitOperation {
+    #[inline]
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.render(formatter, 0)
     }
@@ -1278,6 +1282,7 @@ impl Display for WaitOperation {
 impl Operation for WaitOperation {
     type Type = ArrayIrType;
 
+    #[inline]
     fn name(&self) -> &'static str {
         WAIT_OPERATION_NAME
     }
@@ -1292,8 +1297,8 @@ impl Operation for WaitOperation {
         let expected = ArrayIrType::Reference(ReferenceType::new(ArrayType::scalar(DataType::Token)));
         if input_types[0] != expected {
             return Err(TypeError::invalid(format!(
-                "`{WAIT_OPERATION_NAME}` input type `{}` must be `{expected}`",
-                input_types[0],
+                "`{}` input type `{}` must be `{}`",
+                WAIT_OPERATION_NAME, input_types[0], expected,
             )));
         }
         Ok(vec![])
@@ -1314,10 +1319,12 @@ impl Operation for WaitOperation {
 impl ReferenceAccessOperation for WaitOperation {
     type Transform = ArrayReferenceTransform;
 
+    #[inline]
     fn base_input_count(&self) -> usize {
         1
     }
 
+    #[inline]
     fn reference_access_descriptor(
         &self,
         input_index: usize,
@@ -1335,7 +1342,7 @@ impl ReferenceAccessOperation for WaitOperation {
             return Ok(*self);
         }
         Err(ProgramError::UnsupportedOperation {
-            message: format!("`{}` cannot replace the reference transforms at input {input_index}", self.name()),
+            message: format!("`{}` cannot replace the reference transforms at input {}", self.name(), input_index),
         })
     }
 }
@@ -1351,17 +1358,6 @@ impl<C: Domain<Type = ArrayIrType>> InterpretableOperation<C> for WaitOperation 
     }
 }
 
-/// Wire representation of [`ScratchOperation`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SerializedScratchOperation {
-    /// Serialized type of the allocated scratch referent.
-    referent: SerializedArrayType,
-
-    /// Minimum native allocation alignment in bytes.
-    alignment: usize,
-}
-
 /// Validates that the selected referent has a physical element data type, that the mask is a Boolean array with the
 /// shape, memory placement, and compatible sharding of the selected referent, and that every value input has the exact
 /// referent type without implicit broadcasting or padding.
@@ -1374,8 +1370,10 @@ fn validate_masked_types(
     mode: ReferenceAccessMode,
 ) -> Result<ArrayType, TypeError> {
     let binding_count = transforms.iter().map(|transform| transform.binding_count()).sum::<usize>();
+
     check_count!("input", input_types, input_count + binding_count, TypeError);
     check_count!("region", region_interfaces, 0, TypeError);
+
     let reference = <&ReferenceType<ArrayType>>::try_from(&input_types[0])?;
     if matches!(reference.referent().data_type(), DataType::Token | DataType::Zero) {
         return Err(TypeError::invalid(format!(
@@ -1383,31 +1381,37 @@ fn validate_masked_types(
             reference.referent().data_type(),
         )));
     }
+
     let referent = infer_reference_view_type(
         reference.referent(),
         transforms,
         &input_types[input_count..].iter().collect::<Vec<_>>(),
         mode,
     )?;
+
     for (index, r#type) in input_types[..input_count].iter().enumerate().skip(1) {
         let array = <&ArrayType>::try_from(r#type)?;
         if index == mask_index {
             if array.data_type() != DataType::Boolean || array.shape() != referent.shape() {
                 return Err(TypeError::invalid(format!(
-                    "masked memory mask type `{array}` must be Boolean with referent shape `{}`",
+                    "masked memory mask type `{}` must be Boolean with referent shape `{}`",
+                    array,
                     referent.shape(),
                 )));
             }
+
             if array.memory() != referent.memory() {
                 return Err(TypeError::invalid(format!(
                     "masked memory mask type `{array}` and referent type `{referent}` must share one memory space",
                 )));
             }
+
             if !array.unreduced_axes().is_empty() {
                 return Err(TypeError::invalid(format!(
                     "masked memory mask type `{array}` must not carry unreduced state",
                 )));
             }
+
             if let Some(mask_sharding) = array.sharding() {
                 if let Some(referent_sharding) = referent.sharding()
                     && mask_sharding.mesh() != referent_sharding.mesh()
@@ -1416,12 +1420,14 @@ fn validate_masked_types(
                         "masked memory mask type `{array}` and referent type `{referent}` must use the same mesh",
                     )));
                 }
+
                 for axis in mask_sharding.varying_manual_axes() {
                     if referent.unreduced_axes().contains(axis) || referent.reduced_axes().contains(axis) {
                         return Err(TypeError::invalid(format!(
                             "masked memory mask type `{array}` must be invariant over referent reduction axis `{axis}`",
                         )));
                     }
+
                     if !referent.sharding().is_some_and(|sharding| sharding.varying_manual_axes().contains(axis)) {
                         return Err(TypeError::invalid(format!(
                             "masked memory mask type `{array}` varies over manual axis `{axis}` that referent type \
@@ -1430,17 +1436,19 @@ fn validate_masked_types(
                     }
                 }
             }
-            let mask_dimension =
-                |axis| array.sharding().map_or(&ShardingDimension::Replicated, |sharding| &sharding.dimensions()[axis]);
-            let referent_dimension = |axis| {
-                referent.sharding().map_or(&ShardingDimension::Replicated, |sharding| &sharding.dimensions()[axis])
-            };
-            if (0..referent.rank()).any(|axis| mask_dimension(axis) != referent_dimension(axis)) {
+
+            if (0..referent.rank()).any(|axis| {
+                array.sharding().map_or(&ShardingDimension::Replicated, |sharding| &sharding.dimensions()[axis])
+                    != referent
+                        .sharding()
+                        .map_or(&ShardingDimension::Replicated, |sharding| &sharding.dimensions()[axis])
+            }) {
                 return Err(TypeError::invalid(format!(
                     "masked memory mask type `{array}` and referent type `{referent}` must have matching dimension \
                      shardings",
                 )));
             }
+
             if array.sharding().is_some() && referent.sharding().is_none() {
                 return Err(TypeError::invalid(format!(
                     "masked memory mask type `{array}` cannot be sharded when referent type `{referent}` is unsharded",
@@ -1452,17 +1460,18 @@ fn validate_masked_types(
             )));
         }
     }
+
     Ok(referent)
 }
 
 /// Interprets a masked load, store, or swap over one resolved reference view. When every mask element is inactive,
 /// `reference` is not accessed at all, so a completely inactive access never touches frozen or uninitialized storage.
 /// When at least one mask element is active, the selected view is read or written as a whole view in a single
-/// transaction and blended elementwise in logical byte order, returning an [`Array`] typed with `output_type` so manual
-/// variation inferred from dynamic transform indices is preserved.
+/// transaction and blended elementwise in logical byte order, returning an [`Array`] typed with `output_type`
+/// so manual variation inferred from dynamic transform indices is preserved.
 ///
-/// The two optional arrays select the kind of access. A `replacement` makes the access write its active elements, and
-/// an `other` value makes the access return a result whose inactive elements come from `other`. A load therefore
+/// The two optional arrays select the kind of access. A `replacement` makes the access write its active elements,
+/// and an `other` value makes the access return a result whose inactive elements come from `other`. A load therefore
 /// passes only `other`, a store passes only `replacement`, and a swap passes both. The caller has validated all input
 /// types.
 fn interpret_masked_memory(
@@ -1478,9 +1487,11 @@ fn interpret_masked_memory(
             .map(|other| Array::from_logical_bytes(output_type.clone(), &other.logical_bytes()))
             .transpose();
     }
+
     let view_referent = reference.r#type().referent().clone();
     let width = ArrayAddressing::element_byte_width_for_data_type(view_referent.data_type());
     let all_active = masks.iter().all(|&active| active);
+
     let current = match (replacement, other.is_some(), all_active) {
         (None, _, _) => Some(reference.read()?.logical_bytes()),
         (Some(replacement), true, true) => {
@@ -1492,8 +1503,8 @@ fn interpret_masked_memory(
             reference.write(updated)?;
             None
         }
-        (Some(replacement), _, false) => {
-            let previous = reference.read()?.logical_bytes();
+        (Some(replacement), _, false) => Some(reference.update(|current| {
+            let previous = current.logical_bytes();
             let mut blended = previous.clone();
             let replacement_bytes = replacement.logical_bytes();
             for (element, &active) in masks.iter().enumerate() {
@@ -1502,14 +1513,14 @@ fn interpret_masked_memory(
                     blended[range.clone()].copy_from_slice(&replacement_bytes[range]);
                 }
             }
-            let updated = Array::from_logical_bytes(view_referent, &blended)?;
-            reference.write(updated)?;
-            Some(previous)
-        }
+            Ok((Array::from_logical_bytes(view_referent, &blended)?, previous))
+        })?),
     };
+
     let Some(other) = other else {
         return Ok(None);
     };
+
     let current = current.unwrap();
     let mut output_bytes = other.logical_bytes();
     for (element, active) in masks.into_iter().enumerate() {
@@ -1518,8 +1529,11 @@ fn interpret_masked_memory(
             output_bytes[range.clone()].copy_from_slice(&current[range]);
         }
     }
+
     Ok(Some(Array::from_logical_bytes(output_type.clone(), &output_bytes)?))
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 #[cfg(test)]
 mod tests {
@@ -2427,6 +2441,36 @@ mod tests {
             Ok(vec![]),
         );
         assert_eq!(reference.read(), Ok(Array::matrix(2, 3, vec![1i32, 2, 3, 4, 5, 26]).unwrap()));
+    }
+
+    #[test]
+    fn test_masked_atomic_add_update_operation_interpretation_is_atomic() {
+        // Partially masked atomic adds into the first element race with plain `add_update` calls into the second
+        // element of the same storage. A partially masked add rewrites its whole view, so it must read and write in
+        // one transaction of the allocation, or it would overwrite concurrent updates of its inactive elements.
+        let reference = ArrayReference::new(Array::vector(vec![0i32, 0]).unwrap());
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    let context = EagerContext::<ArrayIrValue<Array>, KernelOperation>::new();
+                    let inputs = [
+                        ArrayIrValue::Reference(reference.clone()),
+                        ArrayIrValue::Array(Array::vector(vec![1i32, 1]).unwrap()),
+                        ArrayIrValue::Array(Array::vector(vec![true, false]).unwrap()),
+                    ];
+                    for _ in 0..1000 {
+                        assert_eq!(context.bind(MaskedAtomicAddUpdateOperation::new(), vec![], &inputs), Ok(vec![]));
+                    }
+                });
+                scope.spawn(|| {
+                    let update = Array::vector(vec![0i32, 1]).unwrap();
+                    for _ in 0..1000 {
+                        assert_eq!(reference.add_update(&update), Ok(()));
+                    }
+                });
+            }
+        });
+        assert_eq!(reference.read(), Ok(Array::vector(vec![2000i32, 2000]).unwrap()));
     }
 
     #[test]
