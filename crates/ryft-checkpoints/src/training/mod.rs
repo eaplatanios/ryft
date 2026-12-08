@@ -926,7 +926,7 @@ mod tests {
     use std::{fs, thread};
 
     use pretty_assertions::assert_eq;
-    use ryft_core::{Array, DataType};
+    use ryft_core::{Array, DataType, ParameterPath};
     use serde_json::json;
 
     use crate::arrays::{ArraySpecification, Checkpoint};
@@ -1303,7 +1303,10 @@ mod tests {
         checkpointer.save(1, &number(1), &with_loss(0.5).with_custom_metadata(json!("note"))).unwrap();
         let metadata = checkpointer.metadata(1).unwrap();
         assert_eq!(metadata.step(), 1);
-        assert_eq!(metadata.metadata(), &ParameterizedMetadata::new("test", vec![LeafMetadata::new("$", "I64", [])]));
+        assert_eq!(
+            metadata.metadata(),
+            &ParameterizedMetadata::new("test", vec![LeafMetadata::new(ParameterPath::root(), "I64", [])]),
+        );
         assert_eq!(metadata.metrics(), Some(&BTreeMap::from([("loss".to_string(), 0.5)])));
         assert_eq!(metadata.custom_metadata(), &json!("note"));
         assert!(matches!(checkpointer.metadata(2), Err(CheckpointError::MissingCheckpoint { .. })));

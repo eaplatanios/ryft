@@ -1417,7 +1417,7 @@ impl ParameterizedCodeGenerator {
                             quote! {
                                 #iterator_ident::#variant_ident(#ryft::PathPrefixedParameterIterator::new(
                                     #fields_body,
-                                    #ryft::ParameterPathSegment::Variant(#variant_name),
+                                    #ryft::ParameterPathSegment::Variant(::std::borrow::Cow::Borrowed(#variant_name)),
                                 ))
                             }
                         } else {
@@ -1469,7 +1469,7 @@ impl ParameterizedCodeGenerator {
                     let path_segment = match &field.ident {
                         Some(ident) => {
                             let name = ident.to_string();
-                            quote!(#ryft::ParameterPathSegment::Field(#name))
+                            quote!(#ryft::ParameterPathSegment::Field(::std::borrow::Cow::Borrowed(#name)))
                         }
                         None => {
                             let index = field.index;
@@ -1639,7 +1639,7 @@ impl ParameterizedCodeGenerator {
                     let path_segment = match &field.ident {
                         Some(ident) => {
                             let name = ident.to_string();
-                            quote!(#ryft::ParameterPathSegment::Field(#name))
+                            quote!(#ryft::ParameterPathSegment::Field(::std::borrow::Cow::Borrowed(#name)))
                         }
                         None => {
                             let index = field.index;
@@ -1689,7 +1689,8 @@ impl ParameterizedCodeGenerator {
                     let variant_name = variant.ident.to_string();
                     let fields = variant.fields.iter().map(|field| field.member(None));
                     let fields_body = generate_body(self, &variant.fields, None);
-                    let variant_segment = quote!(#ryft::ParameterPathSegment::Variant(#variant_name));
+                    let variant_segment =
+                        quote!(#ryft::ParameterPathSegment::Variant(::std::borrow::Cow::Borrowed(#variant_name)));
                     let variant_paths = generate_prefixed_paths(ryft, fields_body, variant_segment);
                     let variant_body = quote!(::std::iter::once(#ryft::ParameterPath::root()).chain(#variant_paths));
                     match &variant.kind {
@@ -2601,40 +2602,40 @@ mod tests {
                 fn named_parameters (& self) -> Self :: NamedParameterIterator < '_ , P > { \
                     ryft :: PathPrefixedParameterIterator :: new (\
                         self . parameter . named_parameters () , \
-                        ryft :: ParameterPathSegment :: Field (\"parameter\") ,\
+                        ryft :: ParameterPathSegment :: Field (:: std :: borrow :: Cow :: Borrowed (\"parameter\")) ,\
                     ) \
                     . chain (ryft :: PathPrefixedParameterIterator :: new (\
                             ryft :: PathPrefixedParameterIterator :: new (\
                                 self . nested . 1 . named_parameters () , \
                                 ryft :: ParameterPathSegment :: TupleIndex (1usize) ,\
                             ) , \
-                            ryft :: ParameterPathSegment :: Field (\"nested\")\
+                            ryft :: ParameterPathSegment :: Field (:: std :: borrow :: Cow :: Borrowed (\"nested\"))\
                         )) \
                 } \
                 fn named_parameters_mut (& mut self) -> Self :: NamedParameterIteratorMut < '_ , P > { \
                     ryft :: PathPrefixedParameterIterator :: new (\
                         self . parameter . named_parameters_mut () , \
-                        ryft :: ParameterPathSegment :: Field (\"parameter\") ,\
+                        ryft :: ParameterPathSegment :: Field (:: std :: borrow :: Cow :: Borrowed (\"parameter\")) ,\
                     ) \
                     . chain (ryft :: PathPrefixedParameterIterator :: new (\
                             ryft :: PathPrefixedParameterIterator :: new (\
                                 self . nested . 1 . named_parameters_mut () , \
                                 ryft :: ParameterPathSegment :: TupleIndex (1usize) ,\
                             ) , \
-                            ryft :: ParameterPathSegment :: Field (\"nested\")\
+                            ryft :: ParameterPathSegment :: Field (:: std :: borrow :: Cow :: Borrowed (\"nested\"))\
                         )) \
                 } \
                 fn into_named_parameters (self) -> Self :: NamedParameterIntoIterator < P > { \
                     ryft :: PathPrefixedParameterIterator :: new (\
                         self . parameter . into_named_parameters () , \
-                        ryft :: ParameterPathSegment :: Field (\"parameter\") ,\
+                        ryft :: ParameterPathSegment :: Field (:: std :: borrow :: Cow :: Borrowed (\"parameter\")) ,\
                     ) \
                     . chain (ryft :: PathPrefixedParameterIterator :: new (\
                             ryft :: PathPrefixedParameterIterator :: new (\
                                 self . nested . 1 . into_named_parameters () , \
                                 ryft :: ParameterPathSegment :: TupleIndex (1usize) ,\
                             ) , \
-                            ryft :: ParameterPathSegment :: Field (\"nested\")\
+                            ryft :: ParameterPathSegment :: Field (:: std :: borrow :: Cow :: Borrowed (\"nested\"))\
                         )) \
                 }\
             "},
@@ -2673,7 +2674,7 @@ mod tests {
                     :: std :: iter :: once (ryft :: ParameterPath :: root ()) \
                     . chain (ryft :: PathPrefixedParameterIterator :: new (\
                         self . parameter . paths () . into_iter () . map (| path | (path , ())) , \
-                        ryft :: ParameterPathSegment :: Field (\"parameter\")\
+                        ryft :: ParameterPathSegment :: Field (:: std :: borrow :: Cow :: Borrowed (\"parameter\"))\
                     ) . map (| (path , _) | path) \
                     . chain (ryft :: PathPrefixedParameterIterator :: new (\
                         :: std :: iter :: once (ryft :: ParameterPath :: root ()) \
@@ -2683,7 +2684,7 @@ mod tests {
                         ) . map (| (path , _) | path)) \
                         . collect :: < :: std :: vec :: Vec < _ >> () \
                         . into_iter () . map (| path | (path , ())) , \
-                        ryft :: ParameterPathSegment :: Field (\"nested\")\
+                        ryft :: ParameterPathSegment :: Field (:: std :: borrow :: Cow :: Borrowed (\"nested\"))\
                     ) . map (| (path , _) | path)) \
                     . chain (ryft :: PathPrefixedParameterIterator :: new (\
                         self . maybe . as_ref () . map_or_else (\
@@ -2695,7 +2696,7 @@ mod tests {
                             ) . map (| (path , _) | path)) \
                             . collect :: < :: std :: vec :: Vec < _ >> () ,\
                         ) . into_iter () . map (| path | (path , ())) , \
-                        ryft :: ParameterPathSegment :: Field (\"maybe\")\
+                        ryft :: ParameterPathSegment :: Field (:: std :: borrow :: Cow :: Borrowed (\"maybe\"))\
                     ) . map (| (path , _) | path))) \
                     . collect :: < :: std :: vec :: Vec < _ >> () \
                 }\
@@ -2738,13 +2739,13 @@ mod tests {
                         . chain (ryft :: PathPrefixedParameterIterator :: new (\
                             :: std :: vec ! [ryft :: ParameterPath :: root ()] \
                             . into_iter () . map (| path | (path , ())) , \
-                            ryft :: ParameterPathSegment :: Variant (\"Unit\")\
+                            ryft :: ParameterPathSegment :: Variant (:: std :: borrow :: Cow :: Borrowed (\"Unit\"))\
                         ) . map (| (path , _) | path)) . collect () , \
                         Container :: Data (field_0 ,) => :: std :: iter :: once (ryft :: ParameterPath :: root ()) \
                         . chain (ryft :: PathPrefixedParameterIterator :: new (\
                             :: std :: vec ! [ryft :: ParameterPath :: root ()] \
                             . into_iter () . map (| path | (path , ())) , \
-                            ryft :: ParameterPathSegment :: Variant (\"Data\")\
+                            ryft :: ParameterPathSegment :: Variant (:: std :: borrow :: Cow :: Borrowed (\"Data\"))\
                         ) . map (| (path , _) | path)) . collect () , \
                         Container :: Parameter { value , } => \
                         :: std :: iter :: once (ryft :: ParameterPath :: root ()) \
@@ -2752,11 +2753,13 @@ mod tests {
                             :: std :: iter :: once (ryft :: ParameterPath :: root ()) \
                             . chain (ryft :: PathPrefixedParameterIterator :: new (\
                                 value . paths () . into_iter () . map (| path | (path , ())) , \
-                                ryft :: ParameterPathSegment :: Field (\"value\")\
+                                ryft :: ParameterPathSegment :: Field (:: std :: borrow :: Cow :: Borrowed (\"value\"))\
                             ) . map (| (path , _) | path)) \
                             . collect :: < :: std :: vec :: Vec < _ >> () \
                             . into_iter () . map (| path | (path , ())) , \
-                            ryft :: ParameterPathSegment :: Variant (\"Parameter\")\
+                            ryft :: ParameterPathSegment :: Variant (\
+                                :: std :: borrow :: Cow :: Borrowed (\"Parameter\")\
+                            )\
                         ) . map (| (path , _) | path)) . collect () , \
                     } \
                 }\

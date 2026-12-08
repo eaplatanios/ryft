@@ -141,7 +141,7 @@ mod tests {
     use std::fs;
 
     use pretty_assertions::assert_eq;
-    use ryft_core::{Array, DataType};
+    use ryft_core::{Array, DataType, ParameterPath};
     use serde_json::json;
 
     use crate::contexts::ParameterizedOptions;
@@ -232,7 +232,7 @@ mod tests {
         assert_eq!(checkpoint.path(), &CheckpointPath::from(root.path().join("1")));
         assert_eq!(
             checkpoint.metadata(),
-            &ParameterizedMetadata::new("test", vec![LeafMetadata::new("$[0]", "U8", [])]),
+            &ParameterizedMetadata::new("test", vec![LeafMetadata::new(ParameterPath::root().index(0), "U8", [])]),
         );
         assert_eq!(checkpoint.custom_metadata(), &json!("note"));
         assert_eq!(checkpoint.metrics(), Some(&BTreeMap::from([("loss".to_string(), 0.5)])));

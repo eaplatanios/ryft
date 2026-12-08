@@ -87,6 +87,7 @@
 //! paths, a structure representation, reparameterized `To<Q>` forms, and exact reconstruction. Prefer the derived
 //! implementations for ordinary structs and enums when available.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::{Debug, Display};
 use std::hash::{BuildHasher, Hash};
@@ -95,6 +96,7 @@ use std::marker::PhantomData;
 use convert_case::{Case, Casing};
 use half::{bf16, f16};
 use paste::paste;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
 use crate::programs::ProgramError;
@@ -204,13 +206,14 @@ impl Parameter for Placeholder {}
 
 /// Segment in a [`ParameterPath`]. [`Parameterized::named_parameters`], [`Parameterized::named_parameters_mut`],
 /// and [`Parameterized::into_named_parameters`] produce paths that are made out of [`ParameterPathSegment`]s.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ParameterPathSegment {
-    /// Field in a struct.
-    Field(&'static str),
+    /// Field in a struct. The name is borrowed in the segments that `#[derive(Parameterized)]` generates and owned in
+    /// deserialized segments, and the two compare equal when their texts are equal.
+    Field(Cow<'static, str>),
 
-    /// Variant of an enum.
-    Variant(&'static str),
+    /// Variant of an enum, whose name is borrowed or owned like the name of a [`Self::Field`].
+    Variant(Cow<'static, str>),
 
     /// Index/position in a tuple.
     TupleIndex(usize),
@@ -227,6 +230,7 @@ pub enum ParameterPathSegment {
 }
 
 /// Path to a [`Parameter`] nested inside a [`Parameterized`] type instance, composed of [`ParameterPathSegment`]s.
+/// A path is serialized as the sequence of its segments in root-to-leaf order.
 ///
 /// # Example
 ///
@@ -296,13 +300,13 @@ impl ParameterPath {
     /// Returns a new [`ParameterPath`] with a [`ParameterPathSegment::Field`] segment appended
     /// to the end of this [`ParameterPath`].
     pub fn field(self, name: &'static str) -> Self {
-        self.with_segment(ParameterPathSegment::Field(name))
+        self.with_segment(ParameterPathSegment::Field(Cow::Borrowed(name)))
     }
 
     /// Returns a new [`ParameterPath`] with a [`ParameterPathSegment::Variant`] segment appended
     /// to the end of this [`ParameterPath`].
     pub fn variant(self, name: &'static str) -> Self {
-        self.with_segment(ParameterPathSegment::Variant(name))
+        self.with_segment(ParameterPathSegment::Variant(Cow::Borrowed(name)))
     }
 
     /// Returns a new [`ParameterPath`] with a [`ParameterPathSegment::Index`] segment appended
@@ -344,6 +348,22 @@ impl Debug for ParameterPath {
     #[inline]
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(formatter, "ParameterPath[{self}]")
+    }
+}
+
+impl Serialize for ParameterPath {
+    #[inline]
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.segments())
+    }
+}
+
+impl<'de> Deserialize<'de> for ParameterPath {
+    #[inline]
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut segments = Vec::<ParameterPathSegment>::deserialize(deserializer)?;
+        segments.reverse();
+        Ok(Self { segments })
     }
 }
 
@@ -2920,8 +2940,8 @@ mod tests {
         assert_eq!(
             path.segments().cloned().collect::<Vec<_>>(),
             vec![
-                ParameterPathSegment::Variant("ResidualConnection"),
-                ParameterPathSegment::Field("weights"),
+                ParameterPathSegment::Variant(Cow::Borrowed("ResidualConnection")),
+                ParameterPathSegment::Field(Cow::Borrowed("weights")),
                 ParameterPathSegment::Index(2),
                 ParameterPathSegment::TupleIndex(1),
                 ParameterPathSegment::Key(format!("{:?}", "alpha")),
@@ -2929,6 +2949,21 @@ mod tests {
         );
         assert_eq!(format!("{path}"), "$.residual_connection.weights[2].1[\"alpha\"]");
         assert_eq!(format!("{path:?}"), "ParameterPath[$.residual_connection.weights[2].1[\"alpha\"]]");
+    }
+
+    #[test]
+    fn test_parameter_path_serialization() {
+        for (path, json) in [
+            (ParameterPath::root(), "[]"),
+            (
+                ParameterPath::root().variant("Residual").field("weights").index(2).tuple_index(1).key("a"),
+                r#"[{"Variant":"Residual"},{"Field":"weights"},{"Index":2},{"TupleIndex":1},{"Key":"\"a\""}]"#,
+            ),
+        ] {
+            let encoded = serde_json::to_string(&path).unwrap();
+            assert_eq!(encoded, json);
+            assert_eq!(serde_json::from_str::<ParameterPath>(&encoded).unwrap(), path);
+        }
     }
 
     #[test]

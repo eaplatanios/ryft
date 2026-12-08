@@ -176,7 +176,7 @@ macro_rules! parameterized_state {
                         <$field_type as ::ryft_core::Parameterized<P>>::paths($field)
                             .into_iter()
                             .map(|path| (path, ())),
-                        ::ryft_core::ParameterPathSegment::Field(stringify!($field)),
+                        ::ryft_core::ParameterPathSegment::Field(::std::borrow::Cow::Borrowed(stringify!($field))),
                     )
                     .map(|(path, _)| path),
                 );)+
@@ -299,7 +299,7 @@ macro_rules! parameterized_state {
     (@named_iterator $function:ident; $head:ident: $head_type:ty $(, $tail:ident: $tail_type:ty)*) => {
         ::ryft_core::PathPrefixedParameterIterator::new(
             <$head_type as ::ryft_core::Parameterized<P>>::$function($head),
-            ::ryft_core::ParameterPathSegment::Field(stringify!($head)),
+            ::ryft_core::ParameterPathSegment::Field(::std::borrow::Cow::Borrowed(stringify!($head))),
         )
         .chain($crate::macros::parameterized_state!(@named_iterator $function; $($tail: $tail_type),*))
     };

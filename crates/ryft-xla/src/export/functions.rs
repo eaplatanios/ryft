@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use ryft_core::{
     Array as CoreArray, ArrayType, CallOperation, Cast, CompositeCallContext, Context, ContextProjection,
     CustomRuleTracer, DataType, DeviceMesh, DifferentiableType, ExecutableFunction as CoreExecutableFunction,
-    LogicalMesh, ParameterPathSegment, Parameterized, ParameterizedFamily, Placeholder, ProgramError, ProjectedContext,
+    LogicalMesh, ParameterPath, Parameterized, ParameterizedFamily, Placeholder, ProgramError, ProjectedContext,
     ProjectedValue, ReverseModeDifferentiate, Sharding, Typed, Value as CoreValue, ValueProjection, composite,
 };
 use ryft_mlir::dialects::func::FuncOperationRef;
@@ -1402,40 +1402,29 @@ impl Session {
     }
 }
 
-// TODO(eaplatanios): Should we consider promoting this and `StructurePathSegment` to `ryft_core` in some form?
 /// Node and leaf paths of the parameter structure of the public inputs or of the public outputs of an exported
 /// function (refer to [`Parameterized::paths`] and [`Parameterized::parameter_paths`]). Loading checks the structures
 /// that its caller supplies against them (refer to [`Session::load_exported_function`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct StructurePaths {
     /// Paths of all nodes of the structure, with the root path first.
-    node_paths: Vec<Vec<StructurePathSegment>>,
+    node_paths: Vec<ParameterPath>,
 
     /// Paths of the leaves of the structure, in flat order.
-    leaf_paths: Vec<Vec<StructurePathSegment>>,
+    leaf_paths: Vec<ParameterPath>,
 }
 
 impl StructurePaths {
     /// Records the node and leaf paths of `structure` returning a new [`StructurePaths`] instance.
     fn new<S: Parameterized<Placeholder>>(structure: &S) -> Self {
-        Self {
-            node_paths: structure
-                .paths()
-                .into_iter()
-                .map(|path| path.segments().map(StructurePathSegment::from).collect::<Vec<_>>())
-                .collect(),
-            leaf_paths: structure
-                .parameter_paths()
-                .map(|path| path.segments().map(StructurePathSegment::from).collect::<Vec<_>>())
-                .collect(),
-        }
+        Self { node_paths: structure.paths(), leaf_paths: structure.parameter_paths().collect() }
     }
 
     /// Validates that these paths, which a record of an exported function provides, are those of a structure with
     /// `leaf_count` leaves, so that they start with the root path and each leaf path is a node path.
     pub(super) fn validate(&self, side: BoundarySide, leaf_count: usize) -> Result<(), Error> {
         if self.leaf_paths.len() != leaf_count
-            || self.node_paths.first().is_none_or(|path| !path.is_empty())
+            || self.node_paths.first().is_none_or(|path| !path.is_root())
             || self.leaf_paths.iter().any(|path| !self.node_paths.contains(path))
         {
             return Err(ExportError::MalformedArtifact {
@@ -1458,24 +1447,9 @@ impl StructurePaths {
             return Ok(());
         }
 
-        let render = |path: &[StructurePathSegment]| {
-            let mut rendered = "$".to_string();
-            for segment in path {
-                match segment {
-                    StructurePathSegment::Field(name) | StructurePathSegment::Variant(name) => {
-                        rendered.push_str(&format!(".{name}"));
-                    }
-                    StructurePathSegment::TupleIndex(index) => rendered.push_str(&format!(".{index}")),
-                    StructurePathSegment::Index(index) => rendered.push_str(&format!("[{index}]")),
-                    StructurePathSegment::Key(key) => rendered.push_str(&format!("[{key}]")),
-                }
-            }
-            rendered
-        };
-
         // The leaves are compared first, because they are what calls pass and receive, and the other nodes are the
         // containers without leaves (e.g., an empty `Vec`).
-        let first_difference = |actual: &[Vec<StructurePathSegment>], expected: &[Vec<StructurePathSegment>]| {
+        let first_difference = |actual: &[ParameterPath], expected: &[ParameterPath]| {
             (0..actual.len().max(expected.len())).find(|index| actual.get(*index) != expected.get(*index))
         };
 
@@ -1488,62 +1462,22 @@ impl StructurePaths {
         } else if let Some(index) = first_difference(&paths.leaf_paths, &self.leaf_paths) {
             format!(
                 "leaf {} has the path `{}`, but the exported leaf has the path `{}`",
-                index,
-                render(&paths.leaf_paths[index]),
-                render(&self.leaf_paths[index]),
+                index, paths.leaf_paths[index], self.leaf_paths[index],
             )
         } else {
             let index = first_difference(&paths.node_paths, &self.node_paths).unwrap();
             match (paths.node_paths.get(index), self.node_paths.get(index)) {
-                (Some(actual), Some(expected)) => format!(
-                    "node {} has the path `{}`, but the exported node has the path `{}`",
-                    index,
-                    render(actual),
-                    render(expected),
-                ),
-                (Some(actual), None) => {
-                    format!("it has the node `{}`, which the exported structure lacks", render(actual))
+                (Some(actual), Some(expected)) => {
+                    format!("node {index} has the path `{actual}`, but the exported node has the path `{expected}`")
                 }
+                (Some(actual), None) => format!("it has the node `{actual}`, which the exported structure lacks"),
                 (None, expected) => {
-                    format!("it lacks the node `{}` of the exported structure", render(expected.unwrap()))
+                    format!("it lacks the node `{}` of the exported structure", expected.unwrap())
                 }
             }
         };
 
         Err(ExportError::StructureMismatch { side, reason }.into())
-    }
-}
-
-/// Segment of a path of a parameter structure that an exported function records, which is a
-/// [`ParameterPathSegment`] that owns its names, encoded in the record as a tagged value.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
-pub(super) enum StructurePathSegment {
-    /// Field of a struct.
-    Field(String),
-
-    /// Variant of an enum.
-    Variant(String),
-
-    /// Position in a tuple.
-    TupleIndex(u64),
-
-    /// Position in an indexable container (e.g., an array or a [`Vec`]).
-    Index(u64),
-
-    /// [`Debug`]-formatted key of a map entry.
-    Key(String),
-}
-
-impl From<&ParameterPathSegment> for StructurePathSegment {
-    fn from(segment: &ParameterPathSegment) -> Self {
-        match segment {
-            ParameterPathSegment::Field(name) => Self::Field(name.to_string()),
-            ParameterPathSegment::Variant(name) => Self::Variant(name.to_string()),
-            ParameterPathSegment::TupleIndex(index) => Self::TupleIndex(*index as u64),
-            ParameterPathSegment::Index(index) => Self::Index(*index as u64),
-            ParameterPathSegment::Key(key) => Self::Key(key.clone()),
-        }
     }
 }
 
@@ -2769,7 +2703,7 @@ mod tests {
             load((vec![Placeholder; 2], vec![Placeholder]), Choice::Second(Placeholder)),
             Err(Error::Export(ExportError::StructureMismatch {
                 side: BoundarySide::Output,
-                reason: "leaf 0 has the path `$.Second.0`, but the exported leaf has the path `$.First.0`".to_string(),
+                reason: "leaf 0 has the path `$.second.0`, but the exported leaf has the path `$.first.0`".to_string(),
             })),
         );
 
@@ -2864,25 +2798,26 @@ mod tests {
         // path of that leaf, which has a segment of each kind.
         let weights = BTreeMap::from([("a".to_string(), vec![Choice::Second(Placeholder)])]);
         let paths = StructurePaths::new(&Layer { weights });
-        let leaf_path = vec![
-            StructurePathSegment::Field("weights".to_string()),
-            StructurePathSegment::Key("\"a\"".to_string()),
-            StructurePathSegment::Index(0),
-            StructurePathSegment::Variant("Second".to_string()),
-            StructurePathSegment::TupleIndex(0),
+        let node_paths = vec![
+            ParameterPath::root(),
+            ParameterPath::root().field("weights"),
+            ParameterPath::root().field("weights").key("a"),
+            ParameterPath::root().field("weights").key("a").index(0),
+            ParameterPath::root().field("weights").key("a").index(0).variant("Second"),
+            ParameterPath::root().field("weights").key("a").index(0).variant("Second").tuple_index(0),
         ];
-        assert_eq!(paths.node_paths, (0..=5).map(|length| leaf_path[..length].to_vec()).collect::<Vec<_>>());
-        assert_eq!(paths.leaf_paths, vec![leaf_path]);
+        assert_eq!(paths.leaf_paths, vec![node_paths[5].clone()]);
+        assert_eq!(paths.node_paths, node_paths);
 
-        // The record of an exported function stores each segment as a tagged value.
+        // The record of an exported function stores each path as its segments from the root to the leaf.
         assert_eq!(
             serde_json::to_value(&paths.leaf_paths).unwrap(),
             json!([[
-                { "kind": "field", "value": "weights" },
-                { "kind": "key", "value": "\"a\"" },
-                { "kind": "index", "value": 0 },
-                { "kind": "variant", "value": "Second" },
-                { "kind": "tuple_index", "value": 0 },
+                { "Field": "weights" },
+                { "Key": "\"a\"" },
+                { "Index": 0 },
+                { "Variant": "Second" },
+                { "TupleIndex": 0 },
             ]]),
         );
         assert_eq!(serde_json::from_value::<StructurePaths>(serde_json::to_value(&paths).unwrap()).unwrap(), paths);

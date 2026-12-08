@@ -26,6 +26,7 @@
 
 use std::collections::BTreeMap;
 
+use ryft_core::ParameterPath;
 use serde::de::{DeserializeOwned, Error as DeserializationError};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -299,9 +300,9 @@ fn deserialize_metrics<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Opt
 /// Metadata of one leaf of a saved parameter structure.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LeafMetadata {
-    /// [`ParameterPath`](ryft_core::ParameterPath) of the leaf, rendered with its `Display` implementation (e.g.,
-    /// `$.layers[2].weight`), which is also the name of the array that stores the leaf.
-    path: String,
+    /// [`ParameterPath`] of the leaf, whose `Display` rendering (e.g., `$.layers[2].weight`) is the name of the array
+    /// that stores the leaf.
+    path: ParameterPath,
 
     /// Safetensors data type tag of the stored leaf (e.g., `BF16`).
     data_type: String,
@@ -315,17 +316,17 @@ impl LeafMetadata {
     ///
     /// # Parameters
     ///
-    ///   - `path`: Rendered [`ParameterPath`](ryft_core::ParameterPath) of the leaf.
+    ///   - `path`: [`ParameterPath`] of the leaf.
     ///   - `data_type`: Safetensors data type tag of the stored leaf (e.g., `BF16`).
     ///   - `shape`: Extents of the dimensions of the stored leaf.
     #[inline]
-    pub fn new<P: Into<String>, D: Into<String>, S: Into<Vec<usize>>>(path: P, data_type: D, shape: S) -> Self {
-        Self { path: path.into(), data_type: data_type.into(), shape: shape.into() }
+    pub fn new<D: Into<String>, S: Into<Vec<usize>>>(path: ParameterPath, data_type: D, shape: S) -> Self {
+        Self { path, data_type: data_type.into(), shape: shape.into() }
     }
 
-    /// Returns the rendered [`ParameterPath`](ryft_core::ParameterPath) of the leaf.
+    /// Returns the [`ParameterPath`] of the leaf.
     #[inline]
-    pub fn path(&self) -> &str {
+    pub fn path(&self) -> &ParameterPath {
         &self.path
     }
 
@@ -529,22 +530,29 @@ mod tests {
 
     #[test]
     fn test_leaf_metadata() {
-        let metadata = LeafMetadata::new("$.0", "F32", [2, 3]);
-        assert_eq!(metadata.path(), "$.0");
+        let metadata = LeafMetadata::new(ParameterPath::root().field("weights").index(0), "F32", [2, 3]);
+        assert_eq!(metadata.path(), &ParameterPath::root().field("weights").index(0));
         assert_eq!(metadata.data_type(), "F32");
         assert_eq!(metadata.shape(), &[2, 3]);
+
+        // The path is stored as its segments from the root to the leaf.
+        assert_eq!(
+            serde_json::to_value(&metadata).unwrap(),
+            json!({ "path": [{ "Field": "weights" }, { "Index": 0 }], "data_type": "F32", "shape": [2, 3] }),
+        );
+        assert_eq!(serde_json::from_value::<LeafMetadata>(serde_json::to_value(&metadata).unwrap()).unwrap(), metadata);
     }
 
     #[test]
     fn test_parameterized_metadata_write() {
         let directory = tempfile::tempdir().unwrap();
-        let metadata = ParameterizedMetadata::new(
-            "raw",
-            vec![LeafMetadata::new("$.0", "F32", [2]), LeafMetadata::new("$.1", "U8", [])],
-        )
-        .with_custom_metadata(json!("note"));
+        let leaves = vec![
+            LeafMetadata::new(ParameterPath::root().tuple_index(0), "F32", [2]),
+            LeafMetadata::new(ParameterPath::root().tuple_index(1), "U8", []),
+        ];
+        let metadata = ParameterizedMetadata::new("raw", leaves.clone()).with_custom_metadata(json!("note"));
         assert_eq!(metadata.format(), "raw");
-        assert_eq!(metadata.leaves(), &[LeafMetadata::new("$.0", "F32", [2]), LeafMetadata::new("$.1", "U8", [])]);
+        assert_eq!(metadata.leaves(), &leaves);
         assert_eq!(metadata.custom_metadata(), &json!("note"));
         let directory = CheckpointPath::from(directory.path());
         assert_eq!(metadata.write(&directory), Ok(()));

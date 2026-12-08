@@ -177,7 +177,7 @@ impl<L: LeafHandler, T: Parameterized<L::Leaf>> CheckpointableSaver<T> for Param
                 .ok_or_else(|| invalid(format!("type `{type}` does not have a static shape")))?
                 .dimensions()
                 .to_vec();
-            leaf_metadata.push(LeafMetadata::new(name.clone(), tag, shape));
+            leaf_metadata.push(LeafMetadata::new(path.clone(), tag, shape));
             specifications.push(ArraySpecification::new(name, r#type));
         }
         self.format.write(directory, &specifications, &mut |index| {
@@ -330,9 +330,9 @@ mod tests {
             Ok(ParameterizedMetadata::new(
                 "test",
                 vec![
-                    LeafMetadata::new("$.0", "F32", [2]),
-                    LeafMetadata::new("$.1[0]", "U8", []),
-                    LeafMetadata::new("$.1[1]", "I32", [1, 2]),
+                    LeafMetadata::new(ParameterPath::root().tuple_index(0), "F32", [2]),
+                    LeafMetadata::new(ParameterPath::root().tuple_index(1).index(0), "U8", []),
+                    LeafMetadata::new(ParameterPath::root().tuple_index(1).index(1), "I32", [1, 2]),
                 ],
             )),
         );
