@@ -701,28 +701,25 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Canonical operation name for [`MaskedAtomicAddUpdateOperation`].
 pub const MASKED_ATOMIC_ADD_UPDATE_OPERATION_NAME: &str = "masked_atomic_add_update";
 
-/// Atomically adds the active elements of `value` into a reference, preserving every inactive element.
-///
-/// The base inputs are `(reference, value, mask)`, followed by the transform bindings. The Boolean mask has exactly the
-/// shape of the selected referent, and `value` has exactly its type, so broadcasting and padding must be explicit. The
-/// selected referent must have a numeric element data type and cannot carry non-sum pending reductions. Each active
-/// scalar update occurs atomically without tearing under the same ordering and device scope contract as
+/// Atomically adds the active elements of `value` into a reference, preserving every inactive element. The base inputs
+/// are `(reference, value, mask)`, followed by the transform bindings. The Boolean mask has exactly the shape of the
+/// selected referent, and `value` has exactly its type, so broadcasting and padding must be explicit. The selected
+/// referent must have a numeric element data type and cannot carry non-sum pending reductions. Each active scalar
+/// update occurs atomically without tearing under the same ordering and device scope contract as
 /// [`ReferenceAtomicAddUpdateOperation`](ryft_core::ReferenceAtomicAddUpdateOperation), while inactive elements never
 /// access storage. The reference view itself must be valid, because a mask does not authorize an out-of-bounds
 /// reference view.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct MaskedAtomicAddUpdateOperation {
-    /// Refer to the documentation of [`Self::transforms`].
+    /// Transforms applied to the reference input.
     transforms: Vec<ArrayReferenceTransform>,
 }
 
 impl MaskedAtomicAddUpdateOperation {
-    /// Creates an access of the whole reference.
+    /// Creates a [`MaskedAtomicAddUpdateOperation`] for the whole reference.
     #[inline]
     pub const fn new() -> Self {
         Self { transforms: Vec::new() }
@@ -743,6 +740,7 @@ impl MaskedAtomicAddUpdateOperation {
 }
 
 impl Display for MaskedAtomicAddUpdateOperation {
+    #[inline]
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.render(formatter, 0)
     }
@@ -751,6 +749,7 @@ impl Display for MaskedAtomicAddUpdateOperation {
 impl Operation for MaskedAtomicAddUpdateOperation {
     type Type = ArrayIrType;
 
+    #[inline]
     fn name(&self) -> &'static str {
         MASKED_ATOMIC_ADD_UPDATE_OPERATION_NAME
     }
@@ -781,6 +780,7 @@ impl Operation for MaskedAtomicAddUpdateOperation {
             )
             .unwrap()
         });
+
         Cow::Borrowed(&EFFECTS)
     }
 
@@ -797,6 +797,7 @@ impl Operation for MaskedAtomicAddUpdateOperation {
 impl ReferenceAccessOperation for MaskedAtomicAddUpdateOperation {
     type Transform = ArrayReferenceTransform;
 
+    #[inline]
     fn base_input_count(&self) -> usize {
         3
     }
@@ -820,7 +821,7 @@ impl ReferenceAccessOperation for MaskedAtomicAddUpdateOperation {
     ) -> Result<Self, ProgramError> {
         if input_index != 0 {
             return Err(ProgramError::InvalidArgument {
-                message: format!("`{}` has no reference access at input {input_index}", self.name()),
+                message: format!("`{}` has no reference access at input {}", self.name(), input_index),
             });
         }
         Ok(self.clone().with_transforms(transforms))
@@ -839,22 +840,27 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
         static ATOMIC_UPDATE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
         self.infer_output_types(&inputs.iter().map(|value| value.r#type().into_owned()).collect::<Vec<_>>(), &[])?;
+
         let [ArrayIrValue::Reference(reference), ArrayIrValue::Array(value), ArrayIrValue::Array(mask)] = &inputs[..3]
         else {
             unreachable!()
         };
+
         let reference = reference.with_transforms(&self.transforms, &inputs[3..])?;
         let masks = mask.elements::<bool>()?;
         if !masks.iter().any(|&active| active) {
             return Ok(vec![]);
         }
+
         let _guard = ATOMIC_UPDATE_LOCK.lock().expect("masked atomic add update mutex should not be poisoned");
+
         let view_referent = reference.r#type().referent().clone();
         let updated = Array::from_logical_bytes(view_referent.clone(), &value.logical_bytes())?;
         if masks.iter().all(|&active| active) {
             reference.add_update(&updated)?;
             return Ok(vec![]);
         }
+
         let current = reference.read()?;
         let sum = current.add(&updated)?;
         let width = ArrayAddressing::element_byte_width_for_data_type(view_referent.data_type());
@@ -866,10 +872,14 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
                 blended[range.clone()].copy_from_slice(&sum_bytes[range]);
             }
         }
+
         reference.write(Array::from_logical_bytes(view_referent, &blended)?)?;
+
         Ok(vec![])
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Canonical operation name for [`WindowMaskOperation`].
 pub const WINDOW_MASK_OPERATION_NAME: &str = "window_mask";
