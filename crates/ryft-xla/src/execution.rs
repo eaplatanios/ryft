@@ -651,7 +651,6 @@ impl Session {
             // before it can be submitted.
             let mut output_commitment;
             let mut submission: Option<PreparedSubmission> = None;
-            // TODO(eaplatanios): Can we avoid the label syntax here for control flow?
             let (
                 execution,
                 input_refinements,
@@ -659,7 +658,7 @@ impl Session {
                 replacement_transactions,
                 read_only_guards,
                 prepared_replacements,
-            ) = 'snapshot: loop {
+            ) = loop {
                 let guards = lock_bindings()?;
                 let observations =
                     guards.iter().map(ReadyOrPendingReferenceGuard::observe).collect::<Result<Vec<_>, _>>()?;
@@ -686,7 +685,8 @@ impl Session {
                     execution_inputs[logical_input_index] = Value::Array(snapshot);
                 }
 
-                // TODO(eaplatanios): Why do we need this drop statement?
+                // The snapshots are taken, so the references are unlocked for the preparation and the waits below,
+                // which can block. They are locked again further down, which would deadlock while these guards live.
                 drop(guards);
 
                 let arrays = execution_inputs
@@ -769,9 +769,11 @@ impl Session {
                 }
 
                 if !read_leases.is_empty() {
-                    // TODO(eaplatanios): Why do we need these drop statements here?
+                    // Both hold the locks of their references, and the readers that hold the leases may need those
+                    // references to finish. They are released before the wait and locked again by the next attempt.
                     drop(prepared_replacements);
                     drop(read_only_guards);
+
                     for lease in read_leases {
                         match lease.r#await() {
                             Ok(()) | Err(_) => {
@@ -779,6 +781,7 @@ impl Session {
                             }
                         }
                     }
+
                     continue;
                 }
 
@@ -803,9 +806,6 @@ impl Session {
                         let mut completions = dependencies;
                         completions.push(ReferenceCompletion::new(ExecutionCompletion { fence: fence.clone() }));
 
-                        // TODO(eaplatanios): Is it possible to avoid the need for the `#[cfg(test)]` here?
-                        //  I don't like mixing test code with production code like this and I would rather it is
-                        //  confined to the `tests` module.
                         #[cfg(test)]
                         if let Some(injected) = tests::take_stateful_completion_injection() {
                             completions.push(injected);
@@ -825,7 +825,8 @@ impl Session {
 
                         *publication.borrow_mut() = Some(completion);
                     });
-                break 'snapshot (
+
+                break (
                     execution,
                     input_refinements,
                     publication.into_inner(),
@@ -836,9 +837,6 @@ impl Session {
             };
 
             let Some(completion) = publication else {
-                // TODO(eaplatanios): Why do we need these drop statements here?
-                drop(prepared_replacements);
-                drop(read_only_guards);
                 let Err(error) = execution else {
                     unreachable!("successful PJRT submission must publish reference state")
                 };
@@ -853,17 +851,8 @@ impl Session {
                 let (executable_outputs, fence) = execution.into_parts();
                 let mut executable_outputs = executable_outputs.into_iter().map(Some).collect::<Vec<_>>();
 
-                // TODO(eaplatanios): Is it possible to avoid the need for the `#[cfg(test)]` here?
-                //  I don't like mixing test code with production code like this and I would rather it is confined
-                //  to the `tests` module.
                 #[cfg(test)]
-                if tests::take_stateful_failure_injection(
-                    tests::StatefulFailureInjection::BeforeHiddenReplacementCommit,
-                ) {
-                    return Err(Error::Pjrt(PjrtError::internal(
-                        "injected failure before hidden state replacement commit".to_string(),
-                    )));
-                }
+                tests::take_stateful_failure_injection(tests::StatefulFailureInjection::BeforeHiddenReplacementCommit)?;
 
                 let hidden_outputs = self.reconstruct_outputs(
                     program,
@@ -910,8 +899,6 @@ impl Session {
                     for (_, transaction) in replacement_transactions {
                         transaction.poison(reason.clone());
                     }
-                    // TODO(eaplatanios): Why do we need the drop statement here?
-                    drop(read_only_guards);
                     return Ok(StatefulExecution::pending(Err(error), completion, asynchronous_failure));
                 }
             };
@@ -929,7 +916,6 @@ impl Session {
                         for ((_, transaction), _) in submitted_replacements {
                             transaction.poison(reason.clone());
                         }
-                        drop(read_only_guards);
                         return Ok(StatefulExecution::pending(Err(error.into()), completion, asynchronous_failure));
                     }
                 }
@@ -944,18 +930,12 @@ impl Session {
             drop(committed_replacement_guards);
             drop(read_only_guards);
 
-            // TODO(eaplatanios): Either avoid the closure here or add a comment explaining why it is necessary.
-            //  Even more so, the nested closures in let statements that we have here are pretty weird in my eyes.
+            // The reference states are committed at this point, so a failure below must not leave through the `?` of
+            // the enclosing closure, which would report a call that submitted nothing. This closure collects such a
+            // failure as the public result of the pending execution instead, which still carries the completion.
             let public_result = (|| -> Result<_, Error> {
-                // TODO(eaplatanios): Is it possible to avoid the need for the `#[cfg(test)]` here?
-                //  I don't like mixing test code with production code like this and I would rather it is confined
-                //  to the `tests` module.
                 #[cfg(test)]
-                if tests::take_stateful_failure_injection(tests::StatefulFailureInjection::BeforePublicReconstruction) {
-                    return Err(Error::Pjrt(PjrtError::internal(
-                        "injected failure before public output reconstruction".to_string(),
-                    )));
-                }
+                tests::take_stateful_failure_injection(tests::StatefulFailureInjection::BeforePublicReconstruction)?;
 
                 let public_outputs = self.reconstruct_outputs(
                     program,
@@ -1393,10 +1373,10 @@ impl Session {
                 .iter()
                 .all(|inputs| inputs.len() == program.invocation().boundary_mapping().executable_input_count())
         );
+
         #[cfg(test)]
-        if tests::take_stateful_failure_injection(tests::StatefulFailureInjection::BeforeSubmission) {
-            return Err(Error::Pjrt(PjrtError::internal("injected failure before execution submission".to_string())));
-        }
+        tests::take_stateful_failure_injection(tests::StatefulFailureInjection::BeforeSubmission)?;
+
         // The custom options mark exactly the executions that carry a context, for native handlers to check.
         let (context, custom_options, retained_resources) = resources.take_for_submission();
         // On error PJRT destroys the context before returning, and if submission succeeded it first waits for every
@@ -1451,9 +1431,8 @@ impl Session {
         }
 
         #[cfg(test)]
-        if tests::take_stateful_failure_injection(tests::StatefulFailureInjection::AfterHandoff) {
-            return Err(Error::Pjrt(PjrtError::internal("injected failure after execution handoff".to_string())));
-        }
+        tests::take_stateful_failure_injection(tests::StatefulFailureInjection::AfterHandoff)?;
+
         let array_output_count = program.invocation().boundary_mapping().output_array_count();
         let mut executable_output_buffers =
             (0..array_output_count).map(|_| Vec::with_capacity(addressable_device_count)).collect::<Vec<_>>();
@@ -2561,6 +2540,7 @@ pub(crate) mod tests {
 
     use indoc::formatdoc;
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         ArrayReferenceTransform, ArrayReferenceTransformIndex, CastOperation, CompilationDomain, CompiledFunction,
         Context, ConvertElementTypeOperation, DimensionBounds, DimensionFromScalarOperation, DimensionValue,
@@ -2622,14 +2602,23 @@ pub(crate) mod tests {
         static STATEFUL_COMPLETION_INJECTION: RefCell<Option<ReferenceCompletion>> = const { RefCell::new(None) };
     }
 
-    /// Consumes the pending failure only when execution reaches its selected injection point.
-    pub(super) fn take_stateful_failure_injection(expected: StatefulFailureInjection) -> bool {
+    /// Consumes the pending failure and returns it as an error, only when execution reaches its selected injection
+    /// point `expected`.
+    pub(super) fn take_stateful_failure_injection(expected: StatefulFailureInjection) -> Result<(), Error> {
         STATEFUL_FAILURE_INJECTION.with(|injection| {
             if injection.get() != Some(expected) {
-                return false;
+                return Ok(());
             }
+
             injection.set(None);
-            true
+            let point = match expected {
+                StatefulFailureInjection::BeforeSubmission => "before execution submission",
+                StatefulFailureInjection::AfterHandoff => "after execution handoff",
+                StatefulFailureInjection::BeforeHiddenReplacementCommit => "before hidden state replacement commit",
+                StatefulFailureInjection::BeforePublicReconstruction => "before public output reconstruction",
+            };
+
+            Err(Error::Pjrt(PjrtError::internal(format!("injected failure {point}"))))
         })
     }
 
