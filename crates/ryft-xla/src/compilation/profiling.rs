@@ -4832,10 +4832,10 @@ mod tests {
         });
         let pending_failure = receiver.recv_timeout(Duration::from_secs(60)).unwrap();
         producer_promise.set(Some(PjrtError::internal("producer failed"))).unwrap();
-        assert_eq!(
-            mutating.execute(&compiler, (reference(), Value::Array(f32_scalar(&compiler, &mesh, 1.0)))).err(),
-            Some(Error::from(ReferenceError::ExecutionPoisoned { reason: "producer failed".to_string() })),
-        );
+        assert!(matches!(
+            mutating.execute(&compiler, (reference(), Value::Array(f32_scalar(&compiler, &mesh, 1.0)))),
+            Err(Error::Execution(ExecutionError::AsynchronousFailure { reason })) if &*reason == "producer failed",
+        ));
         assert!(matches!(
             pending_failure.r#await(),
             Err(Error::Execution(ExecutionError::AsynchronousFailure { reason })) if &*reason == "producer failed",
