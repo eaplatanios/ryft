@@ -112,335 +112,6 @@ pub enum ExecutionError {
 
 // TODO(eaplatanios): Review from here onwards.
 
-/// Execution metadata of a [`CompiledProgram`] that does not depend on the values that it is called with. It is
-/// computed once when the program is compiled or loaded, so that each execution only reads it instead of re-deriving
-/// physical types, device assignments, donation requests, and output placements, and instead of querying PJRT.
-pub(crate) struct ExecutionMetadata {
-    /// Logical input index of each executable array input, excluding hidden extent scalars and tokens.
-    executable_input_logical_indices: Vec<usize>,
-
-    /// Physical types of the executable array inputs, including hidden extent scalars.
-    executable_input_types: Vec<ArrayType>,
-
-    /// Donation request of each executable array input when the caller overrides no donation.
-    default_executable_donation_flags: Vec<bool>,
-
-    /// Identifiers of the executable's addressable devices, in execution order.
-    addressable_device_ids: Arc<[DeviceId]>,
-
-    /// Whether every logical input type has a static shape. Refining such inputs reduces to comparing types.
-    static_inputs: bool,
-
-    /// Whether any executable array input has the zero data type (i.e., [`DataType::Zero`]) and thus needs a
-    /// materialized carrier.
-    zero_space_inputs: bool,
-
-    /// Placement of every logical output, present when every output has a static type, the program runs on a single
-    /// device or declares a sharding without `Unconstrained` dimensions for every output, which XLA must then honor,
-    /// and [`Self::new`] verifies the memory kind of every executable array output against the declared one. The
-    /// outputs of such programs are built directly from the returned buffers.
-    logical_output_metadata: Option<Vec<OutputArrayMetadata>>,
-
-    /// One scalar `i32` buffer per addressable device, in execution order, that holds the index of the target platform
-    /// of an executable whose module was lowered for several platforms, or [`None`] when no index was provided.
-    platform_index_buffers: Option<Vec<Arc<Buffer<'static>>>>,
-}
-
-impl ExecutionMetadata {
-    /// Computes the execution metadata of a program loaded as `executable`. Returns its logical output types with
-    /// the layouts selected by the compiler when at least one public output requests an automatic layout and has
-    /// an executable output.
-    pub(crate) fn new(
-        executable: &LoadedExecutable<'_>,
-        invocation: &InvocationMetadata,
-    ) -> Result<(Self, Option<Arc<[ArrayType]>>), Error> {
-        let logical_input_types = invocation.logical_input_types();
-        let logical_output_types = invocation.logical_output_types();
-        let boundary_mapping = invocation.boundary_mapping();
-        let logical_output_shardings = invocation.logical_output_shardings();
-        let mesh = invocation.mesh();
-        let executable_input_logical_indices =
-            boundary_mapping.select_input_entries(&(0..logical_input_types.len()).collect::<Vec<_>>())?;
-        let mut executable_input_types = boundary_mapping.executable_input_types(logical_input_types)?;
-        let compiled_executable = executable.executable()?;
-
-        // A plugin without the layouts extension (e.g., MPS) can pass inputs with no layout request as they are.
-        // An automatic input needs the layout for relayout, and a concrete input layout needs it for validation.
-        let needs_executable_input_layouts =
-            executable_input_types.iter().any(|array_type| array_type.layout().is_some())
-                || invocation
-                    .automatic_input_layouts()
-                    .iter()
-                    .zip(boundary_mapping.input_mapping().iter().skip(invocation.capture_count()))
-                    .any(|(&automatic, executable_index)| automatic && executable_index.is_some());
-
-        let executable_input_layouts = if executable_input_types.is_empty() {
-            Some(Vec::new())
-        } else {
-            match compiled_executable.input_layouts() {
-                Ok(layouts) => Some(layouts),
-                Err(PjrtError::Unimplemented { .. } | PjrtError::MissingFunction { .. })
-                    if !needs_executable_input_layouts =>
-                {
-                    None
-                }
-                Err(error) => return Err(error.into()),
-            }
-        };
-
-        let executable_output_types = boundary_mapping.executable_output_types(logical_output_types)?;
-        let mut automatic_outputs = invocation
-            .automatic_output_layouts()
-            .iter()
-            .zip(boundary_mapping.output_mapping())
-            .enumerate()
-            .filter_map(|(logical_index, (&automatic, &executable_index))| {
-                executable_index.filter(|_| automatic).map(|executable_index| (logical_index, executable_index))
-            })
-            .peekable();
-
-        let needs_executable_output_layouts = automatic_outputs.peek().is_some()
-            || executable_output_types.iter().any(|array_type| array_type.layout().is_some());
-        let executable_output_layouts =
-            if needs_executable_output_layouts { compiled_executable.output_layouts()? } else { Vec::new() };
-
-        let read_layout = |layouts: &[PjrtExecutableLayout<'_>], side, index: usize| -> Result<Layout, Error> {
-            let layout = layouts.get(index).ok_or_else(|| {
-                Error::Compilation(CompilationError::IncompatibleExecutable {
-                    reason: format!("executable {side} {index} has no physical layout"),
-                })
-            })?;
-            Ok(Layout::from_pjrt(ryft_pjrt::Layout::from_proto(layout.proto()?)?)?)
-        };
-
-        // Low-level compile options can override MLIR layout attributes. Validate the compiled ABI before trusting
-        // declared layouts, including when rebuilding the metadata of a persistent executable. Unspecified layouts
-        // impose no constraint, and tokens and the platform index are excluded from these lists of executable array
-        // types.
-        for (side, types, layouts) in [
-            (
-                BoundarySide::Input,
-                executable_input_types.as_slice(),
-                executable_input_layouts.as_deref().unwrap_or_default(),
-            ),
-            (BoundarySide::Output, executable_output_types.as_slice(), executable_output_layouts.as_slice()),
-        ] {
-            for (index, array_type) in types.iter().enumerate() {
-                if let Some(expected) = array_type.layout() {
-                    let actual = read_layout(layouts, side, index)?;
-                    if &actual != expected {
-                        return Err(Error::Compilation(CompilationError::IncompatibleExecutable {
-                            reason: format!(
-                                "executable {side} {index} uses layout `{actual}` but its type declares `{expected}`",
-                            ),
-                        }));
-                    }
-                }
-            }
-        }
-
-        let mut resolved_logical_output_types = None;
-        for (logical_index, executable_index) in automatic_outputs {
-            let output_type = &logical_output_types[logical_index];
-            let layout = read_layout(&executable_output_layouts, BoundarySide::Output, executable_index)?;
-
-            // The ABI of bounded dynamic outputs uses `SliceToDynamic` and requires row-major dimension order.
-            if output_type.static_shape().is_none()
-                && !matches!(&layout, Layout::Tiled(tiled)
-                if tiled.minor_to_major().iter().copied().eq((0..output_type.rank()).rev()))
-            {
-                return Err(CompilationError::IncompatibleExecutable {
-                    reason: format!("bounded dynamic output {logical_index} uses non-row-major layout `{layout}`"),
-                }
-                .into());
-            }
-
-            resolved_logical_output_types.get_or_insert_with(|| logical_output_types.to_vec())[logical_index] =
-                output_type.clone().with_layout(layout);
-        }
-
-        let logical_output_types = resolved_logical_output_types.as_deref().unwrap_or(logical_output_types);
-
-        // The same compile options can override the MLIR memory attributes, so the memories of the compiled ABI are
-        // validated like its layouts. A plugin that does not report them leaves the inputs to the execution itself
-        // and the outputs to the validation of their returned buffers, which the output metadata below skips. Device
-        // placement means the default memory of the plugin, whose kind depends on the platform.
-        let devices = executable.addressable_devices()?;
-
-        let executable_input_memory_kinds = if executable_input_types.is_empty() {
-            Some(Vec::new())
-        } else {
-            match compiled_executable.input_memory_kinds() {
-                Ok(memory_kinds) => Some(memory_kinds),
-                Err(PjrtError::Unimplemented { .. } | PjrtError::MissingFunction { .. }) => None,
-                Err(error) => return Err(error.into()),
-            }
-        };
-
-        let executable_output_memory_kinds = if executable_output_types.is_empty() {
-            Some(Vec::new())
-        } else {
-            match compiled_executable.output_memory_kinds() {
-                Ok(memory_kinds) => Some(memory_kinds),
-                Err(PjrtError::Unimplemented { .. } | PjrtError::MissingFunction { .. }) => None,
-                Err(error) => return Err(error.into()),
-            }
-        };
-
-        let memory_sides = [
-            (BoundarySide::Input, executable_input_types.as_slice(), executable_input_memory_kinds.as_deref()),
-            (BoundarySide::Output, executable_output_types.as_slice(), executable_output_memory_kinds.as_deref()),
-        ];
-
-        // The default memory is queried only when a reported kind must be compared with it, which is when a side that
-        // reports its memory kinds holds an array in device memory. A plugin that cannot name its default memory
-        // leaves those arrays unverified.
-        let default_memory_kind = if memory_sides.iter().any(|(_, types, memory_kinds)| {
-            memory_kinds.is_some() && types.iter().any(|array_type| array_type.memory() == Memory::Device)
-        }) {
-            match devices.first().map(|device| device.default_memory()?.kind().map(Cow::into_owned)).transpose() {
-                Ok(kind) => kind,
-                Err(PjrtError::Unimplemented { .. } | PjrtError::MissingFunction { .. }) => None,
-                Err(error) => return Err(error.into()),
-            }
-        } else {
-            None
-        };
-
-        // The output metadata below is planned only when the memory of every executable output is verified here.
-        let mut verified_output_memories = executable_output_memory_kinds.is_some();
-        for (side, types, memory_kinds) in memory_sides {
-            let Some(memory_kinds) = memory_kinds else { continue };
-            for (index, array_type) in types.iter().enumerate() {
-                let actual = memory_kinds.get(index).ok_or_else(|| {
-                    Error::Compilation(CompilationError::IncompatibleExecutable {
-                        reason: format!("executable {side} {index} has no memory kind"),
-                    })
-                })?;
-
-                let expected = match array_type.memory() {
-                    Memory::Device => match default_memory_kind.as_deref() {
-                        Some(kind) => kind,
-                        None => {
-                            // An unverified input is left to the execution itself, while an unverified output has to
-                            // be checked when its buffers arrive.
-                            if side == BoundarySide::Output {
-                                verified_output_memories = false;
-                            }
-                            continue;
-                        }
-                    },
-                    memory => memory.placement_kind(),
-                };
-
-                if actual.as_ref() != expected {
-                    return Err(CompilationError::ExecutableMemoryKindMismatch {
-                        side,
-                        index,
-                        expected: expected.to_string(),
-                        actual: actual.to_string(),
-                    }
-                    .into());
-                }
-            }
-        }
-
-        // These types describe the executable signature, including layouts chosen for unconstrained logical inputs.
-        // Keep the logical declarations unchanged so they still admit other representations.
-        if let Some(executable_input_layouts) = &executable_input_layouts {
-            for (index, array_type) in executable_input_types.iter_mut().enumerate() {
-                let layout = read_layout(executable_input_layouts, BoundarySide::Input, index)?;
-                *array_type = array_type.clone().with_layout(layout);
-            }
-        }
-
-        let logical_donation_flags = std::iter::repeat_n(false, invocation.capture_count())
-            .chain(invocation.donation_flags().iter().copied())
-            .collect::<Vec<_>>();
-
-        let mut default_executable_donation_flags =
-            boundary_mapping.select_input_entries(logical_donation_flags.as_slice())?;
-        default_executable_donation_flags.extend(std::iter::repeat_n(false, boundary_mapping.input_dimensions().len()));
-        for (donation, input_type) in default_executable_donation_flags.iter_mut().zip(executable_input_types.iter()) {
-            if input_type.data_type().is_zero() {
-                *donation = false;
-            }
-        }
-
-        let addressable_device_ids =
-            devices.iter().map(|device| device.id().map_err(Error::from)).collect::<Result<Arc<[_]>, _>>()?;
-        let static_inputs = logical_input_types.iter().all(|input_type| input_type.static_shape().is_some());
-        let zero_space_inputs = executable_input_types.iter().any(|input_type| input_type.data_type().is_zero());
-        let static_outputs = boundary_mapping.output_dimensions().is_empty()
-            && logical_output_types.iter().all(|output_type| output_type.static_shape().is_some());
-
-        // Declared shardings only fix output placement when XLA must honor them. Lowering emits no result shardings
-        // when any output lacks one, so XLA chooses the placement of such outputs. Outputs whose placements record
-        // `Unconstrained` dimensions, which their result annotations replicate, are not planned either. The buffers of
-        // these outputs are validated by the general constructor instead. Every placement on a single device holds the
-        // whole array, so it is always fixed.
-        let declared_placement = mesh.devices().len() == 1
-            || logical_output_types.iter().all(|output_type| output_type.sharding().is_some())
-                && logical_output_shardings.iter().all(|sharding| {
-                    !sharding.dimensions().iter().any(|dimension| matches!(dimension, ShardingDimension::Unconstrained))
-                });
-
-        let logical_output_metadata = if static_outputs && declared_placement && verified_output_memories {
-            Some(
-                logical_output_types
-                    .iter()
-                    .zip(logical_output_shardings)
-                    .map(|(output_type, sharding)| {
-                        OutputArrayMetadata::new(
-                            output_type.clone(),
-                            Some(sharding.clone()),
-                            mesh,
-                            &addressable_device_ids,
-                        )
-                    })
-                    .collect::<Result<Vec<_>, Error>>()?,
-            )
-        } else {
-            None
-        };
-
-        let metadata = Self {
-            executable_input_logical_indices,
-            executable_input_types,
-            default_executable_donation_flags,
-            addressable_device_ids,
-            static_inputs,
-            zero_space_inputs,
-            logical_output_metadata,
-            platform_index_buffers: None,
-        };
-
-        Ok((metadata, resolved_logical_output_types.map(Arc::from)))
-    }
-
-    /// Returns this metadata with `platform_index` as the index of the target platform that executes the executable,
-    /// which every execution passes after the ordered I/O token as one scalar `i32` buffer per addressable device.
-    /// The buffers are uploaded once through `client`, which must own the executable, and they are never donated.
-    pub(crate) fn with_platform_index(
-        mut self,
-        client: &'static Client<'static>,
-        platform_index: i32,
-    ) -> Result<Self, Error> {
-        let bytes = platform_index.to_ne_bytes();
-        let buffers = self
-            .addressable_device_ids
-            .iter()
-            .map(|&device_id| {
-                let device = client.lookup_device(device_id)?;
-                let buffer = client.buffer(&bytes, BufferType::I32, [], None, device, None)?;
-                Ok(Arc::new(buffer))
-            })
-            .collect::<Result<Vec<_>, Error>>()?;
-        self.platform_index_buffers = Some(buffers);
-        Ok(self)
-    }
-}
-
 /// Input buffers of one PJRT execution. Device groups follow [`Self::addressable_device_ids`], and buffers within
 /// each group follow the order of the input arrays.
 ///
@@ -2247,97 +1918,332 @@ impl StatefulCompilationDomain for Session {
     }
 }
 
-/// Checks the commitment of a public input against the physical devices of a fixed call boundary. The order identifies
-/// the device assigned to each partition. Logical mesh names and shardings can differ.
-pub(crate) fn validate_committed_input_devices(input: &Array, index: usize, mesh: &DeviceMesh) -> Result<(), Error> {
-    if input.is_committed() && input.mesh().devices() != mesh.devices() {
-        return Err(Error::Execution(ExecutionError::CommittedInputDeviceMismatch {
-            index,
-            expected: mesh.devices().iter().map(Device::id).collect(),
-            actual: input.mesh().devices().iter().map(Device::id).collect(),
-        }));
-    }
-    Ok(())
+/// Execution metadata of a [`CompiledProgram`] that does not depend on the values that it is called with. It is
+/// computed once when the program is compiled or loaded, so that each execution only reads it instead of re-deriving
+/// physical types, device assignments, donation requests, and output placements, and instead of querying PJRT.
+pub(crate) struct ExecutionMetadata {
+    /// Logical input index of each executable array input, excluding hidden extent scalars and tokens.
+    executable_input_logical_indices: Vec<usize>,
+
+    /// Physical types of the executable array inputs, including hidden extent scalars.
+    executable_input_types: Vec<ArrayType>,
+
+    /// Donation request of each executable array input when the caller overrides no donation.
+    default_executable_donation_flags: Vec<bool>,
+
+    /// Identifiers of the executable's addressable devices, in execution order.
+    addressable_device_ids: Arc<[DeviceId]>,
+
+    /// Whether every logical input type has a static shape. Refining such inputs reduces to comparing types.
+    static_inputs: bool,
+
+    /// Whether any executable array input has the zero data type (i.e., [`DataType::Zero`]) and thus needs a
+    /// materialized carrier.
+    zero_space_inputs: bool,
+
+    /// Placement of every logical output, present when every output has a static type, the program runs on a single
+    /// device or declares a sharding without `Unconstrained` dimensions for every output, which XLA must then honor,
+    /// and [`Self::new`] verifies the memory kind of every executable array output against the declared one. The
+    /// outputs of such programs are built directly from the returned buffers.
+    logical_output_metadata: Option<Vec<OutputArrayMetadata>>,
+
+    /// One scalar `i32` buffer per addressable device, in execution order, that holds the index of the target platform
+    /// of an executable whose module was lowered for several platforms, or [`None`] when no index was provided.
+    platform_index_buffers: Option<Vec<Arc<Buffer<'static>>>>,
 }
 
-/// Validates that an input whose runtime array is placed as `sharding`, the logical input at `logical_input_index` of
-/// an executable whose first `capture_count` inputs are captures, can enter that executable at the `expected` sharding
-/// of its executable input. A reshard moves shards but never completes a pending reduction, so the unreduced axes of
-/// a `sharding` that has any, and their kind, must be those of `expected`. An input without a pending reduction, which
-/// is the common case, costs one branch, and it is admitted whatever `expected` records, because a reshard can
-/// introduce a pending reduction.
-///
-/// Types record a pending reduction over explicit and manual mesh axes. They omit one over auto mesh axes (refer to
-/// [`ArrayType::with_sharding`]), so an executable that was compiled for the type of such an input expects it reduced,
-/// and nothing could carry the reduction across its boundary. An input whose pending reduction becomes that of
-/// `expected` once its auto mesh axes are dropped is therefore rejected with
-/// [`ExecutionError::UnreducedAutoAxisInput`], which names those axes. Any other difference is rejected with
-/// [`ExecutionError::PendingReductionMismatch`]. Type validation reports it first on the paths that validate the types
-/// of their inputs (refer to [`validate_input_type`]).
-///
-/// Compilation applies the same rule to every array that a function captures (i.e., an explicit capture or the array of
-/// a session constant). The executable receives a capture as it receives a public input without an input sharding
-/// override, which drops a pending reduction over auto mesh axes (refer to [`Sharding::without_auto_reduction_axes`]),
-/// so such a capture is rejected whatever the mesh of the function. Compilation applies the rule before it places a
-/// capture on the mesh of the function, because that placement would otherwise complete the reduction silently, as an
-/// execution never does for a public input.
-pub(crate) fn validate_input_reduction(
-    sharding: &Sharding,
-    expected: &Sharding,
-    logical_input_index: usize,
-    capture_count: usize,
-) -> Result<(), Error> {
-    if sharding.unreduced_axes().is_empty() {
-        return Ok(());
-    }
-    let same_reduction = |left: &Sharding, right: &Sharding| {
-        left.unreduced_axes() == right.unreduced_axes()
-            && (left.unreduced_axes().is_empty() || left.unreduced_kind() == right.unreduced_kind())
-    };
-    if same_reduction(sharding, expected) {
-        return Ok(());
-    }
-    let position = BoundaryPosition::from_logical_input(logical_input_index, capture_count);
-    let without_auto_axes = sharding.without_auto_reduction_axes();
-    if !same_reduction(&without_auto_axes, expected) {
-        return Err(Error::Execution(ExecutionError::PendingReductionMismatch {
-            position,
-            expected: Box::new(expected.clone()),
-            actual: Box::new(sharding.clone()),
-        }));
-    }
-    let axes = sharding.unreduced_axes().difference(without_auto_axes.unreduced_axes()).cloned().collect();
-    Err(Error::Execution(ExecutionError::UnreducedAutoAxisInput { position, axes }))
-}
+impl ExecutionMetadata {
+    /// Computes the execution metadata of a program loaded as `executable`. Returns its logical output types with
+    /// the layouts selected by the compiler when at least one public output requests an automatic layout and has
+    /// an executable output.
+    pub(crate) fn new(
+        executable: &LoadedExecutable<'_>,
+        invocation: &InvocationMetadata,
+    ) -> Result<(Self, Option<Arc<[ArrayType]>>), Error> {
+        let logical_input_types = invocation.logical_input_types();
+        let logical_output_types = invocation.logical_output_types();
+        let boundary_mapping = invocation.boundary_mapping();
+        let logical_output_shardings = invocation.logical_output_shardings();
+        let mesh = invocation.mesh();
+        let executable_input_logical_indices =
+            boundary_mapping.select_input_entries(&(0..logical_input_types.len()).collect::<Vec<_>>())?;
+        let mut executable_input_types = boundary_mapping.executable_input_types(logical_input_types)?;
+        let compiled_executable = executable.executable()?;
 
-/// Validates runtime refinement of a declared logical input type, excluding the placement that a sharding describes,
-/// because an execution reshards its inputs as its executable expects. A reshard cannot change a pending reduction
-/// (i.e., the unreduced axes of a sharding and their kind), so the two types must agree on it. This is the rule by
-/// which an executable accepts its inputs. The type rule of a `call` accepts the inputs of a call by a stricter
-/// rule, because a call does not reshard its inputs (refer to `CallOperation::validate_input_types`).
-pub(crate) fn validate_input_type(declared: &ArrayType, actual: &ArrayType) -> Result<(), Error> {
-    // Calls of a specialization ordinarily pass inputs of exactly its declared types, which refine them trivially.
-    if declared == actual {
-        return Ok(());
-    }
-    /// Returns the mesh axes and reduction kind of any pending reduction recorded by the array type.
-    fn pending_reduction(r#type: &ArrayType) -> Option<(&BTreeSet<String>, UnreducedKind)> {
-        r#type
-            .sharding()
-            .filter(|sharding| !sharding.unreduced_axes().is_empty())
-            .map(|sharding| (sharding.unreduced_axes(), sharding.unreduced_kind()))
-    }
-    let declared_without_sharding = declared.clone().with_sharding(None)?;
-    let actual_without_sharding = actual.clone().with_sharding(None)?;
-    if pending_reduction(declared) == pending_reduction(actual)
-        && declared_without_sharding.is_refined_by(&actual_without_sharding)
-    {
-        Ok(())
-    } else {
-        Err(ProgramError::InvalidArgument {
-            message: format!("runtime input type `{actual}` does not refine declared type `{declared}`"),
+        // A plugin without the layouts extension (e.g., MPS) can pass inputs with no layout request as they are.
+        // An automatic input needs the layout for relayout, and a concrete input layout needs it for validation.
+        let needs_executable_input_layouts =
+            executable_input_types.iter().any(|array_type| array_type.layout().is_some())
+                || invocation
+                    .automatic_input_layouts()
+                    .iter()
+                    .zip(boundary_mapping.input_mapping().iter().skip(invocation.capture_count()))
+                    .any(|(&automatic, executable_index)| automatic && executable_index.is_some());
+
+        let executable_input_layouts = if executable_input_types.is_empty() {
+            Some(Vec::new())
+        } else {
+            match compiled_executable.input_layouts() {
+                Ok(layouts) => Some(layouts),
+                Err(PjrtError::Unimplemented { .. } | PjrtError::MissingFunction { .. })
+                    if !needs_executable_input_layouts =>
+                {
+                    None
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
+
+        let executable_output_types = boundary_mapping.executable_output_types(logical_output_types)?;
+        let mut automatic_outputs = invocation
+            .automatic_output_layouts()
+            .iter()
+            .zip(boundary_mapping.output_mapping())
+            .enumerate()
+            .filter_map(|(logical_index, (&automatic, &executable_index))| {
+                executable_index.filter(|_| automatic).map(|executable_index| (logical_index, executable_index))
+            })
+            .peekable();
+
+        let needs_executable_output_layouts = automatic_outputs.peek().is_some()
+            || executable_output_types.iter().any(|array_type| array_type.layout().is_some());
+        let executable_output_layouts =
+            if needs_executable_output_layouts { compiled_executable.output_layouts()? } else { Vec::new() };
+
+        let read_layout = |layouts: &[PjrtExecutableLayout<'_>], side, index: usize| -> Result<Layout, Error> {
+            let layout = layouts.get(index).ok_or_else(|| {
+                Error::Compilation(CompilationError::IncompatibleExecutable {
+                    reason: format!("executable {side} {index} has no physical layout"),
+                })
+            })?;
+            Ok(Layout::from_pjrt(ryft_pjrt::Layout::from_proto(layout.proto()?)?)?)
+        };
+
+        // Low-level compile options can override MLIR layout attributes. Validate the compiled ABI before trusting
+        // declared layouts, including when rebuilding the metadata of a persistent executable. Unspecified layouts
+        // impose no constraint, and tokens and the platform index are excluded from these lists of executable array
+        // types.
+        for (side, types, layouts) in [
+            (
+                BoundarySide::Input,
+                executable_input_types.as_slice(),
+                executable_input_layouts.as_deref().unwrap_or_default(),
+            ),
+            (BoundarySide::Output, executable_output_types.as_slice(), executable_output_layouts.as_slice()),
+        ] {
+            for (index, array_type) in types.iter().enumerate() {
+                if let Some(expected) = array_type.layout() {
+                    let actual = read_layout(layouts, side, index)?;
+                    if &actual != expected {
+                        return Err(Error::Compilation(CompilationError::IncompatibleExecutable {
+                            reason: format!(
+                                "executable {side} {index} uses layout `{actual}` but its type declares `{expected}`",
+                            ),
+                        }));
+                    }
+                }
+            }
         }
-        .into())
+
+        let mut resolved_logical_output_types = None;
+        for (logical_index, executable_index) in automatic_outputs {
+            let output_type = &logical_output_types[logical_index];
+            let layout = read_layout(&executable_output_layouts, BoundarySide::Output, executable_index)?;
+
+            // The ABI of bounded dynamic outputs uses `SliceToDynamic` and requires row-major dimension order.
+            if output_type.static_shape().is_none()
+                && !matches!(&layout, Layout::Tiled(tiled)
+                if tiled.minor_to_major().iter().copied().eq((0..output_type.rank()).rev()))
+            {
+                return Err(CompilationError::IncompatibleExecutable {
+                    reason: format!("bounded dynamic output {logical_index} uses non-row-major layout `{layout}`"),
+                }
+                .into());
+            }
+
+            resolved_logical_output_types.get_or_insert_with(|| logical_output_types.to_vec())[logical_index] =
+                output_type.clone().with_layout(layout);
+        }
+
+        let logical_output_types = resolved_logical_output_types.as_deref().unwrap_or(logical_output_types);
+
+        // The same compile options can override the MLIR memory attributes, so the memories of the compiled ABI are
+        // validated like its layouts. A plugin that does not report them leaves the inputs to the execution itself
+        // and the outputs to the validation of their returned buffers, which the output metadata below skips. Device
+        // placement means the default memory of the plugin, whose kind depends on the platform.
+        let devices = executable.addressable_devices()?;
+
+        let executable_input_memory_kinds = if executable_input_types.is_empty() {
+            Some(Vec::new())
+        } else {
+            match compiled_executable.input_memory_kinds() {
+                Ok(memory_kinds) => Some(memory_kinds),
+                Err(PjrtError::Unimplemented { .. } | PjrtError::MissingFunction { .. }) => None,
+                Err(error) => return Err(error.into()),
+            }
+        };
+
+        let executable_output_memory_kinds = if executable_output_types.is_empty() {
+            Some(Vec::new())
+        } else {
+            match compiled_executable.output_memory_kinds() {
+                Ok(memory_kinds) => Some(memory_kinds),
+                Err(PjrtError::Unimplemented { .. } | PjrtError::MissingFunction { .. }) => None,
+                Err(error) => return Err(error.into()),
+            }
+        };
+
+        let memory_sides = [
+            (BoundarySide::Input, executable_input_types.as_slice(), executable_input_memory_kinds.as_deref()),
+            (BoundarySide::Output, executable_output_types.as_slice(), executable_output_memory_kinds.as_deref()),
+        ];
+
+        // The default memory is queried only when a reported kind must be compared with it, which is when a side that
+        // reports its memory kinds holds an array in device memory. A plugin that cannot name its default memory
+        // leaves those arrays unverified.
+        let default_memory_kind = if memory_sides.iter().any(|(_, types, memory_kinds)| {
+            memory_kinds.is_some() && types.iter().any(|array_type| array_type.memory() == Memory::Device)
+        }) {
+            match devices.first().map(|device| device.default_memory()?.kind().map(Cow::into_owned)).transpose() {
+                Ok(kind) => kind,
+                Err(PjrtError::Unimplemented { .. } | PjrtError::MissingFunction { .. }) => None,
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            None
+        };
+
+        // The output metadata below is planned only when the memory of every executable output is verified here.
+        let mut verified_output_memories = executable_output_memory_kinds.is_some();
+        for (side, types, memory_kinds) in memory_sides {
+            let Some(memory_kinds) = memory_kinds else { continue };
+            for (index, array_type) in types.iter().enumerate() {
+                let actual = memory_kinds.get(index).ok_or_else(|| {
+                    Error::Compilation(CompilationError::IncompatibleExecutable {
+                        reason: format!("executable {side} {index} has no memory kind"),
+                    })
+                })?;
+
+                let expected = match array_type.memory() {
+                    Memory::Device => match default_memory_kind.as_deref() {
+                        Some(kind) => kind,
+                        None => {
+                            // An unverified input is left to the execution itself, while an unverified output has to
+                            // be checked when its buffers arrive.
+                            if side == BoundarySide::Output {
+                                verified_output_memories = false;
+                            }
+                            continue;
+                        }
+                    },
+                    memory => memory.placement_kind(),
+                };
+
+                if actual.as_ref() != expected {
+                    return Err(CompilationError::ExecutableMemoryKindMismatch {
+                        side,
+                        index,
+                        expected: expected.to_string(),
+                        actual: actual.to_string(),
+                    }
+                    .into());
+                }
+            }
+        }
+
+        // These types describe the executable signature, including layouts chosen for unconstrained logical inputs.
+        // Keep the logical declarations unchanged so they still admit other representations.
+        if let Some(executable_input_layouts) = &executable_input_layouts {
+            for (index, array_type) in executable_input_types.iter_mut().enumerate() {
+                let layout = read_layout(executable_input_layouts, BoundarySide::Input, index)?;
+                *array_type = array_type.clone().with_layout(layout);
+            }
+        }
+
+        let logical_donation_flags = std::iter::repeat_n(false, invocation.capture_count())
+            .chain(invocation.donation_flags().iter().copied())
+            .collect::<Vec<_>>();
+
+        let mut default_executable_donation_flags =
+            boundary_mapping.select_input_entries(logical_donation_flags.as_slice())?;
+        default_executable_donation_flags.extend(std::iter::repeat_n(false, boundary_mapping.input_dimensions().len()));
+        for (donation, input_type) in default_executable_donation_flags.iter_mut().zip(executable_input_types.iter()) {
+            if input_type.data_type().is_zero() {
+                *donation = false;
+            }
+        }
+
+        let addressable_device_ids =
+            devices.iter().map(|device| device.id().map_err(Error::from)).collect::<Result<Arc<[_]>, _>>()?;
+        let static_inputs = logical_input_types.iter().all(|input_type| input_type.static_shape().is_some());
+        let zero_space_inputs = executable_input_types.iter().any(|input_type| input_type.data_type().is_zero());
+        let static_outputs = boundary_mapping.output_dimensions().is_empty()
+            && logical_output_types.iter().all(|output_type| output_type.static_shape().is_some());
+
+        // Declared shardings only fix output placement when XLA must honor them. Lowering emits no result shardings
+        // when any output lacks one, so XLA chooses the placement of such outputs. Outputs whose placements record
+        // `Unconstrained` dimensions, which their result annotations replicate, are not planned either. The buffers of
+        // these outputs are validated by the general constructor instead. Every placement on a single device holds the
+        // whole array, so it is always fixed.
+        let declared_placement = mesh.devices().len() == 1
+            || logical_output_types.iter().all(|output_type| output_type.sharding().is_some())
+                && logical_output_shardings.iter().all(|sharding| {
+                    !sharding.dimensions().iter().any(|dimension| matches!(dimension, ShardingDimension::Unconstrained))
+                });
+
+        let logical_output_metadata = if static_outputs && declared_placement && verified_output_memories {
+            Some(
+                logical_output_types
+                    .iter()
+                    .zip(logical_output_shardings)
+                    .map(|(output_type, sharding)| {
+                        OutputArrayMetadata::new(
+                            output_type.clone(),
+                            Some(sharding.clone()),
+                            mesh,
+                            &addressable_device_ids,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, Error>>()?,
+            )
+        } else {
+            None
+        };
+
+        let metadata = Self {
+            executable_input_logical_indices,
+            executable_input_types,
+            default_executable_donation_flags,
+            addressable_device_ids,
+            static_inputs,
+            zero_space_inputs,
+            logical_output_metadata,
+            platform_index_buffers: None,
+        };
+
+        Ok((metadata, resolved_logical_output_types.map(Arc::from)))
+    }
+
+    /// Returns this metadata with `platform_index` as the index of the target platform that executes the executable,
+    /// which every execution passes after the ordered I/O token as one scalar `i32` buffer per addressable device.
+    /// The buffers are uploaded once through `client`, which must own the executable, and they are never donated.
+    pub(crate) fn with_platform_index(
+        mut self,
+        client: &'static Client<'static>,
+        platform_index: i32,
+    ) -> Result<Self, Error> {
+        let bytes = platform_index.to_ne_bytes();
+        let buffers = self
+            .addressable_device_ids
+            .iter()
+            .map(|&device_id| {
+                let device = client.lookup_device(device_id)?;
+                let buffer = client.buffer(&bytes, BufferType::I32, [], None, device, None)?;
+                Ok(Arc::new(buffer))
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        self.platform_index_buffers = Some(buffers);
+        Ok(self)
     }
 }
 
@@ -2455,6 +2361,100 @@ impl ReferenceCompletionBackend for ExecutionCompletion {
 
     fn is_ready(&self) -> Result<bool, Arc<str>> {
         self.fence.is_ready().map_err(|error| Arc::from(error.to_string()))
+    }
+}
+
+/// Checks the commitment of a public input against the physical devices of a fixed call boundary. The order identifies
+/// the device assigned to each partition. Logical mesh names and shardings can differ.
+pub(crate) fn validate_committed_input_devices(input: &Array, index: usize, mesh: &DeviceMesh) -> Result<(), Error> {
+    if input.is_committed() && input.mesh().devices() != mesh.devices() {
+        return Err(Error::Execution(ExecutionError::CommittedInputDeviceMismatch {
+            index,
+            expected: mesh.devices().iter().map(Device::id).collect(),
+            actual: input.mesh().devices().iter().map(Device::id).collect(),
+        }));
+    }
+    Ok(())
+}
+
+/// Validates that an input whose runtime array is placed as `sharding`, the logical input at `logical_input_index` of
+/// an executable whose first `capture_count` inputs are captures, can enter that executable at the `expected` sharding
+/// of its executable input. A reshard moves shards but never completes a pending reduction, so the unreduced axes of
+/// a `sharding` that has any, and their kind, must be those of `expected`. An input without a pending reduction, which
+/// is the common case, costs one branch, and it is admitted whatever `expected` records, because a reshard can
+/// introduce a pending reduction.
+///
+/// Types record a pending reduction over explicit and manual mesh axes. They omit one over auto mesh axes (refer to
+/// [`ArrayType::with_sharding`]), so an executable that was compiled for the type of such an input expects it reduced,
+/// and nothing could carry the reduction across its boundary. An input whose pending reduction becomes that of
+/// `expected` once its auto mesh axes are dropped is therefore rejected with
+/// [`ExecutionError::UnreducedAutoAxisInput`], which names those axes. Any other difference is rejected with
+/// [`ExecutionError::PendingReductionMismatch`]. Type validation reports it first on the paths that validate the types
+/// of their inputs (refer to [`validate_input_type`]).
+///
+/// Compilation applies the same rule to every array that a function captures (i.e., an explicit capture or the array of
+/// a session constant). The executable receives a capture as it receives a public input without an input sharding
+/// override, which drops a pending reduction over auto mesh axes (refer to [`Sharding::without_auto_reduction_axes`]),
+/// so such a capture is rejected whatever the mesh of the function. Compilation applies the rule before it places a
+/// capture on the mesh of the function, because that placement would otherwise complete the reduction silently, as an
+/// execution never does for a public input.
+pub(crate) fn validate_input_reduction(
+    sharding: &Sharding,
+    expected: &Sharding,
+    logical_input_index: usize,
+    capture_count: usize,
+) -> Result<(), Error> {
+    if sharding.unreduced_axes().is_empty() {
+        return Ok(());
+    }
+    let same_reduction = |left: &Sharding, right: &Sharding| {
+        left.unreduced_axes() == right.unreduced_axes()
+            && (left.unreduced_axes().is_empty() || left.unreduced_kind() == right.unreduced_kind())
+    };
+    if same_reduction(sharding, expected) {
+        return Ok(());
+    }
+    let position = BoundaryPosition::from_logical_input(logical_input_index, capture_count);
+    let without_auto_axes = sharding.without_auto_reduction_axes();
+    if !same_reduction(&without_auto_axes, expected) {
+        return Err(Error::Execution(ExecutionError::PendingReductionMismatch {
+            position,
+            expected: Box::new(expected.clone()),
+            actual: Box::new(sharding.clone()),
+        }));
+    }
+    let axes = sharding.unreduced_axes().difference(without_auto_axes.unreduced_axes()).cloned().collect();
+    Err(Error::Execution(ExecutionError::UnreducedAutoAxisInput { position, axes }))
+}
+
+/// Validates runtime refinement of a declared logical input type, excluding the placement that a sharding describes,
+/// because an execution reshards its inputs as its executable expects. A reshard cannot change a pending reduction
+/// (i.e., the unreduced axes of a sharding and their kind), so the two types must agree on it. This is the rule by
+/// which an executable accepts its inputs. The type rule of a `call` accepts the inputs of a call by a stricter
+/// rule, because a call does not reshard its inputs (refer to `CallOperation::validate_input_types`).
+pub(crate) fn validate_input_type(declared: &ArrayType, actual: &ArrayType) -> Result<(), Error> {
+    // Calls of a specialization ordinarily pass inputs of exactly its declared types, which refine them trivially.
+    if declared == actual {
+        return Ok(());
+    }
+    /// Returns the mesh axes and reduction kind of any pending reduction recorded by the array type.
+    fn pending_reduction(r#type: &ArrayType) -> Option<(&BTreeSet<String>, UnreducedKind)> {
+        r#type
+            .sharding()
+            .filter(|sharding| !sharding.unreduced_axes().is_empty())
+            .map(|sharding| (sharding.unreduced_axes(), sharding.unreduced_kind()))
+    }
+    let declared_without_sharding = declared.clone().with_sharding(None)?;
+    let actual_without_sharding = actual.clone().with_sharding(None)?;
+    if pending_reduction(declared) == pending_reduction(actual)
+        && declared_without_sharding.is_refined_by(&actual_without_sharding)
+    {
+        Ok(())
+    } else {
+        Err(ProgramError::InvalidArgument {
+            message: format!("runtime input type `{actual}` does not refine declared type `{declared}`"),
+        }
+        .into())
     }
 }
 
@@ -2829,233 +2829,6 @@ pub(crate) mod tests {
              onto a sharding without unreduced axes), or place it over explicit mesh axes, before a compiled function \
              or an eager operation receives it",
         );
-    }
-
-    #[test]
-    fn test_execution_metadata_new() {
-        let client = cpu_client(4);
-        let mesh = domain_mesh(client, "x", 4);
-        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
-        // Types record no placement over auto mesh axes, so the placements are input and output sharding overrides.
-        let sharding = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
-        let input_type = ArrayType::new_static(DataType::F32, [8]);
-        let compiled = compile_doubling_function(
-            &session,
-            input_type.clone(),
-            CompilationOptions::new(mesh.clone())
-                .with_input_shardings(vec![sharding.clone()])
-                .with_output_shardings(vec![sharding.clone()]),
-        );
-        assert_eq!(compiled.program().execution_metadata().logical_output_metadata.as_ref().map(Vec::len), Some(1));
-
-        // The outputs are built from the output metadata of the program, which places every shard like the validating
-        // constructors do, and the outputs of every execution get the same placement.
-        let values = (0..8).map(|value| value as f32).collect::<Vec<_>>();
-        let input = Array::from_host_buffer(
-            &session,
-            input_type,
-            mesh.clone(),
-            Some(sharding.clone()),
-            values_to_bytes(&values),
-        )
-        .unwrap();
-        let call = || {
-            let output = compiled.executable().execute(&session, Value::Array(input.clone())).unwrap();
-            program_array(&output).clone()
-        };
-        let output = call();
-        let other_output = call();
-        output.block_until_ready().unwrap();
-        assert_eq!(output.r#type(), input.r#type());
-        assert_eq!(output.sharding(), &sharding);
-        assert_eq!(output.mesh(), &mesh);
-        assert_eq!(
-            output.shards().iter().map(|shard| shard.descriptor()).collect::<Vec<_>>(),
-            input.shards().iter().map(|shard| shard.descriptor()).collect::<Vec<_>>(),
-        );
-        assert_eq!(
-            other_output.shards().iter().map(|shard| shard.descriptor()).collect::<Vec<_>>(),
-            output.shards().iter().map(|shard| shard.descriptor()).collect::<Vec<_>>(),
-        );
-        assert_eq!(
-            read_addressable_f32s(&output),
-            vec![vec![0.0, 2.0], vec![4.0, 6.0], vec![8.0, 10.0], vec![12.0, 14.0]],
-        );
-    }
-
-    #[test]
-    fn test_execution_metadata_new_without_declared_output_placement() {
-        let client = cpu_client(4);
-        let mesh = domain_mesh(client, "x", 4);
-        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
-        let unconstrained_sharding =
-            Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::unconstrained()]).unwrap();
-        let unconstrained_type =
-            ArrayType::new_static(DataType::F32, [8]).with_sharding(unconstrained_sharding.clone()).unwrap();
-        assert_eq!(unconstrained_type.sharding(), Some(&unconstrained_sharding));
-        let unsharded_type = ArrayType::new_static(DataType::F32, [8]);
-
-        // Outputs with open (i.e., `Unconstrained`) dimensions and outputs without declared shardings have no output
-        // metadata, so their programs validate the returned buffers instead.
-        for input_type in [unconstrained_type, unsharded_type] {
-            let compiled = compile_doubling_function(&session, input_type, CompilationOptions::new(mesh.clone()));
-            assert_eq!(compiled.program().execution_metadata().logical_output_metadata.as_ref().map(Vec::len), None);
-
-            // Without output metadata, the outputs are built from the returned buffers by the validating constructor.
-            let values = (0..8).map(|value| value as f32).collect::<Vec<_>>();
-            let input = f32_vector(&session, &mesh, values.as_slice());
-            let output = compiled.executable().execute(&session, Value::Array(input)).unwrap();
-            let output = program_array(&output);
-            assert_eq!(output.mesh(), &mesh);
-            assert_eq!(
-                output.copy_to_host().unwrap().elements::<f32>().unwrap(),
-                values.iter().map(|value| value * 2.0).collect::<Vec<_>>(),
-            );
-        }
-    }
-
-    #[test]
-    fn test_execution_metadata_new_rejects_compilation_options_with_conflicting_layouts() {
-        let client = execution_client();
-        let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap();
-        let input_type = ArrayType::new_static(DataType::F64, [2, 3]);
-        let layout = Layout::Tiled(TiledLayout::new(vec![0, 1], vec![]));
-        let mut builder = ProgramBuilder::<Constant, Operation>::new();
-        let input = builder.add_input(input_type.clone().into());
-        let output = builder
-            .add_instruction(
-                CastOperation::<Type>::unchecked(
-                    input_type.clone().with_layout(layout.clone()).into(),
-                    vec![input_type.into()],
-                )
-                .unwrap(),
-                vec![],
-                vec![input],
-                None,
-            )
-            .unwrap()[0];
-        let program = builder
-            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
-            .unwrap();
-        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh)).unwrap();
-        let row_major = BufferSpecification::new(BufferType::F64, [2, 3]).proto().unwrap();
-        // Explicit argument layouts bypass the MLIR layout attributes in PJRT. A conflicting result override must
-        // fail before its buffers can be wrapped in types that claim another layout.
-        let mut compilation_options = lowered.invocation().pjrt_compilation_options().clone();
-        compilation_options.argument_layouts = vec![row_major.clone()];
-        compilation_options.executable_build_options.as_mut().unwrap().result_shape = Some(row_major);
-        let lowered = lowered.with_pjrt_compilation_options(compilation_options.clone());
-        assert!(matches!(
-            session.compile_program(&lowered),
-            Err(Error::Compilation(CompilationError::IncompatibleExecutable { reason }))
-                if reason == "executable output 0 uses layout `tiled{1,0}` but its type declares `tiled{0,1}`",
-        ));
-
-        // A result override that agrees with the declared layout is accepted, whatever the layout of the arguments.
-        let column_major = BufferSpecification::with_layout(BufferType::F64, [2, 3], layout.to_pjrt().unwrap())
-            .proto()
-            .unwrap();
-        compilation_options.executable_build_options.as_mut().unwrap().result_shape = Some(column_major.clone());
-        let lowered = lowered.with_pjrt_compilation_options(compilation_options.clone());
-        session.compile_program(&lowered).unwrap();
-        compilation_options.argument_layouts = vec![column_major];
-        let lowered = lowered.with_pjrt_compilation_options(compilation_options);
-        session.compile_program(&lowered).unwrap();
-    }
-
-    #[test]
-    fn test_execution_metadata_new_rejects_compilation_options_with_conflicting_memories() {
-        // CPU compiles the conflicting memory overrides, so this exercises validation of the compiled ABI, whereas CUDA
-        // can reject them during compilation.
-        let client = cpu_client(1);
-        let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap();
-        let device_type = ArrayType::new_static(DataType::F64, [2]);
-        let host_type = device_type.clone().with_memory(Memory::Host { pinned: true });
-        let lower = |r#type: &ArrayType| {
-            let program = identity_program(r#type.clone());
-            session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap()
-        };
-        // XLA marks host memory in a layout with the memory space `Layout::kHostMemorySpace`, which is five.
-        let device_shape = BufferSpecification::new(BufferType::F64, [2]).proto().unwrap();
-        let mut host_shape = device_shape.clone();
-        host_shape.layout.as_mut().unwrap().memory_space = Some(5);
-        // Explicit argument and result layouts bypass the MLIR memory attributes in PJRT. A conflicting override must
-        // fail before its buffers can be wrapped in types that claim another memory, in either direction.
-        let compile = |r#type: &ArrayType, argument_shape: &ShapeProto, result_shape: &ShapeProto| {
-            let lowered = lower(r#type);
-            let mut compilation_options = lowered.invocation().pjrt_compilation_options().clone();
-            compilation_options.argument_layouts = vec![argument_shape.clone()];
-            compilation_options.executable_build_options.as_mut().unwrap().result_shape = Some(result_shape.clone());
-            session.compile_program(&lowered.with_pjrt_compilation_options(compilation_options))
-        };
-        for (r#type, argument_shape, result_shape, side, expected, actual) in [
-            (&host_type, &device_shape, &host_shape, BoundarySide::Input, "pinned_host", "device"),
-            (&device_type, &host_shape, &device_shape, BoundarySide::Input, "device", "pinned_host"),
-            (&host_type, &host_shape, &device_shape, BoundarySide::Output, "pinned_host", "device"),
-            (&device_type, &device_shape, &host_shape, BoundarySide::Output, "device", "pinned_host"),
-        ] {
-            let Err(error) = compile(r#type, argument_shape, result_shape) else {
-                panic!("conflicting executable memory unexpectedly accepted");
-            };
-            assert_eq!(
-                error,
-                Error::Compilation(CompilationError::ExecutableMemoryKindMismatch {
-                    side,
-                    index: 0,
-                    expected: expected.to_string(),
-                    actual: actual.to_string(),
-                }),
-            );
-        }
-
-        // Overrides that agree with the declared memories are accepted, and the output occupies the declared memory.
-        let compiled = compile(&host_type, &host_shape, &host_shape).unwrap();
-        let values = [1f64, 2.];
-        let input = Array::from_host_buffer(&session, host_type.clone(), mesh, None, values_to_bytes(&values)).unwrap();
-        let outputs = session.execute_program(&compiled, vec![input]).unwrap();
-        assert_eq!(outputs[0].r#type().memory(), Memory::Host { pinned: true });
-        let buffer = outputs[0].addressable_shards().next().unwrap().buffer().unwrap();
-        assert_eq!(buffer.memory().unwrap().kind().unwrap(), "pinned_host");
-        assert_eq!(outputs[0].copy_to_host().unwrap().elements::<f64>().unwrap(), values);
-    }
-
-    #[test]
-    fn test_execution_metadata_with_platform_index() {
-        let client = cpu_client(1);
-        let mesh = domain_mesh(client, "x", 1);
-        let session = Session::builder().client(client).build().unwrap();
-        let vector_type = ArrayType::new_static(DataType::F32, [4]);
-        let staged = stage::<(ArrayType, ArrayType), ArrayType, _>(
-            |(left, right)| left + right,
-            (vector_type.clone(), vector_type),
-            CompilationOptions::new(mesh.clone()),
-        )
-        .unwrap();
-        let platforms = ["cuda".to_string(), "cpu".to_string()];
-        let lowered = session.lower_staged_program(staged.staged_program(), Some(&platforms)).unwrap();
-        let inputs = vec![
-            f32_vector(&session, &mesh, &[1.0, 5.0, -3.0, 0.0]),
-            f32_vector(&session, &mesh, &[2.0, 4.0, -4.0, 0.5]),
-        ];
-
-        // The executable of a module for several platforms takes the platform index after its array inputs, which an
-        // execution cannot supply when the program was not given one.
-        let compiled = session.compile_program(&lowered).unwrap();
-        assert_eq!(compiled.invocation().boundary_mapping().platform_index_input_index(), Some(2));
-        assert!(matches!(
-            session.execute_program(&compiled, inputs.clone()),
-            Err(Error::Execution(ExecutionError::MissingPlatformIndex)),
-        ));
-
-        // A program that was given the index of its platform executes, and its index never reaches persistent caches.
-        let compiled = compiled.with_platform_index(&session, 1).unwrap();
-        let outputs = session.execute_program(&compiled, inputs.clone()).unwrap();
-        assert_eq!(read_first_shard::<f32>(client, &outputs[0]), vec![3.0, 9.0, -7.0, 0.5]);
-        let outputs = session.execute_program(&compiled, inputs).unwrap();
-        assert_eq!(read_first_shard::<f32>(client, &outputs[0]), vec![3.0, 9.0, -7.0, 0.5]);
-        assert!(matches!(compiled.serialize(), Ok(None)));
     }
 
     #[test]
@@ -7188,6 +6961,233 @@ pub(crate) mod tests {
 
         completion.complete(Ok(()));
         assert_eq!(read_first_shard::<f32>(client, &reference.read().unwrap()), vec![3.0]);
+    }
+
+    #[test]
+    fn test_execution_metadata_new() {
+        let client = cpu_client(4);
+        let mesh = domain_mesh(client, "x", 4);
+        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
+        // Types record no placement over auto mesh axes, so the placements are input and output sharding overrides.
+        let sharding = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
+        let input_type = ArrayType::new_static(DataType::F32, [8]);
+        let compiled = compile_doubling_function(
+            &session,
+            input_type.clone(),
+            CompilationOptions::new(mesh.clone())
+                .with_input_shardings(vec![sharding.clone()])
+                .with_output_shardings(vec![sharding.clone()]),
+        );
+        assert_eq!(compiled.program().execution_metadata().logical_output_metadata.as_ref().map(Vec::len), Some(1));
+
+        // The outputs are built from the output metadata of the program, which places every shard like the validating
+        // constructors do, and the outputs of every execution get the same placement.
+        let values = (0..8).map(|value| value as f32).collect::<Vec<_>>();
+        let input = Array::from_host_buffer(
+            &session,
+            input_type,
+            mesh.clone(),
+            Some(sharding.clone()),
+            values_to_bytes(&values),
+        )
+        .unwrap();
+        let call = || {
+            let output = compiled.executable().execute(&session, Value::Array(input.clone())).unwrap();
+            program_array(&output).clone()
+        };
+        let output = call();
+        let other_output = call();
+        output.block_until_ready().unwrap();
+        assert_eq!(output.r#type(), input.r#type());
+        assert_eq!(output.sharding(), &sharding);
+        assert_eq!(output.mesh(), &mesh);
+        assert_eq!(
+            output.shards().iter().map(|shard| shard.descriptor()).collect::<Vec<_>>(),
+            input.shards().iter().map(|shard| shard.descriptor()).collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            other_output.shards().iter().map(|shard| shard.descriptor()).collect::<Vec<_>>(),
+            output.shards().iter().map(|shard| shard.descriptor()).collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            read_addressable_f32s(&output),
+            vec![vec![0.0, 2.0], vec![4.0, 6.0], vec![8.0, 10.0], vec![12.0, 14.0]],
+        );
+    }
+
+    #[test]
+    fn test_execution_metadata_new_without_declared_output_placement() {
+        let client = cpu_client(4);
+        let mesh = domain_mesh(client, "x", 4);
+        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
+        let unconstrained_sharding =
+            Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::unconstrained()]).unwrap();
+        let unconstrained_type =
+            ArrayType::new_static(DataType::F32, [8]).with_sharding(unconstrained_sharding.clone()).unwrap();
+        assert_eq!(unconstrained_type.sharding(), Some(&unconstrained_sharding));
+        let unsharded_type = ArrayType::new_static(DataType::F32, [8]);
+
+        // Outputs with open (i.e., `Unconstrained`) dimensions and outputs without declared shardings have no output
+        // metadata, so their programs validate the returned buffers instead.
+        for input_type in [unconstrained_type, unsharded_type] {
+            let compiled = compile_doubling_function(&session, input_type, CompilationOptions::new(mesh.clone()));
+            assert_eq!(compiled.program().execution_metadata().logical_output_metadata.as_ref().map(Vec::len), None);
+
+            // Without output metadata, the outputs are built from the returned buffers by the validating constructor.
+            let values = (0..8).map(|value| value as f32).collect::<Vec<_>>();
+            let input = f32_vector(&session, &mesh, values.as_slice());
+            let output = compiled.executable().execute(&session, Value::Array(input)).unwrap();
+            let output = program_array(&output);
+            assert_eq!(output.mesh(), &mesh);
+            assert_eq!(
+                output.copy_to_host().unwrap().elements::<f32>().unwrap(),
+                values.iter().map(|value| value * 2.0).collect::<Vec<_>>(),
+            );
+        }
+    }
+
+    #[test]
+    fn test_execution_metadata_new_rejects_compilation_options_with_conflicting_layouts() {
+        let client = execution_client();
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let input_type = ArrayType::new_static(DataType::F64, [2, 3]);
+        let layout = Layout::Tiled(TiledLayout::new(vec![0, 1], vec![]));
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let input = builder.add_input(input_type.clone().into());
+        let output = builder
+            .add_instruction(
+                CastOperation::<Type>::unchecked(
+                    input_type.clone().with_layout(layout.clone()).into(),
+                    vec![input_type.into()],
+                )
+                .unwrap(),
+                vec![],
+                vec![input],
+                None,
+            )
+            .unwrap()[0];
+        let program = builder
+            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
+            .unwrap();
+        let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh)).unwrap();
+        let row_major = BufferSpecification::new(BufferType::F64, [2, 3]).proto().unwrap();
+        // Explicit argument layouts bypass the MLIR layout attributes in PJRT. A conflicting result override must
+        // fail before its buffers can be wrapped in types that claim another layout.
+        let mut compilation_options = lowered.invocation().pjrt_compilation_options().clone();
+        compilation_options.argument_layouts = vec![row_major.clone()];
+        compilation_options.executable_build_options.as_mut().unwrap().result_shape = Some(row_major);
+        let lowered = lowered.with_pjrt_compilation_options(compilation_options.clone());
+        assert!(matches!(
+            session.compile_program(&lowered),
+            Err(Error::Compilation(CompilationError::IncompatibleExecutable { reason }))
+                if reason == "executable output 0 uses layout `tiled{1,0}` but its type declares `tiled{0,1}`",
+        ));
+
+        // A result override that agrees with the declared layout is accepted, whatever the layout of the arguments.
+        let column_major = BufferSpecification::with_layout(BufferType::F64, [2, 3], layout.to_pjrt().unwrap())
+            .proto()
+            .unwrap();
+        compilation_options.executable_build_options.as_mut().unwrap().result_shape = Some(column_major.clone());
+        let lowered = lowered.with_pjrt_compilation_options(compilation_options.clone());
+        session.compile_program(&lowered).unwrap();
+        compilation_options.argument_layouts = vec![column_major];
+        let lowered = lowered.with_pjrt_compilation_options(compilation_options);
+        session.compile_program(&lowered).unwrap();
+    }
+
+    #[test]
+    fn test_execution_metadata_new_rejects_compilation_options_with_conflicting_memories() {
+        // CPU compiles the conflicting memory overrides, so this exercises validation of the compiled ABI, whereas CUDA
+        // can reject them during compilation.
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let device_type = ArrayType::new_static(DataType::F64, [2]);
+        let host_type = device_type.clone().with_memory(Memory::Host { pinned: true });
+        let lower = |r#type: &ArrayType| {
+            let program = identity_program(r#type.clone());
+            session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap()
+        };
+        // XLA marks host memory in a layout with the memory space `Layout::kHostMemorySpace`, which is five.
+        let device_shape = BufferSpecification::new(BufferType::F64, [2]).proto().unwrap();
+        let mut host_shape = device_shape.clone();
+        host_shape.layout.as_mut().unwrap().memory_space = Some(5);
+        // Explicit argument and result layouts bypass the MLIR memory attributes in PJRT. A conflicting override must
+        // fail before its buffers can be wrapped in types that claim another memory, in either direction.
+        let compile = |r#type: &ArrayType, argument_shape: &ShapeProto, result_shape: &ShapeProto| {
+            let lowered = lower(r#type);
+            let mut compilation_options = lowered.invocation().pjrt_compilation_options().clone();
+            compilation_options.argument_layouts = vec![argument_shape.clone()];
+            compilation_options.executable_build_options.as_mut().unwrap().result_shape = Some(result_shape.clone());
+            session.compile_program(&lowered.with_pjrt_compilation_options(compilation_options))
+        };
+        for (r#type, argument_shape, result_shape, side, expected, actual) in [
+            (&host_type, &device_shape, &host_shape, BoundarySide::Input, "pinned_host", "device"),
+            (&device_type, &host_shape, &device_shape, BoundarySide::Input, "device", "pinned_host"),
+            (&host_type, &host_shape, &device_shape, BoundarySide::Output, "pinned_host", "device"),
+            (&device_type, &device_shape, &host_shape, BoundarySide::Output, "device", "pinned_host"),
+        ] {
+            let Err(error) = compile(r#type, argument_shape, result_shape) else {
+                panic!("conflicting executable memory unexpectedly accepted");
+            };
+            assert_eq!(
+                error,
+                Error::Compilation(CompilationError::ExecutableMemoryKindMismatch {
+                    side,
+                    index: 0,
+                    expected: expected.to_string(),
+                    actual: actual.to_string(),
+                }),
+            );
+        }
+
+        // Overrides that agree with the declared memories are accepted, and the output occupies the declared memory.
+        let compiled = compile(&host_type, &host_shape, &host_shape).unwrap();
+        let values = [1f64, 2.];
+        let input = Array::from_host_buffer(&session, host_type.clone(), mesh, None, values_to_bytes(&values)).unwrap();
+        let outputs = session.execute_program(&compiled, vec![input]).unwrap();
+        assert_eq!(outputs[0].r#type().memory(), Memory::Host { pinned: true });
+        let buffer = outputs[0].addressable_shards().next().unwrap().buffer().unwrap();
+        assert_eq!(buffer.memory().unwrap().kind().unwrap(), "pinned_host");
+        assert_eq!(outputs[0].copy_to_host().unwrap().elements::<f64>().unwrap(), values);
+    }
+
+    #[test]
+    fn test_execution_metadata_with_platform_index() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let vector_type = ArrayType::new_static(DataType::F32, [4]);
+        let staged = stage::<(ArrayType, ArrayType), ArrayType, _>(
+            |(left, right)| left + right,
+            (vector_type.clone(), vector_type),
+            CompilationOptions::new(mesh.clone()),
+        )
+        .unwrap();
+        let platforms = ["cuda".to_string(), "cpu".to_string()];
+        let lowered = session.lower_staged_program(staged.staged_program(), Some(&platforms)).unwrap();
+        let inputs = vec![
+            f32_vector(&session, &mesh, &[1.0, 5.0, -3.0, 0.0]),
+            f32_vector(&session, &mesh, &[2.0, 4.0, -4.0, 0.5]),
+        ];
+
+        // The executable of a module for several platforms takes the platform index after its array inputs, which an
+        // execution cannot supply when the program was not given one.
+        let compiled = session.compile_program(&lowered).unwrap();
+        assert_eq!(compiled.invocation().boundary_mapping().platform_index_input_index(), Some(2));
+        assert!(matches!(
+            session.execute_program(&compiled, inputs.clone()),
+            Err(Error::Execution(ExecutionError::MissingPlatformIndex)),
+        ));
+
+        // A program that was given the index of its platform executes, and its index never reaches persistent caches.
+        let compiled = compiled.with_platform_index(&session, 1).unwrap();
+        let outputs = session.execute_program(&compiled, inputs.clone()).unwrap();
+        assert_eq!(read_first_shard::<f32>(client, &outputs[0]), vec![3.0, 9.0, -7.0, 0.5]);
+        let outputs = session.execute_program(&compiled, inputs).unwrap();
+        assert_eq!(read_first_shard::<f32>(client, &outputs[0]), vec![3.0, 9.0, -7.0, 0.5]);
+        assert!(matches!(compiled.serialize(), Ok(None)));
     }
 
     #[test]
