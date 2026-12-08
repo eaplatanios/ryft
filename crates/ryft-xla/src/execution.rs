@@ -1081,30 +1081,26 @@ impl Session {
                             && declared.memory() == actual.memory()
                     },
                 );
-        let (input_refinements, actual_input_types) = if static_inputs_match {
-            (<ArrayType as CoreType>::Refinements::default(), None)
+        let input_refinements = if static_inputs_match {
+            <ArrayType as CoreType>::Refinements::default()
         } else {
-            let actual_input_types = logical_inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
-
             let refinement_input_types = program
                 .invocation()
                 .logical_input_types()
                 .iter()
-                .zip(actual_input_types.iter())
+                .zip(&logical_inputs)
                 .map(|(declared, actual)| {
                     // Preserve every observed type component except the sharding, so that refinement still rejects
                     // a wrong data type, layout, memory space, rank, or extent.
-                    actual.clone().with_sharding(declared.sharding().cloned()).map_err(Error::from)
+                    actual.r#type().into_owned().with_sharding(declared.sharding().cloned()).map_err(Error::from)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
 
-            let input_refinements = <ArrayType as CoreType>::Refinements::from_local_declarations(
+            <ArrayType as CoreType>::Refinements::from_local_declarations(
                 program.invocation().logical_input_types().iter(),
                 refinement_input_types.iter(),
             )
-            .map_err(ProgramError::from)?;
-
-            (input_refinements, Some(actual_input_types))
+            .map_err(ProgramError::from)?
         };
 
         // Validate the logical public inputs before padding, erasing, donating, or moving any buffers.
@@ -1163,9 +1159,6 @@ impl Session {
                     .collect()
             }
         } else {
-            // An input with a hidden extent scalar has a dynamic type, so the general path above collected the types.
-            let actual_input_types = actual_input_types.unwrap();
-
             // Place every input on the sharding with which the executable receives it before padding it, as an eager
             // call does, because padding an input that arrives split unevenly would compile that uneven split. Inputs
             // of the zero data type carry no payload to pad, and `Self::materialize_zero_space_carriers` builds their
@@ -1181,7 +1174,7 @@ impl Session {
                 };
 
                 let expected = &program.invocation().executable_input_shardings()[*executable_index];
-                let actual_shape = actual_input_types[logical_input_index].static_shape();
+                let actual_shape = input.r#type().static_shape();
                 let bound_shape = metadata.executable_input_types[*executable_index].static_shape();
 
                 if let (Some(actual_shape), Some(bound_shape)) = (actual_shape, bound_shape)
@@ -1214,9 +1207,7 @@ impl Session {
                         // Apply the executable's usual placement rules before padding. An input already on the
                         // expected mesh and sharding can still need missing buffers filled from local replicas.
                         let expected = &program.invocation().executable_input_shardings()[*executable_index];
-                        let mut placed =
-                            self.reshard_inputs_if_needed(mesh, std::slice::from_ref(expected), vec![input])?;
-                        Ok(placed.pop().unwrap())
+                        self.prepare_input_shards(input, mesh, expected, self.client().process_index()?)
                     }
                     _ => Ok(input),
                 })
@@ -1227,7 +1218,6 @@ impl Session {
                 program.invocation().boundary_mapping(),
                 capture_count,
                 metadata.executable_input_types.as_slice(),
-                actual_input_types.as_slice(),
                 logical_inputs,
             )?
         };
@@ -1512,17 +1502,14 @@ impl Session {
         Ok(PjrtExecution::new(executable_output_buffers, joined_fence.unwrap_or(fence)))
     }
 
-    // TODO(eaplatanios): Review from here onwards.
-
-    /// Places `inputs` on `mesh` according to `expected_shardings` at the call boundary. Inputs that already match skip
-    /// the placement entirely, and the implicit placement is the cold path. An input matches only if it is also on
-    /// `mesh`, because the same sharding assigns its shards to other devices on another device mesh (e.g., one that
+    /// Places `inputs` on `mesh` according to `expected_shardings` at the call boundary. Inputs that already match
+    /// skip the placement entirely, and the implicit placement is the cold path. An input matches only if it is also
+    /// on `mesh`, because the same sharding assigns its shards to other devices on another device mesh (e.g., one that
     /// lists the same devices in another order). An executable reads the buffer of every device of this process, so a
-    /// matching input that lacks some of them receives a copy of a local replica of the same contribution for each
-    /// (refer to [`Array::can_fill_missing_local_buffers`] and [`Array::with_filled_local_buffers`]), also with a
-    /// pending reduction or with manual variation, and a placement serves the missing buffers of the other inputs. A
-    /// matching input with a missing contribution that no local replica holds is passed as it is and keeps the error
-    /// of the executable.
+    /// matching input that lacks some of them receives a copy of a local replica of the same contribution for each,
+    /// also with a pending reduction or with manual variation, and a placement serves the missing buffers of the other
+    /// inputs. A matching input with a missing contribution that no local replica holds is passed as it is and keeps
+    /// the error of the executable.
     fn reshard_inputs_if_needed(
         &self,
         mesh: &DeviceMesh,
@@ -1530,26 +1517,38 @@ impl Session {
         inputs: Vec<Array>,
     ) -> Result<Vec<Array>, Error> {
         let process_index = self.client().process_index()?;
-        let matches = |array: &Array, expected: &Sharding| array.sharding() == expected && array.mesh() == mesh;
-        let ready = |array: &Array, expected: &Sharding| {
-            matches(array, expected) && !array.can_fill_missing_local_buffers(process_index)
-        };
-        if inputs.iter().zip(expected_shardings).all(|(array, expected)| ready(array, expected)) {
+
+        if inputs.iter().zip(expected_shardings).all(|(input, expected)| {
+            input.sharding() == expected && input.mesh() == mesh && !input.can_fill_missing_local_buffers(process_index)
+        }) {
             return Ok(inputs);
         }
+
         inputs
             .into_iter()
             .zip(expected_shardings)
-            .map(|(array, expected)| {
-                if !matches(&array, expected) {
-                    return array.reshard_on_devices(self, mesh, expected, false);
-                }
-                if !array.can_fill_missing_local_buffers(process_index) {
-                    return Ok(array);
-                }
-                Ok(array.with_filled_local_buffers()?.unwrap_or(array))
-            })
+            .map(|(input, expected)| self.prepare_input_shards(input, mesh, expected, process_index))
             .collect()
+    }
+
+    /// Places one execution input on the receiving mesh and sharding. For a matching placement, fills missing buffers
+    /// only when local replicas can supply every missing contribution with elements.
+    fn prepare_input_shards(
+        &self,
+        input: Array,
+        mesh: &DeviceMesh,
+        expected: &Sharding,
+        process_index: usize,
+    ) -> Result<Array, Error> {
+        if input.sharding() != expected || input.mesh() != mesh {
+            return input.reshard_on_devices(self, mesh, expected, false);
+        }
+
+        if input.can_fill_missing_local_buffers(process_index) {
+            return Ok(input.with_filled_local_buffers()?.unwrap_or(input));
+        }
+
+        Ok(input)
     }
 
     /// Pads bounded dynamic inputs to static executable storage and appends their logical extents. An executable
@@ -1559,26 +1558,24 @@ impl Session {
     /// input. An input of the zero data type is not placed before this point, and its devices may be ones that each
     /// process chose on its own, which an explicit upload would then name as if every process knew them.
     ///
-    /// Every bounded input takes one of four paths.
+    /// Every bounded input takes one of four paths:
     ///
     ///   - An input whose actual shape equals its bound is passed through as it is.
-    ///   - A smaller input whose storage at its bound is at most the limit of this session (refer to
-    ///     [`SessionBuilder::host_padding_byte_limit`](crate::SessionBuilder::host_padding_byte_limit)) is padded on
-    ///     the host with zeros after its last element along every axis. Its bytes are read back and uploaded at the
-    ///     bound in the background (refer to [`Array::from_host_buffer_in_background`]), with the mesh, the sharding,
-    ///     the memory, and the layout of the input. Nothing is compiled, so the many shapes that such an input can
-    ///     take below one bound (e.g., the token indices of a function with bucketed input extents) cost no program
-    ///     each.
+    ///   - A smaller input whose storage at its bound is at most the limit of this session is padded on the host with
+    ///     zeros after its last element along every axis. Its bytes are read back and uploaded at the bound in the
+    ///     background, with the mesh, the sharding, the memory, and the layout of the input. Nothing is compiled, so
+    ///     the many shapes that such an input can take below one bound (e.g., the token indices of a function with
+    ///     bucketed input extents) cost no program each.
     ///   - Any other smaller input is padded on its devices in the same way, by applying [`Pad`] to it through this
     ///     session. That is an input with more storage at its bound, an input of a plugin that hands out no buffers
-    ///     for background uploads, and an input whose value one host array cannot hold (refer to
-    ///     [`Array::validate_host_readback`]). The padding is an ordinary eager operation, so its compiled program is
-    ///     cached by the session per input type and padding amounts, and no data moves through the host.
+    ///     for background uploads, and an input whose value one host array cannot hold. The padding is an ordinary
+    ///     eager operation, so its compiled program is cached by the session per input type and padding amounts,
+    ///     and no data moves through the host.
     ///   - An input of the zero data type below its bound is passed through as well, because
     ///     [`Self::materialize_zero_space_carriers`] synthesizes its carrier with the bound shape directly.
     ///
-    /// A padded array is owned by the returned inputs alone. Nothing is retained on the source array, so the copy
-    /// with the bound shape is released as soon as the execution that consumes it lets go of it.
+    /// A padded array is owned by the returned inputs alone. Nothing is retained on the source array, so the copy with
+    /// the bound shape is released as soon as the execution that consumes it lets go of it.
     ///
     /// The padded arrays may still be pending when this function returns. The executable that takes them as inputs
     /// waits for them, and a failure of the padding, or of an input that is padded on the host, surfaces as a failure
@@ -1589,10 +1586,8 @@ impl Session {
     ///   - `mesh`: Device mesh on which the executable receives its inputs.
     ///   - `boundary_mapping`: Boundary mapping of the program.
     ///   - `capture_count`: Number of leading `logical_inputs` that are captures, used to identify them in diagnostics.
-    ///   - `executable_input_types`: Physical types of the executable array inputs of the program (refer to
-    ///     [`BoundaryMapping::executable_input_types`]).
-    ///   - `logical_input_types`: Runtime type of each logical input before placement and padding.
-    ///   - `logical_inputs`: Captures followed by public inputs.
+    ///   - `executable_input_types`: Physical types of the executable array inputs of the program.
+    ///   - `logical_inputs`: Captures followed by public inputs, with their unpadded runtime shapes.
     ///
     /// # Errors
     ///
@@ -1606,11 +1601,10 @@ impl Session {
         boundary_mapping: &BoundaryMapping,
         capture_count: usize,
         executable_input_types: &[ArrayType],
-        logical_input_types: &[ArrayType],
         logical_inputs: Vec<Array>,
     ) -> Result<Vec<Array>, Error> {
         assert_eq!(executable_input_types.len(), boundary_mapping.input_array_count());
-        assert_eq!(logical_input_types.len(), logical_inputs.len());
+
         let mut executable_inputs = boundary_mapping.select_input_entries(logical_inputs.as_slice())?;
         for (logical_input_index, input) in logical_inputs.iter().enumerate() {
             if !boundary_mapping
@@ -1620,14 +1614,18 @@ impl Session {
             {
                 continue;
             }
+
             let position = BoundaryPosition::from_logical_input(logical_input_index, capture_count);
             let executable_input_index = boundary_mapping.input_mapping()[logical_input_index].unwrap();
+
             let physical_type = &executable_input_types[executable_input_index];
             let physical_shape = physical_type.static_shape().ok_or_else(|| ProgramError::InvalidArgument {
                 message: format!("bounded dynamic {position} has no static upper shape"),
             })?;
-            let actual_shape = logical_input_types[logical_input_index].static_shape().ok_or_else(|| {
-                ProgramError::InvalidArgument { message: format!("runtime {position} must have a static shape") }
+
+            let input_type = input.r#type();
+            let actual_shape = input_type.static_shape().ok_or_else(|| ProgramError::InvalidArgument {
+                message: format!("runtime {position} must have a static shape"),
             })?;
 
             // An input of the zero data type below its bound carries no payload to pad. Its carrier, which is built
@@ -1647,16 +1645,18 @@ impl Session {
                 }
                 .into());
             }
+
             // Padding is an eager operation that would admit the input again and combine its pending reduction with
             // that of the padding value, so an input with a pending reduction must arrive at its bound. The rule reads
             // only global facts of the input, so every process rejects it alike, before it is padded.
             if !input.sharding().unreduced_axes().is_empty() {
                 return Err(ProgramError::InvalidArgument {
                     message: format!(
-                        "bounded dynamic {position} has runtime shape {:?} below its bound {:?} and reaches padding \
+                        "bounded dynamic {} has runtime shape {:?} below its bound {:?} and reaches padding \
                          with a pending reduction along the mesh axes {:?} (its own or one that the input sharding \
                          of the function introduces), which padding does not support; pass it at its bound, or \
                          complete its reduction and declare the input without one",
+                        position,
                         actual_shape.as_slice(),
                         physical_shape.as_slice(),
                         input.sharding().unreduced_axes(),
@@ -1686,12 +1686,11 @@ impl Session {
                 })?;
 
             // An input with little storage at its bound is padded on the host, which compiles nothing. Its bytes are
-            // read back and uploaded at the bound in the background, so this function does not wait for the input.
-            // The padded array keeps the mesh, the sharding, the memory, and the declared layout of the input. A
-            // plugin without host to device transfer managers hands out no target buffers, and an input whose value
-            // one host array cannot hold cannot be read back, so both are padded on their devices below instead.
+            // read back and uploaded at the bound in the background, so this function does not wait for the input. The
+            // padded array keeps the mesh, the sharding, the memory, and the declared layout of the input. A plugin
+            // without host to device transfer managers hands out no target buffers, and an input whose value one host
+            // array cannot hold cannot be read back, so both are padded on their devices below instead.
             let data_type = input.data_type();
-            let input_type = input.r#type();
             let element_size = data_type.size_in_bytes()?;
             let bound_byte_count =
                 bound_extents.iter().try_fold(element_size, |count, extent| count.checked_mul(*extent));
@@ -1720,10 +1719,12 @@ impl Session {
                             padded.copy_from_slice(&bytes);
                             return Ok(padded);
                         };
+
                         let run = actual_extents[last_padded_axis..].iter().product::<usize>() * element_size;
                         let strides = (0..last_padded_axis)
                             .map(|axis| bound_extents[axis + 1..].iter().product::<usize>() * element_size)
                             .collect::<Vec<_>>();
+
                         let mut index = vec![0usize; last_padded_axis];
                         for source in bytes.chunks_exact(run) {
                             let offset =
@@ -1737,6 +1738,7 @@ impl Session {
                                 index[axis] = 0;
                             }
                         }
+
                         Ok(padded)
                     },
                     Error::into_pjrt_error,
@@ -1757,21 +1759,23 @@ impl Session {
                     .with_reduced_axes(input_sharding.reduced_axes().iter().cloned())?
                     .with_varying_manual_axes(input_sharding.varying_manual_axes().iter().cloned())?;
             }
+
             let zero_type =
                 ArrayType::scalar(data_type).with_memory(input_type.memory()).with_sharding(zero_sharding)?;
             let zero_bytes = vec![0u8; element_size];
             let zero = Array::from_host_buffer(self, zero_type, input.mesh().clone(), None, zero_bytes)?;
 
-            // The operation runs in this session, which executes the program and is not necessarily the session of
-            // the input.
+            // The operation runs in this session, which executes the program and is not necessarily the session
+            // of the input.
             let input = input.clone().with_session(self)?;
             executable_inputs[executable_input_index] =
                 input.pad(&zero, vec![0i64; rank].as_slice(), padding.as_slice(), vec![0usize; rank].as_slice())?;
         }
 
+        // Placement preserves the global shape, so the logical inputs still hold the extents before padding.
         for input_dimension in boundary_mapping.input_dimensions() {
-            let shape = logical_input_types[input_dimension.logical_input_index()].shape();
-            let extent = shape.dimensions()[input_dimension.axis()].value().unwrap();
+            let input_type = logical_inputs[input_dimension.logical_input_index()].r#type();
+            let extent = input_type.shape().dimensions()[input_dimension.axis()].value().unwrap();
             let extent = i32::try_from(extent).map_err(|_| ProgramError::InvalidArgument {
                 message: format!("runtime dimension extent {extent} does not fit in a StableHLO `i32` scalar"),
             })?;
@@ -1782,9 +1786,12 @@ impl Session {
             let extent_scalar = Array::from_host_buffer(self, extent_type, mesh.clone(), None, extent.to_ne_bytes())?;
             executable_inputs.push(extent_scalar);
         }
+
         assert_eq!(executable_inputs.len(), boundary_mapping.input_array_count());
         Ok(executable_inputs)
     }
+
+    // TODO(eaplatanios): Review from here onwards.
 
     /// Materializes private carriers of false predicates for inputs of the zero data type that remain in the
     /// executable signature, currently because their declared type contains dynamic dimensions. Static inputs of the
@@ -6216,7 +6223,6 @@ pub(crate) mod tests {
         let boundary_mapping = BoundaryMapping::new(std::slice::from_ref(&declared_type), &[]);
 
         // An input that is already at its bound is passed through with its storage, followed by its extent scalar.
-        let exact_type = replicated_vector_type(&mesh, 8);
         let exact = f32_vector(&session, &mesh, &[0.0; 8]);
         let at_bound = session
             .materialize_bounded_dynamic_inputs(
@@ -6224,7 +6230,6 @@ pub(crate) mod tests {
                 &boundary_mapping,
                 0,
                 &boundary_mapping.executable_input_types(std::slice::from_ref(&declared_type)).unwrap(),
-                std::slice::from_ref(&exact_type),
                 vec![exact.clone()],
             )
             .unwrap();
@@ -6234,7 +6239,6 @@ pub(crate) mod tests {
 
         // A smaller input is padded with zeros after its elements up to the bound, and its extent scalar records its
         // actual extent.
-        let smaller_type = replicated_vector_type(&mesh, 4);
         let smaller = f32_vector(&session, &mesh, &[1.0, 2.0, 3.0, 4.0]);
         let padded = session
             .materialize_bounded_dynamic_inputs(
@@ -6242,7 +6246,6 @@ pub(crate) mod tests {
                 &boundary_mapping,
                 0,
                 &boundary_mapping.executable_input_types(std::slice::from_ref(&declared_type)).unwrap(),
-                std::slice::from_ref(&smaller_type),
                 vec![smaller.clone()],
             )
             .unwrap();
@@ -6283,7 +6286,6 @@ pub(crate) mod tests {
                 &boundary_mapping,
                 0,
                 &boundary_mapping.executable_input_types(&declared_types).unwrap(),
-                &[replicated_vector_type(&mesh, 4), replicated_vector_type(&mesh, 2)],
                 vec![left, right],
             )
             .unwrap();
@@ -6317,8 +6319,7 @@ pub(crate) mod tests {
         .unwrap();
         let actual_type = ArrayType::new_static(DataType::I32, [2, 2]).with_sharding(sharding).unwrap();
         let values = values_to_bytes::<i32>(&[1, 2, 3, 4]);
-        let input =
-            Array::from_host_buffer(&session, actual_type.clone(), mesh.clone(), None, values.as_slice()).unwrap();
+        let input = Array::from_host_buffer(&session, actual_type, mesh.clone(), None, values.as_slice()).unwrap();
         let boundary_mapping = BoundaryMapping::new(std::slice::from_ref(&declared_type), &[]);
 
         // The elements stay at the origin and zeros follow them along every axis, with one extent scalar per axis.
@@ -6328,7 +6329,6 @@ pub(crate) mod tests {
                 &boundary_mapping,
                 0,
                 &boundary_mapping.executable_input_types(&[declared_type]).unwrap(),
-                &[actual_type],
                 vec![input],
             )
             .unwrap();
@@ -6361,14 +6361,12 @@ pub(crate) mod tests {
         ];
         for (rows, values, expected) in cases {
             let actual_type = ArrayType::new_static(DataType::U16, [2, rows, 2]).with_sharding(sharding.clone())?;
-            let input =
-                Array::from_host_buffer(&session, actual_type.clone(), mesh.clone(), None, values_to_bytes(values))?;
+            let input = Array::from_host_buffer(&session, actual_type, mesh.clone(), None, values_to_bytes(values))?;
             let padded = session.materialize_bounded_dynamic_inputs(
                 &mesh,
                 &boundary_mapping,
                 0,
                 &executable_input_types,
-                &[actual_type],
                 vec![input],
             )?;
             assert_eq!(padded[0].shape().as_slice(), &[2, 2, 2]);
@@ -6393,8 +6391,7 @@ pub(crate) mod tests {
         let actual_type = ArrayType::new_static(DataType::F32, [4]).with_sharding(sharding.clone()).unwrap();
         let source_values = values_to_bytes::<f32>(&[1.0, 2.0, 3.0, 4.0]);
         let source =
-            Array::from_host_buffer(&session, actual_type.clone(), mesh.clone(), None, source_values.as_slice())
-                .unwrap();
+            Array::from_host_buffer(&session, actual_type, mesh.clone(), None, source_values.as_slice()).unwrap();
         let boundary_mapping = BoundaryMapping::new(std::slice::from_ref(&declared_type), &[]);
 
         // The padded array keeps the sharding of the input over the four devices.
@@ -6404,7 +6401,6 @@ pub(crate) mod tests {
                 &boundary_mapping,
                 0,
                 &boundary_mapping.executable_input_types(&[declared_type]).unwrap(),
-                &[actual_type],
                 vec![source],
             )
             .unwrap();
@@ -6434,8 +6430,7 @@ pub(crate) mod tests {
         let actual_type = ArrayType::new_static(DataType::F32, [4]).with_sharding(sharding.clone()).unwrap();
         let source_values = values_to_bytes::<f32>(&[1.0, 2.0, 3.0, 4.0]);
         let source =
-            Array::from_host_buffer(&session, actual_type.clone(), mesh.clone(), None, source_values.as_slice())
-                .unwrap();
+            Array::from_host_buffer(&session, actual_type, mesh.clone(), None, source_values.as_slice()).unwrap();
         let boundary_mapping = BoundaryMapping::new(std::slice::from_ref(&declared_type), &[]);
         let padded = session
             .materialize_bounded_dynamic_inputs(
@@ -6443,7 +6438,6 @@ pub(crate) mod tests {
                 &boundary_mapping,
                 0,
                 &boundary_mapping.executable_input_types(&[declared_type]).unwrap(),
-                &[actual_type],
                 vec![source],
             )
             .unwrap();
@@ -6577,8 +6571,8 @@ pub(crate) mod tests {
             .with_sharding(sharding.clone())
             .unwrap()];
         let boundary_mapping = BoundaryMapping::new(&declared_types, &[]);
-        let actual_types = [ArrayType::new_static(DataType::Zero, [2]).with_sharding(sharding).unwrap()];
-        let zero = Array::from_host_buffer(&session, actual_types[0].clone(), mesh.clone(), None, []).unwrap();
+        let zero_type = ArrayType::new_static(DataType::Zero, [2]).with_sharding(sharding).unwrap();
+        let zero = Array::from_host_buffer(&session, zero_type, mesh.clone(), None, []).unwrap();
 
         // An input of the zero data type below its bounds bypasses the padding, because it has no payload, and relies
         // on the carrier materialization to synthesize its predicate input at its bounds. Its extent scalar carries
@@ -6589,7 +6583,6 @@ pub(crate) mod tests {
                 &boundary_mapping,
                 0,
                 &boundary_mapping.executable_input_types(&declared_types).unwrap(),
-                &actual_types,
                 vec![zero.clone()],
             )
             .unwrap();
@@ -6624,14 +6617,12 @@ pub(crate) mod tests {
         let value_bytes = values_to_bytes::<f32>(&[1.0, 2.0, 3.0]);
         let value = Array::from_host_buffer(&session, value_type, mesh.clone(), None, value_bytes).unwrap();
         assert_eq!((zero.is_committed(), zero.is_locally_assigned()), (false, true));
-        let actual_types = [zero.r#type().into_owned(), value.r#type().into_owned()];
         let inputs = session
             .materialize_bounded_dynamic_inputs(
                 &mesh,
                 &boundary_mapping,
                 0,
                 &boundary_mapping.executable_input_types(&declared_types).unwrap(),
-                &actual_types,
                 vec![zero, value],
             )
             .unwrap();
@@ -6659,14 +6650,12 @@ pub(crate) mod tests {
         let (event, promise) = client.event(()).unwrap();
         promise.set(Some(PjrtError::failed_precondition("values differ"))).unwrap();
         let failed = f32_vector(&session, &mesh, &[1.0, 2.0]).with_execution_fence(ExecutionFence::new(vec![event]));
-        let actual_type = failed.r#type().into_owned();
         let padded = session
             .materialize_bounded_dynamic_inputs(
                 &mesh,
                 &boundary_mapping,
                 0,
                 &boundary_mapping.executable_input_types(std::slice::from_ref(&declared_type)).unwrap(),
-                std::slice::from_ref(&actual_type),
                 vec![failed],
             )
             .unwrap();
@@ -6757,7 +6746,6 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(!input.shards()[1].is_addressable());
-        let actual_type = input.r#type().into_owned();
         assert_eq!(
             session
                 .materialize_bounded_dynamic_inputs(
@@ -6765,7 +6753,6 @@ pub(crate) mod tests {
                     &boundary_mapping,
                     0,
                     &boundary_mapping.executable_input_types(std::slice::from_ref(&declared_type)).unwrap(),
-                    std::slice::from_ref(&actual_type),
                     vec![input],
                 )
                 .err(),
