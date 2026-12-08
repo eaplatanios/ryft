@@ -103,6 +103,8 @@ build:cuda --@rules_ml_toolchain//common:enable_cuda
 build:cuda --@local_config_cuda//:cuda_compiler=nvcc
 build:cuda --@local_config_cuda//cuda:include_cuda_libs=true
 build:cuda-12 --config=cuda
+# NVCC 12.9 supports Clang through 19 on both Linux architectures. Use the previously qualified Clang 18 toolchain.
+build:cuda-12 --repo_env=LLVM_VERSION=18
 build:cuda-12 --repo_env=HERMETIC_CUDA_VERSION="12.9.1"
 build:cuda-12 --repo_env=HERMETIC_CUDNN_VERSION="9.8.0"
 build:cuda-12 --repo_env=HERMETIC_NVSHMEM_VERSION="3.2.5"
