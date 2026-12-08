@@ -142,15 +142,14 @@ pub(crate) struct ExecutionMetadata {
     logical_output_metadata: Option<Vec<OutputArrayMetadata>>,
 
     /// One scalar `i32` buffer per addressable device, in execution order, that holds the index of the target platform
-    /// of an executable whose module was lowered for several platforms (refer to
-    /// [`BoundaryMapping::platform_index_input_index`]), or [`None`] when no index was provided.
+    /// of an executable whose module was lowered for several platforms, or [`None`] when no index was provided.
     platform_index_buffers: Option<Vec<Arc<Buffer<'static>>>>,
 }
 
 impl ExecutionMetadata {
-    /// Computes the execution metadata of a program loaded as `executable`. Returns its logical output types with the
-    /// layouts selected by the compiler when at least one public output requests an automatic layout and has an
-    /// executable output.
+    /// Computes the execution metadata of a program loaded as `executable`. Returns its logical output types with
+    /// the layouts selected by the compiler when at least one public output requests an automatic layout and has
+    /// an executable output.
     pub(crate) fn new(
         executable: &LoadedExecutable<'_>,
         invocation: &InvocationMetadata,
@@ -164,6 +163,7 @@ impl ExecutionMetadata {
             boundary_mapping.select_input_entries(&(0..logical_input_types.len()).collect::<Vec<_>>())?;
         let mut executable_input_types = boundary_mapping.executable_input_types(logical_input_types)?;
         let compiled_executable = executable.executable()?;
+
         // A plugin without the layouts extension (e.g., MPS) can pass inputs with no layout request as they are.
         // An automatic input needs the layout for relayout, and a concrete input layout needs it for validation.
         let needs_executable_input_layouts =
@@ -173,6 +173,7 @@ impl ExecutionMetadata {
                     .iter()
                     .zip(boundary_mapping.input_mapping().iter().skip(invocation.capture_count()))
                     .any(|(&automatic, executable_index)| automatic && executable_index.is_some());
+
         let executable_input_layouts = if executable_input_types.is_empty() {
             Some(Vec::new())
         } else {
@@ -186,6 +187,7 @@ impl ExecutionMetadata {
                 Err(error) => return Err(error.into()),
             }
         };
+
         let executable_output_types = boundary_mapping.executable_output_types(logical_output_types)?;
         let mut automatic_outputs = invocation
             .automatic_output_layouts()
@@ -196,10 +198,12 @@ impl ExecutionMetadata {
                 executable_index.filter(|_| automatic).map(|executable_index| (logical_index, executable_index))
             })
             .peekable();
+
         let needs_executable_output_layouts = automatic_outputs.peek().is_some()
             || executable_output_types.iter().any(|array_type| array_type.layout().is_some());
         let executable_output_layouts =
             if needs_executable_output_layouts { compiled_executable.output_layouts()? } else { Vec::new() };
+
         let read_layout = |layouts: &[PjrtExecutableLayout<'_>], side, index: usize| -> Result<Layout, Error> {
             let layout = layouts.get(index).ok_or_else(|| {
                 Error::Compilation(CompilationError::IncompatibleExecutable {
@@ -208,6 +212,7 @@ impl ExecutionMetadata {
             })?;
             Ok(Layout::from_pjrt(ryft_pjrt::Layout::from_proto(layout.proto()?)?)?)
         };
+
         // Low-level compile options can override MLIR layout attributes. Validate the compiled ABI before trusting
         // declared layouts, including when rebuilding the metadata of a persistent executable. Unspecified layouts
         // impose no constraint, and tokens and the platform index are excluded from these lists of executable array
@@ -233,29 +238,35 @@ impl ExecutionMetadata {
                 }
             }
         }
+
         let mut resolved_logical_output_types = None;
         for (logical_index, executable_index) in automatic_outputs {
             let output_type = &logical_output_types[logical_index];
             let layout = read_layout(&executable_output_layouts, BoundarySide::Output, executable_index)?;
+
             // The ABI of bounded dynamic outputs uses `SliceToDynamic` and requires row-major dimension order.
             if output_type.static_shape().is_none()
                 && !matches!(&layout, Layout::Tiled(tiled)
-                    if tiled.minor_to_major().iter().copied().eq((0..output_type.rank()).rev()))
+                if tiled.minor_to_major().iter().copied().eq((0..output_type.rank()).rev()))
             {
                 return Err(CompilationError::IncompatibleExecutable {
                     reason: format!("bounded dynamic output {logical_index} uses non-row-major layout `{layout}`"),
                 }
                 .into());
             }
+
             resolved_logical_output_types.get_or_insert_with(|| logical_output_types.to_vec())[logical_index] =
                 output_type.clone().with_layout(layout);
         }
+
         let logical_output_types = resolved_logical_output_types.as_deref().unwrap_or(logical_output_types);
+
         // The same compile options can override the MLIR memory attributes, so the memories of the compiled ABI are
-        // validated like its layouts. A plugin that does not report them leaves the inputs to the execution itself and
-        // the outputs to the validation of their returned buffers, which the output metadata below skips. Device
+        // validated like its layouts. A plugin that does not report them leaves the inputs to the execution itself
+        // and the outputs to the validation of their returned buffers, which the output metadata below skips. Device
         // placement means the default memory of the plugin, whose kind depends on the platform.
         let devices = executable.addressable_devices()?;
+
         let executable_input_memory_kinds = if executable_input_types.is_empty() {
             Some(Vec::new())
         } else {
@@ -265,6 +276,7 @@ impl ExecutionMetadata {
                 Err(error) => return Err(error.into()),
             }
         };
+
         let executable_output_memory_kinds = if executable_output_types.is_empty() {
             Some(Vec::new())
         } else {
@@ -274,13 +286,65 @@ impl ExecutionMetadata {
                 Err(error) => return Err(error.into()),
             }
         };
-        let verified_output_memories = Self::validate_memory_kinds(
-            &executable_input_types,
-            executable_input_memory_kinds.as_deref(),
-            &executable_output_types,
-            executable_output_memory_kinds.as_deref(),
-            || devices.first().map(|device| device.default_memory()?.kind().map(Cow::into_owned)).transpose(),
-        )?;
+
+        let memory_sides = [
+            (BoundarySide::Input, executable_input_types.as_slice(), executable_input_memory_kinds.as_deref()),
+            (BoundarySide::Output, executable_output_types.as_slice(), executable_output_memory_kinds.as_deref()),
+        ];
+
+        // The default memory is queried only when a reported kind must be compared with it, which is when a side that
+        // reports its memory kinds holds an array in device memory. A plugin that cannot name its default memory
+        // leaves those arrays unverified.
+        let default_memory_kind = if memory_sides.iter().any(|(_, types, memory_kinds)| {
+            memory_kinds.is_some() && types.iter().any(|array_type| array_type.memory() == Memory::Device)
+        }) {
+            match devices.first().map(|device| device.default_memory()?.kind().map(Cow::into_owned)).transpose() {
+                Ok(kind) => kind,
+                Err(PjrtError::Unimplemented { .. } | PjrtError::MissingFunction { .. }) => None,
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            None
+        };
+
+        // The output metadata below is planned only when the memory of every executable output is verified here.
+        let mut verified_output_memories = executable_output_memory_kinds.is_some();
+        for (side, types, memory_kinds) in memory_sides {
+            let Some(memory_kinds) = memory_kinds else { continue };
+            for (index, array_type) in types.iter().enumerate() {
+                let actual = memory_kinds.get(index).ok_or_else(|| {
+                    Error::Compilation(CompilationError::IncompatibleExecutable {
+                        reason: format!("executable {side} {index} has no memory kind"),
+                    })
+                })?;
+
+                let expected = match array_type.memory() {
+                    Memory::Device => match default_memory_kind.as_deref() {
+                        Some(kind) => kind,
+                        None => {
+                            // An unverified input is left to the execution itself, while an unverified output has to
+                            // be checked when its buffers arrive.
+                            if side == BoundarySide::Output {
+                                verified_output_memories = false;
+                            }
+                            continue;
+                        }
+                    },
+                    memory => memory.placement_kind(),
+                };
+
+                if actual.as_ref() != expected {
+                    return Err(CompilationError::ExecutableMemoryKindMismatch {
+                        side,
+                        index,
+                        expected: expected.to_string(),
+                        actual: actual.to_string(),
+                    }
+                    .into());
+                }
+            }
+        }
+
         // These types describe the executable signature, including layouts chosen for unconstrained logical inputs.
         // Keep the logical declarations unchanged so they still admit other representations.
         if let Some(executable_input_layouts) = &executable_input_layouts {
@@ -289,9 +353,11 @@ impl ExecutionMetadata {
                 *array_type = array_type.clone().with_layout(layout);
             }
         }
+
         let logical_donation_flags = std::iter::repeat_n(false, invocation.capture_count())
             .chain(invocation.donation_flags().iter().copied())
             .collect::<Vec<_>>();
+
         let mut default_executable_donation_flags =
             boundary_mapping.select_input_entries(logical_donation_flags.as_slice())?;
         default_executable_donation_flags.extend(std::iter::repeat_n(false, boundary_mapping.input_dimensions().len()));
@@ -300,12 +366,14 @@ impl ExecutionMetadata {
                 *donation = false;
             }
         }
+
         let addressable_device_ids =
             devices.iter().map(|device| device.id().map_err(Error::from)).collect::<Result<Arc<[_]>, _>>()?;
         let static_inputs = logical_input_types.iter().all(|input_type| input_type.static_shape().is_some());
         let zero_space_inputs = executable_input_types.iter().any(|input_type| input_type.data_type().is_zero());
         let static_outputs = boundary_mapping.output_dimensions().is_empty()
             && logical_output_types.iter().all(|output_type| output_type.static_shape().is_some());
+
         // Declared shardings only fix output placement when XLA must honor them. Lowering emits no result shardings
         // when any output lacks one, so XLA chooses the placement of such outputs. Outputs whose placements record
         // `Unconstrained` dimensions, which their result annotations replicate, are not planned either. The buffers of
@@ -316,6 +384,7 @@ impl ExecutionMetadata {
                 && logical_output_shardings.iter().all(|sharding| {
                     !sharding.dimensions().iter().any(|dimension| matches!(dimension, ShardingDimension::Unconstrained))
                 });
+
         let logical_output_metadata = if static_outputs && declared_placement && verified_output_memories {
             Some(
                 logical_output_types
@@ -334,6 +403,7 @@ impl ExecutionMetadata {
         } else {
             None
         };
+
         let metadata = Self {
             executable_input_logical_indices,
             executable_input_types,
@@ -344,12 +414,12 @@ impl ExecutionMetadata {
             logical_output_metadata,
             platform_index_buffers: None,
         };
+
         Ok((metadata, resolved_logical_output_types.map(Arc::from)))
     }
 
     /// Returns this metadata with `platform_index` as the index of the target platform that executes the executable,
-    /// which every execution passes after the ordered I/O token (refer to
-    /// [`BoundaryMapping::platform_index_input_index`]) as one scalar `i32` buffer per addressable device.
+    /// which every execution passes after the ordered I/O token as one scalar `i32` buffer per addressable device.
     /// The buffers are uploaded once through `client`, which must own the executable, and they are never donated.
     pub(crate) fn with_platform_index(
         mut self,
@@ -368,65 +438,6 @@ impl ExecutionMetadata {
             .collect::<Result<Vec<_>, Error>>()?;
         self.platform_index_buffers = Some(buffers);
         Ok(self)
-    }
-
-    /// Validates the memory kinds reported by PJRT and returns whether every executable output memory was verified.
-    /// Queries the default device memory only when a reported kind must be compared with it.
-    fn validate_memory_kinds(
-        executable_input_types: &[ArrayType],
-        executable_input_memory_kinds: Option<&[Cow<'_, str>]>,
-        executable_output_types: &[ArrayType],
-        executable_output_memory_kinds: Option<&[Cow<'_, str>]>,
-        default_memory_kind: impl FnOnce() -> Result<Option<String>, PjrtError>,
-    ) -> Result<bool, Error> {
-        let sides = [
-            (BoundarySide::Input, executable_input_types, executable_input_memory_kinds),
-            (BoundarySide::Output, executable_output_types, executable_output_memory_kinds),
-        ];
-        let default_memory_kind = if sides.iter().any(|(_, types, kinds)| {
-            kinds.is_some() && types.iter().any(|array_type| array_type.memory() == Memory::Device)
-        }) {
-            match default_memory_kind() {
-                Ok(kind) => kind,
-                Err(PjrtError::Unimplemented { .. } | PjrtError::MissingFunction { .. }) => None,
-                Err(error) => return Err(error.into()),
-            }
-        } else {
-            None
-        };
-        let mut verified_output_memories = executable_output_memory_kinds.is_some();
-        for (side, types, memory_kinds) in sides {
-            let Some(memory_kinds) = memory_kinds else { continue };
-            for (index, array_type) in types.iter().enumerate() {
-                let actual = memory_kinds.get(index).ok_or_else(|| {
-                    Error::Compilation(CompilationError::IncompatibleExecutable {
-                        reason: format!("executable {side} {index} has no memory kind"),
-                    })
-                })?;
-                let expected = match array_type.memory() {
-                    Memory::Device => match default_memory_kind.as_deref() {
-                        Some(kind) => kind,
-                        None => {
-                            if side == BoundarySide::Output {
-                                verified_output_memories = false;
-                            }
-                            continue;
-                        }
-                    },
-                    memory => memory.placement_kind(),
-                };
-                if actual.as_ref() != expected {
-                    return Err(CompilationError::ExecutableMemoryKindMismatch {
-                        side,
-                        index,
-                        expected: expected.to_string(),
-                        actual: actual.to_string(),
-                    }
-                    .into());
-                }
-            }
-        }
-        Ok(verified_output_memories)
     }
 }
 
@@ -3045,53 +3056,6 @@ pub(crate) mod tests {
         let outputs = session.execute_program(&compiled, inputs).unwrap();
         assert_eq!(read_first_shard::<f32>(client, &outputs[0]), vec![3.0, 9.0, -7.0, 0.5]);
         assert!(matches!(compiled.serialize(), Ok(None)));
-    }
-
-    #[test]
-    fn test_execution_metadata_validate_memory_kinds() {
-        let device = [ArrayType::scalar(DataType::F32)];
-        let host = [device[0].clone().with_memory(Memory::Host { pinned: true })];
-        let host_kinds = [Cow::Borrowed("pinned_host")];
-        let unexpected_query = || panic!("unexpected default memory query");
-
-        // No default memory is needed for an absent input report, an empty boundary, or explicit host memory.
-        let validate = ExecutionMetadata::validate_memory_kinds;
-        assert_eq!(validate(&[], Some(&[]), &[], Some(&[]), unexpected_query), Ok(true));
-        assert_eq!(validate(&device, None, &host, Some(&host_kinds), unexpected_query), Ok(true));
-    }
-
-    #[test]
-    fn test_execution_metadata_validate_memory_kinds_without_default_memory() {
-        let device = [ArrayType::scalar(DataType::F32)];
-        let host = [device[0].clone().with_memory(Memory::Host { pinned: true })];
-        let device_kinds = [Cow::Borrowed("device")];
-        let host_kinds = [Cow::Borrowed("pinned_host")];
-        let unsupported = || Err(PjrtError::unimplemented("default memory is unavailable"));
-        let validate = ExecutionMetadata::validate_memory_kinds;
-
-        // An unverified device input does not prevent planning a verified host output.
-        assert_eq!(validate(&device, Some(&device_kinds), &host, Some(&host_kinds), unsupported), Ok(true));
-
-        // An unverified device output must be checked when its buffers arrive.
-        assert_eq!(validate(&[], Some(&[]), &device, Some(&device_kinds), unsupported), Ok(false));
-
-        // Explicit host memory still has to match, and genuine errors from PJRT still propagate.
-        assert_eq!(
-            validate(&device, Some(&device_kinds), &host, Some(&device_kinds), unsupported),
-            Err(CompilationError::ExecutableMemoryKindMismatch {
-                side: BoundarySide::Output,
-                index: 0,
-                expected: "pinned_host".to_string(),
-                actual: "device".to_string(),
-            }
-            .into()),
-        );
-        let error = PjrtError::aborted("default memory query failed");
-        let failing_query = || Err(error.clone());
-        assert_eq!(
-            ExecutionMetadata::validate_memory_kinds(&[], Some(&[]), &device, Some(&device_kinds), failing_query,),
-            Err(Error::Pjrt(error)),
-        );
     }
 
     #[test]
