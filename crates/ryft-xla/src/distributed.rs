@@ -543,50 +543,6 @@ impl DistributedCompilationArtifactExchange {
         self.key(key, format!("chunk/{}/{index:016x}", hex::encode(checksum)).as_bytes())
     }
 
-    /// Decodes the stored `manifest` of a key and returns it when it describes an artifact that this process can
-    /// receive.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CompilationArtifactExchangeError::LeaderFailed`] for the manifest of a terminal failure, and
-    /// [`CompilationArtifactExchangeError::Incompatible`] for one that cannot be decoded, that uses another schema
-    /// version, or whose artifact exceeds the bounds of this exchange. The records of a key never change once they
-    /// are stored, so such a manifest stays unusable however often it is read, and callers do not retry it.
-    fn artifact_manifest(
-        &self,
-        manifest: &[u8],
-    ) -> Result<CompilationArtifactManifest, CompilationArtifactExchangeError> {
-        let manifest: CompilationArtifactManifest =
-            serde_json::from_slice(manifest).map_err(|error| CompilationArtifactExchangeError::Incompatible {
-                message: format!("failed to decode artifact manifest: {error}"),
-            })?;
-
-        if manifest.schema_version != ARTIFACT_EXCHANGE_SCHEMA_VERSION {
-            return Err(CompilationArtifactExchangeError::Incompatible {
-                message: format!("unsupported compiled artifact exchange schema {}", manifest.schema_version),
-            });
-        }
-
-        if let Some(message) = manifest.failure {
-            return Err(CompilationArtifactExchangeError::LeaderFailed { message });
-        }
-
-        let size = usize::try_from(manifest.size).map_err(|_| CompilationArtifactExchangeError::Incompatible {
-            message: "compiled artifact size overflows `usize`".to_string(),
-        })?;
-        let chunk_count =
-            usize::try_from(manifest.chunk_count).map_err(|_| CompilationArtifactExchangeError::Incompatible {
-                message: "compiled artifact chunk count overflows `usize`".to_string(),
-            })?;
-        if size > self.maximum_artifact_size || chunk_count != size.div_ceil(self.chunk_size) {
-            return Err(CompilationArtifactExchangeError::Incompatible {
-                message: "compiled artifact manifest exceeds configured bounds".to_string(),
-            });
-        }
-
-        Ok(manifest)
-    }
-
     /// Stores `value` under `key` unless a value is already stored there, in which case the stored value is kept.
     /// The coordination store never overwrites values, and the leader legitimately writes the same record more than
     /// once, for example when it compiles a program again after evicting it from its in-memory cache.
@@ -792,10 +748,38 @@ impl CompilationArtifactExchange for DistributedCompilationArtifactExchange {
             Err(error) => return Err(CompilationArtifactExchangeError::Failed { message: error.to_string() }),
         };
 
-        // The chunks of a key never change once they are stored, so chunks that differ from their manifest are
-        // reported as incompatible below, and only failures of the transport are reported as failures.
-        let manifest = self.artifact_manifest(manifest.as_slice())?;
-        let (size, chunk_count) = (manifest.size as usize, manifest.chunk_count as usize);
+        // The store never overwrites a manifest or its chunks. A stored record that fails decoding or validation
+        // therefore returns `Incompatible`, which tells callers that retrying the read cannot help.
+        let manifest: CompilationArtifactManifest =
+            serde_json::from_slice(&manifest).map_err(|error| CompilationArtifactExchangeError::Incompatible {
+                message: format!("failed to decode artifact manifest: {error}"),
+            })?;
+
+        if manifest.schema_version != ARTIFACT_EXCHANGE_SCHEMA_VERSION {
+            return Err(CompilationArtifactExchangeError::Incompatible {
+                message: format!("unsupported compiled artifact exchange schema {}", manifest.schema_version),
+            });
+        }
+
+        // A terminal failure occupies the manifest key and has no chunks to read.
+        if let Some(message) = manifest.failure {
+            return Err(CompilationArtifactExchangeError::LeaderFailed { message });
+        }
+
+        // Check that the declared size and chunk count fit this process and the exchange limits before allocating
+        // the artifact buffer or reading any chunks.
+        let size = usize::try_from(manifest.size).map_err(|_| CompilationArtifactExchangeError::Incompatible {
+            message: "compiled artifact size overflows `usize`".to_string(),
+        })?;
+        let chunk_count =
+            usize::try_from(manifest.chunk_count).map_err(|_| CompilationArtifactExchangeError::Incompatible {
+                message: "compiled artifact chunk count overflows `usize`".to_string(),
+            })?;
+        if size > self.maximum_artifact_size || chunk_count != size.div_ceil(self.chunk_size) {
+            return Err(CompilationArtifactExchangeError::Incompatible {
+                message: "compiled artifact manifest exceeds configured bounds".to_string(),
+            });
+        }
 
         // The chunks are published before the manifest, so they are stored once the manifest is, and a lookup with a
         // zero `timeout` reads them all without waiting. A positive `timeout` bounds the whole transfer, so no chunk
