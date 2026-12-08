@@ -2592,7 +2592,7 @@ pub(crate) mod tests {
     fn test_kernel_operation_partial_evaluation_qualification_operations() {
         // `PartialEvaluationContext::new` defaults to `ReferencePlacement::Execute`. Qualification-only kernel
         // operations and target extensions must still residualize, even when all of their inputs are known, instead of
-        // executing on the host and failing with `RequiresQualification` or `MalformedProgram`.
+        // executing on the host and failing with `RequiresKernelInvocation` or `MalformedProgram`.
         let context =
             PartialEvaluationContext::new(EagerContext::<ArrayIrValue<Array>, KernelOperation<TestExtension>>::new());
         assert_eq!(context.reference_placement(), ReferencePlacement::Execute);

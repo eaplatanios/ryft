@@ -24,9 +24,8 @@
 //! its `other` input, whereas a store writes and an atomic additive update accumulates only into active elements. A
 //! mask never authorizes an out-of-bounds reference view, because the reference view itself must be valid. Under kernel
 //! qualification, the interpreter intersects each mask with the validity of the accessed window, so a masked access
-//! never touches the padding elements of a window with
-//! [`BoundaryPolicy::Masked`](crate::mappings::BoundaryPolicy::Masked). An unmasked read of such a window that includes
-//! padding fails with [`KernelMemoryError::UnmaskedWindowAccess`] instead.
+//! never touches the padding elements of a window with [`BoundaryPolicy::Masked`](crate::BoundaryPolicy::Masked). An
+//! unmasked read of such a window that includes padding fails with [`KernelMemoryError::UnmaskedWindowAccess`] instead.
 //!
 //! # Window Validity
 //!
@@ -44,15 +43,18 @@
 //!
 //! # Qualification
 //!
-//! Scratch storage, window validity, and asynchronous copies depend on the kernel invocation that owns them (i.e., its
-//! region scope, grid point, and pending copies). [`ScratchOperation`], [`WindowMaskOperation`],
-//! [`AsyncCopyOperation`], and [`WaitOperation`] are therefore meaningful only under kernel qualification, and their
-//! ordinary interpretation fails with [`KernelMemoryError::RequiresQualification`]. The masked accesses also have an
+//! Scratch storage, window validity, and asynchronous copies depend on the kernel invocation that owns them
+//! (i.e., its region scope, grid point, and pending copies). [`ScratchOperation`], [`WindowMaskOperation`],
+//! [`AsyncCopyOperation`], and [`WaitOperation`] must therefore run inside a kernel call. Ordinary interpretation of
+//! these operations fails with [`KernelMemoryError::RequiresKernelInvocation`]. The masked accesses also have an
 //! ordinary eager interpretation over [`ArrayReference`]s.
 
 use std::borrow::Cow;
 use std::fmt::Display;
 use std::sync::{LazyLock, Mutex};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use ryft_core::macros::{check_count, check_types};
 use ryft_core::programs::serialization::{
@@ -65,10 +67,6 @@ use ryft_core::{
     ReferenceAccessOperation, ReferenceEffect, ReferenceTransform, ReferenceType, RegionInterface, SerializedArrayType,
     ShardingDimension, Type, TypeError, TypeIdentityRenaming, Typed, infer_reference_view_type,
 };
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
-
-// TODO(eaplatanios): Review this module.
 
 /// Errors encountered when declaring or accessing kernel memory.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
@@ -76,8 +74,8 @@ pub enum KernelMemoryError {
     #[error("kernel operation `{operation}` accesses an invalid window element without a mask")]
     UnmaskedWindowAccess { operation: &'static str },
 
-    #[error("kernel operation `{operation}` requires a qualified invocation")]
-    RequiresQualification { operation: &'static str },
+    #[error("kernel operation `{operation}` must run inside a kernel call")]
+    RequiresKernelInvocation { operation: &'static str },
 
     #[error("`{SCRATCH_OPERATION_NAME}` alignment `{alignment}` must be a positive power of two")]
     InvalidAlignment { alignment: usize },
@@ -89,10 +87,9 @@ pub enum KernelMemoryError {
 /// Canonical operation name for [`ScratchOperation`].
 pub const SCRATCH_OPERATION_NAME: &str = "scratch";
 
-/// Allocates logically uninitialized storage scoped to the enclosing kernel region. Reads require a preceding
-/// definite write to every selected element, because physical initialization by a reference interpreter does not
-/// establish logical initialization. Reference analysis enforces the lifetime of the allocation and prevents it from
-/// escaping.
+/// Allocates logically uninitialized storage scoped to the enclosing kernel region. Reads require a preceding definite
+/// write to every selected element, because physical initialization by a reference interpreter does not establish
+/// logical initialization. Reference analysis enforces the lifetime of the allocation and prevents it from escaping.
 ///
 /// The canonical [`ArrayType`] of the referent carries its shape, layout, and memory placement. The alignment is a
 /// minimum byte alignment required of native storage, which the abstract reference interpreter does not observe because
@@ -120,27 +117,21 @@ impl ScratchOperation {
         if !alignment.is_power_of_two() {
             return Err(KernelMemoryError::InvalidAlignment { alignment });
         }
+
         if matches!(referent.data_type(), DataType::Token | DataType::Zero) {
             return Err(KernelMemoryError::Program(
                 TypeError::invalid(format!(
-                    "`{SCRATCH_OPERATION_NAME}` referent element data type `{}` must be physical",
+                    "`{}` referent element data type `{}` must be physical",
+                    SCRATCH_OPERATION_NAME,
                     referent.data_type(),
                 ))
                 .into(),
             ));
         }
-        ArrayAddressing::new(referent.clone())?;
-        Ok(Self { referent, alignment })
-    }
 
-    /// Reconstructs and validates a [`ScratchOperation`] from its [`SerializedScratchOperation`] wire representation
-    /// using `decoder`.
-    pub(crate) fn decode(
-        wire: SerializedScratchOperation,
-        decoder: &SerializationDecoder,
-    ) -> Result<Self, SerializationError> {
-        let referent = ArrayType::decode(wire.referent, decoder)?;
-        Self::new(referent, wire.alignment).map_err(|error| SerializationError::Program(ProgramError::custom(error)))
+        ArrayAddressing::new(referent.clone())?;
+
+        Ok(Self { referent, alignment })
     }
 
     /// Returns the canonical array type allocated by this operation.
@@ -156,15 +147,28 @@ impl ScratchOperation {
     }
 
     /// Encodes this [`ScratchOperation`] into its [`SerializedScratchOperation`] wire representation using `encoder`.
+    #[inline]
     pub(crate) fn encode(
         &self,
         encoder: &mut SerializationEncoder,
     ) -> Result<SerializedScratchOperation, SerializationError> {
         Ok(SerializedScratchOperation { referent: self.referent.encode(encoder)?, alignment: self.alignment })
     }
+
+    /// Reconstructs and validates a [`ScratchOperation`] from its [`SerializedScratchOperation`] wire representation
+    /// using `decoder`.
+    #[inline]
+    pub(crate) fn decode(
+        wire: SerializedScratchOperation,
+        decoder: &SerializationDecoder,
+    ) -> Result<Self, SerializationError> {
+        let referent = ArrayType::decode(wire.referent, decoder)?;
+        Self::new(referent, wire.alignment).map_err(|error| SerializationError::Program(ProgramError::custom(error)))
+    }
 }
 
 impl Display for ScratchOperation {
+    #[inline]
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.render(formatter, 0)
     }
@@ -173,6 +177,7 @@ impl Display for ScratchOperation {
 impl Operation for ScratchOperation {
     type Type = ArrayIrType;
 
+    #[inline]
     fn name(&self) -> &'static str {
         SCRATCH_OPERATION_NAME
     }
@@ -191,13 +196,16 @@ impl Operation for ScratchOperation {
         static EFFECTS: LazyLock<Effects> = LazyLock::new(|| {
             Effects::new(EffectClasses::NONE, vec![ReferenceEffect::Allocate { output_index: 0 }]).unwrap()
         });
+
         Cow::Borrowed(&EFFECTS)
     }
 
+    #[inline]
     fn rename_type_identities(&self, renaming: &TypeIdentityRenaming<DimensionVariable>) -> Result<Self, TypeError> {
         Ok(Self { referent: self.referent.rename_identities(renaming)?, alignment: self.alignment })
     }
 
+    #[inline]
     fn render(&self, formatter: &mut std::fmt::Formatter<'_>, indentation: usize) -> std::fmt::Result {
         OperationFormatter::new(formatter, indentation, self.name())?
             .bracketed(|operation| operation.field("alignment", self.alignment))
@@ -207,10 +215,12 @@ impl Operation for ScratchOperation {
 impl ReferenceAccessOperation for ScratchOperation {
     type Transform = ArrayReferenceTransform;
 
+    #[inline]
     fn base_input_count(&self) -> usize {
         0
     }
 
+    #[inline]
     fn reference_access_descriptor(
         &self,
         _input_index: usize,
@@ -224,7 +234,7 @@ impl ReferenceAccessOperation for ScratchOperation {
         _transforms: Vec<ArrayReferenceTransform>,
     ) -> Result<Self, ProgramError> {
         Err(ProgramError::UnsupportedOperation {
-            message: format!("`{}` cannot replace the reference transforms at input {input_index}", self.name()),
+            message: format!("`{}` cannot replace the reference transforms at input {}", self.name(), input_index),
         })
     }
 }
@@ -236,27 +246,26 @@ impl<C: Domain<Type = ArrayIrType>> InterpretableOperation<C> for ScratchOperati
         _driver: &D,
         _inputs: &[C::Value],
     ) -> Result<Vec<C::Value>, ProgramError> {
-        Err(ProgramError::custom(KernelMemoryError::RequiresQualification { operation: self.name() }))
+        Err(ProgramError::custom(KernelMemoryError::RequiresKernelInvocation { operation: self.name() }))
     }
 }
 
 /// Canonical operation name for [`MaskedLoadOperation`].
 pub const MASKED_LOAD_OPERATION_NAME: &str = "masked_load";
 
-/// Loads the active elements of a reference and returns `other` for its inactive elements.
-///
-/// The base inputs are `(reference, mask, other)`, followed by the transform bindings. The Boolean mask has exactly the
-/// shape of the selected referent, and `other` has exactly its type, so broadcasting and padding must be explicit. The
-/// reference view itself must be valid, because a mask does not authorize an out-of-bounds reference view, and inactive
-/// elements never access storage.
+/// Loads the active elements of a reference and returns `other` for its inactive elements. The base inputs are
+/// `(reference, mask, other)`, followed by the transform bindings. The Boolean mask has exactly the shape of the
+/// selected referent, and `other` has exactly its type, so broadcasting and padding must be explicit. The reference
+/// view itself must be valid, because a mask does not authorize an out-of-bounds reference view, and inactive elements
+/// never access storage.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct MaskedLoadOperation {
-    /// Refer to the documentation of [`Self::transforms`].
+    /// Transforms applied to the reference input.
     transforms: Vec<ArrayReferenceTransform>,
 }
 
 impl MaskedLoadOperation {
-    /// Creates an access of the whole reference.
+    /// Creates a [`MaskedLoadOperation`] for a whole reference.
     #[inline]
     pub const fn new() -> Self {
         Self { transforms: Vec::new() }
@@ -277,6 +286,7 @@ impl MaskedLoadOperation {
 }
 
 impl Display for MaskedLoadOperation {
+    #[inline]
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.render(formatter, 0)
     }
@@ -285,10 +295,12 @@ impl Display for MaskedLoadOperation {
 impl Operation for MaskedLoadOperation {
     type Type = ArrayIrType;
 
+    #[inline]
     fn name(&self) -> &'static str {
         MASKED_LOAD_OPERATION_NAME
     }
 
+    #[inline]
     fn infer_output_types(
         &self,
         input_types: &[ArrayIrType],
@@ -307,6 +319,7 @@ impl Operation for MaskedLoadOperation {
             )
             .unwrap()
         });
+
         Cow::Borrowed(&EFFECTS)
     }
 
@@ -323,6 +336,7 @@ impl Operation for MaskedLoadOperation {
 impl ReferenceAccessOperation for MaskedLoadOperation {
     type Transform = ArrayReferenceTransform;
 
+    #[inline]
     fn base_input_count(&self) -> usize {
         3
     }
@@ -346,7 +360,7 @@ impl ReferenceAccessOperation for MaskedLoadOperation {
     ) -> Result<Self, ProgramError> {
         if input_index != 0 {
             return Err(ProgramError::InvalidArgument {
-                message: format!("`{}` has no reference access at input {input_index}", self.name()),
+                message: format!("`{}` has no reference access at input {}", self.name(), input_index),
             });
         }
         Ok(self.clone().with_transforms(transforms))
@@ -370,12 +384,15 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
             &self.transforms,
             ReferenceAccessMode::Read,
         )?;
+
         let [ArrayIrValue::Reference(reference), ArrayIrValue::Array(mask), ArrayIrValue::Array(other)] = &inputs[..3]
         else {
             unreachable!()
         };
+
         let reference = reference.with_transforms(&self.transforms, &inputs[3..])?;
         let output = interpret_masked_memory(&reference, mask, None, Some(other), &expected_referent)?;
+
         Ok(output.into_iter().map(ArrayIrValue::Array).collect())
     }
 }
@@ -383,20 +400,19 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
 /// Canonical operation name for [`MaskedStoreOperation`].
 pub const MASKED_STORE_OPERATION_NAME: &str = "masked_store";
 
-/// Writes the active elements of a reference, preserving every inactive element.
-///
-/// The base inputs are `(reference, value, mask)`, followed by the transform bindings. The Boolean mask has exactly the
-/// shape of the selected referent, and `value` has exactly its type, so broadcasting and padding must be explicit. The
-/// reference view itself must be valid, because a mask does not authorize an out-of-bounds reference view, and inactive
-/// elements never access storage.
+/// Writes the active elements of a reference, preserving every inactive element. The base inputs are
+/// `(reference, value, mask)`, followed by the transform bindings. The Boolean mask has exactly the shape of the
+/// selected referent, and `value` has exactly its type, so broadcasting and padding must be explicit. The reference
+/// view itself must be valid, because a mask does not authorize an out-of-bounds reference view, and inactive elements
+/// never access storage.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct MaskedStoreOperation {
-    /// Refer to the documentation of [`Self::transforms`].
+    /// Transforms applied to the reference input.
     transforms: Vec<ArrayReferenceTransform>,
 }
 
 impl MaskedStoreOperation {
-    /// Creates an access of the whole reference.
+    /// Creates a [`MaskedStoreOperation`] for a whole reference.
     #[inline]
     pub const fn new() -> Self {
         Self { transforms: Vec::new() }
@@ -417,6 +433,7 @@ impl MaskedStoreOperation {
 }
 
 impl Display for MaskedStoreOperation {
+    #[inline]
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.render(formatter, 0)
     }
@@ -425,10 +442,12 @@ impl Display for MaskedStoreOperation {
 impl Operation for MaskedStoreOperation {
     type Type = ArrayIrType;
 
+    #[inline]
     fn name(&self) -> &'static str {
         MASKED_STORE_OPERATION_NAME
     }
 
+    #[inline]
     fn infer_output_types(
         &self,
         input_types: &[ArrayIrType],
@@ -446,6 +465,7 @@ impl Operation for MaskedStoreOperation {
             )
             .unwrap()
         });
+
         Cow::Borrowed(&EFFECTS)
     }
 
@@ -462,6 +482,7 @@ impl Operation for MaskedStoreOperation {
 impl ReferenceAccessOperation for MaskedStoreOperation {
     type Transform = ArrayReferenceTransform;
 
+    #[inline]
     fn base_input_count(&self) -> usize {
         3
     }
@@ -485,7 +506,7 @@ impl ReferenceAccessOperation for MaskedStoreOperation {
     ) -> Result<Self, ProgramError> {
         if input_index != 0 {
             return Err(ProgramError::InvalidArgument {
-                message: format!("`{}` has no reference access at input {input_index}", self.name()),
+                message: format!("`{}` has no reference access at input {}", self.name(), input_index),
             });
         }
         Ok(self.clone().with_transforms(transforms))
@@ -509,12 +530,15 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
             &self.transforms,
             ReferenceAccessMode::Write,
         )?;
+
         let [ArrayIrValue::Reference(reference), ArrayIrValue::Array(value), ArrayIrValue::Array(mask)] = &inputs[..3]
         else {
             unreachable!()
         };
+
         let reference = reference.with_transforms(&self.transforms, &inputs[3..])?;
         let output = interpret_masked_memory(&reference, mask, Some(value), None, &expected_referent)?;
+
         Ok(output.into_iter().map(ArrayIrValue::Array).collect())
     }
 }
@@ -523,19 +547,18 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
 pub const MASKED_SWAP_OPERATION_NAME: &str = "masked_swap";
 
 /// Replaces the active elements of a reference and returns their old values, using `other` for its inactive elements.
-///
 /// The base inputs are `(reference, value, mask, other)`, followed by the transform bindings. The Boolean mask has
 /// exactly the shape of the selected referent, and `value` and `other` have exactly its type, so broadcasting and
 /// padding must be explicit. The reference view itself must be valid, because a mask does not authorize an
 /// out-of-bounds reference view, and inactive elements never access storage.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct MaskedSwapOperation {
-    /// Refer to the documentation of [`Self::transforms`].
+    /// Transforms applied to the reference input.
     transforms: Vec<ArrayReferenceTransform>,
 }
 
 impl MaskedSwapOperation {
-    /// Creates an access of the whole reference.
+    /// Creates a [`MaskedSwapOperation`] for the whole reference.
     #[inline]
     pub const fn new() -> Self {
         Self { transforms: Vec::new() }
@@ -556,6 +579,7 @@ impl MaskedSwapOperation {
 }
 
 impl Display for MaskedSwapOperation {
+    #[inline]
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.render(formatter, 0)
     }
@@ -564,10 +588,12 @@ impl Display for MaskedSwapOperation {
 impl Operation for MaskedSwapOperation {
     type Type = ArrayIrType;
 
+    #[inline]
     fn name(&self) -> &'static str {
         MASKED_SWAP_OPERATION_NAME
     }
 
+    #[inline]
     fn infer_output_types(
         &self,
         input_types: &[ArrayIrType],
@@ -592,6 +618,7 @@ impl Operation for MaskedSwapOperation {
             )
             .unwrap()
         });
+
         Cow::Borrowed(&EFFECTS)
     }
 
@@ -608,6 +635,7 @@ impl Operation for MaskedSwapOperation {
 impl ReferenceAccessOperation for MaskedSwapOperation {
     type Transform = ArrayReferenceTransform;
 
+    #[inline]
     fn base_input_count(&self) -> usize {
         4
     }
@@ -631,7 +659,7 @@ impl ReferenceAccessOperation for MaskedSwapOperation {
     ) -> Result<Self, ProgramError> {
         if input_index != 0 {
             return Err(ProgramError::InvalidArgument {
-                message: format!("`{}` has no reference access at input {input_index}", self.name()),
+                message: format!("`{}` has no reference access at input {}", self.name(), input_index),
             });
         }
         Ok(self.clone().with_transforms(transforms))
@@ -655,6 +683,7 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
             &self.transforms,
             ReferenceAccessMode::ReadWrite,
         )?;
+
         let [
             ArrayIrValue::Reference(reference),
             ArrayIrValue::Array(value),
@@ -664,11 +693,15 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
         else {
             unreachable!()
         };
+
         let reference = reference.with_transforms(&self.transforms, &inputs[4..])?;
         let output = interpret_masked_memory(&reference, mask, Some(value), Some(other), &expected_referent)?;
+
         Ok(output.into_iter().map(ArrayIrValue::Array).collect())
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Canonical operation name for [`MaskedAtomicAddUpdateOperation`].
 pub const MASKED_ATOMIC_ADD_UPDATE_OPERATION_NAME: &str = "masked_atomic_add_update";
@@ -987,7 +1020,7 @@ impl<C: Domain<Type = ArrayIrType>> InterpretableOperation<C> for WindowMaskOper
         _driver: &D,
         _inputs: &[C::Value],
     ) -> Result<Vec<C::Value>, ProgramError> {
-        Err(ProgramError::custom(KernelMemoryError::RequiresQualification { operation: self.name() }))
+        Err(ProgramError::custom(KernelMemoryError::RequiresKernelInvocation { operation: self.name() }))
     }
 }
 
@@ -1184,7 +1217,7 @@ impl<C: Domain<Type = ArrayIrType>> InterpretableOperation<C> for AsyncCopyOpera
         _driver: &D,
         _inputs: &[C::Value],
     ) -> Result<Vec<C::Value>, ProgramError> {
-        Err(ProgramError::custom(KernelMemoryError::RequiresQualification { operation: self.name() }))
+        Err(ProgramError::custom(KernelMemoryError::RequiresKernelInvocation { operation: self.name() }))
     }
 }
 
@@ -1283,7 +1316,7 @@ impl<C: Domain<Type = ArrayIrType>> InterpretableOperation<C> for WaitOperation 
         _driver: &D,
         _inputs: &[C::Value],
     ) -> Result<Vec<C::Value>, ProgramError> {
-        Err(ProgramError::custom(KernelMemoryError::RequiresQualification { operation: self.name() }))
+        Err(ProgramError::custom(KernelMemoryError::RequiresKernelInvocation { operation: self.name() }))
     }
 }
 
@@ -1481,8 +1514,8 @@ mod tests {
             ),
         );
         assert_eq!(
-            KernelMemoryError::RequiresQualification { operation: SCRATCH_OPERATION_NAME }.to_string(),
-            format!("kernel operation `{SCRATCH_OPERATION_NAME}` requires a qualified invocation"),
+            KernelMemoryError::RequiresKernelInvocation { operation: SCRATCH_OPERATION_NAME }.to_string(),
+            format!("kernel operation `{SCRATCH_OPERATION_NAME}` must run inside a kernel call"),
         );
         assert_eq!(
             KernelMemoryError::InvalidAlignment { alignment: 3 }.to_string(),
@@ -1619,11 +1652,13 @@ mod tests {
     }
 
     #[test]
-    fn test_scratch_operation_interpretation_requires_qualification() {
+    fn test_scratch_operation_interpretation_requires_kernel_invocation() {
         let context = EagerContext::<ArrayIrValue<Array>, KernelOperation>::new();
         assert_eq!(
             context.bind(ScratchOperation::new(ArrayType::scalar(DataType::I32), 4).unwrap(), vec![], &[]),
-            Err(ProgramError::custom(KernelMemoryError::RequiresQualification { operation: SCRATCH_OPERATION_NAME })),
+            Err(ProgramError::custom(KernelMemoryError::RequiresKernelInvocation {
+                operation: SCRATCH_OPERATION_NAME,
+            })),
         );
     }
 
@@ -2516,12 +2551,12 @@ mod tests {
     }
 
     #[test]
-    fn test_window_mask_operation_interpretation_requires_qualification() {
+    fn test_window_mask_operation_interpretation_requires_kernel_invocation() {
         let context = EagerContext::<ArrayIrValue<Array>, KernelOperation>::new();
         let reference = ArrayIrValue::Reference(ArrayReference::new(Array::vector(vec![1i32, 2]).unwrap()));
         assert_eq!(
             context.bind(WindowMaskOperation::new(), vec![], &[reference]),
-            Err(ProgramError::custom(KernelMemoryError::RequiresQualification {
+            Err(ProgramError::custom(KernelMemoryError::RequiresKernelInvocation {
                 operation: WINDOW_MASK_OPERATION_NAME,
             })),
         );
@@ -2697,13 +2732,13 @@ mod tests {
     }
 
     #[test]
-    fn test_async_copy_operation_interpretation_requires_qualification() {
+    fn test_async_copy_operation_interpretation_requires_kernel_invocation() {
         let context = EagerContext::<ArrayIrValue<Array>, KernelOperation>::new();
         let source = ArrayIrValue::Reference(ArrayReference::new(Array::scalar(1i32).unwrap()));
         let destination = ArrayIrValue::Reference(ArrayReference::new(Array::scalar(0i32).unwrap()));
         assert_eq!(
             context.bind(AsyncCopyOperation::new(), vec![], &[source, destination]),
-            Err(ProgramError::custom(KernelMemoryError::RequiresQualification {
+            Err(ProgramError::custom(KernelMemoryError::RequiresKernelInvocation {
                 operation: ASYNC_COPY_OPERATION_NAME,
             })),
         );
@@ -2781,14 +2816,14 @@ mod tests {
     }
 
     #[test]
-    fn test_wait_operation_interpretation_requires_qualification() {
+    fn test_wait_operation_interpretation_requires_kernel_invocation() {
         let context = EagerContext::<ArrayIrValue<Array>, KernelOperation>::new();
         let token = ArrayIrValue::Reference(ArrayReference::new(
             Array::new(ArrayType::scalar(DataType::Token), vec![]).unwrap(),
         ));
         assert_eq!(
             context.bind(WaitOperation::new(), vec![], &[token]),
-            Err(ProgramError::custom(KernelMemoryError::RequiresQualification { operation: WAIT_OPERATION_NAME })),
+            Err(ProgramError::custom(KernelMemoryError::RequiresKernelInvocation { operation: WAIT_OPERATION_NAME })),
         );
     }
 
@@ -3120,10 +3155,7 @@ mod tests {
         let decoded_viewed = serde_json::from_str::<WindowMaskOperation>(&viewed_json)?;
         let decoder = SerializationDecoder::new(Vec::new());
         decoder.reserve_records(MAXIMUM_SERIALIZED_RECORDS - 3)?;
-        assert_eq!(
-            <KernelOperation>::decode(wire, &[], &decoder),
-            Ok(<KernelOperation>::WindowMask(viewed.clone())),
-        );
+        assert_eq!(<KernelOperation>::decode(wire, &[], &decoder), Ok(<KernelOperation>::WindowMask(viewed.clone())),);
         assert_eq!(
             decoder.reserve_records(1),
             Err(SerializationError::invalid(format!("record count exceeds {MAXIMUM_SERIALIZED_RECORDS}"))),
