@@ -851,8 +851,7 @@ impl ProfileGuidedProgram {
         match dispatch {
             ProfileGuidedProgramDispatch::WarmupBaseline => {
                 let mut attempt_guard = ProfileAttemptGuard::warmup(self);
-                let (execution, _) =
-                    session.execute_stateless_with_profiler(&executable, inputs, unprofiled, submitted);
+                let (execution, _) = session.execute_with_profiler(&executable, inputs, unprofiled, submitted);
                 let execution = execution?;
                 execution.fence().block_until_ready()?;
                 attempt_guard.warmup_succeeded();
@@ -862,8 +861,7 @@ impl ProfileGuidedProgram {
                 self.execute_with_profiling(session, &executable, inputs, &call)
             }
             ProfileGuidedProgramDispatch::Baseline | ProfileGuidedProgramDispatch::Optimized => {
-                let (execution, _) =
-                    session.execute_stateless_with_profiler(&executable, inputs, unprofiled, submitted);
+                let (execution, _) = session.execute_with_profiler(&executable, inputs, unprofiled, submitted);
                 let execution = execution?;
                 wait_for_unobservable_execution(&executable, &execution)?;
                 Ok(execution.into_output())
@@ -875,7 +873,11 @@ impl ProfileGuidedProgram {
     /// profiling slot. The flat `inputs` start with the captures, as in [`Self::execute`], and all inputs must be
     /// arrays. A program that spans several processes still runs its checkpoint, so all processes select the same
     /// executable.
-    pub(crate) fn execute_async(&self, session: &Session, inputs: Vec<Array>) -> Result<Execution<Vec<Array>>, Error> {
+    pub(crate) fn execute_async_using_arrays(
+        &self,
+        session: &Session,
+        inputs: Vec<Array>,
+    ) -> Result<Execution<Vec<Array>>, Error> {
         validate_effect_dispatch()?;
 
         if self.state.baseline.requires_stateful_call() {
@@ -886,7 +888,8 @@ impl ProfileGuidedProgram {
 
         let (_, executable, call) = self.claim_execution_dispatch(false)?;
         let (unprofiled, submitted) = (None::<fn(&Session) -> Option<()>>, || call.submitted());
-        session.execute_program_with_profiler(&executable, inputs, unprofiled, submitted).0
+
+        session.execute_with_profiler_using_arrays(&executable, inputs, unprofiled, submitted).0
     }
 
     /// Submits the active stateful executable asynchronously through `session` without blocking for device completion
@@ -1686,7 +1689,7 @@ impl ProfileGuidedProgram {
         call: &ProfileGuidedProgramCall<'_>,
     ) -> Result<Vec<Value>, Error> {
         let mut attempt_guard = ProfileAttemptGuard::profile(self);
-        let (execution, profiler) = session.execute_stateless_with_profiler(
+        let (execution, profiler) = session.execute_with_profiler(
             executable,
             inputs,
             Some(|session: &Session| self.start_profiler(session, &mut attempt_guard)),
@@ -6114,7 +6117,7 @@ mod tests {
                     Value::Array(input) => input,
                     _ => panic!("expected an array input"),
                 });
-                program.execute_async(session, inputs.collect()).map(|_| ())
+                program.execute_async_using_arrays(session, inputs.collect()).map(|_| ())
             },
             |program, session, inputs| program.execute_statefully(session, inputs).r#await().map(|_| ()),
             |program, session, inputs| program.execute_statefully_and_wait(session, inputs).map(|_| ()),
@@ -7897,9 +7900,9 @@ mod tests {
                 assert_eq!(agreement.decide(None), Ok(Ok(())));
             }
 
-            // Two-process non-blocking `execute_program_async` over `DistributedRuntime`: rank 0 submits and signals
-            // via the distributed key-value store before rank 1 even enters `execute_program_async`, proving call-0
-            // `/init` and async submission return without blocking for peer execution.
+            // Two-process non-blocking `execute_async_using_arrays` over `DistributedRuntime`: rank 0 submits and
+            // signals via the distributed key-value store before rank 1 even enters `execute_async_using_arrays`,
+            // proving call-0 `/init` and async submission return without blocking for peer execution.
             let zero_lowered =
                 stage::<(), (), _>(|()| (), (), CompilationOptions::new(domain_mesh(session.client(), "x", 2)))
                     .unwrap()
@@ -7920,12 +7923,12 @@ mod tests {
             .unwrap();
             let signal_key = b"ryft/test/rank0-execute-async-returned";
             if process_index == 0 {
-                let execution = async_guided.execute_async(&session, Vec::new()).unwrap();
+                let execution = async_guided.execute_async_using_arrays(&session, Vec::new()).unwrap();
                 runtime.key_value_store().put(signal_key, b"returned").unwrap();
                 assert_eq!(execution.block_until_ready().unwrap().len(), 0);
             } else {
                 assert_eq!(runtime.key_value_store().get(signal_key, timeout).unwrap(), b"returned");
-                let execution = async_guided.execute_async(&session, Vec::new()).unwrap();
+                let execution = async_guided.execute_async_using_arrays(&session, Vec::new()).unwrap();
                 assert_eq!(execution.block_until_ready().unwrap().len(), 0);
             }
             assert_eq!(async_guided.statistics().warmup_executions(), 0);

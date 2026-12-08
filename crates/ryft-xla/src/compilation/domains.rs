@@ -24,7 +24,7 @@ use crate::compilation::programs::{
     SessionConstantBinding,
 };
 use crate::compilation::{BoundaryPosition, BoundarySide, CompilationError};
-use crate::execution::validate_input_reduction;
+use crate::execution::{validate_input_reduction, wait_for_unobservable_execution};
 use crate::kernels::{KERNEL_SCHEMA_ATTRIBUTE, select_kernels};
 use crate::lowering::programs::{
     CallTraversal, OutputShardingSource, ProgramLoweringAnalysisExtension, ProgramSessionConstants,
@@ -1808,7 +1808,17 @@ impl CompilationDomain for Session {
     fn execute(&self, program: &CompiledProgram, inputs: Vec<Value>) -> Result<Vec<Value>, Self::Error> {
         match program.profile_guidance() {
             Some(guidance) => guidance.execute(self, inputs),
-            None => self.execute_stateless(program, inputs),
+            None => {
+                // A program without profile guidance starts no profiler and has nothing to tell about its submission.
+                let unprofiled = None::<fn(&Session) -> Option<()>>;
+                let execution = self.execute_with_profiler(program, inputs, unprofiled, || {}).0?;
+
+                // Output arrays carry their execution fence and the effect scope tracks effectful calls, so only a
+                // pure call with no outputs waits here to report its failures.
+                wait_for_unobservable_execution(program, &execution)?;
+
+                Ok(execution.into_output())
+            }
         }
     }
 }
@@ -2665,7 +2675,7 @@ mod tests {
                 .map(|binding| binding.input().to_array(&session).unwrap())
                 .collect::<Vec<_>>();
             inputs.extend([x.clone(), y.clone(), z.clone()]);
-            let outputs = session.execute_program(&compiled, inputs).unwrap();
+            let outputs = session.execute_using_arrays(&compiled, inputs).unwrap();
             assert_eq!(read_first_shard::<f32>(client, &outputs[0]), vec![4.0, 6.0]);
             assert_eq!(read_first_shard::<f32>(client, &outputs[1]), vec![4.0, 9.0, 16.0]);
             assert_eq!(read_first_shard::<f32>(client, &outputs[2]), vec![1.0, 4.0, 9.0, 16.0]);
@@ -2700,7 +2710,7 @@ mod tests {
                 .map(|binding| binding.input().to_array(&session).unwrap())
                 .collect::<Vec<_>>();
             inputs.extend([x.clone(), x.clone()]);
-            let outputs = session.execute_program(&compiled, inputs).unwrap();
+            let outputs = session.execute_using_arrays(&compiled, inputs).unwrap();
             assert_eq!(read_first_shard::<f32>(client, &outputs[0]), vec![4.0, 6.0]);
             assert_eq!(read_first_shard::<f32>(client, &outputs[1]), vec![9.0, 16.0]);
         }
@@ -2736,7 +2746,7 @@ mod tests {
             .map(|binding| binding.input().to_array(&session).unwrap())
             .collect::<Vec<_>>();
         inputs.extend([x, y, z]);
-        let outputs = session.execute_program(&compiled, inputs).unwrap();
+        let outputs = session.execute_using_arrays(&compiled, inputs).unwrap();
         assert_eq!(read_first_shard::<f32>(client, &outputs[0]), vec![4.0, 6.0]);
         assert_eq!(read_first_shard::<f32>(client, &outputs[1]), vec![4.0, 9.0, 16.0]);
         assert_eq!(read_first_shard::<f32>(client, &outputs[2]), vec![1.0, 4.0, 9.0, 16.0]);
@@ -3666,7 +3676,7 @@ mod tests {
             values_to_bytes::<f32>(&[1.0, 2.0, 3.0, 4.0]).as_slice(),
         )
         .unwrap();
-        let outputs = session.execute_program(&compiled, vec![input]).unwrap();
+        let outputs = session.execute_using_arrays(&compiled, vec![input]).unwrap();
         assert_eq!(outputs[0].copy_to_host().unwrap().elements::<f32>().unwrap(), vec![1.0, 3.0, 6.0, 10.0]);
     }
 
@@ -3721,7 +3731,7 @@ mod tests {
         let values = (0..16).collect::<Vec<i32>>();
         let input = Array::from_host_buffer(&session, input_type, mesh, Some(input_sharding), values_to_bytes(&values))
             .unwrap();
-        let outputs = session.execute_program(&compiled, vec![input]).unwrap();
+        let outputs = session.execute_using_arrays(&compiled, vec![input]).unwrap();
         assert_eq!(outputs[0].sharding(), &open_sharding);
         assert_eq!(
             outputs[0].shards().iter().map(|shard| shard.shape().to_string()).collect::<Vec<_>>(),
@@ -3798,7 +3808,7 @@ mod tests {
         let values = (0..16).collect::<Vec<i32>>();
         let input = Array::from_host_buffer(&session, input_type, mesh, Some(input_sharding), values_to_bytes(&values))
             .unwrap();
-        let outputs = session.execute_program(&compiled, vec![input]).unwrap();
+        let outputs = session.execute_using_arrays(&compiled, vec![input]).unwrap();
         assert_eq!(outputs[0].sharding(), &output_sharding);
         assert_eq!(
             outputs[0].shards().iter().map(|shard| shard.shape().to_string()).collect::<Vec<_>>(),
@@ -3879,7 +3889,7 @@ mod tests {
                 input.shards().iter().map(|shard| shard.shape().to_string()).collect::<Vec<_>>(),
                 vec!["[2, 4]", "[2, 4]", "[2, 4]", "[2, 4]"],
             );
-            let outputs = session.execute_program(&compiled, vec![input]).unwrap();
+            let outputs = session.execute_using_arrays(&compiled, vec![input]).unwrap();
             // The output is open over the auto axes, and the compiler keeps the placement of the `place` target.
             assert_eq!(outputs[0].sharding().to_string(), "{mesh<['x'=2:auto, 'r'=2:auto]>, [{'x'}, {'r'}]}");
             assert_eq!(
@@ -3956,7 +3966,7 @@ mod tests {
         let lowered = session.lower_program(&program, 0, &options).unwrap();
         let compiled = session.compile_program(&lowered).unwrap();
         let input = Array::from_host_buffer(&session, input_type, mesh, Some(sharded.clone()), []).unwrap();
-        let outputs = session.execute_program(&compiled, vec![input]).unwrap();
+        let outputs = session.execute_using_arrays(&compiled, vec![input]).unwrap();
         assert_eq!(outputs[0].sharding(), &sharded);
         assert_eq!(
             outputs[0].shards().iter().map(|shard| shard.shape().to_string()).collect::<Vec<_>>(),
@@ -4015,7 +4025,7 @@ mod tests {
         let replicated_input =
             Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), Some(replicated), []).unwrap();
         let sharded_input = Array::from_host_buffer(&session, input_type, mesh, Some(sharded.clone()), []).unwrap();
-        let outputs = session.execute_program(&compiled, vec![replicated_input, sharded_input]).unwrap();
+        let outputs = session.execute_using_arrays(&compiled, vec![replicated_input, sharded_input]).unwrap();
         assert_eq!(outputs[0].sharding(), &sharded);
         assert_eq!(outputs[1].sharding(), &sharded);
         assert_eq!(
@@ -4064,7 +4074,7 @@ mod tests {
         let compiled = session.compile_program(&lowered).unwrap();
         let input =
             Array::from_host_buffer(&session, input_type, mesh.clone(), None, values_to_bytes(&[1f32, 2.])).unwrap();
-        let outputs = session.execute_program(&compiled, vec![input]).unwrap();
+        let outputs = session.execute_using_arrays(&compiled, vec![input]).unwrap();
         assert_eq!(outputs[0].mesh(), &mesh);
         assert_eq!(outputs[0].sharding(), &replicated);
         assert_eq!(outputs[0].copy_to_host().unwrap().elements::<f32>().unwrap(), vec![1f32, 2.]);
@@ -4105,7 +4115,7 @@ mod tests {
         let compiled = session.compile_program(&lowered).unwrap();
 
         // The executable receives the retained array as its hidden session constant input.
-        let outputs = session.execute_program(&compiled, vec![array]).unwrap();
+        let outputs = session.execute_using_arrays(&compiled, vec![array]).unwrap();
         let output_type = zero_type.with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1)).unwrap();
         assert_eq!(outputs[0].r#type().as_ref(), &output_type);
         assert_eq!(outputs[0].sharding(), &sharded);
@@ -4472,7 +4482,7 @@ mod tests {
         let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
         let compiled = session.compile_program(&lowered).unwrap();
         let outputs = session
-            .execute_program(
+            .execute_using_arrays(
                 &compiled,
                 vec![f32_vector(&session, &mesh, &[2.0, 3.0]), f32_vector(&session, &mesh, &[4.0, 5.0])],
             )
@@ -4535,7 +4545,7 @@ mod tests {
             assert_eq!(lowered.invocation().logical_committed_outputs(), [false]);
             let compiled = session.compile_program(&lowered).unwrap();
             let outputs = session
-                .execute_program(
+                .execute_using_arrays(
                     &compiled,
                     vec![f32_scalar(&session, &mesh, 2.0), boolean_scalar(&session, &mesh, true)],
                 )
@@ -4687,7 +4697,10 @@ mod tests {
         let lowered = session.lower_program(&program, 1, &CompilationOptions::new(mesh.clone())).unwrap();
         let compiled = session.compile_program(&lowered).unwrap();
         let outputs = session
-            .execute_program(&compiled, vec![f32_scalar(&session, &mesh, 7.0), boolean_scalar(&session, &mesh, true)])
+            .execute_using_arrays(
+                &compiled,
+                vec![f32_scalar(&session, &mesh, 7.0), boolean_scalar(&session, &mesh, true)],
+            )
             .unwrap();
         assert_eq!(read_first_shard::<f32>(client, &outputs[0]), vec![7.0]);
     }
@@ -4991,7 +5004,7 @@ mod tests {
         let lowered = session.lower_program(&program, 0, &options).unwrap();
         let compiled = session.compile_program(&lowered).unwrap();
         let outputs = session
-            .execute_program(
+            .execute_using_arrays(
                 &compiled,
                 vec![f32_vector(&session, &mesh, &[2.0, 3.0]), f32_vector(&session, &mesh, &[4.0, 5.0])],
             )
@@ -5353,7 +5366,7 @@ mod tests {
         let compiled = session.compile_program(&static_lowering).unwrap();
         let vector = f32_vector(&session, &mesh, &[1.0, 2.0, 3.0]);
         let scalar = f32_scalar(&session, &mesh, 7.0);
-        let outputs = session.execute_program(&compiled, vec![vector, scalar]).unwrap();
+        let outputs = session.execute_using_arrays(&compiled, vec![vector, scalar]).unwrap();
         assert_eq!(outputs.len(), 1);
         assert_eq!(outputs[0].shape().as_slice(), &[4]);
         assert_eq!(read_first_shard::<f32>(client, &outputs[0]), vec![7.0; 4]);
@@ -5528,7 +5541,7 @@ mod tests {
             assert!(executable_options.use_shardy_partitioner);
             let compiled = session.compile_program(&lowered).unwrap();
             let outputs = session
-                .execute_program(
+                .execute_using_arrays(
                     &compiled,
                     vec![f32_vector(&session, &mesh, &[2.0, 3.0]), f32_vector(&session, &mesh, &[4.0, 5.0])],
                 )
@@ -5615,7 +5628,7 @@ mod tests {
             Array::from_host_buffer(&session, size_type.clone(), mesh.clone(), None, 3i64.to_ne_bytes().as_slice())
                 .unwrap();
         let value = f32_scalar(&session, &mesh, 2.0);
-        let outputs = session.execute_program(&compiled, vec![size, value]).unwrap();
+        let outputs = session.execute_using_arrays(&compiled, vec![size, value]).unwrap();
         assert_eq!(read_first_shard::<f32>(client, &outputs[0]), vec![6.0]);
 
         // The replica path is a hard requirement rather than a preference, because annotating the very same program
@@ -5710,7 +5723,7 @@ mod tests {
             2.5f32.to_ne_bytes().as_slice(),
         )
         .unwrap();
-        let outputs = session.execute_program(&compiled, vec![size, value]).unwrap();
+        let outputs = session.execute_using_arrays(&compiled, vec![size, value]).unwrap();
         assert_eq!(read_first_shard::<f32>(client, &outputs[0]), vec![7.5]);
 
         // An exported static function containing a `shard_map` carries `sdy.manual_computation`, which is detected and
@@ -5812,7 +5825,7 @@ mod tests {
         );
 
         let compiled = session.compile_program(&lowered).unwrap();
-        let outputs = session.execute_program(&compiled, vec![f32_vector(&session, &mesh, &[2.0, -3.0])]).unwrap();
+        let outputs = session.execute_using_arrays(&compiled, vec![f32_vector(&session, &mesh, &[2.0, -3.0])]).unwrap();
         assert_eq!(outputs[0].copy_to_host().unwrap().elements::<f32>().unwrap(), vec![-2.0, 3.0]);
     }
 
@@ -5992,7 +6005,7 @@ mod tests {
         );
         let compiled = session.compile_program(&lowered).unwrap();
         let outputs = session
-            .execute_program(&compiled, vec![f32_scalar(&session, &mesh, 3.0), f32_scalar(&session, &mesh, 5.0)])
+            .execute_using_arrays(&compiled, vec![f32_scalar(&session, &mesh, 3.0), f32_scalar(&session, &mesh, 5.0)])
             .unwrap();
         assert_eq!(read_first_shard::<f32>(client, &outputs[0]), vec![5.0]);
         assert_eq!(read_first_shard::<f32>(client, &outputs[1]), vec![8.0]);
@@ -6082,7 +6095,7 @@ mod tests {
             values_to_bytes::<f32>(&[10.0, 20.0, 30.0, 40.0]).as_slice(),
         )
         .unwrap();
-        let outputs = session.execute_program(&compiled, vec![initial, update]).unwrap();
+        let outputs = session.execute_using_arrays(&compiled, vec![initial, update]).unwrap();
         let shards = |array: &Array| {
             array
                 .addressable_shards()
@@ -6219,7 +6232,7 @@ mod tests {
         );
         let compiled = session.compile_program(&lowered).unwrap();
         let outputs = session
-            .execute_program(
+            .execute_using_arrays(
                 &compiled,
                 vec![
                     f32_vector(&session, &mesh, &[1.0, 2.0, 3.0, 4.0]),
@@ -6263,7 +6276,7 @@ mod tests {
         let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
         let compiled = session.compile_program(&lowered).unwrap();
         let outputs = session
-            .execute_program(
+            .execute_using_arrays(
                 &compiled,
                 vec![f32_vector(&session, &mesh, &[1.0, 2.0, 3.0, 4.0]), f32_vector(&session, &mesh, &[10.0, 20.0])],
             )
@@ -6337,7 +6350,7 @@ mod tests {
         );
         let compiled = session.compile_program(&lowered).unwrap();
         let outputs = session
-            .execute_program(
+            .execute_using_arrays(
                 &compiled,
                 vec![
                     f32_vector(&session, &mesh, &[1.0, 2.0, 3.0]),
@@ -6427,7 +6440,7 @@ mod tests {
         let compiled = session.compile_program(&lowered).unwrap();
 
         let true_outputs = session
-            .execute_program(
+            .execute_using_arrays(
                 &compiled,
                 vec![
                     boolean_scalar(&session, &mesh, true),
@@ -6440,7 +6453,7 @@ mod tests {
         assert_eq!(read_first_shard::<f32>(client, &true_outputs[1]), vec![7.0]);
 
         let false_outputs = session
-            .execute_program(
+            .execute_using_arrays(
                 &compiled,
                 vec![
                     boolean_scalar(&session, &mesh, false),
@@ -6504,7 +6517,7 @@ mod tests {
         let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
         assert_eq!(lowered.stable_hlo().matches("stablehlo.while").count(), 1, "{}", lowered.stable_hlo());
         let compiled = session.compile_program(&lowered).unwrap();
-        let outputs = session.execute_program(&compiled, vec![f32_scalar(&session, &mesh, 2.0)]).unwrap();
+        let outputs = session.execute_using_arrays(&compiled, vec![f32_scalar(&session, &mesh, 2.0)]).unwrap();
 
         // Three bounded iterations accumulate the constant `1.0` into the initial `2.0` state.
         assert_eq!(read_first_shard::<f32>(client, &outputs[0]), vec![5.0]);
@@ -6562,7 +6575,7 @@ mod tests {
         let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
         assert_eq!(lowered.stable_hlo().matches("stablehlo.while").count(), 1, "{}", lowered.stable_hlo());
         let compiled = session.compile_program(&lowered).unwrap();
-        let outputs = session.execute_program(&compiled, vec![f32_scalar(&session, &mesh, 2.0)]).unwrap();
+        let outputs = session.execute_using_arrays(&compiled, vec![f32_scalar(&session, &mesh, 2.0)]).unwrap();
 
         // Three scan iterations accumulate the constant `1.0` into the initial `2.0` state, and the body's second
         // output stacks the state observed after each iteration.
@@ -6633,7 +6646,7 @@ mod tests {
         let lowered = session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone())).unwrap();
         assert_eq!(lowered.stable_hlo().matches("stablehlo.while").count(), 1, "{}", lowered.stable_hlo());
         let compiled = session.compile_program(&lowered).unwrap();
-        let outputs = session.execute_program(&compiled, vec![f32_scalar(&session, &mesh, 2.0)]).unwrap();
+        let outputs = session.execute_using_arrays(&compiled, vec![f32_scalar(&session, &mesh, 2.0)]).unwrap();
 
         // The runtime length is three, so the scan accumulates the constant `1.0` into the initial `2.0` state three
         // times.
@@ -6683,7 +6696,7 @@ mod tests {
         assert_eq!(lowered.stable_hlo().matches("stablehlo.add").count(), 1, "{}", lowered.stable_hlo());
         let compiled = session.compile_program(&lowered).unwrap();
         let outputs = session
-            .execute_program(&compiled, vec![f32_scalar(&session, &mesh, 2.0), f32_scalar(&session, &mesh, 4.0)])
+            .execute_using_arrays(&compiled, vec![f32_scalar(&session, &mesh, 2.0), f32_scalar(&session, &mesh, 4.0)])
             .unwrap();
 
         let immutable_oracle = 2.0f32 + 4.0;
@@ -6775,7 +6788,7 @@ mod tests {
         let compiled = session.compile_program(&lowered).unwrap();
         for (predicate, expected) in [(true, vec![1.0, 3.0, 3.0]), (false, vec![1.0, 2.0, 3.0])] {
             let outputs = session
-                .execute_program(
+                .execute_using_arrays(
                     &compiled,
                     vec![boolean_scalar(&session, &mesh, predicate), f32_vector(&session, &mesh, &[1.0, 2.0, 3.0])],
                 )
@@ -6999,7 +7012,7 @@ mod tests {
         let input =
             Array::from_host_buffer(&session, input_type, mesh, Some(replicated), values_to_bytes(&[1i32, 2, 3, 4]))
                 .unwrap();
-        let outputs = session.execute_program(&compiled, vec![input]).unwrap();
+        let outputs = session.execute_using_arrays(&compiled, vec![input]).unwrap();
         assert_eq!(outputs[0].sharding(), &compiled.invocation().logical_output_shardings()[0]);
         assert_eq!(
             outputs[0].shards().iter().map(|shard| shard.shape().to_string()).collect::<Vec<_>>(),
@@ -7048,7 +7061,7 @@ mod tests {
         };
         assert_eq!(slots, vec![1, 0]);
         let outputs = session
-            .execute_program(&compiled, vec![first_array, second_array, f32_scalar(&session, &local_mesh, 3.0)])
+            .execute_using_arrays(&compiled, vec![first_array, second_array, f32_scalar(&session, &local_mesh, 3.0)])
             .unwrap();
         assert_eq!(read_first_shard::<f32>(client, &outputs[0]), vec![10.0]);
 

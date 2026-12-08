@@ -1000,8 +1000,8 @@ mod tests {
         let lowered =
             first.lower_program(staged.source_program().program(), 0, &CompilationOptions::new(mesh.clone()))?;
         let compiled = first.compile_program(&lowered)?;
-        first.execute_program(&compiled, vec![f64_vector(&first, &mesh, &[1.5])])?;
-        second.execute_program(&compiled, vec![f64_vector(&second, &mesh, &[2.5])])?;
+        first.execute_using_arrays(&compiled, vec![f64_vector(&first, &mesh, &[1.5])])?;
+        second.execute_using_arrays(&compiled, vec![f64_vector(&second, &mesh, &[2.5])])?;
         first.synchronize()?;
         second.synchronize()?;
         assert_eq!(first_prints.take_lines(), vec!["x: [1.5]"]);
@@ -1241,7 +1241,7 @@ mod tests {
         let lowered = session.lower_program(staged.source_program().program(), 0, &CompilationOptions::new(mesh))?;
         assert!(lowered.stable_hlo().contains("@ryft.print"), "{}", lowered.stable_hlo());
         let compiled = session.compile_program(&lowered)?;
-        let outputs = session.execute_program(&compiled, vec![input])?;
+        let outputs = session.execute_using_arrays(&compiled, vec![input])?;
         session.synchronize()?;
         assert_eq!(prints.take_lines(), vec!["x: [1.5, 2.5]".to_string()]);
         assert_eq!(outputs.len(), 1);

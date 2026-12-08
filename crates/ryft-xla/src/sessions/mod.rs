@@ -2638,7 +2638,7 @@ impl Context for Session {
         logical_inputs.extend(array_inputs);
 
         let mut arrays = match &compiled.dispatch {
-            EagerDispatch::Local(program) => self.execute_program(program, logical_inputs),
+            EagerDispatch::Local(program) => self.execute_using_arrays(program, logical_inputs),
             EagerDispatch::Remote(outputs) => outputs.reconstruct(self, &logical_inputs),
         }
         .map_err(|error| ProgramError::InvalidArgument { message: error.to_string() })?
@@ -8996,7 +8996,7 @@ pub(crate) mod tests {
             session.compilation_cache().compile(&session, &lowered).unwrap();
         });
         measure("step: execute", &mut || {
-            session.execute_program(&compiled, vec![input.clone(), input.clone()]).unwrap();
+            session.execute_using_arrays(&compiled, vec![input.clone(), input.clone()]).unwrap();
         });
     }
 

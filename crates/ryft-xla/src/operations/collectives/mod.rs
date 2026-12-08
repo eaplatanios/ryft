@@ -443,7 +443,7 @@ mod tests {
         let input = Array::from_host_buffer(&session, input_type, device_mesh.clone(), None, input.logical_bytes())?;
         let program =
             session.compile_program(&session.lower_program(&program, 0, &CompilationOptions::new(device_mesh))?)?;
-        let output = session.execute_program(&program, vec![input])?.remove(0);
+        let output = session.execute_using_arrays(&program, vec![input])?.remove(0);
         Ok(CoreArray::from_logical_bytes(output.r#type().into_owned(), &output.copy_to_host_bytes()?)?)
     }
 

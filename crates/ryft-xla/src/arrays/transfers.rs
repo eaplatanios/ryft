@@ -1820,7 +1820,7 @@ impl Array {
             .and_then(|lowered| session.compilation_cache().compile(session, &lowered));
         match compiled {
             Ok(program) => {
-                let converted = session.execute_program(&program, vec![input])?.pop().unwrap();
+                let converted = session.execute_using_arrays(&program, vec![input])?.pop().unwrap();
                 completion.track_fence(converted.execution_fence());
                 Ok(Some(Arc::clone(converted.shards()[0].buffer().unwrap())))
             }

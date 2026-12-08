@@ -1359,7 +1359,8 @@ mod tests {
         let compiled = session.compile_program(&lowered)?;
         // Splitting and joining the static bit width axis preserves an independent dynamic prefix and its live bytes.
         for count in [2usize, 4] {
-            let outputs = session.execute_program(&compiled, vec![f32_vector(&session, &mesh, &vec![1.0; count])])?;
+            let outputs =
+                session.execute_using_arrays(&compiled, vec![f32_vector(&session, &mesh, &vec![1.0; count])])?;
             assert_eq!(outputs[0].shape(), StaticShape::new(vec![count, 2]));
             assert_eq!(outputs[1].shape(), StaticShape::new(vec![count]));
             assert_eq!(read_first_shard::<f32>(client, &outputs[1]), vec![1.0; count]);
@@ -3676,7 +3677,7 @@ mod tests {
                 assert_eq!(lowered.invocation().boundary_mapping().input_mapping(), &[Some(0), None]);
                 assert_eq!(lowered.invocation().boundary_mapping().output_mapping(), &[None, Some(0), Some(1)]);
                 let compiled = session.compile_program(&lowered)?;
-                let outputs = session.execute_program(&compiled, vec![input.clone(), zero.clone()])?;
+                let outputs = session.execute_using_arrays(&compiled, vec![input.clone(), zero.clone()])?;
                 assert_eq!(outputs[1].shape().as_slice(), &[2, 3]);
                 assert_eq!(outputs[1].layout(), Some(&layout));
                 // A single-device array has one addressable shard, whose buffer is local.
@@ -3736,7 +3737,7 @@ mod tests {
                 None,
                 values_to_bytes(&[1f64]),
             )?;
-            let outputs = session.execute_program(&compiled, vec![input, scalar]);
+            let outputs = session.execute_using_arrays(&compiled, vec![input, scalar]);
             session.synchronize()?;
             let prints = captured.take_lines();
             let outputs = outputs?;

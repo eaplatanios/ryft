@@ -831,7 +831,7 @@ mod tests {
         );
         let lowered = session.lower_program(&transposed, 0, &CompilationOptions::new(mesh.clone()))?;
         let compiled = session.compile_program(&lowered)?;
-        let cotangents = session.execute_program(&compiled, vec![seed])?;
+        let cotangents = session.execute_using_arrays(&compiled, vec![seed])?;
         let [cotangent] = cotangents.as_slice() else { panic!("expected one cotangent") };
         assert_eq!(cotangent.mesh(), mesh);
         assert_eq!(Some(cotangent.sharding()), input_type.sharding());

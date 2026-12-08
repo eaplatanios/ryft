@@ -12848,7 +12848,7 @@ mod tests {
                     array
                 })
                 .collect();
-            session.execute_program(&program, inputs).and_then(|arrays| {
+            session.execute_using_arrays(&program, inputs).and_then(|arrays| {
                 arrays
                     .into_iter()
                     .map(|array| array.copy_to_host()?.elements::<f32>().map_err(Error::from))

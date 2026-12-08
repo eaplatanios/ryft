@@ -570,10 +570,11 @@ mod tests {
                 )
             };
 
-            let output = session.execute_program(&compiled, vec![input(valid_inputs.0)?, input(valid_inputs.1)?])?;
+            let output =
+                session.execute_using_arrays(&compiled, vec![input(valid_inputs.0)?, input(valid_inputs.1)?])?;
             assert_eq!(read_first_shard::<i64>(client, &output[0]), vec![expected_output]);
             assert!(matches!(
-                session.execute_program(&compiled, vec![input(invalid_inputs.0)?, input(invalid_inputs.1)?]),
+                session.execute_using_arrays(&compiled, vec![input(invalid_inputs.0)?, input(invalid_inputs.1)?]),
                 Err(error) if error.to_string() == expected_error,
             ));
             Ok(())
@@ -779,12 +780,12 @@ mod tests {
             session.compile_program(&session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone()))?)?;
         let input =
             |byte: u8| Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), None, [byte].as_slice());
-        let output = session.execute_program(&compiled, vec![input(0)?])?;
+        let output = session.execute_using_arrays(&compiled, vec![input(0)?])?;
         assert_eq!(read_first_shard::<i64>(client, &output[0]), vec![0]);
         let expected =
             "`dimension_from_scalar` failed: input dimension `extent` = -1 is outside its declared bounds [0, 9)";
         assert!(matches!(
-            session.execute_program(&compiled, vec![input(1)?]),
+            session.execute_using_arrays(&compiled, vec![input(1)?]),
             Err(error) if error.to_string() == expected,
         ));
         Ok(())
@@ -822,12 +823,12 @@ mod tests {
 
         let valid =
             Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), None, 4i64.to_ne_bytes().as_slice())?;
-        let valid = session.execute_program(&compiled, vec![valid])?;
+        let valid = session.execute_using_arrays(&compiled, vec![valid])?;
         assert_eq!(read_first_shard::<i64>(client, &valid[0]), vec![4]);
 
         let invalid = Array::from_host_buffer(&session, input_type, mesh, None, 9i64.to_ne_bytes().as_slice())?;
         assert!(matches!(
-            session.execute_program(&compiled, vec![invalid]),
+            session.execute_using_arrays(&compiled, vec![invalid]),
             Err(error) if error.to_string()
                 == "`dimension_from_scalar` failed: input dimension `extent` = 9 is outside its declared bounds [1, 9)",
         ));
@@ -861,14 +862,14 @@ mod tests {
         let input = |value: u64| {
             Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), None, value.to_ne_bytes().as_slice())
         };
-        let output = session.execute_program(&compiled, vec![input(4)?])?;
+        let output = session.execute_using_arrays(&compiled, vec![input(4)?])?;
         assert_eq!(read_first_shard::<i64>(client, &output[0]), vec![4]);
         // The runtime diagnostic is the one that the reference reports for the same value.
         for value in [5, 1 << 63, u64::MAX] {
             let expected = CoreArray::scalar(value)?.to_dimension(extent.clone()).unwrap_err().to_string();
             assert_eq!(
                 session
-                    .execute_program(&compiled, vec![input(value)?])
+                    .execute_using_arrays(&compiled, vec![input(value)?])
                     .map(|_| ())
                     .map_err(|error| error.to_string()),
                 Err(expected),
@@ -900,14 +901,14 @@ mod tests {
         // The bounds assertion runs once, on the first device of the mesh, and reports its failure like on one device.
         let valid =
             Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), None, 4i64.to_ne_bytes().as_slice())?;
-        let valid = session.execute_program(&compiled, vec![valid])?;
+        let valid = session.execute_using_arrays(&compiled, vec![valid])?;
         assert_eq!(read_first_shard::<i64>(client, &valid[0]), vec![4]);
 
         let invalid = Array::from_host_buffer(&session, input_type, mesh, None, 9i64.to_ne_bytes().as_slice())?;
 
         // Several devices execute asynchronously, so the failure may only surface when the output is read.
         let failure = session
-            .execute_program(&compiled, vec![invalid])
+            .execute_using_arrays(&compiled, vec![invalid])
             .and_then(|outputs| outputs[0].copy_to_host().map(|_| ()));
         assert!(matches!(
             failure,

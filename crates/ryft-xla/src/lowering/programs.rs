@@ -6672,7 +6672,7 @@ mod tests {
         let value =
             Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), None, 3.0f64.to_ne_bytes().as_slice())
                 .unwrap();
-        let outputs = session.execute_program(&compiled, vec![value]).unwrap();
+        let outputs = session.execute_using_arrays(&compiled, vec![value]).unwrap();
         assert_eq!(read_first_shard::<f64>(client, &outputs[0]), vec![-9.0]);
 
         // Two semantically equal programs with different scope names serialize differently and therefore key

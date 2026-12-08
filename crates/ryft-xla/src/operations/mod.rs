@@ -1716,7 +1716,7 @@ mod tests {
         let size = size.to_ne_bytes();
         let input = Array::from_host_buffer(session, size_type.clone(), mesh.clone(), None, size.as_slice()).unwrap();
         let eager = program.interpret_in_context(session, vec![crate::Value::Array(input.clone())]).unwrap();
-        let compiled = session.execute_program(compiled, vec![input]).unwrap();
+        let compiled = session.execute_using_arrays(compiled, vec![input]).unwrap();
         assert_eq!(compiled.len(), eager.len());
         for (compiled, eager) in compiled.iter().zip(eager) {
             let crate::Value::Array(eager) = eager else { panic!("the fixture returns only arrays") };
@@ -2744,7 +2744,7 @@ mod tests {
             let input =
                 Array::from_host_buffer(&session, size_type.clone(), mesh.clone(), None, size.to_ne_bytes().as_slice())
                     .unwrap();
-            session.execute_program(&compiled, vec![input]).unwrap()
+            session.execute_using_arrays(&compiled, vec![input]).unwrap()
         };
 
         let small = execute(2);
@@ -2830,7 +2830,7 @@ mod tests {
                     size.to_ne_bytes().as_slice(),
                 )
                 .unwrap();
-                session.execute_program(&compiled, vec![input]).unwrap()
+                session.execute_using_arrays(&compiled, vec![input]).unwrap()
             };
 
             let small = execute(2);
@@ -2871,7 +2871,7 @@ mod tests {
 
             let zero = Array::from_host_buffer(&session, size_type, mesh.clone(), None, 0i64.to_ne_bytes().as_slice())
                 .unwrap();
-            let error = session.execute_program(&compiled, vec![zero]).unwrap_err();
+            let error = session.execute_using_arrays(&compiled, vec![zero]).unwrap_err();
             assert!(
                 error.to_string().contains(
                     "`dimension_from_scalar` failed: input dimension `extent` = 0 is outside its declared bounds [1, 5)"

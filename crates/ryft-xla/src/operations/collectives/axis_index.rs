@@ -256,7 +256,7 @@ mod tests {
         let input = Array::from_host_buffer(&session, input_type, device_mesh.clone(), None, values_to_bytes(&values))?;
         let program =
             session.compile_program(&session.lower_program(&program, 0, &CompilationOptions::new(device_mesh))?)?;
-        let output = session.execute_program(&program, vec![input])?.remove(0);
+        let output = session.execute_using_arrays(&program, vec![input])?.remove(0);
         Ok((module, output.copy_to_host()?.elements::<u64>()?))
     }
 

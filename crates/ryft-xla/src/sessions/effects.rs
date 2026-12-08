@@ -555,7 +555,7 @@ mod tests {
         let ordered = session.reserve_effects(Some(&[mesh.devices()[0].id()])).unwrap();
         let ordered_submission = Arc::clone(&ordered.submission);
         ordered.publish(Ok(None), &ExecutionFence::new(Vec::new()));
-        let execution = session.execute_program_async(&program, vec![input]).unwrap();
+        let execution = session.execute_async_using_arrays(&program, vec![input]).unwrap();
         assert!(execution.output().is_empty());
 
         // The execution made the second reservation of the scope and left the ordered tail in place.
@@ -851,13 +851,13 @@ mod tests {
                 let (sender, receiver) = channel();
                 let session = &session;
                 threads.spawn(move || {
-                    session.execute_program(&program, vec![first]).unwrap();
+                    session.execute_using_arrays(&program, vec![first]).unwrap();
                     let tokens = ordered_tail_tokens(scope);
 
                     // CPU serializes multi-device launches. Check device 1's readiness on the first execution
                     // and that the second dispatch returns while device 0's token is pending.
                     tokens[1].ready().unwrap().r#await().unwrap();
-                    session.execute_program(&program, vec![second]).unwrap();
+                    session.execute_using_arrays(&program, vec![second]).unwrap();
                     sender.send(()).unwrap();
                 });
 

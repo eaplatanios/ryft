@@ -1385,7 +1385,7 @@ mod tests {
             None,
             values_to_bytes::<f32>(&[0.0, 1.0, 2.0, 3.0, 4.0, 5.0]),
         )?;
-        let outputs = session.execute_program(&compiled, vec![input])?;
+        let outputs = session.execute_using_arrays(&compiled, vec![input])?;
 
         assert_eq!(outputs.len(), 1);
         assert_eq!(outputs[0].shape().as_slice(), &[3]);
@@ -1417,7 +1417,7 @@ mod tests {
             let compiled = session.compile_program(&lowering)?;
             let bytes = [0x01u8, 0x12, 0x23, 0x34, 0x05, 0x3f];
             let input = Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), None, bytes)?;
-            let outputs = session.execute_program(&compiled, vec![input])?;
+            let outputs = session.execute_using_arrays(&compiled, vec![input])?;
             assert_eq!(
                 outputs[0].copy_to_host()?.logical_bytes(),
                 CoreArray::from_logical_bytes(input_type, &bytes)?.slice(&[1], &[6], &[2])?.logical_bytes(),
@@ -1687,14 +1687,14 @@ mod tests {
 
         let eager =
             program.interpret_in_context(&session, inputs(4, 2)?.into_iter().map(Value::Array).collect::<Vec<_>>())?;
-        let compiled_valid = session.execute_program(&compiled, inputs(4, 2)?)?;
+        let compiled_valid = session.execute_using_arrays(&compiled, inputs(4, 2)?)?;
         assert_eq!(read_first_shard::<f32>(client, program_array(&eager[0])), vec![7.0, 7.0]);
         assert_eq!(
             read_first_shard::<f32>(client, &compiled_valid[0]),
             read_first_shard::<f32>(client, program_array(&eager[0]))
         );
 
-        let error = match session.execute_program(&compiled, inputs(2, 4)?) {
+        let error = match session.execute_using_arrays(&compiled, inputs(2, 4)?) {
             Ok(invalid) => invalid[0].block_until_ready().map_or_else(|error| error.to_string(), |_| String::new()),
             Err(error) => error.to_string(),
         };
@@ -1755,12 +1755,12 @@ mod tests {
             values_to_bytes(&[0f32, 1., 2., 3., 4., 5.]),
         )?;
         let size = Array::from_host_buffer(&session, size_type.clone(), mesh.clone(), None, values_to_bytes(&[2i64]))?;
-        let outputs = session.execute_program(&compiled, vec![input.clone(), size])?;
+        let outputs = session.execute_using_arrays(&compiled, vec![input.clone(), size])?;
         assert_eq!(outputs[0].shape().as_slice(), &[2]);
         assert_eq!(read_first_shard::<f32>(client, &outputs[0]), vec![3., 5.]);
         assert_eq!(read_first_shard::<f32>(client, &outputs[1]), vec![0., 0., 0., 3., 0., 5.]);
         let size = Array::from_host_buffer(&session, size_type, mesh, None, values_to_bytes(&[0i64]))?;
-        let outputs = session.execute_program(&compiled, vec![input, size])?;
+        let outputs = session.execute_using_arrays(&compiled, vec![input, size])?;
         assert_eq!(outputs[0].shape().as_slice(), &[0]);
         assert_eq!(read_first_shard::<f32>(client, &outputs[1]), vec![0f32; 6]);
         Ok(())
@@ -1847,7 +1847,7 @@ mod tests {
             Array::from_host_buffer(&session, scalar_type.clone(), mesh.clone(), None, values_to_bytes(&[3i64]))?;
         let columns =
             Array::from_host_buffer(&session, scalar_type.clone(), mesh.clone(), None, values_to_bytes(&[4i64]))?;
-        let outputs = session.execute_program(&compiled, vec![input.clone(), rows, columns.clone()])?;
+        let outputs = session.execute_using_arrays(&compiled, vec![input.clone(), rows, columns.clone()])?;
         assert_eq!(outputs[0].shape().as_slice(), &[2, 2]);
         assert_eq!(read_first_shard::<f32>(client, &outputs[0]), vec![0., 2., 10., 12.]);
         assert_eq!(
@@ -1855,7 +1855,7 @@ mod tests {
             vec![0., 0., 2., 0., 0., 0., 0., 0., 0., 0., 10., 0., 12., 0., 0., 0., 0., 0., 0., 0.]
         );
         let rows = Array::from_host_buffer(&session, scalar_type, mesh, None, values_to_bytes(&[0i64]))?;
-        let outputs = session.execute_program(&compiled, vec![input, rows, columns])?;
+        let outputs = session.execute_using_arrays(&compiled, vec![input, rows, columns])?;
         assert_eq!(outputs[0].shape().as_slice(), &[0, 2]);
         assert_eq!(read_first_shard::<f32>(client, &outputs[1]), vec![0f32; 20]);
         Ok(())

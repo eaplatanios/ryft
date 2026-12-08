@@ -770,7 +770,7 @@ impl SessionKernelTuningRunner {
                 message: "seed input arrays have not been initialized".into(),
             }));
         };
-        match self.session.execute_program_async(program, seeds.clone()) {
+        match self.session.execute_async_using_arrays(program, seeds.clone()) {
             Ok(execution) => {
                 let (outputs, fence) = execution.into_parts();
                 StatefulExecution::pending(

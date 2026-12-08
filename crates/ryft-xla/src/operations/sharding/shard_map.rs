@@ -918,7 +918,7 @@ mod tests {
             .collect::<Result<_, _>>()?;
         let lowered = session.lower_program(&xla_program, 0, &CompilationOptions::new(mesh))?;
         let compiled = session.compile_program(&lowered)?;
-        let outputs = session.execute_program(&compiled, inputs)?;
+        let outputs = session.execute_using_arrays(&compiled, inputs)?;
         let outputs = outputs
             .iter()
             .map(|output| {
@@ -1000,7 +1000,7 @@ mod tests {
         let execute = |program: &FlatProgram<Session>, inputs: Vec<_>| -> Result<Vec<Array>, Error> {
             let lowered = session.lower_program(program, 0, &CompilationOptions::new(mesh.clone()))?;
             let compiled = session.compile_program(&lowered)?;
-            Ok(session.execute_program(&compiled, inputs)?)
+            Ok(session.execute_using_arrays(&compiled, inputs)?)
         };
         let mut primal_outputs = execute(xla.primal(), xla_values(&input_types, &input_bytes)?)?;
         let residuals = primal_outputs.split_off(primal_outputs.len() - xla.residual_count());
@@ -3063,7 +3063,7 @@ mod tests {
         let inputs = [0.25f32, 0.5, 1.0, 2.0];
         let input =
             Array::from_host_buffer(&session, input_type, mesh, None, values_to_bytes::<f32>(&inputs).as_slice())?;
-        let outputs = session.execute_program(&compiled, vec![input])?;
+        let outputs = session.execute_using_arrays(&compiled, vec![input])?;
         let value = inputs.iter().map(|&input| f32::sin(input)).sum::<f32>();
         for shard in read_addressable_f32s(&outputs[0]) {
             assert!((shard[0] - value).abs() <= 1e-5, "{shard:?}");
@@ -3132,7 +3132,7 @@ mod tests {
             None,
             values_to_bytes::<f32>(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]).as_slice(),
         )?;
-        let outputs = session.execute_program(&compiled, vec![cotangent])?;
+        let outputs = session.execute_using_arrays(&compiled, vec![cotangent])?;
         assert_eq!(outputs[0].r#type().as_ref(), &caller_type);
         let shards = read_addressable_f32s(&outputs[0]);
         assert_eq!(shards, vec![vec![1.0, 2.0], vec![3.0, 4.0], vec![5.0, 6.0], vec![7.0, 8.0]]);
@@ -3208,7 +3208,7 @@ mod tests {
             None,
             values_to_bytes::<f32>(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]).as_slice(),
         )?;
-        let outputs = session.execute_program(&compiled, vec![input])?;
+        let outputs = session.execute_using_arrays(&compiled, vec![input])?;
         let items = read_addressable_f32s(&outputs[0]);
         assert_eq!(items, vec![vec![2.0, 4.0, 6.0], vec![8.0, 10.0, 12.0]]);
         Ok(())

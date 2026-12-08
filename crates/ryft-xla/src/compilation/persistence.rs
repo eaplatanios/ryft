@@ -2243,7 +2243,7 @@ mod tests {
         assert_eq!(restored.invocation().output_count(), compiled.invocation().output_count());
         assert_eq!(restored.invocation().reference_states(), compiled.invocation().reference_states());
         let outputs = session
-            .execute_program(&restored, vec![f32_scalar(&session, &mesh, 1.0), f32_scalar(&session, &mesh, 2.0)])
+            .execute_using_arrays(&restored, vec![f32_scalar(&session, &mesh, 1.0), f32_scalar(&session, &mesh, 2.0)])
             .unwrap();
         assert_eq!(read_first_shard::<f32>(client, &outputs[0]), vec![5.0]);
         assert_eq!(read_first_shard::<f32>(client, &outputs[1]), vec![3.0]);
@@ -2789,7 +2789,7 @@ mod tests {
 
         let restored = session.restore_compiled_program(&lowered, &bytes).unwrap().unwrap();
         assert_eq!(restored.invocation().boundary_mapping(), compiled.invocation().boundary_mapping());
-        let outputs = session.execute_program(&restored, vec![input]).unwrap();
+        let outputs = session.execute_using_arrays(&restored, vec![input]).unwrap();
         session.synchronize().unwrap();
         let prints = captured.take_lines();
         assert!(outputs.is_empty());

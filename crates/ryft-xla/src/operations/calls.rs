@@ -7109,7 +7109,7 @@ mod tests {
             let expected = original.executable().execute(&session, input)?;
             let size = values_to_bytes(&[extent as i64]);
             let size = Array::from_host_buffer(&session, size_type.clone(), mesh.clone(), None, size)?;
-            let outputs = session.execute_program(&compiled, vec![size])?;
+            let outputs = session.execute_using_arrays(&compiled, vec![size])?;
             assert_eq!(outputs[0].shape().as_slice(), [2, extent]);
             assert_eq!(outputs[0].copy_to_host()?.elements::<f32>()?, expected.copy_to_host()?.elements::<f32>()?);
         }

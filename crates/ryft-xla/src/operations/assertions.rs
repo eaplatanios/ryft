@@ -1744,7 +1744,7 @@ mod tests {
         program: &CompiledProgram,
         inputs: Vec<Array>,
     ) -> Result<Vec<Array>, Error> {
-        let (outputs, fence) = session.execute_program_async(program, inputs)?.into_parts();
+        let (outputs, fence) = session.execute_async_using_arrays(program, inputs)?.into_parts();
         fence.block_until_ready()?;
         Ok(outputs)
     }
