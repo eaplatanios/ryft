@@ -2510,7 +2510,7 @@ pub(crate) mod tests {
         DynamicBroadcastOperation, DynamicSliceOperation, Error as CoreError, FlatProgram, LogicalMesh, MeshAxis,
         MeshAxisType, Place, Placeholder, Print, PrintOperation, ProgramBuilder, ReduceOperation, ReductionKind,
         ReferenceAddUpdate, ReferenceAddUpdateOperation, ReferenceRead, ReferenceReadOperation, ShardMapBoundary, Sin,
-        StaticShape, TiledLayout,
+        StatefulCompilationDomain, StaticShape, TiledLayout,
     };
     use ryft_mlir::{Block, Context as MlirContext};
     use ryft_pjrt::Program;
