@@ -110,15 +110,12 @@ pub enum ExecutionError {
     AsynchronousFailure { reason: Arc<str> },
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Input buffers of one PJRT execution. Device groups follow [`Self::addressable_device_ids`], and buffers within
-/// each group follow the order of the input arrays.
-///
-/// For direct calls to [`LoadedExecutable::execute`], the caller is responsible for observing the completion of the
-/// input arrays' producers. These arguments retain only the buffers, and a producer's [`Array::execution_fence`] can
-/// report a failure even when its buffers are ready. Call [`Array::block_until_ready`] before converting the arrays,
-/// or retain their fences and wait for them before submitting effects or reporting successful completion.
+/// each group follow the order of the input arrays. For direct calls to [`LoadedExecutable::execute`], the caller is
+/// responsible for observing the completion of the input arrays' producers. These arguments retain only the buffers,
+/// and a producer's [`Array::execution_fence`] can report a failure even when its buffers are ready. Call
+/// [`Array::block_until_ready`] before converting the arrays, or retain their fences and wait for them
+/// before submitting effects or reporting successful completion.
 pub struct ExecutionArguments {
     /// Addressable devices in the same order as [`Self::inputs_by_device`].
     addressable_device_ids: Arc<[DeviceId]>,
@@ -132,29 +129,30 @@ impl ExecutionArguments {
     /// Each entry in `addressable_device_ids` selects one device group, with one buffer per array in `arrays` order.
     /// The executable and all arrays must belong to the same PJRT client. Refer to [`ExecutionArguments`] for producer
     /// fences and [`Self::from_arrays_with_donation`] for the errors.
+    #[inline]
     pub fn from_arrays(arrays: Vec<Array>, addressable_device_ids: &[DeviceId]) -> Result<Self, Error> {
         let donation_flags = vec![false; arrays.len()];
         Self::from_arrays_with_donation(arrays, addressable_device_ids.into(), donation_flags.as_slice())
     }
 
-    /// Creates execution arguments from `arrays` like [`Self::from_arrays`], honoring `donation_flags` only for arrays
-    /// that this function can take exclusive ownership of. A requested donation is silently downgraded to a
+    /// Creates execution arguments from `arrays` like [`Self::from_arrays`], honoring `donation_flags` only for
+    /// arrays that this function can take exclusive ownership of. A requested donation is silently downgraded to a
     /// non-donating input when the array has another clone or any of its shard buffers is shared (e.g., through a
-    /// clone of the [`Arc`] that [`ArrayShard::buffer`] returns). Otherwise every shard buffer of the array leaves the
+    /// clone of the [`Arc`] that [`ArrayShard::buffer`] returns). Otherwise, every shard buffer of the array leaves the
     /// allocation that the array shared with any [`Weak`](std::sync::Weak) handle of it, so that no handle other than
     /// the result can reach a buffer that a donating execution invalidates. Donation is all or nothing per array,
-    /// because PJRT requires the same donation flag for an input on every device. A clone of a donatable buffer that a
-    /// caller takes from [`Self::inputs_by_device`] observes an invalid buffer once an execution has consumed it.
+    /// because PJRT requires the same donation flag for an input on every device. A clone of a donatable buffer that
+    /// a caller takes from [`Self::inputs_by_device`] observes an invalid buffer once an execution has consumed it.
     /// Callers that need to observe the effective decision can inspect [`ExecutionInput::donatable`] on the result.
     /// Donation only permits PJRT to reuse the buffers of an input for the outputs, which it may not do.
     ///
     /// # Errors
     ///
-    /// Returns [`ExecutionError::DonationFlagCountMismatch`] if `donation_flags` does not have one flag per array,
-    /// [`ShardingError::DuplicateDeviceId`] if `addressable_device_ids` repeats a device,
-    /// [`ExecutionError::InputArrayClientMismatch`] if an array belongs to another PJRT client than the first one, and
-    /// [`ExecutionError::UnexpectedInputShard`] or [`ExecutionError::MissingInputShard`] if an array does not hold
-    /// exactly one buffer on each of the addressable devices.
+    /// Returns [`ExecutionError::DonationFlagCountMismatch`] if `donation_flags` does not have one
+    /// flag per array, [`ShardingError::DuplicateDeviceId`] if `addressable_device_ids` repeats a device,
+    /// [`ExecutionError::InputArrayClientMismatch`] if an array belongs to another PJRT client than the first one,
+    /// and [`ExecutionError::UnexpectedInputShard`] or [`ExecutionError::MissingInputShard`] if an array does not
+    /// hold exactly one buffer on each of the addressable devices.
     pub fn from_arrays_with_donation(
         arrays: Vec<Array>,
         addressable_device_ids: Arc<[DeviceId]>,
@@ -166,6 +164,7 @@ impl ExecutionArguments {
                 actual: donation_flags.len(),
             }));
         }
+
         if !addressable_device_ids.is_sorted_by(|left, right| left < right) {
             let mut seen = BTreeSet::new();
             for &device_id in addressable_device_ids.iter() {
@@ -185,6 +184,7 @@ impl ExecutionArguments {
             if client.is_some_and(|client| !std::ptr::eq(array.client(), client)) {
                 return Err(Error::Execution(ExecutionError::InputArrayClientMismatch { index }));
             }
+
             if array.shards().iter().filter(|shard| shard.buffer().is_some()).count() != addressable_device_ids.len()
                 && let Some(device_id) = array
                     .shards()
@@ -195,7 +195,7 @@ impl ExecutionArguments {
             {
                 return Err(Error::Execution(ExecutionError::UnexpectedInputShard { index, device_id }));
             }
-            let missing_shard = |device_id| ExecutionError::MissingInputShard { index, device_id };
+
             if requested && array.has_unique_shard_buffers() {
                 // The array is consumed here, so the shard of each device is found before its buffers are taken.
                 let shard_indices = addressable_device_ids
@@ -205,9 +205,10 @@ impl ExecutionArguments {
                             .device_shard(device_id)
                             .filter(|shard| shard.buffer().is_some())
                             .map(ArrayShard::index)
-                            .ok_or(Error::Execution(missing_shard(device_id)))
+                            .ok_or(Error::Execution(ExecutionError::MissingInputShard { index, device_id }))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
+
                 let (mut buffers, donatable) = array.into_exclusive_shard_buffers();
                 for (device_inputs, shard_index) in inputs_by_device.iter_mut().zip(shard_indices) {
                     let buffer = buffers[shard_index].take().unwrap();
@@ -218,26 +219,30 @@ impl ExecutionArguments {
                     let buffer = array
                         .device_shard(device_id)
                         .and_then(ArrayShard::buffer)
-                        .ok_or(Error::Execution(missing_shard(device_id)))?;
+                        .ok_or(Error::Execution(ExecutionError::MissingInputShard { index, device_id }))?;
                     device_inputs.push(ExecutionInput { buffer: Arc::clone(buffer), donatable: false });
                 }
             }
         }
+
         Ok(Self { addressable_device_ids, inputs_by_device })
     }
 
-    /// Returns addressable device IDs corresponding to [`Self::inputs_by_device`].
+    /// Returns the addressable device IDs corresponding to [`Self::inputs_by_device`].
+    #[inline]
     pub fn addressable_device_ids(&self) -> &[DeviceId] {
         &self.addressable_device_ids
     }
 
     /// Returns one group per device in [`Self::addressable_device_ids`] order. Each group's inputs follow the array
     /// order passed to [`Self::from_arrays`] or [`Self::from_arrays_with_donation`].
+    #[inline]
     pub fn inputs_by_device(&self) -> &[Vec<ExecutionInput<'static>>] {
         self.inputs_by_device.as_slice()
     }
 
     /// Creates PJRT [`ExecutionDeviceInputs`] in the same device order as [`Self::addressable_device_ids`].
+    #[inline]
     pub fn as_execution_device_inputs<'l>(&'l self) -> Vec<ExecutionDeviceInputs<'static, 'l>> {
         self.inputs_by_device.iter().map(|inputs| ExecutionDeviceInputs::from(inputs.as_slice())).collect()
     }
@@ -254,6 +259,7 @@ impl ExecutionArguments {
 }
 
 impl Debug for ExecutionArguments {
+    #[inline]
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let input_counts = self.inputs_by_device.iter().map(Vec::len).collect::<Vec<_>>();
         formatter
@@ -263,6 +269,8 @@ impl Debug for ExecutionArguments {
             .finish()
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 impl Session {
     /// Validates that this session's PJRT client owns `program`.
