@@ -3193,13 +3193,14 @@ fn is_valid_profile_guided_exchange(exchange: &dyn CompilationArtifactExchange, 
 mod tests {
     use std::cell::Cell;
     use std::collections::HashMap;
-    use std::sync::Condvar;
+    use std::sync::{Condvar, mpsc};
     use std::{fs, thread};
 
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        ArrayType, CompilationArtifactExchangePolicy, CompilationCache, DataType, DeviceMesh, DiskCache, Print, Sin,
+        ArrayReference, ArrayType, CompilationArtifactExchangePolicy, CompilationCache, DataType, DeviceMesh,
+        DiskCache, Print, ReferenceAddUpdate, ReferenceError, ReferenceRead, ReferenceType, Sin,
     };
     use ryft_pjrt::{
         BufferSpecification, BufferType, ClientOptions, CpuClientOptions, ExecutionFence, KeyValueStore,
@@ -3208,13 +3209,13 @@ mod tests {
 
     #[cfg(feature = "cuda-13")]
     use ryft_core::{
-        ArrayReference, Dot, DotDimensionNumbers, LogicalMesh, MeshAxis, MeshAxisType, ParallelReduce, ReductionKind,
-        ReferenceAddUpdate, ReferenceRead, ReferenceType, ShardMapOptions, Sharding, ShardingDimension, shard_map,
+        Dot, DotDimensionNumbers, LogicalMesh, MeshAxis, MeshAxisType, ParallelReduce, ReductionKind, ShardMapOptions,
+        Sharding, ShardingDimension, shard_map,
     };
     #[cfg(feature = "cuda-13")]
     use ryft_pjrt::Client;
 
-    use crate::compilation::functions::{CompiledFunction, compile, stage};
+    use crate::compilation::functions::{CompiledFunction, compile, compile_statefully, stage};
     use crate::compilation::options::CompilationOptions;
     use crate::compilation::tests::OutputAssignmentFixture;
     use crate::distributed::tests::{run_cpu_processes, test_process};
@@ -3224,18 +3225,18 @@ mod tests {
         replicated_vector_type, shares_effect_scope,
     };
     use crate::tests::{cpu_client, hash_of, other_cpu_client, session_with_print_capture, values_to_bytes};
-    use crate::{Array, DistributedRuntime, ExecutionError, Platform};
+    use crate::{Array, DistributedRuntime, ExecutionError, Platform, Reference, Type};
 
     #[cfg(feature = "cuda-13")]
-    use crate::compilation::functions::{ArrayCompilationTracer, CompiledFunctionDispatcher, compile_statefully, jit};
+    use crate::FromPjrt;
+    #[cfg(feature = "cuda-13")]
+    use crate::compilation::functions::{ArrayCompilationTracer, CompiledFunctionDispatcher, jit};
     #[cfg(feature = "cuda-13")]
     use crate::distributed::tests::{run_as_cuda_rank, run_cuda_rank_pair};
     #[cfg(feature = "cuda-13")]
     use crate::sessions::tests::read_first_shard;
     #[cfg(feature = "cuda-13")]
     use crate::tests::cuda_client;
-    #[cfg(feature = "cuda-13")]
-    use crate::{FromPjrt, Reference, Type};
 
     use super::*;
 
@@ -4696,6 +4697,224 @@ mod tests {
         fixture.assert_output(&after_explicit, false);
         fixture.assert_output(&after_relative, true);
         assert_eq!(explicit_guided.profile_guided_optimization().unwrap().1.optimized_executions(), 2);
+    }
+
+    #[test]
+    fn test_profile_guided_program_execute_returns_pending_outputs_once_settled() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let session = Session::builder().client(client).build().unwrap();
+        let lowered_program = stage::<ArrayType, ArrayType, _>(
+            |input| input.clone() + input,
+            replicated_scalar_type(&mesh, DataType::F32),
+            CompilationOptions::new(mesh.clone()),
+        )
+        .unwrap()
+        .into_inner()
+        .lower(&session)
+        .unwrap()
+        .lowered_program()
+        .clone();
+        let program = ProfileGuidedProgram::new(
+            session.clone(),
+            session.compilation_cache().compile(&session, &lowered_program).unwrap(),
+            lowered_program,
+            ProfileGuidedOptimizationOptions::new(1, 1).unwrap(),
+        )
+        .unwrap();
+
+        // The first call warms up the baseline and the second uses up the only profiling attempt, which fails on CPU.
+        let first_outputs = program.execute(&session, vec![Value::Array(f32_scalar(&session, &mesh, 1.0))]).unwrap();
+        let [Value::Array(first_output)] = first_outputs.as_slice() else { panic!("expected one array output") };
+        assert_eq!(first_output.copy_to_host_bytes().unwrap(), 2.0f32.to_ne_bytes());
+        let second_outputs = program.execute(&session, vec![Value::Array(f32_scalar(&session, &mesh, 1.5))]).unwrap();
+        let [Value::Array(second_output)] = second_outputs.as_slice() else { panic!("expected one array output") };
+        assert_eq!(second_output.copy_to_host_bytes().unwrap(), 3.0f32.to_ne_bytes());
+        assert!(matches!(
+            program.phase(),
+            ProfileGuidedOptimizationPhase::Failed { profiles_collected: 0, profile_attempts: 1, .. },
+        ));
+
+        // Once the lifecycle settles, a call of a program without references returns outputs that may still be
+        // pending, so an output reports the failure of a producer that fails after the call returns. The call runs on
+        // another thread so that a call that waits for its producer fails the test instead of hanging it.
+        let (producer, producer_promise) = client.event(()).unwrap();
+        let delayed_input = f32_scalar(&session, &mesh, 2.0).with_execution_fence(ExecutionFence::new(vec![producer]));
+        let (sender, receiver) = mpsc::channel();
+        let (submitting_program, submitting_session) = (program.clone(), session.clone());
+        thread::spawn(move || {
+            sender
+                .send(submitting_program.execute(&submitting_session, vec![Value::Array(delayed_input)]))
+                .unwrap();
+        });
+        let delayed_outputs = receiver.recv_timeout(Duration::from_secs(60)).unwrap().unwrap();
+        producer_promise.set(Some(PjrtError::internal("delayed producer fence failed"))).unwrap();
+        let [Value::Array(delayed_output)] = delayed_outputs.as_slice() else { panic!("expected one array output") };
+        assert!(matches!(
+            delayed_output.copy_to_host_bytes(),
+            Err(Error::Pjrt(PjrtError::Internal { message, .. })) if message == "delayed producer fence failed",
+        ));
+    }
+
+    #[test]
+    fn test_profile_guided_program_execute_on_programs_that_bind_references() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let policy = ProfileGuidedOptimizationOptions::new(1, 2).unwrap();
+        let (base_session, prints) = session_with_print_capture(client).unwrap();
+        let compiler = Session::builder()
+            .client(client)
+            .profile_guided_optimization(policy)
+            .without_profile_guided_client_validation()
+            .build()
+            .unwrap();
+        let scalar_type = replicated_scalar_type(&mesh, DataType::F32);
+        let input_types = (Type::Reference(ReferenceType::new(scalar_type.clone())), Type::Array(scalar_type));
+        let options = CompilationOptions::new(mesh.clone()).with_profile_guided_optimization(policy);
+
+        // The warmup call of a program that mutates a reference and prints runs in the effect scope of the invoking
+        // session.
+        let printing = compile_statefully::<(Type, Type), Type, _>(
+            |(reference, update)| {
+                let printed = update.print("update")?;
+                reference.add_update(&printed)?;
+                reference.read().map_err(Into::into)
+            },
+            input_types.clone(),
+            &compiler,
+            options.clone(),
+        )
+        .unwrap();
+        let scope = base_session.with_new_effect_scope();
+        let holder = ArrayReference::new(f32_scalar(&scope, &mesh, 10.0));
+        let output = printing
+            .execute(
+                &scope,
+                (Value::Reference(Reference::new(holder, scope.clone())), Value::Array(f32_scalar(&scope, &mesh, 2.5))),
+            )
+            .unwrap();
+        let Value::Array(output) = output else { panic!("expected an array output") };
+        assert_eq!(output.copy_to_host_bytes().unwrap(), 12.5f32.to_ne_bytes());
+        scope.effects_barrier().unwrap();
+        assert_eq!(prints.take_lines(), vec!["update: 2.5"]);
+        assert_eq!(printing.profile_guided_optimization().unwrap().1.warmup_executions(), 1);
+
+        // A profiled call whose reference waits for a mutation that fails after its submission starts no profiler.
+        // The call fails, the reference is poisoned, and the profiling attempt is not consumed. The asynchronous call
+        // runs on another thread so that a call that waits for its producer fails the test instead of hanging it.
+        let mutating = compile_statefully::<(Type, Type), Type, _>(
+            |(reference, update)| {
+                reference.add_update(&update)?;
+                reference.read().map_err(Into::into)
+            },
+            input_types,
+            &compiler,
+            options,
+        )
+        .unwrap();
+        let poisoned_holder = ArrayReference::new(f32_scalar(&compiler, &mesh, 1.0));
+        let reference = || Value::Reference(Reference::new(poisoned_holder.clone(), compiler.clone()));
+        let output =
+            mutating.execute(&compiler, (reference(), Value::Array(f32_scalar(&compiler, &mesh, 1.0)))).unwrap();
+        let Value::Array(output) = output else { panic!("expected an array output") };
+        assert_eq!(output.copy_to_host_bytes().unwrap(), 2.0f32.to_ne_bytes());
+        assert_eq!(mutating.profile_guided_optimization().unwrap().1.warmup_executions(), 1);
+
+        let (producer, producer_promise) = client.event(()).unwrap();
+        let update = f32_scalar(&compiler, &mesh, 1.0).with_execution_fence(ExecutionFence::new(vec![producer]));
+        let (sender, receiver) = mpsc::channel();
+        let (executable, submitting_session, submitted_reference) =
+            (mutating.executable().clone(), compiler.clone(), reference());
+        thread::spawn(move || {
+            sender
+                .send(executable.execute_async(&submitting_session, (submitted_reference, Value::Array(update))))
+                .unwrap();
+        });
+        let pending_failure = receiver.recv_timeout(Duration::from_secs(60)).unwrap();
+        producer_promise.set(Some(PjrtError::internal("producer failed"))).unwrap();
+        assert_eq!(
+            mutating.execute(&compiler, (reference(), Value::Array(f32_scalar(&compiler, &mesh, 1.0)))).err(),
+            Some(Error::from(ReferenceError::ExecutionPoisoned { reason: "producer failed".to_string() })),
+        );
+        assert!(matches!(
+            pending_failure.r#await(),
+            Err(Error::Execution(ExecutionError::AsynchronousFailure { reason })) if &*reason == "producer failed",
+        ));
+        assert_eq!(
+            poisoned_holder.read().unwrap_err().downcast_custom::<ReferenceError>(),
+            Some(&ReferenceError::ExecutionPoisoned { reason: "producer failed".to_string() }),
+        );
+        let (phase, statistics) = mutating.profile_guided_optimization().unwrap();
+        assert_eq!(
+            phase,
+            ProfileGuidedOptimizationPhase::Profiling {
+                profiles_collected: 0,
+                profile_attempts: 0,
+                profile_in_flight: false,
+                last_failure: None,
+            },
+        );
+        assert_eq!(statistics.profile_attempts(), 0);
+    }
+
+    #[test]
+    fn test_profile_guided_program_execute_async() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let policy = ProfileGuidedOptimizationOptions::new(1, 2).unwrap();
+        let (base_session, prints) = session_with_print_capture(client).unwrap();
+        let compiler = Session::builder()
+            .client(client)
+            .profile_guided_optimization(policy)
+            .without_profile_guided_client_validation()
+            .build()
+            .unwrap();
+        let scalar_type = replicated_scalar_type(&mesh, DataType::F32);
+        let executable = compile::<ArrayType, ArrayType, _>(
+            |input| input.print("ordered").unwrap(),
+            scalar_type.clone(),
+            &compiler,
+            CompilationOptions::new(mesh.clone()).with_profile_guided_optimization(policy),
+        )
+        .unwrap()
+        .into_executable();
+
+        // An asynchronous call of an ordered program returns before the input of an earlier ordered call is filled,
+        // and both calls still print in the order of their submission. Neither call claims a warmup or a profiling
+        // attempt. The calls run on another thread so that a call that waits for that input fails the test instead
+        // of hanging it.
+        let device = client.addressable_devices().unwrap()[0].clone();
+        let manager = client
+            .host_to_device_transfer_manager(
+                vec![BufferSpecification::new(BufferType::F32, [])],
+                device.default_memory().unwrap(),
+            )
+            .unwrap();
+        let deferred_input = Array::from_addressable_buffers(
+            &base_session,
+            scalar_type,
+            mesh.clone(),
+            None,
+            vec![manager.retrieve_buffer(0).unwrap()],
+        )
+        .unwrap();
+        let scope = base_session.with_new_effect_scope();
+        let ready_input = f32_scalar(&scope, &mesh, 2.0);
+        let (sender, receiver) = mpsc::channel();
+        let (submitting_executable, submitting_scope) = (executable.clone(), scope.clone());
+        thread::spawn(move || {
+            let first = submitting_executable.execute_async(&submitting_scope, deferred_input);
+            let second = submitting_executable.execute_async(&submitting_scope, ready_input);
+            sender.send((first, second)).unwrap();
+        });
+        let (first, second) = receiver.recv_timeout(Duration::from_secs(60)).unwrap();
+        manager.transfer_data(0, Arc::new(1.0f32.to_ne_bytes()), 0, true).unwrap().r#await().unwrap();
+        assert_eq!(first.r#await().unwrap().copy_to_host_bytes().unwrap(), 1.0f32.to_ne_bytes());
+        assert_eq!(second.r#await().unwrap().copy_to_host_bytes().unwrap(), 2.0f32.to_ne_bytes());
+        scope.effects_barrier().unwrap();
+        assert_eq!(prints.take_lines(), vec!["ordered: 1.0", "ordered: 2.0"]);
+        let statistics = executable.profile_guided_optimization().unwrap().1;
+        assert_eq!((statistics.warmup_executions(), statistics.profile_attempts()), (0, 0));
     }
 
     #[test]

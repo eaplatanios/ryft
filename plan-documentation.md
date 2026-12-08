@@ -4,6 +4,14 @@
 
 **Date:** 2026-12-07
 
+**Revised:** 2026-12-07, after an external review. Each point of the review was checked against the source before it
+was adopted. The main changes are a much simpler XLA example that is now verified (section 8), no inline Rust in
+pages instead of page doctests (section 5.2), a rustdoc build that covers feature-gated APIs and leaves out internal
+crates (section 5.6), README corrections moved to phase 1, and a first publication with a small set of pages
+(section 12). A second review pass added a build script defect that blocks the rustdoc build (section 5.6), the
+remaining README code blocks that do not compile (section 2.3), and a cleaner split between phase 1 and the first
+publication.
+
 **Scope:** a documentation website with guides in the spirit of the [JAX documentation](https://docs.jax.dev), a
 simple training loop on the entry page and in the main README, a rewrite of every crate README, and the tooling that
 keeps all of it compiled and current.
@@ -27,8 +35,9 @@ keeps all of it compiled and current.
 5. **Fix what is stale before adding more.** The main README and the `ryft-core` README still say that `ryft-core`
    is not usable, `CONTRIBUTING.md` describes a documentation site that was deleted in July, and several READMEs
    contradict the code. Section 2 lists these.
-6. **The entry page example already works.** A 60-line program that defines a small model, takes gradients, and
-   trains with Adam was compiled and run against the current tree while writing this plan (section 8).
+6. **The entry page example already works on both backends.** A 60-line program that defines a small model, takes
+   gradients, and trains with Adam was compiled and run against the current tree through the `ryft` facade, on
+   built-in arrays and on XLA (section 8). The training loop is the same text in both tabs.
 
 ## 2. Where Things Stand Today
 
@@ -55,8 +64,10 @@ These findings come from a survey of the repository on 2026-12-07.
   inherits the workspace value that points at the `ryft` facade.
 - `ryft-core/src/lib.rs` and `ryft-macros/src/lib.rs` have no crate-level documentation, so the docs.rs front page of
   the most important crate is a long list of re-exports with no explanation.
-- README code blocks are not compiled anywhere. The `ryft-pjrt` README examples use `?` in a `main` without a return
-  type, so they would not compile as written.
+- README code blocks are not compiled anywhere, and several would not compile or run as written (section 2.3).
+- Documentation builds of `ryft-xla-sys` fail when a platform feature is enabled. Its build script returns early when
+  `DOCS_RS` is set, before it emits the `RYFT_PJRT_PLUGIN_*` variables, and `src/lib.rs` reads those with `env!`
+  whenever a platform feature is on. This affects docs.rs and the `/api/` build alike (section 5.6).
 
 ### 2.3 What is stale or wrong
 
@@ -70,14 +81,21 @@ These findings come from a survey of the repository on 2026-12-07.
 | `crates/ryft-xla/README.md`                          | "Coming Soon" section, although the crate has sessions, compilation, export, kernels, and more.  |
 | `crates/ryft-macros/README.md`                       | Says the crate has three derive macros. It also has `#[capability]`, `#[kernel]`, and `#[mermaid]`. |
 | `crates/ryft-mosaic/README.md`, `crates/experimental/README.md` | Link to `plan-pallas.md`, which does not exist.                                       |
-| `crates/ryft-kernels/README.md`                      | Says XLA values do not implement `KernelCall`, but `ryft_xla::Array` does. Needs checking.        |
+| `crates/ryft-kernels/README.md` line 65              | Says values staged by `ryft-xla` do not implement `KernelCall`. `ryft_xla::Array` does (`kernels/staging.rs`), and so do the traced array values inside compiled and batched functions (`ryft-kernels/src/authoring.rs`), so a `#[kernel]` function can be called on XLA arrays directly in both cases. |
+| `crates/ryft-macros/README.md` first example         | Uses `ZeroOperation<DataType>` with `Value<Type = DataType>`. The matching rustdoc example in `lib.rs` uses `ArrayType`, so the README example is out of date. |
+| `crates/ryft-mlir/README.md` second example          | Calls `ryft::mlir::dialects::...` inside a crate that does not depend on `ryft`, so it cannot compile as a doctest of `ryft-mlir`. |
+| `crates/ryft-macros/README.md` second example        | Marked `rust,ignore`, so it is never compiled.                                                   |
+| `crates/ryft-pjrt/README.md` both examples           | Use `?` inside a `main` that has no return type.                                                 |
+| `crates/ryft-checkpoints/README.md` example          | Uses `?` with no enclosing function and opens `gpt2/model.safetensors`, which needs a download.   |
+| `crates/ryft-triton/README.md` example               | Marked `rust,ignore`, and it uses a `definition` that the snippet never defines.                 |
 | `crates/ryft/examples/stable_hlo_matmul.rs`          | Header comment still says "once `ryft-core` lands its higher-level frontend".                     |
 | `CONTRIBUTING.md` lines 18 to 21 and 39 to 112       | Describe an Astro and mdBook site under `docs/`, `docs.yaml`, and an `.mdx` workflow. None exist. |
 
 ### 2.4 The earlier documentation site
 
 Commit `6214ff7bc` (2026-05-17) added a site with two parts, which were an Astro, Tailwind, and Solid.js landing
-site and an mdBook called "The Ryft Book" with 12 short placeholder chapters, deployed to GitHub Pages at `ryft.dev`.
+site and an mdBook called "The Ryft Book" with 12 short placeholder chapters, deployed to GitHub Pages with a
+`CNAME` for `ryft.dev`, a domain that the project does not own.
 Commits `b6e44f0d7` and `326bdeefe` removed it in July. Two lessons carry over. First, the two-toolchain setup (Node
 and mdBook) was a lot of machinery for very little content. Second, the chapters had no tested code, so nothing tied
 them to the API while the API was changing quickly. This plan uses one toolchain and makes tested code the first
@@ -164,7 +182,9 @@ support 0.5 and is not needed, because GitHub-style callouts are now built in.
 
 ### 4.3 Recommendation
 
-Use **mdBook 0.5 as a single site**, with `mdbook-tabs`, `mdbook-katex`, and `mdbook-linkcheck2`.
+Use **mdBook 0.5 as a single site**, with `mdbook-tabs` and `mdbook-katex`. Links are checked by `lychee` over the
+assembled output (section 5.6) rather than by `mdbook-linkcheck2`, which runs during the book build, before the API
+reference is in place, and would reject every link from a guide into `/api/`.
 
 - The deciding property is `{{#include file.rs:region}}`. With it, the code on a page is a region of a Rust file in
   the workspace, so Cargo compiles it, unit tests run it, and rustfmt formats it. No other option gives this without
@@ -193,38 +213,64 @@ docs/
 │   └── <section>/<page>.md    guides
 └── theme/                     small CSS and HTML overrides (entry page cards, tab styling)
 
-crates/ryft-docs/              unpublished crate that owns all guide code
-├── Cargo.toml                 depends on every Ryft crate, forwards the `xla` and platform features
+crates/ryft-docs/              unpublished crate (`publish = false`) that owns all guide code
+├── Cargo.toml                 backend-free crates always, native crates optional behind `xla` (see below)
 └── src/
     ├── lib.rs                 module tree, README synchronization tests
     └── guides/<section>/<page>.rs       code for one page on the built-in backend, with unit tests
         guides/<section>/<page>_xla.rs   the same examples on XLA, behind the `xla` feature
 ```
 
-Key `book.toml` settings are `site-url = "/"`, `edit-url-template` pointing at `docs/src`, the Rust playground
-"run" button turned off (the playground cannot build Ryft), and `[rust] edition = "2024"`.
+Key `book.toml` settings are `site-url = "/ryft/"` (the site is served under the repository name, see section 5.7),
+`edit-url-template` pointing at `docs/src`, the Rust playground "run" button turned off (the playground cannot build
+Ryft), and `[rust] edition = "2024"`. No `cname` is set, because there is no custom domain.
+
+Two details of the `ryft-docs` manifest matter from the start.
+
+- **Native crates are optional.** `ryft-mlir`, `ryft-pjrt`, `ryft-triton`, and `ryft-mosaic` depend on `ryft-xla-sys`
+  unconditionally, and `ryft` enables `xla` by default. `ryft-docs` therefore depends on `ryft` with default features
+  off, and on `ryft-xla`, `ryft-cuda`, `ryft-triton`, and `ryft-mosaic` only behind its own `xla` feature. Otherwise
+  the built-in backend tests would still run the `ryft-xla-sys` build script and need the native archive.
+- **Binary size on macOS.** The unit test binary of `ryft-core` already needed `strip = "symbols"` to stay under the
+  2 GiB limit for executables on macOS (see the workspace `Cargo.toml`). The `ryft-docs` test binary links the XLA
+  archive and many generic instantiations, so phase 1 measures it and adds
+  `[profile.test.package.ryft-docs] strip = "symbols"` if it is anywhere near the limit. If it keeps growing, the
+  tests split into a few targets by section (e.g., core, XLA, and kernels), which bounds the size and still keeps the
+  number of link steps small.
 
 ### 5.2 Tested code
 
-Three mechanisms cover every code block that a reader can see.
+Two mechanisms cover every code block that a reader can see.
 
 1. **Guide code lives in `ryft-docs`.** Each example is a complete top-level function between
    `// ANCHOR: name` and `// ANCHOR_END: name` comments. Pages include it with
    `{{#include ../../../crates/ryft-docs/src/guides/...rs:name}}`. A unit test in the same file calls the function
    and asserts on its result. Using one library crate (rather than one example binary per page) means one test binary
    and one link step, which matters because binaries that link `ryft-core` and the XLA archive are large.
-2. **README code is doctested by its own crate.** Each crate adds
+2. **README code is doctested.** A crate adds
    `#[cfg(doctest)] #[doc = include_str!("../README.md")] struct ReadmeDoctests;` to its `lib.rs`. README blocks
-   must be complete programs without hidden `#` lines, because GitHub and crates.io show those lines.
-3. **Inline blocks in pages are doctested too.** `ryft-docs` includes every page under `#[cfg(doctest)]`, as PyO3
-   does for its guide, so a short inline block that is not worth a region still compiles. The workspace uses edition
-   2024, which merges doctests into one binary, so this stays cheap.
+   must be complete programs without hidden `#` lines, because GitHub and crates.io show those lines. Three crates
+   need care.
+   - The main README belongs to `ryft`, so the path is `"../../../README.md"`, and `ryft` needs `ryft-optimizers` as a
+     development dependency unless the facade re-exports it (section 11). The dependency is acyclic.
+   - `ryft-macros` is a procedural macro crate with no dependency on `ryft`, so its README examples cannot compile
+     there. `ryft-macros-tests`, which already depends on `ryft`, `ryft-core`, and `ryft-kernels`, hosts that doctest.
+   - README examples in `ryft-mlir` and `ryft-pjrt` must use their own crate paths, not `ryft::mlir` or `ryft::pjrt`.
+
+Pages contain **no inline Rust**. Every `rust` block under `docs/src` consists of an `{{#include}}` line and nothing
+else, including three-line snippets. An earlier draft of this plan also doctested the pages themselves with
+`include_str!`. That cannot work, because rustdoc reads the raw Markdown before mdBook expands the includes and would
+try to compile each `{{#include ...}}` line as Rust. One rule is simpler than a third mechanism, and it gives every
+snippet formatting and editor support.
 
 Rules that keep this honest:
 
+- A test in `ryft-docs` scans `docs/src/**/*.md` and fails on any `rust` block that holds anything other than a
+  single include of a region that exists.
 - `rust,ignore` is not allowed on the site or in READMEs. `rust,no_run` is allowed for code that needs a GPU, a
-  download, or a multi-process launch, and it still compiles. `compile_fail` is allowed where the point is that
-  something is rejected.
+  native archive built with GPU support (e.g., the Triton compiler reports that compilation is unavailable with the
+  CPU archive), a download, or a multi-process launch. Such code still compiles. `compile_fail` is allowed where the
+  point is that something is rejected.
 - A test asserts that the example in the main README and the example on the entry page are the same text as the
   compiled source file, so the two cannot drift apart.
 - Guide code follows the workspace Rust conventions and is formatted by `rustfmt`. Imports that matter for
@@ -245,8 +291,11 @@ and a GPU machine runs the same tests with `--features cuda-13`. Pages where CUD
 allocator options, profile-guided optimization, and kernels) show the CUDA-specific code directly and mark it
 `no_run` in CPU CI.
 
-To keep the tabs small, model and loss code is written once over `A: ArrayOperations` and shown above the tabs. The
-tabs contain only what differs, which is creating arrays, choosing the context, and reading results back.
+To keep the tabs small, model and loss code is written once over `A: ArrayOperations` and shown above the tabs. Each
+tab then shows one complete function (e.g., `main`), so the included region starts at column zero and can be copied
+and run. The two functions differ only in where the arrays live and how results are read back, because Ryft recovers
+the execution context from the arrays themselves. On XLA that means a `Session::new()` and a `session.place(...)`
+before the computation and a `copy_to_host()` when printing (section 8.2). Neither tab names a context type.
 
 Pages that apply to one backend have no tabs. Compilation, sessions, export, and the XLA pages are XLA-only. Program
 rendering and interpretation examples use the built-in backend.
@@ -259,39 +308,89 @@ JAX pages show the output of each cell. Ryft pages should too, without a page bu
   a `text` block by region, so the output on the page is the string that the test checked.
 - Rendered programs (e.g., the result of `trace` or the residuals of a rematerialized function) follow the existing
   snapshot wrapping style of the repository.
+- Exact strings suit programs, shapes, types, and integers. Floating-point results can differ in the last digits
+  between x86-64, Arm, and CUDA, so examples print them with modest precision (e.g., `{:.4}`). The displayed output
+  comes from the built-in backend test, which is deterministic, and the XLA test compares numerically with a
+  tolerance.
 
 ### 5.5 Math, diagrams, and callouts
 
 - **Math:** `mdbook-katex`, which renders at build time and has none of the delimiter problems of the built-in
   MathJax support.
 - **Diagrams:** box-drawing diagrams in `text` blocks, as the documentation guidelines already require for rustdoc.
-  They can be copied between rustdoc and guides unchanged. `mdbook-mermaid` is added only if a guide needs a graph
-  that is too dense for that format.
-- **Callouts:** the built-in `> [!NOTE]`, `> [!TIP]`, and `> [!WARNING]` syntax, which also renders on GitHub. A
-  collapsed "In JAX" callout gives the JAX equivalent where it helps a reader map what they know.
+  mdBook's content column defaults to 750 px, which is narrower than rustdoc's 960 px, so the spike in phase 0
+  measures how many columns fit and either sets a narrower budget for guide diagrams or widens the column in
+  `docs/theme`. `mdbook-mermaid` is added only if a guide needs a graph that is too dense for that format.
+- **Callouts:** the built-in `> [!NOTE]`, `> [!TIP]`, and `> [!WARNING]` syntax, which also renders on GitHub.
+- **"In JAX" notes:** the built-in callouts cannot collapse, so these use a `<details>` element with an "In JAX"
+  summary, styled in `docs/theme`. A blank line after the summary keeps the Markdown inside it rendering.
 
 ### 5.6 API reference and docs.rs
 
-- The site publishes `cargo doc --workspace --no-deps` for `main` under `/api/`. Guides link to it with relative
-  links, and a link checker (i.e., `lychee` over the assembled output) verifies that every linked item exists. A
-  renamed or removed API then breaks the documentation build, which is the second guard against staleness.
+- The site publishes the rustdoc of `main` under `/api/`. Guides link to it with relative links, and a link checker
+  (i.e., `lychee` over the assembled output) verifies that every linked item exists. A renamed or removed API then
+  breaks the documentation build, which is the second guard against staleness.
+- The rustdoc build needs three things that a plain `cargo doc --workspace --no-deps` does not give.
+  - **Feature-gated APIs.** Much of what the guides link to is behind features that are off by default (e.g.,
+    `ryft::cuda` behind `cutile`, the `xla` modules of `ryft-cuda`, `ryft-triton`, `ryft-mosaic`, `ryft-rocm`, and
+    `ryft-checkpoints`, the `object-store` and `zarr` features of `ryft-checkpoints`, and the platform plugin loaders
+    of `ryft-pjrt`). The build runs with `DOCS_RS=1`, under which the `ryft-xla-sys` build script returns before it
+    downloads or links anything, so these features can be enabled without native artifacts. The build uses an
+    explicit feature list per crate rather than `--all-features`, which would also turn on `generate-bindings` in
+    `ryft-xla-sys` (and with it `bindgen`) and the testing and benchmarking features of `ryft-xla`.
+  - **One invocation.** All published crates and their features go into a single
+    `DOCS_RS=1 cargo doc --no-deps -p <crate> ... --features <crate>/<feature>,...` command, not one command per
+    crate. Features are then resolved once for the whole set, and rustdoc writes its shared files (i.e., the search
+    index and the lists of trait implementors across crates) in one pass.
+  - **A build script fix.** Today `DOCS_RS=1` with any platform feature fails to compile `ryft-xla-sys`
+    (section 2.2). The build script has to emit empty `RYFT_PJRT_PLUGIN_*` values before it returns in the `DOCS_RS`
+    branch. This is a prerequisite for the `/api/` build and for docs.rs, and it is the first item of phase 1.
+  - **Published crates only.** The build excludes `ryft-docs`, `ryft-experimental`, `ryft-experiments`, and
+    `ryft-macros-tests`, so internal crates do not appear under `/api/`.
+  - **Feature labels.** If `doc_cfg` is still unstable on the toolchain that docs.rs uses, each crate needs
+    `#![cfg_attr(docsrs, feature(doc_cfg))]`, and the workspace needs `check-cfg = ['cfg(docsrs)']` under
+    `[lints.rust]` so the pinned stable toolchain does not warn about an unknown `cfg`. docs.rs passes
+    `--cfg docsrs` on its own.
 - Released versions are on docs.rs. Every published crate gets a `[package.metadata.docs.rs]` section that selects
-  its features and enables `--cfg docsrs`, so feature-gated items are labeled. `ryft-xla-sys` already skips native
-  linking when `DOCS_RS` is set. Each crate's docs.rs build must be checked once without network access.
+  the same features as the `/api/` build. Each crate's docs.rs build must be checked once without network access.
 - Every published crate sets `documentation` to its own docs.rs page and `homepage` to the site.
 - `ryft-core` and `ryft-macros` get crate-level documentation (section 10).
 
 ### 5.7 Hosting and CI
 
-- **Hosting:** GitHub Pages with the `ryft.dev` domain, as the earlier site used. It needs no new service or
-  account. Pull request previews are the one thing it lacks, and the build artifact can be downloaded instead.
-- **`docs.yaml` workflow, on pull requests and pushes to `main` that touch `docs/`, `crates/`, or any README:**
+- **Hosting:** GitHub Pages for the existing repository, which serves the site at
+  `https://eaplatanios.github.io/ryft/`. It needs no domain, no new account, and no new service. Pull request
+  previews are the one thing it lacks, and the build artifact can be downloaded instead.
+- **Why not `ryft.github.io`:** that address belongs to whoever owns the GitHub account named `ryft`, and that
+  account is a personal account of someone else (checked 2026-12-07), so it is not available. An organization with
+  another name would work the same way (e.g., `ryft-rs`, which did not exist on that date, would give
+  `ryft-rs.github.io`). It would need a new organization and either moving the repository into it or deploying into
+  a second repository, so it is an option for later and not a prerequisite.
+- **Why not docs.rs for the guides:** docs.rs builds rustdoc for one published crate version at a time. It cannot
+  serve an mdBook, and guides written as rustdoc modules would lose the tabs, the entry page, and the navigation
+  across crates. They would also update only when a crate is published, while the site follows `main`. docs.rs stays
+  the API reference for releases (section 5.6).
+- **Keeping the address changeable:** every link inside the book and from the book into `/api/` is relative, so the
+  site does not depend on the `/ryft/` prefix. Moving to a custom domain later is a change to `site-url` and a
+  `cname` entry, and GitHub Pages then redirects the old `github.io` address to the domain. The absolute address
+  appears only in READMEs, the `homepage` fields, and rustdoc "Guides" links. A test in `ryft-docs` keeps those in
+  one form, so a move is one search and replace.
+- **`docs.yaml` workflow**, on pull requests and pushes to `main` that touch `docs/**`, `crates/**`, any
+  `README.md`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, or the workflow file itself, so changes to the
+  toolchain, the workspace dependencies, and the workflow run the checks too:
   1. Build the book and fail on warnings.
   2. Run `cargo test -p ryft-docs` on the built-in backend.
   3. Run `cargo test -p ryft-docs --features xla` on the XLA CPU plugin.
   4. Run the README doctests of every crate that has a README example.
-  5. Build `cargo doc` for the workspace with warnings denied, assemble it under `/api/`, and run the link checker.
-  6. On `main` only, deploy to GitHub Pages.
+  5. Build the rustdoc as section 5.6 describes with warnings denied, assemble it under `/api/`, and run `lychee`
+     over the whole output, which checks links within the book and from the book into the API reference together.
+  6. On `main` only, deploy to GitHub Pages. This step is added in phase 2a. In phase 1 the workflow builds and
+     checks only, so the public address does not show a one-page site before the first publication.
+- **Caching and runner size:** the XLA job caches `~/.cache/ryft/xla`, which is where the `ryft-xla-sys` build
+  script extracts the native archive, keyed by the pinned XLA and JAX commits, and it sets `CARGO_INCREMENTAL=0` as
+  the existing artifact workflow does. Phase 1 confirms that a standard hosted runner has the disk and memory to link
+  `ryft-docs` with the XLA archive. The local debug binary of the entry page example was 335 MB with debug
+  information off, so this is expected to fit.
 - **GPU verification:** the same tests with `--features cuda-13` are run by hand on a GPU machine before a release
   and after changes to XLA pages. An optional manually dispatched workflow can do this on a GPU runner. Starting
   such a runner creates cloud resources, so it stays manual and needs an explicit go-ahead each time.
@@ -309,7 +408,13 @@ selector. Nothing else in the plan changes at that point.
 ## 6. Writing Guidelines
 
 These rules apply to guide pages and READMEs. They extend `.agents/documentation-guidelines.md`, which gains a short
-"Guide pages" section so the rules have one home (phase 1).
+"Guide pages" section so the rules have one home (phase 1). That section states which of the existing rustdoc rules
+carry over. Terminology, American spelling, hyphenation, "function" for methods, the "i.e.," and "e.g.,"
+parentheticals, sparing use of colons and semicolons, and box-drawing diagrams all apply to guides. The rules that are
+specific to rustdoc (e.g., `# Parameters` sections, intra-doc links, and the 120-column reflow of doc comments) do
+not. It also records one exception to the Rust conventions, which is that guide and README examples return
+`Result<(), Box<dyn std::error::Error>>` from `main` instead of a crate-specific error type, because they combine
+errors from several crates and should read like user code.
 
 **Language**
 
@@ -356,18 +461,18 @@ The "Tabs" column says which backends the examples run on. "Both" means built-in
 |-------------------------------|--------------------------------------------------------------------------------------------------|------|----------|
 | Introduction (entry page)     | What Ryft is, three feature cards, the training loop, and where to go next (section 8).          | Both | P0       |
 | Installation **(added)**      | Dependencies, feature flags, supported platforms, native artifacts and their environment variables, CUDA runtime libraries. Source material is the `ryft-xla-sys` README. | None | P0 |
-| Quickstart **(added)**        | One page in the style of "How to think in JAX". Arrays, operations and `?`, gradients, batching, compilation, random numbers, and printing. | Both | P0 |
+| Quickstart **(added)**        | One page in the style of "How to think in JAX". Arrays, operations and `?`, gradients, batching, compilation, random numbers, and printing. It is self-contained, so it explains random state and splitting itself (enough to initialize weights) and does not send the reader to pages that are written later. | Both | P0 |
 | Ryft for JAX Users **(added)** | A table from JAX names to Ryft names (e.g., `grad`, `vmap`, `jit`, pytrees, `jax.checkpoint`, `custom_jvp`, `shard_map`, `jax.export`, Optax, Orbax, and Pallas), then the main differences, which are explicit errors, explicit contexts, no implicit scalar broadcasting, and static types. | None | P0 |
 
 ### Core Concepts
 
 | Page                                   | Covers                                                                                  | Tabs     | Priority |
 |----------------------------------------|-----------------------------------------------------------------------------------------|----------|----------|
-| Backends and Contexts                  | What a value, a type, a backend, and a context are. Eager execution, tracing, and when a context has to be passed explicitly (`in_context`). Which backend to use for what. | Both | P0 |
+| Parameter Structures **(added)**       | `Parameterized` and its derive, leaves and paths, mapping and filtering, `Parameterwise` arithmetic. The equivalent of JAX pytrees. It comes first because the entry page example starts with `#[derive(Parameterized)]`. | Built-in | P0 |
+| Backends and Contexts                  | What a value, a type, a backend, and a context are. Eager execution and tracing. How Ryft finds the context from the arrays, and the few cases that need `in_context` (e.g., empty inputs and array IR values on XLA). Which backend to use for what. | Both | P0 |
 | Writing Backend-Independent Code       | The `A: ArrayOperations` bound, what it includes, and what to do when a function also differentiates. | Both | P0 |
-| Parameter Structures **(added)**       | `Parameterized` and its derive, leaves and paths, mapping and filtering, `Parameterwise` arithmetic. The equivalent of JAX pytrees. | Built-in | P0 |
+| Errors and Operators **(added)**       | `Result` everywhere, the operator sugar, why examples clone before `+` and `*`, when operators panic and when they poison a tracer, the error types. It is in the launch set because the first example already shows `?` and `.clone()`. | Built-in | P0 |
 | Transforms and Programs **(added)**    | How transforms work by running a function on tracers. `trace`, reading a rendered program, `interpret`, and how transforms compose. | Built-in | P0 |
-| Errors **(added)**                     | `Result` everywhere, operator sugar and when it panics, poisoned tracers, the error types. | Built-in | P1 |
 | Arrays and Array IR Values **(added)** | When plain arrays are enough and when `ArrayIrValue` or `ryft::xla::Value` is needed (i.e., references, dimensions, and dynamic shapes). | Both | P1 |
 
 ### Arrays, Buffers, and Data Transfers
@@ -439,7 +544,7 @@ The "Tabs" column says which backends the examples run on. "Both" means built-in
 |------------------------------|----------------------------------------------------------------------------------------------------|------|----------|
 | Optimizers                   | `ryft-optimizers`. The `initialize`, `update`, and `apply_updates` cycle, schedules, chaining, masking, gradient accumulation. | Both | P0 |
 | Checkpointing                | `ryft-checkpoints`. `save` and `load`, the training `Checkpointer` and its policies, formats, object storage, importing released weights. | Both | P0 |
-| A Complete Training Loop     | The entry page example grown into a realistic loop with a compiled step, donation, checkpoints, and resuming. | XLA | P1 |
+| A Complete Training Loop     | The entry page example grown into a realistic loop. A compiled step with donation, feeding mini-batches from the host (i.e., `session.place` per batch, fixed or bucketed batch shapes so the step is not recompiled, and which readbacks make the loop wait for the device), checkpoints, and resuming. | XLA | P1 |
 | Models                       | `ryft-models`. How models are written as plain parameter structures, layers as functions, tokenizers, and the Inkling 2 importer. | Both | P2 |
 
 ### Kernels
@@ -447,7 +552,7 @@ The "Tabs" column says which backends the examples run on. "Both" means built-in
 | Page                            | Covers                                                                                          | Tabs     | Priority |
 |---------------------------------|-------------------------------------------------------------------------------------------------|----------|----------|
 | The Kernel Language             | `#[kernel]`, inputs and outputs, grids, block mappings, masking at boundaries, running a kernel on the host, verification. | Built-in | P1 |
-| Using Kernels in Programs **(added)** | Staging a kernel into an XLA program, choosing a compiler, derivative rules for kernels.  | XLA      | P2       |
+| Using Kernels in Programs **(added)** | Calling a `#[kernel]` function on XLA arrays and inside compiled and batched functions, choosing a compiler, and the `stage_kernel_with_*` functions for derivative rules, fallbacks, and kernels without inputs. | XLA | P2 |
 | CUDA                            | The cuTile compiler, its toolchain, and launching precompiled CUDA artifacts with `ryft-cuda`.   | XLA      | P2       |
 | Triton                          | The Triton compiler, the supported subset, and targets.                                          | XLA      | P2       |
 | Mosaic GPU                      | The Mosaic GPU compiler, targets, and its experimental status.                                   | XLA      | P2       |
@@ -494,16 +599,22 @@ The "Tabs" column says which backends the examples run on. "Both" means built-in
 - **Checkpointing** moves under a new "Training" section next to optimizers, because readers look for them together.
 - **Compilation** and **Sharding and Parallelism** are new sections. They are two of Ryft's main features and had
   no place in the list. JAX gives each several pages.
-- Totals are 63 pages, of which 22 are P0, 20 are P1, and 21 are P2.
+- Totals are 63 pages, of which 23 are P0, 19 are P1, and 21 are P2.
 
 ## 8. Entry Page and Main README Example
 
 ### 8.1 The example
 
 The program below defines a two-layer perceptron, computes a mean squared error, takes gradients, and trains with
-Adam on the XOR problem. It was compiled and run against the current tree on 2026-12-07 in a throwaway crate that
-depended on `ryft-core`, `ryft-macros`, and `ryft-optimizers` directly. That version imported from `ryft_core` and
-needed `#[ryft(crate = "ryft_core")]` on the derives. The version below uses the `ryft` facade, which needs neither.
+Adam on the XOR problem. Both versions of `main` were compiled and run against the current tree on 2026-12-07, in a
+throwaway crate that depended on `ryft` (with its default `xla` feature) and on `ryft-optimizers`. The XLA version
+ran on the CPU plugin. It has not been run on CUDA yet.
+
+The model, the loss, and the data are written once and are shown above the tabs. The model and the loss work on
+every backend. `xor_problem` builds the data and the initial model as host arrays. It returns `ProgramError`, which is
+the only error that `Array::matrix` and `Array::vector` return, so it matches `forward` and `loss`, and
+`Box<dyn std::error::Error>` stays in `main` alone. The version that was compiled returned the boxed error from
+`xor_problem` as well. That one signature is the only difference from the code below, and phase 1 compiles this form.
 
 ```rust
 use ryft::*;
@@ -539,12 +650,11 @@ fn loss<A: ArrayOperations>(model: &Mlp<A>, inputs: &A, targets: &A) -> Result<A
     (errors.clone() * errors).reduce(&[0, 1], ReductionKind::Mean)
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // The XOR problem, with four examples of two features each.
+/// An initial model, and the four examples of the XOR problem with their targets.
+fn xor_problem() -> Result<(Mlp<Array>, Array, Array), ProgramError> {
     let inputs = Array::matrix(4, 2, vec![-1.0f32, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0])?;
     let targets = Array::matrix(4, 1, vec![-1.0f32, 1.0, 1.0, -1.0])?;
-
-    let mut model = Mlp {
+    let model = Mlp {
         hidden: Linear {
             weights: Array::matrix(2, 4, vec![0.5f32, -0.4, 0.3, 0.2, -0.3, 0.6, 0.2, -0.5])?,
             bias: Array::vector(vec![0.0f32; 4])?,
@@ -554,6 +664,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             bias: Array::vector(vec![0.0f32])?,
         },
     };
+    Ok((model, inputs, targets))
+}
+```
+
+The "Built-in arrays" tab:
+
+```rust
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let (mut model, inputs, targets) = xor_problem()?;
 
     let optimizer = Adam::new(0.05);
     let mut state = optimizer.initialize(&model)?;
@@ -565,53 +684,81 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         model = apply_updates(model, updates)?;
         state = next_state;
         if step % 50 == 0 {
-            println!("step {step:>3}: loss = {:.6}", loss.to_f64s()[0]);
+            println!("step {step:>3}: loss = {:.4}", loss.elements::<f32>()?[0]);
         }
     }
-    println!("predictions = {:?}", model.forward(&inputs)?.to_f64s());
+    println!("predictions = {:.3?}", model.forward(&inputs)?.elements::<f32>()?);
     Ok(())
 }
 ```
 
-Observed output of the verified version, which also printed the last step (step 199, with a loss of 0.000000):
-
-```text
-step   0: loss = 1.319591
-step  50: loss = 0.076696
-step 100: loss = 0.000058
-step 150: loss = 0.000000
-predictions = [-0.9999964237213135, 0.9998301863670349, 0.9999622702598572, -0.9997822046279907]
-```
-
-The model and loss are written once and work on every backend. Only `main` differs between the tabs.
+Values are read with `elements::<f32>()`, which checks the requested element type against the data type of the
+array and prints `f32` values without the extra digits that widening to `f64` shows.
 
 ### 8.2 The XLA tab
 
-The XLA version of `main` should differ in four places. It creates a session, moves the model and data to the
-device, passes the session as the context of the differentiation, and copies the loss back to the host to print it.
-The sketch below has **not** been compiled. It is assembled from `mlp.rs`, the `PlaceInput` documentation, and
-`Array::copy_to_host`, and phase 0 verifies or corrects it.
+The XLA version of `main` differs in three places. It creates a session, moves the model and the data to the device
+with one `place` call, and copies values back to the host before printing them. The training loop itself is the same
+text, because `differentiate_at` and the optimizer find the session from the arrays. This is the function as it was
+compiled, with nothing left out, so the tab can be copied and run together with the shared block.
 
-```rust,ignore
-let session = Session::new()?;                          // A CUDA GPU if `cuda-13` is enabled and one is present.
-let context = ProjectedContext::new(session.clone());
-let (mut model, inputs, targets) = session.place(
-    (model.map_parameters(PlaceInput::from)?, PlaceInput::from(inputs), PlaceInput::from(targets)),
-    PlacementOptions::default(),
-)?;
-// ...
-let (loss, gradients) = differentiate_at(model.clone())
-    .in_context(&context)
-    .with_captures((inputs.clone(), targets.clone()))
-    .value_and_gradient(|model, (inputs, targets)| loss(&model, &inputs, &targets))?;
-// ...
-println!("step {step:>3}: loss = {:.6}", loss.copy_to_host()?.to_f64s()[0]);
+```rust
+use ryft::xla::{PlacementOptions, Session};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let (model, inputs, targets) = xor_problem()?;
+
+    // A CUDA GPU if a CUDA feature is enabled and a GPU is present, and the CPU otherwise.
+    let session = Session::new()?;
+    let (mut model, inputs, targets) = session.place((model, inputs, targets), PlacementOptions::default())?;
+
+    let optimizer = Adam::new(0.05);
+    let mut state = optimizer.initialize(&model)?;
+    for step in 0..200 {
+        let (loss, gradients) = differentiate_at(model.clone())
+            .with_captures((inputs.clone(), targets.clone()))
+            .value_and_gradient(|model, (inputs, targets)| loss(&model, &inputs, &targets))?;
+        let (updates, next_state) = optimizer.update(gradients, state, &model, &UpdateArguments::new())?;
+        model = apply_updates(model, updates)?;
+        state = next_state;
+        if step % 50 == 0 {
+            println!("step {step:>3}: loss = {:.4}", loss.copy_to_host()?.elements::<f32>()?[0]);
+        }
+    }
+    println!("predictions = {:.3?}", model.forward(&inputs)?.copy_to_host()?.elements::<f32>()?);
+    Ok(())
+}
 ```
 
-Open points for phase 0 are whether `place` accepts this mixed structure as written, whether `ryft-optimizers` runs
-eagerly on XLA arrays without changes, and whether a third "XLA, compiled" variant that wraps the step in `jit`
-belongs on the entry page or only in the Quickstart. The recommendation is to keep the entry page eager and show the
-compiled step in the Quickstart, because the compiled version adds type annotations that distract from the loop.
+Both versions printed the same output.
+
+```text
+step   0: loss = 1.3196
+step  50: loss = 0.0767
+step 100: loss = 0.0001
+step 150: loss = 0.0000
+predictions = [-1.000, 1.000, 1.000, -1.000]
+```
+
+The 200 eager steps on the XLA CPU plugin took under one second, including compilation of each operation on first
+use.
+
+Three facts make this version this small, and each was checked in the source and then by running it.
+
+- Host arrays can be placed directly. `ryft::Array` is a host value that `Session::place` uploads, so a whole
+  parameter structure of host arrays moves in one call. `PlaceInput` is needed only to mix kinds of leaves in one
+  structure (e.g., host arrays next to arrays that are already on a device).
+- No context is named. A `ryft::xla::Array` knows its session, and `differentiate_at` recovers the context from the
+  first leaf of its input. `mlp.rs` passes a context explicitly only because its generic `train` function also runs
+  over array IR values, which cannot recover a session from every leaf.
+- `ryft-optimizers` runs eagerly on XLA arrays without changes.
+
+An earlier draft of this section used `ProjectedContext`, `in_context`, and `PlaceInput`. None of them is needed,
+and they should not appear on the entry page.
+
+One question is left for phase 0, which is whether a third variant that wraps the step in `jit` belongs on the entry
+page or only in the Quickstart. The recommendation is to keep the entry page eager and show the compiled step in the
+Quickstart, because the compiled version adds type annotations that distract from the loop.
 
 ### 8.3 Entry page layout
 
@@ -628,7 +775,7 @@ compiled step in the Quickstart, because the compiled version adds type annotati
 1. Title, one-paragraph description, and badges for crates.io, docs.rs, and the guide.
 2. An accurate status note that says the APIs still change and no longer says the core is unusable.
 3. The built-in arrays version of the example, then a short "Run it on a GPU" block with the `Cargo.toml` feature
-   line and the four changed lines, and a link to the Quickstart.
+   line and the three changed places, and a link to the Quickstart.
 4. A feature list with links to the guides.
 5. A crate map, as a box-drawing diagram of the layers followed by a table with one line per crate.
 6. Installation in brief, with a link to the Installation page.
@@ -646,8 +793,8 @@ Every crate README follows the same order, so readers know where to look.
 1. **Title and one sentence.** What the crate is.
 2. **Status note**, only where the crate is experimental or unverified on some platform.
 3. **What it provides.** Three to six bullets.
-4. **Example.** One complete program that is doctested (section 5.2), with `no_run` when it needs a GPU or a
-   download.
+4. **Example.** One complete program that is doctested (section 5.2), with `no_run` when it needs a GPU, a native
+   archive built with GPU support, a download, or a multi-process launch.
 5. **How it fits in Ryft.** Two or three sentences that name the crates below and above it, and whether `ryft`
    re-exports it.
 6. **Feature flags**, where the crate has any.
@@ -663,21 +810,22 @@ verification notes in `ryft-cuda` and `ryft-triton`) stays, below the template s
 |--------------------|------------------------------------------------------------------------|-------------------------------------------------|-------------|
 | `ryft` (main README) | The training loop.                                                   | Quickstart, Installation, all sections          | Rewrite (section 8.4). |
 | `ryft-core`        | A gradient and a batched function on built-in arrays, and a parameter structure. | Core Concepts, Differentiation, Batching | Rewrite. The current text is stale. |
-| `ryft-macros`      | `#[derive(Parameterized)]` and one more macro.                         | Parameter Structures, Adding a New Operation, The Kernel Language | Add the three missing macros, the "fits in" section, and links. |
+| `ryft-macros`      | `#[derive(Parameterized)]` and one more macro.                         | Parameter Structures, Adding a New Operation, The Kernel Language | Fix the out-of-date `Operation` example and the ignored one. Add the three missing macros, the "fits in" section, and links. Its doctest is hosted by `ryft-macros-tests`. |
 | `ryft-xla`         | A session, a compiled function, and reading the result back.           | Sessions and Platforms, Compilation, XLA Backend | Rewrite. Remove "Coming Soon". |
-| `ryft-kernels`     | The existing vector addition kernel.                                   | Kernels                                         | Check the `KernelCall` statement. Add links. |
+| `ryft-kernels`     | The existing vector addition kernel.                                   | Kernels                                         | Correct the `KernelCall` paragraph, which is false. Add links. |
 | `ryft-optimizers`  | The existing AdamW example, made a complete program.                   | Optimizers, A Complete Training Loop            | Add `main`, the "fits in" section, and links. |
-| `ryft-checkpoints` | The short save and load example from `lib.rs`, with the download example marked `no_run`. | Checkpointing                | Reorder to the template. Add links. |
+| `ryft-checkpoints` | The short save and load example from `lib.rs`, with the download example as a complete `no_run` program. | Checkpointing | Wrap the existing example in `main`. Reorder to the template. Add links. |
 | `ryft-models`      | Building a small random Inkling 2 decoder and computing logits.        | Models                                          | Add an example and links. |
 | `ryft-cuda`        | The existing artifact example.                                         | CUDA                                            | Add the summary, the "fits in" section, and links. |
-| `ryft-triton`      | The existing compile example, compiled rather than ignored.            | Triton                                          | Reorder to the template. Fix the title. |
+| `ryft-triton`      | The existing compile example as a complete `rust,no_run` program that defines its kernel, because the CPU archive reports that compilation is unavailable. | Triton | Complete the example. Reorder to the template. Fix the title. |
 | `ryft-mosaic`      | Compiling a verified kernel to a Mosaic GPU module.                    | Mosaic GPU                                      | Add headings and an example. Fix the dead link. |
 | `ryft-rocm`        | Constructing an artifact (compile only).                               | Platform Support                                | Add the summary, a status note, and an example. |
-| `ryft-mlir`        | The existing parse and verify example.                                 | Low-Level Bindings                              | Review the roadmap list. Add links. |
+| `ryft-mlir`        | The existing parse and verify example.                                 | Low-Level Bindings                              | Fix the second example, which uses `ryft::mlir` paths. Review the roadmap list. Add links. |
 | `ryft-pjrt`        | The existing examples, fixed so that they compile.                     | Low-Level Bindings, Sessions and Platforms      | Fix the examples. Review the roadmap list. |
 | `ryft-xla-sys`     | None (it is a `-sys` crate). A `Cargo.toml` and environment example instead. | Installation                              | Add the summary and links. |
 | `ryft-experiments` | The command that runs the training binary.                             | A Complete Training Loop                        | Add run commands and links. |
-| `experimental`     | None. It is test-only and unpublished.                                 | None                                            | Fix the dead link. Otherwise leave. |
+| `ryft-experimental` (in `crates/experimental`) | None. It is test-only and unpublished.     | None                                            | Fix the dead link. Otherwise leave. |
+| `ryft-macros-tests` | None. It has no README and stays that way.                            | None                                            | Host the `ryft-macros` README doctest. |
 
 The `python/README.md` file documents the JAX parity tools and is out of scope, apart from a link from the
 contributor documentation.
@@ -691,7 +839,8 @@ contributor documentation.
 - Decide whether the `ryft` facade uses the main README as its crate documentation
   (i.e., `#![doc = include_str!("../../../README.md")]`). The recommendation is no. A short facade overview with
   links reads better on docs.rs, and the README is doctested separately.
-- Add `[package.metadata.docs.rs]`, `documentation`, and `homepage` to every published crate (section 5.6).
+- Add `[package.metadata.docs.rs]`, `documentation`, and `homepage` to every published crate, and the `doc_cfg`
+  attribute and `check-cfg` lint entry if they are needed (section 5.6).
 - Add a "Guides" line to the module documentation of the main modules that links to the matching guide, once the
   site URL is fixed.
 - Run `cargo doc` with warnings denied in CI. Fix the broken links this reveals.
@@ -705,10 +854,10 @@ fixing its cause, and because the entry page is where they show most.
 | Gap                                                                                                   | Effect on the docs                                               | Possible fix |
 |-------------------------------------------------------------------------------------------------------|------------------------------------------------------------------|--------------|
 | `ryft` does not re-export `ryft-optimizers`, `ryft-checkpoints`, or `ryft-models`.                    | The first example needs two dependencies and two import lines.   | Optional features on `ryft` that re-export them as `ryft::optimizers` and so on. |
-| Creating an XLA array from typed host values takes an `ArrayType` and raw bytes.                      | Every XLA example starts with byte conversion, or goes through `place`. | Verify that `Session::place` with host arrays covers this well. If it does, teach that. |
-| Backend-independent code that differentiates needs a long `where` clause (see `TrainingDomain` in `mlp.rs`). | Guides cannot show one generic training function for both backends. | A public bound alias in `ryft-core` that bundles those requirements. |
+| `Array::from_host_buffer` takes an `ArrayType` and raw bytes.                                         | None, now that this is verified. Guides build host arrays and call `session.place`, which uploads a whole parameter structure. | None needed. `mlp.rs` should switch to `place` and `copy_to_host` so the example and the guides agree. |
+| Backend-independent code that differentiates needs a long `where` clause (see `TrainingDomain` in `mlp.rs`). | Guides cannot show one generic training function for both backends. | Deferred. A bound alias does not help, because Rust does not imply the `where` clauses of a trait for its users, as the comment on `TrainingDomain` notes. Hiding them takes a trait with a function that performs the transform, or a change to the associated types. Guides do not need it, because each tab uses a concrete array type. |
 | `ryft-core` has no compilation backend.                                                               | All compilation guides are XLA-only, and the built-in tab has nothing for them. | None needed. State it plainly. |
-| The operator sugar takes arrays by value.                                                             | Examples carry `.clone()` calls that readers will ask about.     | Explain it once on the Errors page. Operators on references are a possible later change. |
+| The operator sugar takes arrays by value.                                                             | Examples carry `.clone()` calls that readers will ask about.     | Explain it once on the Errors and Operators page. Operators on references are a possible later change. |
 | There is no general host callback.                                                                    | The JAX "External callbacks" page has no counterpart.            | None for now. Mention `print` and custom calls. |
 
 ## 12. Execution Plan
@@ -718,37 +867,59 @@ Each phase ends with something that can be reviewed on its own.
 ### Phase 0: Decisions and spike
 
 - [ ] Confirm the decisions in section 14.
-- [ ] Verify the XLA version of the entry page example (section 8.2) on the CPU plugin and on CUDA.
+- [x] Verify the entry page example on built-in arrays and on the XLA CPU plugin (section 8, done 2026-12-07).
+- [ ] Run the XLA version of the entry page example on CUDA.
 - [ ] Build a three-page mdBook spike with one tabbed example whose code is included from a compiled file. Confirm
-      region includes, synchronized tabs, KaTeX, callouts, and the look of the entry page with mdBook 0.5.4.
-- [ ] Confirm that `cargo doc --workspace --no-deps` builds without the native artifacts when `DOCS_RS` is set.
+      region includes, synchronized tabs, KaTeX, callouts, the `<details>` notes, how many columns a box-drawing
+      diagram can use, and the look of the entry page with mdBook 0.5.4.
+- [ ] Reproduce the `ryft-xla-sys` documentation build failure with `DOCS_RS=1` and a platform feature, so the fix in
+      phase 1 has a check to pass, and write down the single `cargo doc` command for the rustdoc build of section
+      5.6, with every published crate and its features.
 
-### Phase 1: Foundations
+### Phase 1: Correct what is wrong, and lay the foundations
 
-- [ ] Create `docs/` with `book.toml` and the full `SUMMARY.md` from section 7. Pages that are not written yet are
-      draft chapters (i.e., a title with no file), so the sidebar shows the outline without empty pages.
-- [ ] Create `crates/ryft-docs` with the module tree, the feature forwarding, and the entry page example with its
-      tests on both backends.
-- [ ] Add the README doctest hook to every crate with a README example, and the README synchronization test.
-- [ ] Add `.github/workflows/docs.yaml` (section 5.7) and the GitHub Pages deployment.
-- [ ] Add the "Guide pages" section to `.agents/documentation-guidelines.md`, and a short documentation section to
-      `AGENTS.md` that routes to it.
+Corrections come first, because the READMEs mislead visitors today and fixing them does not depend on the site.
+Nothing is deployed in this phase.
+
+- [ ] Fix the `ryft-xla-sys` build script so documentation builds work with platform features (section 5.6).
+- [ ] If the facade re-exports are approved (section 14), add the `optimizers`, `checkpoints`, and `models` features
+      to `ryft` now, before any example or README is written against the separate crates.
+- [ ] Fix every item in the table of section 2.3. After this step every code block in every README compiles, and
+      none is marked `rust,ignore`.
+- [ ] Add the README doctest hook to every crate with a README example (section 5.2).
+- [ ] Rewrite the main README around the training loop (section 8.4), and rewrite the READMEs of `ryft-core` and
+      `ryft-xla`. Until the site is live, their "Learn more" links point at rustdoc, and phase 2a adds guide links.
 - [ ] Replace the stale documentation section of `CONTRIBUTING.md` with the new workflow (i.e., how to build the
       book, where guide code lives, and how to add a page).
+- [ ] Create `crates/ryft-docs` with optional native dependencies, the entry page example and its tests on both
+      backends, the README synchronization test, and the test that rejects inline Rust in pages. Measure the test
+      binary and add `strip = "symbols"` if needed (section 5.1).
+- [ ] Create `docs/` with `book.toml` and a minimal `index.md` that holds only the tabbed example, which is enough to
+      exercise the includes, the tabs, and the pipeline. `SUMMARY.md` lists only pages that exist. The full outline
+      stays in section 7 of this plan and is not shown in the sidebar.
+- [ ] Add `.github/workflows/docs.yaml` with steps 1 to 5 of section 5.7 (i.e., build and check, without deployment).
+- [ ] Add the "Guide pages" section to `.agents/documentation-guidelines.md`, and a short documentation section to
+      `AGENTS.md` that routes to it.
 
-### Phase 2: Launch set
+### Phase 2a: First publication
 
-- [ ] Write the 22 P0 pages. Entry page, Installation, Quickstart, and Ryft for JAX Users come first, because the
-      other pages refer to them.
-- [ ] Rewrite the main README and the READMEs of `ryft-core` and `ryft-xla`. Bring the other READMEs to the
-      template (section 9).
-- [ ] Fix every item in the table of section 2.3.
+- [ ] Write the 13 pages that a new reader needs first. They are the entry page in full (section 8.3),
+      Installation, Quickstart, Ryft for JAX Users, Parameter Structures, Backends and Contexts, Errors and
+      Operators, Creating Arrays, Introduction to Differentiation, Just-In-Time Compilation, Sessions and Platforms,
+      Glossary, and Platform Support. The last two are in this set because every other page links to them.
 - [ ] Write the crate-level documentation of `ryft-core` and `ryft-macros`, and add the docs.rs metadata.
-- [ ] Publish the site.
+- [ ] Add the deployment step to `docs.yaml`, publish the site, and add guide links to the READMEs.
+
+### Phase 2b: Rest of the launch set
+
+- [ ] Write the remaining 10 P0 pages, starting with Introduction to Batching and Optimizers, because the entry
+      page and the Quickstart already use both.
+- [ ] Bring the other crate READMEs to the template (section 9), and add the new examples for `ryft-models`,
+      `ryft-mosaic`, and `ryft-rocm`.
 
 ### Phase 3: Core guides
 
-- [ ] Write the 20 P1 pages, in the order Differentiation, Compilation, Operations, Arrays, References, Sharding,
+- [ ] Write the 19 P1 pages, in the order Differentiation, Compilation, Operations, Arrays, References, Sharding,
       XLA Backend, Training, Kernels.
 - [ ] Add "Guides" links from module documentation to the published pages.
 
@@ -773,19 +944,22 @@ Each phase ends with something that can be reviewed on its own.
 2. Write the examples and their tests in `ryft-docs` first, on both backends where both apply. Get them passing.
 3. Write the prose around the examples, following section 6.
 4. Review against a checklist, which is a complete example at the top, output shown, every Ryft term defined or
-   linked, a Limits section, no internal trait names in a beginner page, and working links.
+   linked, a Limits section, no internal trait names in a beginner page, no links to pages that do not exist yet,
+   and working links.
 5. Build the book and run the documentation checks.
 
 Pages within a phase are independent once their examples exist, so they can be written in parallel.
 
 ## 13. Verification
 
-- **Book:** `mdbook build docs` with no warnings, and the link checker over the assembled site including `/api/`.
+- **Book:** `mdbook build docs` with no warnings, and `lychee` over the assembled site including `/api/`.
 - **Guide code:** `cargo test -p ryft-docs`, then the same with `--features xla`, each with a 600-second timeout.
 - **READMEs:** `cargo test --doc -p <crate>` for each crate with a README example.
-- **Rustdoc:** `cargo doc --workspace --no-deps` with warnings denied.
-- **Stale statements:** after phase 2, a search for "Coming Soon", "next few weeks", "should not be dependent", and
-  `plan-pallas.md` returns nothing in any README.
+- **Rustdoc:** the build of section 5.6 (i.e., `DOCS_RS=1`, the documented features, and published crates only)
+  with warnings denied.
+- **Stale statements:** after phase 1, a search for "Coming Soon", "next few weeks", "should not be dependent", and
+  `plan-pallas.md` returns nothing in any README, and a search for `rust,ignore` returns nothing in any README or
+  page.
 - **Rendering:** the entry page, one tabbed page, and one page with math are checked in a browser at desktop and
   mobile widths, in the light and dark themes.
 - **GPU:** the guide tests with `--features cuda-13`, by hand, before the site is announced.
@@ -795,14 +969,16 @@ Pages within a phase are independent once their examples exist, so they can be w
 | Decision                         | Recommendation                                                                | Alternative |
 |----------------------------------|-------------------------------------------------------------------------------|-------------|
 | Site generator                   | mdBook 0.5 as a single site.                                                  | mdBook plus a separate designed landing page. Docusaurus or Starlight if a marketing page and built-in versioning outweigh compiled snippet includes. |
-| Hosting and domain               | GitHub Pages at `ryft.dev`.                                                   | Cloudflare, which adds pull request previews. |
-| Backend tabs                     | "Built-in arrays" and "XLA", with XLA code that is the same on CPU and CUDA.   | A third tab with an explicit `Platform::Cuda` session, which CPU CI can compile but not run. |
-| Guide code location              | A new unpublished `crates/ryft-docs` library crate.                            | More examples under `crates/ryft/examples`, at the cost of one binary per page. |
-| Facade re-exports                | Add optional `ryft` features for the optimizer, checkpoint, and model crates before launch, so examples need one dependency. | Document the separate dependencies as they are. |
+| Hosting and address              | GitHub Pages for this repository, at `https://eaplatanios.github.io/ryft/`.    | A new GitHub organization (e.g., `ryft-rs.github.io`), or a custom domain bought later. `ryft.github.io` is taken, and docs.rs cannot host the guides (section 5.7). |
+| Backend tabs                     | "Built-in arrays" and "XLA", with XLA code that is the same on CPU and CUDA. The verified example shows that the two tabs then differ only in setup and readback. | A third tab with an explicit `Platform::Cuda` session, which CPU CI can compile but not run. |
+| Guide code location              | A new unpublished `crates/ryft-docs` library crate with optional native dependencies. | More examples under `crates/ryft/examples`, at the cost of one binary per page. |
+| Facade re-exports                | Add optional `optimizers`, `checkpoints`, and `models` features to `ryft` at the start of phase 1, so the main README and the entry page example are written once, with one dependency and one version. The dependencies are acyclic. | Document the separate dependencies as they are. |
+| Sidebar before all pages exist   | List only written pages. Keep the roadmap in this plan.                        | Show unwritten pages as grayed-out draft chapters, which makes most of the sidebar unclickable at launch. |
 | Section naming                   | Plain task names (e.g., "Differentiation").                                    | JAX's numbered levels (i.e., 101 to 601). |
 | Unsupported backends             | No pages for Mosaic TPU and ROCm, and a row each in Platform Support.           | Stub pages that say "not supported yet". |
-| API reference for `main`         | Self-host `cargo doc` under `/api/` and check links against it.                | Link only to docs.rs, which lags `main` and cannot be link-checked for new APIs. |
-| API gaps (section 11)            | Decide the re-exports and the bound alias before phase 2. Leave the rest.       | Document everything as it is. |
+| API reference for `main`         | Self-host rustdoc under `/api/` with the feature-gated APIs and without unpublished crates, and check links against it. | Link only to docs.rs, which lags `main` and cannot be link-checked for new APIs. |
+| API gaps (section 11)            | Do the facade re-exports now. Defer a shorter bound for generic training code, which guides do not need. | Document everything as it is. |
+| Location of this plan            | Keep it at the repository root as requested, next to the other top-level plans. | Move it to `.tasks/plan_documentation.md`, which `AGENTS.md` names for task plans but which is ignored by git. |
 
 ## 15. Risks
 
@@ -816,6 +992,10 @@ Pages within a phase are independent once their examples exist, so they can be w
   larger is XLA-only.
 - **Published versions lag the documentation.** Until a release is cut, the site describes `main` and must say so
   on the entry page and the installation page.
-- **63 pages is a lot of writing.** The priorities exist so the site can launch with 22 pages and grow. A page that
-  is not written yet is listed as an mdBook draft chapter, which shows its title grayed out with no link, rather than
-  as an empty page.
+- **A native dependency bump can break the documentation build and the installation instructions.** If `main`
+  changes the pinned XLA commit before the matching prebuilt archive is published, the `ryft-xla-sys` build script
+  falls back to building from source with Bazel. The documentation workflow would then fail, and so would a reader
+  who follows the git dependency on the Installation page. Until releases exist, that page names a revision that is
+  known to have published artifacts rather than the tip of `main`.
+- **63 pages is a lot of writing.** The priorities exist so the site can go live with 13 pages and grow. A page that
+  is not written yet is absent from the sidebar, so the site never shows a list of titles that lead nowhere.

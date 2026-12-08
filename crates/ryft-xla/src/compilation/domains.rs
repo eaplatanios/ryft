@@ -7566,6 +7566,50 @@ mod tests {
     }
 
     #[test]
+    fn test_session_execute_async_follows_profile_guidance() {
+        let client = cpu_client(1);
+        let mesh = domain_mesh(client, "x", 1);
+        let policy = ProfileGuidedOptimizationOptions::new(1, 2).unwrap();
+        let session = Session::builder()
+            .client(client)
+            .profile_guided_optimization(policy)
+            .without_profile_guided_client_validation()
+            .build()
+            .unwrap();
+        let lowered = stage::<ArrayType, ArrayType, _>(
+            |x| x.clone() + x,
+            replicated_scalar_type(&mesh, DataType::F32),
+            CompilationOptions::new(mesh.clone()).with_profile_guided_optimization(policy),
+        )
+        .unwrap()
+        .into_inner()
+        .lower(&session)
+        .unwrap()
+        .lowered_program()
+        .clone();
+        let compiled = session.compilation_cache().compile(&session, &lowered).unwrap();
+        let (dispatched, _) = CompilationDomain::compile(&session, &lowered).unwrap();
+        let guidance = dispatched.profile_guidance().unwrap();
+        let execute_async = |program: &CompiledProgram| {
+            let outputs = session
+                .execute_async(program, vec![Value::Array(f32_scalar(&session, &mesh, 3.0))])
+                .r#await()
+                .unwrap();
+            let [Value::Array(output)] = outputs.as_slice() else { panic!("expected one array output") };
+            assert_eq!(output.copy_to_host_bytes().unwrap(), 6.0f32.to_ne_bytes());
+        };
+
+        // Only executions of the handle that carries the lifecycle go through it. An asynchronous call claims neither
+        // a warmup nor a profiling attempt.
+        execute_async(&dispatched);
+        execute_async(&compiled);
+        let statistics = guidance.statistics();
+        assert_eq!((statistics.executions(), statistics.baseline_executions()), (1, 1));
+        assert_eq!(statistics.warmup_executions(), 0);
+        assert_eq!(statistics.profile_attempts(), 0);
+    }
+
+    #[test]
     fn test_session_execute_uses_invoking_session_for_profile_guided_programs() -> Result<(), Error> {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
