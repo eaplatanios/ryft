@@ -8,8 +8,8 @@ use ryft_core::{
     CompilationDomain, Device, DeviceMesh, Dimension, DimensionFromScalarOperation, DimensionVariable, DispatchInputs,
     DispatchKeyDifference, ExternalReferenceBinding, FlatProgram, LogicalMesh, Operation as CoreOperation,
     OperationPayloadProjection, PLACE_OPERATION_NAME, Parameterized, PlaceOperation, PlacementRequest, ProgramError,
-    SHARD_MAP_OPERATION_NAME, Sharding, ShardingDimension, ShardingError, StagedProgram, Type as CoreType, TypeError,
-    Typed, TypedProgram,
+    SHARD_MAP_OPERATION_NAME, Sharding, ShardingDimension, ShardingError, StagedProgram, StatefulCompilationDomain,
+    StatefulExecution, Type as CoreType, TypeError, Typed, TypedProgram,
 };
 use ryft_pjrt::Program as PjrtProgram;
 use ryft_pjrt::protos::{CompilationOptions as PjrtCompilationOptions, OpShardingType, OptionOverride, OptionValue};
@@ -1868,6 +1868,32 @@ impl CompilationCacheDomain for Session {
         bytes: &[u8],
     ) -> Result<Option<Self::CompiledProgram>, Self::Error> {
         self.restore_compiled_program(program, bytes)
+    }
+}
+
+impl StatefulCompilationDomain for Session {
+    #[inline]
+    fn execute_statefully(
+        &self,
+        program: &CompiledProgram,
+        inputs: Vec<Value>,
+    ) -> StatefulExecution<Vec<Value>, Self::Error> {
+        match program.profile_guidance() {
+            Some(guidance) => guidance.execute_statefully(self, inputs),
+            None => self.execute_program_statefully(program, inputs),
+        }
+    }
+
+    #[inline]
+    fn execute_statefully_and_wait(
+        &self,
+        program: &CompiledProgram,
+        inputs: Vec<Value>,
+    ) -> Result<Vec<Value>, Self::Error> {
+        match program.profile_guidance() {
+            Some(guidance) => guidance.execute_statefully_and_wait(self, inputs),
+            None => self.execute_program_statefully(program, inputs).r#await(),
+        }
     }
 }
 

@@ -22,8 +22,8 @@ use ryft_core::{
     ArrayReference, ArrayType, DataType, Device, DeviceId, DeviceMesh, Dimension, Layout, Memory, Pad, Placement,
     ProgramError, ReadyOrPendingReferenceGuard, ReferenceCompletion, ReferenceCompletionBackend, ReferenceError,
     ReferenceId, ReferenceReplacementPreparation, ReferenceType, Shape, Sharding, ShardingDimension, ShardingError,
-    StatefulCompilationDomain, StatefulExecution, Type as CoreType, TypeRefinements, Typed, UnreducedKind,
-    ValueProjection, validate_reference_boundary,
+    StatefulExecution, Type as CoreType, TypeRefinements, Typed, UnreducedKind, ValueProjection,
+    validate_reference_boundary,
 };
 use ryft_pjrt::extensions::layouts::Layout as PjrtExecutableLayout;
 use ryft_pjrt::{
@@ -1899,30 +1899,6 @@ impl Session {
             Ok(StatefulExecution::pending(public_result, completion, asynchronous_failure))
         })();
         (prepared.unwrap_or_else(|error| StatefulExecution::ready(Err(error))), profiler_state)
-    }
-}
-
-impl StatefulCompilationDomain for Session {
-    fn execute_statefully(
-        &self,
-        program: &CompiledProgram,
-        inputs: Vec<Value>,
-    ) -> StatefulExecution<Vec<Value>, Self::Error> {
-        match program.profile_guidance() {
-            Some(guidance) => guidance.execute_statefully(self, inputs),
-            None => self.execute_program_statefully(program, inputs),
-        }
-    }
-
-    fn execute_statefully_and_wait(
-        &self,
-        program: &CompiledProgram,
-        inputs: Vec<Value>,
-    ) -> Result<Vec<Value>, Self::Error> {
-        match program.profile_guidance() {
-            Some(guidance) => guidance.execute_statefully_and_wait(self, inputs),
-            None => self.execute_program_statefully(program, inputs).r#await(),
-        }
     }
 }
 
@@ -5772,7 +5748,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_execute_statefully() {
+    fn test_session_execute_program_statefully() {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
@@ -5832,7 +5808,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_execute_statefully_without_references_or_outputs() {
+    fn test_session_execute_program_statefully_without_references_or_outputs() {
         let client = execution_client();
         let session = Session::builder().client(client).build().unwrap();
         let mesh = session.device_mesh_for(&[], None).unwrap();
@@ -5863,7 +5839,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_execute_statefully_and_ordered_async_on_profile_guided_programs() {
+    fn test_session_execute_program_statefully_and_ordered_async_on_profile_guided_programs() {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
         let policy = ProfileGuidedOptimizationOptions::new(1, 2).unwrap();
@@ -6095,7 +6071,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_execute_statefully_without_public_outputs() {
+    fn test_session_execute_program_statefully_without_public_outputs() {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
@@ -6131,7 +6107,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_execute_statefully_updates_sharded_holders() {
+    fn test_session_execute_program_statefully_updates_sharded_holders() {
         let client = cpu_client(2);
         // Types record placement over explicit mesh axes only, so the statically sharded state uses an explicit axis.
         let mesh = two_device_mesh(client, MeshAxisType::Explicit);
@@ -6179,7 +6155,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_execute_statefully_rejects_capture_aliasing_input() {
+    fn test_session_execute_program_statefully_rejects_capture_aliasing_input() {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
@@ -6213,7 +6189,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_execute_statefully_rejects_holders_that_do_not_refine_the_state_type() {
+    fn test_session_execute_program_statefully_rejects_holders_that_do_not_refine_the_state_type() {
         let client = execution_client();
         // Types record placement over explicit mesh axes only, so the alternate static sharding uses an explicit axis.
         let device = Device::from_pjrt(&client.addressable_devices().unwrap()[0]).unwrap();
@@ -6292,7 +6268,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_execute_statefully_checks_replacement_layouts_before_submission() {
+    fn test_session_execute_program_statefully_checks_replacement_layouts_before_submission() {
         let client = execution_client();
         let session = Session::builder().client(client).build().unwrap();
         let mesh = session.device_mesh_for(&[], None).unwrap();
@@ -6334,7 +6310,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_execute_statefully_rejects_non_root_views() {
+    fn test_session_execute_program_statefully_rejects_non_root_views() {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
@@ -6364,7 +6340,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_execute_statefully_rejects_frozen_holders() {
+    fn test_session_execute_program_statefully_rejects_frozen_holders() {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
@@ -6407,7 +6383,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_execute_statefully_rejects_holders_on_reordered_meshes() {
+    fn test_session_execute_program_statefully_rejects_holders_on_reordered_meshes() {
         let client = cpu_client(2);
         // Types record placement over explicit mesh axes only, so the statically sharded state uses an explicit axis.
         let mesh = two_device_mesh(client, MeshAxisType::Explicit);
@@ -6465,7 +6441,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_execute_statefully_commits_references_presented_out_of_identity_order() {
+    fn test_session_execute_program_statefully_commits_references_presented_out_of_identity_order() {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
@@ -6508,7 +6484,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_execute_statefully_completes_overlapping_calls_on_shared_holders() {
+    fn test_session_execute_program_statefully_completes_overlapping_calls_on_shared_holders() {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
@@ -6558,7 +6534,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_execute_statefully_read_leases_overlap_and_block_mutation() {
+    fn test_session_execute_program_statefully_read_leases_overlap_and_block_mutation() {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
@@ -6619,7 +6595,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_execute_statefully_at_every_failure_boundary() {
+    fn test_session_execute_program_statefully_at_every_failure_boundary() {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
@@ -6791,7 +6767,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_execute_statefully_chains_unawaited_mutations_and_preserves_prior_failure() {
+    fn test_session_execute_program_statefully_chains_unawaited_mutations_and_preserves_prior_failure() {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
@@ -6831,7 +6807,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_execute_statefully_withholds_effects_from_failed_reference_updates() {
+    fn test_session_execute_program_statefully_withholds_effects_from_failed_reference_updates() {
         let client = execution_client();
         let (session, prints) = session_with_print_capture(client).unwrap();
         let mesh = session.device_mesh_for(&[], None).unwrap();
@@ -6873,7 +6849,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_execute_statefully_rechecks_the_holder_after_waiting_for_an_input_fence() {
+    fn test_session_execute_program_statefully_rechecks_the_holder_after_waiting_for_an_input_fence() {
         let client = execution_client();
         let (session, prints) = session_with_print_capture(client).unwrap();
         let mesh = session.device_mesh_for(&[], None).unwrap();
@@ -6946,7 +6922,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_execute_statefully_drop_reconciles_pending_holder_on_access() {
+    fn test_session_execute_program_statefully_drop_reconciles_pending_holder_on_access() {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
