@@ -50,6 +50,8 @@ build:linux_aarch64 --copt=-O3
 
 # MacOS Configuration
 build:macos --config=posix
+# The Apple layering check can exceed macOS's path limit while following nested gRPC module maps in a sandbox.
+build:macos --repo_env=APPLE_SUPPORT_LAYERING_CHECK_BETA=0
 build:macos --macos_minimum_os=11.0
 # build:macos --macos_sdk_version=15.5
 # build:macos --xcode_version=16.4

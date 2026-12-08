@@ -1051,7 +1051,7 @@ mod tests {
     #[test]
     fn test_cumulative_operation_lower_log_sum_exp_identities() -> Result<(), Error> {
         // Invalid unchecked programs still cannot seed a fold with a value that is not an identity.
-        for element_type in [DataType::F8E8M0FNU, DataType::F6E2M3FN] {
+        for element_type in [DataType::F6E2M3FN, DataType::F8E5M3FNU, DataType::F8E8M0FNU] {
             let array_type = ArrayType::new(element_type, Shape::new(vec![Dimension::Static(4)]));
             let mut builder = ProgramBuilder::new();
             let input = builder.add_input(array_type.clone());

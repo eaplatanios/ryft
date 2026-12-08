@@ -229,8 +229,8 @@ pub const NEG_OPERATION_NAME: &str = "neg";
 define_elementwise_operation!(
     @unary
     /// [`Operation`] that negates one integer, floating-point, or complex value while preserving its array metadata
-    /// and reduction state. Unsigned integers wrap at their element width. Boolean, token, structural-zero, and the
-    /// unsigned floating-point type [`DataType::F8E8M0FNU`] are rejected.
+    /// and reduction state. Unsigned integers wrap at their element width. Boolean, token, structural-zero, and
+    /// unsigned floating-point types are rejected.
     NegOperation,
     NEG_OPERATION_NAME,
     Neg,
@@ -238,7 +238,7 @@ define_elementwise_operation!(
     infer_data_types = |input_types: &[DataType]| {
         check_types!(@numeric, NEG_OPERATION_NAME, input_types);
         let input_type = input_types[0];
-        if input_type == DataType::F8E8M0FNU {
+        if matches!(input_type, DataType::F8E5M3FNU | DataType::F8E8M0FNU) {
             return Err(TypeError::invalid(format!(
                 "`{NEG_OPERATION_NAME}` does not support input data type `{input_type}`",
             )));
@@ -2237,6 +2237,10 @@ mod tests {
                 {
                     input_data_types = [DataType::Boolean],
                     error = format!("`neg` does not support input data type `{}`", DataType::Boolean),
+                },
+                {
+                    input_data_types = [DataType::F8E5M3FNU],
+                    error = format!("`neg` does not support input data type `{}`", DataType::F8E5M3FNU),
                 },
                 {
                     input_data_types = [DataType::F8E8M0FNU],

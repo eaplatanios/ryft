@@ -127,10 +127,10 @@ pub enum CumulativeKind {
     /// window positions. True negative infinity satisfies this contract (paired with a zero imaginary component for
     /// complex inputs), as do finite sentinels that round back to the other input after each pairwise combination. A
     /// binary fold rounds after every pair, so once combining two sentinel values returns the sentinel, an all-sentinel
-    /// subtree of any size does too, and such sentinels therefore remain neutral for any prefix length.
-    /// [`DataType::F8E8M0FNU`] and [`DataType::F6E2M3FN`] have no suitable identity and are rejected, as are all
-    /// integer and Boolean inputs. This criterion intentionally differs from that of the log-sum-exp reduction, which
-    /// requires a format that represents negative infinity because its maximum-shifted evaluation starts there.
+    /// subtree of any size does too, and such sentinels therefore remain neutral for any prefix length. The unsigned
+    /// floats [`DataType::F8E5M3FNU`] and [`DataType::F8E8M0FNU`], as well as [`DataType::F6E2M3FN`], have no suitable
+    /// identity. Integer and Boolean inputs are also rejected. The log-sum-exp reduction requires a format that
+    /// represents negative infinity because its maximum-shifted evaluation starts there.
     LogSumExp,
 
     /// Running maximum. The identity is the element data type's lowest value (i.e., negative infinity for the
@@ -2568,7 +2568,7 @@ mod tests {
         // more copy of itself. The finite sentinels of the finite-only formats accepted below, however, are identities
         // after every rounded pairwise combination, and the complex types pair negative infinity with a zero imaginary
         // component.
-        for data_type in [DataType::F8E8M0FNU, DataType::F6E2M3FN] {
+        for data_type in [DataType::F8E5M3FNU, DataType::F8E8M0FNU, DataType::F6E2M3FN] {
             assert_eq!(
                 ArrayType::new_static(data_type, [3, 2]).cumulative(1, CumulativeKind::LogSumExp),
                 Err(TypeError::invalid(format!(
