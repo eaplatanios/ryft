@@ -65,7 +65,9 @@ struct PJRT_Distributed_Runtime_Client_Blocking_Key_Value_Get_Args {
   PJRT_Distributed_Runtime_Client *client;
   const char *key;
   uint32_t timeout;
+  // The caller owns the returned value and releases it with `value_deleter`.
   const char *value;
+  void (*value_deleter)(const char *value);
 };
 
 RYFT_XLA_SYS_EXPORT PJRT_Error *PJRT_Distributed_Runtime_Client_Blocking_Key_Value_Get(
@@ -74,7 +76,9 @@ RYFT_XLA_SYS_EXPORT PJRT_Error *PJRT_Distributed_Runtime_Client_Blocking_Key_Val
 struct PJRT_Distributed_Runtime_Client_Key_Value_Try_Get_Args {
   PJRT_Distributed_Runtime_Client *client;
   const char *key;
+  // The caller owns the returned value and releases it with `value_deleter`.
   const char *value;
+  void (*value_deleter)(const char *value);
 };
 
 RYFT_XLA_SYS_EXPORT PJRT_Error *PJRT_Distributed_Runtime_Client_Key_Value_Try_Get(

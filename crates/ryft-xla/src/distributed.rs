@@ -698,8 +698,13 @@ impl CompilationArtifactExchange for DistributedCompilationArtifactExchange {
         // A chunk that an earlier publication of the same artifact already stored is kept, so a publication that
         // failed before its manifest can be repeated.
         let checksum = Sha256::digest(artifact).into();
+        let mut kept_stored_chunk = false;
         for (index, chunk) in artifact.chunks(self.chunk_size).enumerate() {
-            self.put_if_absent(&self.chunk_key(key, &checksum, index), chunk)?;
+            match self.runtime.key_value_store.put(&self.chunk_key(key, &checksum, index), chunk) {
+                Ok(()) => {}
+                Err(ryft_pjrt::Error::AlreadyExists { .. }) => kept_stored_chunk = true,
+                Err(error) => return Err(CompilationArtifactExchangeError::Failed { message: error.to_string() }),
+            }
         }
 
         let manifest = CompilationArtifactManifest {
@@ -714,11 +719,12 @@ impl CompilationArtifactExchange for DistributedCompilationArtifactExchange {
             message: format!("failed to encode artifact manifest: {error}"),
         })?;
 
-        // A manifest that another publication stored while this one wrote its chunks is the one that the receivers of
-        // the key read, so this publication reports the outcome that they observe.
+        // The receivers of the key read a manifest that another publication stored while this one wrote its chunks,
+        // and they read the chunks that this publication kept. A publication that did not store all of the records
+        // itself therefore receives the artifact as they do and reports the outcome that they observe.
         match self.runtime.key_value_store.put(&self.key(key, b"manifest"), manifest.as_slice()) {
-            Ok(()) => Ok(()),
-            Err(ryft_pjrt::Error::AlreadyExists { .. }) => self.receive(key, Duration::ZERO).map(|_| ()),
+            Ok(()) if !kept_stored_chunk => Ok(()),
+            Ok(()) | Err(ryft_pjrt::Error::AlreadyExists { .. }) => self.receive(key, Duration::ZERO).map(|_| ()),
             Err(error) => Err(CompilationArtifactExchangeError::Failed { message: error.to_string() }),
         }
     }
@@ -781,21 +787,22 @@ impl CompilationArtifactExchange for DistributedCompilationArtifactExchange {
             });
         }
 
-        // The chunks are published before the manifest, so they are stored once the manifest is, and a lookup with a
-        // zero `timeout` reads them all without waiting. A positive `timeout` bounds the whole transfer, so no chunk
-        // read starts once it has passed.
+        // The chunks are published before the manifest, so they are stored once the manifest is, and every chunk is
+        // looked up without waiting. A chunk that the store reports as missing therefore never arrives, and reading
+        // the artifact again cannot help, while a lookup that ran out of time can be repeated. A positive `timeout`
+        // bounds the whole transfer, so no chunk read starts once it has passed.
         let mut artifact = Vec::with_capacity(size);
         for index in 0..chunk_count {
-            let remaining = timeout.saturating_sub(start.elapsed());
-            if remaining.is_zero() && !timeout.is_zero() {
+            if !timeout.is_zero() && start.elapsed() >= timeout {
                 return Err(CompilationArtifactExchangeError::TimedOut);
             }
 
             let chunk_key = self.chunk_key(key, &manifest.checksum, index);
-            let chunk = self.get(&chunk_key, remaining).map_err(|error| match error {
-                ryft_pjrt::Error::NotFound { .. } | ryft_pjrt::Error::DeadlineExceeded { .. } => {
-                    CompilationArtifactExchangeError::TimedOut
-                }
+            let chunk = self.runtime.key_value_store.try_get(&chunk_key).map_err(|error| match error {
+                ryft_pjrt::Error::NotFound { .. } => CompilationArtifactExchangeError::Incompatible {
+                    message: format!("compiled artifact chunk {index} is missing"),
+                },
+                ryft_pjrt::Error::DeadlineExceeded { .. } => CompilationArtifactExchangeError::TimedOut,
                 error => CompilationArtifactExchangeError::Failed { message: error.to_string() },
             })?;
 
@@ -1568,6 +1575,15 @@ pub(crate) mod tests {
         store.put(&leader.chunk_key(b"key", &Sha256::digest(b"uvwxyz").into(), 0), b"uvw").unwrap();
         assert_eq!(leader.publish(b"key", b"abcdef"), Ok(()));
         assert_eq!(exchange(&runtime, 1, 2).receive(b"key", Duration::from_secs(1)), Ok(Some(b"abcdef".to_vec())));
+
+        // A chunk that the store already holds with other bytes is kept as well, so the publication reports the
+        // artifact that it leaves behind as its receivers do.
+        store.put(&leader.chunk_key(b"other-key", &Sha256::digest(b"abcdef").into(), 1), b"dxf").unwrap();
+        let mismatch = CompilationArtifactExchangeError::Incompatible {
+            message: "compiled artifact checksum mismatch".to_string(),
+        };
+        assert_eq!(leader.publish(b"other-key", b"abcdef"), Err(mismatch.clone()));
+        assert_eq!(exchange(&runtime, 1, 2).receive(b"other-key", Duration::from_secs(1)), Err(mismatch));
     }
 
     #[test]
@@ -1759,11 +1775,11 @@ pub(crate) mod tests {
     #[test]
     fn test_distributed_compilation_artifact_exchange_receive_rejects_chunks_that_differ_from_their_manifest() {
         let runtime = single_process_runtime();
-        let follower = exchange(&runtime, 1, 2);
+        let (leader, follower) = (exchange(&runtime, 0, 2), exchange(&runtime, 1, 2));
         let store = runtime.key_value_store();
         let checksum: [u8; 32] = Sha256::digest(b"abcdef").into();
-        let publish = |key: &[u8], chunks: [&[u8]; 2]| {
-            for (index, chunk) in chunks.into_iter().enumerate() {
+        let publish = |key: &[u8], chunks: &[&[u8]]| {
+            for (index, chunk) in chunks.iter().enumerate() {
                 store.put(&follower.chunk_key(key, &checksum, index), chunk).unwrap();
             }
             let manifest = CompilationArtifactManifest {
@@ -1782,21 +1798,22 @@ pub(crate) mod tests {
             Err(error)
         };
 
-        publish(b"corrupt", [b"xbc", b"def"]);
-        assert_eq!(
-            follower.receive(b"corrupt", Duration::from_secs(1)),
-            incompatible("compiled artifact checksum mismatch"),
-        );
-        publish(b"reordered", [b"def", b"abc"]);
-        assert_eq!(
-            follower.receive(b"reordered", Duration::from_secs(1)),
-            incompatible("compiled artifact checksum mismatch"),
-        );
-        publish(b"long-chunk", [b"abcd", b"ef"]);
-        assert_eq!(
-            follower.receive(b"long-chunk", Duration::from_secs(1)),
-            incompatible("compiled artifact chunk violates manifest bounds"),
-        );
+        // A later publication for a key keeps the artifact that the key holds and reports what its receivers observe,
+        // whether it offers the artifact of the manifest or another one. The manifest names two chunks, and a chunk
+        // that the store does not hold never arrives, because every chunk is stored before its manifest.
+        let cases: [(&[u8], &[&[u8]], &str); 4] = [
+            (b"corrupt", &[b"xbc", b"def"], "compiled artifact checksum mismatch"),
+            (b"reordered", &[b"def", b"abc"], "compiled artifact checksum mismatch"),
+            (b"long-chunk", &[b"abcd", b"ef"], "compiled artifact chunk violates manifest bounds"),
+            (b"missing-chunk", &[b"abc"], "compiled artifact chunk 1 is missing"),
+        ];
+        for (key, chunks, message) in cases {
+            publish(key, chunks);
+            assert_eq!(follower.receive(key, Duration::from_secs(1)), incompatible(message));
+            assert_eq!(follower.receive(key, Duration::ZERO), incompatible(message));
+            assert_eq!(leader.publish(key, b"abcdef"), incompatible(message).map(|_| ()));
+            assert_eq!(leader.publish(key, b"other"), incompatible(message).map(|_| ()));
+        }
     }
 
     #[test]

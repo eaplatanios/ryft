@@ -6,6 +6,13 @@
 
 #include "xla/tsl/platform/grpc_credentials.h"
 
+namespace {
+
+// Releases a value that a key-value lookup returned to its caller.
+void DeleteValue(const char *value) { delete[] value; }
+
+}  // namespace
+
 const PJRT_Error *PJRT_Distributed_Runtime_Service_New(PJRT_Distributed_Runtime_Service_New_Args *args) {
   xla::CoordinationServiceImpl::Options options;
   options.num_nodes = args->num_nodes;
@@ -60,6 +67,7 @@ PJRT_Error *PJRT_Distributed_Runtime_Client_Blocking_Key_Value_Get(
   char *value = new char[_value.size() + 1];
   std::strcpy(value, _value.c_str());
   args->value = value;
+  args->value_deleter = DeleteValue;
   return nullptr;
 }
 
@@ -69,6 +77,7 @@ PJRT_Error *PJRT_Distributed_Runtime_Client_Key_Value_Try_Get(
   char *value = new char[_value.size() + 1];
   std::strcpy(value, _value.c_str());
   args->value = value;
+  args->value_deleter = DeleteValue;
   return nullptr;
 }
 

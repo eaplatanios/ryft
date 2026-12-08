@@ -315,14 +315,17 @@ impl DistributedRuntimeClient {
                 key = key.as_ptr(),
                 timeout = duration_to_seconds(timeout),
             },
-            { value },
+            { value, value_deleter },
         )
-        .map(|value| {
+        .map(|(value, value_deleter)| {
             if value.is_null() {
                 String::new()
             } else {
-                // The current distributed C API does not expose a value deleter callback for returned strings.
-                unsafe { CStr::from_ptr(value) }.to_string_lossy().into_owned()
+                let owned_value = unsafe { CStr::from_ptr(value) }.to_string_lossy().into_owned();
+                if let Some(value_deleter) = value_deleter {
+                    unsafe { value_deleter(value) };
+                }
+                owned_value
             }
         })
     }
@@ -340,14 +343,17 @@ impl DistributedRuntimeClient {
                 client = self.to_c_api(),
                 key = key.as_ptr(),
             },
-            { value },
+            { value, value_deleter },
         )
-        .map(|value| {
+        .map(|(value, value_deleter)| {
             if value.is_null() {
                 String::new()
             } else {
-                // The current distributed C API does not expose a value deleter callback for returned strings.
-                unsafe { CStr::from_ptr(value) }.to_string_lossy().into_owned()
+                let owned_value = unsafe { CStr::from_ptr(value) }.to_string_lossy().into_owned();
+                if let Some(value_deleter) = value_deleter {
+                    unsafe { value_deleter(value) };
+                }
+                owned_value
             }
         })
     }

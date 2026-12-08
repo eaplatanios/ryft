@@ -626,7 +626,8 @@ impl Session {
         program: &CompiledProgram,
         logical_inputs: Vec<Array>,
     ) -> Result<Execution<Vec<Array>>, Error> {
-        self.execute_program_with_profiler(program, logical_inputs, None::<fn(&Session) -> Option<()>>).0
+        self.execute_program_with_profiler(program, logical_inputs, None::<fn(&Session) -> Option<()>>, || {})
+            .0
     }
 
     /// Submits a stateless `program` as [`Self::execute_program_async`] does and, when `start_profiler` is given,
@@ -637,6 +638,10 @@ impl Session {
     /// submitted even when one failed, so the processes that take part in its collectives are never left waiting and
     /// the failure reaches the outputs as it does without a profiler.
     ///
+    /// `after_submission` runs synchronously on this thread, exactly once, right after PJRT accepts the submission and
+    /// before the outputs are reconstructed. It does not run for a call that fails before that, so it tells such a
+    /// call from one that fails while it reconstructs the outputs of submitted work.
+    ///
     /// Returns the submission together with whatever `start_profiler` returned, so that the caller can stop a started
     /// profiler on every path, including a submission that failed after the profiler started.
     pub(crate) fn execute_program_with_profiler<P, F>(
@@ -644,6 +649,7 @@ impl Session {
         program: &CompiledProgram,
         logical_inputs: Vec<Array>,
         start_profiler: Option<F>,
+        after_submission: impl FnOnce(),
     ) -> (Result<Execution<Vec<Array>>, Error>, Option<P>)
     where
         F: FnOnce(&Session) -> Option<P>,
@@ -665,7 +671,8 @@ impl Session {
             {
                 profiler_state = start_profiler(self);
             }
-            let execution = self.submit_executable(program, arguments, submission, &mut resources, |_| {})?;
+            let execution =
+                self.submit_executable(program, arguments, submission, &mut resources, |_| after_submission())?;
             let (executable_outputs, fence) = execution.into_parts();
             let mut executable_outputs = executable_outputs.into_iter().map(Some).collect::<Vec<_>>();
             let outputs = self.reconstruct_outputs(
@@ -697,18 +704,19 @@ impl Session {
         program: &CompiledProgram,
         inputs: Vec<Value>,
     ) -> Result<Execution<Vec<Value>>, Error> {
-        self.execute_stateless_with_profiler(program, inputs, None::<fn(&Session) -> Option<()>>).0
+        self.execute_stateless_with_profiler(program, inputs, None::<fn(&Session) -> Option<()>>, || {}).0
     }
 
     /// Submits a compiled program without external reference state on flat `inputs` as
     /// [`Self::execute_stateless_async`] does and, when `start_profiler` is given, starts a profiler right before the
-    /// submission to PJRT. Refer to [`Self::execute_program_with_profiler`] for when the profiler starts and for what
-    /// this function returns.
+    /// submission to PJRT. Refer to [`Self::execute_program_with_profiler`] for when the profiler starts, for when
+    /// `after_submission` runs, and for what this function returns.
     pub(crate) fn execute_stateless_with_profiler<P, F>(
         &self,
         program: &CompiledProgram,
         inputs: Vec<Value>,
         start_profiler: Option<F>,
+        after_submission: impl FnOnce(),
     ) -> (Result<Execution<Vec<Value>>, Error>, Option<P>)
     where
         F: FnOnce(&Session) -> Option<P>,
@@ -735,7 +743,8 @@ impl Session {
                 .map(ValueProjection::<ArrayType>::into_projected)
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(ProgramError::from)?;
-            let (execution_result, started) = self.execute_program_with_profiler(program, inputs, start_profiler);
+            let (execution_result, started) =
+                self.execute_program_with_profiler(program, inputs, start_profiler, after_submission);
             profiler_state = started;
             let (outputs, fence) = execution_result?.into_parts();
             program.validate_output_types(&outputs)?;
@@ -1743,18 +1752,22 @@ impl Session {
         program: &CompiledProgram,
         inputs: Vec<Value>,
     ) -> StatefulExecution<Vec<Value>, Error> {
-        self.execute_program_statefully_with_profiler(program, inputs, None::<fn(&Session) -> Option<()>>).0
+        self.execute_program_statefully_with_profiler(program, inputs, None::<fn(&Session) -> Option<()>>, || {})
+            .0
     }
 
     /// Submits a stateful `program` as [`Self::execute_program_statefully`] does and, when `start_profiler` is given,
     /// starts a profiler right before the submission to PJRT. The profiled submission first waits, before it locks
     /// any reference, for the reference dependencies, the producer fences, the addressable shard buffers, and the
-    /// ordered tokens of this process. Returns the execution together with whatever `start_profiler` returned.
+    /// ordered tokens of this process. `after_submission` runs as it does for
+    /// [`Self::execute_program_with_profiler`], before any reference state is published. Returns the execution
+    /// together with whatever `start_profiler` returned.
     pub(crate) fn execute_program_statefully_with_profiler<P, F>(
         &self,
         program: &CompiledProgram,
         inputs: Vec<Value>,
         mut start_profiler: Option<F>,
+        after_submission: impl FnOnce(),
     ) -> (StatefulExecution<Vec<Value>, Error>, Option<P>)
     where
         F: FnOnce(&Session) -> Option<P>,
@@ -1764,7 +1777,7 @@ impl Session {
         }
         if program.invocation().reference_states().is_empty() {
             let (execution, profiler_state) =
-                self.execute_stateless_with_profiler(program, inputs, start_profiler.take());
+                self.execute_stateless_with_profiler(program, inputs, start_profiler.take(), after_submission);
             let stateful = match execution {
                 Ok(execution) => {
                     let (outputs, fence) = execution.into_parts();
@@ -2042,7 +2055,8 @@ impl Session {
                 let prepared_replacement_storage = RefCell::new(prepared_replacements);
                 let publication: RefCell<Option<ReferenceCompletion>> = RefCell::new(None);
                 let replacement_transactions = RefCell::new(Vec::with_capacity(mutated_outputs.len()));
-                let after_submission = |fence: &ExecutionFence| {
+                let publish_references = |fence: &ExecutionFence| {
+                    after_submission();
                     let mut completions = dependencies;
                     completions.push(ReferenceCompletion::new(ExecutionCompletion { fence: fence.clone() }));
                     #[cfg(test)]
@@ -2069,7 +2083,7 @@ impl Session {
                     arguments,
                     submission.take().unwrap(),
                     &mut resources,
-                    after_submission,
+                    publish_references,
                 );
                 break 'snapshot (
                     execution,
@@ -2490,7 +2504,7 @@ fn asynchronous_failure(reason: Arc<str>) -> Error {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::cell::Cell;
     use std::collections::HashMap;
     use std::sync::{Barrier, Condvar, Mutex, Weak, mpsc};
@@ -2532,7 +2546,7 @@ mod tests {
 
     /// Deterministic failure point of stateful execution, used by regression tests of its transaction protocol.
     #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-    pub(super) enum StatefulFailureInjection {
+    pub(crate) enum StatefulFailureInjection {
         /// Fails immediately before PJRT submission, after input preparation but before publication.
         BeforeSubmission,
 
@@ -2576,7 +2590,7 @@ mod tests {
     }
 
     /// Injects one deterministic failure into the next stateful call on the current test thread.
-    fn inject_stateful_failure(failure: StatefulFailureInjection) {
+    pub(crate) fn inject_stateful_failure(failure: StatefulFailureInjection) {
         STATEFUL_FAILURE_INJECTION.with(|injection| injection.set(Some(failure)));
     }
 
