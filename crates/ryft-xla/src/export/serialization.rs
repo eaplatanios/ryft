@@ -1,14 +1,10 @@
-//! Serialization of [`ExportedFunction`]s.
-//!
-//! [`ExportedFunction::serialize`] writes the envelope that the stored executables of
-//! [`compilation::persistence`](crate::compilation::persistence) also use, with its own magic header, a JSON record of
-//! the contract of the function, and the StableHLO portable artifact of its module. The record reuses the stable
-//! encodings of logical signatures, shardings, logical meshes, and slot mappings of that module. It carries a schema
-//! version and a calling convention version, both of which are 1, which this version of Ryft introduces for exported
-//! functions. [`ExportedFunction::deserialize`] reads the versions before the rest of the record, so that a record of
-//! another schema is reported as such rather than as malformed, and it validates everything that it reads.
-
-// TODO(eaplatanios): Review this module.
+//! Serialization of [`ExportedFunction`]s. [`ExportedFunction::serialize`] writes the envelope that the stored
+//! executables of [`compilation::persistence`](crate::compilation::persistence) also use, with its own magic header,
+//! a JSON record of the contract of the function, and the StableHLO portable artifact of its module. The record reuses
+//! the stable encodings of logical signatures, shardings, logical meshes, and slot mappings of that module. It carries
+//! a schema version and a calling convention version, both of which are 1, which this version of Ryft introduces for
+//! exported functions. [`ExportedFunction::deserialize`] reads the versions before the rest of the record, so that a
+//! record of another schema is reported as such rather than as malformed, and it validates everything that it reads.
 
 use std::sync::Arc;
 
@@ -23,13 +19,12 @@ use crate::compilation::persistence::{
 };
 use crate::compilation::programs::OutputDeviceAssignment;
 use crate::compilation::{BoundarySide, CompilationError};
+use crate::export::ExportError;
+use crate::export::functions::{ExportedFunction, StructurePaths};
 use crate::{
     ArrayTypeExtension, BoundaryMapping, Error, HostConstant, ORDERED_IO_RUNTIME_IDENTIFIER, RuntimeRequirement,
     normalize_runtime_requirements,
 };
-
-use super::ExportError;
-use super::functions::{ExportedFunction, StructurePaths};
 
 /// Fixed header identifying the envelope of an exported function.
 pub(super) const EXPORT_MAGIC: &[u8; 8] = b"RYFTEX01";
@@ -38,15 +33,14 @@ pub(super) const EXPORT_MAGIC: &[u8; 8] = b"RYFTEX01";
 pub(super) const EXPORT_SCHEMA_VERSION: u32 = 1;
 
 /// Calling convention version of the modules of exported functions that this version of Ryft writes and reads. Version
-/// 1 is the executable boundary of the compiled functions of a [`Session`](crate::Session), without captures (refer to
-/// the [module documentation](crate::export)).
+/// 1 is the executable boundary of the compiled functions of a [`Session`](crate::Session), without captures.
 pub(super) const EXPORT_CALLING_CONVENTION_VERSION: u32 = 1;
 
 impl ExportedFunction {
     /// Serializes this function as an envelope that consists of a magic header, the little-endian length of a JSON
     /// record of its contract, that record, and a payload that consists of the StableHLO portable artifact of its
-    /// module followed by the dense row-major bytes of each of its hidden inputs and by the serialization of its VJP,
-    /// if it has one (refer to the [module documentation](crate::export)).
+    /// module followed by the dense row-major bytes of each of its hidden inputs and by the serialization of its
+    /// Vector-Jacobian Product (VJP), if it has one.
     ///
     /// # Errors
     ///
@@ -57,68 +51,83 @@ impl ExportedFunction {
         let record = serde_json::to_vec(&record).map_err(|error| ExportError::EncodingFailed {
             reason: format!("the record cannot be encoded: {error}"),
         })?;
+
         let mut payload = self.module().to_vec();
         for input in self.hidden_inputs() {
             payload.extend_from_slice(input.array().storage_bytes());
         }
         payload.extend_from_slice(vjp.as_deref().unwrap_or_default());
+
         Ok(PersistentEnvelope::write(EXPORT_MAGIC, record.as_slice(), payload.as_slice()))
     }
 
-    /// Deserializes a function that [`Self::serialize`] wrote, validating everything that it reads without trusting
-    /// any of it. The record must have the schema and calling convention versions of this build, its module must have
-    /// the recorded size and SHA-256 digest and target a StableHLO version that this build reads, the bytes of each
-    /// hidden input must follow the module and the previous hidden input, with the recorded size and digest, the
-    /// serialization of the VJP, if any, must follow them with the recorded size and digest, nothing may follow the
-    /// last of these sections, and its contract must be internally consistent. That is, the slot mapping must
-    /// be the one that the logical types, the effects, and the inputs that the module does not read determine, the
-    /// inputs that the module does not read must have static shapes, the effects must declare their runtime
+    /// Deserializes a function that [`Self::serialize`] wrote, validating everything that it reads without trusting any
+    /// of it. The record must have the schema and calling convention versions of this build, its module must have the
+    /// recorded size and SHA-256 digest and target a StableHLO version that this build reads, the bytes of each hidden
+    /// input must follow the module and the previous hidden input, with the recorded size and digest, the serialization
+    /// of the Vector-Jacobian Product (VJP), if any, must follow them with the recorded size and digest, nothing may
+    /// follow the last of these sections, and its contract must be internally consistent. That is, the slot mapping
+    /// must be the one that the logical types, the effects, and the inputs that the module does not read determine,
+    /// the inputs that the module does not read must have static shapes, the effects must declare their runtime
     /// requirements, the shardings must be over the logical mesh with its axis types and agree with the types, the
     /// device count must be that of the logical mesh, the platforms must be distinct and non-empty with a platform
     /// index exactly when there are several, a module that Shardy does not partition must run on one device, each
     /// hidden input must have a static type whose dense size is the size of its bytes and which those bytes encode
-    /// valid elements of, the structure paths must describe the public inputs and outputs, and the flags of the
-    /// public inputs and outputs must have one entry each, so that no hidden input is donated. The VJP is deserialized
-    /// in the same way, and it must have the platforms and the logical mesh of the function, take values with the data
-    /// types and shapes of the public inputs followed by the cotangents of the outputs, and return values with those of
-    /// the cotangents of the public inputs. The module itself is validated against this contract when it is loaded
-    /// (refer to [`Session::load_exported_function`](crate::Session::load_exported_function)).
+    /// valid elements of, the structure paths must describe the public inputs and outputs, and the flags of the public
+    /// inputs and outputs must have one entry each, so that no hidden input is donated. The VJP is deserialized in the
+    /// same way, and it must have the platforms and the logical mesh of the function, take values with the data types
+    /// and shapes of the public inputs followed by the cotangents of the outputs, and return values with those of the
+    /// cotangents of the public inputs. The module itself is validated against this contract when it is loaded.
     ///
     /// # Errors
     ///
-    /// Returns [`ExportError::TruncatedArtifact`] when `bytes` end before the header, the record, the module, a hidden
-    /// input, or the VJP does, [`ExportError::UnsupportedSchemaVersion`],
+    /// Returns [`ExportError::TruncatedArtifact`] when `bytes` end before the header,
+    /// the record, the module, a hidden input, or the VJP does, [`ExportError::UnsupportedSchemaVersion`],
     /// [`ExportError::UnsupportedCallingConventionVersion`], and [`ExportError::UnsupportedStableHloVersion`] for
     /// records of other versions, and [`ExportError::MalformedArtifact`] for bytes with another magic header and for
     /// records that cannot be decoded or violate the invariants above.
     pub fn deserialize(bytes: &[u8]) -> Result<Self, Error> {
-        let malformed = |reason: String| Error::from(ExportError::MalformedArtifact { reason });
         let envelope = match PersistentEnvelope::read(EXPORT_MAGIC, bytes) {
             Ok(Some(envelope)) => envelope,
-            Ok(None) => return Err(malformed("the bytes do not start with the header of an exported function".into())),
+            Ok(None) => {
+                return Err(ExportError::MalformedArtifact {
+                    reason: "the bytes do not start with the header of an exported function".to_string(),
+                }
+                .into());
+            }
             Err(PersistentEnvelopeError::MissingHeader) => {
                 return Err(ExportError::TruncatedArtifact { reason: "the header is incomplete".to_string() }.into());
             }
             Err(PersistentEnvelopeError::UnrepresentableRecordLength { length }) => {
-                return Err(malformed(format!("the record length {length} does not fit in `usize`")));
+                return Err(ExportError::MalformedArtifact {
+                    reason: format!("the record length {length} does not fit in `usize`"),
+                }
+                .into());
             }
             Err(PersistentEnvelopeError::TruncatedRecord) => {
                 return Err(ExportError::TruncatedArtifact { reason: "the record is incomplete".to_string() }.into());
             }
         };
-        let versions: ExportedFunctionRecordVersions = serde_json::from_slice(envelope.record())
-            .map_err(|error| malformed(format!("failed to decode the record: {error}")))?;
+
+        let versions: ExportedFunctionRecordVersions = serde_json::from_slice(envelope.record()).map_err(|error| {
+            ExportError::MalformedArtifact { reason: format!("failed to decode the record: {error}") }
+        })?;
+
         if versions.schema_version != EXPORT_SCHEMA_VERSION {
             return Err(ExportError::UnsupportedSchemaVersion { version: versions.schema_version }.into());
         }
+
         if versions.calling_convention_version != EXPORT_CALLING_CONVENTION_VERSION {
             return Err(ExportError::UnsupportedCallingConventionVersion {
                 version: versions.calling_convention_version,
             }
             .into());
         }
-        let record: ExportedFunctionRecord = serde_json::from_slice(envelope.record())
-            .map_err(|error| malformed(format!("failed to decode the record: {error}")))?;
+
+        let record: ExportedFunctionRecord = serde_json::from_slice(envelope.record()).map_err(|error| {
+            ExportError::MalformedArtifact { reason: format!("failed to decode the record: {error}") }
+        })?;
+
         record.decode(envelope.payload())
     }
 
@@ -128,7 +137,7 @@ impl ExportedFunction {
     /// # Errors
     ///
     /// Returns [`ExportError::EncodingFailed`] when the record cannot be encoded.
-    pub(crate) fn record_digest(&self) -> Result<[u8; 32], Error> {
+    fn record_digest(&self) -> Result<[u8; 32], Error> {
         let vjp = self.vjp().map(Self::serialize).transpose()?;
         let record = ExportedFunctionRecord::encode(self, vjp.as_deref())?;
         let record = serde_json::to_vec(&record).map_err(|error| ExportError::EncodingFailed {
@@ -137,6 +146,8 @@ impl ExportedFunction {
         Ok(Sha256::digest(record).into())
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Versions at the start of the record of an exported function, which deserialization reads before the rest of the
 /// record, whose other fields can differ between versions.
