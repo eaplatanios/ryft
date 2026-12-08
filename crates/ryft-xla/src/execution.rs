@@ -1210,11 +1210,14 @@ impl Session {
                 .into_iter()
                 .zip(program.invocation().boundary_mapping().input_mapping())
                 .map(|(input, executable_index)| match executable_index {
-                    Some(executable_index) if !input.data_type().is_zero() => self.reshard_input_if_needed(
-                        mesh,
-                        &program.invocation().executable_input_shardings()[*executable_index],
-                        input,
-                    ),
+                    Some(executable_index) if !input.data_type().is_zero() => {
+                        // Apply the executable's usual placement rules before padding. An input already on the
+                        // expected mesh and sharding can still need missing buffers filled from local replicas.
+                        let expected = &program.invocation().executable_input_shardings()[*executable_index];
+                        let mut placed =
+                            self.reshard_inputs_if_needed(mesh, std::slice::from_ref(expected), vec![input])?;
+                        Ok(placed.pop().unwrap())
+                    }
                     _ => Ok(input),
                 })
                 .collect::<Result<Vec<_>, Error>>()?;
@@ -1241,8 +1244,6 @@ impl Session {
         // before handing buffers to PJRT, which otherwise reads their storage in its expected order. A declared layout
         // that differs from the expected one always needs a conversion, and an input without a declared layout needs
         // one only when the buffer of one of its shards has another layout, which requires observing the buffers.
-        // Either way the shards are converted on their own, because the input was admitted above and keeps every
-        // logical fact.
         for (input, physical_type) in executable_inputs.iter_mut().zip(&metadata.executable_input_types) {
             if input.data_type().is_zero() {
                 continue;
@@ -1271,7 +1272,18 @@ impl Session {
             };
 
             if needs_conversion {
-                *input = self.convert_input_layout(input.clone(), expected)?;
+                // Keep the mesh and sharding so placement only converts shard storage. This preserves splits over
+                // auto mesh axes and contributions along unreduced axes, even when the input type omits them. The
+                // resulting fence covers the producer and any background copies. Restore the input's commitment
+                // and local assignment because placement normally commits the result to the target devices.
+                let (committed, locally_assigned) = (input.is_committed(), input.is_locally_assigned());
+                let target =
+                    Placement::new(input.mesh().clone(), input.sharding().clone())?.with_layout(expected.clone());
+                *input = input
+                    .clone()
+                    .place_within_client(self, &target, false)?
+                    .with_committed(committed)
+                    .with_locally_assigned(locally_assigned);
             }
         }
 
@@ -1502,24 +1514,6 @@ impl Session {
 
     // TODO(eaplatanios): Review from here onwards.
 
-    /// Returns `input` with `layout` recorded in its type and used by every addressable shard. The conversion preserves
-    /// the input's data type, shape, memory, mesh, sharding, commitment, and [locally assigned
-    /// devices](Array::is_locally_assigned). Converting individual shards preserves splits over auto mesh axes and
-    /// contributions along unreduced axes, even when the input type omits them.
-    ///
-    /// Only shards with a different layout need conversion. Their buffers are converted on their devices or through
-    /// host memory in the background. The result's execution fence covers the input's producer and these conversions.
-    fn convert_input_layout(&self, input: Array, layout: &Layout) -> Result<Array, Error> {
-        let (committed, locally_assigned) = (input.is_committed(), input.is_locally_assigned());
-        // A placement onto the mesh and the sharding of an array only places its storage (refer to
-        // `Array::place_within_client`), so it consults neither the reduction state nor the variation of the array.
-        let target = Placement::new(input.mesh().clone(), input.sharding().clone())?.with_layout(layout.clone());
-        Ok(input
-            .place_within_client(self, &target, false)?
-            .with_committed(committed)
-            .with_locally_assigned(locally_assigned))
-    }
-
     /// Places `inputs` on `mesh` according to `expected_shardings` at the call boundary. Inputs that already match skip
     /// the placement entirely, and the implicit placement is the cold path. An input matches only if it is also on
     /// `mesh`, because the same sharding assigns its shards to other devices on another device mesh (e.g., one that
@@ -1556,20 +1550,6 @@ impl Session {
                 Ok(array.with_filled_local_buffers()?.unwrap_or(array))
             })
             .collect()
-    }
-
-    /// Places `input` on `mesh` according to `expected_sharding`, unless it already matches both (refer to
-    /// `Self::reshard_inputs_if_needed`).
-    fn reshard_input_if_needed(
-        &self,
-        mesh: &DeviceMesh,
-        expected_sharding: &Sharding,
-        input: Array,
-    ) -> Result<Array, Error> {
-        Ok(self
-            .reshard_inputs_if_needed(mesh, std::slice::from_ref(expected_sharding), vec![input])?
-            .pop()
-            .unwrap())
     }
 
     /// Pads bounded dynamic inputs to static executable storage and appends their logical extents. An executable
@@ -6012,7 +5992,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_session_convert_input_layout() {
+    fn test_session_prepare_execution_preserves_input_commitment_across_layout_conversion() {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
@@ -6053,17 +6033,20 @@ pub(crate) mod tests {
         assert_eq!(outputs[0].copy_to_host().unwrap().elements::<f64>().unwrap(), values);
         let row_major_type = input_type.clone().with_layout(Layout::Tiled(TiledLayout::new(vec![1, 0], vec![])));
         let input =
-            Array::from_host_buffer(&session, row_major_type, mesh.clone(), None, values_to_bytes(&values)).unwrap();
+            Array::from_host_buffer(&session, row_major_type.clone(), mesh.clone(), None, values_to_bytes(&values))
+                .unwrap();
         let outputs = session.execute_using_arrays(&compiled, vec![input]).unwrap();
         assert_eq!(outputs[0].copy_to_host().unwrap().elements::<f64>().unwrap(), values);
 
-        // A direct conversion stores every addressable shard in the requested layout, with unchanged values, and keeps
-        // the commitment and the local assignment of the input.
-        let input = Array::from_host_buffer(&session, input_type.clone(), mesh.clone(), None, values_to_bytes(&values))
-            .unwrap()
-            .with_committed(false)
-            .with_locally_assigned(true);
-        let converted = session.convert_input_layout(input, &layout).unwrap();
+        // Preparing the input stores every addressable shard in the expected layout, with unchanged values, and keeps
+        // the commitment and local assignment of the input.
+        let input =
+            Array::from_host_buffer(&session, row_major_type.clone(), mesh.clone(), None, values_to_bytes(&values))
+                .unwrap()
+                .with_committed(false)
+                .with_locally_assigned(true);
+        let prepared = session.prepare_execution(&compiled, vec![input], &[]).unwrap();
+        let converted = &prepared.executable_inputs[0];
         assert!(!converted.is_committed());
         assert!(converted.is_locally_assigned());
         assert_eq!(converted.layout(), Some(&layout));
@@ -6075,11 +6058,12 @@ pub(crate) mod tests {
             vec![layout.to_pjrt().unwrap()],
         );
         assert_eq!(converted.copy_to_host().unwrap().elements::<f64>().unwrap(), values);
-        let input = Array::from_host_buffer(&session, input_type, mesh, None, values_to_bytes(&values))
+        let input = Array::from_host_buffer(&session, row_major_type, mesh, None, values_to_bytes(&values))
             .unwrap()
             .with_committed(true)
             .with_locally_assigned(false);
-        let converted = session.convert_input_layout(input, &layout).unwrap();
+        let prepared = session.prepare_execution(&compiled, vec![input], &[]).unwrap();
+        let converted = &prepared.executable_inputs[0];
         assert!(converted.is_committed());
         assert!(!converted.is_locally_assigned());
     }
@@ -6221,29 +6205,6 @@ pub(crate) mod tests {
         );
         assert_eq!(inputs[0].copy_to_host().unwrap().elements::<f32>().unwrap(), vec![6.0, 8.0, 10.0, 12.0]);
         assert_eq!(session.cached_program_count(), 0);
-    }
-
-    #[test]
-    fn test_session_reshard_input_if_needed() {
-        let client = cpu_client(2);
-        let mesh = two_device_mesh(client, MeshAxisType::Auto);
-        let session = Session::builder().client(client).build().unwrap();
-        let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 1);
-        let sharded = Sharding::new(mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["x"])]).unwrap();
-        let input = f32_vector(&session, &mesh, &[1.0, 2.0]);
-
-        // An input that matches the expected sharding on the mesh is returned as it is.
-        let matching = session.reshard_input_if_needed(&mesh, &replicated, input.clone()).unwrap();
-        assert_eq!(matching, input);
-
-        // An input that does not match is placed on the expected sharding.
-        let placed = session.reshard_input_if_needed(&mesh, &sharded, input).unwrap();
-        assert_eq!(placed.mesh(), &mesh);
-        assert_eq!(placed.sharding(), &sharded);
-        assert_eq!(
-            placed.shards().iter().map(|shard| shard.copy_to_host_bytes().unwrap()).collect::<Vec<_>>(),
-            vec![values_to_bytes(&[1.0f32]), values_to_bytes(&[2.0f32])],
-        );
     }
 
     #[test]
