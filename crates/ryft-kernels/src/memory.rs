@@ -1043,8 +1043,6 @@ impl<C: Domain<Type = ArrayIrType>> InterpretableOperation<C> for WindowMaskOper
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Canonical operation name for [`AsyncCopyOperation`].
 pub const ASYNC_COPY_OPERATION_NAME: &str = "async_copy";
 
@@ -1068,7 +1066,6 @@ pub struct AsyncCopyOperation {
 
 impl AsyncCopyOperation {
     /// Creates a copy between whole references.
-    #[inline]
     pub const fn new() -> Self {
         Self { source_transforms: Vec::new(), destination_transforms: Vec::new() }
     }
@@ -1101,6 +1098,7 @@ impl AsyncCopyOperation {
 }
 
 impl Display for AsyncCopyOperation {
+    #[inline]
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.render(formatter, 0)
     }
@@ -1109,6 +1107,7 @@ impl Display for AsyncCopyOperation {
 impl Operation for AsyncCopyOperation {
     type Type = ArrayIrType;
 
+    #[inline]
     fn name(&self) -> &'static str {
         ASYNC_COPY_OPERATION_NAME
     }
@@ -1121,22 +1120,27 @@ impl Operation for AsyncCopyOperation {
         let source_count = self.source_transforms.iter().map(|transform| transform.binding_count()).sum::<usize>();
         let destination_count =
             self.destination_transforms.iter().map(|transform| transform.binding_count()).sum::<usize>();
+
         check_count!("input", input_types, 2 + source_count + destination_count, TypeError);
         check_count!("region", region_interfaces, 0, TypeError);
+
         let source = <&ReferenceType<ArrayType>>::try_from(&input_types[0])?;
         let destination = <&ReferenceType<ArrayType>>::try_from(&input_types[1])?;
+
         let source = infer_reference_view_type(
             source.referent(),
             &self.source_transforms,
             &input_types[2..2 + source_count].iter().collect::<Vec<_>>(),
             ReferenceAccessMode::Read,
         )?;
+
         let destination = infer_reference_view_type(
             destination.referent(),
             &self.destination_transforms,
             &input_types[2 + source_count..].iter().collect::<Vec<_>>(),
             ReferenceAccessMode::Write,
         )?;
+
         match source.data_type() {
             DataType::Token => {
                 return Err(TypeError::invalid(format!("`{ASYNC_COPY_OPERATION_NAME}` cannot copy effect tokens")));
@@ -1146,6 +1150,7 @@ impl Operation for AsyncCopyOperation {
             }
             _ => {}
         }
+
         if source.data_type() != destination.data_type()
             || source.shape() != destination.shape()
             || source.sharding() != destination.sharding()
@@ -1155,6 +1160,7 @@ impl Operation for AsyncCopyOperation {
                  identical shapes, element types, and sharding",
             )));
         }
+
         Ok(vec![ReferenceType::new(ArrayType::scalar(DataType::Token)).into()])
     }
 
@@ -1170,6 +1176,7 @@ impl Operation for AsyncCopyOperation {
             )
             .unwrap()
         });
+
         Cow::Borrowed(&EFFECTS)
     }
 
@@ -1195,6 +1202,7 @@ impl Operation for AsyncCopyOperation {
 impl ReferenceAccessOperation for AsyncCopyOperation {
     type Transform = ArrayReferenceTransform;
 
+    #[inline]
     fn base_input_count(&self) -> usize {
         2
     }
@@ -1225,7 +1233,7 @@ impl ReferenceAccessOperation for AsyncCopyOperation {
             0 => Ok(self.clone().with_source_transforms(transforms)),
             1 => Ok(self.clone().with_destination_transforms(transforms)),
             _ => Err(ProgramError::InvalidArgument {
-                message: format!("`{}` has no reference access at input {input_index}", self.name()),
+                message: format!("`{}` has no reference access at input {}", self.name(), input_index),
             }),
         }
     }
@@ -1241,6 +1249,8 @@ impl<C: Domain<Type = ArrayIrType>> InterpretableOperation<C> for AsyncCopyOpera
         Err(ProgramError::custom(KernelMemoryError::RequiresKernelInvocation { operation: self.name() }))
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Canonical operation name for [`WaitOperation`].
 pub const WAIT_OPERATION_NAME: &str = "wait";
