@@ -195,8 +195,8 @@ mod tests {
     use crate::lowering::tests::{shard_map_module, test_manual_mesh, test_vector_type};
     use crate::tests::{cpu_client, values_to_bytes};
     use crate::{
-        Array, ArrayTracer, CompilationOptions, FromPjrt, ProgramLoweringExtension, ProgramLoweringOptions, Session,
-        Tracer, Type,
+        Array, ArrayTracer, CompilationOptions, FromPjrt, LoweringOptions, ProgramLoweringExtension, Session, Tracer,
+        Type,
     };
 
     use super::*;
@@ -246,7 +246,7 @@ mod tests {
             },
             vec![Type::Array(input_type.clone())],
         )?;
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let module = program.to_rendered_mlir("main", &LoweringOptions::new())?;
         let client = cpu_client(device_order.len());
         let devices = client.addressable_devices()?;
         let devices = device_order.iter().map(|index| Device::from_pjrt(&devices[*index])).collect::<Result<_, _>>()?;

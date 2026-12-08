@@ -24,7 +24,7 @@ where
         output_types: &[Self::Type],
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         // A lowering rule that replaces a named composite call lowers it in place of this implementation (refer to
-        // `ProgramLoweringOptions::with_named_composite_lowering_rule`). Any other named composite call lowers to a
+        // `LoweringOptions::with_named_composite_lowering_rule`). Any other named composite call lowers to a
         // call of the shared function that implements its body, if it has one, before falling back to inlining its
         // body.
         if let Some(key) = self.key() {
@@ -156,8 +156,8 @@ pub(crate) mod tests {
     };
     use crate::tests::{cpu_client, execution_client, replicated_array, values_to_bytes};
     use crate::{
-        Array, CompilationOptions, CompiledFunction, CompositeReplacement, Constant, LoweringRule, LoweringRuleContext,
-        Operation, ProgramLoweringExtension, ProgramLoweringOptions, Session, compile,
+        Array, CompilationOptions, CompiledFunction, CompositeReplacement, Constant, LoweringOptions, LoweringRule,
+        LoweringRuleContext, Operation, ProgramLoweringExtension, Session, compile,
     };
 
     use super::*;
@@ -242,7 +242,7 @@ pub(crate) mod tests {
         program
             .to_mlir(
                 "main",
-                &ProgramLoweringOptions::new()
+                &LoweringOptions::new()
                     .without_pruning()
                     .with_input_types(&input_types)
                     .with_output_types(&output_types)
@@ -314,7 +314,7 @@ pub(crate) mod tests {
             let output = builder.add_instruction(Operation::Composite(operation), regions, vec![input], None)?[0];
             let program =
                 builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
-            let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+            let module = program.to_rendered_mlir("main", &LoweringOptions::new())?;
 
             assert_eq!(
                 module,
@@ -357,7 +357,7 @@ pub(crate) mod tests {
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
         assert_eq!(
-            program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
+            program.to_rendered_mlir("main", &LoweringOptions::new())?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
@@ -498,7 +498,7 @@ pub(crate) mod tests {
         let program = named_calls_program(&rules, &body, 2)?;
         let lower = |target_platform: Option<&str>| {
             let types = vec![test_vector_type(4)];
-            let options = ProgramLoweringOptions::new()
+            let options = LoweringOptions::new()
                 .without_pruning()
                 .with_input_types(&types)
                 .with_output_types(&[types[0].clone(), types[0].clone()])
@@ -792,7 +792,7 @@ pub(crate) mod tests {
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
         let lower = |target_platform: Option<&str>| {
-            let options = ProgramLoweringOptions::new()
+            let options = LoweringOptions::new()
                 .without_pruning()
                 .with_target_platform(target_platform)
                 .with_lowering_rules(test_lowering_rules());
@@ -1235,7 +1235,7 @@ pub(crate) mod tests {
         )?;
 
         assert!(matches!(
-            program.to_rendered_mlir("main", &ProgramLoweringOptions::new()),
+            program.to_rendered_mlir("main", &LoweringOptions::new()),
             Err(Error::Core(core_error)) if matches!(
                 core_error.as_ref(),
                 CoreError::Program(ProgramError::UnsupportedOperation { message })

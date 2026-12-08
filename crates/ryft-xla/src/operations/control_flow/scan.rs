@@ -781,8 +781,8 @@ mod tests {
         cpu_client, execution_client, replicated_array, test_compilation_options, values_from_bytes, values_to_bytes,
     };
     use crate::{
-        Array, CompilationOptions, CompiledFunction, FromPjrt, Operation, ProgramLoweringExtension,
-        ProgramLoweringOptions, Session, Value, compile, compile_statefully, ensure_print_handler_is_registered,
+        Array, CompilationOptions, CompiledFunction, FromPjrt, LoweringOptions, Operation, ProgramLoweringExtension,
+        Session, Value, compile, compile_statefully, ensure_print_handler_is_registered,
     };
 
     use super::*;
@@ -1081,7 +1081,7 @@ mod tests {
             let program =
                 builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder])?;
             assert_eq!(program.output_types(), vec![Type::Array(stacked_type.clone())]);
-            program.to_rendered_mlir("main", &ProgramLoweringOptions::new())
+            program.to_rendered_mlir("main", &LoweringOptions::new())
         };
         assert!(matches!(
             scan_program(2),
@@ -1614,7 +1614,7 @@ mod tests {
         )?;
         let stablehlo = program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .with_input_types(&(scalar_type.clone(), ArrayType::scalar(DataType::I64)))
                 .with_output_types(&(scalar_type, stacked_type)),
         )?;
@@ -1682,7 +1682,7 @@ mod tests {
         // guard's hidden width scalar follows the runtime length.
         let module = program.to_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .without_pruning()
                 .with_capture_types(vec![carry_type, guarded_type, unused_type])
                 .with_input_types(&ArrayType::scalar(DataType::I64))
@@ -2041,7 +2041,7 @@ mod tests {
         let initial = builder.add_input(scalar_type.clone().into());
         let outputs = builder.add_instruction(Operation::Scan(scan), vec![body_region], vec![initial], None)?.to_vec();
         let program = builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder])?;
-        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let stablehlo = program.to_rendered_mlir("main", &LoweringOptions::new())?;
         assert_eq!(
             stablehlo,
             indoc! {"
@@ -2109,7 +2109,7 @@ mod tests {
         )?;
         let stablehlo = program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .with_input_types(&(scalar_type.clone(), ArrayType::scalar(DataType::I64)))
                 .with_output_types(&(scalar_type, stacked_type)),
         )?;
@@ -2488,7 +2488,7 @@ mod tests {
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
         let stablehlo = program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .without_pruning()
                 .with_input_types(&vec![dynamic_vector_type.clone()])
                 .with_output_types(&vec![dynamic_vector_type]),
@@ -2595,7 +2595,7 @@ mod tests {
         )?;
         let stablehlo = program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .with_input_types(&(stacked_state_type.clone(), ArrayType::scalar(DataType::I64)))
                 .with_output_types(&(stacked_state_type, stacked_bits_type)),
         )?;
@@ -2768,7 +2768,7 @@ mod tests {
             vec![Placeholder, Placeholder],
             vec![Placeholder],
         )?;
-        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let stablehlo = program.to_rendered_mlir("main", &LoweringOptions::new())?;
 
         assert_eq!(
             stablehlo,
@@ -2908,7 +2908,7 @@ mod tests {
         let types = vec![stack_type.clone()];
         let module = program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .without_pruning()
                 .with_input_types(&types)
                 .with_output_types(&types)
@@ -3124,7 +3124,7 @@ mod tests {
                 .to_vec();
             let program =
                 builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder])?;
-            let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+            let module = program.to_rendered_mlir("main", &LoweringOptions::new())?;
             assert_eq!(module, expected, "length {length}");
         }
         Ok(())
@@ -3212,7 +3212,7 @@ mod tests {
             let stacked_types = [stacked_type.clone()];
             let module = program.to_rendered_mlir(
                 "main",
-                &ProgramLoweringOptions::new()
+                &LoweringOptions::new()
                     .without_pruning()
                     .with_input_types(&stacked_types)
                     .with_output_types(&[output_type])
@@ -3308,7 +3308,7 @@ mod tests {
         let shardings = vec![stack_sharding];
         let module = program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .without_pruning()
                 .with_input_types(&types)
                 .with_output_types(&types)
@@ -3440,7 +3440,7 @@ mod tests {
         let shardings = vec![carry_sharding, stack_sharding];
         let module = program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .without_pruning()
                 .with_input_types(&types)
                 .with_output_types(&types)
@@ -3614,7 +3614,7 @@ mod tests {
         let types = vec![sum_type.clone(), items_type.clone()];
         let module = program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .without_pruning()
                 .with_input_types(&types)
                 .with_output_types(&types)
@@ -4902,7 +4902,7 @@ mod tests {
             )?;
             let expected_context = "the empty stacked output of a `scan` with zero iterations";
             assert!(matches!(
-                program.into_flat_program().to_rendered_mlir("main", &ProgramLoweringOptions::new()),
+                program.into_flat_program().to_rendered_mlir("main", &LoweringOptions::new()),
                 Err(Error::Lowering(LoweringError::UnsupportedDataType { data_type: actual, context }))
                     if actual == data_type && context == expected_context,
             ));

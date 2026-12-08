@@ -725,8 +725,8 @@ mod tests {
         XLA_FFI_ArgType_BUFFER, XLA_FFI_Buffer, XLA_FFI_DataType_S32, XLA_FFI_DataType_TOKEN, XLA_FFI_RetType_BUFFER,
     };
     use ryft_xla::{
-        CompiledKernel, Constant, Operation as XlaOperation, Platform, ProgramLoweringExtension,
-        ProgramLoweringOptions, RuntimeError, RuntimeExtensions,
+        CompiledKernel, Constant, LoweringOptions, Operation as XlaOperation, Platform, ProgramLoweringExtension,
+        RuntimeError, RuntimeExtensions,
     };
 
     #[cfg(feature = "cuda-13")]
@@ -1022,8 +1022,7 @@ mod tests {
         let program = builder
             .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
             .unwrap();
-        let lowered =
-            program.to_mlir("main", &ProgramLoweringOptions::new().with_target_platform(Some("cuda"))).unwrap();
+        let lowered = program.to_mlir("main", &LoweringOptions::new().with_target_platform(Some("cuda"))).unwrap();
         let (module, _, _) = lowered.into_parts();
         assert_eq!(
             module,
@@ -1119,8 +1118,7 @@ mod tests {
         let program = builder
             .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
             .unwrap();
-        let lowered =
-            program.to_mlir("main", &ProgramLoweringOptions::new().with_target_platform(Some("cuda"))).unwrap();
+        let lowered = program.to_mlir("main", &LoweringOptions::new().with_target_platform(Some("cuda"))).unwrap();
         let (module, boundary_mapping, requirements) = lowered.into_parts();
         assert_eq!(
             module,

@@ -176,7 +176,7 @@ mod tests {
     use crate::tests::{
         PrintCaptureExecution, execution_client, replicated_array, test_compilation_options, values_to_bytes,
     };
-    use crate::{Constant, ProgramLoweringExtension, ProgramLoweringOptions, Session, Value};
+    use crate::{Constant, LoweringOptions, ProgramLoweringExtension, Session, Value};
 
     use super::*;
 
@@ -242,7 +242,7 @@ mod tests {
             vec![Placeholder, Placeholder],
             vec![Placeholder],
         )?;
-        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let stablehlo = program.to_rendered_mlir("main", &LoweringOptions::new())?;
         assert_eq!(
             stablehlo,
             indoc! {r#"
@@ -352,7 +352,7 @@ mod tests {
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![printed], vec![Placeholder; 3], vec![Placeholder])?;
         let module = program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .with_input_types(&[
                     ArrayType::scalar(DataType::Boolean),
                     ArrayType::scalar(DataType::I64),
@@ -443,7 +443,7 @@ mod tests {
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![printed], vec![Placeholder; 3], vec![Placeholder])?;
         let module = program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .with_input_types(&[
                     ArrayType::scalar(DataType::Boolean),
                     ArrayType::scalar(DataType::I64),
@@ -530,7 +530,7 @@ mod tests {
         )?[0];
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
-        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let stablehlo = program.to_rendered_mlir("main", &LoweringOptions::new())?;
 
         assert_eq!(
             stablehlo,
@@ -607,7 +607,7 @@ mod tests {
             vec![Placeholder, Placeholder, Placeholder],
             vec![Placeholder],
         )?;
-        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let stablehlo = program.to_rendered_mlir("main", &LoweringOptions::new())?;
 
         assert_eq!(
             stablehlo,
@@ -729,7 +729,7 @@ mod tests {
             vec![Placeholder, Placeholder],
             vec![Placeholder],
         )?;
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let module = program.to_rendered_mlir("main", &LoweringOptions::new())?;
 
         assert_eq!(
             module,
@@ -799,7 +799,7 @@ mod tests {
             vec![Placeholder, Placeholder],
             vec![Placeholder],
         )?;
-        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let stablehlo = program.to_rendered_mlir("main", &LoweringOptions::new())?;
 
         assert_eq!(
             stablehlo,
@@ -926,7 +926,7 @@ mod tests {
                 ]
                 in ()"#},
         );
-        let module = program.as_ref().to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let module = program.as_ref().to_rendered_mlir("main", &LoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {r#"
@@ -984,7 +984,7 @@ mod tests {
         assert_eq!(outputs.len(), 0);
         builder.add_instruction(PrintOperation::<ArrayType>::new("after"), Vec::new(), vec![input], None)?;
         let program = builder.build::<Vec<Constant>, Vec<Constant>>(vec![], vec![Placeholder; 2], vec![])?;
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let module = program.to_rendered_mlir("main", &LoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {r#"
@@ -2195,7 +2195,7 @@ mod tests {
         );
         let module = program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .without_pruning()
                 .with_input_types(&vec![selector_type.clone(), vector_type.clone()])
                 .with_output_types(&vec![vector_type.clone()])
@@ -2278,7 +2278,7 @@ mod tests {
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
         let module = program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .without_pruning()
                 .with_input_types(&vec![selector_type.clone(), vector_type.clone()])
                 .with_output_types(&vec![vector_type.clone()])
@@ -2405,7 +2405,7 @@ mod tests {
         let types = vec![vector_type.clone()];
         let module = program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .without_pruning()
                 .with_input_types(&types)
                 .with_output_types(&types)

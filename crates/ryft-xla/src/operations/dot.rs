@@ -667,8 +667,8 @@ mod tests {
     use crate::sessions::tests::{domain_mesh, two_device_mesh};
     use crate::tests::{cpu_client, execution_client, replicated_array, test_compilation_options, values_to_bytes};
     use crate::{
-        Array, ArrayConstant, ArrayTracer, CompilationOptions, Constant, Operation, ProgramLoweringExtension,
-        ProgramLoweringOptions, Session, SessionCompilationOptions, TracedProgram, Type, trace,
+        Array, ArrayConstant, ArrayTracer, CompilationOptions, Constant, LoweringOptions, Operation,
+        ProgramLoweringExtension, Session, SessionCompilationOptions, TracedProgram, Type, trace,
     };
 
     use super::*;
@@ -695,7 +695,7 @@ mod tests {
         program
             .to_mlir(
                 "main",
-                &ProgramLoweringOptions::new()
+                &LoweringOptions::new()
                     .without_pruning()
                     .with_input_types(&input_types)
                     .with_output_types(&output_types)
@@ -730,7 +730,7 @@ mod tests {
         )?;
         unproject_plain_program(program).to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new().without_pruning().with_ragged_dot_lowering_strategy(strategy),
+            &LoweringOptions::new().without_pruning().with_ragged_dot_lowering_strategy(strategy),
         )
     }
 
@@ -803,7 +803,7 @@ mod tests {
             vec![Placeholder],
         )?;
         let program = unproject_plain_program(program);
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let module = program.to_rendered_mlir("main", &LoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {r#"
@@ -867,7 +867,7 @@ mod tests {
             vec![Placeholder],
         )?;
         let program = unproject_plain_program(program);
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let module = program.to_rendered_mlir("main", &LoweringOptions::new())?;
 
         assert_eq!(
             module,
@@ -2407,7 +2407,7 @@ mod tests {
             vec![ArrayType::new_static(DataType::F32, [2, 2]); 3],
         )?;
         assert_eq!(
-            traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
+            traced.to_rendered_mlir("main", &LoweringOptions::new())?,
             indoc! {r#"
                 module {
                   func.func private @ryft.einsum.v1(%arg0: tensor<2x2xf32>, %arg1: tensor<2x2xf32>, %arg2: tensor<2x2xf32>) -> tensor<2x2xf32> {

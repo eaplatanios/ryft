@@ -375,9 +375,7 @@ mod tests {
     use crate::lowering::tests::{MixedValue, dynamic_dimension, execute_mixed_program};
     use crate::sessions::tests::{domain_mesh, read_first_shard, replicated_scalar_type};
     use crate::tests::{cpu_client, execution_client};
-    use crate::{
-        Array, CompilationOptions, Constant, Operation, ProgramLoweringExtension, ProgramLoweringOptions, Session,
-    };
+    use crate::{Array, CompilationOptions, Constant, LoweringOptions, Operation, ProgramLoweringExtension, Session};
 
     use super::*;
 
@@ -397,7 +395,7 @@ mod tests {
         let boundary_type = ArrayType::scalar(DataType::I64);
         program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .without_pruning()
                 .with_input_types(&[boundary_type.clone(), boundary_type.clone()])
                 .with_output_types(&[boundary_type])
@@ -496,7 +494,7 @@ mod tests {
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
         assert_eq!(
-            program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
+            program.to_rendered_mlir("main", &LoweringOptions::new())?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<i64>, %arg1: tensor<i64>) -> tensor<i64> {
@@ -620,7 +618,7 @@ mod tests {
         assert_eq!(
             program.to_rendered_mlir(
                 "main",
-                &ProgramLoweringOptions::new()
+                &LoweringOptions::new()
                     .with_input_types(&[boundary_type.clone(), boundary_type.clone()])
                     .with_output_types(&[boundary_type]),
             )?,
@@ -664,7 +662,7 @@ mod tests {
         assert_eq!(
             program.to_rendered_mlir(
                 "main",
-                &ProgramLoweringOptions::new()
+                &LoweringOptions::new()
                     .without_pruning()
                     .with_input_types(&Vec::<ArrayType>::new())
                     .with_output_types(&[ArrayType::scalar(DataType::I64)]),
@@ -739,7 +737,7 @@ mod tests {
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
         assert_eq!(
-            program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
+            program.to_rendered_mlir("main", &LoweringOptions::new())?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<i32>) -> tensor<i64> {
@@ -1054,7 +1052,7 @@ mod tests {
         assert_eq!(
             program.to_rendered_mlir(
                 "main",
-                &ProgramLoweringOptions::new()
+                &LoweringOptions::new()
                     .with_input_types(&[input_type])
                     .with_output_types(&[boundary_type.clone(), boundary_type]),
             )?,
@@ -1134,7 +1132,7 @@ mod tests {
         assert_eq!(
             program.to_rendered_mlir(
                 "main",
-                &ProgramLoweringOptions::new()
+                &LoweringOptions::new()
                     .with_input_types(&[boundary_type.clone()])
                     .with_output_types(&[boundary_type]),
             )?,

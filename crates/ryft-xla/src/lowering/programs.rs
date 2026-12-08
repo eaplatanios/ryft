@@ -43,8 +43,8 @@ use crate::lowering::values::ValueRefExtension;
 use crate::lowering::{LoweringError, RaggedDotLoweringStrategy};
 use crate::operations::calls::{NamedFunctionKey, register_shared_call_functions};
 use crate::{
-    CompilationError, Constant, Error, ORDERED_IO_RUNTIME_IDENTIFIER, ProgramBoundarySide, RuntimeRequirement, ToPjrt,
-    Type, normalize_runtime_requirements,
+    BoundarySide, CompilationError, Constant, Error, ORDERED_IO_RUNTIME_IDENTIFIER, RuntimeRequirement, ToPjrt, Type,
+    normalize_runtime_requirements,
 };
 
 /// StableHLO/Shardy MLIR module that a staged [`Program`] lowers to, paired with what executing it requires.
@@ -54,7 +54,7 @@ pub struct MlirProgram {
     stable_hlo: String,
 
     /// Mapping from the logical inputs and outputs of the entry function to executable slots.
-    boundary_mapping: MlirProgramBoundaryMapping,
+    boundary_mapping: BoundaryMapping,
 
     /// Canonical runtime contracts required by emitted calls and synthesized checks.
     runtime_requirements: Arc<[RuntimeRequirement]>,
@@ -82,7 +82,7 @@ impl MlirProgram {
     #[inline]
     pub(crate) fn new(
         stable_hlo: String,
-        boundary_mapping: MlirProgramBoundaryMapping,
+        boundary_mapping: BoundaryMapping,
         runtime_requirements: Arc<[RuntimeRequirement]>,
         mesh: Option<LogicalMesh>,
         platforms: Arc<[String]>,
@@ -100,7 +100,7 @@ impl MlirProgram {
 
     /// Returns the mapping from the logical inputs and outputs of the entry function to executable slots.
     #[inline]
-    pub fn boundary_mapping(&self) -> &MlirProgramBoundaryMapping {
+    pub fn boundary_mapping(&self) -> &BoundaryMapping {
         &self.boundary_mapping
     }
 
@@ -119,7 +119,7 @@ impl MlirProgram {
 
     /// Returns the target platforms that the module was lowered for, or none when it was lowered without a target
     /// platform. The entry function of a module for several platforms takes a platform index as its last input (refer
-    /// to [`MlirProgramBoundaryMapping::platform_index_input_index`]), whose value is the position of the platform
+    /// to [`BoundaryMapping::platform_index_input_index`]), whose value is the position of the platform
     /// that executes the module in these platforms.
     #[inline]
     pub fn platforms(&self) -> &[String] {
@@ -154,7 +154,7 @@ impl MlirProgram {
     /// Consumes this [`MlirProgram`] and returns its textual module, its entry boundary mapping, and its runtime
     /// requirements. The mapping records whether execution requires the host runtime assertion handler.
     #[inline]
-    pub fn into_parts(self) -> (String, MlirProgramBoundaryMapping, Arc<[RuntimeRequirement]>) {
+    pub fn into_parts(self) -> (String, BoundaryMapping, Arc<[RuntimeRequirement]>) {
         (self.stable_hlo, self.boundary_mapping, self.runtime_requirements)
     }
 }
@@ -169,7 +169,7 @@ impl MlirProgram {
 /// The constructor uses the logical types to compute slot indices and hidden extents. Callers supply the types and
 /// sharding annotations separately when projecting them into executable order.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MlirProgramBoundaryMapping {
+pub struct BoundaryMapping {
     /// Executable slot index for each flattened logical input, or `None` for an erased input.
     input_mapping: Arc<[Option<usize>]>,
 
@@ -181,10 +181,10 @@ pub struct MlirProgramBoundaryMapping {
     unread_inputs: Arc<[bool]>,
 
     /// Hidden scalar inputs that carry the runtime extents of tensors padded to their bounds.
-    input_dimensions: Arc<[MlirProgramBoundaryMappingInputDimension]>,
+    input_dimensions: Arc<[BoundaryInputDimension]>,
 
     /// Hidden scalar outputs that report bounded dynamic logical output extents.
-    output_dimensions: Arc<[MlirProgramBoundaryMappingOutputDimension]>,
+    output_dimensions: Arc<[BoundaryOutputDimension]>,
 
     /// Whether the executable carries the ordered I/O boundary token (i.e., whether the program contains
     /// [`OrderedIo`](EffectClass::OrderedIo) or [`DeviceOrderedIo`](EffectClass::DeviceOrderedIo) effects).
@@ -205,7 +205,7 @@ pub struct MlirProgramBoundaryMapping {
     platform_index: bool,
 }
 
-impl MlirProgramBoundaryMapping {
+impl BoundaryMapping {
     /// Derives the executable boundary mapping for the provided logical input and output types.
     pub(crate) fn new(input_types: &[ArrayType], output_types: &[ArrayType]) -> Self {
         /// Maps each flattened logical type to its executable array slot. Statically shaped [`DataType::Zero`]
@@ -233,11 +233,7 @@ impl MlirProgramBoundaryMapping {
         for (logical_input_index, input_type) in input_types.iter().enumerate() {
             for (axis, dimension) in input_type.shape().dimensions().iter().enumerate() {
                 if dimension.value().is_none() && dimension.upper_bound().is_some() {
-                    input_dimensions.push(MlirProgramBoundaryMappingInputDimension {
-                        axis,
-                        logical_input_index,
-                        executable_input_index,
-                    });
+                    input_dimensions.push(BoundaryInputDimension { axis, logical_input_index, executable_input_index });
                     executable_input_index += 1;
                 }
             }
@@ -249,7 +245,7 @@ impl MlirProgramBoundaryMapping {
         for (logical_output_index, output_type) in output_types.iter().enumerate() {
             for (axis, dimension) in output_type.shape().dimensions().iter().enumerate() {
                 if dimension.value().is_none() && dimension.upper_bound().is_some() {
-                    output_dimensions.push(MlirProgramBoundaryMappingOutputDimension {
+                    output_dimensions.push(BoundaryOutputDimension {
                         axis,
                         logical_output_index,
                         executable_output_index,
@@ -307,7 +303,7 @@ impl MlirProgramBoundaryMapping {
             .collect();
 
         let input_dimensions = self.input_dimensions.iter().enumerate().map(|(offset, dimension)| {
-            MlirProgramBoundaryMappingInputDimension { executable_input_index: executable_index + offset, ..*dimension }
+            BoundaryInputDimension { executable_input_index: executable_index + offset, ..*dimension }
         });
 
         self.input_dimensions = input_dimensions.collect();
@@ -365,13 +361,13 @@ impl MlirProgramBoundaryMapping {
 
     /// Returns the hidden scalar inputs carrying bounded dynamic input extents, in executable order.
     #[inline]
-    pub fn input_dimensions(&self) -> &[MlirProgramBoundaryMappingInputDimension] {
+    pub fn input_dimensions(&self) -> &[BoundaryInputDimension] {
         &self.input_dimensions
     }
 
     /// Returns the hidden scalar outputs carrying bounded dynamic output extents, in executable order.
     #[inline]
-    pub fn output_dimensions(&self) -> &[MlirProgramBoundaryMappingOutputDimension] {
+    pub fn output_dimensions(&self) -> &[BoundaryOutputDimension] {
         &self.output_dimensions
     }
 
@@ -605,7 +601,7 @@ impl MlirProgramBoundaryMapping {
 
 /// A bounded dynamic input axis whose extent is carried by a hidden scalar executable input.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct MlirProgramBoundaryMappingInputDimension {
+pub struct BoundaryInputDimension {
     /// Axis within the logical input.
     axis: usize,
 
@@ -616,7 +612,7 @@ pub struct MlirProgramBoundaryMappingInputDimension {
     executable_input_index: usize,
 }
 
-impl MlirProgramBoundaryMappingInputDimension {
+impl BoundaryInputDimension {
     /// Returns the dynamic axis within the logical input.
     #[inline]
     pub fn axis(&self) -> usize {
@@ -638,7 +634,7 @@ impl MlirProgramBoundaryMappingInputDimension {
 
 /// A bounded dynamic output axis whose extent is carried by a hidden scalar executable output.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct MlirProgramBoundaryMappingOutputDimension {
+pub struct BoundaryOutputDimension {
     /// Axis within the logical output.
     axis: usize,
 
@@ -649,7 +645,7 @@ pub struct MlirProgramBoundaryMappingOutputDimension {
     executable_output_index: usize,
 }
 
-impl MlirProgramBoundaryMappingOutputDimension {
+impl BoundaryOutputDimension {
     /// Returns the dynamic axis within the logical output.
     #[inline]
     pub fn axis(&self) -> usize {
@@ -692,7 +688,7 @@ pub trait ProgramLoweringExtension {
     /// or operations that the backend cannot lower). Returns [`CompilationError::InvalidOptions`] when the options
     /// name several target platforms and the program places its outputs differently on two of them, because the
     /// entry function annotates its outputs once.
-    fn to_mlir<S: AsRef<str>>(&self, function_name: S, options: &ProgramLoweringOptions) -> Result<MlirProgram, Error>;
+    fn to_mlir<S: AsRef<str>>(&self, function_name: S, options: &LoweringOptions) -> Result<MlirProgram, Error>;
 
     /// Renders a full StableHLO/Shardy MLIR module for this program according to `options`.
     ///
@@ -705,11 +701,7 @@ pub trait ProgramLoweringExtension {
     ///
     /// Returns the errors of [`Self::to_mlir`].
     #[inline]
-    fn to_rendered_mlir<S: AsRef<str>>(
-        &self,
-        function_name: S,
-        options: &ProgramLoweringOptions,
-    ) -> Result<String, Error> {
+    fn to_rendered_mlir<S: AsRef<str>>(&self, function_name: S, options: &LoweringOptions) -> Result<String, Error> {
         Ok(self.to_mlir(function_name, options)?.into_stable_hlo())
     }
 }
@@ -720,7 +712,7 @@ where
     Input: Parameterized<Constant>,
     Output: Parameterized<Constant>,
 {
-    fn to_mlir<S: AsRef<str>>(&self, function_name: S, options: &ProgramLoweringOptions) -> Result<MlirProgram, Error> {
+    fn to_mlir<S: AsRef<str>>(&self, function_name: S, options: &LoweringOptions) -> Result<MlirProgram, Error> {
         // A module is lowered for each of its target platforms as a whole, because the platform already decides what
         // lowering emits (i.e., how the program is pruned, which regions are emitted, and which inputs are read).
         // Without a target platform the module is lowered once, with no target information.
@@ -889,7 +881,7 @@ where
             open_outputs,
             options,
         )?;
-        let lower = |boundary: &ProgramBoundary, variants: &[(Option<&str>, &Self)], dispatch: &[usize]| {
+        let lower = |boundary: &EntryBoundary, variants: &[(Option<&str>, &Self)], dispatch: &[usize]| {
             lower_module(
                 boundary,
                 variants,
@@ -944,14 +936,14 @@ where
 /// one lowers the private functions that it requests for its own platform.
 #[allow(clippy::too_many_arguments)]
 fn lower_module<O, Input, Output>(
-    boundary: &ProgramBoundary,
+    boundary: &EntryBoundary,
     variants: &[(Option<&str>, &Program<Constant, O, Input, Output>)],
     dispatch: &[usize],
     capture_count: usize,
     logical_input_shardings: &[Option<Sharding>],
     output_shardings: &[Option<Sharding>],
     open_outputs: &[bool],
-    options: &ProgramLoweringOptions,
+    options: &LoweringOptions,
 ) -> Result<MlirProgram, Error>
 where
     O: ProgramLoweringOperation,
@@ -969,7 +961,7 @@ where
     /// functions refer to each other by symbol, so the order of emission does not matter.
     #[allow(clippy::too_many_arguments)]
     fn lower_variant<'b, 'm, 'c: 'b + 'm, 't: 'c, O, Input, Output>(
-        boundary: &ProgramBoundary,
+        boundary: &EntryBoundary,
         variant: &(Option<&str>, &Program<Constant, O, Input, Output>),
         capture_count: usize,
         logical_input_shardings: &[Option<Sharding>],
@@ -1314,7 +1306,7 @@ where
 /// has observable effects (e.g., prints with the [`DeviceOrderedIo`](EffectClass::DeviceOrderedIo) effect) is kept with
 /// no ordinary outputs and lowers to a manual computation that only threads its effect token.
 #[derive(Clone, Debug)]
-pub struct ProgramLoweringOptions {
+pub struct LoweringOptions {
     /// Types of the hidden capture inputs, or [`None`] for the types of the session constants of the program.
     capture_types: Option<Vec<ArrayType>>,
 
@@ -1373,8 +1365,8 @@ pub struct ProgramLoweringOptions {
     open_outputs: Option<Vec<bool>>,
 }
 
-impl ProgramLoweringOptions {
-    /// Creates the default [`ProgramLoweringOptions`], which the documentation of this type describes.
+impl LoweringOptions {
+    /// Creates the default [`LoweringOptions`], which the documentation of this type describes.
     #[inline]
     pub fn new() -> Self {
         Self {
@@ -1747,7 +1739,7 @@ impl ProgramLoweringOptions {
     }
 }
 
-impl Default for ProgramLoweringOptions {
+impl Default for LoweringOptions {
     #[inline]
     fn default() -> Self {
         Self::new()
@@ -1767,7 +1759,7 @@ impl<O: ProgramLoweringOperation> PrivateFunctionProgram for Program<Constant, O
     }
 }
 
-/// Exact entry boundary sharding overrides reported by [`ProgramLoweringOptions`].
+/// Exact entry boundary sharding overrides reported by [`LoweringOptions`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EntryShardingOverride {
     /// Leave every value unannotated so that Shardy propagates placements from the program.
@@ -1779,12 +1771,12 @@ pub enum EntryShardingOverride {
 
 /// Boundary of the entry function of a lowered module, which [`ProgramLoweringAnalysisExtension::entry_boundary`]
 /// derives from a program before anything is emitted.
-pub(crate) struct ProgramBoundary {
+pub(crate) struct EntryBoundary {
     /// Name of the entry function.
     function_name: String,
 
     /// Mapping from the program's logical inputs and outputs to executable slots.
-    boundary_mapping: MlirProgramBoundaryMapping,
+    boundary_mapping: BoundaryMapping,
 
     /// Session constants bound by the entry function.
     session_constants: ProgramSessionConstants,
@@ -1811,11 +1803,11 @@ pub(crate) struct ProgramBoundary {
     unusable_donations: Vec<bool>,
 }
 
-impl ProgramBoundary {
+impl EntryBoundary {
     /// Maps the public layout requests for one boundary side to executable array slots. Conflicting requests are
     /// rejected even on an unread or erased value, whose executable slot is absent.
     fn automatic_layout_slots(
-        side: ProgramBoundarySide,
+        side: BoundarySide,
         requests: &[bool],
         types: &[ArrayType],
         mapping: &[Option<usize>],
@@ -1871,7 +1863,7 @@ impl ProgramBoundary {
         automatic_input_layouts: &HashSet<usize>,
         automatic_output_layouts: &HashSet<usize>,
         capture_count: usize,
-        boundary_mapping: &MlirProgramBoundaryMapping,
+        boundary_mapping: &BoundaryMapping,
         input_types: &[ArrayType],
         output_types: &[ArrayType],
         input_shardings: &[Option<Sharding>],
@@ -2240,7 +2232,7 @@ impl ProgramBoundary {
                 if let Some(array_type) = executable_input_types.get(index)
                     && let Some(layout) = Self::lower_layout_attribute(
                         array_type,
-                        ProgramBoundarySide::Input,
+                        BoundarySide::Input,
                         self.automatic_input_layouts.contains(&index),
                         mlir_context,
                     )?
@@ -2276,7 +2268,7 @@ impl ProgramBoundary {
                 if let Some(array_type) = executable_output_types.get(index)
                     && let Some(layout) = Self::lower_layout_attribute(
                         array_type,
-                        ProgramBoundarySide::Output,
+                        BoundarySide::Output,
                         self.automatic_output_layouts.contains(&index),
                         mlir_context,
                     )?
@@ -2302,14 +2294,14 @@ impl ProgramBoundary {
     /// layout is not row-major or whose automatic layout could select a non-row-major order.
     fn lower_layout_attribute<'c, 't>(
         array_type: &ArrayType,
-        side: ProgramBoundarySide,
+        side: BoundarySide,
         automatic: bool,
         mlir_context: &'c MlirContext<'t>,
     ) -> Result<Option<StringAttributeRef<'c, 't>>, Error> {
         // The pinned XLA SliceToDynamic emitter requires row-major source/result layouts. A rank-one array has
         // only one dimension order, so allowing the compiler to choose it is safe.
         if automatic {
-            if side == ProgramBoundarySide::Output && array_type.rank() > 1 && array_type.static_shape().is_none() {
+            if side == BoundarySide::Output && array_type.rank() > 1 && array_type.static_shape().is_none() {
                 return Err(Error::Lowering(LoweringError::UnsupportedOperation {
                     operation: "executable boundary layout".to_string(),
                     reason: "automatic bounded dynamic output layout requires rank one".to_string(),
@@ -2328,7 +2320,7 @@ impl ProgramBoundary {
             }));
         };
 
-        if side == ProgramBoundarySide::Output
+        if side == BoundarySide::Output
             && array_type.static_shape().is_none()
             && !tiled.minor_to_major().iter().copied().eq((0..array_type.rank()).rev())
         {
@@ -2763,7 +2755,7 @@ pub(crate) trait ProgramLoweringAnalysisExtension: Sized {
     /// session constants as read. The caller supplies `unread_public_inputs` for the public inputs that follow the
     /// captures. Only statically shaped inputs outside `reference_state_inputs` can be omitted this way. Compilation
     /// uses these flags for input admission and placement, and the executable records them in
-    /// [`MlirProgramBoundaryMapping::unread_inputs`].
+    /// [`BoundaryMapping::unread_inputs`].
     fn unread_logical_inputs(
         &self,
         logical_input_types: &[ArrayType],
@@ -2774,7 +2766,7 @@ pub(crate) trait ProgramLoweringAnalysisExtension: Sized {
         analysis: RegionReadAnalysis<'_>,
     ) -> Vec<bool>;
 
-    /// Validates the entry boundary of this program and returns its [`ProgramBoundary`], without emitting anything.
+    /// Validates the entry boundary of this program and returns its [`EntryBoundary`], without emitting anything.
     ///
     /// # Parameters
     ///
@@ -2812,8 +2804,8 @@ pub(crate) trait ProgramLoweringAnalysisExtension: Sized {
         logical_input_shardings: &[Option<Sharding>],
         output_shardings: &[Option<Sharding>],
         open_outputs: &[bool],
-        options: &ProgramLoweringOptions,
-    ) -> Result<ProgramBoundary, Error>;
+        options: &LoweringOptions,
+    ) -> Result<EntryBoundary, Error>;
 }
 
 impl<O, Input, Output> ProgramLoweringAnalysisExtension for Program<Constant, O, Input, Output>
@@ -3139,8 +3131,8 @@ where
         logical_input_shardings: &[Option<Sharding>],
         output_shardings: &[Option<Sharding>],
         open_outputs: &[bool],
-        options: &ProgramLoweringOptions,
-    ) -> Result<ProgramBoundary, Error> {
+        options: &LoweringOptions,
+    ) -> Result<EntryBoundary, Error> {
         let reference_states = options.reference_bindings();
         let (donated_inputs, unread_inputs) = (options.donated_inputs(), options.unread_inputs());
         let export_effects = options.exports_effects();
@@ -3213,7 +3205,7 @@ where
 
         // The ordered I/O token chain crosses the boundary only when the options export it. Its ordering is per device
         // unless some effect of the program is ordered across all devices.
-        let boundary_mapping = MlirProgramBoundaryMapping::new(logical_input_types.as_slice(), output_types)
+        let boundary_mapping = BoundaryMapping::new(logical_input_types.as_slice(), output_types)
             .with_unread_inputs(&unread_logical_inputs)
             .with_effects(
                 export_effects && ordered_io,
@@ -3226,14 +3218,14 @@ where
         // or output, and the open output flags may also be left out entirely.
         if logical_input_shardings.len() != logical_input_types.len() {
             return Err(Error::Compilation(CompilationError::ShardingCountMismatch {
-                side: ProgramBoundarySide::Input,
+                side: BoundarySide::Input,
                 expected: logical_input_types.len(),
                 actual: logical_input_shardings.len(),
             }));
         }
         if output_shardings.len() != output_types.len() {
             return Err(Error::Compilation(CompilationError::ShardingCountMismatch {
-                side: ProgramBoundarySide::Output,
+                side: BoundarySide::Output,
                 expected: output_types.len(),
                 actual: output_shardings.len(),
             }));
@@ -3263,8 +3255,8 @@ where
             }
         }
 
-        let automatic_input_layouts = ProgramBoundary::automatic_layout_slots(
-            ProgramBoundarySide::Input,
+        let automatic_input_layouts = EntryBoundary::automatic_layout_slots(
+            BoundarySide::Input,
             options.automatic_input_layouts(),
             input_types,
             &boundary_mapping.input_mapping()[capture_types.len()..],
@@ -3274,8 +3266,8 @@ where
         let public_output_count = output_types
             .len()
             .saturating_sub(reference_states.iter().filter(|state| state.is_mutated()).count());
-        let automatic_output_layouts = ProgramBoundary::automatic_layout_slots(
-            ProgramBoundarySide::Output,
+        let automatic_output_layouts = EntryBoundary::automatic_layout_slots(
+            BoundarySide::Output,
             options.automatic_output_layouts(),
             &output_types[..public_output_count],
             &boundary_mapping.output_mapping()[..public_output_count],
@@ -3283,7 +3275,7 @@ where
 
         // Reference states and donated inputs let the executable reuse the buffers of an input for an output. The
         // pairs are resolved here, before anything is emitted, so that an invalid pairing fails without a module.
-        let aliases = ProgramBoundary::aliases(
+        let aliases = EntryBoundary::aliases(
             reference_states,
             donated_inputs,
             open_outputs,
@@ -3318,7 +3310,7 @@ where
         let executable_input_types = boundary_mapping.executable_input_types(logical_input_types.as_slice())?;
         let executable_output_types = boundary_mapping.executable_output_types(output_types)?;
 
-        Ok(ProgramBoundary {
+        Ok(EntryBoundary {
             function_name: function_name.to_string(),
             boundary_mapping,
             session_constants,
@@ -3416,8 +3408,8 @@ where
 
                 // A rule of the module lowers the instruction in place of its operation family, either
                 // because it is registered for the operation or because it replaces this call of a named
-                // composite (refer to `ProgramLoweringOptions::with_lowering_rule` and to
-                // `ProgramLoweringOptions::with_named_composite_lowering_rule`). A call of a named composite that
+                // composite (refer to `LoweringOptions::with_lowering_rule` and to
+                // `LoweringOptions::with_named_composite_lowering_rule`). A call of a named composite that
                 // requires an implementation that is unavailable for it reports that error instead of being lowered.
                 let composite_rule = match operation.composite_key() {
                     Some(key) => program_context
@@ -4818,13 +4810,13 @@ mod tests {
     }
 
     #[test]
-    fn test_mlir_program_boundary_mapping_new() {
+    fn test_boundary_mapping_new() {
         // Only bounded dynamic axes add hidden extent inputs, so the unbounded dynamic input gets a slot and no extent.
         let static_zero = ArrayType::new(DataType::Zero, Shape::new(vec![Dimension::Static(3)]));
         let dynamic_zero = ArrayType::new(DataType::Zero, Shape::new(vec![dynamic_dimension("dynamic_zero", Some(3))]));
         let boolean = ArrayType::new(DataType::Boolean, Shape::new(vec![Dimension::Static(3)]));
         let unbounded = ArrayType::new(DataType::F32, Shape::new(vec![dynamic_dimension("free", None)]));
-        let boundary_mapping = MlirProgramBoundaryMapping::new(
+        let boundary_mapping = BoundaryMapping::new(
             &[static_zero.clone(), boolean.clone(), dynamic_zero.clone(), unbounded],
             &[dynamic_zero, static_zero],
         );
@@ -4844,14 +4836,14 @@ mod tests {
     }
 
     #[test]
-    fn test_mlir_program_boundary_mapping_with_unread_inputs() {
+    fn test_boundary_mapping_with_unread_inputs() {
         // An unread input is erased whatever its data type and recorded as unread, while an input of the zero data type
         // that is read is erased without being recorded, and the hidden extent inputs follow the remaining arrays.
         let static_zero = ArrayType::new(DataType::Zero, Shape::new(vec![Dimension::Static(3)]));
         let vector = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(3)]));
         let dynamic = ArrayType::new(DataType::F32, Shape::new(vec![dynamic_dimension("rows", Some(3))]));
         let input_types = [vector.clone(), static_zero.clone(), static_zero, vector, dynamic];
-        let boundary_mapping = MlirProgramBoundaryMapping::new(&input_types, &[]);
+        let boundary_mapping = BoundaryMapping::new(&input_types, &[]);
         assert!(!boundary_mapping.is_unread_input(0));
         assert_eq!(boundary_mapping.clone().with_unread_inputs(&[false; 5]), boundary_mapping);
         let boundary_mapping = boundary_mapping.with_unread_inputs(&[true, true, false, false, false]);
@@ -4864,10 +4856,10 @@ mod tests {
     }
 
     #[test]
-    fn test_mlir_program_boundary_mapping_with_platform_index() {
+    fn test_boundary_mapping_with_platform_index() {
         // The platform index follows every other executable input, including the ordered I/O token.
         let scalar_type = ArrayType::scalar(DataType::F32);
-        let boundary_mapping = MlirProgramBoundaryMapping::new(&[scalar_type.clone(), scalar_type], &[]);
+        let boundary_mapping = BoundaryMapping::new(&[scalar_type.clone(), scalar_type], &[]);
         assert_eq!(boundary_mapping.platform_index_input_index(), None);
         assert_eq!(boundary_mapping.executable_input_count(), 2);
         let boundary_mapping = boundary_mapping.with_platform_index();
@@ -4880,8 +4872,8 @@ mod tests {
     }
 
     #[test]
-    fn test_mlir_program_boundary_mapping_require_assertion_handler() {
-        let mut boundary_mapping = MlirProgramBoundaryMapping::new(&[], &[]);
+    fn test_boundary_mapping_require_assertion_handler() {
+        let mut boundary_mapping = BoundaryMapping::new(&[], &[]);
         assert!(!boundary_mapping.requires_assertion_handler());
         boundary_mapping.require_assertion_handler();
         assert!(boundary_mapping.requires_assertion_handler());
@@ -4889,10 +4881,10 @@ mod tests {
     }
 
     #[test]
-    fn test_mlir_program_boundary_mapping_with_effects() {
+    fn test_boundary_mapping_with_effects() {
         let scalar = ArrayType::scalar(DataType::F32);
         let dynamic = ArrayType::new(DataType::F32, Shape::new(vec![dynamic_dimension("count", Some(3))]));
-        let boundary_mapping = MlirProgramBoundaryMapping::new(&[scalar.clone(), dynamic.clone()], &[dynamic, scalar]);
+        let boundary_mapping = BoundaryMapping::new(&[scalar.clone(), dynamic.clone()], &[dynamic, scalar]);
 
         // Without effects, the boundary has no token and does not participate in the effect barrier.
         assert!(!boundary_mapping.has_ordered_io());
@@ -4933,7 +4925,7 @@ mod tests {
     }
 
     #[test]
-    fn test_mlir_program_boundary_mapping_executable_input_types() {
+    fn test_boundary_mapping_executable_input_types() {
         // Every bounded dynamic axis of a materialized input uses its maximum extent and adds a hidden `i32`
         // extent input, while statically shaped structural zeros are erased.
         let static_zero = ArrayType::new(DataType::Zero, Shape::new(vec![Dimension::Static(3)]));
@@ -4941,7 +4933,7 @@ mod tests {
             DataType::F32,
             Shape::new(vec![dynamic_dimension("rows", Some(3)), dynamic_dimension("columns", Some(5))]),
         );
-        let boundary_mapping = MlirProgramBoundaryMapping::new(&[static_zero.clone(), dynamic.clone()], &[]);
+        let boundary_mapping = BoundaryMapping::new(&[static_zero.clone(), dynamic.clone()], &[]);
         assert_eq!(
             boundary_mapping.executable_input_types(&[static_zero.clone(), dynamic]).unwrap(),
             vec![
@@ -4957,11 +4949,11 @@ mod tests {
     }
 
     #[test]
-    fn test_mlir_program_boundary_mapping_executable_output_types() {
+    fn test_boundary_mapping_executable_output_types() {
         // Dynamic outputs keep their logical types and each bounded dynamic axis appends a hidden `i64` extent output.
         let static_zero = ArrayType::new(DataType::Zero, Shape::new(vec![Dimension::Static(3)]));
         let dynamic = ArrayType::new(DataType::F32, Shape::new(vec![dynamic_dimension("rows", Some(3))]));
-        let boundary_mapping = MlirProgramBoundaryMapping::new(&[], &[dynamic.clone(), static_zero.clone()]);
+        let boundary_mapping = BoundaryMapping::new(&[], &[dynamic.clone(), static_zero.clone()]);
         assert_eq!(
             boundary_mapping.executable_output_types(&[dynamic.clone(), static_zero]).unwrap(),
             vec![dynamic.clone(), ArrayType::scalar(DataType::I64)],
@@ -4973,12 +4965,12 @@ mod tests {
     }
 
     #[test]
-    fn test_mlir_program_boundary_mapping_executable_input_shardings() {
+    fn test_boundary_mapping_executable_input_shardings() {
         // Each hidden extent input is a replicated scalar on the mesh of the input that owns the extent.
         let mesh = test_manual_mesh("x", 2);
         let static_zero = ArrayType::new(DataType::Zero, Shape::new(vec![Dimension::Static(3)]));
         let dynamic = ArrayType::new(DataType::F32, Shape::new(vec![dynamic_dimension("rows", Some(3))]));
-        let boundary_mapping = MlirProgramBoundaryMapping::new(&[static_zero, dynamic.clone(), dynamic], &[]);
+        let boundary_mapping = BoundaryMapping::new(&[static_zero, dynamic.clone(), dynamic], &[]);
         let vector_sharding = Sharding::replicated(mesh.clone(), 1);
         let scalar_sharding = Sharding::replicated(mesh, 0);
         assert_eq!(
@@ -4998,12 +4990,12 @@ mod tests {
     }
 
     #[test]
-    fn test_mlir_program_boundary_mapping_executable_optional_input_shardings() {
+    fn test_boundary_mapping_executable_optional_input_shardings() {
         // A hidden extent input stays unannotated when the input that owns it is unannotated.
         let mesh = test_manual_mesh("x", 2);
         let static_zero = ArrayType::new(DataType::Zero, Shape::new(vec![Dimension::Static(3)]));
         let dynamic = ArrayType::new(DataType::F32, Shape::new(vec![dynamic_dimension("rows", Some(3))]));
-        let boundary_mapping = MlirProgramBoundaryMapping::new(&[static_zero, dynamic.clone(), dynamic], &[]);
+        let boundary_mapping = BoundaryMapping::new(&[static_zero, dynamic.clone(), dynamic], &[]);
         let vector_sharding = Sharding::replicated(mesh.clone(), 1);
         let scalar_sharding = Sharding::replicated(mesh, 0);
         assert_eq!(
@@ -5019,10 +5011,10 @@ mod tests {
     }
 
     #[test]
-    fn test_mlir_program_boundary_mapping_executable_optional_output_shardings() {
+    fn test_boundary_mapping_executable_optional_output_shardings() {
         let mesh = test_manual_mesh("x", 2);
         let dynamic = ArrayType::new(DataType::F32, Shape::new(vec![dynamic_dimension("rows", Some(3))]));
-        let boundary_mapping = MlirProgramBoundaryMapping::new(&[], &[dynamic.clone(), dynamic]);
+        let boundary_mapping = BoundaryMapping::new(&[], &[dynamic.clone(), dynamic]);
         let vector_sharding = Sharding::replicated(mesh.clone(), 1);
         assert_eq!(
             boundary_mapping
@@ -5037,13 +5029,13 @@ mod tests {
     }
 
     #[test]
-    fn test_mlir_program_boundary_mapping_select_input_entries() {
+    fn test_boundary_mapping_select_input_entries() {
         // The erased static zero has no executable slot, and the hidden extent input of the dynamic zero is not an
         // entry of the selection.
         let static_zero = ArrayType::new(DataType::Zero, Shape::new(vec![Dimension::Static(3)]));
         let dynamic_zero = ArrayType::new(DataType::Zero, Shape::new(vec![dynamic_dimension("rows", Some(3))]));
         let boolean = ArrayType::new_static(DataType::Boolean, [3]);
-        let boundary_mapping = MlirProgramBoundaryMapping::new(&[static_zero, boolean, dynamic_zero], &[]);
+        let boundary_mapping = BoundaryMapping::new(&[static_zero, boolean, dynamic_zero], &[]);
         assert_eq!(boundary_mapping.select_input_entries(&[0, 1, 2]).unwrap(), vec![1, 2]);
         assert_eq!(
             boundary_mapping.select_input_entries(&[0, 1]),
@@ -5052,10 +5044,10 @@ mod tests {
     }
 
     #[test]
-    fn test_mlir_program_boundary_mapping_select_output_entries() {
+    fn test_boundary_mapping_select_output_entries() {
         let static_zero = ArrayType::new(DataType::Zero, Shape::new(vec![Dimension::Static(3)]));
         let dynamic_zero = ArrayType::new(DataType::Zero, Shape::new(vec![dynamic_dimension("rows", Some(3))]));
-        let boundary_mapping = MlirProgramBoundaryMapping::new(&[], &[dynamic_zero, static_zero]);
+        let boundary_mapping = BoundaryMapping::new(&[], &[dynamic_zero, static_zero]);
         assert_eq!(boundary_mapping.select_output_entries(&[0, 1]).unwrap(), vec![0]);
         assert_eq!(
             boundary_mapping.select_output_entries(&[0, 1, 2]),
@@ -5070,7 +5062,7 @@ mod tests {
         let output_type = test_vector_type(8).with_sharding(sharding.clone()).unwrap();
         let traced: TracedProgram<ArrayType, ArrayType> =
             trace(move |x: ArrayTracer| x.sin().unwrap().reshard(&sharding).unwrap(), test_vector_type(8)).unwrap();
-        let lowered = traced.to_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        let lowered = traced.to_mlir("main", &LoweringOptions::new()).unwrap();
         assert_eq!(lowered.mesh(), Some(&mesh));
         assert_eq!(lowered.platforms(), &[] as &[String]);
         let (stable_hlo, boundary_mapping, runtime_requirements) = lowered.into_parts();
@@ -5093,7 +5085,7 @@ mod tests {
                 }
             "},
         );
-        assert_eq!(boundary_mapping, MlirProgramBoundaryMapping::new(&[test_vector_type(8)], &[output_type]));
+        assert_eq!(boundary_mapping, BoundaryMapping::new(&[test_vector_type(8)], &[output_type]));
         assert_eq!(runtime_requirements.as_ref(), &[] as &[RuntimeRequirement]);
     }
 
@@ -5133,14 +5125,11 @@ mod tests {
         let program: FlatProgram<Session> = builder.build(vec![output], vec![Placeholder], vec![Placeholder]).unwrap();
 
         // Lower the scan itself so that region pruning cannot remove its inputs before their reads are classified.
-        let options = ProgramLoweringOptions::new().without_pruning().without_boundary_shardings();
+        let options = LoweringOptions::new().without_pruning().without_boundary_shardings();
         let builtin = program.to_mlir("main", &options).unwrap();
         assert_eq!(
             builtin.boundary_mapping(),
-            &MlirProgramBoundaryMapping::new(
-                &[dynamic_type.clone(), width_type.clone()],
-                std::slice::from_ref(&static_type)
-            ),
+            &BoundaryMapping::new(&[dynamic_type.clone(), width_type.clone()], std::slice::from_ref(&static_type)),
         );
 
         // A registered rule receives both stacks and can enter the body, so its hidden inputs also bind the offset.
@@ -5149,10 +5138,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             overridden.boundary_mapping(),
-            &MlirProgramBoundaryMapping::new(
-                &[static_type.clone(), dynamic_type, vector_type, width_type],
-                &[static_type]
-            ),
+            &BoundaryMapping::new(&[static_type.clone(), dynamic_type, vector_type, width_type], &[static_type]),
         );
     }
 
@@ -5182,7 +5168,7 @@ mod tests {
             program
                 .to_mlir(
                     "main",
-                    &ProgramLoweringOptions::new()
+                    &LoweringOptions::new()
                         .without_pruning()
                         .with_input_types(&vec![input_type.clone()])
                         .with_output_types(&output_types)
@@ -5230,7 +5216,7 @@ mod tests {
             program
                 .to_mlir(
                     "main",
-                    &ProgramLoweringOptions::new()
+                    &LoweringOptions::new()
                         .with_input_shardings(vec![sharding.clone()])
                         .with_output_shardings(vec![sharding])
                         .with_shardy_support(false),
@@ -5277,7 +5263,7 @@ mod tests {
         // from reference operations receives the dedicated reference diagnostic. The state error remains behind it for
         // future state that does not come from references.
         assert_eq!(
-            program.to_mlir("main", &ProgramLoweringOptions::new()).err(),
+            program.to_mlir("main", &LoweringOptions::new()).err(),
             Some(Error::Lowering(LoweringError::UnresolvedReference { construct: "program".to_string() })),
         );
     }
@@ -5300,7 +5286,7 @@ mod tests {
             program
                 .to_mlir(
                     "main",
-                    &ProgramLoweringOptions::new()
+                    &LoweringOptions::new()
                         .with_input_types(&vec![scalar_type.clone()])
                         .with_output_types(&vec![scalar_type]),
                 )
@@ -5336,7 +5322,7 @@ mod tests {
         let lowered = program
             .to_mlir(
                 "main",
-                &ProgramLoweringOptions::new()
+                &LoweringOptions::new()
                     .without_pruning()
                     .with_input_types(&input_types)
                     .with_output_types(&output_types)
@@ -5371,7 +5357,7 @@ mod tests {
             program
                 .to_mlir(
                     "main",
-                    &ProgramLoweringOptions::new()
+                    &LoweringOptions::new()
                         .without_pruning()
                         .with_input_types(&input_types)
                         .with_output_types(&output_types)
@@ -5386,7 +5372,7 @@ mod tests {
         );
 
         // An alias needs sharding metadata on both of its sides or on neither, so annotating only one side is rejected.
-        let options = ProgramLoweringOptions::new()
+        let options = LoweringOptions::new()
             .without_pruning()
             .with_input_types(&input_types)
             .with_output_types(&output_types)
@@ -5411,7 +5397,7 @@ mod tests {
             program
                 .to_mlir(
                     "main",
-                    &ProgramLoweringOptions::new()
+                    &LoweringOptions::new()
                         .without_pruning()
                         .with_input_types(&input_types)
                         .with_output_types(&output_types)
@@ -5441,7 +5427,7 @@ mod tests {
             program
                 .to_mlir(
                     "main",
-                    &ProgramLoweringOptions::new()
+                    &LoweringOptions::new()
                         .without_pruning()
                         .with_input_types(&vec![state_type.clone()])
                         .with_output_types(&vec![state_type])
@@ -5472,7 +5458,7 @@ mod tests {
         let output_types = vec![vector_type.clone(), vector_type.clone(), pair_type.clone()];
         let lower_with =
             |shardings: Option<(&[Sharding], &[Sharding])>, donated_inputs: &[bool], open_outputs: &[bool]| {
-                let options = ProgramLoweringOptions::new()
+                let options = LoweringOptions::new()
                     .without_pruning()
                     .with_input_types(&input_types)
                     .with_output_types(&output_types)
@@ -5623,7 +5609,7 @@ mod tests {
         // Both inputs can use the second output since x and y split it into shards of equal size. The first input
         // gets that known alias. The first output replicates x but leaves y open, so XLA can still split it on y
         // and reuse the second input's buffer.
-        let options = ProgramLoweringOptions::new()
+        let options = LoweringOptions::new()
             .with_exact_input_shardings(vec![Some(split("x")); 2])
             .with_exact_output_shardings(vec![Some(Sharding::replicated(mesh.clone(), 1)), Some(split("y"))])
             .with_open_outputs(vec![true, false])
@@ -5663,7 +5649,7 @@ mod tests {
 
         // The mesh exists only on an internal value. The module still declares the symbol that the constraint of the
         // reshape refers to, even though neither the signature nor a sharding operation supplies it.
-        let lowered = program.to_mlir("main", &ProgramLoweringOptions::new().without_pruning()).unwrap();
+        let lowered = program.to_mlir("main", &LoweringOptions::new().without_pruning()).unwrap();
         assert_eq!(lowered.mesh(), Some(&mesh));
         assert_eq!(
             lowered.into_stable_hlo(),
@@ -5687,8 +5673,7 @@ mod tests {
             .unwrap()
             .into_unprojected::<Constant, Operation>()
             .unwrap();
-        let lowered =
-            metadata_only.to_mlir("main", &ProgramLoweringOptions::new().without_boundary_shardings()).unwrap();
+        let lowered = metadata_only.to_mlir("main", &LoweringOptions::new().without_boundary_shardings()).unwrap();
         assert_eq!(lowered.mesh(), None);
         assert_eq!(
             lowered.into_stable_hlo(),
@@ -5716,7 +5701,7 @@ mod tests {
             let input = builder.add_input(input_type.clone().into());
             builder.add_instruction(operation, vec![], vec![input], None).unwrap();
             let program = builder.build::<Vec<Constant>, Vec<Constant>>(vec![], vec![Placeholder], vec![]).unwrap();
-            let lowered = program.to_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+            let lowered = program.to_mlir("main", &LoweringOptions::new()).unwrap();
             assert_eq!(lowered.mesh(), Some(&mesh));
             assert_eq!(
                 lowered.into_stable_hlo(),
@@ -5759,7 +5744,7 @@ mod tests {
         let lower = |signature_mesh: &LogicalMesh| {
             program.to_mlir(
                 "main",
-                &ProgramLoweringOptions::new()
+                &LoweringOptions::new()
                     .without_pruning()
                     .with_input_types(&vec![input_type.clone()])
                     .with_output_types(&Vec::<ArrayType>::new())
@@ -5844,7 +5829,7 @@ mod tests {
 
         // The signature is lowered without shardings, so that only the body can refer to a mesh.
         let lower = |target_platform| {
-            let options = ProgramLoweringOptions::new()
+            let options = LoweringOptions::new()
                 .without_boundary_shardings()
                 .with_target_platform(Some(target_platform))
                 .with_lowering_rules(test_lowering_rules());
@@ -5913,7 +5898,7 @@ mod tests {
             let lowered = program
                 .to_mlir(
                     "main",
-                    &ProgramLoweringOptions::new()
+                    &LoweringOptions::new()
                         .with_input_types(&types)
                         .with_output_types(&types)
                         .without_boundary_shardings(),
@@ -5978,7 +5963,7 @@ mod tests {
         let lowered = program
             .to_mlir(
                 "main",
-                &ProgramLoweringOptions::new()
+                &LoweringOptions::new()
                     .with_input_types(&[input_type])
                     .with_output_types(&output_types)
                     .without_boundary_shardings(),
@@ -6027,7 +6012,7 @@ mod tests {
             let program = builder
                 .build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 5], vec![Placeholder; 5])
                 .unwrap();
-            program.to_mlir("main", &ProgramLoweringOptions::new()).unwrap().into_stable_hlo()
+            program.to_mlir("main", &LoweringOptions::new()).unwrap().into_stable_hlo()
         };
         assert_eq!(
             lower(0),
@@ -6059,7 +6044,7 @@ mod tests {
         // module for several platforms still takes the platform index as its last input, whatever its bodies are.
         let traced: TracedProgram<ArrayType, ArrayType> =
             trace(|x: ArrayTracer| x.sin().unwrap(), test_vector_type(4)).unwrap();
-        let options = ProgramLoweringOptions::new().with_target_platforms(["cpu", "cuda"]);
+        let options = LoweringOptions::new().with_target_platforms(["cpu", "cuda"]);
         let lowered = traced.to_mlir("main", &options).unwrap();
         assert_eq!(lowered.platforms(), ["cpu".to_string(), "cuda".to_string()]);
         assert_eq!(lowered.boundary_mapping().platform_index_input_index(), Some(1));
@@ -6095,7 +6080,7 @@ mod tests {
         let traced: TracedProgram<(ArrayType, ArrayType), ArrayType> =
             trace(|(x, y): (ArrayTracer, ArrayTracer)| x.max(&y).unwrap(), (test_vector_type(4), test_vector_type(4)))
                 .unwrap();
-        let options = ProgramLoweringOptions::new().with_target_platforms(["cpu", "cuda", "rocm"]);
+        let options = LoweringOptions::new().with_target_platforms(["cpu", "cuda", "rocm"]);
         let lowered = traced.to_mlir("main", &options).unwrap();
         assert_eq!(lowered.platforms(), ["cpu".to_string(), "cuda".to_string(), "rocm".to_string()]);
         assert_eq!(lowered.boundary_mapping().platform_index_input_index(), Some(2));
@@ -6198,7 +6183,7 @@ mod tests {
         let program = builder
             .build::<Vec<Constant>, Vec<Constant>>(vec![second], vec![Placeholder; 2], vec![Placeholder])
             .unwrap();
-        let options = ProgramLoweringOptions::new().with_target_platforms(["cuda", "cpu"]);
+        let options = LoweringOptions::new().with_target_platforms(["cuda", "cpu"]);
         assert_eq!(
             program.to_rendered_mlir("main", &options).unwrap(),
             indoc! {r#"
@@ -6260,7 +6245,7 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
         let constant = RetainedArray::new(&f32_scalar(&session, &domain_mesh(client, "x", 1), 2.0));
         let program = named_square_program_with_session_constant(&constant);
-        let options = ProgramLoweringOptions::new()
+        let options = LoweringOptions::new()
             .without_pruning()
             .without_boundary_shardings()
             .with_target_platforms(["cuda", "cpu"])
@@ -6299,7 +6284,7 @@ mod tests {
         let traced: TracedProgram<ArrayType, ArrayType> =
             trace(move |x: ArrayTracer| x.sin().unwrap().reshard(&sharding).unwrap(), test_vector_type(8)).unwrap();
         assert_eq!(
-            traced.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap(),
+            traced.to_rendered_mlir("main", &LoweringOptions::new()).unwrap(),
             indoc! {"
                 module {
                   sdy.mesh @mesh = <[\"x\"=4]>
@@ -6322,7 +6307,7 @@ mod tests {
     #[test]
     fn test_program_to_rendered_mlir_normalizes_function_names() {
         let program = trace(|input: ArrayTracer| input, ArrayType::scalar(DataType::F32)).unwrap();
-        let options = ProgramLoweringOptions::new();
+        let options = LoweringOptions::new();
         let expected = program.to_rendered_mlir("main", &options).unwrap();
         for function_name in [" main ", " @main "] {
             assert_eq!(program.to_rendered_mlir(function_name, &options).unwrap(), expected);
@@ -6332,7 +6317,7 @@ mod tests {
     #[test]
     fn test_program_to_rendered_mlir_rejects_invalid_function_names() {
         let program = trace(|input: ArrayTracer| input, ArrayType::scalar(DataType::F32)).unwrap();
-        let options = ProgramLoweringOptions::new();
+        let options = LoweringOptions::new();
         for (function_name, normalized_name) in [(" @ ", ""), ("main function", "main function")] {
             assert_eq!(
                 program.to_rendered_mlir(function_name, &options),
@@ -6349,7 +6334,7 @@ mod tests {
         let (_, program) =
             DomainTracingContext::<Session>::trace(|inputs: Vec<Tracer>| Ok(inputs), vec![dimension_type]).unwrap();
         assert_eq!(
-            program.to_rendered_mlir("main", &ProgramLoweringOptions::new()),
+            program.to_rendered_mlir("main", &LoweringOptions::new()),
             Err(Error::from(ProgramError::from(TypeError::invalid("expected array type but got dimension type")))),
         );
     }
@@ -6385,7 +6370,7 @@ mod tests {
         assert_eq!(
             traced.to_rendered_mlir(
                 "main",
-                &ProgramLoweringOptions::new()
+                &LoweringOptions::new()
                     .with_input_shardings(signatures.clone())
                     .with_output_shardings(signatures.clone())
             ),
@@ -6409,7 +6394,7 @@ mod tests {
             (vec![true, false, true], "expected 2 open output flags or an empty list, but got 3"),
         ] {
             assert_eq!(
-                traced.to_rendered_mlir("main", &ProgramLoweringOptions::new().with_open_outputs(flags)),
+                traced.to_rendered_mlir("main", &LoweringOptions::new().with_open_outputs(flags)),
                 Err(Error::Compilation(CompilationError::InvalidOptions { reason: reason.to_string() })),
             );
         }
@@ -6451,7 +6436,7 @@ mod tests {
         let scalar = ArrayType::scalar(DataType::F64);
         let program: TracedProgram<(ArrayType, ArrayType), ArrayType> =
             trace(scalar_bilinear_sin, (scalar.clone(), scalar)).unwrap();
-        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        let stablehlo = program.to_rendered_mlir("main", &LoweringOptions::new()).unwrap();
         assert_eq!(
             stablehlo,
             indoc! {r#"
@@ -6482,7 +6467,7 @@ mod tests {
             ArrayType::scalar(DataType::F64),
         )
         .unwrap();
-        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        let stablehlo = program.to_rendered_mlir("main", &LoweringOptions::new()).unwrap();
 
         // The gradient computes one cosine for the derivative of `sin(x)`, expands the `x^4` chain rule into
         // multiplications, accumulates the cotangent contributions with additions, and contains no sine.
@@ -6525,9 +6510,8 @@ mod tests {
             .vjp(|inputs| Ok(scalar_bilinear_sin(inputs)))
             .unwrap();
         let pullback = pullback.inner().transposed_program(&[]).unwrap().into_program();
-        let stablehlo = pullback
-            .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_boundary_shardings())
-            .unwrap();
+        let stablehlo =
+            pullback.to_rendered_mlir("main", &LoweringOptions::new().without_boundary_shardings()).unwrap();
         assert_eq!(
             stablehlo,
             indoc! {r#"
@@ -6554,7 +6538,7 @@ mod tests {
             (scalar.clone(), scalar),
         )
         .unwrap();
-        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        let stablehlo = program.to_rendered_mlir("main", &LoweringOptions::new()).unwrap();
 
         // `cos(x)` is computed symbolically from `%arg0` rather than baked in as a constant, both inputs are
         // referenced, and the gradient contains no sine, because the derivative of sine is cosine.
@@ -6781,7 +6765,7 @@ mod tests {
             .build::<Vec<Constant>, Vec<Constant>>(vec![zero, input], vec![Placeholder; 2], vec![Placeholder; 2])
             .unwrap();
         assert_eq!(
-            program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap(),
+            program.to_rendered_mlir("main", &LoweringOptions::new()).unwrap(),
             indoc! {"
                 module {
                   func.func @main(%arg0: tensor<2x3xf32> {mhlo.layout_mode = \"{0,1}\"}) \
@@ -6808,7 +6792,7 @@ mod tests {
             .unwrap()[0];
         let program: FlatProgram<Session> =
             builder.build(vec![printed, dynamic, capture], vec![Placeholder; 2], vec![Placeholder; 3]).unwrap();
-        let options = ProgramLoweringOptions::new()
+        let options = LoweringOptions::new()
             .without_pruning()
             .with_capture_types(vec![capture_type])
             .with_reference_bindings(Vec::new(), Vec::new(), Vec::new())
@@ -6834,7 +6818,7 @@ mod tests {
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let zero = builder.add_input(explicit.into());
         let program: FlatProgram<Session> = builder.build(vec![zero], vec![Placeholder], vec![Placeholder]).unwrap();
-        let options = ProgramLoweringOptions::new();
+        let options = LoweringOptions::new();
         for (options, reason) in [
             (
                 options.clone().with_automatic_input_layouts(vec![true]),
@@ -6871,7 +6855,7 @@ mod tests {
             ExternalReferenceBinding::new(ReferenceSource::Input { index: 0 }, None),
             ExternalReferenceBinding::new(ReferenceSource::Input { index: 1 }, Some(1)),
         ];
-        let options = ProgramLoweringOptions::new()
+        let options = LoweringOptions::new()
             .with_reference_bindings(states, Vec::new(), Vec::new())
             .with_automatic_input_layouts(vec![true, false])
             .with_automatic_output_layouts(vec![true]);
@@ -6907,7 +6891,7 @@ mod tests {
         let stablehlo = program
             .to_rendered_mlir(
                 "main",
-                &ProgramLoweringOptions::new()
+                &LoweringOptions::new()
                     .without_pruning()
                     .with_capture_types(capture_types)
                     .with_input_types(&input_types)
@@ -6941,7 +6925,7 @@ mod tests {
         let output = builder.add_instruction(DimensionToScalarOperation, Vec::new(), vec![extent], None).unwrap()[0];
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], Vec::new(), vec![Placeholder]).unwrap();
-        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        let stablehlo = program.to_rendered_mlir("main", &LoweringOptions::new()).unwrap();
         assert_eq!(
             stablehlo,
             indoc! {r#"
@@ -6967,7 +6951,7 @@ mod tests {
         let stablehlo = program
             .to_rendered_mlir(
                 "main",
-                &ProgramLoweringOptions::new()
+                &LoweringOptions::new()
                     .without_pruning()
                     .with_capture_types(vec![array_type])
                     .with_input_types(&input_types)
@@ -7015,7 +6999,7 @@ mod tests {
         let stablehlo = program
             .to_rendered_mlir(
                 "main",
-                &ProgramLoweringOptions::new()
+                &LoweringOptions::new()
                     .without_pruning()
                     .with_capture_types(vec![array_type])
                     .with_input_types(&[ArrayType::scalar(DataType::Boolean)])
@@ -7047,7 +7031,7 @@ mod tests {
         let mut builder = ProgramBuilder::<Constant, Operation>::new();
         let input = builder.add_input(zero_type.clone().into());
         let program: FlatProgram<Session> = builder.build(vec![input], vec![Placeholder], vec![Placeholder]).unwrap();
-        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        let stablehlo = program.to_rendered_mlir("main", &LoweringOptions::new()).unwrap();
         assert_eq!(
             stablehlo,
             indoc! {r#"
@@ -7072,7 +7056,7 @@ mod tests {
             .unwrap()[0];
         let program: FlatProgram<Session> = builder.build(vec![output], vec![Placeholder], vec![Placeholder]).unwrap();
 
-        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        let stablehlo = program.to_rendered_mlir("main", &LoweringOptions::new()).unwrap();
 
         assert_eq!(
             stablehlo,
@@ -7101,7 +7085,7 @@ mod tests {
         let input = builder.add_input(zero_type.clone().into());
         let program: FlatProgram<Session> = builder.build(vec![input], vec![Placeholder], vec![Placeholder]).unwrap();
 
-        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        let stablehlo = program.to_rendered_mlir("main", &LoweringOptions::new()).unwrap();
 
         assert_eq!(
             stablehlo,
@@ -7127,7 +7111,7 @@ mod tests {
         let r#static = builder.add_input(static_type.clone().into());
         let program: FlatProgram<Session> =
             builder.build(vec![dynamic, r#static, dynamic], vec![Placeholder; 2], vec![Placeholder; 3]).unwrap();
-        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        let stablehlo = program.to_rendered_mlir("main", &LoweringOptions::new()).unwrap();
 
         // Both dynamic outputs pass through the barrier, while the static output and the hidden extents bypass it.
         assert_eq!(
@@ -7167,7 +7151,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            traced.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap(),
+            traced.to_rendered_mlir("main", &LoweringOptions::new()).unwrap(),
             indoc! {"
                 module {
                   sdy.mesh @mesh = <[\"x\"=2, \"a\"=2]>
@@ -7197,7 +7181,7 @@ mod tests {
             trace(move |x: ArrayTracer| x.place(&target, None).unwrap().stop_gradient().unwrap(), test_vector_type(8))
                 .unwrap();
         assert_eq!(
-            traced.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap(),
+            traced.to_rendered_mlir("main", &LoweringOptions::new()).unwrap(),
             indoc! {"
                 module {
                   sdy.mesh @mesh = <[\"x\"=2]>
@@ -7230,7 +7214,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            traced.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap(),
+            traced.to_rendered_mlir("main", &LoweringOptions::new()).unwrap(),
             indoc! {"
                 module {
                   sdy.mesh @mesh = <[\"device\"=1]>
@@ -7256,7 +7240,7 @@ mod tests {
             traced
                 .to_rendered_mlir(
                     "main",
-                    &ProgramLoweringOptions::new()
+                    &LoweringOptions::new()
                         .with_input_shardings(shardings.clone())
                         .with_output_shardings(shardings.clone())
                 )
@@ -7278,7 +7262,7 @@ mod tests {
             "},
         );
         assert_eq!(
-            traced.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap(),
+            traced.to_rendered_mlir("main", &LoweringOptions::new()).unwrap(),
             indoc! {"
                 module {
                   func.func @main(%arg0: tensor<8xf32>) -> tensor<8xf32> {
@@ -7335,10 +7319,7 @@ mod tests {
         "};
         assert_eq!(
             traced
-                .to_rendered_mlir(
-                    "main",
-                    &ProgramLoweringOptions::new().with_input_shardings(vec![input_sharding.clone()])
-                )
+                .to_rendered_mlir("main", &LoweringOptions::new().with_input_shardings(vec![input_sharding.clone()]))
                 .unwrap(),
             expected,
         );
@@ -7346,7 +7327,7 @@ mod tests {
             traced
                 .to_rendered_mlir(
                     "main",
-                    &ProgramLoweringOptions::new()
+                    &LoweringOptions::new()
                         .with_input_shardings(vec![input_sharding])
                         .with_output_shardings(vec![open_sharding])
                 )
@@ -7390,7 +7371,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             traced
-                .to_rendered_mlir("main", &ProgramLoweringOptions::new().with_input_shardings(vec![input_sharding]))
+                .to_rendered_mlir("main", &LoweringOptions::new().with_input_shardings(vec![input_sharding]))
                 .unwrap(),
             indoc! {"
                 module {
@@ -7427,7 +7408,7 @@ mod tests {
             test_vector_type(4),
         )
         .unwrap();
-        let options = ProgramLoweringOptions::new().with_input_shardings(vec![replicated]);
+        let options = LoweringOptions::new().with_input_shardings(vec![replicated]);
         let open = indoc! {"
                 module {
                   sdy.mesh @mesh = <[\"x\"=2]>
@@ -7466,7 +7447,7 @@ mod tests {
             traced
                 .to_rendered_mlir(
                     "main",
-                    &ProgramLoweringOptions::new()
+                    &LoweringOptions::new()
                         .with_input_shardings(vec![sharding.clone()])
                         .with_output_shardings(vec![sharding])
                 )
@@ -7500,7 +7481,7 @@ mod tests {
         let module = traced
             .to_rendered_mlir(
                 "main",
-                &ProgramLoweringOptions::new()
+                &LoweringOptions::new()
                     .with_input_shardings(vec![sharding.clone()])
                     .with_output_shardings(vec![sharding]),
             )
@@ -7556,8 +7537,8 @@ mod tests {
     }
 
     #[test]
-    fn test_program_lowering_options_new() {
-        let options = ProgramLoweringOptions::new();
+    fn test_lowering_options_new() {
+        let options = LoweringOptions::new();
         assert_eq!(options.capture_types(), None);
         assert_eq!(options.input_types(), None);
         assert_eq!(options.output_types(), None);
@@ -7577,31 +7558,30 @@ mod tests {
     }
 
     #[test]
-    fn test_program_lowering_options_with_capture_types() {
-        let options = ProgramLoweringOptions::new().with_capture_types(vec![ArrayType::scalar(DataType::F32)]);
+    fn test_lowering_options_with_capture_types() {
+        let options = LoweringOptions::new().with_capture_types(vec![ArrayType::scalar(DataType::F32)]);
         assert_eq!(options.capture_types(), Some([ArrayType::scalar(DataType::F32)].as_slice()));
     }
 
     #[test]
-    fn test_program_lowering_options_with_input_types() {
+    fn test_lowering_options_with_input_types() {
         // The input types are flattened from their structure.
-        let options =
-            ProgramLoweringOptions::new().with_input_types(&(test_vector_type(4), ArrayType::scalar(DataType::I64)));
+        let options = LoweringOptions::new().with_input_types(&(test_vector_type(4), ArrayType::scalar(DataType::I64)));
         assert_eq!(options.input_types(), Some([test_vector_type(4), ArrayType::scalar(DataType::I64)].as_slice()));
     }
 
     #[test]
-    fn test_program_lowering_options_with_output_types() {
+    fn test_lowering_options_with_output_types() {
         // The output types are flattened from their structure.
         let options =
-            ProgramLoweringOptions::new().with_output_types(&(test_vector_type(4), ArrayType::scalar(DataType::I64)));
+            LoweringOptions::new().with_output_types(&(test_vector_type(4), ArrayType::scalar(DataType::I64)));
         assert_eq!(options.output_types(), Some([test_vector_type(4), ArrayType::scalar(DataType::I64)].as_slice()));
     }
 
     #[test]
-    fn test_program_lowering_options_with_input_shardings() {
+    fn test_lowering_options_with_input_shardings() {
         let sharding = Sharding::replicated(LogicalMesh::single_device(), 1);
-        let options = ProgramLoweringOptions::new().with_input_shardings(vec![sharding.clone()]);
+        let options = LoweringOptions::new().with_input_shardings(vec![sharding.clone()]);
         assert_eq!(options.input_shardings(), Some([sharding].as_slice()));
         assert_eq!(options.output_shardings(), None);
         assert_eq!(options.exact_input_shardings(), None);
@@ -7609,9 +7589,9 @@ mod tests {
     }
 
     #[test]
-    fn test_program_lowering_options_with_output_shardings() {
+    fn test_lowering_options_with_output_shardings() {
         let sharding = Sharding::replicated(LogicalMesh::single_device(), 1);
-        let options = ProgramLoweringOptions::new().with_output_shardings(vec![sharding.clone()]);
+        let options = LoweringOptions::new().with_output_shardings(vec![sharding.clone()]);
         assert_eq!(options.input_shardings(), None);
         assert_eq!(options.output_shardings(), Some([sharding].as_slice()));
         assert_eq!(options.exact_input_shardings(), None);
@@ -7619,78 +7599,77 @@ mod tests {
     }
 
     #[test]
-    fn test_program_lowering_options_with_exact_input_shardings() {
+    fn test_lowering_options_with_exact_input_shardings() {
         let shardings = vec![Some(Sharding::replicated(LogicalMesh::single_device(), 0)), None];
-        let options = ProgramLoweringOptions::new().with_exact_input_shardings(shardings.clone());
+        let options = LoweringOptions::new().with_exact_input_shardings(shardings.clone());
         assert_eq!(options.exact_input_shardings(), Some(&EntryShardingOverride::Values(shardings)));
         assert_eq!(options.exact_output_shardings(), None);
     }
 
     #[test]
-    fn test_program_lowering_options_with_exact_output_shardings() {
-        let options = ProgramLoweringOptions::new().with_exact_output_shardings(vec![None]);
+    fn test_lowering_options_with_exact_output_shardings() {
+        let options = LoweringOptions::new().with_exact_output_shardings(vec![None]);
         assert_eq!(options.exact_input_shardings(), None);
         assert_eq!(options.exact_output_shardings(), Some(&EntryShardingOverride::Values(vec![None])));
     }
 
     #[test]
-    fn test_program_lowering_options_without_boundary_shardings() {
-        let options = ProgramLoweringOptions::new().without_boundary_shardings();
+    fn test_lowering_options_without_boundary_shardings() {
+        let options = LoweringOptions::new().without_boundary_shardings();
         assert_eq!(options.exact_input_shardings(), Some(&EntryShardingOverride::Unannotated));
         assert_eq!(options.exact_output_shardings(), Some(&EntryShardingOverride::Unannotated));
     }
 
     #[test]
-    fn test_program_lowering_options_without_pruning() {
-        assert!(!ProgramLoweringOptions::new().without_pruning().prunes());
+    fn test_lowering_options_without_pruning() {
+        assert!(!LoweringOptions::new().without_pruning().prunes());
     }
 
     #[test]
-    fn test_program_lowering_options_with_target_platform() {
-        let options = ProgramLoweringOptions::new().with_target_platform(Some("cpu"));
+    fn test_lowering_options_with_target_platform() {
+        let options = LoweringOptions::new().with_target_platform(Some("cpu"));
         assert_eq!(options.target_platforms(), ["cpu".to_string()]);
         assert_eq!(options.with_target_platform(None).target_platforms(), &[] as &[String]);
     }
 
     #[test]
-    fn test_program_lowering_options_with_target_platforms() {
+    fn test_lowering_options_with_target_platforms() {
         // Repeated platforms are kept once, in the order of their first occurrence, and the platforms replace the ones
         // that the options held.
-        let options = ProgramLoweringOptions::new().with_target_platforms(["cuda", "cpu", "cuda"]);
+        let options = LoweringOptions::new().with_target_platforms(["cuda", "cpu", "cuda"]);
         assert_eq!(options.target_platforms(), ["cuda".to_string(), "cpu".to_string()]);
         let options = options.with_target_platforms(["cpu"]);
         assert_eq!(options.target_platforms(), ["cpu".to_string()]);
     }
 
     #[test]
-    fn test_program_lowering_options_with_shardy_support() {
-        assert!(!ProgramLoweringOptions::new().with_shardy_support(false).supports_shardy());
+    fn test_lowering_options_with_shardy_support() {
+        assert!(!LoweringOptions::new().with_shardy_support(false).supports_shardy());
     }
 
     #[test]
-    fn test_program_lowering_options_with_reference_bindings() {
+    fn test_lowering_options_with_reference_bindings() {
         // Recording reference bindings also makes the entry function export its ordered I/O token chain, even when
         // every vector is empty.
         let binding = ExternalReferenceBinding::new(ReferenceSource::Input { index: 0 }, Some(0));
-        let options = ProgramLoweringOptions::new().with_reference_bindings(vec![binding], vec![true], vec![false]);
+        let options = LoweringOptions::new().with_reference_bindings(vec![binding], vec![true], vec![false]);
         assert_eq!(options.reference_bindings(), &[binding]);
         assert_eq!(options.donated_inputs(), &[true]);
         assert_eq!(options.unread_inputs(), &[false]);
         assert!(options.exports_effects());
-        let options = ProgramLoweringOptions::new().with_reference_bindings(Vec::new(), Vec::new(), Vec::new());
+        let options = LoweringOptions::new().with_reference_bindings(Vec::new(), Vec::new(), Vec::new());
         assert!(options.exports_effects());
     }
 
     #[test]
-    fn test_program_lowering_options_with_ragged_dot_lowering_strategy() {
-        let options =
-            ProgramLoweringOptions::new().with_ragged_dot_lowering_strategy(RaggedDotLoweringStrategy::Instruction);
+    fn test_lowering_options_with_ragged_dot_lowering_strategy() {
+        let options = LoweringOptions::new().with_ragged_dot_lowering_strategy(RaggedDotLoweringStrategy::Instruction);
         assert_eq!(options.ragged_dot_lowering_strategy(), RaggedDotLoweringStrategy::Instruction);
     }
 
     #[test]
-    fn test_program_lowering_options_with_lowering_rule() {
-        let options = ProgramLoweringOptions::new();
+    fn test_lowering_options_with_lowering_rule() {
+        let options = LoweringOptions::new();
         assert!(!options.has_lowering_rule("add"));
         let options = options.with_lowering_rule("add", DefaultLoweringRule);
         assert!(options.has_lowering_rule("add"));
@@ -7698,25 +7677,25 @@ mod tests {
     }
 
     #[test]
-    fn test_program_lowering_options_with_open_outputs() {
+    fn test_lowering_options_with_open_outputs() {
         // An empty vector closes every annotated output, which differs from the default of no flags.
-        let options = ProgramLoweringOptions::new().with_open_outputs(vec![true, false]);
+        let options = LoweringOptions::new().with_open_outputs(vec![true, false]);
         assert_eq!(options.open_outputs(), Some([true, false].as_slice()));
         assert_eq!(options.with_open_outputs(Vec::new()).open_outputs(), Some([].as_slice()));
     }
 
     #[test]
-    fn test_program_boundary_aliases() {
+    fn test_entry_boundary_aliases() {
         // The entry function takes one capture and two public inputs of the same type, and returns one output of
         // another type followed by two outputs of that type.
         let r#type = ArrayType::new_static(DataType::F32, [4]);
         let other_type = ArrayType::new_static(DataType::F32, [2]);
         let input_types = vec![r#type.clone(); 3];
         let output_types = [other_type, r#type.clone(), r#type];
-        let boundary_mapping = MlirProgramBoundaryMapping::new(&input_types, &output_types);
+        let boundary_mapping = BoundaryMapping::new(&input_types, &output_types);
         let shardings = [None, None, None];
         let aliases = |donated_inputs: &[bool]| {
-            ProgramBoundary::aliases(
+            EntryBoundary::aliases(
                 &[],
                 donated_inputs,
                 &[],
@@ -7746,9 +7725,9 @@ mod tests {
     }
 
     #[test]
-    fn test_program_boundary_aliases_automatic_layouts() {
+    fn test_entry_boundary_aliases_automatic_layouts() {
         let types = [test_vector_type(4)];
-        let mapping = MlirProgramBoundaryMapping::new(&types, &types);
+        let mapping = BoundaryMapping::new(&types, &types);
         let automatic = HashSet::from([0]);
         let default = HashSet::new();
         for (inputs, outputs, alias) in [
@@ -7757,7 +7736,7 @@ mod tests {
             (&automatic, &automatic, InputAlias::Output(0)),
         ] {
             assert_eq!(
-                ProgramBoundary::aliases(
+                EntryBoundary::aliases(
                     &[],
                     &[true],
                     &[],
@@ -7776,21 +7755,21 @@ mod tests {
     }
 
     #[test]
-    fn test_program_boundary_aliases_rejects_invalid_reference_states() {
+    fn test_entry_boundary_aliases_rejects_invalid_reference_states() {
         let r#type = ArrayType::new_static(DataType::F32, [4]);
         let other_type = ArrayType::new_static(DataType::F32, [2]);
         let host_type = r#type.clone().with_memory(Memory::Host { pinned: true });
         let state =
             |index: usize, output: usize| ExternalReferenceBinding::new(ReferenceSource::Input { index }, Some(output));
         let aliases = |states: &[ExternalReferenceBinding], input_types: &[ArrayType], output_types: &[ArrayType]| {
-            ProgramBoundary::aliases(
+            EntryBoundary::aliases(
                 states,
                 &[],
                 &[],
                 &HashSet::new(),
                 &HashSet::new(),
                 0,
-                &MlirProgramBoundaryMapping::new(input_types, output_types),
+                &BoundaryMapping::new(input_types, output_types),
                 input_types,
                 output_types,
                 &vec![None; input_types.len()],
@@ -7828,9 +7807,9 @@ mod tests {
     }
 
     #[test]
-    fn test_program_boundary_aliases_execute_in_place_on_cpu() {
+    fn test_entry_boundary_aliases_execute_in_place_on_cpu() {
         let program = trace(|x: ArrayTracer| x.clone() + x, test_vector_type(4)).unwrap();
-        let donated = ProgramLoweringOptions::new().with_reference_bindings(Vec::new(), vec![true], Vec::new());
+        let donated = LoweringOptions::new().with_reference_bindings(Vec::new(), vec![true], Vec::new());
         let module = program.to_rendered_mlir("main", &donated.without_boundary_shardings()).unwrap();
         assert_eq!(
             module,
@@ -7884,23 +7863,23 @@ mod tests {
     }
 
     #[test]
-    fn test_program_boundary_lower_layout_attribute() {
+    fn test_entry_boundary_lower_layout_attribute() {
         let context = MlirContext::new();
         let lower =
-            |array_type: &ArrayType, side| ProgramBoundary::lower_layout_attribute(array_type, side, false, &context);
+            |array_type: &ArrayType, side| EntryBoundary::lower_layout_attribute(array_type, side, false, &context);
         let plain = ArrayType::new_static(DataType::F32, [2, 3]);
-        assert_eq!(lower(&plain, ProgramBoundarySide::Input), Ok(None));
+        assert_eq!(lower(&plain, BoundarySide::Input), Ok(None));
 
         let column_major = plain.clone().with_layout(Layout::Tiled(TiledLayout::new(vec![0, 1], vec![])));
         let layout = Some(context.string_attribute("{0,1}"));
-        assert_eq!(lower(&column_major, ProgramBoundarySide::Output), Ok(layout));
+        assert_eq!(lower(&column_major, BoundarySide::Output), Ok(layout));
 
         // A bounded dynamic input may request the same column-major layout as a static result.
         let bounded =
             column_major.with_shape(Shape::new(vec![dynamic_dimension("rows", Some(3)), Dimension::Static(3)]));
-        assert_eq!(lower(&bounded, ProgramBoundarySide::Input), Ok(layout));
+        assert_eq!(lower(&bounded, BoundarySide::Input), Ok(layout));
         assert_eq!(
-            lower(&bounded, ProgramBoundarySide::Output),
+            lower(&bounded, BoundarySide::Output),
             Err(Error::Lowering(LoweringError::UnsupportedOperation {
                 operation: "executable boundary layout".to_string(),
                 reason: "non-row-major bounded dynamic output layout `tiled{0,1}`".to_string(),
@@ -7910,7 +7889,7 @@ mod tests {
         let dynamic_matrix =
             plain.clone().with_shape(Shape::new(vec![dynamic_dimension("rows", Some(3)), Dimension::Static(3)]));
         assert_eq!(
-            ProgramBoundary::lower_layout_attribute(&dynamic_matrix, ProgramBoundarySide::Output, true, &context),
+            EntryBoundary::lower_layout_attribute(&dynamic_matrix, BoundarySide::Output, true, &context),
             Err(Error::Lowering(LoweringError::UnsupportedOperation {
                 operation: "executable boundary layout".to_string(),
                 reason: "automatic bounded dynamic output layout requires rank one".to_string(),
@@ -7918,7 +7897,7 @@ mod tests {
         );
 
         let strided = plain.with_layout(Layout::Strided(StridedLayout::new(vec![12, 4])));
-        for (side, name) in [(ProgramBoundarySide::Input, "input"), (ProgramBoundarySide::Output, "output")] {
+        for (side, name) in [(BoundarySide::Input, "input"), (BoundarySide::Output, "output")] {
             assert_eq!(
                 lower(&strided, side),
                 Err(Error::Lowering(LoweringError::UnsupportedOperation {
@@ -8074,7 +8053,7 @@ mod tests {
             program
                 .to_rendered_mlir(
                     "main",
-                    &ProgramLoweringOptions::new()
+                    &LoweringOptions::new()
                         .without_pruning()
                         .with_capture_types(captures)
                         .with_input_types(&())
@@ -8463,8 +8442,7 @@ mod tests {
         let input_types = vec![vector_type.clone(); 2];
         let output_types = vec![vector_type.clone()];
         let no_constants = || ProgramSessionConstants { inputs: vec![], forwarded: vec![] };
-        let options =
-            ProgramLoweringOptions::new().with_reference_bindings(Vec::new(), vec![true, false], vec![false, true]);
+        let options = LoweringOptions::new().with_reference_bindings(Vec::new(), vec![true, false], vec![false, true]);
         let boundary = |logical_input_shardings: &[Option<Sharding>], output_shardings: &[Option<Sharding>]| {
             ProgramLoweringAnalysisExtension::entry_boundary(
                 &[(None, &program)],
@@ -8490,11 +8468,8 @@ mod tests {
 
         // The shardings must cover every logical input and every output.
         let mismatch = |side, expected| CompilationError::ShardingCountMismatch { side, expected, actual: 0 };
-        assert_eq!(boundary(&[], &[None]).err(), Some(Error::Compilation(mismatch(ProgramBoundarySide::Input, 2))));
-        assert_eq!(
-            boundary(&[None, None], &[]).err(),
-            Some(Error::Compilation(mismatch(ProgramBoundarySide::Output, 1)))
-        );
+        assert_eq!(boundary(&[], &[None]).err(), Some(Error::Compilation(mismatch(BoundarySide::Input, 2))));
+        assert_eq!(boundary(&[None, None], &[]).err(), Some(Error::Compilation(mismatch(BoundarySide::Output, 1))));
 
         // The trailing capture types must be the types of the session constants.
         let client = cpu_client(1);
@@ -8516,7 +8491,7 @@ mod tests {
                 &[],
                 &[None],
                 &[],
-                &ProgramLoweringOptions::new(),
+                &LoweringOptions::new(),
             )
             .err(),
             Some(Error::from(ProgramError::MalformedProgram(

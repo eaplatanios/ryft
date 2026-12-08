@@ -416,8 +416,8 @@ mod tests {
     use crate::sessions::tests::{domain_mesh, read_first_shard, replicated_vector_type};
     use crate::tests::{execution_client, replicated_array, values_from_bytes, values_to_bytes};
     use crate::{
-        Array, ArrayConstant, CompilationOptions, CompiledFunction, ProgramLoweringExtension, ProgramLoweringOptions,
-        Session, Type, Value, compile, stage,
+        Array, ArrayConstant, CompilationOptions, CompiledFunction, LoweringOptions, ProgramLoweringExtension, Session,
+        Type, Value, compile, stage,
     };
 
     use super::*;
@@ -779,7 +779,7 @@ mod tests {
             vec![Placeholder],
         )?;
         assert!(matches!(
-            unproject_plain_program(program).to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning()),
+            unproject_plain_program(program).to_rendered_mlir("main", &LoweringOptions::new().without_pruning()),
             Err(Error::Lowering(LoweringError::UnsupportedOperation { reason, .. }))
                 if reason == "`cumulative` with kind `log_sum_exp` over dynamically sized axis 0",
         ));
@@ -871,7 +871,7 @@ mod tests {
             )?;
             let program = unproject_plain_program(program);
             Ok(program
-                .to_mlir("main", &ProgramLoweringOptions::new().with_target_platform(Some(target_platform)))?
+                .to_mlir("main", &LoweringOptions::new().with_target_platform(Some(target_platform)))?
                 .into_stable_hlo())
         };
         for target_platform in ["cuda", "rocm"] {
@@ -936,7 +936,7 @@ mod tests {
             for target_platform in ["cuda", "rocm"] {
                 assert_eq!(
                     program
-                        .to_mlir("main", &ProgramLoweringOptions::new().with_target_platform(Some(target_platform)))?
+                        .to_mlir("main", &LoweringOptions::new().with_target_platform(Some(target_platform)))?
                         .into_stable_hlo(),
                     indoc! {"
                         module {
@@ -1067,7 +1067,7 @@ mod tests {
                 vec![Placeholder],
                 vec![Placeholder],
             )?;
-            let options = ProgramLoweringOptions::new().without_pruning();
+            let options = LoweringOptions::new().without_pruning();
             assert!(matches!(
                 unproject_plain_program(program).to_rendered_mlir("main", &options),
                 Err(Error::Lowering(LoweringError::UnsupportedOperation { reason, .. }))
@@ -1353,7 +1353,7 @@ mod tests {
             let jvp = program.jvp()?;
             assert!(
                 unproject_plain_program(jvp)
-                    .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())
+                    .to_rendered_mlir("main", &LoweringOptions::new().without_pruning())
                     .is_ok(),
                 "{kind}"
             );

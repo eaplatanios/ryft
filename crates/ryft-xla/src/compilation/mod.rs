@@ -36,7 +36,7 @@
 //!     validates the target mesh, prunes dead instructions, selects embedded kernels, discharges references, checks
 //!     data-derived dimension use, selects the Shardy partitioner or replicated execution, resolves the logical input
 //!     and output boundaries, and lowers to StableHLO and Shardy MLIR as a [`LoweredProgram`]. Compilation builds a
-//!     [`CompiledProgram`] through PJRT, retaining the shared [`ProgramInvocationMetadata`] contract, and integrates
+//!     [`CompiledProgram`] through PJRT, retaining the shared [`InvocationMetadata`] contract, and integrates
 //!     compilation keys, executable reuse validation, persistent caching, and multi-process artifact exchange.
 //!   - **Boundary Placement Rules and Options (i.e., [`domains`] and [`options`]):** [`options`] configures compilation
 //!     via [`CompilationOptions`], [`SessionCompilationOptions`], [`InputExtentBucketing`], and
@@ -333,9 +333,7 @@ pub use options::{
 pub use profiling::{
     ProfileGuidedOptimizationOptions, ProfileGuidedOptimizationPhase, ProfileGuidedOptimizationStatistics,
 };
-pub use programs::{
-    CompiledProgram, LoweredProgram, OptimizedProgram, OptimizedProgramFormat, ProgramInvocationMetadata,
-};
+pub use programs::{CompiledProgram, InvocationMetadata, LoweredProgram, OptimizedProgram, OptimizedProgramFormat};
 
 /// Errors from validating compilation [`CompilationOptions`] and program boundaries, checking executable compatibility,
 /// encoding or restoring compilation artifacts, and interpreting [`CompilationAnalysis`].
@@ -348,7 +346,7 @@ pub enum CompilationError {
     UnsupportedReferenceAbi { reason: String },
 
     #[error("invalid {side} sharding count; expected {expected} but got {actual}")]
-    ShardingCountMismatch { side: ProgramBoundarySide, expected: usize, actual: usize },
+    ShardingCountMismatch { side: BoundarySide, expected: usize, actual: usize },
 
     #[error("invalid donation flag count; expected {expected} but got {actual}")]
     DonationFlagCountMismatch { expected: usize, actual: usize },
@@ -358,7 +356,7 @@ pub enum CompilationError {
          the boundary of an executable requires shards of equal extent, while XLA pads the last shards of an uneven \
          split"
     )]
-    UnevenBoundarySharding { position: ProgramBoundaryPosition, dimension: usize, extent: usize, shard_count: usize },
+    UnevenBoundarySharding { position: BoundaryPosition, dimension: usize, extent: usize, shard_count: usize },
 
     #[error("device {device} is not visible to the compilation target")]
     UnknownTargetDevice { device: Device },
@@ -401,7 +399,7 @@ pub enum CompilationError {
         "incompatible XLA executable: executable {side} {index} uses memory kind `{actual}` but its type declares \
          `{expected}`"
     )]
-    ExecutableMemoryKindMismatch { side: ProgramBoundarySide, index: usize, expected: String, actual: String },
+    ExecutableMemoryKindMismatch { side: BoundarySide, index: usize, expected: String, actual: String },
 
     #[error("feedback-directed profile collection failed: {reason}")]
     ProfileCollectionFailed { reason: String },
@@ -418,7 +416,7 @@ pub enum CompilationError {
 
 /// The input or output side of a compiled program's boundary.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum ProgramBoundarySide {
+pub enum BoundarySide {
     /// Inputs to the program.
     Input,
 
@@ -426,7 +424,7 @@ pub enum ProgramBoundarySide {
     Output,
 }
 
-impl Display for ProgramBoundarySide {
+impl Display for BoundarySide {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Input => formatter.write_str("input"),
@@ -437,7 +435,7 @@ impl Display for ProgramBoundarySide {
 
 /// A value whose sharding is checked at the program boundary. Each index is zero-based within its own group.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum ProgramBoundaryPosition {
+pub enum BoundaryPosition {
     /// An input in the public signature.
     Input(usize),
 
@@ -451,7 +449,7 @@ pub enum ProgramBoundaryPosition {
     RetainedArray(usize),
 }
 
-impl ProgramBoundaryPosition {
+impl BoundaryPosition {
     /// Classifies the logical input at `index` in a signature whose first `capture_count` entries are captures.
     /// Public input indices start at zero after the capture prefix.
     #[inline]
@@ -463,7 +461,7 @@ impl ProgramBoundaryPosition {
     }
 }
 
-impl Display for ProgramBoundaryPosition {
+impl Display for BoundaryPosition {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Input(index) => write!(formatter, "input {index}"),
@@ -578,9 +576,9 @@ mod tests {
     }
 
     #[test]
-    fn test_program_boundary_position_from_logical_input() {
-        assert_eq!(ProgramBoundaryPosition::from_logical_input(1, 2), ProgramBoundaryPosition::Capture(1));
-        assert_eq!(ProgramBoundaryPosition::from_logical_input(2, 2), ProgramBoundaryPosition::Input(0));
-        assert_eq!(ProgramBoundaryPosition::from_logical_input(4, 2), ProgramBoundaryPosition::Input(2));
+    fn test_boundary_position_from_logical_input() {
+        assert_eq!(BoundaryPosition::from_logical_input(1, 2), BoundaryPosition::Capture(1));
+        assert_eq!(BoundaryPosition::from_logical_input(2, 2), BoundaryPosition::Input(0));
+        assert_eq!(BoundaryPosition::from_logical_input(4, 2), BoundaryPosition::Input(2));
     }
 }

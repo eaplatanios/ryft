@@ -238,7 +238,7 @@ mod tests {
     use crate::operations::assertions::ensure_assertion_handler_is_registered;
     use crate::sessions::tests::domain_mesh;
     use crate::tests::{execution_client, replicated_array, values_from_bytes, values_to_bytes};
-    use crate::{Array, ArrayConstant, Constant, Operation, ProgramLoweringExtension, ProgramLoweringOptions, Session};
+    use crate::{Array, ArrayConstant, Constant, LoweringOptions, Operation, ProgramLoweringExtension, Session};
 
     use super::*;
 
@@ -274,7 +274,7 @@ mod tests {
             vec![Placeholder; 2],
         )?;
         let program = unproject_plain_program(program);
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let module = program.to_rendered_mlir("main", &LoweringOptions::new())?;
 
         assert_eq!(
             module,
@@ -313,7 +313,7 @@ mod tests {
             vec![Placeholder; 2],
         )?;
         let program = unproject_plain_program(program);
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let module = program.to_rendered_mlir("main", &LoweringOptions::new())?;
 
         assert_eq!(
             module,
@@ -352,7 +352,7 @@ mod tests {
             builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder; 2])?;
         let bits_type = ArrayType::new_static(DataType::U32, [3]);
         assert_eq!(program.output_types()[1], Type::Array(bits_type.clone()));
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let module = program.to_rendered_mlir("main", &LoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {r#"
@@ -403,7 +403,7 @@ mod tests {
             builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder], vec![Placeholder; 2])?;
         let module = program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .with_input_types(&vec![ArrayType::scalar(DataType::I64)])
                 .with_output_types(&vec![ArrayType::new_static(DataType::F64, [3, 3]); 2]),
         )?;
@@ -779,7 +779,7 @@ mod tests {
             vec![Placeholder; 2],
         )?;
         let program = unproject_plain_program(program);
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let module = program.to_rendered_mlir("main", &LoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {r#"
@@ -813,7 +813,7 @@ mod tests {
         let program =
             builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(outputs, vec![Placeholder], vec![Placeholder])?;
         let program = unproject_plain_program(program);
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let module = program.to_rendered_mlir("main", &LoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {r#"

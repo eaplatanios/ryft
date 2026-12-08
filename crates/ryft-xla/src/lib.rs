@@ -40,13 +40,13 @@ pub use arrays::{
     block_until_ready, ready,
 };
 pub use compilation::{
-    AnalysisValue, ArrayCompilationTracer, CompilationAnalysis, CompilationError, CompilationKey, CompilationOptions,
-    CompiledFunction, CompiledFunctionDispatcher, CompiledProgram, DispatchKey, ExecutableFunction, ExtentBucketing,
-    FeedbackDirectedProfile, InputExtentBucketing, LoweredProgram, MemoryAnalysis, OptimizedProgram,
-    OptimizedProgramFormat, ProfileGuidedOptimizationOptions, ProfileGuidedOptimizationPhase,
-    ProfileGuidedOptimizationStatistics, ProgramBoundaryPosition, ProgramBoundarySide, ProgramInvocationMetadata,
-    SessionCompilationOptions, StagedFunction, StatefulCompiledFunction, StatefulCompiledFunctionDispatcher, compile,
-    compile_statefully, infer_output_types, jit, jit_statefully, stage, with_input_shardings,
+    AnalysisValue, ArrayCompilationTracer, BoundaryPosition, BoundarySide, CompilationAnalysis, CompilationError,
+    CompilationKey, CompilationOptions, CompiledFunction, CompiledFunctionDispatcher, CompiledProgram, DispatchKey,
+    ExecutableFunction, ExtentBucketing, FeedbackDirectedProfile, InputExtentBucketing, InvocationMetadata,
+    LoweredProgram, MemoryAnalysis, OptimizedProgram, OptimizedProgramFormat, ProfileGuidedOptimizationOptions,
+    ProfileGuidedOptimizationPhase, ProfileGuidedOptimizationStatistics, SessionCompilationOptions, StagedFunction,
+    StatefulCompiledFunction, StatefulCompiledFunctionDispatcher, compile, compile_statefully, infer_output_types, jit,
+    jit_statefully, stage, with_input_shardings,
 };
 pub use distributed::DistributedRuntime;
 pub use errors::Error;
@@ -61,14 +61,13 @@ pub use kernels::{
     stage_kernel_with_rules, stage_kernel_with_vjp,
 };
 pub use lowering::{
-    ArrayTypeLoweringExtension, CompositeReplacement, DataTypeLoweringExtension, DimensionExtension,
-    EntryShardingOverride, LogicalMeshExtension, LowerableOperation, LoweringContext, LoweringError, LoweringRule,
-    LoweringRuleContext, MemberLowerableOperation, MemoryLoweringExtension, MlirProgram, MlirProgramBoundaryMapping,
-    MlirProgramBoundaryMappingInputDimension, MlirProgramBoundaryMappingOutputDimension, NamedCompositionKey,
-    OpenDimensions, PhysicalStoragePadding, ProgramLoweringExtension, ProgramLoweringOperation, ProgramLoweringOptions,
-    RaggedDotLoweringStrategy, SHARDY_MESH_SYMBOL_NAME, ShardingExtension, TypeLoweringExtension,
-    UnreducedKindExtension, ValueRefExtension, dimension_extent_to_i32, dimension_extent_to_i64, lower_i64_vector,
-    lower_index_constant, lower_u64_scalar_constant,
+    ArrayTypeLoweringExtension, BoundaryInputDimension, BoundaryMapping, BoundaryOutputDimension, CompositeReplacement,
+    DataTypeLoweringExtension, DimensionExtension, EntryShardingOverride, LogicalMeshExtension, LowerableOperation,
+    LoweringContext, LoweringError, LoweringOptions, LoweringRule, LoweringRuleContext, MemberLowerableOperation,
+    MemoryLoweringExtension, MlirProgram, NamedCompositionKey, OpenDimensions, PhysicalStoragePadding,
+    ProgramLoweringExtension, ProgramLoweringOperation, RaggedDotLoweringStrategy, SHARDY_MESH_SYMBOL_NAME,
+    ShardingExtension, TypeLoweringExtension, UnreducedKindExtension, ValueRefExtension, dimension_extent_to_i32,
+    dimension_extent_to_i64, lower_i64_vector, lower_index_constant, lower_u64_scalar_constant,
 };
 pub use operations::{
     EXPORTED_CALL_OPERATION_NAME, ExportedCallOperation, Operation, PRINT_CUSTOM_CALL_TARGET, PRINT_LABEL_ATTRIBUTE,

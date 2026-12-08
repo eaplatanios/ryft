@@ -13,11 +13,9 @@ use ryft_pjrt::{BufferType, DeviceAssignment, LoadOptions};
 
 use crate::compilation::keys::COMPILER_IDENTITY;
 use crate::compilation::options::PjrtCompilationOptionsExtension;
-use crate::compilation::programs::{
-    CompiledProgram, LoweredProgram, OutputDeviceAssignment, ProgramInvocationMetadata,
-};
-use crate::compilation::{CompilationError, ProgramBoundarySide};
-use crate::lowering::programs::MlirProgramBoundaryMapping;
+use crate::compilation::programs::{CompiledProgram, InvocationMetadata, LoweredProgram, OutputDeviceAssignment};
+use crate::compilation::{BoundarySide, CompilationError};
+use crate::lowering::programs::BoundaryMapping;
 use crate::sessions::targets::TargetIdentity;
 use crate::{
     Error, ORDERED_IO_RUNTIME_IDENTIFIER, RuntimeRequirement, Session, Target, normalize_runtime_requirements,
@@ -162,13 +160,13 @@ impl TryFrom<PersistentDeviceMesh> for DeviceMesh {
     }
 }
 
-/// Persisted form of the [`ProgramInvocationMetadata`] fields shared by compilation keys and stored executables.
+/// Persisted form of the [`InvocationMetadata`] fields shared by compilation keys and stored executables.
 /// The logical signature and PJRT compilation options are encoded beside it, because a key encodes them canonically
 /// (i.e., without the names of dimension variables and with sorted protobuf maps), while a stored executable encodes
 /// them so that they decode to what they were. The logical signature and `unread_inputs` determine the hidden extent
 /// slots for bounded dynamic dimensions.
 #[derive(Serialize, Deserialize)]
-pub(super) struct PersistentProgramInvocationMetadata {
+pub(super) struct PersistentInvocationMetadata {
     /// Compilation and execution mesh, which is concrete in stored executables and positional in the persistent
     /// compilation keys of the platforms that identify devices by position.
     mesh: PersistentDeviceMesh,
@@ -237,10 +235,10 @@ pub(super) struct PersistentProgramInvocationMetadata {
     kernel_execution_facts: Option<Vec<u8>>,
 }
 
-impl PersistentProgramInvocationMetadata {
+impl PersistentInvocationMetadata {
     /// Encodes the contract of `invocation` in its stable format, with the positional encoding of its mesh when
     /// `positional_devices` is set (refer to [`PersistentDeviceMesh::new`]).
-    pub(super) fn encode(invocation: &ProgramInvocationMetadata, positional_devices: bool) -> Result<Self, Error> {
+    pub(super) fn encode(invocation: &InvocationMetadata, positional_devices: bool) -> Result<Self, Error> {
         let boundary_mapping = invocation.boundary_mapping();
         Ok(Self {
             mesh: PersistentDeviceMesh::new(invocation.mesh(), positional_devices),
@@ -289,7 +287,7 @@ impl PersistentProgramInvocationMetadata {
         output_device_assignment: OutputDeviceAssignment,
         identity: &TargetIdentity,
         target: &Target,
-    ) -> Result<Option<ProgramInvocationMetadata>, Error> {
+    ) -> Result<Option<InvocationMetadata>, Error> {
         let stored_mesh = DeviceMesh::try_from(self.mesh)?;
         let mesh = match requester_mesh {
             Some(requester_mesh) => {
@@ -347,7 +345,7 @@ impl PersistentProgramInvocationMetadata {
 
         // Lowering admits reference states by the same rules, which are checked again here with its errors.
         let (logical_input_types, logical_output_types) = signature.decode()?;
-        let reference_state_input_indices = ProgramInvocationMetadata::reference_state_input_indices(
+        let reference_state_input_indices = InvocationMetadata::reference_state_input_indices(
             &reference_states,
             &logical_input_types,
             capture_count,
@@ -368,14 +366,14 @@ impl PersistentProgramInvocationMetadata {
         let automatic_input_layouts = decode_automatic_layouts(
             self.automatic_input_layouts,
             &logical_input_types[capture_count..],
-            ProgramBoundarySide::Input,
+            BoundarySide::Input,
         )
         .map_err(|reason| CompilationError::InvalidPersistentExecutable { reason })?;
 
         let automatic_output_layouts = decode_automatic_layouts(
             self.automatic_output_layouts,
             &logical_output_types[..output_count],
-            ProgramBoundarySide::Output,
+            BoundarySide::Output,
         )
         .map_err(|reason| CompilationError::InvalidPersistentExecutable { reason })?;
 
@@ -440,15 +438,9 @@ impl PersistentProgramInvocationMetadata {
             .into());
         }
 
-        let boundary_mapping =
-            MlirProgramBoundaryMapping::new(logical_input_types.as_slice(), logical_output_types.as_slice())
-                .with_unread_inputs(&unread_inputs)
-                .with_effects(
-                    self.ordered_io,
-                    self.unordered_io,
-                    self.requires_assertion_handler,
-                    self.device_ordered_io,
-                );
+        let boundary_mapping = BoundaryMapping::new(logical_input_types.as_slice(), logical_output_types.as_slice())
+            .with_unread_inputs(&unread_inputs)
+            .with_effects(self.ordered_io, self.unordered_io, self.requires_assertion_handler, self.device_ordered_io);
         let boundary_mapping =
             if self.platform_index { boundary_mapping.with_platform_index() } else { boundary_mapping };
         if persistent_mapping(boundary_mapping.input_mapping())? != self.input_mapping
@@ -582,7 +574,7 @@ impl PersistentProgramInvocationMetadata {
         }
 
         Ok(Some(
-            ProgramInvocationMetadata::new(
+            InvocationMetadata::new(
                 compilation_options,
                 mesh,
                 logical_input_types.into(),
@@ -636,7 +628,7 @@ impl CompiledProgram {
                 invocation.logical_output_types(),
                 false,
             )?,
-            invocation: PersistentProgramInvocationMetadata::encode(invocation, false)?,
+            invocation: PersistentInvocationMetadata::encode(invocation, false)?,
             output_device_assignment: invocation.output_device_assignment(),
             identity: self.target_identity().clone(),
             replica_count: device_assignment.replica_count() as u64,
@@ -891,7 +883,7 @@ struct PersistentExecutableMetadata {
     signature: PersistentArraySignature,
 
     /// Invocation contract of the executable.
-    invocation: PersistentProgramInvocationMetadata,
+    invocation: PersistentInvocationMetadata,
 
     /// How a detached invocation assigns output devices. It belongs to each request for the executable, so it is not
     /// part of the compilation key.
@@ -1068,7 +1060,7 @@ pub(crate) fn persistent_mapping(mapping: &[Option<usize>]) -> Result<Vec<Option
 pub(crate) fn decode_automatic_layouts(
     flags: Vec<bool>,
     types: &[ArrayType],
-    side: ProgramBoundarySide,
+    side: BoundarySide,
 ) -> Result<Vec<bool>, String> {
     if !flags.is_empty() && flags.len() != types.len() {
         return Err(format!("the automatic {side} layout flags do not match the public {side} count"));
@@ -1083,7 +1075,7 @@ pub(crate) fn decode_automatic_layouts(
             return Err(format!("public {side} {index} requests both an automatic layout and an explicit layout"));
         }
 
-        if side == ProgramBoundarySide::Output && r#type.rank() > 1 && r#type.static_shape().is_none() {
+        if side == BoundarySide::Output && r#type.rank() > 1 && r#type.static_shape().is_none() {
             return Err(format!(
                 "public output {index} requests an automatic layout for a dynamic shape of rank greater than one",
             ));
@@ -1132,7 +1124,7 @@ mod tests {
     };
     use crate::tests::{cpu_client, execution_client, session_with_print_capture, values_to_bytes};
     use crate::{
-        Array, Constant, FromPjrt, KernelExecutionFacts, Operation, ProgramLoweringExtension, ProgramLoweringOptions,
+        Array, Constant, FromPjrt, KernelExecutionFacts, LoweringOptions, Operation, ProgramLoweringExtension,
         Reference, RuntimeError, ToPjrt, Type, Value,
     };
 
@@ -1354,19 +1346,19 @@ mod tests {
     }
 
     #[test]
-    fn test_persistent_program_invocation_metadata_encode() {
+    fn test_persistent_invocation_metadata_encode() {
         let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
         let mesh = DeviceMesh::new(logical_mesh.clone(), vec![Device::new(4, 2), Device::new(5, 2)]).unwrap();
         let sharding = Sharding::replicated(logical_mesh, 0);
         let scalar_type = ArrayType::scalar(DataType::F32).with_sharding(sharding.clone()).unwrap();
-        let boundary_mapping = MlirProgramBoundaryMapping::new(
+        let boundary_mapping = BoundaryMapping::new(
             &[scalar_type.clone(), scalar_type.clone(), scalar_type.clone()],
             &[scalar_type.clone(), scalar_type.clone()],
         )
         .with_unread_inputs(&[false, false, true])
         .with_effects(true, true, true, true)
         .with_platform_index();
-        let invocation = ProgramInvocationMetadata::new(
+        let invocation = InvocationMetadata::new(
             PjrtCompilationOptions::default(),
             mesh,
             [scalar_type.clone(), scalar_type.clone(), scalar_type.clone()].into(),
@@ -1388,7 +1380,7 @@ mod tests {
 
         // Empty automatic layout flags are omitted from JSON, while concrete and positional encodings record all
         // invocation fields and renumber devices only when requested.
-        let concrete = PersistentProgramInvocationMetadata::encode(&invocation, false).unwrap();
+        let concrete = PersistentInvocationMetadata::encode(&invocation, false).unwrap();
         assert_eq!(
             concrete.mesh.devices.iter().map(|device| (device.id, device.process_index)).collect::<Vec<_>>(),
             vec![(4, 2), (5, 2)],
@@ -1412,7 +1404,7 @@ mod tests {
         assert_eq!(encoded_json.get("automatic_input_layouts"), None);
         assert_eq!(encoded_json.get("automatic_output_layouts"), None);
 
-        let positional = PersistentProgramInvocationMetadata::encode(
+        let positional = PersistentInvocationMetadata::encode(
             &invocation.with_automatic_layouts([false, true].into(), [true].into()),
             true,
         )
@@ -1427,7 +1419,7 @@ mod tests {
     }
 
     #[test]
-    fn test_persistent_program_invocation_metadata_decode() {
+    fn test_persistent_invocation_metadata_decode() {
         let client = cpu_client(2);
         let devices = client
             .addressable_devices()
@@ -1450,11 +1442,10 @@ mod tests {
 
         // Round-tripping preserves the complete contract with or without a platform index and rebinds to a compatible
         // requesting mesh.
-        for boundary_mapping in [
-            MlirProgramBoundaryMapping::new(&types, &types),
-            MlirProgramBoundaryMapping::new(&types, &types).with_platform_index(),
-        ] {
-            let invocation = ProgramInvocationMetadata::new(
+        for boundary_mapping in
+            [BoundaryMapping::new(&types, &types), BoundaryMapping::new(&types, &types).with_platform_index()]
+        {
+            let invocation = InvocationMetadata::new(
                 PjrtCompilationOptions::default(),
                 mesh.clone(),
                 types.clone().into(),
@@ -1472,7 +1463,7 @@ mod tests {
                 OutputDeviceAssignment::Fixed,
                 None,
             );
-            let persistent = PersistentProgramInvocationMetadata::encode(&invocation, false).unwrap();
+            let persistent = PersistentInvocationMetadata::encode(&invocation, false).unwrap();
             let restored = persistent
                 .decode(
                     Some(&other_mesh),
@@ -1491,7 +1482,7 @@ mod tests {
                 boundary_mapping.platform_index_input_index(),
             );
             assert_eq!(
-                restored.incompatible_field(&ProgramInvocationMetadata::new(
+                restored.incompatible_field(&InvocationMetadata::new(
                     PjrtCompilationOptions::default(),
                     other_mesh.clone(),
                     types.clone().into(),
@@ -1516,7 +1507,7 @@ mod tests {
         // Valid contracts written for another mesh, unknown device, kernel configuration, device kind, or process
         // assignment return `None` rather than failing.
         let baseline = || {
-            let invocation = ProgramInvocationMetadata::new(
+            let invocation = InvocationMetadata::new(
                 PjrtCompilationOptions::default(),
                 mesh.clone(),
                 types.clone().into(),
@@ -1527,16 +1518,16 @@ mod tests {
                 0,
                 1,
                 [].into(),
-                MlirProgramBoundaryMapping::new(&types, &types),
+                BoundaryMapping::new(&types, &types),
                 [].into(),
                 [false].into(),
                 [sharding.clone()].into(),
                 OutputDeviceAssignment::Fixed,
                 None,
             );
-            PersistentProgramInvocationMetadata::encode(&invocation, false).unwrap()
+            PersistentInvocationMetadata::encode(&invocation, false).unwrap()
         };
-        let decode_with = |persistent: PersistentProgramInvocationMetadata,
+        let decode_with = |persistent: PersistentInvocationMetadata,
                            requester_mesh: Option<&DeviceMesh>,
                            identity: &TargetIdentity| {
             persistent
@@ -1577,7 +1568,7 @@ mod tests {
     }
 
     #[test]
-    fn test_persistent_program_invocation_metadata_decode_rejects_invalid_metadata() {
+    fn test_persistent_invocation_metadata_decode_rejects_invalid_metadata() {
         let client = cpu_client(1);
         let local_device = Device::from_pjrt(&client.addressable_devices().unwrap()[0]).unwrap();
         let mesh = DeviceMesh::new(
@@ -1591,7 +1582,7 @@ mod tests {
         let sharding = Sharding::replicated(mesh.logical_mesh().clone(), 1);
         let vector_type = ArrayType::new_static(DataType::F32, [2]).with_sharding(sharding.clone()).unwrap();
 
-        let base_invocation = ProgramInvocationMetadata::new(
+        let base_invocation = InvocationMetadata::new(
             PjrtCompilationOptions::default(),
             mesh.clone(),
             [vector_type.clone(), vector_type.clone()].into(),
@@ -1602,7 +1593,7 @@ mod tests {
             1,
             1,
             [ExternalReferenceBinding::new(ReferenceSource::Capture { index: 0 }, Some(1))].into(),
-            MlirProgramBoundaryMapping::new(
+            BoundaryMapping::new(
                 &[vector_type.clone(), vector_type.clone()],
                 &[vector_type.clone(), vector_type.clone()],
             ),
@@ -1612,7 +1603,7 @@ mod tests {
             OutputDeviceAssignment::Fixed,
             None,
         );
-        let decode_error = |persistent: PersistentProgramInvocationMetadata,
+        let decode_error = |persistent: PersistentInvocationMetadata,
                             inputs: &[ArrayType],
                             outputs: &[ArrayType],
                             decode_target: &Target| {
@@ -1627,7 +1618,7 @@ mod tests {
                 )
                 .unwrap_err()
         };
-        let baseline = || PersistentProgramInvocationMetadata::encode(&base_invocation, false).unwrap();
+        let baseline = || PersistentInvocationMetadata::encode(&base_invocation, false).unwrap();
         let default_types = [vector_type.clone(), vector_type.clone()];
 
         // Conflicting runtime requirement versions fail requirement normalization.
@@ -1708,7 +1699,7 @@ mod tests {
         let multi_process_identity = TargetIdentity::new(&multi_process_target, &multi_process_mesh).unwrap();
         let multi_process_replicated = Sharding::replicated(multi_process_logical, 1);
         let dynamic_unsharded = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(dynamic_extent)]));
-        let multi_process_invocation = ProgramInvocationMetadata::new(
+        let multi_process_invocation = InvocationMetadata::new(
             PjrtCompilationOptions::default(),
             multi_process_mesh,
             [dynamic_unsharded.clone()].into(),
@@ -1719,15 +1710,14 @@ mod tests {
             0,
             1,
             [ExternalReferenceBinding::new(ReferenceSource::Input { index: 0 }, None)].into(),
-            MlirProgramBoundaryMapping::new(&[dynamic_unsharded.clone()], &[ArrayType::new_static(DataType::F32, [2])]),
+            BoundaryMapping::new(&[dynamic_unsharded.clone()], &[ArrayType::new_static(DataType::F32, [2])]),
             [].into(),
             [false].into(),
             [multi_process_replicated].into(),
             OutputDeviceAssignment::Fixed,
             None,
         );
-        let multi_process_persistent =
-            PersistentProgramInvocationMetadata::encode(&multi_process_invocation, false).unwrap();
+        let multi_process_persistent = PersistentInvocationMetadata::encode(&multi_process_invocation, false).unwrap();
         assert!(matches!(
             multi_process_persistent.decode(
                 None,
@@ -1755,7 +1745,7 @@ mod tests {
             Sharding::new(auto_mesh.logical_mesh().clone(), vec![ShardingDimension::sharded(["a"])]).unwrap();
         let auto_replicated = Sharding::replicated(auto_mesh.logical_mesh().clone(), 1);
         let auto_scalar_replicated = Sharding::replicated(auto_mesh.logical_mesh().clone(), 0);
-        let dynamic_auto_invocation = ProgramInvocationMetadata::new(
+        let dynamic_auto_invocation = InvocationMetadata::new(
             PjrtCompilationOptions::default(),
             auto_mesh,
             [dynamic_unsharded.clone()].into(),
@@ -1766,7 +1756,7 @@ mod tests {
             0,
             1,
             [ExternalReferenceBinding::new(ReferenceSource::Input { index: 0 }, None)].into(),
-            MlirProgramBoundaryMapping::new(&[dynamic_unsharded.clone()], &[ArrayType::new_static(DataType::F32, [2])]),
+            BoundaryMapping::new(&[dynamic_unsharded.clone()], &[ArrayType::new_static(DataType::F32, [2])]),
             [].into(),
             [false].into(),
             [auto_split, auto_scalar_replicated].into(),
@@ -1774,7 +1764,7 @@ mod tests {
             None,
         );
         assert_eq!(
-            PersistentProgramInvocationMetadata::encode(&dynamic_auto_invocation, false)
+            PersistentInvocationMetadata::encode(&dynamic_auto_invocation, false)
                 .unwrap()
                 .decode(
                     None,
@@ -2415,7 +2405,7 @@ mod tests {
         assert_eq!(statistics.compilations, 0);
 
         // A lowering without a target identity fails before reading the envelope bytes.
-        let mlir_program = staged.lifted_program().unwrap().to_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        let mlir_program = staged.lifted_program().unwrap().to_mlir("main", &LoweringOptions::new()).unwrap();
         let remote = LoweredProgram::new(mlir_program, lowered.invocation().clone(), Arc::new([]));
         assert_eq!(
             session.restore_compiled_program(&remote, b"truncated").err(),
@@ -2910,14 +2900,14 @@ mod tests {
 
         // Empty and all-false vectors normalize to empty without requiring eligible types on unflagged slots.
         assert_eq!(
-            decode_automatic_layouts(Vec::new(), std::slice::from_ref(&explicit), ProgramBoundarySide::Input),
+            decode_automatic_layouts(Vec::new(), std::slice::from_ref(&explicit), BoundarySide::Input),
             Ok(Vec::new()),
         );
         assert_eq!(
             decode_automatic_layouts(
                 vec![false, false],
                 &[explicit.clone(), dynamic_matrix.clone()],
-                ProgramBoundarySide::Output,
+                BoundarySide::Output,
             ),
             Ok(Vec::new()),
         );
@@ -2927,34 +2917,34 @@ mod tests {
             decode_automatic_layouts(
                 vec![true, false],
                 &[dynamic_matrix.clone(), explicit.clone()],
-                ProgramBoundarySide::Input,
+                BoundarySide::Input,
             ),
             Ok(vec![true, false]),
         );
         assert_eq!(
-            decode_automatic_layouts(vec![true], std::slice::from_ref(&dynamic_vector), ProgramBoundarySide::Output),
+            decode_automatic_layouts(vec![true], std::slice::from_ref(&dynamic_vector), BoundarySide::Output),
             Ok(vec![true]),
         );
 
         // Arity mismatches, explicit layouts on flagged slots, and dynamic outputs above rank-1 are rejected.
         assert_eq!(
-            decode_automatic_layouts(vec![true], &[], ProgramBoundarySide::Input),
+            decode_automatic_layouts(vec![true], &[], BoundarySide::Input),
             Err("the automatic input layout flags do not match the public input count".to_string()),
         );
         assert_eq!(
-            decode_automatic_layouts(vec![true], &[], ProgramBoundarySide::Output),
+            decode_automatic_layouts(vec![true], &[], BoundarySide::Output),
             Err("the automatic output layout flags do not match the public output count".to_string()),
         );
         assert_eq!(
-            decode_automatic_layouts(vec![true], std::slice::from_ref(&explicit), ProgramBoundarySide::Input),
+            decode_automatic_layouts(vec![true], std::slice::from_ref(&explicit), BoundarySide::Input),
             Err("public input 0 requests both an automatic layout and an explicit layout".to_string()),
         );
         assert_eq!(
-            decode_automatic_layouts(vec![true], std::slice::from_ref(&explicit), ProgramBoundarySide::Output),
+            decode_automatic_layouts(vec![true], std::slice::from_ref(&explicit), BoundarySide::Output),
             Err("public output 0 requests both an automatic layout and an explicit layout".to_string()),
         );
         assert_eq!(
-            decode_automatic_layouts(vec![true], std::slice::from_ref(&dynamic_matrix), ProgramBoundarySide::Output),
+            decode_automatic_layouts(vec![true], std::slice::from_ref(&dynamic_matrix), BoundarySide::Output),
             Err("public output 0 requests an automatic layout for a dynamic shape of rank greater than one".to_string()),
         );
     }

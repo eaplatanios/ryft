@@ -496,7 +496,7 @@ mod tests {
     use crate::operations::debugging::{PrintCapture, ensure_print_handler_is_registered};
     use crate::sessions::tests::{domain_mesh, f32_scalar, program_array, read_first_shard, replicated_scalar_type};
     use crate::tests::{execution_client, replicated_array, values_to_bytes};
-    use crate::{Constant, ProgramLoweringExtension, ProgramLoweringOptions, Session, Value};
+    use crate::{Constant, LoweringOptions, ProgramLoweringExtension, Session, Value};
 
     use super::*;
 
@@ -517,7 +517,7 @@ mod tests {
         )?[0];
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
-        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let stablehlo = program.to_rendered_mlir("main", &LoweringOptions::new())?;
         assert_eq!(
             stablehlo,
             indoc! {"
@@ -636,7 +636,7 @@ mod tests {
         )?[0];
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
-        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let stablehlo = program.to_rendered_mlir("main", &LoweringOptions::new())?;
         assert_eq!(
             stablehlo,
             indoc! {"
@@ -722,7 +722,7 @@ mod tests {
             vec![Placeholder, Placeholder],
             vec![Placeholder],
         )?;
-        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let stablehlo = program.to_rendered_mlir("main", &LoweringOptions::new())?;
 
         assert_eq!(
             stablehlo,
@@ -841,7 +841,7 @@ mod tests {
             builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 2], vec![Placeholder; 2])?;
         assert_eq!(program.output_types(), vec![Type::Array(static_type.clone()), Type::Array(static_type.clone())]);
 
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let module = program.to_rendered_mlir("main", &LoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {r#"
@@ -1022,7 +1022,7 @@ mod tests {
         )?[0];
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
-        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let stablehlo = program.to_rendered_mlir("main", &LoweringOptions::new())?;
         assert_eq!(
             stablehlo,
             indoc! {"
@@ -1377,7 +1377,7 @@ mod tests {
                 vec![Placeholder, Placeholder],
                 vec![Placeholder],
             )?;
-            let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+            let module = program.to_rendered_mlir("main", &LoweringOptions::new())?;
 
             assert_eq!(module, expected, "upper bound {upper_bound:?}");
         }
@@ -1439,7 +1439,7 @@ mod tests {
             vec![Placeholder, Placeholder],
             vec![Placeholder],
         )?;
-        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let stablehlo = program.to_rendered_mlir("main", &LoweringOptions::new())?;
 
         // The condition region `or`-reduces the carried `tensor<3xi1>` predicate, the array carry takes one
         // `stablehlo.select` against the carried predicate, and the dimension carry (i.e., `%iterArg`) is returned
@@ -1551,7 +1551,7 @@ mod tests {
         );
         let module = program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .without_pruning()
                 .with_input_types(&state_types.to_vec())
                 .with_output_types(&vec![vector_type.clone()])
@@ -1666,7 +1666,7 @@ mod tests {
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![vector], vec![Placeholder; 3], vec![Placeholder])?;
         let module = program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .without_pruning()
                 .with_input_types(&state_types.to_vec())
                 .with_output_types(&vec![vector_type.clone()])

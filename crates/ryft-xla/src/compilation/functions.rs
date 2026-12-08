@@ -24,7 +24,7 @@ use crate::compilation::profiling::{
     validate_profile_guided_client,
 };
 use crate::compilation::programs::CompiledProgram;
-use crate::compilation::{CompilationError, ProgramBoundarySide};
+use crate::compilation::{BoundarySide, CompilationError};
 use crate::execution::validate_input_type;
 use crate::sessions::effects::validate_effect_dispatch;
 use crate::{Array, Constant, Error, ExecutionError, Operation, Session, Type, Value};
@@ -2252,7 +2252,7 @@ where
     let outputs = outputs.into_parameters().collect::<Vec<_>>();
     if shardings.len() != outputs.len() {
         return Err(Error::Compilation(CompilationError::ShardingCountMismatch {
-            side: ProgramBoundarySide::Output,
+            side: BoundarySide::Output,
             expected: outputs.len(),
             actual: shardings.len(),
         }));
@@ -2372,7 +2372,7 @@ mod tests {
     use crate::compilation::options::{CompilationOptions, FeedbackDirectedProfile};
     use crate::compilation::profiling::ProfileGuidedOptimizationOptions;
     use crate::compilation::tests::OutputAssignmentFixture;
-    use crate::compilation::{CompilationError, ProgramBoundarySide};
+    use crate::compilation::{BoundarySide, CompilationError};
     use crate::lowering::programs::{
         CallTraversal, ProgramSessionConstants, RegionLoweringExtension, RegionReadAnalysis,
     };
@@ -5617,7 +5617,7 @@ mod tests {
         assert!(matches!(
             result,
             Err(Error::Compilation(CompilationError::ShardingCountMismatch {
-                side: ProgramBoundarySide::Input,
+                side: BoundarySide::Input,
                 expected: 1,
                 actual: 2,
             })),
@@ -5705,7 +5705,7 @@ mod tests {
         assert!(matches!(
             result,
             Err(Error::Compilation(CompilationError::ShardingCountMismatch {
-                side: ProgramBoundarySide::Output,
+                side: BoundarySide::Output,
                 expected: 1,
                 actual: 2,
             })),

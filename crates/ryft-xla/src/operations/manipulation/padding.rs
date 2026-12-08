@@ -315,7 +315,7 @@ mod tests {
         execution_client, replicated_array, test_compilation_options, values_from_bytes, values_to_bytes,
     };
     use crate::{
-        ArrayConstant, Constant, Operation, ProgramLoweringExtension, ProgramLoweringOptions, Session, ToPjrt,
+        ArrayConstant, Constant, LoweringOptions, Operation, ProgramLoweringExtension, Session, ToPjrt,
         lower_index_constant,
     };
 
@@ -338,8 +338,7 @@ mod tests {
             vec![Placeholder],
         )?;
         assert_eq!(
-            unproject_plain_program(program)
-                .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?,
+            unproject_plain_program(program).to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<3xf32>, %arg1: tensor<f32>) -> tensor<8xf32> {
@@ -375,8 +374,7 @@ mod tests {
             vec![Placeholder, Placeholder],
         )?;
         assert_eq!(
-            unproject_plain_program(program)
-                .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?,
+            unproject_plain_program(program).to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<5xf32>, %arg1: tensor<f32>) -> (tensor<2xf32>, tensor<14xf32>) {
@@ -414,8 +412,8 @@ mod tests {
                 vec![Placeholder; 2],
                 vec![Placeholder],
             )?;
-            let module = unproject_plain_program(program)
-                .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?;
+            let module =
+                unproject_plain_program(program).to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?;
             let executable = client.compile(
                 &PjrtProgram::Mlir { bytecode: module.into_bytes() },
                 &test_compilation_options(client, None),
@@ -592,7 +590,7 @@ mod tests {
                         vec![Placeholder],
                     )?;
                     let output_type = <&ArrayType>::try_from(&program.output_types()[0])?.clone();
-                    let module = program.to_rendered_mlir("pad_dynamic", &ProgramLoweringOptions::new())?;
+                    let module = program.to_rendered_mlir("pad_dynamic", &LoweringOptions::new())?;
                     // Physical bound types are static, so the capacity is known.
                     let capacity = output_type.physical_bound_type()?.dimension(0).value().unwrap();
                     let storage_type = format!("tensor<{capacity}x{element}>");

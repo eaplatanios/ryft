@@ -602,9 +602,9 @@ mod tests {
         test_compilation_options, values_from_bytes, values_to_bytes,
     };
     use crate::{
-        Array, ArrayConstant, ArrayTracer, CompilationOptions, CompiledFunction, ORDERED_IO_RUNTIME_IDENTIFIER,
-        ProgramLoweringExtension, ProgramLoweringOptions, RuntimeError, RuntimeExtensions, Session, SessionError,
-        compile, stage,
+        Array, ArrayConstant, ArrayTracer, CompilationOptions, CompiledFunction, LoweringOptions,
+        ORDERED_IO_RUNTIME_IDENTIFIER, ProgramLoweringExtension, RuntimeError, RuntimeExtensions, Session,
+        SessionError, compile, stage,
     };
 
     #[cfg(feature = "cuda-13")]
@@ -822,7 +822,7 @@ mod tests {
         let output_types = vec![array_type];
         let module = program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .without_pruning()
                 .with_input_types(&input_types)
                 .with_output_types(&output_types),
@@ -862,7 +862,7 @@ mod tests {
             let program = builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![], vec![Placeholder], vec![])?;
             let lowered = (unproject_plain_program(program)).to_mlir(
                 "main",
-                &ProgramLoweringOptions::new()
+                &LoweringOptions::new()
                     .without_pruning()
                     .with_input_types(&vec![array_type])
                     .with_output_types(&Vec::<ArrayType>::new())

@@ -20,10 +20,10 @@ use crate::compilation::keys::{CompilationKey, DispatchKey};
 use crate::compilation::options::{ClientShardyExtension, CompilationOptions, PjrtCompilationOptionsExtension};
 use crate::compilation::profiling::{ProfileGuidedProgram, validate_profile_guided_client};
 use crate::compilation::programs::{
-    CompiledProgram, EagerDispatch, LoweredProgram, OutputDeviceAssignment, ProgramInvocationMetadata,
-    RemoteEagerOutputs, SessionConstantBinding,
+    CompiledProgram, EagerDispatch, InvocationMetadata, LoweredProgram, OutputDeviceAssignment, RemoteEagerOutputs,
+    SessionConstantBinding,
 };
-use crate::compilation::{CompilationError, ProgramBoundaryPosition, ProgramBoundarySide};
+use crate::compilation::{BoundaryPosition, BoundarySide, CompilationError};
 use crate::execution::validate_input_reduction;
 use crate::kernels::{KERNEL_SCHEMA_ATTRIBUTE, select_kernels};
 use crate::lowering::programs::{
@@ -32,9 +32,8 @@ use crate::lowering::programs::{
 };
 use crate::lowering::rules::LoweringRules;
 use crate::{
-    ArrayTypeExtension, Constant, Error, KernelEmbeddingError, KernelExecutionFacts, LoweringError,
-    OpShardingExtension, Operation, ProgramLoweringExtension, ProgramLoweringOptions, RetainedArray, Session, Type,
-    Value,
+    ArrayTypeExtension, Constant, Error, KernelEmbeddingError, KernelExecutionFacts, LoweringError, LoweringOptions,
+    OpShardingExtension, Operation, ProgramLoweringExtension, RetainedArray, Session, Type, Value,
 };
 
 impl Session {
@@ -54,7 +53,7 @@ impl Session {
         let options = staged.options();
 
         let mut declared_input_types = input_types.to_vec();
-        apply_shardings(declared_input_types.iter_mut(), options.input_shardings(), ProgramBoundarySide::Input)?;
+        apply_shardings(declared_input_types.iter_mut(), options.input_shardings(), BoundarySide::Input)?;
         if declared_input_types != input_types {
             return Err(Error::Compilation(CompilationError::InvalidOptions {
                 reason: "staged input types do not carry the shardings requested by `input_shardings`; \
@@ -93,7 +92,7 @@ impl Session {
         if let Some(output_shardings) = options.output_shardings() {
             if output_shardings.len() != output_types.len() {
                 return Err(Error::Compilation(CompilationError::ShardingCountMismatch {
-                    side: ProgramBoundarySide::Output,
+                    side: BoundarySide::Output,
                     expected: output_types.len(),
                     actual: output_shardings.len(),
                 }));
@@ -217,7 +216,7 @@ impl Session {
         // Lowering gives the program outputs the types of the output sharding overrides without their auto mesh axes,
         // so the staged output types are checked against the lowered ones with those same overrides applied.
         let mut declared_output_types = output_types.to_vec();
-        apply_shardings(declared_output_types.iter_mut(), options.output_shardings(), ProgramBoundarySide::Output)?;
+        apply_shardings(declared_output_types.iter_mut(), options.output_shardings(), BoundarySide::Output)?;
         let actual_output_types = lowered_program.invocation().output_types();
         if declared_output_types.len() != actual_output_types.len() {
             return Err(ProgramError::InvalidOutputCount {
@@ -429,7 +428,7 @@ impl Session {
     }
 
     /// Resolves `target_platforms` into a non-empty deduplicated list of case-sensitive PJRT platform names, preserving
-    /// first-occurrence order to match [`ProgramLoweringOptions::with_target_platforms`]. Defaults to the platform of
+    /// first-occurrence order to match [`LoweringOptions::with_target_platforms`]. Defaults to the platform of
     /// this session when `target_platforms` is [`None`].
     fn resolve_target_platforms(&self, target_platforms: Option<&[String]>) -> Result<Vec<String>, Error> {
         match target_platforms {
@@ -680,7 +679,7 @@ impl Session {
 
         // The program is already pruned, and its boundary is the one that the phases above resolved.
         let lowered_capture_count = inputs.capture_count();
-        let lowering_options = ProgramLoweringOptions::new()
+        let lowering_options = LoweringOptions::new()
             .without_pruning()
             .with_capture_types(inputs.types[..lowered_capture_count].to_vec())
             .with_input_types(&inputs.types[lowered_capture_count..].to_vec())
@@ -728,7 +727,7 @@ impl Session {
 
         let executable_input_shardings = boundary_mapping.executable_input_shardings(inputs.shardings.as_slice())?;
 
-        let invocation = ProgramInvocationMetadata::new(
+        let invocation = InvocationMetadata::new(
             compilation_options,
             options.mesh().clone(),
             inputs.types.into(),
@@ -1308,7 +1307,7 @@ impl Session {
             .map_err(ProgramError::from)?;
         let lowered_capture_count = capture_count + constants.len();
 
-        let reference_state_indices = ProgramInvocationMetadata::reference_state_input_indices(
+        let reference_state_indices = InvocationMetadata::reference_state_input_indices(
             reference_states,
             &types,
             lowered_capture_count,
@@ -1352,7 +1351,7 @@ impl Session {
             let public_input_types = &types[lowered_capture_count..];
             if input_shardings.len() != public_input_types.len() {
                 return Err(Error::Compilation(CompilationError::ShardingCountMismatch {
-                    side: ProgramBoundarySide::Input,
+                    side: BoundarySide::Input,
                     expected: public_input_types.len(),
                     actual: input_shardings.len(),
                 }));
@@ -1443,11 +1442,11 @@ impl Session {
         // unevenly is rejected here rather than when execution launches.
         for (index, (array_type, sharding)) in types.iter().zip(&shardings).enumerate() {
             let position = if index < capture_count {
-                ProgramBoundaryPosition::Capture(index)
+                BoundaryPosition::Capture(index)
             } else if index < lowered_capture_count {
-                ProgramBoundaryPosition::RetainedArray(index - capture_count)
+                BoundaryPosition::RetainedArray(index - capture_count)
             } else {
-                ProgramBoundaryPosition::Input(index - lowered_capture_count)
+                BoundaryPosition::Input(index - lowered_capture_count)
             };
 
             validate_even_sharding(sharding, array_type, position)?;
@@ -1516,7 +1515,7 @@ impl Session {
         let mesh = options.mesh().logical_mesh();
         let mut output_types = program.output_types()[..output_count].to_vec();
 
-        apply_shardings(output_types.iter_mut(), options.output_shardings(), ProgramBoundarySide::Output)?;
+        apply_shardings(output_types.iter_mut(), options.output_shardings(), BoundarySide::Output)?;
 
         let mut types = output_types
             .iter()
@@ -1556,7 +1555,7 @@ impl Session {
         // The executable returns its outputs split evenly as well, so an output that its annotation splits unevenly
         // could not be reconstructed with its runtime placement. Hidden reference states are placed as their inputs.
         for (index, (array_type, sharding)) in types.iter().zip(&annotations).enumerate() {
-            validate_even_sharding(sharding, array_type, ProgramBoundaryPosition::Output(index))?;
+            validate_even_sharding(sharding, array_type, BoundaryPosition::Output(index))?;
         }
 
         // Reconstruct the outputs with the placements of their executable annotations, preserving authored
@@ -1959,7 +1958,7 @@ pub fn with_input_shardings<InputType: Parameterized<Type>>(
     let input_structure = input_type.parameter_structure();
     let mut input_types = input_type.into_parameters().collect::<Vec<_>>();
 
-    apply_shardings(input_types.iter_mut(), input_shardings, ProgramBoundarySide::Input)?;
+    apply_shardings(input_types.iter_mut(), input_shardings, BoundarySide::Input)?;
 
     Ok(InputType::from_parameters(input_structure, input_types).map_err(ProgramError::from)?)
 }
@@ -1982,14 +1981,14 @@ pub fn with_input_shardings<InputType: Parameterized<Type>>(
 pub(super) fn apply_shardings<'t>(
     types: impl ExactSizeIterator<Item = &'t mut Type>,
     shardings: Option<&[Sharding]>,
-    side: ProgramBoundarySide,
+    side: BoundarySide,
 ) -> Result<(), Error> {
     let Some(shardings) = shardings else {
         return Ok(());
     };
 
     let mut types = types.collect::<Vec<_>>();
-    if side == ProgramBoundarySide::Input && types.iter().any(|r#type| r#type.is_reference()) {
+    if side == BoundarySide::Input && types.iter().any(|r#type| r#type.is_reference()) {
         return Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi {
             reason: "external reference inputs do not support explicit input shardings".to_string(),
         }));
@@ -2074,7 +2073,7 @@ fn capture_sharding(
 /// `set_mesh`. On an anonymous mesh, outputs are committed only by the other rules or by a committed public input.
 ///
 /// This is the one owner of the rule. Compiled functions record it in
-/// [`logical_committed_outputs`](ProgramInvocationMetadata::logical_committed_outputs) so that `.executable().execute`
+/// [`logical_committed_outputs`](InvocationMetadata::logical_committed_outputs) so that `.executable().execute`
 /// commits by it. Eager call preparation reads it for the mesh on which the call runs. This gives `.call`,
 /// interpretation, and calls derived by eager JVP, eager VJP, and [`batch`](ryft_core::batch) the same output
 /// commitment as direct execution. A call nested in a compiled caller does not read it, because the executable
@@ -2098,7 +2097,7 @@ pub(crate) fn commits_public_outputs(mesh: &DeviceMesh, function_mesh: bool, req
 fn validate_even_sharding(
     sharding: &Sharding,
     array_type: &ArrayType,
-    position: ProgramBoundaryPosition,
+    position: BoundaryPosition,
 ) -> Result<(), Error> {
     if array_type.data_type().is_zero() && array_type.static_shape().is_some() {
         return Ok(());
@@ -2798,7 +2797,7 @@ mod tests {
         let replicated = Sharding::replicated(mesh.logical_mesh().clone(), 0);
         let single_device_mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![mesh.devices()[0]]).unwrap();
         let rejection = Error::from(ExecutionError::UnreducedAutoAxisInput {
-            position: ProgramBoundaryPosition::Capture(0),
+            position: BoundaryPosition::Capture(0),
             axes: vec!["x".to_string()],
         });
         for kind in [UnreducedKind::Sum, UnreducedKind::Max, UnreducedKind::Min] {
@@ -3013,10 +3012,10 @@ mod tests {
         // A capture of another client of the zero data type and a capture of this client that is split unevenly are
         // rejected like the captures above when the function reads them, and require nothing when it does not. The
         // boundary mapping records unread captures explicitly, because a capture of the zero data type also has no
-        // buffer (refer to `MlirProgramBoundaryMapping::is_unread_input`). A capture is placed only once it is known
+        // buffer (refer to `BoundaryMapping::is_unread_input`). A capture is placed only once it is known
         // to be read.
         let uneven_error = Error::Compilation(CompilationError::UnevenBoundarySharding {
-            position: ProgramBoundaryPosition::Capture(0),
+            position: BoundaryPosition::Capture(0),
             dimension: 0,
             extent: 3,
             shard_count: 2,
@@ -3466,7 +3465,7 @@ mod tests {
                     .with_input_shardings(vec![replicated.clone(), replicated.clone()]),
             ),
             Err(Error::Compilation(CompilationError::ShardingCountMismatch {
-                side: ProgramBoundarySide::Input,
+                side: BoundarySide::Input,
                 expected: 1,
                 actual: 2,
             })),
@@ -3474,7 +3473,7 @@ mod tests {
         assert!(matches!(
             session.lower_program(&program, 0, &CompilationOptions::new(mesh.clone()).with_input_shardings(Vec::new())),
             Err(Error::Compilation(CompilationError::ShardingCountMismatch {
-                side: ProgramBoundarySide::Input,
+                side: BoundarySide::Input,
                 expected: 1,
                 actual: 0,
             })),
@@ -4272,7 +4271,7 @@ mod tests {
         // Both an override and a resident array's placement can split the public input unevenly.
         let input_options = CompilationOptions::new(mesh.clone()).with_input_shardings(vec![sharded.clone()]);
         let input_error = compile_placed(5, input_options).err().unwrap();
-        assert_eq!(input_error, uneven(ProgramBoundaryPosition::Input(0)));
+        assert_eq!(input_error, uneven(BoundaryPosition::Input(0)));
         assert_eq!(
             input_error.to_string(),
             "the sharding of input 0 splits dimension 0 of extent 5 into 2 shards, but the boundary of an \
@@ -4280,18 +4279,18 @@ mod tests {
         );
         let placement_options =
             CompilationOptions::new(mesh.clone()).with_input_placements(vec![Some(sharded.clone())].into());
-        assert_eq!(compile_placed(5, placement_options).err(), Some(uneven(ProgramBoundaryPosition::Input(0))));
+        assert_eq!(compile_placed(5, placement_options).err(), Some(uneven(BoundaryPosition::Input(0))));
 
         // An output that the executable returns split unevenly would not match its runtime placement either.
         let output_options = CompilationOptions::new(mesh.clone()).with_output_shardings(vec![sharded.clone()]);
-        assert_eq!(compile_placed(5, output_options).err(), Some(uneven(ProgramBoundaryPosition::Output(0))));
+        assert_eq!(compile_placed(5, output_options).err(), Some(uneven(BoundaryPosition::Output(0))));
 
         // One capture and one retained array precede the public input in the executable. Each error identifies the
         // position within its own group, even when that group starts after other executable inputs.
         for (capture, retained, public, position) in [
-            (&sharded, &replicated, &replicated, ProgramBoundaryPosition::Capture(0)),
-            (&replicated, &sharded, &replicated, ProgramBoundaryPosition::RetainedArray(0)),
-            (&replicated, &replicated, &sharded, ProgramBoundaryPosition::Input(0)),
+            (&sharded, &replicated, &replicated, BoundaryPosition::Capture(0)),
+            (&replicated, &sharded, &replicated, BoundaryPosition::RetainedArray(0)),
+            (&replicated, &replicated, &sharded, BoundaryPosition::Input(0)),
         ] {
             let r#type = ArrayType::new_static(DataType::F32, [5]);
             let array = Array::from_host_buffer(
@@ -5593,7 +5592,7 @@ mod tests {
         let annotated = program
             .to_mlir(
                 "main",
-                &ProgramLoweringOptions::new()
+                &LoweringOptions::new()
                     .without_pruning()
                     .with_input_types(&[size_type, value_type.clone()])
                     .with_output_types(&[value_type])
@@ -7889,7 +7888,7 @@ mod tests {
         assert_eq!(
             with_input_shardings(pair, Some(std::slice::from_ref(&replicated))),
             Err(Error::Compilation(CompilationError::ShardingCountMismatch {
-                side: ProgramBoundarySide::Input,
+                side: BoundarySide::Input,
                 expected: 2,
                 actual: 1,
             })),
@@ -7915,20 +7914,20 @@ mod tests {
 
         // Output overrides leave the signature untouched when `None` and strip auto axes when present.
         let mut types = vec![Type::Array(vector_type.clone())];
-        assert_eq!(apply_shardings(types.iter_mut(), None, ProgramBoundarySide::Output), Ok(()));
+        assert_eq!(apply_shardings(types.iter_mut(), None, BoundarySide::Output), Ok(()));
         assert_eq!(types, vec![Type::Array(vector_type.clone())]);
 
         assert_eq!(
-            apply_shardings(types.iter_mut(), Some(std::slice::from_ref(&sharded)), ProgramBoundarySide::Output),
+            apply_shardings(types.iter_mut(), Some(std::slice::from_ref(&sharded)), BoundarySide::Output),
             Ok(()),
         );
         assert_eq!(types, vec![Type::Array(vector_type.clone().with_sharding(sharded.without_auto_axes()).unwrap())]);
 
-        // Output count mismatches report `ProgramBoundarySide::Output`, and non-array leaves fail with `TypeError`.
+        // Output count mismatches report `BoundarySide::Output`, and non-array leaves fail with `TypeError`.
         assert_eq!(
-            apply_shardings(types.iter_mut(), Some(&[]), ProgramBoundarySide::Output),
+            apply_shardings(types.iter_mut(), Some(&[]), BoundarySide::Output),
             Err(Error::Compilation(CompilationError::ShardingCountMismatch {
-                side: ProgramBoundarySide::Output,
+                side: BoundarySide::Output,
                 expected: 1,
                 actual: 0,
             })),
@@ -7942,7 +7941,7 @@ mod tests {
             ))));
             let mut leaves = [non_array];
             assert_eq!(
-                apply_shardings(leaves.iter_mut(), Some(std::slice::from_ref(&sharded)), ProgramBoundarySide::Output),
+                apply_shardings(leaves.iter_mut(), Some(std::slice::from_ref(&sharded)), BoundarySide::Output),
                 Err(expected),
             );
         }

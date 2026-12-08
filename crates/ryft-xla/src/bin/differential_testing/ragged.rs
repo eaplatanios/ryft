@@ -20,7 +20,7 @@ use ryft_pjrt::{
     GpuPlatform, Program, load_cuda_13_plugin,
 };
 #[cfg(any(test, feature = "cuda-13"))]
-use ryft_xla::{ArrayTracer, ProgramLoweringExtension, ProgramLoweringOptions, TracedProgram, trace};
+use ryft_xla::{ArrayTracer, LoweringOptions, ProgramLoweringExtension, TracedProgram, trace};
 
 use super::DifferentialObservation;
 #[cfg(feature = "cuda-13")]
@@ -392,7 +392,7 @@ impl RaggedCase {
             },
             types,
         )?;
-        Ok((traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?, output_shapes))
+        Ok((traced.to_rendered_mlir("main", &LoweringOptions::new())?, output_shapes))
     }
 }
 

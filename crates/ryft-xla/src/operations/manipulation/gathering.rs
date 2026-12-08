@@ -311,8 +311,8 @@ mod tests {
         execution_client, replicated_array, test_compilation_options, values_from_bytes, values_to_bytes,
     };
     use crate::{
-        Array, ArrayConstant, CompilationOptions, Constant, Error, ProgramLoweringExtension, ProgramLoweringOptions,
-        Session, ToPjrt, Type, stage,
+        Array, ArrayConstant, CompilationOptions, Constant, Error, LoweringOptions, ProgramLoweringExtension, Session,
+        ToPjrt, Type, stage,
     };
 
     #[test]
@@ -332,8 +332,8 @@ mod tests {
             vec![Placeholder, Placeholder],
             vec![Placeholder],
         )?;
-        let stablehlo = unproject_plain_program(program)
-            .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?;
+        let stablehlo =
+            unproject_plain_program(program).to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?;
 
         assert_eq!(
             stablehlo,
@@ -364,8 +364,8 @@ mod tests {
             vec![Placeholder, Placeholder],
             vec![Placeholder],
         )?;
-        let stablehlo = unproject_plain_program(program)
-            .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?;
+        let stablehlo =
+            unproject_plain_program(program).to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?;
         assert_eq!(
             stablehlo,
             indoc! {r#"
@@ -403,8 +403,8 @@ mod tests {
             vec![Placeholder, Placeholder],
             vec![Placeholder],
         )?;
-        let stablehlo = unproject_plain_program(program)
-            .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?;
+        let stablehlo =
+            unproject_plain_program(program).to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?;
 
         assert_eq!(
             stablehlo,
@@ -517,7 +517,7 @@ mod tests {
                 vec![Placeholder; 2],
                 vec![Placeholder],
             )?);
-            let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+            let module = program.to_rendered_mlir("main", &LoweringOptions::new())?;
             let executable = client.compile(
                 &PjrtProgram::Mlir { bytecode: module.into_bytes() },
                 &test_compilation_options(client, None),
@@ -620,7 +620,7 @@ mod tests {
                 vec![Placeholder; 2],
                 vec![Placeholder],
             )?);
-            let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+            let module = program.to_rendered_mlir("main", &LoweringOptions::new())?;
             let executable = client.compile(
                 &PjrtProgram::Mlir { bytecode: module.into_bytes() },
                 &test_compilation_options(client, None),
@@ -698,7 +698,7 @@ mod tests {
             vec![Placeholder; 2],
             vec![Placeholder],
         )?);
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let module = program.to_rendered_mlir("main", &LoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {r#"
@@ -823,7 +823,7 @@ mod tests {
             vec![Placeholder],
         )?;
         let module = unproject_plain_program(program)
-            .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning().without_boundary_shardings())?;
+            .to_rendered_mlir("main", &LoweringOptions::new().without_pruning().without_boundary_shardings())?;
         assert_eq!(
             module,
             indoc! {r#"

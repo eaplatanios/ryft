@@ -124,7 +124,7 @@ mod tests {
         ArrayType, CompositeKey, DataType, ErasedOperation, Placeholder, ProgramBuilder, RegionInterface, TypeError,
     };
 
-    use crate::lowering::programs::{ProgramLoweringExtension, ProgramLoweringOptions};
+    use crate::lowering::programs::{LoweringOptions, ProgramLoweringExtension};
     use crate::{Constant, Operation};
 
     use super::*;
@@ -202,7 +202,7 @@ mod tests {
             .unwrap()
             .to_rendered_mlir(
                 "main",
-                &ProgramLoweringOptions::new()
+                &LoweringOptions::new()
                     .without_pruning()
                     .with_input_types(&types)
                     .with_output_types(&types)

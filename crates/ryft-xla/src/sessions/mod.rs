@@ -3144,7 +3144,7 @@ impl SessionBuilder {
     /// that they lower, and the rule can still emit the lowering of the family. The analyses that decide what an
     /// operation reads and places do not ask the rule, so they treat the instruction like any other instruction
     /// of its operation, even when the rule ignores some of its inputs. Refer to
-    /// [`ProgramLoweringOptions::with_lowering_rule`](crate::ProgramLoweringOptions::with_lowering_rule)
+    /// [`LoweringOptions::with_lowering_rule`](crate::LoweringOptions::with_lowering_rule)
     /// for the same registration for one lowering.
     #[inline]
     pub fn lowering_rule<N: Into<String>, R: LoweringRule + 'static>(mut self, operation_name: N, rule: R) -> Self {

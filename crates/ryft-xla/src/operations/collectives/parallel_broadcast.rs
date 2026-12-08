@@ -158,7 +158,7 @@ mod tests {
     use crate::lowering::tests::{shard_map_module, test_manual_mesh};
     use crate::operations::tests::{execute_inputs_on_cpu_devices, manual_mesh_2x2};
     use crate::tests::{cpu_client, test_compilation_options};
-    use crate::{ArrayTracer, ProgramLoweringExtension, ProgramLoweringOptions, TracedProgram, trace_with_context};
+    use crate::{ArrayTracer, LoweringOptions, ProgramLoweringExtension, TracedProgram, trace_with_context};
 
     #[cfg(feature = "cuda-13")]
     use crate::distributed::tests::{run_as_cuda_rank, run_cuda_rank_pair};
@@ -196,7 +196,7 @@ mod tests {
         let shardings = [sharded];
         let module = program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .without_pruning()
                 .with_input_types(&types)
                 .with_output_types(&types)
@@ -238,7 +238,7 @@ mod tests {
         assert!(matches!(
             program.to_mlir(
                 "main",
-                &ProgramLoweringOptions::new()
+                &LoweringOptions::new()
                     .without_pruning()
                     .with_input_types(&types)
                     .with_output_types(&types)
@@ -290,7 +290,7 @@ mod tests {
         )?;
         let module = program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .without_pruning()
                 .with_input_types(&input_types)
                 .with_output_types(&[input_types[0].clone()])
@@ -448,7 +448,7 @@ mod tests {
         let module = program
             .to_mlir(
                 "main",
-                &ProgramLoweringOptions::new()
+                &LoweringOptions::new()
                     .without_pruning()
                     .with_input_types(&types)
                     .with_output_types(&types)
@@ -490,7 +490,7 @@ mod tests {
             ArrayType::new_static(DataType::F32, [4]).with_sharding(sharded.clone())?,
         )?;
         assert_eq!(
-            traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
+            traced.to_rendered_mlir("main", &LoweringOptions::new())?,
             indoc! {"
                 module {
                   sdy.mesh @mesh = <[\"x\"=2, \"y\"=2]>

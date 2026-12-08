@@ -37,7 +37,7 @@ impl LowerableOperation for PlaceOperation {
         // because a compiled program has no observable buffer identity. A forced copy is still honored where it can be
         // observed. Every public output of an execution of the program is written to a new buffer that the execution
         // allocates, unless it is paired with a donated input whose buffers the caller gave up and no other handle can
-        // observe (refer to the donation pairing of `ProgramLoweringOptions::with_reference_states`), so no public
+        // observe (refer to the donation pairing of `LoweringOptions::with_reference_states`), so no public
         // output ever shares storage with an array that the caller holds. An eager placement is not lowered here, and
         // it applies the copy policy to its output itself (refer to `Session::bind` and `Session::place`).
         check_count!("input", input_values, 1, ProgramError);
@@ -155,8 +155,8 @@ mod tests {
     use crate::tests::{cpu_client, native_buffer_addresses, shard_values, values_from_bytes, values_to_bytes};
     use crate::{
         ArrayCompilationTracer, ArrayTracer, CompilationError, CompilationOptions, CompiledFunction, Constant,
-        FromPjrt, PlacementOptions, ProgramLoweringExtension, ProgramLoweringOptions, Session, TracedProgram, Type,
-        Value, compile, compile_statefully, trace,
+        FromPjrt, LoweringOptions, PlacementOptions, ProgramLoweringExtension, Session, TracedProgram, Type, Value,
+        compile, compile_statefully, trace,
     };
 
     use super::*;
@@ -225,7 +225,7 @@ mod tests {
         let traced: TracedProgram<ArrayType, ArrayType> =
             trace(move |input: ArrayTracer| input.place(&target, None).unwrap(), input_type.clone())?;
         assert_eq!(
-            traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
+            traced.to_rendered_mlir("main", &LoweringOptions::new())?,
             indoc! {r#"
                 module {
                   sdy.mesh @mesh = <["x"=2]>
@@ -245,7 +245,7 @@ mod tests {
         let traced: TracedProgram<ArrayType, ArrayType> =
             trace(move |input: ArrayTracer| input.place(&target, None).unwrap(), input_type)?;
         assert_eq!(
-            traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
+            traced.to_rendered_mlir("main", &LoweringOptions::new())?,
             indoc! {r#"
                 module {
                   sdy.mesh @mesh = <["x"=2]>
@@ -276,7 +276,7 @@ mod tests {
             ArrayType::new_static(DataType::F32, [4, 2]),
         )?;
         assert_eq!(
-            traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
+            traced.to_rendered_mlir("main", &LoweringOptions::new())?,
             indoc! {r#"
                 module {
                   sdy.mesh @mesh = <["x"=2]>
@@ -327,11 +327,11 @@ mod tests {
             .trim_end(),
         );
         assert_eq!(
-            copying.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
-            place(true)?.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
+            copying.to_rendered_mlir("main", &LoweringOptions::new())?,
+            place(true)?.to_rendered_mlir("main", &LoweringOptions::new())?,
         );
         assert_eq!(
-            copying.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
+            copying.to_rendered_mlir("main", &LoweringOptions::new())?,
             indoc! {r#"
                 module {
                   sdy.mesh @mesh = <["x"=2]>
@@ -387,11 +387,11 @@ mod tests {
             .trim_end(),
         );
         assert_eq!(
-            traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
-            place(None, true)?.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
+            traced.to_rendered_mlir("main", &LoweringOptions::new())?,
+            place(None, true)?.to_rendered_mlir("main", &LoweringOptions::new())?,
         );
         assert_eq!(
-            traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
+            traced.to_rendered_mlir("main", &LoweringOptions::new())?,
             indoc! {r#"
                 module {
                   sdy.mesh @mesh = <["x"=2]>
@@ -422,7 +422,7 @@ mod tests {
         let device = Device::new(0, 0);
         assert_eq!(
             place(PlacementRequest::Device { device, memory: Some(Memory::Device), layout: None })?
-                .to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
+                .to_rendered_mlir("main", &LoweringOptions::new())?,
             indoc! {r#"
                 module {
                   sdy.mesh @mesh = <["x"=1]>
@@ -441,7 +441,7 @@ mod tests {
             layout: Some(Layout::Tiled(TiledLayout::new(vec![0, 1], vec![]))),
         };
         assert_eq!(
-            place(target)?.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
+            place(target)?.to_rendered_mlir("main", &LoweringOptions::new())?,
             indoc! {r#"
                 module {
                   sdy.mesh @mesh = <["x"=1]>
@@ -463,7 +463,7 @@ mod tests {
             unreduced_type,
         )?;
         assert_eq!(
-            traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
+            traced.to_rendered_mlir("main", &LoweringOptions::new())?,
             indoc! {r#"
                 module {
                   sdy.mesh @mesh = <["x"=1]>
@@ -497,7 +497,7 @@ mod tests {
         let traced: TracedProgram<ArrayType, ArrayType> =
             trace(move |input: ArrayTracer| place_on(&input, &target).unwrap(), input_type)?;
         assert_eq!(
-            traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
+            traced.to_rendered_mlir("main", &LoweringOptions::new())?,
             indoc! {r#"
                 module {
                   sdy.mesh @mesh = <["x"=2]>
@@ -536,7 +536,7 @@ mod tests {
             ArrayType::new_static(DataType::F32, [4]),
         )?;
         assert_eq!(
-            traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
+            traced.to_rendered_mlir("main", &LoweringOptions::new())?,
             indoc! {r#"
                 module {
                   sdy.mesh @mesh = <["x"=2]>
@@ -593,7 +593,7 @@ mod tests {
             input_type,
         )?;
         assert_eq!(
-            traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
+            traced.to_rendered_mlir("main", &LoweringOptions::new())?,
             indoc! {r#"
                 module {
                   sdy.mesh @mesh = <["x"=2]>

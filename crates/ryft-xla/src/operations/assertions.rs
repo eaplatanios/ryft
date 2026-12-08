@@ -1729,8 +1729,8 @@ mod tests {
         test_compilation_options,
     };
     use crate::{
-        Array, CompilationOptions, CompiledProgram, Constant, Operation, PrintCapture, ProgramLoweringExtension,
-        ProgramLoweringOptions, RuntimeError, Session, StagedFunction,
+        Array, CompilationOptions, CompiledProgram, Constant, LoweringOptions, Operation, PrintCapture,
+        ProgramLoweringExtension, RuntimeError, Session, StagedFunction,
     };
 
     #[cfg(feature = "rocm-10")]
@@ -1876,7 +1876,7 @@ mod tests {
         assert_eq!(
             program.to_rendered_mlir(
                 "main",
-                &ProgramLoweringOptions::new()
+                &LoweringOptions::new()
                     .with_input_types(&[predicate_type.clone(), observation_type.clone()])
                     .with_output_types(&Vec::<ArrayType>::new()),
             )?,
@@ -2221,7 +2221,7 @@ mod tests {
         let program = builder.build::<Vec<Constant>, Vec<Constant>>(vec![], vec![Placeholder, Placeholder], vec![])?;
         let lowered = program.to_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .without_pruning()
                 .with_input_types(&vec![scalar_type.clone(), scalar_type])
                 .with_output_types(&Vec::<ArrayType>::new())
@@ -2327,7 +2327,7 @@ mod tests {
             vec![Placeholder, Placeholder],
             vec![Placeholder],
         )?;
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let module = program.to_rendered_mlir("main", &LoweringOptions::new())?;
 
         // The two gateway bounds checks and two explicit requirements share the assertion chain. The print receives
         // a separately created token, so it has no artificial dependency on either neighboring assertion.
@@ -2853,7 +2853,7 @@ mod tests {
             let program = discharged.program();
             let module = program.to_rendered_mlir(
                 "main",
-                &ProgramLoweringOptions::new()
+                &LoweringOptions::new()
                     .without_pruning()
                     .with_input_types(&input_types)
                     .with_output_types(&vec![vector(&retained)]),
@@ -2952,7 +2952,7 @@ mod tests {
             assert_eq!(jvp.to_string(), expected_jvp);
             let tangent_module = jvp.to_rendered_mlir(
                 "main",
-                &ProgramLoweringOptions::new()
+                &LoweringOptions::new()
                     .without_pruning()
                     .with_input_types(&vec![
                         input_types[0].clone(),
@@ -3881,7 +3881,7 @@ mod tests {
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![printed], vec![Placeholder; 2], vec![Placeholder])?;
         let module = program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .with_input_types(&[ArrayType::scalar(DataType::I64), array_type.clone()])
                 .with_output_types(&[array_type]),
         )?;
@@ -3978,7 +3978,7 @@ mod tests {
             vec![Placeholder; 4],
             vec![Placeholder; 2],
         )?;
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let module = program.to_rendered_mlir("main", &LoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {"

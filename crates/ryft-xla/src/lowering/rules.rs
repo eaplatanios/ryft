@@ -32,8 +32,8 @@ pub enum CompositeReplacement {
 /// for the instructions of one operation, by its name, or for the calls of one named composite, by the name of its
 /// definition. A rule sees an instruction through a [`LoweringRuleContext`], so it applies to the instructions of
 /// every program that the module lowers, including private functions over other operation families. Refer to
-/// [`ProgramLoweringOptions::with_lowering_rule`](crate::ProgramLoweringOptions::with_lowering_rule) and to
-/// [`ProgramLoweringOptions::with_named_composite_lowering_rule`](crate::ProgramLoweringOptions::with_named_composite_lowering_rule)
+/// [`LoweringOptions::with_lowering_rule`](crate::LoweringOptions::with_lowering_rule) and to
+/// [`LoweringOptions::with_named_composite_lowering_rule`](crate::LoweringOptions::with_named_composite_lowering_rule)
 /// for more information.
 pub trait LoweringRule: Send + Sync {
     /// Lowers the instruction of `context` to one or more StableHLO operations emitted into its block, and returns
@@ -215,7 +215,7 @@ pub(crate) mod tests {
     use ryft_core::NEG_OPERATION_NAME;
 
     use crate::lowering::LoweringError;
-    use crate::lowering::programs::{ProgramLoweringExtension, ProgramLoweringOptions};
+    use crate::lowering::programs::{LoweringOptions, ProgramLoweringExtension};
     use crate::lowering::tests::{neg_branch, test_vector_type, unproject_plain_program};
     use crate::operations::composites::tests::SquareLoweringRule;
 
@@ -306,16 +306,16 @@ pub(crate) mod tests {
               }
             }
         "};
-        assert_eq!(program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap(), lowered);
+        assert_eq!(program.to_rendered_mlir("main", &LoweringOptions::new()).unwrap(), lowered);
 
         // A rule that defers to the operation family changes nothing, and a rule for another operation is not used.
-        let options = ProgramLoweringOptions::new().with_lowering_rule(NEG_OPERATION_NAME, DefaultLoweringRule);
+        let options = LoweringOptions::new().with_lowering_rule(NEG_OPERATION_NAME, DefaultLoweringRule);
         assert_eq!(program.to_rendered_mlir("main", &options).unwrap(), lowered);
-        let options = ProgramLoweringOptions::new().with_lowering_rule("add", IdentityLoweringRule);
+        let options = LoweringOptions::new().with_lowering_rule("add", IdentityLoweringRule);
         assert_eq!(program.to_rendered_mlir("main", &options).unwrap(), lowered);
 
         // A rule replaces the lowering of the instructions of its operation.
-        let options = ProgramLoweringOptions::new().with_lowering_rule(NEG_OPERATION_NAME, IdentityLoweringRule);
+        let options = LoweringOptions::new().with_lowering_rule(NEG_OPERATION_NAME, IdentityLoweringRule);
         assert_eq!(
             program.to_rendered_mlir("main", &options).unwrap(),
             indoc! {"

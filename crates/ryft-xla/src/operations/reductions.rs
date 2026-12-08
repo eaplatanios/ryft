@@ -1007,8 +1007,8 @@ mod tests {
     use crate::sessions::tests::{domain_mesh, read_first_shard, replicated_vector_type, two_device_mesh};
     use crate::tests::{cpu_client, execution_client, replicated_array, values_from_bytes, values_to_bytes};
     use crate::{
-        Array, ArrayConstant, CompilationOptions, CompiledFunction, ProgramLoweringExtension, ProgramLoweringOptions,
-        Session, compile,
+        Array, ArrayConstant, CompilationOptions, CompiledFunction, LoweringOptions, ProgramLoweringExtension, Session,
+        compile,
     };
 
     use super::*;
@@ -1576,7 +1576,7 @@ mod tests {
             vec![Placeholder],
         )?;
         assert!(matches!(
-            unproject_plain_program(program).to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning()),
+            unproject_plain_program(program).to_rendered_mlir("main", &LoweringOptions::new().without_pruning()),
             Err(Error::Lowering(LoweringError::UnsupportedOperation { reason, .. }))
                 if reason == "`reduce` with kind `log_sum_exp` requires a format with negative infinity but got \
                               `f8e4m3fn`",
@@ -2156,7 +2156,7 @@ mod tests {
                 vec![Placeholder],
             )?;
             Ok(unproject_plain_program(program)
-                .to_mlir("main", &ProgramLoweringOptions::new().with_target_platform(Some("cuda")))?
+                .to_mlir("main", &LoweringOptions::new().with_target_platform(Some("cuda")))?
                 .into_stable_hlo())
         };
         assert_eq!(
@@ -2426,7 +2426,7 @@ mod tests {
             Ok(unproject_plain_program(program)
                 .to_mlir(
                     "main",
-                    &ProgramLoweringOptions::new()
+                    &LoweringOptions::new()
                         .without_pruning()
                         .with_input_types(&vec![input_type])
                         .with_output_types(&vec![output_type])
@@ -2543,7 +2543,7 @@ mod tests {
             Ok(unproject_plain_program(program)
                 .to_mlir(
                     "main",
-                    &ProgramLoweringOptions::new()
+                    &LoweringOptions::new()
                         .without_pruning()
                         .with_input_types(&vec![input_type])
                         .with_output_types(&vec![output_type])
@@ -2627,8 +2627,8 @@ mod tests {
             vec![Placeholder],
             vec![Placeholder],
         )?;
-        let stablehlo = unproject_plain_program(program)
-            .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?;
+        let stablehlo =
+            unproject_plain_program(program).to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?;
         assert_eq!(
             stablehlo,
             indoc! {r#"
@@ -2664,7 +2664,7 @@ mod tests {
             vec![Placeholder],
         )?;
         assert!(matches!(
-            unproject_plain_program(program).to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning()),
+            unproject_plain_program(program).to_rendered_mlir("main", &LoweringOptions::new().without_pruning()),
             Err(Error::Lowering(LoweringError::UnsupportedOperation { reason, .. }))
                 if reason == "`reduce` mean over dynamically sized axis 0",
         ));
@@ -2857,7 +2857,7 @@ mod tests {
         let program =
             builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(outputs, vec![Placeholder], vec![Placeholder])?;
         let program = unproject_plain_program(program);
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let module = program.to_rendered_mlir("main", &LoweringOptions::new())?;
 
         assert_eq!(
             module,
@@ -2906,7 +2906,7 @@ mod tests {
         let program =
             builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(outputs, vec![Placeholder], vec![Placeholder])?;
         let program = unproject_plain_program(program);
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let module = program.to_rendered_mlir("main", &LoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {r#"

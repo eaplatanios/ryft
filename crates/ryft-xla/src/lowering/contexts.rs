@@ -1210,8 +1210,8 @@ mod tests {
     use crate::sessions::tests::{domain_mesh, f32_scalar};
     use crate::tests::{cpu_client, mixed_axis_matrix_type, mixed_axis_mesh};
     use crate::{
-        ArrayTracer, ProgramLoweringExtension, ProgramLoweringOptions, RetainedArray, RuntimeError, Session,
-        TracedProgram, Tracer, Type, trace,
+        ArrayTracer, LoweringOptions, ProgramLoweringExtension, RetainedArray, RuntimeError, Session, TracedProgram,
+        Tracer, Type, trace,
     };
 
     use super::*;
@@ -1823,7 +1823,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            traced.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap(),
+            traced.to_rendered_mlir("main", &LoweringOptions::new()).unwrap(),
             indoc! {r#"
                 module {
                   sdy.mesh @mesh = <["x"=4]>

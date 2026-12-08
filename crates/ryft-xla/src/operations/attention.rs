@@ -1187,7 +1187,7 @@ mod tests {
 
     use crate::sessions::tests::domain_mesh;
     use crate::tests::{cpu_client, execution_client, replicated_array, values_to_bytes};
-    use crate::{Array, ProgramLoweringExtension, ProgramLoweringOptions, Session, Tracer};
+    use crate::{Array, LoweringOptions, ProgramLoweringExtension, Session, Tracer};
 
     #[cfg(feature = "cuda-13")]
     use crate::Platform;
@@ -1326,7 +1326,7 @@ mod tests {
         program
             .to_mlir(
                 "main",
-                &ProgramLoweringOptions::new()
+                &LoweringOptions::new()
                     .without_pruning()
                     .with_input_types(input_types)
                     .with_output_types(output_types)
@@ -1977,7 +1977,7 @@ mod tests {
             input_types.clone(),
             2,
         );
-        let module = program.0.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        let module = program.0.to_rendered_mlir("main", &LoweringOptions::new()).unwrap();
         assert_eq!(module.matches("func.func private @ryft.dot_product_attention.v1(").count(), 1);
         assert_eq!(module.matches("call @ryft.dot_product_attention.v1(").count(), 2);
         assert_eq!(module.matches("stablehlo.dot_general").count(), 2);

@@ -46,7 +46,7 @@ mod tests {
     use crate::tests::{
         execution_client, replicated_array, test_compilation_options, values_from_bytes, values_to_bytes,
     };
-    use crate::{ArrayConstant, ArrayTypeLoweringExtension, ProgramLoweringExtension, ProgramLoweringOptions, Session};
+    use crate::{ArrayConstant, ArrayTypeLoweringExtension, LoweringOptions, ProgramLoweringExtension, Session};
 
     use super::*;
 
@@ -62,8 +62,7 @@ mod tests {
             vec![Placeholder],
         )?;
         assert_eq!(
-            unproject_plain_program(program)
-                .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?,
+            unproject_plain_program(program).to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?,
             indoc! {r#"
             module {
               func.func @main(%arg0: tensor<2x3x4xf32>) -> tensor<4x2x3xf32> {
@@ -109,8 +108,8 @@ mod tests {
             vec![Placeholder; 2],
             vec![Placeholder; 2],
         )?;
-        let module = unproject_plain_program(program)
-            .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?;
+        let module =
+            unproject_plain_program(program).to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?;
         let client = execution_client();
         let executable = client
             .compile(&PjrtProgram::Mlir { bytecode: module.into_bytes() }, &test_compilation_options(client, None))?;

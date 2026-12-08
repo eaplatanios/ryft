@@ -35,11 +35,10 @@ use crate::arrays::retained::SessionConstant;
 use crate::compilation::options::{ClientShardyExtension, PjrtCompilationOptionsExtension};
 use crate::compilation::programs::OutputDeviceAssignment;
 use crate::{
-    Array, ArrayCompilationTracer, ArrayTypeLoweringExtension, CompilationError, CompilationOptions, Constant,
-    EXPORTED_CALL_OPERATION_NAME, Error, ExecutableFunction, ExportedCallOperation, HostConstant, LogicalMeshExtension,
-    LoweredProgram, MlirProgram, MlirProgramBoundaryMapping, OpenDimensions, Operation, ProgramBoundarySide,
-    ProgramInvocationMetadata, RuntimeRequirement, SHARDY_MESH_SYMBOL_NAME, Session, ShardingExtension, StagedFunction,
-    Type, Value,
+    Array, ArrayCompilationTracer, ArrayTypeLoweringExtension, BoundaryMapping, BoundarySide, CompilationError,
+    CompilationOptions, Constant, EXPORTED_CALL_OPERATION_NAME, Error, ExecutableFunction, ExportedCallOperation,
+    HostConstant, InvocationMetadata, LogicalMeshExtension, LoweredProgram, MlirProgram, OpenDimensions, Operation,
+    RuntimeRequirement, SHARDY_MESH_SYMBOL_NAME, Session, ShardingExtension, StagedFunction, Type, Value,
 };
 
 use super::ExportError;
@@ -134,7 +133,7 @@ pub struct ExportedFunction {
     hidden_inputs: Vec<HostConstant>,
 
     /// Mapping between the logical values and the slots of the entry function of the module.
-    boundary_mapping: MlirProgramBoundaryMapping,
+    boundary_mapping: BoundaryMapping,
 
     /// Canonical runtime contracts that executions of the module need.
     runtime_requirements: Vec<RuntimeRequirement>,
@@ -203,7 +202,7 @@ impl ExportedFunction {
         input_structure: StructurePaths,
         output_structure: StructurePaths,
         hidden_inputs: Vec<HostConstant>,
-        boundary_mapping: MlirProgramBoundaryMapping,
+        boundary_mapping: BoundaryMapping,
         runtime_requirements: Vec<RuntimeRequirement>,
         platforms: Vec<String>,
         mesh: LogicalMesh,
@@ -458,7 +457,7 @@ impl ExportedFunction {
 
     /// Returns the mapping between the logical values and the slots of the entry function of the module.
     #[inline]
-    pub(crate) fn boundary_mapping(&self) -> &MlirProgramBoundaryMapping {
+    pub(crate) fn boundary_mapping(&self) -> &BoundaryMapping {
         &self.boundary_mapping
     }
 
@@ -1200,8 +1199,8 @@ impl Session {
         Output: Parameterized<ArrayType>,
         Output::Family: ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
     {
-        exported.input_structure().validate_structure(ProgramBoundarySide::Input, input_structure)?;
-        exported.output_structure().validate_structure(ProgramBoundarySide::Output, &output_structure)?;
+        exported.input_structure().validate_structure(BoundarySide::Input, input_structure)?;
+        exported.output_structure().validate_structure(BoundarySide::Output, &output_structure)?;
         if mesh.device_count() != exported.device_count() {
             return Err(ExportError::DeviceCountMismatch {
                 expected: exported.device_count(),
@@ -1250,7 +1249,7 @@ impl Session {
         );
         self.client().resolve_shardy_debug_options(&mut compilation_options);
         self.resolve_multi_process_gpu_options(&mesh, &mut compilation_options);
-        let invocation = ProgramInvocationMetadata::new(
+        let invocation = InvocationMetadata::new(
             compilation_options,
             mesh.clone(),
             exported.logical_input_types().into(),
@@ -1387,7 +1386,7 @@ impl StructurePaths {
 
     /// Validates that these paths, which a record of an exported function provides, are those of a structure with
     /// `leaf_count` leaves, so that they start with the root path and each leaf path is a node path.
-    pub(super) fn validate(&self, side: ProgramBoundarySide, leaf_count: usize) -> Result<(), Error> {
+    pub(super) fn validate(&self, side: BoundarySide, leaf_count: usize) -> Result<(), Error> {
         if self.leaf_paths.len() != leaf_count
             || self.node_paths.first().is_none_or(|path| !path.is_empty())
             || self.leaf_paths.iter().any(|path| !self.node_paths.contains(path))
@@ -1404,7 +1403,7 @@ impl StructurePaths {
     /// paths, which `side` names in the error.
     fn validate_structure<S: Parameterized<Placeholder>>(
         &self,
-        side: ProgramBoundarySide,
+        side: BoundarySide,
         structure: &S,
     ) -> Result<(), Error> {
         let paths = Self::new(structure);
@@ -2344,7 +2343,7 @@ mod tests {
         assert_eq!(
             load((vec![Placeholder], vec![Placeholder; 2]), Choice::First(Placeholder)),
             Err(Error::Export(ExportError::StructureMismatch {
-                side: ProgramBoundarySide::Input,
+                side: BoundarySide::Input,
                 reason: "leaf 1 has the path `$.1[0]`, but the exported leaf has the path `$.0[1]`".to_string(),
             })),
         );
@@ -2353,7 +2352,7 @@ mod tests {
         assert_eq!(
             load((vec![Placeholder; 2], vec![Placeholder]), Choice::Second(Placeholder)),
             Err(Error::Export(ExportError::StructureMismatch {
-                side: ProgramBoundarySide::Output,
+                side: BoundarySide::Output,
                 reason: "leaf 0 has the path `$.Second.0`, but the exported leaf has the path `$.First.0`".to_string(),
             })),
         );

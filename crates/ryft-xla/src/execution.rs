@@ -39,9 +39,8 @@ use crate::sessions::effects::{EffectReservation, validate_effect_dispatch};
 use crate::sessions::synchronization::WorkReservation;
 use crate::types::DataTypeExtension;
 use crate::{
-    Array, ArrayError, ArrayShard, CompilationError, CompiledProgram, Error, ExecutionResources, FromPjrt,
-    MlirProgramBoundaryMapping, ProgramBoundaryPosition, ProgramBoundarySide, ProgramInvocationMetadata, Session,
-    ToPjrt, Type, Value,
+    Array, ArrayError, ArrayShard, BoundaryMapping, BoundaryPosition, BoundarySide, CompilationError, CompiledProgram,
+    Error, ExecutionResources, FromPjrt, InvocationMetadata, Session, ToPjrt, Type, Value,
 };
 
 /// Represents errors produced while invoking a [`CompiledProgram`]. The failures of waiting for submitted work and of
@@ -49,7 +48,7 @@ use crate::{
 ///
 /// The index of [`Self::CommittedInputDeviceMismatch`] counts the public inputs from zero, and the index of an input
 /// array is its position among the arrays that an [`ExecutionArguments`] was created from. The other variants name an
-/// input by its [`ProgramBoundaryPosition`], which tells a public input from a capture.
+/// input by its [`BoundaryPosition`], which tells a public input from a capture.
 /// [`Self::MissingDeviceOrderedIo`] concerns only devices that each run the whole program, because a program that is
 /// partitioned across its devices runs its ordered effects on the first of them. [`Self::AsynchronousFailure`] also
 /// reports invocations that have no external reference state.
@@ -65,7 +64,7 @@ pub enum ExecutionError {
     CommittedInputDeviceMismatch { index: usize, expected: Vec<DeviceId>, actual: Vec<DeviceId> },
 
     #[error("{position} belongs to a different PJRT client than the execution")]
-    InputClientMismatch { position: ProgramBoundaryPosition },
+    InputClientMismatch { position: BoundaryPosition },
 
     #[error("input array #{index} belongs to a different PJRT client than the first input array")]
     InputArrayClientMismatch { index: usize },
@@ -76,7 +75,7 @@ pub enum ExecutionError {
          onto a sharding without unreduced axes), or place it over explicit mesh axes, before a compiled function \
          or an eager operation receives it"
     )]
-    UnreducedAutoAxisInput { position: ProgramBoundaryPosition, axes: Vec<String> },
+    UnreducedAutoAxisInput { position: BoundaryPosition, axes: Vec<String> },
 
     #[error(
         "{position} is placed as `{actual}`, but the executable receives it as `{expected}`, whose pending reduction \
@@ -84,7 +83,7 @@ pub enum ExecutionError {
          `Array::to_placement` onto a sharding without unreduced axes) or pass the input with the pending reduction \
          that the executable declares"
     )]
-    PendingReductionMismatch { position: ProgramBoundaryPosition, expected: Box<Sharding>, actual: Box<Sharding> },
+    PendingReductionMismatch { position: BoundaryPosition, expected: Box<Sharding>, actual: Box<Sharding> },
 
     #[error("input array #{index} has no addressable shard for device {device_id}")]
     MissingInputShard { index: usize, device_id: DeviceId },
@@ -116,7 +115,7 @@ pub enum ExecutionError {
 /// Execution metadata of a [`CompiledProgram`] that does not depend on the values that it is called with. It is
 /// computed once when the program is compiled or loaded, so that each execution only reads it instead of re-deriving
 /// physical types, device assignments, donation requests, and output placements, and instead of querying PJRT.
-pub(crate) struct ProgramExecutionMetadata {
+pub(crate) struct ExecutionMetadata {
     /// Logical input index of each executable array input, excluding hidden extent scalars and tokens.
     executable_input_logical_indices: Vec<usize>,
 
@@ -144,17 +143,17 @@ pub(crate) struct ProgramExecutionMetadata {
 
     /// One scalar `i32` buffer per addressable device, in execution order, that holds the index of the target platform
     /// of an executable whose module was lowered for several platforms (refer to
-    /// [`MlirProgramBoundaryMapping::platform_index_input_index`]), or [`None`] when no index was provided.
+    /// [`BoundaryMapping::platform_index_input_index`]), or [`None`] when no index was provided.
     platform_index_buffers: Option<Vec<Arc<Buffer<'static>>>>,
 }
 
-impl ProgramExecutionMetadata {
+impl ExecutionMetadata {
     /// Computes the execution metadata of a program loaded as `executable`. Returns its logical output types with the
     /// layouts selected by the compiler when at least one public output requests an automatic layout and has an
     /// executable output.
     pub(crate) fn new(
         executable: &LoadedExecutable<'_>,
-        invocation: &ProgramInvocationMetadata,
+        invocation: &InvocationMetadata,
     ) -> Result<(Self, Option<Arc<[ArrayType]>>), Error> {
         let logical_input_types = invocation.logical_input_types();
         let logical_output_types = invocation.logical_output_types();
@@ -215,11 +214,11 @@ impl ProgramExecutionMetadata {
         // types.
         for (side, types, layouts) in [
             (
-                ProgramBoundarySide::Input,
+                BoundarySide::Input,
                 executable_input_types.as_slice(),
                 executable_input_layouts.as_deref().unwrap_or_default(),
             ),
-            (ProgramBoundarySide::Output, executable_output_types.as_slice(), executable_output_layouts.as_slice()),
+            (BoundarySide::Output, executable_output_types.as_slice(), executable_output_layouts.as_slice()),
         ] {
             for (index, array_type) in types.iter().enumerate() {
                 if let Some(expected) = array_type.layout() {
@@ -237,7 +236,7 @@ impl ProgramExecutionMetadata {
         let mut resolved_logical_output_types = None;
         for (logical_index, executable_index) in automatic_outputs {
             let output_type = &logical_output_types[logical_index];
-            let layout = read_layout(&executable_output_layouts, ProgramBoundarySide::Output, executable_index)?;
+            let layout = read_layout(&executable_output_layouts, BoundarySide::Output, executable_index)?;
             // The ABI of bounded dynamic outputs uses `SliceToDynamic` and requires row-major dimension order.
             if output_type.static_shape().is_none()
                 && !matches!(&layout, Layout::Tiled(tiled)
@@ -286,7 +285,7 @@ impl ProgramExecutionMetadata {
         // Keep the logical declarations unchanged so they still admit other representations.
         if let Some(executable_input_layouts) = &executable_input_layouts {
             for (index, array_type) in executable_input_types.iter_mut().enumerate() {
-                let layout = read_layout(executable_input_layouts, ProgramBoundarySide::Input, index)?;
+                let layout = read_layout(executable_input_layouts, BoundarySide::Input, index)?;
                 *array_type = array_type.clone().with_layout(layout);
             }
         }
@@ -350,7 +349,7 @@ impl ProgramExecutionMetadata {
 
     /// Returns this metadata with `platform_index` as the index of the target platform that executes the executable,
     /// which every execution passes after the ordered I/O token (refer to
-    /// [`MlirProgramBoundaryMapping::platform_index_input_index`]) as one scalar `i32` buffer per addressable device.
+    /// [`BoundaryMapping::platform_index_input_index`]) as one scalar `i32` buffer per addressable device.
     /// The buffers are uploaded once through `client`, which must own the executable, and they are never donated.
     pub(crate) fn with_platform_index(
         mut self,
@@ -381,8 +380,8 @@ impl ProgramExecutionMetadata {
         default_memory_kind: impl FnOnce() -> Result<Option<String>, PjrtError>,
     ) -> Result<bool, Error> {
         let sides = [
-            (ProgramBoundarySide::Input, executable_input_types, executable_input_memory_kinds),
-            (ProgramBoundarySide::Output, executable_output_types, executable_output_memory_kinds),
+            (BoundarySide::Input, executable_input_types, executable_input_memory_kinds),
+            (BoundarySide::Output, executable_output_types, executable_output_memory_kinds),
         ];
         let default_memory_kind = if sides.iter().any(|(_, types, kinds)| {
             kinds.is_some() && types.iter().any(|array_type| array_type.memory() == Memory::Device)
@@ -408,7 +407,7 @@ impl ProgramExecutionMetadata {
                     Memory::Device => match default_memory_kind.as_deref() {
                         Some(kind) => kind,
                         None => {
-                            if side == ProgramBoundarySide::Output {
+                            if side == BoundarySide::Output {
                                 verified_output_memories = false;
                             }
                             continue;
@@ -604,7 +603,7 @@ impl Session {
         let foreign = |input: Option<&Array>| input.is_some_and(|input| !std::ptr::eq(input.client(), self.client()));
         match logical_inputs.into_iter().position(foreign) {
             Some(index) => Err(Error::Execution(ExecutionError::InputClientMismatch {
-                position: ProgramBoundaryPosition::from_logical_input(index, capture_count),
+                position: BoundaryPosition::from_logical_input(index, capture_count),
             })),
             None => Ok(()),
         }
@@ -983,7 +982,7 @@ impl Session {
                              of the function introduces a pending reduction along the mesh axes {:?}, which padding \
                              does not support; pass it at its bound or declare the input without the pending \
                              reduction",
-                            ProgramBoundaryPosition::from_logical_input(logical_input_index, capture_count),
+                            BoundaryPosition::from_logical_input(logical_input_index, capture_count),
                             actual_shape.as_slice(),
                             bound_shape.as_slice(),
                             expected.unreduced_axes(),
@@ -1361,7 +1360,7 @@ impl Session {
     ///   - `boundary_mapping`: Boundary mapping of the program.
     ///   - `capture_count`: Number of leading `logical_inputs` that are captures, used to identify them in diagnostics.
     ///   - `executable_input_types`: Physical types of the executable array inputs of the program (refer to
-    ///     [`MlirProgramBoundaryMapping::executable_input_types`]).
+    ///     [`BoundaryMapping::executable_input_types`]).
     ///   - `logical_input_types`: Runtime type of each logical input before placement and padding.
     ///   - `logical_inputs`: Captures followed by public inputs.
     ///
@@ -1374,7 +1373,7 @@ impl Session {
     fn materialize_bounded_dynamic_inputs(
         &self,
         mesh: &DeviceMesh,
-        boundary_mapping: &MlirProgramBoundaryMapping,
+        boundary_mapping: &BoundaryMapping,
         capture_count: usize,
         executable_input_types: &[ArrayType],
         logical_input_types: &[ArrayType],
@@ -1391,7 +1390,7 @@ impl Session {
             {
                 continue;
             }
-            let position = ProgramBoundaryPosition::from_logical_input(logical_input_index, capture_count);
+            let position = BoundaryPosition::from_logical_input(logical_input_index, capture_count);
             let executable_input_index = boundary_mapping.input_mapping()[logical_input_index].unwrap();
             let physical_type = &executable_input_types[executable_input_index];
             let physical_shape = physical_type.static_shape().ok_or_else(|| ProgramError::InvalidArgument {
@@ -1598,7 +1597,7 @@ impl Session {
 
     /// Reconstructs selected logical outputs from one submitted execution's output buffers. The outputs are
     /// [committed](Array::is_committed) when `commitment` records a committed public input. The arrays that the
-    /// program captures never commit them. The outputs that `ProgramInvocationMetadata::logical_committed_outputs`
+    /// program captures never commit them. The outputs that `InvocationMetadata::logical_committed_outputs`
     /// flags (e.g., the public outputs of a program that requests a placement explicitly or of a function compiled
     /// for a named mesh, or all of them when the program runs on more than one device, refer to
     /// `commits_public_outputs`) are committed in either case, which both the plain and the stateful execution paths
@@ -1839,10 +1838,8 @@ impl Session {
                     unreachable!("the kind of every input was validated above")
                 };
                 let reference = reference.handle();
-                let position = ProgramBoundaryPosition::from_logical_input(
-                    logical_input_index,
-                    program.invocation().capture_count(),
-                );
+                let position =
+                    BoundaryPosition::from_logical_input(logical_input_index, program.invocation().capture_count());
                 let executable_input_index =
                     program.invocation().boundary_mapping().input_mapping()[logical_input_index].unwrap();
                 let expected_sharding = &program.invocation().executable_input_shardings()[executable_input_index];
@@ -1950,7 +1947,7 @@ impl Session {
                         return Err(Error::from(ProgramError::InvalidArgument {
                             message: format!(
                                 "external state {} reference mesh does not match the compiled device mesh",
-                                ProgramBoundaryPosition::from_logical_input(
+                                BoundaryPosition::from_logical_input(
                                     logical_input_index,
                                     program.invocation().capture_count(),
                                 ),
@@ -2289,7 +2286,7 @@ pub(crate) fn validate_input_reduction(
     if same_reduction(sharding, expected) {
         return Ok(());
     }
-    let position = ProgramBoundaryPosition::from_logical_input(logical_input_index, capture_count);
+    let position = BoundaryPosition::from_logical_input(logical_input_index, capture_count);
     let without_auto_axes = sharding.without_auto_reduction_axes();
     if !same_reduction(&without_auto_axes, expected) {
         return Err(Error::Execution(ExecutionError::PendingReductionMismatch {
@@ -2808,14 +2805,14 @@ pub(crate) mod tests {
         // A pending reduction over auto mesh axes names the position of the rejected array at the program boundary.
         let error = |position| ExecutionError::UnreducedAutoAxisInput { position, axes: vec!["x".to_string()] };
         assert_eq!(
-            error(ProgramBoundaryPosition::Input(0)).to_string(),
+            error(BoundaryPosition::Input(0)).to_string(),
             "input 0 is unreduced along the mesh axes [\"x\"], which the executable cannot receive because a staged \
              type does not record a pending reduction over auto mesh axes; reduce it (e.g., with `Array::to_placement` \
              onto a sharding without unreduced axes), or place it over explicit mesh axes, before a compiled function \
              or an eager operation receives it",
         );
         assert_eq!(
-            error(ProgramBoundaryPosition::Capture(1)).to_string(),
+            error(BoundaryPosition::Capture(1)).to_string(),
             "capture 1 is unreduced along the mesh axes [\"x\"], which the executable cannot receive because a staged \
              type does not record a pending reduction over auto mesh axes; reduce it (e.g., with `Array::to_placement` \
              onto a sharding without unreduced axes), or place it over explicit mesh axes, before a compiled function \
@@ -2824,7 +2821,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_program_execution_metadata_new() {
+    fn test_execution_metadata_new() {
         let client = cpu_client(4);
         let mesh = domain_mesh(client, "x", 4);
         let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
@@ -2876,7 +2873,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_program_execution_metadata_new_without_declared_output_placement() {
+    fn test_execution_metadata_new_without_declared_output_placement() {
         let client = cpu_client(4);
         let mesh = domain_mesh(client, "x", 4);
         let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
@@ -2907,7 +2904,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_program_execution_metadata_new_rejects_compilation_options_with_conflicting_layouts() {
+    fn test_execution_metadata_new_rejects_compilation_options_with_conflicting_layouts() {
         let client = execution_client();
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
@@ -2957,7 +2954,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_program_execution_metadata_new_rejects_compilation_options_with_conflicting_memories() {
+    fn test_execution_metadata_new_rejects_compilation_options_with_conflicting_memories() {
         // CPU compiles the conflicting memory overrides, so this exercises validation of the compiled ABI, whereas CUDA
         // can reject them during compilation.
         let client = cpu_client(1);
@@ -2983,10 +2980,10 @@ pub(crate) mod tests {
             session.compile_program(&lowered.with_pjrt_compilation_options(compilation_options))
         };
         for (r#type, argument_shape, result_shape, side, expected, actual) in [
-            (&host_type, &device_shape, &host_shape, ProgramBoundarySide::Input, "pinned_host", "device"),
-            (&device_type, &host_shape, &device_shape, ProgramBoundarySide::Input, "device", "pinned_host"),
-            (&host_type, &host_shape, &device_shape, ProgramBoundarySide::Output, "pinned_host", "device"),
-            (&device_type, &device_shape, &host_shape, ProgramBoundarySide::Output, "device", "pinned_host"),
+            (&host_type, &device_shape, &host_shape, BoundarySide::Input, "pinned_host", "device"),
+            (&device_type, &host_shape, &device_shape, BoundarySide::Input, "device", "pinned_host"),
+            (&host_type, &host_shape, &device_shape, BoundarySide::Output, "pinned_host", "device"),
+            (&device_type, &device_shape, &host_shape, BoundarySide::Output, "device", "pinned_host"),
         ] {
             let Err(error) = compile(r#type, argument_shape, result_shape) else {
                 panic!("conflicting executable memory unexpectedly accepted");
@@ -3014,7 +3011,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_program_execution_metadata_with_platform_index() {
+    fn test_execution_metadata_with_platform_index() {
         let client = cpu_client(1);
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
@@ -3051,26 +3048,26 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_program_execution_metadata_validate_memory_kinds() {
+    fn test_execution_metadata_validate_memory_kinds() {
         let device = [ArrayType::scalar(DataType::F32)];
         let host = [device[0].clone().with_memory(Memory::Host { pinned: true })];
         let host_kinds = [Cow::Borrowed("pinned_host")];
         let unexpected_query = || panic!("unexpected default memory query");
 
         // No default memory is needed for an absent input report, an empty boundary, or explicit host memory.
-        let validate = ProgramExecutionMetadata::validate_memory_kinds;
+        let validate = ExecutionMetadata::validate_memory_kinds;
         assert_eq!(validate(&[], Some(&[]), &[], Some(&[]), unexpected_query), Ok(true));
         assert_eq!(validate(&device, None, &host, Some(&host_kinds), unexpected_query), Ok(true));
     }
 
     #[test]
-    fn test_program_execution_metadata_validate_memory_kinds_without_default_memory() {
+    fn test_execution_metadata_validate_memory_kinds_without_default_memory() {
         let device = [ArrayType::scalar(DataType::F32)];
         let host = [device[0].clone().with_memory(Memory::Host { pinned: true })];
         let device_kinds = [Cow::Borrowed("device")];
         let host_kinds = [Cow::Borrowed("pinned_host")];
         let unsupported = || Err(PjrtError::unimplemented("default memory is unavailable"));
-        let validate = ProgramExecutionMetadata::validate_memory_kinds;
+        let validate = ExecutionMetadata::validate_memory_kinds;
 
         // An unverified device input does not prevent planning a verified host output.
         assert_eq!(validate(&device, Some(&device_kinds), &host, Some(&host_kinds), unsupported), Ok(true));
@@ -3082,7 +3079,7 @@ pub(crate) mod tests {
         assert_eq!(
             validate(&device, Some(&device_kinds), &host, Some(&device_kinds), unsupported),
             Err(CompilationError::ExecutableMemoryKindMismatch {
-                side: ProgramBoundarySide::Output,
+                side: BoundarySide::Output,
                 index: 0,
                 expected: "pinned_host".to_string(),
                 actual: "device".to_string(),
@@ -3092,13 +3089,7 @@ pub(crate) mod tests {
         let error = PjrtError::aborted("default memory query failed");
         let failing_query = || Err(error.clone());
         assert_eq!(
-            ProgramExecutionMetadata::validate_memory_kinds(
-                &[],
-                Some(&[]),
-                &device,
-                Some(&device_kinds),
-                failing_query,
-            ),
+            ExecutionMetadata::validate_memory_kinds(&[], Some(&[]), &device, Some(&device_kinds), failing_query,),
             Err(Error::Pjrt(error)),
         );
     }
@@ -3635,13 +3626,11 @@ pub(crate) mod tests {
         assert_eq!(session.validate_input_clients([None, Some(&own)], 1), Ok(()));
         assert_eq!(
             session.validate_input_clients([Some(&own), None, Some(&foreign)], 1),
-            Err(Error::Execution(ExecutionError::InputClientMismatch { position: ProgramBoundaryPosition::Input(1) })),
+            Err(Error::Execution(ExecutionError::InputClientMismatch { position: BoundaryPosition::Input(1) })),
         );
         assert_eq!(
             session.validate_input_clients([Some(&foreign), Some(&foreign)], 1),
-            Err(Error::Execution(ExecutionError::InputClientMismatch {
-                position: ProgramBoundaryPosition::Capture(0),
-            })),
+            Err(Error::Execution(ExecutionError::InputClientMismatch { position: BoundaryPosition::Capture(0) })),
         );
     }
 
@@ -3660,10 +3649,8 @@ pub(crate) mod tests {
         assert_eq!(foreign_mesh, mesh);
         let local = f32_scalar(&session, &mesh, 1.0);
         let foreign = f32_scalar(&other_session, &foreign_mesh, 2.0);
-        let input_error =
-            Error::from(ExecutionError::InputClientMismatch { position: ProgramBoundaryPosition::Input(0) });
-        let capture_error =
-            Error::from(ExecutionError::InputClientMismatch { position: ProgramBoundaryPosition::Capture(0) });
+        let input_error = Error::from(ExecutionError::InputClientMismatch { position: BoundaryPosition::Input(0) });
+        let capture_error = Error::from(ExecutionError::InputClientMismatch { position: BoundaryPosition::Capture(0) });
 
         // A program with one capture and one public input, which enter it as hidden and public inputs.
         let scalar_type = replicated_scalar_type(&mesh, DataType::F32);
@@ -3700,7 +3687,7 @@ pub(crate) mod tests {
             CompilationOptions::new(mesh.clone()),
         )
         .unwrap();
-        let second_error = ExecutionError::InputClientMismatch { position: ProgramBoundaryPosition::Input(1) };
+        let second_error = ExecutionError::InputClientMismatch { position: BoundaryPosition::Input(1) };
         assert_eq!(
             add.executable().execute(&session, (local.clone(), foreign.clone())).err(),
             Some(Error::from(second_error.clone())),
@@ -4510,7 +4497,7 @@ pub(crate) mod tests {
             // returned with its reduction state erased.
             let pending = input(&replicated.clone().with_unreduced_axes(["d"]).unwrap());
             let error = ExecutionError::UnreducedAutoAxisInput {
-                position: ProgramBoundaryPosition::Input(0),
+                position: BoundaryPosition::Input(0),
                 axes: vec!["d".to_string()],
             };
             assert_eq!(
@@ -5261,7 +5248,7 @@ pub(crate) mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
         let declared_type = bounded_vector_type(Sharding::replicated(mesh.logical_mesh().clone(), 1));
-        let boundary_mapping = MlirProgramBoundaryMapping::new(std::slice::from_ref(&declared_type), &[]);
+        let boundary_mapping = BoundaryMapping::new(std::slice::from_ref(&declared_type), &[]);
 
         // An input that is already at its bound is passed through with its storage, followed by its extent scalar.
         let exact_type = replicated_vector_type(&mesh, 8);
@@ -5322,7 +5309,7 @@ pub(crate) mod tests {
         let left = f32_vector(&session, &mesh, &[1.0, 2.0, 3.0, 4.0]);
         let right = f32_vector(&session, &mesh, &[5.0, 6.0]);
         let declared_types = [bounded_vector_type(sharding.clone()), bounded_vector_type(sharding)];
-        let boundary_mapping = MlirProgramBoundaryMapping::new(&declared_types, &[]);
+        let boundary_mapping = BoundaryMapping::new(&declared_types, &[]);
 
         // The padded inputs come first, in input order, followed by one extent scalar per bounded dimension.
         let padded = session
@@ -5367,7 +5354,7 @@ pub(crate) mod tests {
         let values = values_to_bytes::<i32>(&[1, 2, 3, 4]);
         let input =
             Array::from_host_buffer(&session, actual_type.clone(), mesh.clone(), None, values.as_slice()).unwrap();
-        let boundary_mapping = MlirProgramBoundaryMapping::new(std::slice::from_ref(&declared_type), &[]);
+        let boundary_mapping = BoundaryMapping::new(std::slice::from_ref(&declared_type), &[]);
 
         // The elements stay at the origin and zeros follow them along every axis, with one extent scalar per axis.
         let padded = session
@@ -5399,7 +5386,7 @@ pub(crate) mod tests {
         let rows = DimensionVariable::new("rows", DimensionBounds::new(0, Some(3))?);
         let shape = Shape::new(vec![Dimension::Static(2), rows.into(), Dimension::Static(2)]);
         let declared_types = [ArrayType::new(DataType::U16, shape).with_sharding(sharding.clone())?];
-        let boundary_mapping = MlirProgramBoundaryMapping::new(&declared_types, &[]);
+        let boundary_mapping = BoundaryMapping::new(&declared_types, &[]);
         let executable_input_types = boundary_mapping.executable_input_types(&declared_types)?;
 
         // Whole rows stay contiguous during the copy, and an empty input produces an array of zeros.
@@ -5443,7 +5430,7 @@ pub(crate) mod tests {
         let source =
             Array::from_host_buffer(&session, actual_type.clone(), mesh.clone(), None, source_values.as_slice())
                 .unwrap();
-        let boundary_mapping = MlirProgramBoundaryMapping::new(std::slice::from_ref(&declared_type), &[]);
+        let boundary_mapping = BoundaryMapping::new(std::slice::from_ref(&declared_type), &[]);
 
         // The padded array keeps the sharding of the input over the four devices.
         let padded = session
@@ -5484,7 +5471,7 @@ pub(crate) mod tests {
         let source =
             Array::from_host_buffer(&session, actual_type.clone(), mesh.clone(), None, source_values.as_slice())
                 .unwrap();
-        let boundary_mapping = MlirProgramBoundaryMapping::new(std::slice::from_ref(&declared_type), &[]);
+        let boundary_mapping = BoundaryMapping::new(std::slice::from_ref(&declared_type), &[]);
         let padded = session
             .materialize_bounded_dynamic_inputs(
                 &mesh,
@@ -5624,7 +5611,7 @@ pub(crate) mod tests {
         let declared_types = [ArrayType::new(DataType::Zero, Shape::new(vec![extent.into()]))
             .with_sharding(sharding.clone())
             .unwrap()];
-        let boundary_mapping = MlirProgramBoundaryMapping::new(&declared_types, &[]);
+        let boundary_mapping = BoundaryMapping::new(&declared_types, &[]);
         let actual_types = [ArrayType::new_static(DataType::Zero, [2]).with_sharding(sharding).unwrap()];
         let zero = Array::from_host_buffer(&session, actual_types[0].clone(), mesh.clone(), None, []).unwrap();
 
@@ -5665,7 +5652,7 @@ pub(crate) mod tests {
                 .unwrap()
         };
         let declared_types = [bounded_type(DataType::Zero, "n"), bounded_type(DataType::F32, "m")];
-        let boundary_mapping = MlirProgramBoundaryMapping::new(&declared_types, &[]);
+        let boundary_mapping = BoundaryMapping::new(&declared_types, &[]);
         let zero =
             Array::from_host_buffer(&session, ArrayType::new_static(DataType::Zero, [2]), None, None, []).unwrap();
         let value_type = ArrayType::new_static(DataType::F32, [3]).with_sharding(replicated.clone()).unwrap();
@@ -5700,7 +5687,7 @@ pub(crate) mod tests {
         let mesh = domain_mesh(client, "x", 1);
         let session = Session::builder().client(client).build().unwrap();
         let declared_type = bounded_vector_type(Sharding::replicated(mesh.logical_mesh().clone(), 1));
-        let boundary_mapping = MlirProgramBoundaryMapping::new(std::slice::from_ref(&declared_type), &[]);
+        let boundary_mapping = BoundaryMapping::new(std::slice::from_ref(&declared_type), &[]);
 
         // The input has healthy buffers and a failed fence. Its padded copy is handed out before the input is read
         // back and reports the failure of the input to whatever waits for it.
@@ -5782,7 +5769,7 @@ pub(crate) mod tests {
         let logical_mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Auto).unwrap()]).unwrap();
         let mesh = DeviceMesh::new(logical_mesh, vec![local, remote]).unwrap();
         let declared_type = bounded_vector_type(Sharding::replicated(mesh.logical_mesh().clone(), 1));
-        let boundary_mapping = MlirProgramBoundaryMapping::new(std::slice::from_ref(&declared_type), &[]);
+        let boundary_mapping = BoundaryMapping::new(std::slice::from_ref(&declared_type), &[]);
 
         // Padding runs on the devices of this process alone, so an input below its bound with a shard in another
         // process is rejected.
@@ -7288,21 +7275,21 @@ pub(crate) mod tests {
         assert_eq!(
             validate_input_reduction(&auto_sum, &replicated, 2, 1),
             Err(Error::Execution(ExecutionError::UnreducedAutoAxisInput {
-                position: ProgramBoundaryPosition::Input(1),
+                position: BoundaryPosition::Input(1),
                 axes: vec!["x".to_string()],
             })),
         );
         assert_eq!(
             validate_input_reduction(&auto_sum, &replicated, 0, 1),
             Err(Error::Execution(ExecutionError::UnreducedAutoAxisInput {
-                position: ProgramBoundaryPosition::Capture(0),
+                position: BoundaryPosition::Capture(0),
                 axes: vec!["x".to_string()],
             })),
         );
         assert_eq!(
             validate_input_reduction(&both_sum, &explicit_sum, 1, 0),
             Err(Error::Execution(ExecutionError::UnreducedAutoAxisInput {
-                position: ProgramBoundaryPosition::Input(1),
+                position: BoundaryPosition::Input(1),
                 axes: vec!["x".to_string()],
             })),
         );
@@ -7311,7 +7298,7 @@ pub(crate) mod tests {
         assert_eq!(
             validate_input_reduction(&explicit_sum, &replicated, 1, 0),
             Err(Error::Execution(ExecutionError::PendingReductionMismatch {
-                position: ProgramBoundaryPosition::Input(1),
+                position: BoundaryPosition::Input(1),
                 expected: Box::new(replicated.clone()),
                 actual: Box::new(explicit_sum.clone()),
             })),
@@ -7319,7 +7306,7 @@ pub(crate) mod tests {
         assert_eq!(
             validate_input_reduction(&explicit_max, &explicit_sum, 0, 1),
             Err(Error::Execution(ExecutionError::PendingReductionMismatch {
-                position: ProgramBoundaryPosition::Capture(0),
+                position: BoundaryPosition::Capture(0),
                 expected: Box::new(explicit_sum),
                 actual: Box::new(explicit_max),
             })),
@@ -7349,7 +7336,7 @@ pub(crate) mod tests {
         // input, whichever path executes it, so it is rejected before any reshard is attempted.
         let unreduced = input(&replicated.clone().with_unreduced_axes(["x"]).unwrap());
         let rejection = Error::from(ExecutionError::UnreducedAutoAxisInput {
-            position: ProgramBoundaryPosition::Input(0),
+            position: BoundaryPosition::Input(0),
             axes: vec!["x".to_string()],
         });
         assert_eq!(function.executable().execute(&session, unreduced.clone()).err(), Some(rejection.clone()));

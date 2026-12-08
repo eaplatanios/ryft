@@ -131,9 +131,7 @@ mod tests {
     use crate::lowering::tests::test_vector_type;
     use crate::sessions::tests::domain_mesh;
     use crate::tests::{execution_client, replicated_array, values_to_bytes};
-    use crate::{
-        ArrayTypeLoweringExtension, Constant, Operation, ProgramLoweringExtension, ProgramLoweringOptions, Session,
-    };
+    use crate::{ArrayTypeLoweringExtension, Constant, LoweringOptions, Operation, ProgramLoweringExtension, Session};
 
     use super::*;
 
@@ -372,7 +370,7 @@ mod tests {
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![predicate], vec![Placeholder; 2], vec![Placeholder])?;
         assert_eq!(
-            program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?,
+            program.to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<i64>, %arg1: tensor<i64>) -> tensor<i1> {

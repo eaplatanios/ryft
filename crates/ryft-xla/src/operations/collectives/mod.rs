@@ -371,8 +371,8 @@ mod tests {
     use crate::operations::tests::execute_inputs_on_cpu_devices;
     use crate::tests::{cpu_client, test_compilation_options, values_from_bytes, values_to_bytes};
     use crate::{
-        Array, ArrayTracer, CompilationOptions, ExecutionArguments, FromPjrt, LowerableOperation,
-        ProgramLoweringExtension, ProgramLoweringOptions, Session, TracedProgram, Tracer, trace_with_context,
+        Array, ArrayTracer, CompilationOptions, ExecutionArguments, FromPjrt, LowerableOperation, LoweringOptions,
+        ProgramLoweringExtension, Session, TracedProgram, Tracer, trace_with_context,
     };
 
     use super::*;
@@ -793,7 +793,7 @@ mod tests {
             let tile = n / 4;
             let values = (0..n).map(|value| value as f32).collect::<Vec<_>>();
             let tiles: [&[f32]; 4] = std::array::from_fn(|device| &values[device * tile..(device + 1) * tile]);
-            let module = traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+            let module = traced.to_rendered_mlir("main", &LoweringOptions::new())?;
             Ok(execute_inputs_on_cpu_devices(module, &[(&[tile as u64], tiles)]).concat())
         };
         for (axes, scatter, all_to_all, gather) in [
@@ -858,7 +858,7 @@ mod tests {
             ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(16)])),
         )?;
 
-        let module = traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let module = traced.to_rendered_mlir("main", &LoweringOptions::new())?;
         assert_eq!(module.matches("replica_groups = dense<[[0, 2], [3, 1]]> : tensor<2x2xi64>").count(), 3, "{module}");
 
         let input_buffers = client_devices

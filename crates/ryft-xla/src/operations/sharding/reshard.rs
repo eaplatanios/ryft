@@ -48,7 +48,7 @@ mod tests {
     use crate::tests::{cpu_client, read_addressable_f32s, shard_values, values_from_bytes, values_to_bytes};
     use crate::{
         Array, ArrayCompilationTracer, ArrayTracer, CompilationOptions, CompiledFunction, Error, FromPjrt,
-        ProgramLoweringExtension, ProgramLoweringOptions, Session, TracedProgram, compile, trace,
+        LoweringOptions, ProgramLoweringExtension, Session, TracedProgram, compile, trace,
     };
 
     /// Returns `logical_mesh` over the addressable devices of `client`.
@@ -91,7 +91,7 @@ mod tests {
             input_type.clone(),
         )?;
         assert_eq!(
-            traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
+            traced.to_rendered_mlir("main", &LoweringOptions::new())?,
             indoc! {r#"
                 module {
                   sdy.mesh @mesh = <["x"=2, "y"=2]>
@@ -141,7 +141,7 @@ mod tests {
             input_type,
         )?;
         assert_eq!(
-            traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
+            traced.to_rendered_mlir("main", &LoweringOptions::new())?,
             indoc! {r#"
                 module {
                   sdy.mesh @mesh = <["x"=2, "y"=2]>
@@ -215,7 +215,7 @@ mod tests {
             input_type.clone(),
         )?;
         assert_eq!(
-            traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
+            traced.to_rendered_mlir("main", &LoweringOptions::new())?,
             indoc! {r#"
                 module {
                   sdy.mesh @mesh = <["d"=2, "m"=2]>
@@ -283,7 +283,7 @@ mod tests {
             input_type.clone(),
         )?;
         assert_eq!(
-            traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
+            traced.to_rendered_mlir("main", &LoweringOptions::new())?,
             indoc! {r#"
                 module {
                   sdy.mesh @mesh = <["d"=2, "m"=2]>
@@ -437,7 +437,7 @@ mod tests {
             input_type.clone(),
         )?;
         assert_eq!(
-            traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
+            traced.to_rendered_mlir("main", &LoweringOptions::new())?,
             indoc! {r#"
                 module {
                   sdy.mesh @mesh = <["x"=2, "y"=2]>
@@ -592,7 +592,7 @@ mod tests {
             input_type.clone(),
         )?;
         assert_eq!(
-            traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
+            traced.to_rendered_mlir("main", &LoweringOptions::new())?,
             indoc! {r#"
                 module {
                   sdy.mesh @mesh = <["x"=2, "y"=2]>

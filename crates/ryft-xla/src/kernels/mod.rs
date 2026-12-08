@@ -511,7 +511,7 @@ pub(crate) mod tests {
         KernelParameterAccess,
     };
 
-    use crate::lowering::programs::{ProgramLoweringExtension, ProgramLoweringOptions};
+    use crate::lowering::programs::{LoweringOptions, ProgramLoweringExtension};
     use crate::{Constant, Operation};
 
     use super::*;
@@ -1010,7 +1010,7 @@ pub(crate) mod tests {
         let lowered = program
             .to_mlir(
                 "main",
-                &ProgramLoweringOptions::new()
+                &LoweringOptions::new()
                     .without_pruning()
                     .with_input_types(&vec![vector.clone()])
                     .with_output_types(&vec![vector])
@@ -1178,7 +1178,7 @@ pub(crate) mod tests {
         let lowered = program
             .to_mlir(
                 "main",
-                &ProgramLoweringOptions::new()
+                &LoweringOptions::new()
                     .without_pruning()
                     .with_input_types(&vec![scalar.clone()])
                     .with_output_types(&vec![scalar])

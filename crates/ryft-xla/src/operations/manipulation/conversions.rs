@@ -1046,8 +1046,8 @@ mod tests {
         values_from_bytes, values_to_bytes,
     };
     use crate::{
-        Array, ArrayConstant, ArrayTracer, CompilationOptions, Constant, FromPjrt, ProgramLoweringExtension,
-        ProgramLoweringOptions, Session, ToPjrt, Tracer,
+        Array, ArrayConstant, ArrayTracer, CompilationOptions, Constant, FromPjrt, LoweringOptions,
+        ProgramLoweringExtension, Session, ToPjrt, Tracer,
     };
 
     use super::*;
@@ -1126,7 +1126,7 @@ mod tests {
         )?;
         let program = unproject_plain_program(program);
         assert_eq!(
-            program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?,
+            program.to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<3xf32>) -> tensor<3xf8E4M3FN> {
@@ -1208,7 +1208,7 @@ mod tests {
         )?;
         let program = unproject_plain_program(program);
         assert_eq!(
-            program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?,
+            program.to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?,
             indoc! {r#"
             module {
               func.func @main(%arg0: tensor<?xf32>) -> tensor<?xi32> {
@@ -1233,7 +1233,7 @@ mod tests {
         )?;
         let program = unproject_plain_program(program);
         assert!(matches!(
-            program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning()),
+            program.to_rendered_mlir("main", &LoweringOptions::new().without_pruning()),
             Err(Error::Lowering(LoweringError::UnsupportedOperation { reason, .. }))
                 if reason == "width-changing bitcast with an unbounded dynamic dimension",
         ));
@@ -1660,7 +1660,7 @@ mod tests {
         )?;
         let program = unproject_plain_program(program);
         assert_eq!(
-            program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?,
+            program.to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<3xf32>) -> tensor<3xf32> {
@@ -2018,7 +2018,7 @@ mod tests {
                 vec![Placeholder],
             )?;
             let program = unproject_plain_program(program);
-            assert_eq!(program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?, expected);
+            assert_eq!(program.to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?, expected);
         }
         Ok(())
     }
@@ -2539,10 +2539,8 @@ mod tests {
             vec![Placeholder],
         )?;
         let program = unproject_plain_program(program);
-        let module = program.to_rendered_mlir(
-            "main",
-            &ProgramLoweringOptions::new().without_pruning().with_output_types(&input_type),
-        )?;
+        let module = program
+            .to_rendered_mlir("main", &LoweringOptions::new().without_pruning().with_output_types(&input_type))?;
         assert_eq!(
             module,
             indoc! {"
@@ -2598,7 +2596,7 @@ mod tests {
             vec![Placeholder],
         )?;
         let program = unproject_plain_program(program);
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?;
+        let module = program.to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?;
         // The stored signature with a repeated identity proves itself, but actual [a, 3] still needs a == 3. The source
         // and output declarations repeat both observations, and that one real comparison must not emit duplicate
         // callbacks.
@@ -2664,7 +2662,7 @@ mod tests {
             vec![Placeholder],
         )?;
         let program = unproject_plain_program(program);
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?;
+        let module = program.to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?;
         assert_eq!(
             module,
             indoc! {"
@@ -2713,7 +2711,7 @@ mod tests {
             vec![Placeholder],
         )?;
         let program = unproject_plain_program(program);
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?;
+        let module = program.to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?;
         // Swapping axes states a == b twice, but requires just one runtime comparison.
         assert_eq!(
             module,
@@ -2783,7 +2781,7 @@ mod tests {
                 in (%2)"},
         );
         let program = unproject_plain_program(program);
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?;
+        let module = program.to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?;
         // Only b == 2 is conditional. Both input arrays already carry the same a and b identities.
         assert_eq!(
             module,
@@ -2860,7 +2858,7 @@ mod tests {
                 in (%1)"},
         );
         let program = unproject_plain_program(program);
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?;
+        let module = program.to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?;
         assert_eq!(
             module,
             indoc! {"
@@ -3041,7 +3039,7 @@ mod tests {
             assert_eq!(program.to_string(), expected);
             let module = program.to_rendered_mlir(
                 "main",
-                &ProgramLoweringOptions::new()
+                &LoweringOptions::new()
                     .with_input_types(&vec![ArrayType::scalar(DataType::I64), input_type.clone()])
                     .with_output_types(&vec![output_type.clone()]),
             )?;
@@ -3212,7 +3210,7 @@ mod tests {
         )?[0];
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let module = program.to_rendered_mlir("main", &LoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {"
@@ -3277,7 +3275,7 @@ mod tests {
             assert_eq!(
                 program.to_rendered_mlir(
                     "main",
-                    &ProgramLoweringOptions::new().without_pruning().with_output_types(&input_type)
+                    &LoweringOptions::new().without_pruning().with_output_types(&input_type)
                 )?,
                 indoc! {"
                     module {
@@ -3304,7 +3302,7 @@ mod tests {
                 "},
             );
             assert!(matches!(
-                program.to_rendered_mlir("main", &ProgramLoweringOptions::new()),
+                program.to_rendered_mlir("main", &LoweringOptions::new()),
                 Err(Error::Lowering(LoweringError::UnsupportedOperation { reason, .. }))
                     if reason == "non-row-major bounded dynamic output layout `tiled{0,1}`",
             ));
@@ -3341,7 +3339,7 @@ mod tests {
         )?[0];
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let module = program.to_rendered_mlir("main", &LoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {"
@@ -3474,7 +3472,7 @@ mod tests {
         )?[0];
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let module = program.to_rendered_mlir("main", &LoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {"
@@ -3808,7 +3806,7 @@ mod tests {
                 )?;
                 let program = program.into_unprojected::<Constant, Operation>()?;
                 assert!(matches!(
-                    program.to_rendered_mlir("main", &ProgramLoweringOptions::new()),
+                    program.to_rendered_mlir("main", &LoweringOptions::new()),
                     Err(Error::Lowering(LoweringError::UnsupportedOperation { reason, .. })) if reason == expected,
                 ));
             }
@@ -3888,7 +3886,7 @@ mod tests {
             assert_eq!(
                 program.to_rendered_mlir(
                     "main",
-                    &ProgramLoweringOptions::new()
+                    &LoweringOptions::new()
                         .with_input_types(&vec![input_type.clone()])
                         .with_output_types(&vec![output_type.clone()])
                         .without_boundary_shardings()
@@ -3976,7 +3974,7 @@ mod tests {
                 assert_eq!(
                     program.to_rendered_mlir(
                         "main",
-                        &ProgramLoweringOptions::new()
+                        &LoweringOptions::new()
                             .with_input_types(&vec![input_type.clone()])
                             .with_output_types(&vec![output_type.clone()])
                             .without_boundary_shardings()
@@ -4021,7 +4019,7 @@ mod tests {
             .into_unprojected::<Constant, Operation>()?;
         let module = program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .without_pruning()
                 .with_input_types(&[input_type])
                 .with_output_types(&[output_type])
@@ -4147,7 +4145,7 @@ mod tests {
             .into_unprojected::<Constant, Operation>()?;
         let module = program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .without_pruning()
                 .with_input_types(&[input_type])
                 .with_output_types(&[output_type])
@@ -4259,7 +4257,7 @@ mod tests {
         let (program, input_type, output_type, replicated, sharded) = program_and_types(mesh)?;
         let module = program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .without_pruning()
                 .with_input_types(&[input_type])
                 .with_output_types(&[output_type])
@@ -4423,7 +4421,7 @@ mod tests {
                 program.instructions()[0].operation().effects().classes().contains(EffectClass::OrderedAssertion);
             if !checked {
                 assert_eq!(
-                    program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
+                    program.to_rendered_mlir("main", &LoweringOptions::new())?,
                     // The witness is a dependency of the unchecked cast, so both inputs pass through one barrier. The
                     // negative high padding slices the physical buffer from the source bound to the target bound.
                     indoc! {"

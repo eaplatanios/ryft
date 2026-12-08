@@ -685,8 +685,7 @@ mod tests {
     use crate::sessions::tests::{domain_mesh, two_device_mesh};
     use crate::tests::{cpu_client, execution_client, replicated_array, values_to_bytes};
     use crate::{
-        Array, ArrayConstant, CompilationOptions, CompiledFunction, ProgramLoweringExtension, ProgramLoweringOptions,
-        Session,
+        Array, ArrayConstant, CompilationOptions, CompiledFunction, LoweringOptions, ProgramLoweringExtension, Session,
     };
 
     use super::*;
@@ -1007,7 +1006,7 @@ mod tests {
         ));
         let program = builder.build(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
         assert!(matches!(
-            unproject_plain_program(program).to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning()),
+            unproject_plain_program(program).to_rendered_mlir("main", &LoweringOptions::new().without_pruning()),
             Err(Error::Lowering(LoweringError::UnsupportedDataType { data_type: DataType::F32, context }))
                 if context == format!("`{SATURATING_SUB_OPERATION_NAME}` operation"),
         ));
@@ -1249,7 +1248,7 @@ mod tests {
         ));
         let program = unproject_plain_program(builder.build(vec![output], Vec::new(), vec![Placeholder])?);
         assert_eq!(
-            program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning()).err(),
+            program.to_rendered_mlir("main", &LoweringOptions::new().without_pruning()).err(),
             Some(ProgramError::InvalidInputCount { expected: 1, actual: 0 }.into()),
         );
         Ok(())

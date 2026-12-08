@@ -504,8 +504,8 @@ mod tests {
     use crate::sessions::tests::domain_mesh;
     use crate::tests::{execution_client, replicated_array, values_from_bytes, values_to_bytes};
     use crate::{
-        Array, ArrayConstant, CompilationOptions, CompiledFunction, Constant, FromPjrt, LoweringError, Operation,
-        ProgramLoweringExtension, ProgramLoweringOptions, compile,
+        Array, ArrayConstant, CompilationOptions, CompiledFunction, Constant, FromPjrt, LoweringError, LoweringOptions,
+        Operation, ProgramLoweringExtension, compile,
     };
 
     use super::*;
@@ -586,7 +586,7 @@ mod tests {
         // decomposition, and the eventual XLA target decides whether to replace that boundary. The narrow inputs pass
         // through an optimization barrier, so their producers' conversions cannot fold into the decomposition's
         // conversions.
-        let module = scaled_dot_fixture_program()?.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let module = scaled_dot_fixture_program()?.to_rendered_mlir("main", &LoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {r#"
@@ -647,7 +647,7 @@ mod tests {
             vec![Placeholder; 2],
             vec![Placeholder],
         )?);
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let module = program.to_rendered_mlir("main", &LoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {"
@@ -725,7 +725,7 @@ mod tests {
         // through the optimization barrier, because XLA's dequantized fallback for other devices would otherwise
         // expose foldable conversion pairs.
         let module = scaled_dot_fixture_program()?
-            .to_mlir("main", &ProgramLoweringOptions::new().with_target_platform(Some("cuda")))?
+            .to_mlir("main", &LoweringOptions::new().with_target_platform(Some("cuda")))?
             .into_stable_hlo();
         assert_eq!(
             module,
@@ -770,7 +770,7 @@ mod tests {
             vec![Placeholder],
         )?);
         let module = program
-            .to_mlir("main", &ProgramLoweringOptions::new().with_target_platform(Some("cuda")))?
+            .to_mlir("main", &LoweringOptions::new().with_target_platform(Some("cuda")))?
             .into_stable_hlo();
         assert_eq!(
             module,
@@ -830,8 +830,7 @@ mod tests {
                 vec![Placeholder; input_count],
                 vec![Placeholder],
             )?);
-            let module =
-                program.to_mlir("main", &ProgramLoweringOptions::new().with_target_platform(Some(platform)))?;
+            let module = program.to_mlir("main", &LoweringOptions::new().with_target_platform(Some(platform)))?;
             let stable_hlo = module.stable_hlo();
             assert_eq!(
                 stable_hlo.contains("stablehlo.custom_call @__op$block_scaled_dot"),
@@ -873,7 +872,7 @@ mod tests {
             vec![Placeholder],
         )?);
         let module = program
-            .to_mlir("main", &ProgramLoweringOptions::new().with_target_platform(Some("cuda")))?
+            .to_mlir("main", &LoweringOptions::new().with_target_platform(Some("cuda")))?
             .into_stable_hlo();
         assert_eq!(
             module,
@@ -950,7 +949,7 @@ mod tests {
             vec![Placeholder],
         )?);
         let module = program
-            .to_mlir("main", &ProgramLoweringOptions::new().with_target_platform(Some("cuda")))?
+            .to_mlir("main", &LoweringOptions::new().with_target_platform(Some("cuda")))?
             .into_stable_hlo();
         assert_eq!(
             module,
@@ -1030,7 +1029,7 @@ mod tests {
                 vec![Placeholder; 4],
                 vec![Placeholder],
             )?);
-            let module = program.to_mlir("main", &ProgramLoweringOptions::new().with_target_platform(Some("cuda")));
+            let module = program.to_mlir("main", &LoweringOptions::new().with_target_platform(Some("cuda")));
             if block_bound == 3 {
                 assert!(matches!(
                     module,
@@ -1119,7 +1118,7 @@ mod tests {
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 4], vec![Placeholder])?;
         let module = program
-            .to_mlir("main", &ProgramLoweringOptions::new().with_target_platform(Some("cuda")))?
+            .to_mlir("main", &LoweringOptions::new().with_target_platform(Some("cuda")))?
             .into_stable_hlo();
         assert_eq!(
             module,

@@ -205,7 +205,7 @@ mod tests {
     use crate::operations::tests::execute_inputs_on_cpu_devices;
     use crate::tests::{cpu_client, test_compilation_options, values_from_bytes, values_to_bytes};
     use crate::{
-        Array, ArrayTracer, ExecutionArguments, FromPjrt, Operation, ProgramLoweringExtension, ProgramLoweringOptions,
+        Array, ArrayTracer, ExecutionArguments, FromPjrt, LoweringOptions, Operation, ProgramLoweringExtension,
         Session, TracedProgram, TypeLoweringExtension, trace,
     };
 
@@ -472,7 +472,7 @@ mod tests {
         )?;
         let program = traced.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .with_input_shardings(vec![sharded.clone()])
                 .with_output_shardings(vec![replicated, sharded.clone()]),
         )?;

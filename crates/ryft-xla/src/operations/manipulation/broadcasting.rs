@@ -399,7 +399,7 @@ mod tests {
     use crate::tests::{cpu_client, execution_client, test_compilation_options, values_from_bytes, values_to_bytes};
     use crate::{
         Array, ArrayCompilationTracer, ArrayConstant, ArrayTracer, CompilationOptions, CompiledFunction, Constant,
-        ExecutionArguments, FromPjrt, ProgramLoweringExtension, ProgramLoweringOptions, Session, TracedProgram, Value,
+        ExecutionArguments, FromPjrt, LoweringOptions, ProgramLoweringExtension, Session, TracedProgram, Value,
         compile, trace_with_context,
     };
 
@@ -439,7 +439,7 @@ mod tests {
             let program =
                 builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
             if let Some(expected_module) = expected_module {
-                assert_eq!(program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?, expected_module);
+                assert_eq!(program.to_rendered_mlir("main", &LoweringOptions::new())?, expected_module);
             }
             let values = (1..=input_dimensions.iter().product::<usize>()).map(|value| value as f64).collect::<Vec<_>>();
             let expected =
@@ -480,8 +480,8 @@ mod tests {
         )?;
 
         let program = unproject_plain_program(program);
-        let stablehlo = program
-            .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning().without_boundary_shardings())?;
+        let stablehlo =
+            program.to_rendered_mlir("main", &LoweringOptions::new().without_pruning().without_boundary_shardings())?;
 
         assert_eq!(
             stablehlo,
@@ -519,7 +519,7 @@ mod tests {
         )?;
 
         let program = unproject_plain_program(program);
-        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?;
+        let stablehlo = program.to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?;
 
         assert_eq!(
             stablehlo,
@@ -551,7 +551,7 @@ mod tests {
         )?;
         let program = unproject_plain_program(program);
         assert_eq!(
-            program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?,
+            program.to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<?xf32>) -> tensor<2x?xf32> {
@@ -839,7 +839,7 @@ mod tests {
             assert_eq!(
                 program.to_rendered_mlir(
                     "main",
-                    &ProgramLoweringOptions::new().without_pruning().with_output_types(&output_type.with_layout(None))
+                    &LoweringOptions::new().without_pruning().with_output_types(&output_type.with_layout(None))
                 )?,
                 expected
             );
@@ -868,8 +868,7 @@ mod tests {
                 vec![Placeholder],
             )?;
             let program = unproject_plain_program(program);
-            let options =
-                ProgramLoweringOptions::new().without_pruning().with_output_types(&output_type.with_layout(None));
+            let options = LoweringOptions::new().without_pruning().with_output_types(&output_type.with_layout(None));
             assert!(matches!(
                 program.to_rendered_mlir("main", &options),
                 Err(Error::Lowering(LoweringError::UnsupportedOperation { reason, .. }))
@@ -899,7 +898,7 @@ mod tests {
             vec![Placeholder],
         )?;
         let program = unproject_plain_program(program);
-        let options = ProgramLoweringOptions::new().without_pruning().with_output_types(&output_type.with_layout(None));
+        let options = LoweringOptions::new().without_pruning().with_output_types(&output_type.with_layout(None));
         assert!(matches!(
             program.to_rendered_mlir("main", &options),
             Err(Error::Lowering(LoweringError::UnsupportedOperation { reason, .. }))
@@ -925,8 +924,8 @@ mod tests {
         )?;
 
         let program = unproject_plain_program(program);
-        let stablehlo = program
-            .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning().without_boundary_shardings())?;
+        let stablehlo =
+            program.to_rendered_mlir("main", &LoweringOptions::new().without_pruning().without_boundary_shardings())?;
 
         assert_eq!(
             stablehlo,
@@ -965,7 +964,7 @@ mod tests {
 
         let stablehlo = program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .without_pruning()
                 .with_input_types(&vec![input_type])
                 .with_output_types(&vec![output_type])
@@ -1015,7 +1014,7 @@ mod tests {
             .into_unprojected::<Constant, Operation>()?;
         let module = program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .without_pruning()
                 .with_input_types(&vec![input_type.clone()])
                 .with_output_types(&vec![output_type])
@@ -1453,7 +1452,7 @@ mod tests {
             vec![Placeholder; 2],
         )?;
         let program = unproject_plain_program(program);
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?;
+        let module = program.to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?;
         assert_eq!(
             module,
             indoc! {r#"
@@ -1507,7 +1506,7 @@ mod tests {
             vec![Placeholder],
         )?;
         let program = unproject_plain_program(program);
-        let error = program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning()).unwrap_err();
+        let error = program.to_rendered_mlir("main", &LoweringOptions::new().without_pruning()).unwrap_err();
         assert!(matches!(
             error,
             Error::Lowering(LoweringError::UnsupportedOperation { reason, .. })
@@ -1587,8 +1586,8 @@ mod tests {
             vec![Placeholder],
         )?;
         let program = unproject_plain_program(program);
-        let module = program
-            .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning().without_boundary_shardings())?;
+        let module =
+            program.to_rendered_mlir("main", &LoweringOptions::new().without_pruning().without_boundary_shardings())?;
         assert_eq!(
             module,
             indoc! {r#"
@@ -1623,8 +1622,7 @@ mod tests {
         )?[0];
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
-        let options =
-            ProgramLoweringOptions::new().with_input_types(&vec![input_type, ArrayType::scalar(DataType::I64)]);
+        let options = LoweringOptions::new().with_input_types(&vec![input_type, ArrayType::scalar(DataType::I64)]);
         assert_eq!(
             program.to_rendered_mlir("main", &options)?,
             indoc! {r#"
@@ -1695,7 +1693,7 @@ mod tests {
             vec![Placeholder; 2],
             vec![Placeholder; 2],
         )?;
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let module = program.to_rendered_mlir("main", &LoweringOptions::new())?;
 
         // The executable ABI exposes physical buffers followed by each input's runtime size, and returns
         // each dynamic output size separately. One executable must handle both populated and empty shapes.
@@ -1913,7 +1911,7 @@ mod tests {
             ArrayType::new(DataType::F32, Shape::new(vec![rows.into(), columns.into()])).with_layout(layout);
         assert_eq!(program.output_types(), vec![Type::Array(output_type.clone())]);
         assert!(matches!(
-            program.to_rendered_mlir("main", &ProgramLoweringOptions::new().with_input_types(&vec![
+            program.to_rendered_mlir("main", &LoweringOptions::new().with_input_types(&vec![
                     ArrayType::scalar(DataType::F32),
                     ArrayType::scalar(DataType::I64),
                     ArrayType::scalar(DataType::I64)
@@ -1925,7 +1923,7 @@ mod tests {
         // An unspecified executable output layout still permits the internal constraint.
         let module = program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .with_input_types(&vec![
                     ArrayType::scalar(DataType::F32),
                     ArrayType::scalar(DataType::I64),
@@ -1978,7 +1976,7 @@ mod tests {
             let program =
                 builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
             assert!(matches!(
-                program.to_rendered_mlir("main", &ProgramLoweringOptions::new()),
+                program.to_rendered_mlir("main", &LoweringOptions::new()),
                 Err(Error::Lowering(LoweringError::UnsupportedOperation { reason, .. }))
                     if reason == format!("{kind} output layout `{layout}`"),
             ));
@@ -2006,7 +2004,7 @@ mod tests {
         assert!(matches!(
             program.to_rendered_mlir(
                 "main",
-                &ProgramLoweringOptions::new()
+                &LoweringOptions::new()
                     .with_input_types(&vec![ArrayType::scalar(DataType::F32), ArrayType::scalar(DataType::I64)])
                     .with_output_types(&ArrayType::new(DataType::F32, Shape::new(vec![size.into()]))),
             ),

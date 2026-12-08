@@ -22,10 +22,10 @@ use crate::compilation::persistence::{
     PersistentArraySignature, PersistentEnvelope, PersistentEnvelopeError, decode_automatic_layouts, persistent_mapping,
 };
 use crate::compilation::programs::OutputDeviceAssignment;
-use crate::compilation::{CompilationError, ProgramBoundarySide};
+use crate::compilation::{BoundarySide, CompilationError};
 use crate::{
-    ArrayTypeExtension, Error, HostConstant, MlirProgramBoundaryMapping, ORDERED_IO_RUNTIME_IDENTIFIER,
-    RuntimeRequirement, normalize_runtime_requirements,
+    ArrayTypeExtension, BoundaryMapping, Error, HostConstant, ORDERED_IO_RUNTIME_IDENTIFIER, RuntimeRequirement,
+    normalize_runtime_requirements,
 };
 
 use super::ExportError;
@@ -474,7 +474,7 @@ impl ExportedFunctionRecord {
 
         // The slot mapping is the one that the logical types, the inputs that the module does not read, and the
         // effects determine, and each unread input has a static shape (refer to
-        // `MlirProgramBoundaryMapping::with_unread_inputs`). A module that Shardy partitions has no dynamic shapes.
+        // `BoundaryMapping::with_unread_inputs`). A module that Shardy partitions has no dynamic shapes.
         let (logical_input_types, output_types) = self.signature.decode().map_err(rewrap)?;
         let hidden_input_count = self.hidden_inputs.len();
         if hidden_input_count > logical_input_types.len() {
@@ -484,16 +484,16 @@ impl ExportedFunctionRecord {
             )));
         }
         let public_input_count = logical_input_types.len() - hidden_input_count;
-        self.input_structure.validate(ProgramBoundarySide::Input, public_input_count)?;
-        self.output_structure.validate(ProgramBoundarySide::Output, output_types.len())?;
+        self.input_structure.validate(BoundarySide::Input, public_input_count)?;
+        self.output_structure.validate(BoundarySide::Output, output_types.len())?;
         let automatic_input_layouts = decode_automatic_layouts(
             self.automatic_input_layouts,
             &logical_input_types[hidden_input_count..],
-            ProgramBoundarySide::Input,
+            BoundarySide::Input,
         )
         .map_err(malformed)?;
         let automatic_output_layouts =
-            decode_automatic_layouts(self.automatic_output_layouts, &output_types, ProgramBoundarySide::Output)
+            decode_automatic_layouts(self.automatic_output_layouts, &output_types, BoundarySide::Output)
                 .map_err(malformed)?;
         let unread_inputs = self.unread_inputs;
         if !unread_inputs.is_empty()
@@ -505,7 +505,7 @@ impl ExportedFunctionRecord {
         {
             return Err(malformed("the unread inputs do not match the logical inputs".to_string()));
         }
-        let boundary_mapping = MlirProgramBoundaryMapping::new(logical_input_types.as_slice(), output_types.as_slice())
+        let boundary_mapping = BoundaryMapping::new(logical_input_types.as_slice(), output_types.as_slice())
             .with_unread_inputs(&unread_inputs)
             .with_effects(self.ordered_io, self.unordered_io, self.requires_assertion_handler, self.device_ordered_io);
         let boundary_mapping =

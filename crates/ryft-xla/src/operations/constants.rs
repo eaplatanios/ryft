@@ -673,7 +673,7 @@ mod tests {
     use crate::operations::assertions::ensure_assertion_handler_is_registered;
     use crate::sessions::tests::read_first_shard;
     use crate::tests::{cpu_client, execution_client, test_compilation_options, values_from_bytes, values_to_bytes};
-    use crate::{ArrayConstant, Constant, ProgramLoweringExtension, ProgramLoweringOptions, Session};
+    use crate::{ArrayConstant, Constant, LoweringOptions, ProgramLoweringExtension, Session};
 
     use super::*;
 
@@ -833,7 +833,7 @@ mod tests {
             .collect::<Result<Vec<_>, Error>>()?;
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(outputs, Vec::new(), vec![Placeholder; cases.len()])?;
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?;
+        let module = program.to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?;
         assert_eq!(
             module,
             indoc! {"
@@ -939,7 +939,7 @@ mod tests {
             let output = builder.add_instruction(ConstantOperation::new(value), Vec::new(), Vec::new(), None)?[0];
             let program = builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], Vec::new(), vec![Placeholder])?;
 
-            let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?;
+            let stablehlo = program.to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?;
             assert_eq!(stablehlo, expected);
         }
         Ok(())
@@ -1039,8 +1039,8 @@ mod tests {
                 vec![Placeholder],
             )?;
 
-            let stablehlo = unproject_plain_program(program)
-                .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?;
+            let stablehlo =
+                unproject_plain_program(program).to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?;
             assert_eq!(stablehlo, expected_vector);
 
             let context = TracingContext::<ArrayConstant, ArrayOperation<ArrayConstant>>::new();
@@ -1052,8 +1052,8 @@ mod tests {
                 Vec::new(),
                 vec![Placeholder],
             )?;
-            let stablehlo = unproject_plain_program(program)
-                .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?;
+            let stablehlo =
+                unproject_plain_program(program).to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?;
             assert_eq!(stablehlo, expected_scalar);
         }
         Ok(())
@@ -1114,7 +1114,7 @@ mod tests {
             vec![Placeholder],
         )?;
         let module = unproject_plain_program(program)
-            .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning().without_boundary_shardings())?;
+            .to_rendered_mlir("main", &LoweringOptions::new().without_pruning().without_boundary_shardings())?;
         assert_eq!(
             module,
             indoc! {r#"
@@ -1140,8 +1140,7 @@ mod tests {
         let program =
             builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], Vec::new(), vec![Placeholder])?;
         assert_eq!(
-            unproject_plain_program(program)
-                .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?,
+            unproject_plain_program(program).to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?,
             indoc! {"
                 module {
                   func.func @main() -> tensor<2x3xi32> {
@@ -1168,8 +1167,8 @@ mod tests {
             Vec::new(),
             vec![Placeholder; 2],
         )?;
-        let module = unproject_plain_program(program)
-            .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?;
+        let module =
+            unproject_plain_program(program).to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?;
         assert_eq!(
             module,
             indoc! {"
@@ -1220,7 +1219,7 @@ mod tests {
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
         let module = program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .with_input_types(&[ArrayType::scalar(DataType::I64)])
                 .with_output_types(&[output_type]),
         )?;
@@ -1262,7 +1261,7 @@ mod tests {
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
         let module = program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .with_input_types(&[ArrayType::scalar(DataType::I64)])
                 .with_output_types(&[output_type]),
         )?;
@@ -1306,7 +1305,7 @@ mod tests {
             vec![Placeholder],
         )?;
         let module = unproject_plain_program(program)
-            .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning().without_boundary_shardings())?;
+            .to_rendered_mlir("main", &LoweringOptions::new().without_pruning().without_boundary_shardings())?;
         assert_eq!(
             module,
             indoc! {r#"
@@ -1332,8 +1331,7 @@ mod tests {
         let program =
             builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], Vec::new(), vec![Placeholder])?;
         assert_eq!(
-            unproject_plain_program(program)
-                .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?,
+            unproject_plain_program(program).to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?,
             indoc! {"
                 module {
                   func.func @main() -> tensor<2xcomplex<f32>> {
@@ -1361,7 +1359,7 @@ mod tests {
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
         let module = program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .with_input_types(&[ArrayType::scalar(DataType::I64)])
                 .with_output_types(&[output_type]),
         )?;
@@ -1445,7 +1443,7 @@ mod tests {
             let output = builder.add_instruction(ZeroOperation::new(output_type), Vec::new(), Vec::new(), None)?[0];
             let program =
                 builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], Vec::new(), vec![Placeholder])?;
-            let options = ProgramLoweringOptions::new().without_pruning().without_boundary_shardings();
+            let options = LoweringOptions::new().without_pruning().without_boundary_shardings();
             assert_eq!(unproject_plain_program(program).to_rendered_mlir("main", &options)?, expected);
         }
         Ok(())
@@ -1458,8 +1456,8 @@ mod tests {
         let output = builder.add_instruction(ZeroOperation::new(output_type), Vec::new(), Vec::new(), None)?[0];
         let program =
             builder.build::<Vec<ArrayConstant>, Vec<ArrayConstant>>(vec![output], Vec::new(), vec![Placeholder])?;
-        let module = unproject_plain_program(program)
-            .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?;
+        let module =
+            unproject_plain_program(program).to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?;
 
         // Static arrays of the zero data type are erased at the executable boundary. Inside the program the zero is an
         // `i1` tensor.
@@ -1490,7 +1488,7 @@ mod tests {
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
         let module = program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .with_input_types(&[ArrayType::scalar(DataType::I64)])
                 .with_output_types(&[output_type]),
         )?;
@@ -1560,7 +1558,7 @@ mod tests {
             let zero = ArrayIrOperation::<ArrayConstant>::Zero(ZeroOperation::new(output_type));
             let output = builder.add_instruction(zero, Vec::new(), Vec::new(), None)?[0];
             let program = builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], Vec::new(), vec![Placeholder])?;
-            let options = ProgramLoweringOptions::new().without_pruning().without_boundary_shardings();
+            let options = LoweringOptions::new().without_pruning().without_boundary_shardings();
             assert_eq!(program.to_rendered_mlir("main", &options)?, expected);
         }
         Ok(())
@@ -1580,7 +1578,7 @@ mod tests {
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
         let module = program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .with_input_types(&[ArrayType::scalar(DataType::I64)])
                 .with_output_types(&[output_type]),
         )?;
@@ -1637,8 +1635,8 @@ mod tests {
             vec![Placeholder],
             vec![Placeholder; 2],
         )?;
-        let module = unproject_plain_program(program)
-            .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?;
+        let module =
+            unproject_plain_program(program).to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?;
         assert_eq!(
             module,
             indoc! {r#"
@@ -1725,7 +1723,7 @@ mod tests {
         let iota_type = input_type.clone().with_data_type(DataType::I32).with_layout(None);
         assert_eq!(program.output_types(), vec![input_type, iota_type]);
         let module = unproject_plain_program(program)
-            .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning().without_boundary_shardings())?;
+            .to_rendered_mlir("main", &LoweringOptions::new().without_pruning().without_boundary_shardings())?;
         assert_eq!(
             module,
             indoc! {"
@@ -1788,7 +1786,7 @@ mod tests {
                 vec![Placeholder],
             )?;
             let error = unproject_plain_program(program)
-                .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())
+                .to_rendered_mlir("main", &LoweringOptions::new().without_pruning())
                 .unwrap_err();
             assert!(matches!(
                 error,
@@ -1814,7 +1812,7 @@ mod tests {
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
         let module = program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .with_input_types(&vec![ArrayType::scalar(DataType::I64); 2])
                 .with_output_types(&vec![output_type]),
         )?;
@@ -1886,9 +1884,7 @@ mod tests {
         let input_types = vec![ArrayType::scalar(DataType::I64)];
         let module = program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
-                .with_input_types(&input_types)
-                .with_output_types(&vec![output_type; 3]),
+            &LoweringOptions::new().with_input_types(&input_types).with_output_types(&vec![output_type; 3]),
         )?;
         // Even a singleton dimension retains its declared identity and logical extent in the lowered signature.
         assert_eq!(
@@ -1958,7 +1954,7 @@ mod tests {
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
         let module = program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .with_input_types(&vec![ArrayType::scalar(DataType::I64)])
                 .with_output_types(&vec![output_type]),
         )?;
@@ -2003,7 +1999,7 @@ mod tests {
         let program = builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![], vec![Placeholder])?;
         let output_type = ArrayType::new_static(DataType::F64, [3, 3]);
         assert_eq!(program.output_types(), vec![Type::Array(output_type.clone())]);
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let module = program.to_rendered_mlir("main", &LoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {r#"
@@ -2059,7 +2055,7 @@ mod tests {
         assert_eq!(program.output_types(), vec![Type::Array(output_type.clone()); 3]);
         let module = program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .with_input_types(&vec![ArrayType::scalar(DataType::I64)])
                 .with_output_types(&vec![output_type; 3]),
         )?;
@@ -2128,7 +2124,7 @@ mod tests {
         assert_eq!(program.output_types(), vec![Type::Array(output_type.clone())]);
         let module = program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .with_input_types(&vec![ArrayType::scalar(DataType::I64)])
                 .with_output_types(&vec![output_type]),
         )?;
@@ -2177,7 +2173,7 @@ mod tests {
             vec![Placeholder; 2],
         )?;
         let module = unproject_plain_program(program)
-            .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning().without_boundary_shardings())?;
+            .to_rendered_mlir("main", &LoweringOptions::new().without_pruning().without_boundary_shardings())?;
         assert_eq!(
             module,
             indoc! {r#"
@@ -2210,8 +2206,8 @@ mod tests {
             vec![Placeholder],
             vec![Placeholder; 2],
         )?;
-        let module = unproject_plain_program(program)
-            .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?;
+        let module =
+            unproject_plain_program(program).to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?;
         assert_eq!(
             module,
             indoc! {r#"
@@ -2254,8 +2250,8 @@ mod tests {
             vec![Placeholder],
             vec![Placeholder; 2],
         )?;
-        let module = unproject_plain_program(program)
-            .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?;
+        let module =
+            unproject_plain_program(program).to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?;
         assert_eq!(
             module,
             indoc! {"
@@ -2383,7 +2379,7 @@ mod tests {
                 vec![Placeholder],
             )?;
             let error = unproject_plain_program(program)
-                .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())
+                .to_rendered_mlir("main", &LoweringOptions::new().without_pruning())
                 .unwrap_err();
             assert!(matches!(
                 error,
@@ -2405,7 +2401,7 @@ mod tests {
             vec![Placeholder],
         )?;
         let error = unproject_plain_program(program)
-            .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())
+            .to_rendered_mlir("main", &LoweringOptions::new().without_pruning())
             .unwrap_err();
         let Error::Core(core_error) = error else { unreachable!() };
         let CoreError::Type(error) = *core_error else { unreachable!() };
@@ -2437,7 +2433,7 @@ mod tests {
         )?;
         assert_eq!(program.output_types(), vec![input_type.clone(), input_type]);
         let module = unproject_plain_program(program)
-            .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning().without_boundary_shardings())?;
+            .to_rendered_mlir("main", &LoweringOptions::new().without_pruning().without_boundary_shardings())?;
         assert_eq!(
             module,
             indoc! {"

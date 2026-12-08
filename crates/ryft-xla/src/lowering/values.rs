@@ -401,7 +401,7 @@ mod tests {
     use crate::lowering::tests::{ProgramBuilder, dynamic_dimension, test_vector_type, unproject_plain_program};
     use crate::sessions::tests::{domain_mesh, f32_scalar};
     use crate::tests::{cpu_client, values_to_bytes};
-    use crate::{ProgramLoweringExtension, ProgramLoweringOptions, RetainedArray, Session, Type};
+    use crate::{LoweringOptions, ProgramLoweringExtension, RetainedArray, Session, Type};
 
     use super::*;
 
@@ -442,7 +442,7 @@ mod tests {
         // Widening retains the physical bound as well as the runtime dimension before recovering the signed value.
         let program = unproject_plain_program(program);
         assert_eq!(
-            program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning()).unwrap(),
+            program.to_rendered_mlir("main", &LoweringOptions::new().without_pruning()).unwrap(),
             indoc! {r#"
         module {
           func.func @main(%arg0: tensor<5xi1>, %arg1: tensor<i32>) -> (tensor<?xf32, #stablehlo.bounds<5>>, tensor<i64>) {

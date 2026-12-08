@@ -22,7 +22,7 @@ use ryft_core::{
     TracingContext, Typed, ValueProjection, ZeroLike, composite, differentiate_at, rematerialize, saved_residuals,
     scan,
 };
-use ryft_xla::{ArrayTracer, ProgramLoweringExtension, ProgramLoweringOptions, Session, TracedProgram, trace};
+use ryft_xla::{ArrayTracer, LoweringOptions, ProgramLoweringExtension, Session, TracedProgram, trace};
 
 use super::{DifferentialObservation, SCHEMA};
 
@@ -274,7 +274,7 @@ macro_rules! stablehlo {
             },
             ($($input.r#type().into_owned()),+, $seed.r#type().into_owned()),
         )?;
-        traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?
+        traced.to_rendered_mlir("main", &LoweringOptions::new())?
     }};
 
     // Names the type of the input `$input`, so that the input structure of the traced program can be spelled out.

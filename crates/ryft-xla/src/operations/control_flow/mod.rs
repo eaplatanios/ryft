@@ -434,8 +434,8 @@ mod tests {
         values_to_bytes,
     };
     use crate::{
-        Array, ArrayTypeLoweringExtension, ExecutionArguments, FromPjrt, ProgramLoweringExtension,
-        ProgramLoweringOptions, RuntimeRequirement, Session, TypeLoweringExtension, lower_index_constant,
+        Array, ArrayTypeLoweringExtension, ExecutionArguments, FromPjrt, LoweringOptions, ProgramLoweringExtension,
+        RuntimeRequirement, Session, TypeLoweringExtension, lower_index_constant,
     };
 
     use super::*;
@@ -464,7 +464,7 @@ mod tests {
         let output_types = program.output_types().iter().map(boundary_type).collect::<Result<Vec<_>, _>>()?;
         program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .without_pruning()
                 .with_input_types(&input_types)
                 .with_output_types(&output_types)
@@ -771,7 +771,7 @@ mod tests {
             vec![Placeholder; 2],
         )?;
         assert_eq!(lowered_effect_classes(&jvp)?, EffectClasses::single(EffectClass::OrderedAssertion));
-        let active = jvp.to_mlir("main", &ProgramLoweringOptions::new())?;
+        let active = jvp.to_mlir("main", &LoweringOptions::new())?;
         let (_, boundary_mapping, runtime_requirements) = active.into_parts();
         assert!(boundary_mapping.requires_assertion_handler());
         assert_eq!(runtime_requirements.as_ref(), &[RuntimeRequirement::builtin("ryft.assert")]);
@@ -788,7 +788,7 @@ mod tests {
         )?[0];
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
-        let dormant = program.to_mlir("main", &ProgramLoweringOptions::new())?;
+        let dormant = program.to_mlir("main", &LoweringOptions::new())?;
 
         assert_eq!(lowered_effect_classes(&program)?, EffectClasses::NONE);
         let (stable_hlo, boundary_mapping, runtime_requirements) = dormant.into_parts();

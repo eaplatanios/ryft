@@ -236,8 +236,8 @@ mod tests {
     use crate::sessions::tests::{domain_mesh, f32_vector};
     use crate::tests::{cpu_client, execution_client, test_compilation_options, values_from_bytes, values_to_bytes};
     use crate::{
-        Array, ArrayTracer, Constant, ExecutionArguments, FromPjrt, ProgramLoweringExtension, ProgramLoweringOptions,
-        Session, TracedProgram, Type, trace_with_context,
+        Array, ArrayTracer, Constant, ExecutionArguments, FromPjrt, LoweringOptions, ProgramLoweringExtension, Session,
+        TracedProgram, Type, trace_with_context,
     };
 
     use super::*;
@@ -273,7 +273,7 @@ mod tests {
             global_input_type,
         )?;
 
-        let mlir_program = traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let mlir_program = traced.to_rendered_mlir("main", &LoweringOptions::new())?;
         assert_eq!(
             mlir_program,
             indoc! {r#"
@@ -461,7 +461,7 @@ mod tests {
         )?;
         let program = traced.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .with_input_shardings(vec![sharded.clone()])
                 .with_output_shardings(vec![replicated, sharded.clone()]),
         )?;
@@ -521,7 +521,7 @@ mod tests {
             ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(8)])),
         )?;
         assert_eq!(
-            traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
+            traced.to_rendered_mlir("main", &LoweringOptions::new())?,
             indoc! {r#"
                 module {
                   sdy.mesh @mesh = <["x"=4]>
@@ -570,7 +570,7 @@ mod tests {
             ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(8)])),
         )?;
         assert_eq!(
-            traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
+            traced.to_rendered_mlir("main", &LoweringOptions::new())?,
             indoc! {r#"
                 module {
                   sdy.mesh @mesh = <["x"=4]>
@@ -678,7 +678,7 @@ mod tests {
             ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Static(8)])),
         )?;
         assert_eq!(
-            traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
+            traced.to_rendered_mlir("main", &LoweringOptions::new())?,
             indoc! {r#"
                 module {
                   sdy.mesh @mesh = <["x"=4]>
@@ -742,7 +742,7 @@ mod tests {
         // The module is identical to the direct sum `parallel_reduce` module, because the batch level forwarded the
         // mesh collective untouched.
         assert_eq!(
-            traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
+            traced.to_rendered_mlir("main", &LoweringOptions::new())?,
             indoc! {r#"
                 module {
                   sdy.mesh @mesh = <["x"=4]>
@@ -843,7 +843,7 @@ mod tests {
             ArrayType::new_static(DataType::F32, [8]),
         )?;
         assert!(matches!(
-            traced.to_rendered_mlir("main", &ProgramLoweringOptions::new()),
+            traced.to_rendered_mlir("main", &LoweringOptions::new()),
             Err(Error::Core(core_error)) if matches!(
                 core_error.as_ref(),
                 CoreError::Program(ProgramError::UnsupportedOperation { message })
@@ -879,7 +879,7 @@ mod tests {
             )
             .map_err(|error| error.to_string())?;
             traced
-                .to_rendered_mlir("main", &ProgramLoweringOptions::new())
+                .to_rendered_mlir("main", &LoweringOptions::new())
                 .map(|_| ())
                 .map_err(|error| error.to_string())
         };

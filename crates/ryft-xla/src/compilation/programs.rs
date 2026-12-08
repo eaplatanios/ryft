@@ -19,8 +19,8 @@ use crate::compilation::analysis::CompilationAnalysis;
 use crate::compilation::keys::canonical_boundary_types;
 use crate::compilation::options::FeedbackDirectedProfile;
 use crate::compilation::profiling::{ProfileGuidedOptimizationOptions, ProfileGuidedProgram};
-use crate::execution::{ProgramExecutionMetadata, validate_input_reduction};
-use crate::lowering::programs::{MlirProgram, MlirProgramBoundaryMapping};
+use crate::execution::{ExecutionMetadata, validate_input_reduction};
+use crate::lowering::programs::{BoundaryMapping, MlirProgram};
 use crate::sessions::targets::TargetIdentity;
 use crate::{Array, Error, RetainedArray, RuntimeRequirement, Session, Target, Type};
 
@@ -39,7 +39,7 @@ pub struct LoweredProgram {
     program: Arc<MlirProgram>,
 
     /// Invocation contract prior to native compilation.
-    invocation_metadata: ProgramInvocationMetadata,
+    invocation_metadata: InvocationMetadata,
 
     /// Binding for each session constant of the program in hidden input order, following the staged capture table.
     session_constants: Arc<[SessionConstantBinding]>,
@@ -61,7 +61,7 @@ impl LoweredProgram {
     #[inline]
     pub(crate) fn new(
         program: MlirProgram,
-        invocation_metadata: ProgramInvocationMetadata,
+        invocation_metadata: InvocationMetadata,
         session_constants: Arc<[SessionConstantBinding]>,
     ) -> Self {
         Self {
@@ -137,10 +137,10 @@ impl LoweredProgram {
         self.program.unusable_donations()
     }
 
-    /// Returns the [`ProgramInvocationMetadata`] of this [`LoweredProgram`], including the public output types, runtime
+    /// Returns the [`InvocationMetadata`] of this [`LoweredProgram`], including the public output types, runtime
     /// requirements, target mesh, compilation options, and public input donation flags.
     #[inline]
-    pub fn invocation(&self) -> &ProgramInvocationMetadata {
+    pub fn invocation(&self) -> &InvocationMetadata {
         &self.invocation_metadata
     }
 
@@ -254,7 +254,7 @@ pub struct CompiledProgram {
     executable: Arc<LoadedExecutable<'static>>,
 
     /// Invocation contract with output shardings resolved by the executable.
-    invocation_metadata: ProgramInvocationMetadata,
+    invocation_metadata: InvocationMetadata,
 
     /// Logical output types with the layouts chosen for this executable, including hidden outputs. This is present
     /// only if the executable output requested an automatic layout.
@@ -271,7 +271,7 @@ pub struct CompiledProgram {
 
     /// Execution metadata that does not depend on runtime values, computed once when the program is compiled
     /// or loaded.
-    execution_metadata: Arc<ProgramExecutionMetadata>,
+    execution_metadata: Arc<ExecutionMetadata>,
 
     /// Profiling and recompilation lifecycle that executions of this handle follow, if any. Refer to
     /// [`Self::profile_guidance`] for more information.
@@ -303,11 +303,7 @@ impl CompiledProgram {
         program.required_identity()?;
         Self::from_loaded_executable(
             executable,
-            ProgramInvocationMetadata {
-                logical_output_shardings,
-                logical_open_outputs: None,
-                ..program.invocation().clone()
-            },
+            InvocationMetadata { logical_output_shardings, logical_open_outputs: None, ..program.invocation().clone() },
             Arc::clone(program.target_identity.as_ref().unwrap()),
             Some(compilation_duration),
         )
@@ -317,12 +313,12 @@ impl CompiledProgram {
     /// layouts from its physical ABI. The invocation retains the declared types for serialization and cache matching.
     pub(super) fn from_loaded_executable(
         executable: LoadedExecutable<'static>,
-        invocation_metadata: ProgramInvocationMetadata,
+        invocation_metadata: InvocationMetadata,
         target_identity: Arc<TargetIdentity>,
         compilation_duration: Option<Duration>,
     ) -> Result<Self, Error> {
         let (execution_metadata, resolved_logical_output_types) =
-            ProgramExecutionMetadata::new(&executable, &invocation_metadata)?;
+            ExecutionMetadata::new(&executable, &invocation_metadata)?;
         Ok(Self {
             executable: Arc::new(executable),
             invocation_metadata,
@@ -405,10 +401,10 @@ impl CompiledProgram {
         &self.executable
     }
 
-    /// Returns the [`ProgramInvocationMetadata`] of this [`CompiledProgram`], including its declared output types
+    /// Returns the [`InvocationMetadata`] of this [`CompiledProgram`], including its declared output types
     /// and the shardings chosen by the executable. Use [`Self::output_types`] for output types with resolved layouts.
     #[inline]
-    pub fn invocation(&self) -> &ProgramInvocationMetadata {
+    pub fn invocation(&self) -> &InvocationMetadata {
         &self.invocation_metadata
     }
 
@@ -472,7 +468,7 @@ impl CompiledProgram {
 
     /// Returns the execution metadata that was derived once when this program was compiled or loaded.
     #[inline]
-    pub(crate) fn execution_metadata(&self) -> &ProgramExecutionMetadata {
+    pub(crate) fn execution_metadata(&self) -> &ExecutionMetadata {
         &self.execution_metadata
     }
 
@@ -648,7 +644,7 @@ impl OptimizedProgram {
 /// A compiled artifact can also be loaded independently of its source, so StableHLO text and live constant bindings
 /// belong only to the lowering.
 #[derive(Clone, Debug)]
-pub struct ProgramInvocationMetadata {
+pub struct InvocationMetadata {
     /// Effective PJRT compilation options, including the Single Program Multiple Data (SPMD) partition count.
     pjrt_compilation_options: PjrtCompilationOptions,
 
@@ -687,7 +683,7 @@ pub struct ProgramInvocationMetadata {
     reference_states: Arc<[ExternalReferenceBinding]>,
 
     /// Mapping from the logical boundary to the executable boundary shared by StableHLO and PJRT.
-    boundary_mapping: MlirProgramBoundaryMapping,
+    boundary_mapping: BoundaryMapping,
 
     /// Canonical runtime contracts resolved against the invoking session.
     runtime_requirements: Arc<[RuntimeRequirement]>,
@@ -730,8 +726,8 @@ pub struct ProgramInvocationMetadata {
     kernel_execution_facts: Option<Vec<u8>>,
 }
 
-impl ProgramInvocationMetadata {
-    /// Creates a new [`ProgramInvocationMetadata`] instance.
+impl InvocationMetadata {
+    /// Creates a new [`InvocationMetadata`] instance.
     ///
     /// # Parameters
     ///
@@ -765,7 +761,7 @@ impl ProgramInvocationMetadata {
         capture_count: usize,
         output_count: usize,
         reference_states: Arc<[ExternalReferenceBinding]>,
-        boundary_mapping: MlirProgramBoundaryMapping,
+        boundary_mapping: BoundaryMapping,
         runtime_requirements: Arc<[RuntimeRequirement]>,
         donation_flags: Arc<[bool]>,
         executable_input_shardings: Arc<[Sharding]>,
@@ -897,7 +893,7 @@ impl ProgramInvocationMetadata {
 
     /// Returns the mapping between the logical boundary of the program and the slots of its executable.
     #[inline]
-    pub fn boundary_mapping(&self) -> &MlirProgramBoundaryMapping {
+    pub fn boundary_mapping(&self) -> &BoundaryMapping {
         &self.boundary_mapping
     }
 
@@ -1321,7 +1317,7 @@ mod tests {
     };
 
     use crate::compilation::functions::{compile_statefully, stage};
-    use crate::lowering::programs::MlirProgramBoundaryMapping;
+    use crate::lowering::programs::BoundaryMapping;
     use crate::sessions::tests::{domain_mesh, f32_vector, two_device_mesh};
     use crate::tests::{cpu_client, device_mesh_2x2, execution_client};
     use crate::{Array, CompilationOptions, Error, ProfileGuidedOptimizationOptions, Session, StagedFunction};
@@ -1371,8 +1367,8 @@ mod tests {
 
     /// Returns the invocation metadata of a program on `mesh` that has no inputs and no outputs, for tests that change
     /// one of its fields at a time.
-    fn empty_invocation_metadata(mesh: DeviceMesh) -> ProgramInvocationMetadata {
-        ProgramInvocationMetadata {
+    fn empty_invocation_metadata(mesh: DeviceMesh) -> InvocationMetadata {
+        InvocationMetadata {
             pjrt_compilation_options: PjrtCompilationOptions::default(),
             mesh,
             logical_input_types: [].into(),
@@ -1383,7 +1379,7 @@ mod tests {
             capture_count: 0,
             output_count: 0,
             reference_states: [].into(),
-            boundary_mapping: MlirProgramBoundaryMapping::new(&[], &[]),
+            boundary_mapping: BoundaryMapping::new(&[], &[]),
             runtime_requirements: [].into(),
             donation_flags: [].into(),
             automatic_input_layouts: [].into(),
@@ -1784,7 +1780,7 @@ mod tests {
     }
 
     #[test]
-    fn test_program_invocation_metadata_with_automatic_layouts() {
+    fn test_invocation_metadata_with_automatic_layouts() {
         let client = execution_client();
         let metadata = empty_invocation_metadata(domain_mesh(client, "x", 1));
         let requested = metadata.clone().with_automatic_layouts([true, false].into(), [false, true].into());
@@ -1799,62 +1795,50 @@ mod tests {
     }
 
     #[test]
-    fn test_program_invocation_metadata_reference_state_input_indices() {
+    fn test_invocation_metadata_reference_state_input_indices() {
         let scalar = ArrayType::scalar(DataType::F32);
         let types = [scalar.clone(), scalar.clone()];
         let capture = |output_index| ExternalReferenceBinding::new(ReferenceSource::Capture { index: 0 }, output_index);
         let input = |output_index| ExternalReferenceBinding::new(ReferenceSource::Input { index: 0 }, output_index);
 
         // A read state has no hidden output, and each mutated state has the next one after the public outputs.
-        assert_eq!(ProgramInvocationMetadata::reference_state_input_indices(&[], &types, 1, 1, 1), Ok(Vec::new()));
+        assert_eq!(InvocationMetadata::reference_state_input_indices(&[], &types, 1, 1, 1), Ok(Vec::new()));
         assert_eq!(
-            ProgramInvocationMetadata::reference_state_input_indices(&[capture(None), input(Some(1))], &types, 1, 1, 2),
+            InvocationMetadata::reference_state_input_indices(&[capture(None), input(Some(1))], &types, 1, 1, 2),
             Ok(vec![0, 1]),
         );
         assert_eq!(
-            ProgramInvocationMetadata::reference_state_input_indices(
-                &[capture(Some(1)), input(Some(2))],
-                &types,
-                1,
-                1,
-                3,
-            ),
+            InvocationMetadata::reference_state_input_indices(&[capture(Some(1)), input(Some(2))], &types, 1, 1, 3,),
             Ok(vec![0, 1]),
         );
 
         // The states of a malformed discharge are rejected before any of them is read.
         assert_eq!(
-            ProgramInvocationMetadata::reference_state_input_indices(&[], &types, 1, 2, 1),
+            InvocationMetadata::reference_state_input_indices(&[], &types, 1, 2, 1),
             Err(Error::from(ProgramError::MalformedProgram(
                 "output count 2 exceeds the complete discharged output count 1".to_string(),
             ))),
         );
         assert_eq!(
-            ProgramInvocationMetadata::reference_state_input_indices(&[input(None), capture(None)], &types, 1, 1, 1),
+            InvocationMetadata::reference_state_input_indices(&[input(None), capture(None)], &types, 1, 1, 1),
             Err(Error::from(ProgramError::MalformedProgram(
                 "external reference states must follow strictly increasing logical input order".to_string(),
             ))),
         );
         assert_eq!(
-            ProgramInvocationMetadata::reference_state_input_indices(&[capture(None), input(None)], &types, 1, 1, 2),
+            InvocationMetadata::reference_state_input_indices(&[capture(None), input(None)], &types, 1, 1, 2),
             Err(Error::from(ProgramError::MalformedProgram(
                 "hidden discharged outputs must be covered exactly once by mutated external state".to_string(),
             ))),
         );
         assert_eq!(
-            ProgramInvocationMetadata::reference_state_input_indices(
-                &[capture(Some(2)), input(Some(1))],
-                &types,
-                1,
-                1,
-                3,
-            ),
+            InvocationMetadata::reference_state_input_indices(&[capture(Some(2)), input(Some(1))], &types, 1, 1, 3,),
             Err(Error::from(ProgramError::MalformedProgram(
                 "hidden discharged outputs must be covered exactly once by mutated external state".to_string(),
             ))),
         );
         assert_eq!(
-            ProgramInvocationMetadata::reference_state_input_indices(&[input(None)], &types[..1], 1, 1, 1),
+            InvocationMetadata::reference_state_input_indices(&[input(None)], &types[..1], 1, 1, 1),
             Err(Error::from(ProgramError::MalformedProgram(
                 "external state logical input 1 is out of range".to_string(),
             ))),
@@ -1862,7 +1846,7 @@ mod tests {
 
         // The inputs of the states must have buffers on the device.
         assert_eq!(
-            ProgramInvocationMetadata::reference_state_input_indices(
+            InvocationMetadata::reference_state_input_indices(
                 &[capture(None)],
                 &[ArrayType::scalar(DataType::Zero), scalar.clone()],
                 1,
@@ -1876,7 +1860,7 @@ mod tests {
             })),
         );
         assert_eq!(
-            ProgramInvocationMetadata::reference_state_input_indices(
+            InvocationMetadata::reference_state_input_indices(
                 &[input(None)],
                 &[scalar.clone(), scalar.clone().with_memory(Memory::Host { pinned: false })],
                 1,
@@ -1894,19 +1878,13 @@ mod tests {
         let bounded = DimensionVariable::new("n", DimensionBounds::new(0, Some(4)).unwrap());
         let bounded = ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(bounded)]));
         assert_eq!(
-            ProgramInvocationMetadata::reference_state_input_indices(
-                &[capture(None)],
-                &[unbounded, scalar.clone()],
-                1,
-                1,
-                1,
-            ),
+            InvocationMetadata::reference_state_input_indices(&[capture(None)], &[unbounded, scalar.clone()], 1, 1, 1,),
             Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi {
                 reason: "external reference state at logical input 0 has an unbounded dynamic dimension".to_string(),
             })),
         );
         assert_eq!(
-            ProgramInvocationMetadata::reference_state_input_indices(
+            InvocationMetadata::reference_state_input_indices(
                 &[capture(None)],
                 &[bounded.clone(), scalar.clone()],
                 1,
@@ -1916,7 +1894,7 @@ mod tests {
             Ok(vec![0]),
         );
         assert_eq!(
-            ProgramInvocationMetadata::reference_state_input_indices(&[capture(Some(1))], &[bounded, scalar], 1, 1, 2),
+            InvocationMetadata::reference_state_input_indices(&[capture(Some(1))], &[bounded, scalar], 1, 1, 2),
             Err(Error::Compilation(CompilationError::UnsupportedReferenceAbi {
                 reason: "mutated bounded dynamic external state input 0 is unsupported because backend alias \
                          compatibility has not been verified"
@@ -1926,7 +1904,7 @@ mod tests {
     }
 
     #[test]
-    fn test_program_invocation_metadata_incompatible_field() {
+    fn test_invocation_metadata_incompatible_field() {
         let client = execution_client();
         let current = empty_invocation_metadata(domain_mesh(client, "x", 1));
         let sharding = Sharding::replicated(current.mesh.logical_mesh().clone(), 0);
@@ -1934,40 +1912,40 @@ mod tests {
 
         // Each field is reported when it is the only one on which the two programs disagree.
         assert_eq!(
-            current.incompatible_field(&ProgramInvocationMetadata { mesh: device_mesh_2x2(), ..current.clone() }),
+            current.incompatible_field(&InvocationMetadata { mesh: device_mesh_2x2(), ..current.clone() }),
             Some("device mesh"),
         );
         assert_eq!(
-            current.incompatible_field(&ProgramInvocationMetadata { capture_count: 1, ..current.clone() }),
+            current.incompatible_field(&InvocationMetadata { capture_count: 1, ..current.clone() }),
             Some("capture count"),
         );
         assert_eq!(
-            current.incompatible_field(&ProgramInvocationMetadata { output_count: 1, ..current.clone() }),
+            current.incompatible_field(&InvocationMetadata { output_count: 1, ..current.clone() }),
             Some("output count"),
         );
         assert_eq!(
-            current.incompatible_field(&ProgramInvocationMetadata {
+            current.incompatible_field(&InvocationMetadata {
                 reference_states: [ExternalReferenceBinding::new(ReferenceSource::Input { index: 0 }, None)].into(),
                 ..current.clone()
             }),
             Some("reference-state signature"),
         );
         assert_eq!(
-            current.incompatible_field(&ProgramInvocationMetadata {
-                boundary_mapping: MlirProgramBoundaryMapping::new(&[ArrayType::scalar(DataType::F32)], &[]),
+            current.incompatible_field(&InvocationMetadata {
+                boundary_mapping: BoundaryMapping::new(&[ArrayType::scalar(DataType::F32)], &[]),
                 ..current.clone()
             }),
             Some("executable signature"),
         );
         assert_eq!(
-            current.incompatible_field(&ProgramInvocationMetadata {
+            current.incompatible_field(&InvocationMetadata {
                 runtime_requirements: [RuntimeRequirement::builtin("test.runtime")].into(),
                 ..current.clone()
             }),
             Some("runtime requirements"),
         );
         assert_eq!(
-            current.incompatible_field(&ProgramInvocationMetadata { donation_flags: [true].into(), ..current.clone() }),
+            current.incompatible_field(&InvocationMetadata { donation_flags: [true].into(), ..current.clone() }),
             Some("donation flags"),
         );
         assert_eq!(
@@ -1975,7 +1953,7 @@ mod tests {
             Some("automatic input layouts"),
         );
         assert_eq!(
-            current.incompatible_field(&ProgramInvocationMetadata {
+            current.incompatible_field(&InvocationMetadata {
                 executable_input_shardings: [sharding.clone()].into(),
                 ..current.clone()
             }),
@@ -1986,14 +1964,14 @@ mod tests {
             Some("automatic output layouts"),
         );
         assert_eq!(
-            current.incompatible_field(&ProgramInvocationMetadata {
+            current.incompatible_field(&InvocationMetadata {
                 logical_committed_outputs: [true].into(),
                 ..current.clone()
             }),
             Some("committed outputs"),
         );
         assert_eq!(
-            current.incompatible_field(&ProgramInvocationMetadata {
+            current.incompatible_field(&InvocationMetadata {
                 kernel_execution_facts: Some(b"changed".to_vec()),
                 ..current.clone()
             }),
@@ -2002,7 +1980,7 @@ mod tests {
 
         // Whether an executable requires the runtime assertion handler is part of its boundary mapping.
         assert_eq!(
-            current.incompatible_field(&ProgramInvocationMetadata {
+            current.incompatible_field(&InvocationMetadata {
                 boundary_mapping: current.boundary_mapping.clone().with_effects(false, false, true, false),
                 ..current.clone()
             }),
@@ -2016,18 +1994,18 @@ mod tests {
         let bounds = DimensionBounds::new(0, Some(8)).unwrap();
         let dynamic = Shape::new(vec![Dimension::Dynamic(DimensionVariable::new("n", bounds))]);
         let other_dynamic = Shape::new(vec![Dimension::Dynamic(DimensionVariable::new("n", bounds))]);
-        let dynamic = ProgramInvocationMetadata {
+        let dynamic = InvocationMetadata {
             logical_input_types: [ArrayType::new(DataType::F32, dynamic)].into(),
             ..current.clone()
         };
-        let other_dynamic = ProgramInvocationMetadata {
+        let other_dynamic = InvocationMetadata {
             logical_input_types: [ArrayType::new(DataType::F32, other_dynamic)].into(),
             ..current.clone()
         };
         assert_ne!(dynamic.logical_input_types, other_dynamic.logical_input_types);
         assert_eq!(dynamic.incompatible_field(&other_dynamic), None);
         assert_eq!(
-            dynamic.incompatible_field(&ProgramInvocationMetadata {
+            dynamic.incompatible_field(&InvocationMetadata {
                 logical_input_types: [ArrayType::scalar(DataType::F32)].into(),
                 ..current.clone()
             }),
@@ -2037,12 +2015,12 @@ mod tests {
         // Output placements are compared for the outputs that a lowering leaves closed, because a compiled program
         // records the placement that the compiler chose for an open output and does not record which outputs were open.
         let other_sharding = Sharding::replicated(current.mesh.logical_mesh().clone(), 1);
-        let lowered = ProgramInvocationMetadata {
+        let lowered = InvocationMetadata {
             logical_output_shardings: [sharding].into(),
             logical_open_outputs: Some([false].into()),
             ..current.clone()
         };
-        let compiled = ProgramInvocationMetadata {
+        let compiled = InvocationMetadata {
             logical_output_shardings: [other_sharding].into(),
             logical_open_outputs: None,
             ..current.clone()
@@ -2051,25 +2029,24 @@ mod tests {
         assert_eq!(lowered.incompatible_field(&compiled), Some("output shardings"));
         assert_eq!(compiled.incompatible_field(&lowered), Some("output shardings"));
         assert_eq!(
-            ProgramInvocationMetadata { logical_open_outputs: Some([true].into()), ..lowered.clone() }
+            InvocationMetadata { logical_open_outputs: Some([true].into()), ..lowered.clone() }
                 .incompatible_field(&compiled),
             None,
         );
         assert_eq!(
-            compiled.incompatible_field(&ProgramInvocationMetadata { logical_open_outputs: None, ..lowered.clone() }),
+            compiled.incompatible_field(&InvocationMetadata { logical_open_outputs: None, ..lowered.clone() }),
             None,
         );
     }
 
     #[test]
-    fn test_program_invocation_metadata_validate_replacement() {
+    fn test_invocation_metadata_validate_replacement() {
         let client = execution_client();
         let current = empty_invocation_metadata(domain_mesh(client, "x", 1));
         assert_eq!(current.validate_replacement(&current), Ok(()));
 
         // A replacement that disagrees on a field of the invocation contract is rejected with the name of that field.
-        let replacement =
-            ProgramInvocationMetadata { kernel_execution_facts: Some(b"changed".to_vec()), ..current.clone() };
+        let replacement = InvocationMetadata { kernel_execution_facts: Some(b"changed".to_vec()), ..current.clone() };
         assert!(matches!(
             current.validate_replacement(&replacement),
             Err(Error::Compilation(CompilationError::IncompatibleExecutable { reason }))
@@ -2077,10 +2054,8 @@ mod tests {
         ));
 
         // A replacement must also assign its output devices as the program that it replaces does.
-        let replacement = ProgramInvocationMetadata {
-            output_device_assignment: OutputDeviceAssignment::FromCaller,
-            ..current.clone()
-        };
+        let replacement =
+            InvocationMetadata { output_device_assignment: OutputDeviceAssignment::FromCaller, ..current.clone() };
         assert!(matches!(
             current.validate_replacement(&replacement),
             Err(Error::Compilation(CompilationError::IncompatibleExecutable { reason }))

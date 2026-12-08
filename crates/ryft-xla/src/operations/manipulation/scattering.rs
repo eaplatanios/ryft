@@ -504,8 +504,8 @@ mod tests {
         execution_client, replicated_array, test_compilation_options, values_from_bytes, values_to_bytes,
     };
     use crate::{
-        Array, ArrayConstant, CompilationOptions, Constant, ProgramLoweringExtension, ProgramLoweringOptions, Session,
-        ToPjrt, Type, stage,
+        Array, ArrayConstant, CompilationOptions, Constant, LoweringOptions, ProgramLoweringExtension, Session, ToPjrt,
+        Type, stage,
     };
 
     use super::*;
@@ -535,8 +535,8 @@ mod tests {
             vec![Placeholder, Placeholder, Placeholder],
             vec![Placeholder],
         )?;
-        let stablehlo = unproject_plain_program(program)
-            .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?;
+        let stablehlo =
+            unproject_plain_program(program).to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?;
 
         assert_eq!(
             stablehlo,
@@ -576,8 +576,8 @@ mod tests {
             vec![Placeholder, Placeholder, Placeholder],
             vec![Placeholder],
         )?;
-        let stablehlo = unproject_plain_program(program)
-            .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?;
+        let stablehlo =
+            unproject_plain_program(program).to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?;
         assert_eq!(
             stablehlo,
             indoc! {r#"
@@ -629,7 +629,7 @@ mod tests {
             vec![Placeholder],
         )?;
         assert!(matches!(
-            unproject_plain_program(program).to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning()),
+            unproject_plain_program(program).to_rendered_mlir("main", &LoweringOptions::new().without_pruning()),
             Err(Error::Lowering(LoweringError::UnsupportedOperation { reason, .. }))
                 if reason == "`scatter` dynamic update window axis 1 must match input axis 0; independently sized dynamic \
                    windows are unsupported by XLA",
@@ -681,7 +681,7 @@ mod tests {
                     vec![Placeholder; 3],
                     vec![Placeholder],
                 )?);
-                let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+                let module = program.to_rendered_mlir("main", &LoweringOptions::new())?;
                 let executable = client.compile(
                     &PjrtProgram::Mlir { bytecode: module.into_bytes() },
                     &test_compilation_options(client, None),
@@ -894,7 +894,7 @@ mod tests {
                 vec![Placeholder],
             )?;
             let module = (unproject_plain_program(program))
-                .to_mlir("main", &ProgramLoweringOptions::new().with_target_platform(platform))?
+                .to_mlir("main", &LoweringOptions::new().with_target_platform(platform))?
                 .into_stable_hlo();
             assert_eq!(module, expected_module, "{data_type} on {platform:?}");
 
@@ -1014,7 +1014,7 @@ mod tests {
                 vec![Placeholder; 3],
                 vec![Placeholder],
             )?);
-            let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+            let module = program.to_rendered_mlir("main", &LoweringOptions::new())?;
             let executable = client.compile(
                 &PjrtProgram::Mlir { bytecode: module.into_bytes() },
                 &test_compilation_options(client, None),
@@ -1085,7 +1085,7 @@ mod tests {
             vec![Placeholder],
         )?;
         let module = unproject_plain_program(program)
-            .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning().without_boundary_shardings())?;
+            .to_rendered_mlir("main", &LoweringOptions::new().without_pruning().without_boundary_shardings())?;
         assert_eq!(
             module,
             indoc! {r#"
@@ -1631,7 +1631,7 @@ mod tests {
             vec![Placeholder; 3],
             vec![Placeholder],
         )?;
-        let module = unproject_plain_program(program).to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let module = unproject_plain_program(program).to_rendered_mlir("main", &LoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {r#"

@@ -590,7 +590,7 @@ mod tests {
 
     use crate::lowering::contexts::ProgramLoweringContext;
     use crate::lowering::tests::{shard_map_module, test_manual_mesh, test_sharding};
-    use crate::{ArrayTracer, ProgramLoweringExtension, ProgramLoweringOptions, TracedProgram, trace_with_context};
+    use crate::{ArrayTracer, LoweringOptions, ProgramLoweringExtension, TracedProgram, trace_with_context};
 
     #[cfg(feature = "cuda-13")]
     use crate::lowering::tests::static_sharded_array_type;
@@ -994,7 +994,7 @@ mod tests {
             input_types,
         )
         .unwrap();
-        let mlir_program = traced.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        let mlir_program = traced.to_rendered_mlir("main", &LoweringOptions::new()).unwrap();
         let local_inputs = [
             [[1i32, 2, 2].as_slice(), [3i32, 4, 0].as_slice()],
             [[0i32, 0, 0, 0].as_slice(), [0i32, 0, 0, 0].as_slice()],
@@ -1124,7 +1124,7 @@ mod tests {
             gradient_input_types,
         )
         .unwrap();
-        let gradient_program = gradient.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        let gradient_program = gradient.to_rendered_mlir("main", &LoweringOptions::new()).unwrap();
         let local_gradient_data =
             [[vec![10.0f32, 11.0, 12.0], vec![20.0f32, 21.0, 22.0]], [vec![0.0f32; 4], vec![0.0f32; 4]]];
         let mut gradient_inputs = local_gradient_data
@@ -1380,7 +1380,7 @@ mod tests {
         // The XLA CPU backend has no `ragged-all-to-all` thunk, so the lowering rejects a CPU target before emitting
         // the custom call.
         assert!(matches!(
-            traced.to_mlir("main", &ProgramLoweringOptions::new().with_target_platform(Some("cpu"))),
+            traced.to_mlir("main", &LoweringOptions::new().with_target_platform(Some("cpu"))),
             Err(Error::Core(core_error)) if matches!(
                 core_error.as_ref(),
                 CoreError::Program(ProgramError::UnsupportedOperation { message })

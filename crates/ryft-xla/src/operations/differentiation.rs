@@ -172,8 +172,8 @@ mod tests {
     use crate::sessions::tests::{domain_mesh, read_first_shard, replicated_scalar_type, replicated_vector_type};
     use crate::tests::{execution_client, replicated_array, values_to_bytes};
     use crate::{
-        Array, ArrayTypeLoweringExtension, CompilationOptions, CompiledFunction, Constant, Operation,
-        ProgramLoweringExtension, ProgramLoweringOptions, Session, ThroughSession, Tracer, Value, compile,
+        Array, ArrayTypeLoweringExtension, CompilationOptions, CompiledFunction, Constant, LoweringOptions, Operation,
+        ProgramLoweringExtension, Session, ThroughSession, Tracer, Value, compile,
     };
 
     use super::*;
@@ -212,7 +212,7 @@ mod tests {
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
         assert_eq!(
-            program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
+            program.to_rendered_mlir("main", &LoweringOptions::new())?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<4xf32>, %arg1: tensor<4xf32>) -> tensor<4xf32> {
@@ -273,7 +273,7 @@ mod tests {
                 builder.add_instruction(Operation::Rematerialize(operation), vec![body], vec![input], None)?[0];
             let program =
                 builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
-            program.to_rendered_mlir("main", &ProgramLoweringOptions::new())
+            program.to_rendered_mlir("main", &LoweringOptions::new())
         };
         let operation = RematerializeOperation::new(ResidualPolicyReference::new(NothingSavable));
         assert_eq!(
@@ -480,7 +480,7 @@ mod tests {
         // The enclosing function's capture prefix has a matching slot #0, which the body must not resolve against.
         let result = program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .without_pruning()
                 .with_capture_types(vec![scalar_type.clone()])
                 .with_input_types(&scalar_type)
@@ -532,7 +532,7 @@ mod tests {
         )?[0];
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
-        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let stablehlo = program.to_rendered_mlir("main", &LoweringOptions::new())?;
 
         assert_eq!(
             stablehlo,
@@ -606,7 +606,7 @@ mod tests {
                 builder.build::<Vec<Constant>, Vec<Constant>>(outputs, vec![Placeholder; 2], vec![Placeholder; 2])?;
             program.to_rendered_mlir(
                 "main",
-                &ProgramLoweringOptions::new()
+                &LoweringOptions::new()
                     .without_pruning()
                     .with_input_shardings(shardings.to_vec())
                     .with_output_shardings(shardings.to_vec()),
@@ -677,7 +677,7 @@ mod tests {
         let output = builder.add_instruction(Operation::Rematerialize(rematerialize), vec![body], inputs, None)?[0];
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
-        let lowered = program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?;
+        let lowered = program.to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?;
         assert_eq!(
             lowered,
             indoc! {"
@@ -757,7 +757,7 @@ mod tests {
             )?;
             program.to_rendered_mlir(
                 "main",
-                &ProgramLoweringOptions::new()
+                &LoweringOptions::new()
                     .without_pruning()
                     .with_input_types(&scalar_type)
                     .with_output_types(&scalar_type),
@@ -864,7 +864,7 @@ mod tests {
             let output_types = array_types(program.output_types().into_owned())?;
             program.to_rendered_mlir(
                 "main",
-                &ProgramLoweringOptions::new()
+                &LoweringOptions::new()
                     .without_pruning()
                     .with_input_types(&input_types)
                     .with_output_types(&output_types),
@@ -971,7 +971,7 @@ mod tests {
         assert_eq!(
             gradient.to_rendered_mlir(
                 "main",
-                &ProgramLoweringOptions::new()
+                &LoweringOptions::new()
                     .without_pruning()
                     .with_input_types(&scalar_type)
                     .with_output_types(&scalar_type),
@@ -1153,7 +1153,7 @@ mod tests {
         assert_eq!(
             gradient.to_rendered_mlir(
                 "main",
-                &ProgramLoweringOptions::new()
+                &LoweringOptions::new()
                     .without_pruning()
                     .with_input_types(&scalar_type)
                     .with_output_types(&scalar_type)

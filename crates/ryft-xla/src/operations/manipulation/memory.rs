@@ -34,8 +34,8 @@ mod tests {
     use crate::sessions::tests::domain_mesh;
     use crate::tests::{cpu_client, execution_client, values_from_bytes, values_to_bytes};
     use crate::{
-        Array, ArrayConstant, ArrayShard, ArrayTracer, CompilationOptions, CompiledFunction, Constant,
-        ProgramLoweringExtension, ProgramLoweringOptions, Session, compile, trace_with_context,
+        Array, ArrayConstant, ArrayShard, ArrayTracer, CompilationOptions, CompiledFunction, Constant, LoweringOptions,
+        ProgramLoweringExtension, Session, compile, trace_with_context,
     };
 
     use super::*;
@@ -58,7 +58,7 @@ mod tests {
             test_vector_type(4),
         )?;
         assert_eq!(
-            program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
+            program.to_rendered_mlir("main", &LoweringOptions::new())?,
             indoc! {r#"
             module {
               func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
@@ -84,7 +84,7 @@ mod tests {
         )?;
         let pullback = program.transpose()?;
         assert_eq!(
-            pullback.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
+            pullback.to_rendered_mlir("main", &LoweringOptions::new())?,
             indoc! {r#"
             module {
               func.func @main(%arg0: tensor<f64> {mhlo.memory_kind = "pinned_host"}) -> tensor<f64> {
@@ -237,13 +237,13 @@ mod tests {
                 }
             "#}.replace("KIND", kind);
             let program = program.into_unprojected::<Constant, Operation>()?;
-            assert_eq!(program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?, expected);
+            assert_eq!(program.to_rendered_mlir("main", &LoweringOptions::new())?, expected);
 
             // An explicit transfer isolates the output check because the input stays in device memory.
             let to_host = trace_with_context(|_, input: ArrayTracer| input.transfer_to_memory(memory), input_type)?;
-            let expected_to_host = to_host.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+            let expected_to_host = to_host.to_rendered_mlir("main", &LoweringOptions::new())?;
             for platform in ["cuda", "rocm", "custom-plugin"] {
-                let options = ProgramLoweringOptions::new().with_target_platform(Some(platform));
+                let options = LoweringOptions::new().with_target_platform(Some(platform));
                 assert_eq!(program.to_rendered_mlir("main", &options)?, expected);
                 assert_eq!(to_host.to_rendered_mlir("main", &options)?, expected_to_host);
             }

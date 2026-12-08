@@ -15,8 +15,8 @@ use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::{AttributeRef, Block, Operation as MlirOperation, StringRef, Value as MlirValue, ValueRef};
 use ryft_xla::lowering::NamedCompositionKey;
 use ryft_xla::{
-    Constant, Error, LowerableOperation, LoweringContext, LoweringRule, LoweringRuleContext, Operation,
-    ProgramLoweringExtension, ProgramLoweringOperation, ProgramLoweringOptions, RuntimeRequirement, Type,
+    Constant, Error, LowerableOperation, LoweringContext, LoweringOptions, LoweringRule, LoweringRuleContext,
+    Operation, ProgramLoweringExtension, ProgramLoweringOperation, RuntimeRequirement, Type,
 };
 
 /// Downstream operation that doubles its input, which `ryft-xla` knows nothing about.
@@ -230,7 +230,7 @@ fn twice_plus_input_program() -> ryft_core::FlatProgram<ryft_core::EagerContext<
 fn test_lowering_rule_replaces_the_lowering_of_an_operation() {
     // The rule lowers the instruction of the operation that it is registered for, which a member family of the
     // downstream family holds here, and no other instruction, including the `stablehlo.add` that `twice` emits.
-    let options = ProgramLoweringOptions::new().with_lowering_rule(ADD_OPERATION_NAME, SubtractRule);
+    let options = LoweringOptions::new().with_lowering_rule(ADD_OPERATION_NAME, SubtractRule);
     assert!(options.has_lowering_rule(ADD_OPERATION_NAME));
     assert!(!options.has_lowering_rule(MUL_OPERATION_NAME));
     assert_eq!(
@@ -251,7 +251,7 @@ fn test_lowering_rule_replaces_the_lowering_of_an_operation() {
 fn test_lowering_rule_wraps_the_lowering_of_the_operation_family() {
     // The rule emits what the family lowers the instruction to and then adds to it, for the payload that it
     // recognizes. Registered for another operation as well, it leaves the instructions of that operation alone.
-    let options = ProgramLoweringOptions::new()
+    let options = LoweringOptions::new()
         .with_lowering_rule("twice", NegateTwiceRule)
         .with_lowering_rule(ADD_OPERATION_NAME, NegateTwiceRule);
     assert_eq!(
@@ -295,7 +295,7 @@ fn test_lowering_rule_declares_module_requirements_from_a_projected_tag() {
     let program = builder
         .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
         .unwrap();
-    let options = ProgramLoweringOptions::new().with_lowering_rule(TAG_OPERATION_NAME, TaggedRuntimeRule(mesh.clone()));
+    let options = LoweringOptions::new().with_lowering_rule(TAG_OPERATION_NAME, TaggedRuntimeRule(mesh.clone()));
     let module = program.to_mlir("main", &options).unwrap();
     assert_eq!(module.mesh(), Some(&mesh));
     let (stable_hlo, _, requirements) = module.into_parts();
@@ -325,7 +325,7 @@ fn test_lowering_rule_applies_inside_private_functions() {
     let program = builder
         .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
         .unwrap();
-    let options = ProgramLoweringOptions::new().with_lowering_rule(MUL_OPERATION_NAME, SubtractRule);
+    let options = LoweringOptions::new().with_lowering_rule(MUL_OPERATION_NAME, SubtractRule);
     assert_eq!(
         program.to_rendered_mlir("main", &options).unwrap(),
         indoc! {r#"
@@ -362,7 +362,7 @@ fn test_downstream_operation_family_lowers_through_the_public_api() {
     let program = builder
         .build::<Vec<Constant>, Vec<Constant>>(vec![sum], vec![Placeholder], vec![Placeholder])
         .unwrap();
-    let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+    let module = program.to_rendered_mlir("main", &LoweringOptions::new()).unwrap();
     assert_eq!(
         module,
         indoc! {"
@@ -397,7 +397,7 @@ fn test_downstream_operation_named_scan_carries_a_pending_reduction_without_regi
         .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
         .unwrap();
     assert_eq!(
-        program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning()).unwrap(),
+        program.to_rendered_mlir("main", &LoweringOptions::new().without_pruning()).unwrap(),
         indoc! {r#"
             module {
               sdy.mesh @mesh = <["e"=2, "a"=2]>
@@ -423,7 +423,7 @@ fn test_downstream_operation_requests_a_named_composition_through_the_public_api
     let program = builder
         .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
         .unwrap();
-    let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+    let module = program.to_rendered_mlir("main", &LoweringOptions::new()).unwrap();
     assert_eq!(
         module,
         indoc! {r#"

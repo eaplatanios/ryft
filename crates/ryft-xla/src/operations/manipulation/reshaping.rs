@@ -299,7 +299,7 @@ mod tests {
     use crate::operations::assertions::ensure_assertion_handler_is_registered;
     use crate::operations::manipulation::tests::execute_primal_and_pullback;
     use crate::tests::{execution_client, test_compilation_options, values_to_bytes};
-    use crate::{ArrayConstant, ArrayTracer, Constant, ProgramLoweringExtension, ProgramLoweringOptions, Session};
+    use crate::{ArrayConstant, ArrayTracer, Constant, LoweringOptions, ProgramLoweringExtension, Session};
 
     use super::*;
 
@@ -328,7 +328,7 @@ mod tests {
     fn test_reshape_operation_lower() -> Result<(), Error> {
         let program = reshape_program(Shape::new(vec![2.into(), 3.into()]), Shape::new(vec![3.into(), 2.into()]))?;
         assert_eq!(
-            program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?,
+            program.to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<2x3xf64>) -> tensor<3x2xf64> {
@@ -385,7 +385,7 @@ mod tests {
         )?;
 
         let program = unproject_plain_program(program);
-        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?;
+        let stablehlo = program.to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?;
 
         assert_eq!(
             stablehlo,
@@ -422,7 +422,7 @@ mod tests {
         )?;
 
         let program = unproject_plain_program(program);
-        let stablehlo = program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?;
+        let stablehlo = program.to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?;
 
         assert_eq!(
             stablehlo,
@@ -449,7 +449,7 @@ mod tests {
         let rows = dynamic_dimension("rows", Some(5));
         let program = reshape_program(Shape::new(vec![rows.clone()]), Shape::new(vec![1.into(), rows.clone()]))?;
         assert_eq!(
-            program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?,
+            program.to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<4xf64>, %arg1: tensor<i32>) -> (tensor<1x?xf64, #stablehlo.bounds<?, 4>>, tensor<i64>) {
@@ -487,7 +487,7 @@ mod tests {
         let program =
             reshape_program(Shape::new(vec![rows.clone(), 3.into()]), Shape::new(vec![rows, 1.into(), 3.into()]))?;
         assert_eq!(
-            program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?,
+            program.to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<4x3xf64>, %arg1: tensor<i32>) -> (tensor<?x1x3xf64, #stablehlo.bounds<4, ?, ?>>, tensor<i64>) {
@@ -533,7 +533,7 @@ mod tests {
             Shape::new(vec![rows.clone(), 6.into()]),
         )?;
         assert_eq!(
-            program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?,
+            program.to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<4x2x3xf64>, %arg1: tensor<i32>) -> (tensor<?x6xf64, #stablehlo.bounds<4, ?>>, tensor<i64>) {
@@ -613,7 +613,7 @@ mod tests {
         let rows = dynamic_dimension("rows", Some(5));
         let program = reshape_program(Shape::new(vec![1.into(), rows.clone()]), Shape::new(vec![rows.clone()]))?;
         assert_eq!(
-            program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?,
+            program.to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<1x4xf64>, %arg1: tensor<i32>) -> (tensor<?xf64, #stablehlo.bounds<4>>, tensor<i64>) {
@@ -645,7 +645,7 @@ mod tests {
         let program =
             reshape_program(Shape::new(vec![rows.clone(), 1.into(), 3.into()]), Shape::new(vec![rows, 3.into()]))?;
         assert_eq!(
-            program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?,
+            program.to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<4x1x3xf64>, %arg1: tensor<i32>) -> (tensor<?x3xf64, #stablehlo.bounds<4, ?>>, tensor<i64>) {
@@ -702,7 +702,7 @@ mod tests {
         )?;
         let program = unproject_plain_program(program);
         assert_eq!(
-            program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?,
+            program.to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<4x3xf64>, %arg1: tensor<i32>) -> (tensor<3x1x?xf64, #stablehlo.bounds<?, ?, 4>>, tensor<i64>) {
@@ -755,7 +755,7 @@ mod tests {
         )?;
         let program = unproject_plain_program(program);
         assert_eq!(
-            program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?,
+            program.to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<1x4x3xf64>, %arg1: tensor<i32>) -> (tensor<3x?xf64, #stablehlo.bounds<?, 4>>, tensor<i64>) {
@@ -799,7 +799,7 @@ mod tests {
             Shape::new(vec![rows.clone(), 1.into(), rows]),
         )?;
         assert_eq!(
-            program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?,
+            program.to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<4x4xf64>, %arg1: tensor<i32>, %arg2: tensor<i32>) -> (tensor<?x1x?xf64, #stablehlo.bounds<4, ?, 4>>, tensor<i64>, tensor<i64>) {
@@ -854,7 +854,7 @@ mod tests {
             Shape::new(vec![0.into(), 7.into()]),
         )?;
         assert_eq!(
-            program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?,
+            program.to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<4x0xf64>, %arg1: tensor<i32>) -> tensor<0x7xf64> {
@@ -898,8 +898,8 @@ mod tests {
         )?;
 
         let program = unproject_plain_program(program);
-        let stablehlo = program
-            .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning().without_boundary_shardings())?;
+        let stablehlo =
+            program.to_rendered_mlir("main", &LoweringOptions::new().without_pruning().without_boundary_shardings())?;
 
         assert_eq!(
             stablehlo,
@@ -1093,8 +1093,7 @@ mod tests {
         let output = builder.add_instruction(DynamicReshapeOperation::new(), Vec::new(), vec![input, size], None)?[0];
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
-        let options =
-            ProgramLoweringOptions::new().with_input_types(&vec![input_type, ArrayType::scalar(DataType::I64)]);
+        let options = LoweringOptions::new().with_input_types(&vec![input_type, ArrayType::scalar(DataType::I64)]);
         assert_eq!(
             program.to_rendered_mlir("main", &options)?,
             indoc! {r#"
@@ -1178,7 +1177,7 @@ mod tests {
             let result = builder.add_instruction(operation, Vec::new(), vec![input, dimension], None)?[0];
             let program =
                 builder.build::<Vec<Constant>, Vec<Constant>>(vec![result], vec![Placeholder; 2], vec![Placeholder])?;
-            let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+            let module = program.to_rendered_mlir("main", &LoweringOptions::new())?;
             let executable = client.compile(
                 &PjrtProgram::Mlir { bytecode: module.into_bytes() },
                 &test_compilation_options(client, None),
@@ -1283,7 +1282,7 @@ mod tests {
         assert!(matches!(
             program.to_rendered_mlir(
                 "main",
-                &ProgramLoweringOptions::new()
+                &LoweringOptions::new()
                     .with_input_types(&input_types)
                     .with_output_types(&vec![output_type]),
             ),
@@ -1309,7 +1308,7 @@ mod tests {
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])?;
         assert!(matches!(
-            program.to_rendered_mlir("main", &ProgramLoweringOptions::new()),
+            program.to_rendered_mlir("main", &LoweringOptions::new()),
             Err(Error::Lowering(LoweringError::UnsupportedOperation { reason, .. }))
                 if reason == "`reshape` requires finite physical bounds for every dynamic input dimension",
         ));
@@ -1330,7 +1329,7 @@ mod tests {
         assert!(matches!(
             program.to_rendered_mlir(
                 "main",
-                &ProgramLoweringOptions::new()
+                &LoweringOptions::new()
                     .with_input_types(&input_types)
                     .with_output_types(&vec![output_type]),
             ),
@@ -1379,7 +1378,7 @@ mod tests {
         assert_eq!(
             pullback.to_rendered_mlir(
                 "main",
-                &ProgramLoweringOptions::new()
+                &LoweringOptions::new()
                     .with_input_types(&vec![cotangent_type, ArrayType::scalar(DataType::I64)])
                     .with_output_types(&vec![ArrayType::new_static(DataType::F64, [6])])
             )?,
@@ -1627,7 +1626,7 @@ mod tests {
             vec![Placeholder],
         )?;
         assert_eq!(
-            program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
+            program.to_rendered_mlir("main", &LoweringOptions::new())?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<2x6xf64>) -> tensor<2x2x3xf64> {
@@ -1680,7 +1679,7 @@ mod tests {
             vec![Placeholder; 2],
             vec![Placeholder],
         )?;
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let module = program.to_rendered_mlir("main", &LoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {r#"

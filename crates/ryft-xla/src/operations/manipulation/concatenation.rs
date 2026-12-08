@@ -213,8 +213,8 @@ mod tests {
         cpu_client, execution_client, replicated_array, test_compilation_options, values_from_bytes, values_to_bytes,
     };
     use crate::{
-        Array, ArrayConstant, ArrayShard, CompilationOptions, CompiledFunction, Constant, FromPjrt, Operation,
-        ProgramLoweringExtension, ProgramLoweringOptions, Session, ToPjrt, compile,
+        Array, ArrayConstant, ArrayShard, CompilationOptions, CompiledFunction, Constant, FromPjrt, LoweringOptions,
+        Operation, ProgramLoweringExtension, Session, ToPjrt, compile,
     };
 
     use super::*;
@@ -236,8 +236,7 @@ mod tests {
             vec![Placeholder],
         )?;
         assert_eq!(
-            unproject_plain_program(program)
-                .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?,
+            unproject_plain_program(program).to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<1x2xf32>, %arg1: tensor<3x2xf32>) -> tensor<4x2xf32> {
@@ -389,7 +388,7 @@ mod tests {
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![joined], vec![Placeholder; 2], vec![Placeholder])?;
         assert_eq!(program.effects().classes(), EffectClasses::NONE);
         assert_eq!(
-            program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
+            program.to_rendered_mlir("main", &LoweringOptions::new())?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<1x2xf32>, %arg1: tensor<3x2xf32>) -> tensor<4x2xf32> {
@@ -435,7 +434,7 @@ mod tests {
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![joined], vec![Placeholder; 2], vec![Placeholder])?;
         assert_eq!(
-            program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?,
+            program.to_rendered_mlir("main", &LoweringOptions::new())?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<4x2xf32>, %arg1: tensor<4x2xf32>, %arg2: tensor<i32>, %arg3: tensor<i32>) -> (tensor<?x2xf32, #stablehlo.bounds<8, ?>>, tensor<i64>) {
@@ -669,7 +668,7 @@ mod tests {
                     vec![Placeholder],
                 )?;
                 let output_type = <&ArrayType>::try_from(&program.output_types()[0])?.clone();
-                let module = program.to_rendered_mlir("concatenate_dynamic", &ProgramLoweringOptions::new())?;
+                let module = program.to_rendered_mlir("concatenate_dynamic", &LoweringOptions::new())?;
 
                 // Physical bound types are static, so the bound is known.
                 let bound = output_type.physical_bound_type()?.dimension(0).value().unwrap();
@@ -856,7 +855,7 @@ mod tests {
         let result = builder.add_instruction(operation, Vec::new(), vec![first, second, extent], None)?[0];
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![result], vec![Placeholder; 2], vec![Placeholder])?;
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let module = program.to_rendered_mlir("main", &LoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {r#"
@@ -919,8 +918,8 @@ mod tests {
             vec![Placeholder; 33],
             vec![Placeholder],
         )?;
-        let module = unproject_plain_program(program)
-            .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?;
+        let module =
+            unproject_plain_program(program).to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?;
 
         // The 33 inputs are joined as two full chunks of 16 followed by one chunk of the two partial results
         // and the last input.

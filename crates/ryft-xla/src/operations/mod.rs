@@ -1567,7 +1567,7 @@ mod tests {
     };
     use crate::{
         Array, ArrayConstant, ArrayTracer, CompilationOptions, CompiledProgram, Constant, ExecutionArguments, FromPjrt,
-        ProgramLoweringExtension, ProgramLoweringOptions, Session, TracedProgram, Tracer, Type, trace_with_context,
+        LoweringOptions, ProgramLoweringExtension, Session, TracedProgram, Tracer, Type, trace_with_context,
     };
 
     #[cfg(feature = "cuda-13")]
@@ -1664,9 +1664,8 @@ mod tests {
             },
             ArrayType::new_static(data_type, [4 * shard_size]),
         )?;
-        let program = PjrtProgram::Mlir {
-            bytecode: traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?.into_bytes(),
-        };
+        let program =
+            PjrtProgram::Mlir { bytecode: traced.to_rendered_mlir("main", &LoweringOptions::new())?.into_bytes() };
         let executable = client.compile(&program, &test_compilation_options(client, Some(4)))?;
         let buffers = devices
             .iter()
@@ -3895,8 +3894,7 @@ mod tests {
         )?;
 
         assert_eq!(
-            unproject_plain_program(program)
-                .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?,
+            unproject_plain_program(program).to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?,
             indoc! {"
                 module {
                   func.func @main(%arg0: tensor<f32>, %arg1: tensor<0xf64>) -> tensor<0xf64> {
@@ -3979,7 +3977,7 @@ mod tests {
             vec![Placeholder; 5],
             vec![Placeholder; 7],
         )?;
-        let module = unproject_plain_program(program).to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let module = unproject_plain_program(program).to_rendered_mlir("main", &LoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {"
@@ -4172,8 +4170,7 @@ mod tests {
             vec![Placeholder],
         )?;
         assert_eq!(
-            unproject_plain_program(program)
-                .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?,
+            unproject_plain_program(program).to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?,
             indoc! {"
                 module {
                   func.func @main(%arg0: tensor<?x1xf32>, %arg1: tensor<1x?xf32>, %arg2: tensor<f32>) -> \

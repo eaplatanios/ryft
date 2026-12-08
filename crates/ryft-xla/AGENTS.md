@@ -16,4 +16,4 @@ exported program is relevant.
 - The boundary naming rule does not apply to `ryft-core`, nor to the names in `ryft-xla` that mirror its contracts. A
   core `Program` has one flat boundary whose inputs start with the lifted captures, so the bare names of
   `TypedProgram`, of the `inputs` that `CompilationDomain::execute` takes, of instruction signatures, and of
-  `ProgramLoweringOptions` cover that whole boundary, and `ReferenceSource::flat_input_index` names a position in it.
+  `LoweringOptions` cover that whole boundary, and `ReferenceSource::flat_input_index` names a position in it.

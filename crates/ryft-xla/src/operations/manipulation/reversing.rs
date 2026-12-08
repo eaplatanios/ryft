@@ -41,7 +41,7 @@ mod tests {
     use crate::operations::Operation;
     use crate::sessions::tests::domain_mesh;
     use crate::tests::{execution_client, replicated_array, values_to_bytes};
-    use crate::{ArrayConstant, ArrayTypeLoweringExtension, ProgramLoweringExtension, ProgramLoweringOptions, Session};
+    use crate::{ArrayConstant, ArrayTypeLoweringExtension, LoweringOptions, ProgramLoweringExtension, Session};
 
     use super::*;
 
@@ -57,7 +57,7 @@ mod tests {
         )?;
         let program = unproject_plain_program(program);
         assert_eq!(
-            program.to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?,
+            program.to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?,
             indoc! {r#"
             module {
               func.func @main(%arg0: tensor<3xf64>) -> tensor<3xf64> {

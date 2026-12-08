@@ -11,9 +11,9 @@ use ryft_core::{
 
 use crate::compilation::domains::apply_shardings;
 use crate::compilation::options::{CompilationOptions, InputExtentBucketing, PjrtCompilationOptionsExtension};
-use crate::compilation::persistence::{PersistentArraySignature, PersistentProgramInvocationMetadata};
+use crate::compilation::persistence::{PersistentArraySignature, PersistentInvocationMetadata};
 use crate::compilation::programs::LoweredProgram;
-use crate::compilation::{CompilationError, ProgramBoundarySide};
+use crate::compilation::{BoundarySide, CompilationError};
 use crate::sessions::targets::TargetIdentity;
 use crate::{Constant, Error, Operation, Type, Value};
 
@@ -368,7 +368,7 @@ impl LoweredProgram {
                 invocation.logical_output_types(),
                 true,
             )?,
-            invocation: PersistentProgramInvocationMetadata::encode(invocation, positional_devices)?,
+            invocation: PersistentInvocationMetadata::encode(invocation, positional_devices)?,
             identity,
         };
         serde_json::to_vec(&key).map_err(|error| {
@@ -656,7 +656,7 @@ struct PersistentKey<'o> {
     signature: PersistentArraySignature,
 
     /// Invocation contract of the executable.
-    invocation: PersistentProgramInvocationMetadata,
+    invocation: PersistentInvocationMetadata,
 
     /// Identity of the target and of the compiler that the executable is compiled for.
     identity: &'o TargetIdentity,
@@ -678,11 +678,7 @@ fn normalize_dispatch_signature<T>(
     options: &CompilationOptions,
     bucketing: Option<&InputExtentBucketing>,
 ) -> Result<(DispatchKey, Arc<[Type]>), Error> {
-    apply_shardings(
-        inputs.iter_mut().map(|(r#type, _)| r#type),
-        options.input_shardings(),
-        ProgramBoundarySide::Input,
-    )?;
+    apply_shardings(inputs.iter_mut().map(|(r#type, _)| r#type), options.input_shardings(), BoundarySide::Input)?;
 
     // A dispatcher's input types can come from concrete arrays. Their storage order is incidental when the executable
     // chooses its own input layout and converts each call's buffers to match.
@@ -890,7 +886,7 @@ mod tests {
     use crate::sessions::tests::{domain_mesh, f32_vector, program_array, read_first_shard, replicated_scalar_type};
     use crate::tests::{cpu_client, execution_client, hash_of, values_to_bytes};
     use crate::{
-        Array, CustomCallOperationExtension, Dimension, FromPjrt, ProgramLoweringExtension, ProgramLoweringOptions,
+        Array, CustomCallOperationExtension, Dimension, FromPjrt, LoweringOptions, ProgramLoweringExtension,
         RuntimeRequirement, Session,
     };
 
@@ -1975,7 +1971,7 @@ mod tests {
         assert!(module.contains("stablehlo.sine"));
 
         // A program lowered for a remote device has no target identity and cannot produce a compilation key.
-        let mlir_program = staged.lifted_program().unwrap().to_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        let mlir_program = staged.lifted_program().unwrap().to_mlir("main", &LoweringOptions::new()).unwrap();
         let remote = LoweredProgram::new(mlir_program, lowered.invocation().clone(), Arc::new([]));
         assert_eq!(
             remote.compilation_key(),
@@ -2129,7 +2125,7 @@ mod tests {
                 true,
             )
             .unwrap(),
-            invocation: PersistentProgramInvocationMetadata::encode(invocation, positional_devices).unwrap(),
+            invocation: PersistentInvocationMetadata::encode(invocation, positional_devices).unwrap(),
             identity,
         })
         .unwrap();
@@ -2160,7 +2156,7 @@ mod tests {
         let program = builder
             .build::<Vec<Constant>, Vec<Constant>>(vec![input], vec![Placeholder], vec![Placeholder])
             .unwrap();
-        let mlir_program = program.to_mlir("main", &ProgramLoweringOptions::new()).unwrap();
+        let mlir_program = program.to_mlir("main", &LoweringOptions::new()).unwrap();
         let remote = LoweredProgram::new(mlir_program, lowered.invocation().clone(), Arc::new([]));
         assert_eq!(
             remote.persistent_compilation_key(),
@@ -2514,7 +2510,7 @@ mod tests {
         assert_eq!(
             normalize_dispatch_signature(Vec::<(Type, ())>::new(), &sharded_options, None),
             Err(Error::Compilation(CompilationError::ShardingCountMismatch {
-                side: ProgramBoundarySide::Input,
+                side: BoundarySide::Input,
                 expected: 0,
                 actual: 1,
             })),

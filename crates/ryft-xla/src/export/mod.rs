@@ -115,7 +115,7 @@
 
 use ryft_core::LogicalMesh;
 
-use crate::compilation::ProgramBoundarySide;
+use crate::compilation::BoundarySide;
 
 pub mod functions;
 pub mod serialization;
@@ -176,7 +176,7 @@ pub enum ExportError {
     UnsupportedStableHloVersion { version: String, minimum: String, current: String },
 
     #[error("the {side} structure does not match the {side} structure of the exported function: {reason}")]
-    StructureMismatch { side: ProgramBoundarySide, reason: String },
+    StructureMismatch { side: BoundarySide, reason: String },
 
     #[error("the function was exported for {expected} device(s), but the mesh that loads it has {actual}")]
     DeviceCountMismatch { expected: usize, actual: usize },

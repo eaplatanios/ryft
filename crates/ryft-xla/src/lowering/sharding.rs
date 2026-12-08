@@ -647,8 +647,8 @@ mod tests {
     use crate::lowering::types::ArrayTypeLoweringExtension;
     use crate::tests::{cpu_client, logical_mesh_3x2x1, mixed_axis_matrix_type, values_to_bytes};
     use crate::{
-        ArrayCompilationTracer, ArrayTracer, CompilationOptions, CompiledFunction, Constant, FromPjrt, Operation,
-        ProgramLoweringExtension, ProgramLoweringOptions, Session, TracedProgram, compile, stage, trace,
+        ArrayCompilationTracer, ArrayTracer, CompilationOptions, CompiledFunction, Constant, FromPjrt, LoweringOptions,
+        Operation, ProgramLoweringExtension, Session, TracedProgram, compile, stage, trace,
     };
 
     use super::*;
@@ -920,7 +920,7 @@ mod tests {
             program
                 .to_rendered_mlir(
                     "main",
-                    &ProgramLoweringOptions::new()
+                    &LoweringOptions::new()
                         .with_input_types(&vec![input_type.clone(), input_type])
                         .with_output_types(&vec![output_type])
                         .without_boundary_shardings()
@@ -1008,9 +1008,8 @@ mod tests {
         let input_type = ArrayType::new_static(DataType::C64, [4]).with_sharding(split.without_auto_axes()).unwrap();
         let program: TracedProgram<ArrayType, ArrayType> =
             trace(|x: ArrayTracer| x.real().unwrap(), input_type).unwrap();
-        let options = ProgramLoweringOptions::new()
-            .with_input_shardings(vec![split.clone()])
-            .with_output_shardings(vec![split]);
+        let options =
+            LoweringOptions::new().with_input_shardings(vec![split.clone()]).with_output_shardings(vec![split]);
         assert_eq!(
             program.to_rendered_mlir("main", &options).unwrap(),
             indoc! {r#"
@@ -1600,7 +1599,7 @@ mod tests {
                 (input_type.clone(), input_type),
             )
             .unwrap();
-            traced.to_rendered_mlir("main", &ProgramLoweringOptions::new()).unwrap()
+            traced.to_rendered_mlir("main", &LoweringOptions::new()).unwrap()
         };
         assert_eq!(
             lower(UnreducedKind::Max),

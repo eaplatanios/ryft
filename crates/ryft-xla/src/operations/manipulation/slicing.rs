@@ -626,8 +626,8 @@ mod tests {
     };
     use crate::types::DataTypeExtension;
     use crate::{
-        Array, ArrayConstant, ArrayTracer, CompilationOptions, Constant, ProgramLoweringExtension,
-        ProgramLoweringOptions, Session, Value, stage,
+        Array, ArrayConstant, ArrayTracer, CompilationOptions, Constant, LoweringOptions, ProgramLoweringExtension,
+        Session, Value, stage,
     };
 
     use super::*;
@@ -657,8 +657,7 @@ mod tests {
             vec![Placeholder],
         )?;
         assert_eq!(
-            unproject_plain_program(program)
-                .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?,
+            unproject_plain_program(program).to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<2x3xf32>) -> tensor<1x2xf32> {
@@ -699,8 +698,7 @@ mod tests {
             vec![Placeholder],
         )?;
         assert_eq!(
-            unproject_plain_program(program)
-                .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?,
+            unproject_plain_program(program).to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<4x4xf32>, %arg1: tensor<i32>) -> (tensor<?x2xf32, #stablehlo.bounds<4, ?>>, tensor<i64>) {
@@ -732,7 +730,7 @@ mod tests {
             Ok(linearization
                 .pullback()?
                 .into_program()
-                .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?)
+                .to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?)
         };
         let primal = crate::trace_with_context(
             |_, x: ArrayTracer| x.slice(&[1], &[3], &[1]),
@@ -820,8 +818,7 @@ mod tests {
             vec![Placeholder],
         )?;
         assert_eq!(
-            unproject_plain_program(program)
-                .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?,
+            unproject_plain_program(program).to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<2x3xf32>, %arg1: tensor<1x2xf32>) -> tensor<2x3xf32> {
@@ -863,8 +860,7 @@ mod tests {
             vec![Placeholder],
         )?;
         assert_eq!(
-            unproject_plain_program(program)
-                .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?,
+            unproject_plain_program(program).to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<2x3xf32>, %arg1: tensor<i32>, %arg2: tensor<i32>) -> tensor<1x2xf32> {
@@ -935,8 +931,7 @@ mod tests {
             vec![Placeholder],
         )?;
         assert_eq!(
-            unproject_plain_program(program)
-                .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?,
+            unproject_plain_program(program).to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<4x3xf32>, %arg1: tensor<i32>, %arg2: tensor<i32>, %arg3: tensor<i32>) -> tensor<1x2xf32> {
@@ -1010,7 +1005,7 @@ mod tests {
                 vec![Placeholder; 3],
                 vec![Placeholder; 2],
             )?);
-            let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+            let module = program.to_rendered_mlir("main", &LoweringOptions::new())?;
             let executable = client.compile(
                 &PjrtProgram::Mlir { bytecode: module.into_bytes() },
                 &test_compilation_options(client, None),
@@ -1102,7 +1097,7 @@ mod tests {
             Ok(linearization
                 .pullback()?
                 .into_program()
-                .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?)
+                .to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?)
         };
         let index_literal = ConstantOperation::new(CoreArray::scalar(1i32)?);
         let primal = crate::trace_with_context(
@@ -1155,7 +1150,7 @@ mod tests {
         let program: FlatProgram<Session> = builder.build(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
         let pullback = program.transpose_with_respect_to(&[0], &[CotangentDestinationKind::Reference])?;
         let discharged = pullback.discharge_references(0)?;
-        let stablehlo = discharged.program().to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let stablehlo = discharged.program().to_rendered_mlir("main", &LoweringOptions::new())?;
         assert_eq!(
             stablehlo,
             indoc! {r#"
@@ -1461,7 +1456,7 @@ mod tests {
         )?[0];
         let program =
             builder.build::<Vec<Constant>, Vec<Constant>>(vec![result], vec![Placeholder; 3], vec![Placeholder])?;
-        let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let module = program.to_rendered_mlir("main", &LoweringOptions::new())?;
         let executable = client
             .compile(&PjrtProgram::Mlir { bytecode: module.into_bytes() }, &test_compilation_options(client, None))?;
         let device = executable.addressable_devices()?.remove(0);
@@ -1570,7 +1565,7 @@ mod tests {
             )?[0];
             let program =
                 builder.build::<Vec<Constant>, Vec<Constant>>(vec![result], vec![Placeholder; 3], vec![Placeholder])?;
-            let module = program.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+            let module = program.to_rendered_mlir("main", &LoweringOptions::new())?;
             let executable = client.compile(
                 &PjrtProgram::Mlir { bytecode: module.into_bytes() },
                 &test_compilation_options(client, None),
@@ -1909,8 +1904,7 @@ mod tests {
             vec![Placeholder],
         )?;
         assert_eq!(
-            unproject_plain_program(program)
-                .to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())?,
+            unproject_plain_program(program).to_rendered_mlir("main", &LoweringOptions::new().without_pruning())?,
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<2x3xf32>, %arg1: tensor<1x2xf32>, %arg2: tensor<i32>, %arg3: tensor<i32>) -> tensor<2x3xf32> {

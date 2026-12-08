@@ -4340,8 +4340,8 @@ mod tests {
         session_with_remote_devices, sessions_of_processes, shard_values, values_from_bytes, values_to_bytes,
     };
     use crate::{
-        ExecutionError, PlacementOptions, ProgramBoundaryPosition, SessionCompilationOptions, SessionError,
-        StagedFunction, compile,
+        BoundaryPosition, ExecutionError, PlacementOptions, SessionCompilationOptions, SessionError, StagedFunction,
+        compile,
     };
 
     #[cfg(feature = "cuda-13")]
@@ -6697,7 +6697,7 @@ mod tests {
             outcomes.push(format!("{name}: {returned:?}"));
             drop(clone);
             let expected = ExecutionError::UnreducedAutoAxisInput {
-                position: ProgramBoundaryPosition::Input(0),
+                position: BoundaryPosition::Input(0),
                 axes: vec!["x".to_string()],
             };
             assert_eq!(error, Error::Execution(expected), "{name}");

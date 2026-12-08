@@ -3,7 +3,7 @@
 //! # Exporting Programs
 //!
 //! [`ProgramLoweringExtension`] lowers a staged program over any [`ProgramLoweringOperation`].
-//! [`ProgramLoweringExtension::to_rendered_mlir`] renders the module according to its [`ProgramLoweringOptions`]. The
+//! [`ProgramLoweringExtension::to_rendered_mlir`] renders the module according to its [`LoweringOptions`]. The
 //! default options read the entry signature from the global input and output types of the program, pass the arrays that
 //! the program imports as hidden inputs that precede its public inputs, and prune the program first. Other options
 //! replace those types, attach `sdy.sharding` attributes to the arguments and results of the entry function, or lower
@@ -35,9 +35,9 @@
 //! # Options
 //!
 //! [`RaggedDotLoweringStrategy`] selects how a compilation lowers ragged dots.
-//! [`ProgramLoweringOptions::with_lowering_rule`] replaces the lowering of the instructions of one operation with a
+//! [`LoweringOptions::with_lowering_rule`] replaces the lowering of the instructions of one operation with a
 //! [`LoweringRule`], which sees each instruction through a [`LoweringRuleContext`] and therefore applies to every
-//! operation family of the module. [`ProgramLoweringOptions::with_target_platforms`] lowers one module for several
+//! operation family of the module. [`LoweringOptions::with_target_platforms`] lowers one module for several
 //! platforms. Its entry function takes a platform index as its last input and calls the body of the platform that the
 //! index selects, and [platforms](MlirProgram::platforms) on which the program lowers alike share one body.
 
@@ -55,8 +55,8 @@ pub mod values;
 pub use contexts::{LoweringContext, LoweringRuleContext, NamedCompositionKey};
 pub use operations::{LowerableOperation, MemberLowerableOperation, ProgramLoweringOperation};
 pub use programs::{
-    EntryShardingOverride, MlirProgram, MlirProgramBoundaryMapping, MlirProgramBoundaryMappingInputDimension,
-    MlirProgramBoundaryMappingOutputDimension, ProgramLoweringExtension, ProgramLoweringOptions,
+    BoundaryInputDimension, BoundaryMapping, BoundaryOutputDimension, EntryShardingOverride, LoweringOptions,
+    MlirProgram, ProgramLoweringExtension,
 };
 pub use rules::{CompositeReplacement, LoweringRule};
 pub use sharding::{
@@ -110,7 +110,7 @@ pub enum LoweringError {
 /// XLA representation used when lowering ragged dots. Set it for a session with
 /// [`crate::SessionCompilationOptions::with_ragged_dot_lowering_strategy`], for one compilation with
 /// [`crate::CompilationOptions::with_ragged_dot_lowering_strategy`], or for a direct lowering with
-/// [`ProgramLoweringOptions::with_ragged_dot_lowering_strategy`].
+/// [`LoweringOptions::with_ragged_dot_lowering_strategy`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum RaggedDotLoweringStrategy {
     /// Expand ragged dots into masking plus ordinary dense generalized dots. This is the default when neither the
@@ -248,7 +248,7 @@ pub(crate) mod tests {
             },
             global_input_types,
         )?;
-        traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())
+        traced.to_rendered_mlir("main", &LoweringOptions::new())
     }
 
     /// Dynamic dimension of a fresh non-negative variable named `name`, bounded above by `exclusive_upper_bound` when it
@@ -294,7 +294,7 @@ pub(crate) mod tests {
         let output_types = program.output_types().iter().map(boundary_type).collect::<Vec<_>>();
         let module = program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .without_pruning()
                 .with_input_types(&input_types)
                 .with_output_types(&output_types)
@@ -464,7 +464,7 @@ pub(crate) mod tests {
         let output_types = vec![vector_type];
         program.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .without_pruning()
                 .with_input_types(&input_types)
                 .with_output_types(&output_types)
@@ -484,7 +484,7 @@ pub(crate) mod tests {
         let input = builder.add_input(input_type);
         let output = builder.add_instruction(operation, Vec::new(), vec![input], None)?[0];
         let program = builder.build(vec![output], vec![Placeholder], vec![Placeholder])?;
-        unproject_plain_program(program).to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())
+        unproject_plain_program(program).to_rendered_mlir("main", &LoweringOptions::new().without_pruning())
     }
 
     /// Lowers a binary operation over the given input data types and shapes to a rendered StableHLO module.
@@ -496,7 +496,7 @@ pub(crate) mod tests {
         let inputs = inputs.map(|(data_type, shape)| builder.add_input(ArrayType::new_static(data_type, shape)));
         let output = builder.add_instruction(operation, Vec::new(), inputs.to_vec(), None)?[0];
         let program = builder.build(vec![output], vec![Placeholder; 2], vec![Placeholder])?;
-        unproject_plain_program(program).to_rendered_mlir("main", &ProgramLoweringOptions::new().without_pruning())
+        unproject_plain_program(program).to_rendered_mlir("main", &LoweringOptions::new().without_pruning())
     }
 
     /// Operation that [`lower_unreduced_application`] applies both to values with reduction state, which it stages and

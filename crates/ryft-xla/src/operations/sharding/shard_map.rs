@@ -442,8 +442,8 @@ mod tests {
     };
     use crate::{
         Array, ArrayConstant, ArrayShard, ArrayTracer, CompilationOptions, Constant, DistributedRuntime,
-        ExecutionArguments, FromPjrt, PlacementOptions, Platform, ProgramLoweringExtension, ProgramLoweringOptions,
-        Reference, Session, TracedProgram, Tracer, Value, compile_statefully, stage, trace, trace_with_context,
+        ExecutionArguments, FromPjrt, LoweringOptions, PlacementOptions, Platform, ProgramLoweringExtension, Reference,
+        Session, TracedProgram, Tracer, Value, compile_statefully, stage, trace, trace_with_context,
     };
 
     #[cfg(feature = "cuda-13")]
@@ -1525,7 +1525,7 @@ mod tests {
         assert_eq!(
             derivative.to_rendered_mlir(
                 "main",
-                &ProgramLoweringOptions::new()
+                &LoweringOptions::new()
                     .without_pruning()
                     .with_input_types(&input_types)
                     .with_output_types(&output_types)
@@ -1843,7 +1843,7 @@ mod tests {
             .collect::<Result<Vec<_>, _>>()?;
         let module = pullback.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .without_pruning()
                 .with_input_types(&input_types)
                 .with_output_types(&output_types)
@@ -1952,7 +1952,7 @@ mod tests {
             .collect::<Result<Vec<_>, _>>()?;
         let module = pullback.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .without_pruning()
                 .with_input_types(&input_types)
                 .with_output_types(&output_types)
@@ -2153,7 +2153,7 @@ mod tests {
                 ArrayType::new_static(DataType::F32, [4]).with_sharding(sharded.clone())?,
             ),
         )?;
-        let module = traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let module = traced.to_rendered_mlir("main", &LoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {"
@@ -2212,7 +2212,7 @@ mod tests {
             },
             ArrayType::new_static(DataType::F32, [4]).with_sharding(sharded.clone())?,
         )?;
-        let module = traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let module = traced.to_rendered_mlir("main", &LoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {"
@@ -2281,7 +2281,7 @@ mod tests {
                 },
                 ArrayType::new_static(DataType::F32, [4]).with_sharding(sharded.clone())?,
             )?;
-            traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())
+            traced.to_rendered_mlir("main", &LoweringOptions::new())
         };
         let maximum = module(UnreducedKind::Max, ReductionKind::Max)?;
         assert_eq!(
@@ -2354,7 +2354,7 @@ mod tests {
             },
             ArrayType::scalar(DataType::F32).with_sharding(replicated.clone())?,
         )?;
-        let module = traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let module = traced.to_rendered_mlir("main", &LoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {"
@@ -2431,7 +2431,7 @@ mod tests {
                 },
                 ArrayType::new_static(DataType::F32, [6]).with_sharding(sharded.clone())?,
             )?;
-            let module = traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+            let module = traced.to_rendered_mlir("main", &LoweringOptions::new())?;
             assert_eq!(
                 execute_inputs_on_cpu_devices(module, &[(&[3], [&[3.0, 1.0, 2.0], &[3.0, 5.0, 0.0]])]),
                 vec![expected.to_vec(); 2],
@@ -2468,7 +2468,7 @@ mod tests {
         let global_types = [global_type];
         let module = pullback.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .without_pruning()
                 .with_input_types(&global_types)
                 .with_output_types(&global_types)
@@ -2523,7 +2523,7 @@ mod tests {
                 vec![ShardingDimension::sharded(["x"]), ShardingDimension::replicated()],
             )?)?,
         )?;
-        let module = traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let module = traced.to_rendered_mlir("main", &LoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {"
@@ -2650,7 +2650,7 @@ mod tests {
             },
             ArrayType::new_static(DataType::F32, [2]).with_sharding(sharded.clone())?,
         )?;
-        let module = traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let module = traced.to_rendered_mlir("main", &LoweringOptions::new())?;
         assert_eq!(
             module,
             indoc! {"
@@ -2792,7 +2792,7 @@ mod tests {
         let output_shardings: Vec<Sharding> = shardings(&output_types);
         let module = pullback.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .without_pruning()
                 .with_input_types(&input_types)
                 .with_output_types(&output_types)
@@ -3969,7 +3969,7 @@ mod tests {
             )?;
             let program = traced.to_rendered_mlir(
                 "main",
-                &ProgramLoweringOptions::new()
+                &LoweringOptions::new()
                     .with_input_shardings((&[replicated.clone(), sharded.clone()]).to_vec())
                     .with_output_shardings(
                         (&[
@@ -4140,7 +4140,7 @@ mod tests {
         )?;
         let program = traced.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .with_input_shardings((&[replicated.clone(), global.clone()]).to_vec())
                 .with_output_shardings((&[replicated.clone(), replicated.clone(), global.clone()]).to_vec()),
         )?;
@@ -4260,7 +4260,7 @@ mod tests {
         )?;
         let program = traced.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .with_input_shardings((&[shared_sharding.clone(), global.clone()]).to_vec())
                 .with_output_shardings((&[replicated.clone(), shared_sharding.clone(), global.clone()]).to_vec()),
         )?;
@@ -4394,7 +4394,7 @@ mod tests {
         )?;
         let program = traced.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .with_input_shardings((&[replicated.clone(), sharded.clone(), sharded.clone()]).to_vec())
                 .with_output_shardings(
                     (&[sharded.clone(), replicated.clone(), replicated.clone(), sharded.clone()]).to_vec(),
@@ -4535,7 +4535,7 @@ mod tests {
         )?;
         let program = traced.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .with_input_shardings((&[replicated.clone(), sharded.clone(), replicated.clone()]).to_vec())
                 .with_output_shardings((&[sharded.clone(), sharded.clone()]).to_vec()),
         )?;
@@ -4699,7 +4699,7 @@ mod tests {
         )?;
         let program = traced.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .with_input_shardings(
                     (&[replicated.clone(), sharded.clone(), replicated.clone(), sharded.clone()]).to_vec(),
                 )
@@ -4843,7 +4843,7 @@ mod tests {
         )?;
         let program = traced.to_rendered_mlir(
             "main",
-            &ProgramLoweringOptions::new()
+            &LoweringOptions::new()
                 .with_input_shardings((std::slice::from_ref(&sharded)).to_vec())
                 .with_output_shardings((&[replicated, sharded.clone()]).to_vec()),
         )?;
@@ -4941,7 +4941,7 @@ mod tests {
             },
             ArrayType::new_static(DataType::F32, [3, 8]),
         )?;
-        let mlir_program = traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let mlir_program = traced.to_rendered_mlir("main", &LoweringOptions::new())?;
         assert_eq!(
             mlir_program,
             indoc! {r#"
@@ -5077,7 +5077,7 @@ mod tests {
             },
             static_sharded_array_type(DataType::F32, &[4, 8], batched_sharding.clone()),
         )?;
-        let mlir_program = traced.to_rendered_mlir("main", &ProgramLoweringOptions::new())?;
+        let mlir_program = traced.to_rendered_mlir("main", &LoweringOptions::new())?;
         assert_eq!(
             mlir_program,
             indoc! {r#"
