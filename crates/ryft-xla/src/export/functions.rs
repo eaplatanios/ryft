@@ -1,14 +1,15 @@
 //! Exported functions and the functions of [`Session`] that export staged functions and load exported ones.
-//!
 //! [`Session::export_staged_function`] lowers a [`StagedFunction`] for the platforms of [`ExportOptions`] and returns
 //! an [`ExportedFunction`], and [`Session::load_exported_function`] validates an [`ExportedFunction`] against a mesh
 //! of the session and compiles it into an [`ExecutableFunction`]. The [module documentation](crate::export) describes
 //! the artifact, its calling convention, and what loading validates.
 
-// TODO(eaplatanios): Review this module.
-
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use ryft_core::{
     Array as CoreArray, ArrayType, CallOperation, Cast, CompositeCallContext, Context, ContextProjection,
@@ -27,8 +28,6 @@ use ryft_mlir::{
     WalkResult,
 };
 use ryft_pjrt::BufferType;
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::arrays::host::validate_mesh_devices;
 use crate::arrays::retained::SessionConstant;
@@ -43,7 +42,7 @@ use crate::{
 
 use super::ExportError;
 
-/// Options of the export of a staged function (refer to [`Session::export_staged_function`]).
+/// Options of the export of a staged function. Refer to [`Session::export_staged_function`] for more information.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExportOptions {
     /// Case-sensitive PJRT names of the platforms that the function is exported for, or empty for the platform of the
@@ -64,9 +63,9 @@ impl ExportOptions {
     /// Returns these options with `platforms` as the platforms that the function is exported for. These are the
     /// case-sensitive PJRT names that [`ryft_pjrt::Client::platform_name`] returns (e.g., `"cpu"`, `"cuda"`, or
     /// `"rocm"`). A function exported for several platforms lowers to one module whose entry function takes the
-    /// position of the executing platform in `platforms` as its last input, and it loads only on these platforms. An
-    /// empty list selects the platform of the exporting session. Export rejects a list that names a platform more
-    /// than once.
+    /// position of the executing platform in `platforms` as its last input, and it loads only on these platforms.
+    /// An empty list selects the platform of the exporting session. Export rejects a list that names a platform
+    /// more than once.
     #[inline]
     pub fn with_platforms<P: Into<String>>(mut self, platforms: impl IntoIterator<Item = P>) -> Self {
         self.platforms = platforms.into_iter().map(Into::into).collect();
@@ -75,10 +74,9 @@ impl ExportOptions {
 
     /// Returns these options with `vjp_order` as the order of the reverse mode derivatives that are exported with the
     /// function, which is 0 by default. For an order above 0, the function that computes the input cotangents of the
-    /// function from its public inputs and its output cotangents (i.e., its vector-Jacobian product, or VJP) is
-    /// exported with an order one lower and the same platforms, and the result holds it (refer to
-    /// [`ExportedFunction::vjp`]). Calls of the result (refer to [`ExportedFunction::call`]) then support reverse mode
-    /// differentiation to that order, as calls of a JAX function exported with `vjp_order` do.
+    /// function from its public inputs and its output cotangents (i.e., its Vector-Jacobian Product, or VJP) is
+    /// exported with an order one lower and the same platforms, and the result holds it. Calls of the result
+    /// (i.e., using [`ExportedFunction::call`]) then support reverse mode differentiation to that order.
     #[inline]
     pub fn with_vjp_order(mut self, vjp_order: usize) -> Self {
         self.vjp_order = vjp_order;
@@ -101,24 +99,22 @@ impl ExportOptions {
 
 /// Staged function exported as a portable StableHLO module together with the contract by which callers invoke it,
 /// which [`Session::export_staged_function`] and [`ExportedFunction::deserialize`] return. It records no devices and no
-/// machine-specific state, so [`Session::load_exported_function`] can compile it in any process whose platform is
-/// among its platforms, for any mesh with its logical mesh. The [module documentation](crate::export) describes its
+/// machine-specific state, so [`Session::load_exported_function`] can compile it in any process whose platform is among
+/// its platforms, for any mesh with its logical mesh. The [module documentation](crate::export) describes its
 /// serialized form and calling convention.
 ///
 /// The hidden inputs of an exported function are the values of the arrays that the staged function captures, followed
 /// by those of the session constants that its lowering binds, which the module takes before the public inputs. The
 /// exported function holds each of them on the host as a [`HostConstant`], with its recorded sharding. Loading uploads
 /// them once onto the mesh that it loads the function for, and a call of the function inside a trace passes them as
-/// host constants of the caller, which the caller receives as hidden inputs of its own (refer to
-/// [`crate::ExportedCallOperation`]).
+/// host constants of the caller, which the caller receives as hidden inputs of its own.
 ///
-/// Every exported function satisfies the invariants that deserialization validates (refer to
-/// [`ExportedFunction::deserialize`]), because export derives it from a lowering and deserialization rejects any
-/// record that violates them.
+/// Every exported function satisfies the invariants that deserialization validates, because export derives it from
+/// a lowering and deserialization rejects any record that violates them.
 #[derive(Clone, Debug)]
 pub struct ExportedFunction {
-    /// Logical types of all inputs, with the hidden inputs first.
-    logical_input_types: Vec<ArrayType>,
+    /// Logical types of the public inputs.
+    input_types: Vec<ArrayType>,
 
     /// Logical types of the public outputs.
     output_types: Vec<ArrayType>,
@@ -192,12 +188,14 @@ pub struct ExportedFunction {
     module_shardings: Arc<OnceLock<ExportedModuleShardings>>,
 }
 
+// TODO(eaplatanios): Review from here onwards.
+
 impl ExportedFunction {
     /// Creates an exported function from its parts, which the caller must have validated (refer to
     /// [`ExportedFunction::deserialize`] for the invariants).
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
-        logical_input_types: Vec<ArrayType>,
+        input_types: Vec<ArrayType>,
         output_types: Vec<ArrayType>,
         input_structure: StructurePaths,
         output_structure: StructurePaths,
@@ -222,7 +220,7 @@ impl ExportedFunction {
         vjp: Option<Arc<ExportedFunction>>,
     ) -> Self {
         Self {
-            logical_input_types,
+            input_types,
             output_types,
             input_structure,
             output_structure,
@@ -253,7 +251,7 @@ impl ExportedFunction {
     /// are not among them.
     #[inline]
     pub fn input_types(&self) -> &[ArrayType] {
-        &self.logical_input_types[self.hidden_inputs.len()..]
+        &self.input_types
     }
 
     /// Returns the logical types of the public outputs, which a loaded function returns in this order.
@@ -437,10 +435,13 @@ impl ExportedFunction {
             .collect()
     }
 
-    /// Returns the logical types of all inputs, with the hidden inputs first.
+    /// Iterates the declared types of the hidden inputs followed by the types of the public inputs.
     #[inline]
-    pub(crate) fn logical_input_types(&self) -> &[ArrayType] {
-        &self.logical_input_types
+    pub(crate) fn logical_input_types(&self) -> impl Iterator<Item = Cow<'_, ArrayType>> {
+        self.hidden_inputs
+            .iter()
+            .map(HostConstant::r#type)
+            .chain(self.input_types.iter().map(Cow::Borrowed))
     }
 
     /// Returns the node and leaf paths of the parameter structure of the public inputs.
@@ -588,8 +589,9 @@ impl ExportedFunction {
         // The entry function takes and returns exactly the slots of the boundary mapping, with the physical types that
         // executions supply and expect.
         let boundary_mapping = &self.boundary_mapping;
+        let logical_input_types = self.logical_input_types().map(Cow::into_owned).collect::<Vec<_>>();
         let mut expected_argument_types = boundary_mapping
-            .executable_input_types(&self.logical_input_types)?
+            .executable_input_types(&logical_input_types)?
             .iter()
             .map(|array_type| Ok(array_type.lower(mlir_context, location)?.to_string()))
             .collect::<Result<Vec<_>, Error>>()?;
@@ -990,20 +992,19 @@ impl ExportedModuleShardings {
 }
 
 impl Session {
-    /// Exports `staged` for the platforms of `options` (refer to the [module documentation](crate::export)). The
-    /// function is lowered with the options that it retained when it was staged, for the mesh of those options, and the
-    /// result records the logical mesh and the device count of that mesh but none of its devices. The exported function
-    /// keeps the declared types of the inputs and outputs and the paths of their parameter structures, and its module
-    /// drops the inputs that the function never reads unless the options of the function keep them (refer to
-    /// [`CompilationOptions::with_keep_unused`](crate::CompilationOptions::with_keep_unused)). The values of the arrays
-    /// that `staged` captures and of the session constants that its lowering binds are read back to the host and become
-    /// the hidden inputs of the result, so this process must hold each of them whole.
+    /// Exports `staged` for the platforms of `options`. The function is lowered with the options that it retained when
+    /// it was staged, for the mesh of those options, and the result records the logical mesh and the device count of
+    /// that mesh but none of its devices. The exported function keeps the declared types of the inputs and outputs and
+    /// the paths of their parameter structures, and its module drops the inputs that the function never reads unless
+    /// the options of the function keep them. The values of the arrays that `staged` captures and of the session
+    /// constants that its lowering binds are read back to the host and become the hidden inputs of the result,
+    /// so this process must hold each of them whole.
     ///
     /// Whether Shardy partitions the module is decided by the plugin of this session, as for the functions that this
     /// session compiles, and not by the platforms of `options`. A module that Shardy partitions loads only on the
     /// platforms whose plugins can compile with Shardy.
     ///
-    /// For a positive VJP order (refer to [`ExportOptions::with_vjp_order`]), the function that computes the
+    /// For a positive Vector-Jacobian Product (VJP) order, the function that computes the
     /// vector-Jacobian product of `staged` is staged by differentiating a call of `staged` in reverse mode, as
     /// [`CompiledFunction::gradient`](crate::CompiledFunction::gradient) does, and exported recursively with an order
     /// one lower and the same platforms. It takes the input sharding overrides of `staged` followed by its output
@@ -1011,8 +1012,8 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// Returns [`ExportError::InvalidPlatforms`] when `options` names a platform more than once or names an empty
-    /// platform, [`ExportError::UnsupportedCaptures`], [`ExportError::UnsupportedReferenceState`],
+    /// Returns [`ExportError::InvalidPlatforms`] when `options` names a platform more than once or names
+    /// an empty platform, [`ExportError::UnsupportedCaptures`], [`ExportError::UnsupportedReferenceState`],
     /// [`ExportError::UnsupportedKernels`], and [`ExportError::UnsupportedDynamicShapes`] for the functions that
     /// cannot be exported in this version, the errors of reading the hidden inputs back to the host (e.g., for an
     /// array that this process does not hold whole), and the errors of lowering the function and of serializing its
@@ -1032,10 +1033,12 @@ impl Session {
             [] => vec![self.target()?.platform_name().to_string()],
             platforms => platforms.to_vec(),
         };
+
         for (index, platform) in platforms.iter().enumerate() {
             if platform.is_empty() {
                 return Err(ExportError::InvalidPlatforms { reason: "a platform name is empty".to_string() }.into());
             }
+
             if platforms[..index].contains(platform) {
                 return Err(ExportError::InvalidPlatforms {
                     reason: format!("platform `{platform}` is listed more than once"),
@@ -1043,10 +1046,12 @@ impl Session {
                 .into());
             }
         }
+
         let captures = staged.source_program().captures();
         if captures.iter().any(|capture| matches!(capture, Value::Reference(_))) {
             return Err(ExportError::UnsupportedReferenceState.into());
         }
+
         let hidden_arrays = captures
             .iter()
             .filter_map(|capture| match capture {
@@ -1059,19 +1064,23 @@ impl Session {
         }
 
         let lowered = self.lower_staged_program(staged.staged_program(), Some(&platforms))?;
+
         let invocation = lowered.invocation();
         if !invocation.reference_states().is_empty() {
             return Err(ExportError::UnsupportedReferenceState.into());
         }
+
         if invocation.kernel_execution_facts().is_some() {
             return Err(ExportError::UnsupportedKernels.into());
         }
+
         let shardy_partitioner = invocation
             .pjrt_compilation_options()
             .executable_build_options
             .as_ref()
             .is_some_and(|options| options.use_shardy_partitioner);
         let device_count = invocation.mesh().device_count();
+
         // Lowering already rejects a mesh of several devices for a plugin that cannot compile with Shardy, so a module
         // that Shardy does not partition on several devices is one with bounded dynamic shapes.
         if !shardy_partitioner && device_count > 1 {
@@ -1088,6 +1097,7 @@ impl Session {
             let digest = Sha256::digest(value.storage_bytes()).into();
             Ok((value, digest))
         };
+
         let mut hidden_values = hidden_arrays.iter().map(read_back).collect::<Result<Vec<_>, Error>>()?;
         for binding in lowered.session_constants() {
             hidden_values.push(match binding.source() {
@@ -1095,6 +1105,7 @@ impl Session {
                 SessionConstant::Host(constant) => (constant.array().clone(), *constant.digest()),
             });
         }
+
         if hidden_values.len() != invocation.capture_count() {
             return Err(ProgramError::MalformedProgram(format!(
                 "the lowering takes {} hidden input(s), but the function has {} capture(s) and session constant(s)",
@@ -1103,6 +1114,7 @@ impl Session {
             ))
             .into());
         }
+
         let hidden_inputs = hidden_values
             .into_iter()
             .zip(invocation.logical_input_types())
@@ -1130,8 +1142,9 @@ impl Session {
         let module = mlir_context.parse_module(lowered.stable_hlo())?;
         let stable_hlo_version = CompatibilityRequirement::FourWeeks.version()?;
         let module = module.serialize_stable_hlo_portable_artifact(&stable_hlo_version, true)?;
+
         Ok(ExportedFunction::new(
-            invocation.logical_input_types().to_vec(),
+            invocation.logical_input_types()[invocation.capture_count()..].to_vec(),
             invocation.output_types().to_vec(),
             StructurePaths::new(staged.input_structure()),
             StructurePaths::new(staged.output_structure()),
@@ -1158,34 +1171,32 @@ impl Session {
     }
 
     /// Loads `exported` for the devices of `mesh` and compiles it into a function whose inputs and outputs have the
-    /// structures `input_structure` and `output_structure` (refer to the [module documentation](crate::export)).
-    ///
-    /// A Rust parameter structure also carries fields that are not parameters, the lengths of vectors, the variants of
-    /// enums, and the keys of maps, which cannot be rebuilt from recorded data, so the caller supplies the structures
-    /// and loading checks them against the node and leaf paths that `exported` records (refer to
-    /// [`Parameterized::paths`] and [`Parameterized::parameter_paths`]). A structure is accepted when it has exactly
-    /// these paths, or when it is the flat view of one leaf per public input or output that
-    /// [`ExportedFunction::flat_input_structure`] and [`ExportedFunction::flat_output_structure`] return, which every
-    /// exported function accepts. Paths do not describe the fields that are not parameters, so a structure that differs
-    /// from the exported one only in such fields is accepted.
+    /// structures `input_structure` and `output_structure`. A Rust parameter structure also carries fields that are not
+    /// parameters, the lengths of vectors, the variants of enums, and the keys of maps, which cannot be rebuilt from
+    /// recorded data, so the caller supplies the structures and loading checks them against the node and leaf paths
+    /// that `exported` records. A structure is accepted when it has exactly these paths, or when it is the flat view
+    /// of one leaf per public input or output that [`ExportedFunction::flat_input_structure`] and
+    /// [`ExportedFunction::flat_output_structure`] return, which every exported function accepts. Paths do not describe
+    /// the fields that are not parameters, so a structure that differs from the exported one only in such fields is
+    /// accepted.
     ///
     /// The mesh must have the device count and the logical mesh of `exported`, and the platform of this session must be
     /// among its platforms. The module is validated against the contract of `exported` before it is compiled with the
     /// compilation options of this session, for the devices of `mesh`, and every execution of the result passes the
     /// position of the platform of this session among the platforms of `exported` as the platform index. The hidden
-    /// inputs of `exported` are then uploaded once onto `mesh` with their recorded shardings, and every execution of
-    /// the result passes them before its public inputs. They are never donated. The compiler options and the
+    /// inputs of `exported` are then uploaded once onto `mesh` with their recorded shardings, and every execution
+    /// of the result passes them before its public inputs. They are never donated. The compiler options and the
     /// feedback-directed profile of the exporting session are not recorded, so they do not apply.
     ///
     /// # Errors
     ///
     /// Returns [`ExportError::StructureMismatch`] when a structure is neither the exported one nor the flat view,
-    /// [`ExportError::DeviceCountMismatch`], [`ExportError::MeshMismatch`], [`ExportError::UnsupportedPlatform`], and
-    /// [`ExportError::UnsupportedShardy`] when this session or `mesh` cannot run `exported`,
+    /// [`ExportError::DeviceCountMismatch`], [`ExportError::MeshMismatch`], [`ExportError::UnsupportedPlatform`],
+    /// and [`ExportError::UnsupportedShardy`] when this session or `mesh` cannot run `exported`,
     /// [`ExportError::MalformedArtifact`] when its module cannot be deserialized or does not match its contract,
     /// [`CompilationError::IncompatibleExecutable`] when the outputs of the compiled module do not match that
-    /// contract, the errors of validating the devices of `mesh`, the errors of resolving its runtime requirements and
-    /// compiling its module, and the errors of uploading its hidden inputs.
+    /// contract, the errors of validating the devices of `mesh`, the errors of resolving its runtime requirements
+    /// and compiling its module, and the errors of uploading its hidden inputs.
     pub fn load_exported_function<Input, Output>(
         &self,
         exported: &ExportedFunction,
@@ -1201,6 +1212,7 @@ impl Session {
     {
         exported.input_structure().validate_structure(BoundarySide::Input, input_structure)?;
         exported.output_structure().validate_structure(BoundarySide::Output, &output_structure)?;
+
         if mesh.device_count() != exported.device_count() {
             return Err(ExportError::DeviceCountMismatch {
                 expected: exported.device_count(),
@@ -1208,6 +1220,7 @@ impl Session {
             }
             .into());
         }
+
         if mesh.logical_mesh() != exported.mesh() {
             return Err(ExportError::MeshMismatch {
                 expected: exported.mesh().clone(),
@@ -1215,7 +1228,9 @@ impl Session {
             }
             .into());
         }
+
         validate_mesh_devices(self, mesh)?;
+
         let target = self.target()?;
         let platform = target.platform_name();
         let platform_index =
@@ -1225,13 +1240,16 @@ impl Session {
                     exported_platforms: exported.platforms().to_vec(),
                 }
             })?;
+
         if exported.shardy_partitioner() && !self.client().supports_shardy()? {
             return Err(ExportError::UnsupportedShardy { platform: platform.to_string() }.into());
         }
 
         let mlir_context = ExportedFunction::mlir_context()?;
         let module = exported.deserialize_module(&mlir_context)?;
+
         exported.validate_module(&module)?;
+
         // The validated module declares the mesh of the contract, if it declares one.
         let module_mesh = module
             .as_operation()?
@@ -1247,12 +1265,14 @@ impl Session {
             exported.shardy_partitioner(),
             None,
         );
+
         self.client().resolve_shardy_debug_options(&mut compilation_options);
         self.resolve_multi_process_gpu_options(&mesh, &mut compilation_options);
+
         let invocation = InvocationMetadata::new(
             compilation_options,
             mesh.clone(),
-            exported.logical_input_types().into(),
+            exported.logical_input_types().map(Cow::into_owned).collect(),
             exported.output_types().into(),
             exported.output_shardings().into(),
             Some(exported.open_outputs().into()),
@@ -1268,6 +1288,7 @@ impl Session {
             None,
         )
         .with_automatic_layouts(exported.automatic_input_layouts().into(), exported.automatic_output_layouts().into());
+
         let lowered_module = MlirProgram::new(
             stable_hlo,
             exported.boundary_mapping().clone(),
@@ -1277,6 +1298,7 @@ impl Session {
             exported.unusable_donations().into(),
             location_free_digest,
         );
+
         let lowered = LoweredProgram::new(lowered_module, invocation, Arc::new([])).with_target_identity(target)?;
         let compiled = self.compile_program(&lowered)?;
 
@@ -1294,24 +1316,24 @@ impl Session {
             }
             .into());
         }
+
         let compiled = match boundary_mapping.platform_index_input_index() {
             Some(_) => {
-                // The index is a position among the platform names of the function, which are far fewer than `i32::MAX`.
+                // The index is a position among the platform names of the function, which are far fewer
+                // than `i32::MAX`.
                 compiled.with_platform_index(self, i32::try_from(platform_index).unwrap())?
             }
             None => compiled,
         };
 
         // The hidden inputs were validated against their types and the logical mesh when `exported` was deserialized.
-        let hidden_types = &exported.logical_input_types()[..exported.hidden_input_count()];
         let captures = exported
             .hidden_inputs()
             .iter()
-            .zip(hidden_types)
-            .map(|(input, r#type)| {
+            .map(|input| {
                 let array = Array::from_host_buffer(
                     self,
-                    r#type.clone(),
+                    input.r#type().into_owned(),
                     mesh.clone(),
                     Some(input.sharding().clone()),
                     input.array().storage_bytes(),
@@ -1320,12 +1342,125 @@ impl Session {
             })
             .collect::<Result<Vec<_>, Error>>()?;
         let input_types = exported.input_types().iter().cloned().map(Type::from).collect();
+
         Ok(ExecutableFunction::from(CoreExecutableFunction::new(
             Arc::new(compiled),
             captures,
             input_types,
             output_structure,
         )))
+    }
+}
+
+// TODO(eaplatanios): Should we consider promoting this and `StructurePathSegment` to `ryft_core` in some form?
+/// Node and leaf paths of the parameter structure of the public inputs or of the public outputs of an exported
+/// function (refer to [`Parameterized::paths`] and [`Parameterized::parameter_paths`]). Loading checks the structures
+/// that its caller supplies against them (refer to [`Session::load_exported_function`]).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct StructurePaths {
+    /// Paths of all nodes of the structure, with the root path first.
+    node_paths: Vec<Vec<StructurePathSegment>>,
+
+    /// Paths of the leaves of the structure, in flat order.
+    leaf_paths: Vec<Vec<StructurePathSegment>>,
+}
+
+impl StructurePaths {
+    /// Records the node and leaf paths of `structure` returning a new [`StructurePaths`] instance.
+    fn new<S: Parameterized<Placeholder>>(structure: &S) -> Self {
+        Self {
+            node_paths: structure
+                .paths()
+                .into_iter()
+                .map(|path| path.segments().map(StructurePathSegment::from).collect::<Vec<_>>())
+                .collect(),
+            leaf_paths: structure
+                .parameter_paths()
+                .map(|path| path.segments().map(StructurePathSegment::from).collect::<Vec<_>>())
+                .collect(),
+        }
+    }
+
+    /// Validates that these paths, which a record of an exported function provides, are those of a structure with
+    /// `leaf_count` leaves, so that they start with the root path and each leaf path is a node path.
+    fn validate(&self, side: BoundarySide, leaf_count: usize) -> Result<(), Error> {
+        if self.leaf_paths.len() != leaf_count
+            || self.node_paths.first().is_none_or(|path| !path.is_empty())
+            || self.leaf_paths.iter().any(|path| !self.node_paths.contains(path))
+        {
+            return Err(ExportError::MalformedArtifact {
+                reason: format!("the {side} structure paths do not describe the {leaf_count} {side}(s)"),
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Validates that `structure` has these paths or is the flat view of a [`Vec`] with one leaf per leaf of these
+    /// paths, which `side` names in the error.
+    fn validate_structure<S: Parameterized<Placeholder>>(
+        &self,
+        side: BoundarySide,
+        structure: &S,
+    ) -> Result<(), Error> {
+        let paths = Self::new(structure);
+        if paths == *self || paths == Self::new(&vec![Placeholder; self.leaf_paths.len()]) {
+            return Ok(());
+        }
+
+        let render = |path: &[StructurePathSegment]| {
+            let mut rendered = "$".to_string();
+            for segment in path {
+                match segment {
+                    StructurePathSegment::Field(name) | StructurePathSegment::Variant(name) => {
+                        rendered.push_str(&format!(".{name}"));
+                    }
+                    StructurePathSegment::TupleIndex(index) => rendered.push_str(&format!(".{index}")),
+                    StructurePathSegment::Index(index) => rendered.push_str(&format!("[{index}]")),
+                    StructurePathSegment::Key(key) => rendered.push_str(&format!("[{key}]")),
+                }
+            }
+            rendered
+        };
+
+        // The leaves are compared first, because they are what calls pass and receive, and the other nodes are the
+        // containers without leaves (e.g., an empty `Vec`).
+        let first_difference = |actual: &[Vec<StructurePathSegment>], expected: &[Vec<StructurePathSegment>]| {
+            (0..actual.len().max(expected.len())).find(|index| actual.get(*index) != expected.get(*index))
+        };
+
+        let reason = if paths.leaf_paths.len() != self.leaf_paths.len() {
+            format!(
+                "it has {} leaves, but the exported structure has {}",
+                paths.leaf_paths.len(),
+                self.leaf_paths.len()
+            )
+        } else if let Some(index) = first_difference(&paths.leaf_paths, &self.leaf_paths) {
+            format!(
+                "leaf {} has the path `{}`, but the exported leaf has the path `{}`",
+                index,
+                render(&paths.leaf_paths[index]),
+                render(&self.leaf_paths[index]),
+            )
+        } else {
+            let index = first_difference(&paths.node_paths, &self.node_paths).unwrap();
+            match (paths.node_paths.get(index), self.node_paths.get(index)) {
+                (Some(actual), Some(expected)) => format!(
+                    "node {} has the path `{}`, but the exported node has the path `{}`",
+                    index,
+                    render(actual),
+                    render(expected),
+                ),
+                (Some(actual), None) => {
+                    format!("it has the node `{}`, which the exported structure lacks", render(actual))
+                }
+                (None, expected) => {
+                    format!("it lacks the node `{}` of the exported structure", render(expected.unwrap()))
+                }
+            }
+        };
+
+        Err(ExportError::StructureMismatch { side, reason }.into())
     }
 }
 
@@ -1359,106 +1494,6 @@ impl From<&ParameterPathSegment> for StructurePathSegment {
             ParameterPathSegment::Index(index) => Self::Index(*index as u64),
             ParameterPathSegment::Key(key) => Self::Key(key.clone()),
         }
-    }
-}
-
-/// Node and leaf paths of the parameter structure of the public inputs or of the public outputs of an exported
-/// function (refer to [`Parameterized::paths`] and [`Parameterized::parameter_paths`]). Loading checks the structures
-/// that its caller supplies against them (refer to [`Session::load_exported_function`]).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct StructurePaths {
-    /// Paths of all nodes of the structure, with the root path first.
-    node_paths: Vec<Vec<StructurePathSegment>>,
-
-    /// Paths of the leaves of the structure, in flat order.
-    leaf_paths: Vec<Vec<StructurePathSegment>>,
-}
-
-impl StructurePaths {
-    /// Records the node and leaf paths of `structure`.
-    fn new<S: Parameterized<Placeholder>>(structure: &S) -> Self {
-        let encode = |path: ParameterPath| path.segments().map(StructurePathSegment::from).collect::<Vec<_>>();
-        Self {
-            node_paths: structure.paths().into_iter().map(encode).collect(),
-            leaf_paths: structure.parameter_paths().map(encode).collect(),
-        }
-    }
-
-    /// Validates that these paths, which a record of an exported function provides, are those of a structure with
-    /// `leaf_count` leaves, so that they start with the root path and each leaf path is a node path.
-    pub(super) fn validate(&self, side: BoundarySide, leaf_count: usize) -> Result<(), Error> {
-        if self.leaf_paths.len() != leaf_count
-            || self.node_paths.first().is_none_or(|path| !path.is_empty())
-            || self.leaf_paths.iter().any(|path| !self.node_paths.contains(path))
-        {
-            return Err(ExportError::MalformedArtifact {
-                reason: format!("the {side} structure paths do not describe the {leaf_count} {side}(s)"),
-            }
-            .into());
-        }
-        Ok(())
-    }
-
-    /// Validates that `structure` has these paths or is the flat view of a [`Vec`] with one leaf per leaf of these
-    /// paths, which `side` names in the error.
-    fn validate_structure<S: Parameterized<Placeholder>>(
-        &self,
-        side: BoundarySide,
-        structure: &S,
-    ) -> Result<(), Error> {
-        let paths = Self::new(structure);
-        if paths == *self || paths == Self::new(&vec![Placeholder; self.leaf_paths.len()]) {
-            return Ok(());
-        }
-        let render = |path: &[StructurePathSegment]| {
-            let mut rendered = "$".to_string();
-            for segment in path {
-                match segment {
-                    StructurePathSegment::Field(name) | StructurePathSegment::Variant(name) => {
-                        rendered.push_str(&format!(".{name}"));
-                    }
-                    StructurePathSegment::TupleIndex(index) => rendered.push_str(&format!(".{index}")),
-                    StructurePathSegment::Index(index) => rendered.push_str(&format!("[{index}]")),
-                    StructurePathSegment::Key(key) => rendered.push_str(&format!("[{key}]")),
-                }
-            }
-            rendered
-        };
-
-        // The leaves are compared first, because they are what calls pass and receive, and the other nodes are the
-        // containers without leaves (e.g., an empty `Vec`).
-        let first_difference = |actual: &[Vec<StructurePathSegment>], expected: &[Vec<StructurePathSegment>]| {
-            (0..actual.len().max(expected.len())).find(|index| actual.get(*index) != expected.get(*index))
-        };
-        let reason = if paths.leaf_paths.len() != self.leaf_paths.len() {
-            format!(
-                "it has {} leaves, but the exported structure has {}",
-                paths.leaf_paths.len(),
-                self.leaf_paths.len()
-            )
-        } else if let Some(index) = first_difference(&paths.leaf_paths, &self.leaf_paths) {
-            format!(
-                "leaf {index} has the path `{}`, but the exported leaf has the path `{}`",
-                render(&paths.leaf_paths[index]),
-                render(&self.leaf_paths[index]),
-            )
-        } else {
-            let index = first_difference(&paths.node_paths, &self.node_paths).unwrap();
-            match (paths.node_paths.get(index), self.node_paths.get(index)) {
-                (Some(actual), Some(expected)) => format!(
-                    "node {index} has the path `{}`, but the exported node has the path `{}`",
-                    render(actual),
-                    render(expected),
-                ),
-                (Some(actual), None) => {
-                    format!("it has the node `{}`, which the exported structure lacks", render(actual))
-                }
-                (None, expected) => {
-                    format!("it lacks the node `{}` of the exported structure", render(expected.unwrap()))
-                }
-            }
-        };
-        Err(ExportError::StructureMismatch { side, reason }.into())
     }
 }
 
@@ -1999,7 +2034,14 @@ mod tests {
         assert_eq!(exported.hidden_inputs()[0].array().elements::<f32>().unwrap(), values);
         assert_eq!(exported.hidden_inputs()[0].sharding(), &sharding);
 
-        let exported = ExportedFunction::deserialize(&exported.serialize().unwrap()).unwrap();
+        let bytes = exported.serialize().unwrap();
+        let exported = ExportedFunction::deserialize(&bytes).unwrap();
+        assert_eq!(exported.input_types(), std::slice::from_ref(&vector_type));
+        assert_eq!(
+            exported.logical_input_types().collect::<Vec<_>>(),
+            [Cow::Borrowed(&vector_type), Cow::Borrowed(&vector_type)],
+        );
+        assert_eq!(exported.serialize().unwrap(), bytes);
         let devices = mesh.devices().iter().rev().cloned().collect::<Vec<Device>>();
         let reversed = DeviceMesh::new(mesh.logical_mesh().clone(), devices).unwrap();
         let loaded: ExecutableFunction<ArrayType, ArrayType> =
