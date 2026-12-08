@@ -74,15 +74,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   corresponding transfer functions before any data is transferred.
 - Added a `Send` implementation for `HostToDeviceTransferManager`, so that a transfer manager can be created on one
   thread and moved to another thread that transfers its data. It is deliberately not `Sync`.
+- Added the unsigned `F8E5M3FNU` type to PJRT buffers and XLA FFI buffers and attributes.
+- Added `Client::borrowed_on_device_buffer_with_mutability` for explicitly permitting in-place donation of a borrowed
+  device buffer. The existing constructor requests the default read-only view.
 
 ### Changed
 
-- Updated our PJRT C API bindings for version `0.118` and XLA FFI bindings for version `0.5`, including
+- Updated our PJRT C API bindings for version `0.120` and XLA FFI bindings for version `0.5`, including
   GPU handler traits, the recording stage, invocation extensions, and preservation of native FFI error codes.
   FFI state access now rejects both execution and recording stages before calling native code, and invocation
   extensions validate their generic header before exposing borrowed backend data. `FfiHandlerBundle::new` now requires
   a `record` argument, and `GpuCustomCallTypedHandler::new` now requires a `traits` argument.
-- Updated the StableHLO version expectations to 1.25.3 for the new OpenXLA pin.
+- Updated the StableHLO version expectations to 1.27.2 for the new OpenXLA pin.
 - Updated ROCm support to version 10 with the `rocm-10` feature and `load_rocm_10_plugin` loader.
 - Renamed `GpuClientOptions::use_tfrt_gpu_client` to `use_async_dispatch` to reflect upstream's asynchronous host
   dispatch behavior in the Stream Executor client. The serialized native option key remains `use_tfrt_gpu_client`.

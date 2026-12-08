@@ -5,7 +5,7 @@
 //! Execution admission requires a pinned CUDA platform version. The native compilation provider checks the actual
 //! PTX compiler and LLVM support before selecting their common PTX ISA. Native compilation and loading remain
 //! responsible for driver compatibility because PJRT does not expose those provider or driver versions here.
-//! The `10.1` target spelling is restricted to the pinned CUDA 12.9 runtime, and `11.0` requires the pinned CUDA 13.2
+//! The `10.1` target spelling is restricted to the pinned CUDA 12.9 runtime, and `11.0` requires the pinned CUDA 13.4
 //! runtime and PTX 9.0. These target names are checked against actual device facts rather than silently normalized.
 //!
 //! [`GpuOperation`] converts to and from the erased [`ryft_xla::KernelExtension`] carrier, so that kernels with GPU
@@ -126,19 +126,19 @@ impl KernelTarget for Target {
                 message: "mosaic GPU requires CUDA devices and the pinned PJRT FFI ABI".to_owned(),
             });
         }
-        if !matches!(facts.platform_version(), "cuda 12090" | "cuda 13020") {
+        if !matches!(facts.platform_version(), "cuda 12090" | "cuda 13040") {
             return Err(KernelEmbeddingError::Invalid {
-                message: "mosaic GPU requires pinned CUDA platform version `cuda 12090` or `cuda 13020`".to_owned(),
+                message: "mosaic GPU requires pinned CUDA platform version `cuda 12090` or `cuda 13040`".to_owned(),
             });
         }
         // The `sm_110` target name requires PTX 9.0, but CUDA 12.9 only accepts PTX through 8.8.
         if self.compute_capability() == (11, 0) && facts.platform_version() == "cuda 12090" {
             return Err(KernelEmbeddingError::Invalid {
-                message: "compute capability `11.0` requires PTX 9.0 and the pinned CUDA 13.2 runtime".to_owned(),
+                message: "compute capability `11.0` requires PTX 9.0 and the pinned CUDA 13.4 runtime".to_owned(),
             });
         }
         // CUDA 13 renamed `sm_101` to `sm_110` and no longer accepts the former assembler target.
-        if self.compute_capability() == (10, 1) && facts.platform_version() == "cuda 13020" {
+        if self.compute_capability() == (10, 1) && facts.platform_version() == "cuda 13040" {
             return Err(KernelEmbeddingError::Invalid {
                 message: "compute capability `10.1` requires the pinned CUDA 12.9 runtime".to_owned(),
             });
@@ -234,7 +234,7 @@ mod tests {
 
     /// Complete deterministic live device facts without loading a hardware plugin.
     fn facts() -> KernelExecutionFacts {
-        facts_with("cuda 13020", ryft_pjrt::VERSION, true, "9.0")
+        facts_with("cuda 13040", ryft_pjrt::VERSION, true, "9.0")
     }
 
     #[test]
@@ -344,18 +344,18 @@ mod tests {
     fn test_target_admit_execution() {
         let target = Target::new(9, 0).unwrap();
         target.admit_execution(&facts()).unwrap();
-        let execution = facts_with("cuda 13020", ryft_pjrt::VERSION, true, "9.1");
+        let execution = facts_with("cuda 13040", ryft_pjrt::VERSION, true, "9.1");
         assert!(matches!(target.admit_execution(&execution), Err(KernelEmbeddingError::Invalid { message })
             if message == "mosaic GPU requires exact device compute capability `9.0`"));
         target.admit_execution(&facts_with("cuda 12090", ryft_pjrt::VERSION, true, "9.0")).unwrap();
         let execution = facts_with("cuda 13010", ryft_pjrt::VERSION, true, "9.0");
         assert!(matches!(target.admit_execution(&execution), Err(KernelEmbeddingError::Invalid { message })
-            if message == "mosaic GPU requires pinned CUDA platform version `cuda 12090` or `cuda 13020`"));
-        let execution = facts_with("cuda 13020", ryft_pjrt::VERSION, false, "9.0");
+            if message == "mosaic GPU requires pinned CUDA platform version `cuda 12090` or `cuda 13040`"));
+        let execution = facts_with("cuda 13040", ryft_pjrt::VERSION, false, "9.0");
         assert!(matches!(target.admit_execution(&execution), Err(KernelEmbeddingError::Invalid { message })
             if message == "mosaic GPU requires CUDA devices and the pinned PJRT FFI ABI"));
         let later_version = ryft_pjrt::Version { minor: ryft_pjrt::VERSION.minor + 1, ..ryft_pjrt::VERSION };
-        let execution = facts_with("cuda 13020", later_version, true, "9.0");
+        let execution = facts_with("cuda 13040", later_version, true, "9.0");
         assert!(matches!(target.admit_execution(&execution), Err(KernelEmbeddingError::Invalid { message })
             if message == "mosaic GPU requires CUDA devices and the pinned PJRT FFI ABI"));
         assert!(matches!(target.with_maximum_shared_memory_bytes(49 * 1024).unwrap().admit_execution(&facts()),
@@ -366,15 +366,15 @@ mod tests {
     #[test]
     fn test_target_admit_execution_ptx_version() {
         let target = Target::new(11, 0).unwrap();
-        target.admit_execution(&facts_with("cuda 13020", ryft_pjrt::VERSION, true, "11.0")).unwrap();
+        target.admit_execution(&facts_with("cuda 13040", ryft_pjrt::VERSION, true, "11.0")).unwrap();
         let execution = facts_with("cuda 12090", ryft_pjrt::VERSION, true, "11.0");
         assert!(matches!(target.admit_execution(&execution), Err(KernelEmbeddingError::Invalid { message })
-            if message == "compute capability `11.0` requires PTX 9.0 and the pinned CUDA 13.2 runtime"));
+            if message == "compute capability `11.0` requires PTX 9.0 and the pinned CUDA 13.4 runtime"));
         let execution = facts_with("cuda 12090", ryft_pjrt::VERSION, true, "12.1");
         Target::new(12, 1).unwrap().admit_execution(&execution).unwrap();
         let legacy = Target::new(10, 1).unwrap();
         legacy.admit_execution(&facts_with("cuda 12090", ryft_pjrt::VERSION, true, "10.1")).unwrap();
-        let execution = facts_with("cuda 13020", ryft_pjrt::VERSION, true, "10.1");
+        let execution = facts_with("cuda 13040", ryft_pjrt::VERSION, true, "10.1");
         assert!(matches!(legacy.admit_execution(&execution), Err(KernelEmbeddingError::Invalid { message })
             if message == "compute capability `10.1` requires the pinned CUDA 12.9 runtime"));
     }

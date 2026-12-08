@@ -3,6 +3,10 @@
 load("@com_google_protobuf//bazel/common:proto_info.bzl", "ProtoInfo")
 load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
 
+_LLVM_REPO = Label("@llvm-project//mlir:c_headers").repo_name
+_PROTOBUF_REPO = Label("@com_google_protobuf//:protobuf").repo_name
+_TRITON_REPO = Label("@triton//:td_files").repo_name
+
 HEADERS = [
     "jaxlib/mosaic/gpu/integrations/c/passes.h",
     "jaxlib/mosaic/dialect/gpu/integrations/c/attributes.h",
@@ -65,6 +69,10 @@ HEADERS = [
     "mlir-c/Dialect/EmitC.h",
     "mlir-c/Dialect/Func.h",
     "mlir-c/Dialect/GPU.h",
+    "mlir-c/Dialect/GPU/NVVMPasses.h",
+    "mlir-c/Dialect/GPU/ROCDLPasses.h",
+    "mlir-c/Dialect/GPU/SPIRVPasses.h",
+    "mlir-c/Dialect/GPU/XeVMPasses.h",
     "mlir-c/Dialect/Index.h",
     "mlir-c/Dialect/IRDL.h",
     "mlir-c/Dialect/Linalg.h",
@@ -134,7 +142,9 @@ HEADERS = [
     "src/c++/mlir/dialects/mosaic_tpu.h",
     "src/c++/mlir/dialects/nvgpu.h",
     "src/c++/mlir/dialects/shape.h",
+    "src/c++/mlir/dialects/shardy.h",
     "src/c++/mlir/dialects/sparse_tensor.h",
+    "src/c++/mlir/dialects/stable_hlo.h",
     "src/c++/mlir/dialects/transform.h",
     "src/c++/mlir/dialects/triton.h",
     "src/c++/mlir/dialects/triton_gpu.h",
@@ -159,21 +169,16 @@ def _build_archive_impl(ctx):
         for file in files:
             path = file.short_path
 
-            # Strip Bazel path prefixes.
+            # External files use canonical repository names in short_path. Keep installed paths independent of
+            # Bazel's module and extension naming, including the triton/ prefix used by TableGen clients.
             if path.startswith("../"):
-                path = path[len("../"):]
-            if path.startswith("external/"):
-                path = path[len("external/"):]
-            for prefix in [
-                "jax/",
-                "llvm-project/llvm/include/",
-                "llvm-project/mlir/include/",
-                "shardy/",
-                "stablehlo/",
-                "xla/",
-            ]:
-                if path.startswith(prefix):
-                    path = path[len(prefix):]
+                repository, _, path = path[len("../"):].partition("/")
+                if repository == _LLVM_REPO:
+                    path = path.removeprefix("llvm/include/").removeprefix("mlir/include/")
+                elif repository == _TRITON_REPO:
+                    path = "triton/" + path
+                elif repository == _PROTOBUF_REPO:
+                    path = "com_google_protobuf/" + path
 
             is_linux_library = path.endswith(".so") or path.endswith(".a")
             is_macos_library = path.endswith(".dylib") or path.endswith(".a")

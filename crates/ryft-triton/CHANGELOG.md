@@ -13,6 +13,8 @@
 
 ### Changed
 
+- Updated ROCm PJRT platform admission to HIP 7.17 from TheRock 10.2.0.
+- Updated CUDA 13 compiler and PJRT platform admission to CUDA 13.4, retaining PTX 9.0 for assembler 13.0.88.
 - Compile through the standard `ryft-xla-sys` C ABI using a cloned typed MLIR module instead of a standalone executable.
 - Record source/toolchain identity and linked capabilities in schema 1; remove executable paths, hashes and protocols.
 - Use cooperative cancellation around synchronous compilation, retaining bounded artifacts and diagnostics.

@@ -13,15 +13,15 @@ scopes are ignored, so this gate does not replace whole-upstream release review,
 Ryft wrapper tests. Scope changes require reviewing the checker itself; snapshots with a different scope fail closed.
 No network access, compiler invocation, source edits or CI publication occurs.
 
-Use clean upstream Git checkouts at the exact commits in the corresponding old/new `ryft-xla-sys/WORKSPACE` files.
-Archive the old WORKSPACE and snapshot before changing pins. Patched or extracted non-Git trees are rejected; local
-Ryft patches require their existing independent review and qualification in addition to this upstream comparison.
+Use clean upstream Git checkouts at the exact commits in `crates/ryft-xla-sys/MODULE.bazel`. For revisions that
+predate the Bazel module, read the pins from `WORKSPACE`. Archive the old pin file and snapshot before changing pins.
+Review and qualify local Ryft patches separately because the comparison requires clean upstream Git checkouts.
 
 ```sh
 python3 crates/ryft-mosaic/tools/check_surface.py snapshot \
   --workspace /path/to/old/WORKSPACE --jax /path/to/old/jax --xla /path/to/old/xla > before.json
 python3 crates/ryft-mosaic/tools/check_surface.py snapshot \
-  --workspace crates/ryft-xla-sys/WORKSPACE --jax /path/to/new/jax --xla /path/to/new/xla > after.json
+  --workspace crates/ryft-xla-sys/MODULE.bazel --jax /path/to/new/jax --xla /path/to/new/xla > after.json
 python3 crates/ryft-mosaic/tools/check_surface.py diff before.json after.json > changes.json
 ```
 

@@ -1,7 +1,7 @@
-//! Exact HIP 7.13 C ABI used by the concrete launcher.
+//! HIP ABI used by the concrete launcher.
 //!
-//! `hip_runtime_api.h` SHA-256: `2b10f6e53712d7d6fdc09ad74f1b8eb7feb7bbb0a71598d60ee408d19446df07`.
-//! The versioned properties structure has been checked with Linux/aarch64 and Linux/x86_64 C layout probes.
+//! HIP 7.13 and 7.17 declare the same versioned device properties layout and native entry points used here.
+//! The crate README identifies the exact headers used to verify these declarations.
 
 use std::ffi::{c_char, c_void};
 

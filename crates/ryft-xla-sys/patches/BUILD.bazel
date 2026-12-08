@@ -2,12 +2,10 @@ exports_files([
     "jax-mosaic-c-api-visibility.patch",
     "jax-mosaic-gpu-mbarrier-serde.patch",
     "jax-mosaic-gpu-runtime-symbols.patch",
-    "triton-nvidia-llvm-bit-cast.patch",
-    "xla-cpu-exp-nan.patch",
+    "jax-mosaic-xla-target-lowering.patch",
     "xla-embedded-constants-target.patch",
     "xla-fp6-nan-predicate.patch",
     "xla-llvm-sharded-op-defs.patch",
-    "xla-pjrt-gpu-stream-options.patch",
     "xla-triton-nvidia-llvm-bit-cast.patch",
     "xla-xnnpack-integer-min-max.patch",
 ])

@@ -42,10 +42,8 @@ use crate::programs::{ProgramError, TypeError};
 /// padded sub-byte layout of [DLPack v1.x](https://dmlc.github.io/dlpack/latest/index.html), which NumPy and JAX also
 /// use). Low-precision floating-point formats are likewise represented by the conversion-only [`f4e2m1fn`],
 /// [`f6e2m3fn`], [`f6e3m2fn`], [`f8e3m4`], [`f8e4m3`], [`f8e4m3fn`], [`f8e4m3fnuz`], [`f8e4m3b11fnuz`], [`f8e5m2`],
-/// [`f8e5m2fnuz`], and [`f8e8m0fnu`] newtypes, whose exact bit layouts follow the
-/// [DLPack v1.x](https://dmlc.github.io/dlpack/latest/index.html) data-type standard and whose
-/// rounding conversions to and from [`f32`] and [`f64`] follow [`ml_dtypes`](https://github.com/jax-ml/ml_dtypes),
-/// the reference implementation of these formats.
+/// [`f8e5m2fnuz`], [`f8e5m3fnu`], and [`f8e8m0fnu`] newtypes. Their bit encodings and rounding conversions to and
+/// from [`f32`] and [`f64`] follow [`ml_dtypes`](https://github.com/jax-ml/ml_dtypes).
 ///
 /// # Conversions
 ///
@@ -79,7 +77,7 @@ use crate::programs::{ProgramError, TypeError};
 /// no-op into the carrier followed by the destination's own direct conversion (i.e., exactly the instructions a
 /// handwritten pairwise conversion would emit). The routing therefore costs nothing at run time while keeping the
 /// source at four constructors plus one routing per element type instead of one body per ordered pair, which for the
-/// 32 element types below is 160 entry points instead of 1,024 pairwise bodies.
+/// 33 element types below is 165 entry points instead of 1,089 pairwise bodies.
 pub trait ArrayElement: private::Codec {
     /// Returns the [`DataType`] represented by this element type.
     #[inline]
@@ -637,6 +635,10 @@ enum LowPrecisionFloatingPointFormatClass {
     /// Overflowing conversions saturate to the signed largest finite value and NaN inputs are rejected.
     NoNan,
 
+    /// Unsigned format with zero and subnormals. All bits set denotes NaN, also the result of a negative or
+    /// overflowing conversion.
+    Unsigned,
+
     /// Sign-less format whose whole storage byte is an exponent field, so every encoding but the reserved `0xff` NaN
     /// denotes a positive power of two and the format has no zero, no negative value, and no infinity. Negative and
     /// overflowing conversions produce that NaN and zero inputs are rejected.
@@ -668,21 +670,14 @@ struct LowPrecisionFloatingPointFormat {
 }
 
 impl LowPrecisionFloatingPointFormat {
-    /// Bit mask selecting the sign bit, which is always zero for the sign-less
-    /// [`LowPrecisionFloatingPointFormatClass::ExponentOnly`] format.
+    /// Bit mask selecting the sign bit, or zero when the exponent and mantissa occupy the whole byte.
     const fn sign_mask(self) -> u8 {
-        match self.class {
-            LowPrecisionFloatingPointFormatClass::ExponentOnly => 0,
-            _ => 1 << (self.exponent_bits + self.mantissa_bits),
-        }
+        (1u16 << (self.exponent_bits + self.mantissa_bits)) as u8
     }
 
     /// Bit mask selecting the magnitude bits, namely the exponent and mantissa fields.
     const fn magnitude_mask(self) -> u8 {
-        match self.class {
-            LowPrecisionFloatingPointFormatClass::ExponentOnly => u8::MAX,
-            _ => self.sign_mask() - 1,
-        }
+        ((1u16 << (self.exponent_bits + self.mantissa_bits)) - 1) as u8
     }
 
     /// Bit mask selecting every storage-byte bit that belongs to this format. Bits outside the mask must be zero,
@@ -708,21 +703,16 @@ impl LowPrecisionFloatingPointFormat {
                 // The reserved NaN pattern carries the sign bit, so every magnitude encoding is finite.
                 self.magnitude_mask()
             }
-            LowPrecisionFloatingPointFormatClass::ExponentOnly => {
+            LowPrecisionFloatingPointFormatClass::Unsigned | LowPrecisionFloatingPointFormatClass::ExponentOnly => {
                 // Only `0xff` is reserved, for the single NaN.
                 u8::MAX - 1
             }
         }
     }
 
-    /// Encoding of the smallest representable value, which is the most negative finite value for every signed format
-    /// and the smallest positive power of two for the sign-less [`LowPrecisionFloatingPointFormatClass::ExponentOnly`]
-    /// format.
+    /// Encoding of the smallest representable value. Both unsigned formats encode their minimum as `0x00`.
     const fn min_bits(self) -> u8 {
-        match self.class {
-            LowPrecisionFloatingPointFormatClass::ExponentOnly => 0,
-            _ => self.max_finite_magnitude() | self.sign_mask(),
-        }
+        if self.sign_mask() == 0 { 0 } else { self.max_finite_magnitude() | self.sign_mask() }
     }
 
     /// Encoding whose exponent field is all ones and whose mantissa is zero, which denotes an infinity in the
@@ -745,7 +735,9 @@ impl LowPrecisionFloatingPointFormat {
             }
             LowPrecisionFloatingPointFormatClass::UnsignedNan => Some(self.sign_mask()),
             LowPrecisionFloatingPointFormatClass::NoNan => None,
-            LowPrecisionFloatingPointFormatClass::ExponentOnly => Some(u8::MAX),
+            LowPrecisionFloatingPointFormatClass::Unsigned | LowPrecisionFloatingPointFormatClass::ExponentOnly => {
+                Some(u8::MAX)
+            }
         }
     }
 
@@ -838,7 +830,7 @@ impl LowPrecisionFloatingPointFormat {
             }
             FpCategory::Zero => Ok(self.signed_bits(0, negative)),
             FpCategory::Infinite => Ok(self.overflow_bits(negative)),
-            FpCategory::Normal | FpCategory::Subnormal if negative && exponent_only => {
+            FpCategory::Normal | FpCategory::Subnormal if negative && self.sign_mask() == 0 => {
                 // A sign-less format has no negative value to round to, so negative inputs collapse onto its NaN.
                 Ok(self.nan_bits(negative).unwrap())
             }
@@ -859,7 +851,9 @@ impl LowPrecisionFloatingPointFormat {
             LowPrecisionFloatingPointFormatClass::SignedNan => magnitude == self.magnitude_mask(),
             LowPrecisionFloatingPointFormatClass::UnsignedNan => negative && magnitude == 0,
             LowPrecisionFloatingPointFormatClass::NoNan => false,
-            LowPrecisionFloatingPointFormatClass::ExponentOnly => bits == u8::MAX,
+            LowPrecisionFloatingPointFormatClass::Unsigned | LowPrecisionFloatingPointFormatClass::ExponentOnly => {
+                bits == u8::MAX
+            }
         };
         if is_special {
             return match self.class {
@@ -991,6 +985,14 @@ pub struct f8e5m2(u8);
 #[allow(non_camel_case_types)]
 #[derive(Copy, Clone, Debug)]
 pub struct f8e5m2fnuz(u8);
+
+/// Unsigned 8-bit floating-point element for [`DataType::F8E5M3FNU`]. Its five exponent bits have bias 15 and its
+/// three mantissa bits encode values from zero through 114688. The smallest subnormal is `2^-17` and the smallest
+/// normal is `2^-14`. Both signs of zero convert to `0x00`. Negative nonzero inputs, infinities, NaNs and values that
+/// overflow after rounding convert to the sole NaN encoding, `0xff`. Finite values round to nearest with ties to even.
+#[allow(non_camel_case_types)]
+#[derive(Copy, Clone, Debug)]
+pub struct f8e5m3fnu(u8);
 
 /// Conversion-only 8-bit floating-point array element representing [`DataType::F8E8M0FNU`] values, the block scale
 /// factors of the microscaling formats. The whole storage byte is an eight-bit exponent field with bias 127 and there
@@ -1220,6 +1222,10 @@ impl_infinities_for_low_precision_floating_point_type!(f8e5m2);
 impl_low_precision_floating_point_type!(f8e5m2fnuz, F8E5M2FNUZ, UnsignedNan, 5, 2, 16);
 impl_codec_for_byte_low_precision_floating_point_type!(f8e5m2fnuz);
 impl_nan_for_low_precision_floating_point_type!(f8e5m2fnuz);
+
+impl_low_precision_floating_point_type!(f8e5m3fnu, F8E5M3FNU, Unsigned, 5, 3, 15);
+impl_codec_for_byte_low_precision_floating_point_type!(f8e5m3fnu);
+impl_nan_for_low_precision_floating_point_type!(f8e5m3fnu);
 
 impl_low_precision_floating_point_type!(f8e8m0fnu, F8E8M0FNU, ExponentOnly, 8, 0, 127);
 impl_codec_for_byte_low_precision_floating_point_type!(f8e8m0fnu);
@@ -2502,6 +2508,7 @@ impl_array_element_for_low_precision_floating_point_types!(
     f8e4m3b11fnuz => (f8e4m3b11fnuz::MAX, f8e4m3b11fnuz::MIN),
     f8e5m2 => (f8e5m2::INFINITY, f8e5m2::NEG_INFINITY),
     f8e5m2fnuz => (f8e5m2fnuz::MAX, f8e5m2fnuz::MIN),
+    f8e5m3fnu => (f8e5m3fnu::MAX, f8e5m3fnu::MIN),
     f8e8m0fnu => (f8e8m0fnu::MAX, f8e8m0fnu::MIN),
 );
 
@@ -4345,6 +4352,31 @@ mod tests {
     }
 
     #[test]
+    fn test_f8e5m3fnu_conversions() {
+        assert_eq!(f8e5m3fnu::MIN.to_f64(), 0.0);
+        assert_eq!(f8e5m3fnu::MAX.to_f64(), 114688.0);
+        assert_eq!(f8e5m3fnu::NAN.to_bits(), 0xff);
+        assert_eq!(f8e5m3fnu::from_bits(0x01).to_f64(), 2f64.powi(-17));
+        assert_eq!(f8e5m3fnu::from_bits(0x08).to_f64(), 2f64.powi(-14));
+        assert_eq!(f8e5m3fnu::from_bits(0x78).to_f64(), 1.0);
+        for (input, expected) in [
+            (-0.0, 0x00),
+            (2f64.powi(-18), 0x00),
+            (2f64.powi(-18).next_up(), 0x01),
+            (1.0625, 0x78),
+            (1.1875, 0x7a),
+            (118784.0, 0xfe),
+            (118784.0f64.next_up(), 0xff),
+            (-f64::MIN_POSITIVE, 0xff),
+            (f64::INFINITY, 0xff),
+            (f64::NEG_INFINITY, 0xff),
+            (f64::NAN, 0xff),
+        ] {
+            assert_eq!(f8e5m3fnu::from_f64(input).unwrap().to_bits(), expected);
+        }
+    }
+
+    #[test]
     fn test_low_precision_floating_point_number_encoding_round_trips() {
         // Asserts that every valid encoding of a low-precision floating-point format round-trips through `to_f64` and
         // `from_f64`, that its NaN encodings collapse onto the canonical positive and negative NaN encodings passed as
@@ -4394,6 +4426,7 @@ mod tests {
         assert_roundtrips!(f8e4m3b11fnuz, f8e4m3b11fnuz::from_bits, 8, 0x7f, Some((0x80, 0x80)));
         assert_roundtrips!(f8e5m2, f8e5m2::from_bits, 8, 0x7b, Some((0x7e, 0xfe)));
         assert_roundtrips!(f8e5m2fnuz, f8e5m2fnuz::from_bits, 8, 0x7f, Some((0x80, 0x80)));
+        assert_roundtrips!(f8e5m3fnu, f8e5m3fnu::from_bits, 8, 0xfe, Some((0xff, 0xff)));
         assert_roundtrips!(f8e8m0fnu, f8e8m0fnu::from_bits, 8, 0xfe, Some((0xff, 0xff)));
     }
 

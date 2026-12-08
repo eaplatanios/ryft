@@ -1308,6 +1308,7 @@ mod tests {
             (DataType::F8E4M3B11FNUZ, 1),
             (DataType::F8E5M2, 1),
             (DataType::F8E5M2FNUZ, 1),
+            (DataType::F8E5M3FNU, 1),
             (DataType::F8E8M0FNU, 1),
             (DataType::BF16, 2),
             (DataType::F16, 2),

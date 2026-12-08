@@ -38,31 +38,31 @@ static PJRT_PLUGIN_METAL_LIB: &str = "PJRT_PLUGIN_METAL_LIB";
 /// Name of the environment variable that contains the path to a precompiled PJRT MPS plugin.
 static PJRT_PLUGIN_MPS_LIB: &str = "PJRT_PLUGIN_MPS_LIB";
 
-/// OpenXLA commit currently pinned in [`WORKSPACE`].
+/// OpenXLA commit currently pinned in [`MODULE.bazel`].
 static XLA_COMMIT: LazyLock<&'static str> = LazyLock::new(|| {
-    include_str!("WORKSPACE")
+    include_str!("MODULE.bazel")
         .lines()
         .find_map(|line| line.trim().strip_prefix("XLA_COMMIT = \""))
         .and_then(|line| line.strip_suffix('"'))
-        .expect("failed to parse `XLA_COMMIT` from `WORKSPACE`")
+        .expect("failed to parse `XLA_COMMIT` from `MODULE.bazel`")
 });
 
-/// JAX commit currently pinned in [`WORKSPACE`].
+/// JAX commit currently pinned in [`MODULE.bazel`].
 static JAX_COMMIT: LazyLock<&'static str> = LazyLock::new(|| {
-    include_str!("WORKSPACE")
+    include_str!("MODULE.bazel")
         .lines()
         .find_map(|line| line.trim().strip_prefix("JAX_COMMIT = \""))
         .and_then(|line| line.strip_suffix('"'))
-        .expect("failed to parse `JAX_COMMIT` from `WORKSPACE`")
+        .expect("failed to parse `JAX_COMMIT` from `MODULE.bazel`")
 });
 
-/// Expected Triton commit for the OpenXLA revision pinned in [`WORKSPACE`].
+/// Expected Triton commit for the OpenXLA revision pinned in [`MODULE.bazel`].
 static TRITON_COMMIT: LazyLock<&'static str> = LazyLock::new(|| {
-    include_str!("WORKSPACE")
+    include_str!("MODULE.bazel")
         .lines()
         .find_map(|line| line.trim().strip_prefix("TRITON_COMMIT = \""))
         .and_then(|line| line.strip_suffix('"'))
-        .expect("failed to parse `TRITON_COMMIT` from `WORKSPACE`")
+        .expect("failed to parse `TRITON_COMMIT` from `MODULE.bazel`")
 });
 
 /// Crate-relative files and directories required by the Bazel native build. Directory entries are copied recursively.
@@ -80,7 +80,8 @@ static BAZEL_BUILD_PATHS: &[&str] = &[
     "src/c++",
     "tests",
     "tools",
-    "WORKSPACE",
+    "MODULE.bazel",
+    "MODULE.bazel.lock",
 ];
 
 /// Copies `source` recursively to `target` while preserving its relative directory structure.
@@ -459,6 +460,10 @@ impl BuildConfiguration {
             .header(mlir_c_include_path.join("Dialect").join("EmitC.h").to_str().unwrap())
             .header(mlir_c_include_path.join("Dialect").join("Func.h").to_str().unwrap())
             .header(mlir_c_include_path.join("Dialect").join("GPU.h").to_str().unwrap())
+            .header(mlir_c_include_path.join("Dialect/GPU/NVVMPasses.h").to_str().unwrap())
+            .header(mlir_c_include_path.join("Dialect/GPU/ROCDLPasses.h").to_str().unwrap())
+            .header(mlir_c_include_path.join("Dialect/GPU/SPIRVPasses.h").to_str().unwrap())
+            .header(mlir_c_include_path.join("Dialect/GPU/XeVMPasses.h").to_str().unwrap())
             .header(mlir_c_include_path.join("Dialect").join("Index.h").to_str().unwrap())
             .header(mlir_c_include_path.join("Dialect").join("IRDL.h").to_str().unwrap())
             .header(mlir_c_include_path.join("Dialect").join("Linalg.h").to_str().unwrap())
@@ -839,15 +844,14 @@ impl BuildConfiguration {
 
         println!("cargo::warning=Compiled `{}` successfully using Bazel.", artifact.name());
 
-        let artifact_file_name = match &artifact {
-            Artifact::RyftXlaSys => "ryft-xla-sys-archive.tar.gz".to_string(),
+        let artifact_path = match &artifact {
+            Artifact::RyftXlaSys => output_path.join("bazel-bin/ryft-xla-sys-archive.tar.gz"),
             Artifact::PjrtPlugin => {
                 // For PJRT plugins, we need to create a `.tar.gz` file that contains the plugin library to match the
                 // format that this function is expected to return (and in which the precompiled binaries are provided
                 // in, when downloaded from the official releases page).
-                let output_archive_name = format!("pjrt-plugin-{}.tar.gz", self.device);
-                let output_archive_path = output_path.join(&output_archive_name);
-                let output_archive = File::create(output_archive_path)?;
+                let output_archive_path = output_path.join(format!("pjrt-plugin-{}.tar.gz", self.device));
+                let output_archive = File::create(&output_archive_path)?;
                 let encoder = GzEncoder::new(output_archive, Compression::default());
                 let mut tar = tar::Builder::new(encoder);
                 let plugin_library_file_name = match self.device {
@@ -877,12 +881,12 @@ impl BuildConfiguration {
                 let plugin_library_path = output_path.join("bazel-bin").join(plugin_library_file_name);
                 let mut plugin_library_file = File::open(&plugin_library_path)?;
                 tar.append_file(self.pjrt_plugin_library_file_name(), &mut plugin_library_file)?;
-                tar.finish()?;
-                output_archive_name
+                tar.into_inner()?.finish()?;
+                output_archive_path
             }
         };
 
-        Ok(output_path.join("bazel-bin").join(artifact_file_name))
+        Ok(artifact_path)
     }
 
     /// Returns the compiled archive file name for the provided [`Artifact`] and this [`BuildConfiguration`].

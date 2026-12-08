@@ -15,6 +15,10 @@ use crate::{
     StringRef, mlir_subtype_trait_impls,
 };
 
+mod dot_config;
+
+pub use dot_config::*;
+
 /// StableHLO [`Attribute`] that is used to extend the built-in MLIR [`TensorTypeRef`](crate::TensorTypeRef) with
 /// StableHLO tensor-specific properties. These properties are not modeled in the built-in MLIR type. This is included
 /// in [`TensorTypeRef`](crate::TensorTypeRef) for StableHLO types via its

@@ -14,8 +14,8 @@ use crate::arrays::addressing::{ArrayAddressing, ArraySliceAxis};
 use crate::arrays::broadcasting::Broadcastable;
 use crate::arrays::elements::{
     ArrayElement, decode_elements, decode_logical_bytes, encode_elements, encode_logical_bytes, f4e2m1fn, f6e2m3fn,
-    f6e3m2fn, f8e3m4, f8e4m3, f8e4m3b11fnuz, f8e4m3fn, f8e4m3fnuz, f8e5m2, f8e5m2fnuz, f8e8m0fnu, i1, i2, i4, u1, u2,
-    u4,
+    f6e3m2fn, f8e3m4, f8e4m3, f8e4m3b11fnuz, f8e4m3fn, f8e4m3fnuz, f8e5m2, f8e5m2fnuz, f8e5m3fnu, f8e8m0fnu, i1, i2,
+    i4, u1, u2, u4,
 };
 use crate::arrays::macros::dispatch_on_array_element_type;
 use crate::arrays::operations::ArrayOperation;
@@ -1037,6 +1037,7 @@ impl_array_scalar_concretization!(@exact f8e4m3fn);
 impl_array_scalar_concretization!(@exact f8e4m3fnuz);
 impl_array_scalar_concretization!(@exact f8e5m2);
 impl_array_scalar_concretization!(@exact f8e5m2fnuz);
+impl_array_scalar_concretization!(@exact f8e5m3fnu);
 impl_array_scalar_concretization!(@exact f8e8m0fnu);
 impl_array_scalar_concretization!(@exact bf16);
 impl_array_scalar_concretization!(@exact f16);
@@ -1371,6 +1372,7 @@ mod tests {
         check_low_precision_round_trip!(DataType::F8E4M3B11FNUZ, f8e4m3b11fnuz, [0x00, 0x01, 0x7f, 0x80]);
         check_low_precision_round_trip!(DataType::F8E5M2, f8e5m2, [0x00, 0x80, 0x7c, 0xfc, 0x7e]);
         check_low_precision_round_trip!(DataType::F8E5M2FNUZ, f8e5m2fnuz, [0x00, 0x01, 0x7f, 0x80]);
+        check_low_precision_round_trip!(DataType::F8E5M3FNU, f8e5m3fnu, [0x00, 0x7f, 0xfe, 0xff]);
         check_low_precision_round_trip!(DataType::F8E8M0FNU, f8e8m0fnu, [0x00, 0x7f, 0xfe, 0xff]);
     }
 
@@ -2518,6 +2520,7 @@ mod tests {
         check_floating_point_concretization!(f8e4m3fnuz, 0u8..=255);
         check_floating_point_concretization!(f8e5m2, 0u8..=255);
         check_floating_point_concretization!(f8e5m2fnuz, 0u8..=255);
+        check_floating_point_concretization!(f8e5m3fnu, 0u8..=255);
         check_floating_point_concretization!(f8e8m0fnu, 0u8..=255);
         check_floating_point_concretization!(bf16, [0x0000u16, 0x8000, 0x0001, 0x3f80, 0x7f80, 0xff80, 0x7fc1]);
         check_floating_point_concretization!(f16, [0x0000u16, 0x8000, 0x0001, 0x3c00, 0x7c00, 0xfc00, 0x7e01]);

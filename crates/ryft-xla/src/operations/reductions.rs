@@ -743,6 +743,7 @@ fn float_reduction_identity_bounds(data_type: DataType) -> Option<(f64, f64)> {
         DataType::F8E4M3FNUZ => Some((-240.0, 240.0)),
         DataType::F8E4M3B11FNUZ => Some((-30.0, 30.0)),
         DataType::F8E5M2FNUZ => Some((-57344.0, 57344.0)),
+        DataType::F8E5M3FNU => Some((0.0, 114688.0)),
         DataType::F8E8M0FNU => Some((2f64.powi(-127), 2f64.powi(127))),
         _ => None,
     }
@@ -3054,6 +3055,7 @@ mod tests {
             DataType::F8E4M3B11FNUZ,
             DataType::F8E5M2,
             DataType::F8E5M2FNUZ,
+            DataType::F8E5M3FNU,
             DataType::F8E8M0FNU,
             DataType::BF16,
             DataType::F16,

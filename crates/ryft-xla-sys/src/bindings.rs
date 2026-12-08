@@ -55,8 +55,8 @@ const _: () = {
     ["Offset of field: XLA_FFI_InternalExtension::next"]
         [::std::mem::offset_of!(XLA_FFI_InternalExtension, next) - 16usize];
 };
-pub const XLA_FFI_InternalExtension_STRUCT_SIZE: _bindgen_ty_216 = 24;
-pub type _bindgen_ty_216 = ::std::os::raw::c_uint;
+pub const XLA_FFI_InternalExtension_STRUCT_SIZE: _bindgen_ty_232 = 24;
+pub type _bindgen_ty_232 = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct XLA_FFI_ExtensionId {
@@ -75,8 +75,8 @@ const _: () = {
     ["Offset of field: XLA_FFI_ExtensionId::minor_version"]
         [::std::mem::offset_of!(XLA_FFI_ExtensionId, minor_version) - 12usize];
 };
-pub const XLA_FFI_ExtensionId_STRUCT_SIZE: _bindgen_ty_217 = 16;
-pub type _bindgen_ty_217 = ::std::os::raw::c_uint;
+pub const XLA_FFI_ExtensionId_STRUCT_SIZE: _bindgen_ty_233 = 16;
+pub type _bindgen_ty_233 = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct XLA_FFI_Extension {
@@ -93,8 +93,8 @@ const _: () = {
     ["Offset of field: XLA_FFI_Extension::id"][::std::mem::offset_of!(XLA_FFI_Extension, id) - 8usize];
     ["Offset of field: XLA_FFI_Extension::next"][::std::mem::offset_of!(XLA_FFI_Extension, next) - 24usize];
 };
-pub const XLA_FFI_Extension_STRUCT_SIZE: _bindgen_ty_218 = 32;
-pub type _bindgen_ty_218 = ::std::os::raw::c_uint;
+pub const XLA_FFI_Extension_STRUCT_SIZE: _bindgen_ty_234 = 32;
+pub type _bindgen_ty_234 = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct XLA_FFI_Api_Version {
@@ -116,8 +116,8 @@ const _: () = {
     ["Offset of field: XLA_FFI_Api_Version::minor_version"]
         [::std::mem::offset_of!(XLA_FFI_Api_Version, minor_version) - 20usize];
 };
-pub const XLA_FFI_Api_Version_STRUCT_SIZE: _bindgen_ty_219 = 24;
-pub type _bindgen_ty_219 = ::std::os::raw::c_uint;
+pub const XLA_FFI_Api_Version_STRUCT_SIZE: _bindgen_ty_235 = 24;
+pub type _bindgen_ty_235 = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct XLA_FFI_Error {
@@ -162,8 +162,8 @@ const _: () = {
     ["Offset of field: XLA_FFI_Error_Create_Args::errc"]
         [::std::mem::offset_of!(XLA_FFI_Error_Create_Args, errc) - 24usize];
 };
-pub const XLA_FFI_Error_Create_Args_STRUCT_SIZE: _bindgen_ty_220 = 28;
-pub type _bindgen_ty_220 = ::std::os::raw::c_uint;
+pub const XLA_FFI_Error_Create_Args_STRUCT_SIZE: _bindgen_ty_236 = 28;
+pub type _bindgen_ty_236 = ::std::os::raw::c_uint;
 pub type XLA_FFI_Error_Create =
     ::std::option::Option<unsafe extern "C" fn(args: *mut XLA_FFI_Error_Create_Args) -> *mut XLA_FFI_Error>;
 #[repr(C)]
@@ -190,8 +190,8 @@ const _: () = {
     ["Offset of field: XLA_FFI_Error_GetDetails_Args::errc"]
         [::std::mem::offset_of!(XLA_FFI_Error_GetDetails_Args, errc) - 32usize];
 };
-pub const XLA_FFI_Error_GetDetails_Args_STRUCT_SIZE: _bindgen_ty_221 = 36;
-pub type _bindgen_ty_221 = ::std::os::raw::c_uint;
+pub const XLA_FFI_Error_GetDetails_Args_STRUCT_SIZE: _bindgen_ty_237 = 36;
+pub type _bindgen_ty_237 = ::std::os::raw::c_uint;
 pub type XLA_FFI_Error_GetDetails =
     ::std::option::Option<unsafe extern "C" fn(args: *mut XLA_FFI_Error_GetDetails_Args)>;
 #[repr(C)]
@@ -212,8 +212,8 @@ const _: () = {
     ["Offset of field: XLA_FFI_Error_Destroy_Args::error"]
         [::std::mem::offset_of!(XLA_FFI_Error_Destroy_Args, error) - 16usize];
 };
-pub const XLA_FFI_Error_Destroy_Args_STRUCT_SIZE: _bindgen_ty_222 = 24;
-pub type _bindgen_ty_222 = ::std::os::raw::c_uint;
+pub const XLA_FFI_Error_Destroy_Args_STRUCT_SIZE: _bindgen_ty_238 = 24;
+pub type _bindgen_ty_238 = ::std::os::raw::c_uint;
 pub type XLA_FFI_Error_Destroy = ::std::option::Option<unsafe extern "C" fn(args: *mut XLA_FFI_Error_Destroy_Args)>;
 pub const XLA_FFI_DataType_XLA_FFI_DataType_INVALID: XLA_FFI_DataType = 0;
 pub const XLA_FFI_DataType_XLA_FFI_DataType_PRED: XLA_FFI_DataType = 1;
@@ -247,6 +247,7 @@ pub const XLA_FFI_DataType_XLA_FFI_DataType_F8E5M2FNUZ: XLA_FFI_DataType = 24;
 pub const XLA_FFI_DataType_XLA_FFI_DataType_F8E4M3FNUZ: XLA_FFI_DataType = 25;
 pub const XLA_FFI_DataType_XLA_FFI_DataType_F4E2M1FN: XLA_FFI_DataType = 32;
 pub const XLA_FFI_DataType_XLA_FFI_DataType_F8E8M0FNU: XLA_FFI_DataType = 33;
+pub const XLA_FFI_DataType_XLA_FFI_DataType_F8E5M3FNU: XLA_FFI_DataType = 37;
 pub type XLA_FFI_DataType = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -270,8 +271,8 @@ const _: () = {
     ["Offset of field: XLA_FFI_Buffer::rank"][::std::mem::offset_of!(XLA_FFI_Buffer, rank) - 32usize];
     ["Offset of field: XLA_FFI_Buffer::dims"][::std::mem::offset_of!(XLA_FFI_Buffer, dims) - 40usize];
 };
-pub const XLA_FFI_Buffer_STRUCT_SIZE: _bindgen_ty_223 = 48;
-pub type _bindgen_ty_223 = ::std::os::raw::c_uint;
+pub const XLA_FFI_Buffer_STRUCT_SIZE: _bindgen_ty_239 = 48;
+pub type _bindgen_ty_239 = ::std::os::raw::c_uint;
 pub const XLA_FFI_ArgType_XLA_FFI_ArgType_BUFFER: XLA_FFI_ArgType = 1;
 pub type XLA_FFI_ArgType = ::std::os::raw::c_uint;
 pub const XLA_FFI_RetType_XLA_FFI_RetType_BUFFER: XLA_FFI_RetType = 1;
@@ -355,8 +356,8 @@ const _: () = {
         [::std::mem::offset_of!(XLA_FFI_TypeInfo, extension_start) - 8usize];
     ["Offset of field: XLA_FFI_TypeInfo::deleter"][::std::mem::offset_of!(XLA_FFI_TypeInfo, deleter) - 16usize];
 };
-pub const XLA_FFI_TypeInfo_STRUCT_SIZE: _bindgen_ty_224 = 24;
-pub type _bindgen_ty_224 = ::std::os::raw::c_uint;
+pub const XLA_FFI_TypeInfo_STRUCT_SIZE: _bindgen_ty_240 = 24;
+pub type _bindgen_ty_240 = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct XLA_FFI_Future {
@@ -380,8 +381,8 @@ const _: () = {
     ["Offset of field: XLA_FFI_Future_Create_Args::future"]
         [::std::mem::offset_of!(XLA_FFI_Future_Create_Args, future) - 16usize];
 };
-pub const XLA_FFI_Future_Create_Args_STRUCT_SIZE: _bindgen_ty_225 = 16;
-pub type _bindgen_ty_225 = ::std::os::raw::c_uint;
+pub const XLA_FFI_Future_Create_Args_STRUCT_SIZE: _bindgen_ty_241 = 16;
+pub type _bindgen_ty_241 = ::std::os::raw::c_uint;
 pub type XLA_FFI_Future_Create =
     ::std::option::Option<unsafe extern "C" fn(args: *mut XLA_FFI_Future_Create_Args) -> *mut XLA_FFI_Error>;
 #[repr(C)]
@@ -403,8 +404,8 @@ const _: () = {
     ["Offset of field: XLA_FFI_Future_SetAvailable_Args::future"]
         [::std::mem::offset_of!(XLA_FFI_Future_SetAvailable_Args, future) - 16usize];
 };
-pub const XLA_FFI_Future_SetAvailable_Args_STRUCT_SIZE: _bindgen_ty_226 = 24;
-pub type _bindgen_ty_226 = ::std::os::raw::c_uint;
+pub const XLA_FFI_Future_SetAvailable_Args_STRUCT_SIZE: _bindgen_ty_242 = 24;
+pub type _bindgen_ty_242 = ::std::os::raw::c_uint;
 pub type XLA_FFI_Future_SetAvailable =
     ::std::option::Option<unsafe extern "C" fn(args: *mut XLA_FFI_Future_SetAvailable_Args) -> *mut XLA_FFI_Error>;
 #[repr(C)]
@@ -428,8 +429,8 @@ const _: () = {
     ["Offset of field: XLA_FFI_Future_SetError_Args::error"]
         [::std::mem::offset_of!(XLA_FFI_Future_SetError_Args, error) - 24usize];
 };
-pub const XLA_FFI_Future_SetError_Args_STRUCT_SIZE: _bindgen_ty_227 = 32;
-pub type _bindgen_ty_227 = ::std::os::raw::c_uint;
+pub const XLA_FFI_Future_SetError_Args_STRUCT_SIZE: _bindgen_ty_243 = 32;
+pub type _bindgen_ty_243 = ::std::os::raw::c_uint;
 pub type XLA_FFI_Future_SetError =
     ::std::option::Option<unsafe extern "C" fn(args: *mut XLA_FFI_Future_SetError_Args) -> *mut XLA_FFI_Error>;
 pub const XLA_FFI_ExecutionStage_XLA_FFI_ExecutionStage_INSTANTIATE: XLA_FFI_ExecutionStage = 0;
@@ -457,8 +458,8 @@ const _: () = {
     ["Offset of field: XLA_FFI_Args::types"][::std::mem::offset_of!(XLA_FFI_Args, types) - 24usize];
     ["Offset of field: XLA_FFI_Args::args"][::std::mem::offset_of!(XLA_FFI_Args, args) - 32usize];
 };
-pub const XLA_FFI_Args_STRUCT_SIZE: _bindgen_ty_228 = 40;
-pub type _bindgen_ty_228 = ::std::os::raw::c_uint;
+pub const XLA_FFI_Args_STRUCT_SIZE: _bindgen_ty_244 = 40;
+pub type _bindgen_ty_244 = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct XLA_FFI_Rets {
@@ -478,8 +479,8 @@ const _: () = {
     ["Offset of field: XLA_FFI_Rets::types"][::std::mem::offset_of!(XLA_FFI_Rets, types) - 24usize];
     ["Offset of field: XLA_FFI_Rets::rets"][::std::mem::offset_of!(XLA_FFI_Rets, rets) - 32usize];
 };
-pub const XLA_FFI_Rets_STRUCT_SIZE: _bindgen_ty_229 = 40;
-pub type _bindgen_ty_229 = ::std::os::raw::c_uint;
+pub const XLA_FFI_Rets_STRUCT_SIZE: _bindgen_ty_245 = 40;
+pub type _bindgen_ty_245 = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct XLA_FFI_Attrs {
@@ -502,8 +503,8 @@ const _: () = {
     ["Offset of field: XLA_FFI_Attrs::names"][::std::mem::offset_of!(XLA_FFI_Attrs, names) - 32usize];
     ["Offset of field: XLA_FFI_Attrs::attrs"][::std::mem::offset_of!(XLA_FFI_Attrs, attrs) - 40usize];
 };
-pub const XLA_FFI_Attrs_STRUCT_SIZE: _bindgen_ty_230 = 48;
-pub type _bindgen_ty_230 = ::std::os::raw::c_uint;
+pub const XLA_FFI_Attrs_STRUCT_SIZE: _bindgen_ty_246 = 48;
+pub type _bindgen_ty_246 = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct XLA_FFI_CallFrame {
@@ -533,8 +534,8 @@ const _: () = {
     ["Offset of field: XLA_FFI_CallFrame::attrs"][::std::mem::offset_of!(XLA_FFI_CallFrame, attrs) - 120usize];
     ["Offset of field: XLA_FFI_CallFrame::future"][::std::mem::offset_of!(XLA_FFI_CallFrame, future) - 168usize];
 };
-pub const XLA_FFI_CallFrame_STRUCT_SIZE: _bindgen_ty_231 = 168;
-pub type _bindgen_ty_231 = ::std::os::raw::c_uint;
+pub const XLA_FFI_CallFrame_STRUCT_SIZE: _bindgen_ty_247 = 168;
+pub type _bindgen_ty_247 = ::std::os::raw::c_uint;
 pub type XLA_FFI_Handler =
     ::std::option::Option<unsafe extern "C" fn(call_frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error>;
 #[repr(C)]
@@ -591,8 +592,8 @@ const _: () = {
     ["Offset of field: XLA_FFI_Handler_Register_Args::traits"]
         [::std::mem::offset_of!(XLA_FFI_Handler_Register_Args, traits) - 88usize];
 };
-pub const XLA_FFI_Handler_Register_Args_STRUCT_SIZE: _bindgen_ty_232 = 92;
-pub type _bindgen_ty_232 = ::std::os::raw::c_uint;
+pub const XLA_FFI_Handler_Register_Args_STRUCT_SIZE: _bindgen_ty_248 = 92;
+pub type _bindgen_ty_248 = ::std::os::raw::c_uint;
 pub type XLA_FFI_Handler_Register =
     ::std::option::Option<unsafe extern "C" fn(args: *mut XLA_FFI_Handler_Register_Args) -> *mut XLA_FFI_Error>;
 #[repr(C)]
@@ -619,8 +620,8 @@ const _: () = {
     ["Offset of field: XLA_FFI_Type_Register_Args::type_info"]
         [::std::mem::offset_of!(XLA_FFI_Type_Register_Args, type_info) - 40usize];
 };
-pub const XLA_FFI_Type_Register_Args_STRUCT_SIZE: _bindgen_ty_233 = 40;
-pub type _bindgen_ty_233 = ::std::os::raw::c_uint;
+pub const XLA_FFI_Type_Register_Args_STRUCT_SIZE: _bindgen_ty_249 = 40;
+pub type _bindgen_ty_249 = ::std::os::raw::c_uint;
 pub type XLA_FFI_Type_Register =
     ::std::option::Option<unsafe extern "C" fn(args: *mut XLA_FFI_Type_Register_Args) -> *mut XLA_FFI_Error>;
 #[repr(C)]
@@ -649,8 +650,8 @@ const _: () = {
     ["Offset of field: XLA_FFI_InvokeContext_FindExtension_Args::extension"]
         [::std::mem::offset_of!(XLA_FFI_InvokeContext_FindExtension_Args, extension) - 32usize];
 };
-pub const XLA_FFI_InvokeContext_FindExtension_Args_STRUCT_SIZE: _bindgen_ty_234 = 40;
-pub type _bindgen_ty_234 = ::std::os::raw::c_uint;
+pub const XLA_FFI_InvokeContext_FindExtension_Args_STRUCT_SIZE: _bindgen_ty_250 = 40;
+pub type _bindgen_ty_250 = ::std::os::raw::c_uint;
 pub type XLA_FFI_InvokeContext_FindExtension = ::std::option::Option<
     unsafe extern "C" fn(args: *mut XLA_FFI_InvokeContext_FindExtension_Args) -> *mut XLA_FFI_Error,
 >;
@@ -678,8 +679,8 @@ const _: () = {
     ["Offset of field: XLA_FFI_InvokeContext_Get_Args::data"]
         [::std::mem::offset_of!(XLA_FFI_InvokeContext_Get_Args, data) - 32usize];
 };
-pub const XLA_FFI_InvokeContext_Get_Args_STRUCT_SIZE: _bindgen_ty_235 = 40;
-pub type _bindgen_ty_235 = ::std::os::raw::c_uint;
+pub const XLA_FFI_InvokeContext_Get_Args_STRUCT_SIZE: _bindgen_ty_251 = 40;
+pub type _bindgen_ty_251 = ::std::os::raw::c_uint;
 pub type XLA_FFI_InvokeContext_Get =
     ::std::option::Option<unsafe extern "C" fn(args: *mut XLA_FFI_InvokeContext_Get_Args) -> *mut XLA_FFI_Error>;
 #[repr(C)]
@@ -703,8 +704,8 @@ const _: () = {
     ["Offset of field: XLA_FFI_CustomOptions_Get_Args::attrs"]
         [::std::mem::offset_of!(XLA_FFI_CustomOptions_Get_Args, attrs) - 24usize];
 };
-pub const XLA_FFI_CustomOptions_Get_Args_STRUCT_SIZE: _bindgen_ty_236 = 32;
-pub type _bindgen_ty_236 = ::std::os::raw::c_uint;
+pub const XLA_FFI_CustomOptions_Get_Args_STRUCT_SIZE: _bindgen_ty_252 = 32;
+pub type _bindgen_ty_252 = ::std::os::raw::c_uint;
 pub type XLA_FFI_CustomOptions_Get =
     ::std::option::Option<unsafe extern "C" fn(args: *mut XLA_FFI_CustomOptions_Get_Args) -> *mut XLA_FFI_Error>;
 #[repr(C)]
@@ -731,8 +732,8 @@ const _: () = {
         [::std::mem::offset_of!(XLA_FFI_State_Set_Args, type_id) - 32usize];
     ["Offset of field: XLA_FFI_State_Set_Args::state"][::std::mem::offset_of!(XLA_FFI_State_Set_Args, state) - 40usize];
 };
-pub const XLA_FFI_State_Set_Args_STRUCT_SIZE: _bindgen_ty_237 = 48;
-pub type _bindgen_ty_237 = ::std::os::raw::c_uint;
+pub const XLA_FFI_State_Set_Args_STRUCT_SIZE: _bindgen_ty_253 = 48;
+pub type _bindgen_ty_253 = ::std::os::raw::c_uint;
 pub type XLA_FFI_State_Set =
     ::std::option::Option<unsafe extern "C" fn(args: *mut XLA_FFI_State_Set_Args) -> *mut XLA_FFI_Error>;
 #[repr(C)]
@@ -759,8 +760,8 @@ const _: () = {
         [::std::mem::offset_of!(XLA_FFI_State_Get_Args, type_id) - 32usize];
     ["Offset of field: XLA_FFI_State_Get_Args::state"][::std::mem::offset_of!(XLA_FFI_State_Get_Args, state) - 40usize];
 };
-pub const XLA_FFI_State_Get_Args_STRUCT_SIZE: _bindgen_ty_238 = 48;
-pub type _bindgen_ty_238 = ::std::os::raw::c_uint;
+pub const XLA_FFI_State_Get_Args_STRUCT_SIZE: _bindgen_ty_254 = 48;
+pub type _bindgen_ty_254 = ::std::os::raw::c_uint;
 pub type XLA_FFI_State_Get =
     ::std::option::Option<unsafe extern "C" fn(args: *mut XLA_FFI_State_Get_Args) -> *mut XLA_FFI_Error>;
 #[repr(C)]
@@ -783,8 +784,8 @@ const _: () = {
     ["Offset of field: XLA_FFI_Stream_Get_Args::stream"]
         [::std::mem::offset_of!(XLA_FFI_Stream_Get_Args, stream) - 24usize];
 };
-pub const XLA_FFI_Stream_Get_Args_STRUCT_SIZE: _bindgen_ty_239 = 32;
-pub type _bindgen_ty_239 = ::std::os::raw::c_uint;
+pub const XLA_FFI_Stream_Get_Args_STRUCT_SIZE: _bindgen_ty_255 = 32;
+pub type _bindgen_ty_255 = ::std::os::raw::c_uint;
 pub type XLA_FFI_Stream_Get =
     ::std::option::Option<unsafe extern "C" fn(args: *mut XLA_FFI_Stream_Get_Args) -> *mut XLA_FFI_Error>;
 #[repr(C)]
@@ -816,8 +817,8 @@ const _: () = {
     ["Offset of field: XLA_FFI_DeviceMemory_Allocate_Args::data"]
         [::std::mem::offset_of!(XLA_FFI_DeviceMemory_Allocate_Args, data) - 40usize];
 };
-pub const XLA_FFI_DeviceMemory_Allocate_Args_STRUCT_SIZE: _bindgen_ty_240 = 48;
-pub type _bindgen_ty_240 = ::std::os::raw::c_uint;
+pub const XLA_FFI_DeviceMemory_Allocate_Args_STRUCT_SIZE: _bindgen_ty_256 = 48;
+pub type _bindgen_ty_256 = ::std::os::raw::c_uint;
 pub type XLA_FFI_DeviceMemory_Allocate =
     ::std::option::Option<unsafe extern "C" fn(args: *mut XLA_FFI_DeviceMemory_Allocate_Args) -> *mut XLA_FFI_Error>;
 #[repr(C)]
@@ -844,8 +845,8 @@ const _: () = {
     ["Offset of field: XLA_FFI_DeviceMemory_Free_Args::data"]
         [::std::mem::offset_of!(XLA_FFI_DeviceMemory_Free_Args, data) - 32usize];
 };
-pub const XLA_FFI_DeviceMemory_Free_Args_STRUCT_SIZE: _bindgen_ty_241 = 40;
-pub type _bindgen_ty_241 = ::std::os::raw::c_uint;
+pub const XLA_FFI_DeviceMemory_Free_Args_STRUCT_SIZE: _bindgen_ty_257 = 40;
+pub type _bindgen_ty_257 = ::std::os::raw::c_uint;
 pub type XLA_FFI_DeviceMemory_Free =
     ::std::option::Option<unsafe extern "C" fn(args: *mut XLA_FFI_DeviceMemory_Free_Args) -> *mut XLA_FFI_Error>;
 pub type XLA_FFI_Task = ::std::option::Option<unsafe extern "C" fn(data: *mut ::std::os::raw::c_void)>;
@@ -874,8 +875,8 @@ const _: () = {
     ["Offset of field: XLA_FFI_ThreadPool_Schedule_Args::data"]
         [::std::mem::offset_of!(XLA_FFI_ThreadPool_Schedule_Args, data) - 32usize];
 };
-pub const XLA_FFI_ThreadPool_Schedule_Args_STRUCT_SIZE: _bindgen_ty_242 = 40;
-pub type _bindgen_ty_242 = ::std::os::raw::c_uint;
+pub const XLA_FFI_ThreadPool_Schedule_Args_STRUCT_SIZE: _bindgen_ty_258 = 40;
+pub type _bindgen_ty_258 = ::std::os::raw::c_uint;
 pub type XLA_FFI_ThreadPool_Schedule =
     ::std::option::Option<unsafe extern "C" fn(args: *mut XLA_FFI_ThreadPool_Schedule_Args) -> *mut XLA_FFI_Error>;
 #[repr(C)]
@@ -901,8 +902,8 @@ const _: () = {
     ["Offset of field: XLA_FFI_ThreadPool_NumThreads_Args::num_threads"]
         [::std::mem::offset_of!(XLA_FFI_ThreadPool_NumThreads_Args, num_threads) - 24usize];
 };
-pub const XLA_FFI_ThreadPool_NumThreads_Args_STRUCT_SIZE: _bindgen_ty_243 = 32;
-pub type _bindgen_ty_243 = ::std::os::raw::c_uint;
+pub const XLA_FFI_ThreadPool_NumThreads_Args_STRUCT_SIZE: _bindgen_ty_259 = 32;
+pub type _bindgen_ty_259 = ::std::os::raw::c_uint;
 pub type XLA_FFI_ThreadPool_NumThreads =
     ::std::option::Option<unsafe extern "C" fn(args: *mut XLA_FFI_ThreadPool_NumThreads_Args) -> *mut XLA_FFI_Error>;
 #[repr(C)]
@@ -925,8 +926,8 @@ const _: () = {
     ["Offset of field: XLA_FFI_RunId_Get_Args::run_id"]
         [::std::mem::offset_of!(XLA_FFI_RunId_Get_Args, run_id) - 24usize];
 };
-pub const XLA_FFI_RunId_Get_Args_STRUCT_SIZE: _bindgen_ty_244 = 32;
-pub type _bindgen_ty_244 = ::std::os::raw::c_uint;
+pub const XLA_FFI_RunId_Get_Args_STRUCT_SIZE: _bindgen_ty_260 = 32;
+pub type _bindgen_ty_260 = ::std::os::raw::c_uint;
 pub type XLA_FFI_RunId_Get =
     ::std::option::Option<unsafe extern "C" fn(args: *mut XLA_FFI_RunId_Get_Args) -> *mut XLA_FFI_Error>;
 #[repr(C)]
@@ -950,8 +951,8 @@ const _: () = {
     ["Offset of field: XLA_FFI_DeviceOrdinal_Get_Args::device_ordinal"]
         [::std::mem::offset_of!(XLA_FFI_DeviceOrdinal_Get_Args, device_ordinal) - 24usize];
 };
-pub const XLA_FFI_DeviceOrdinal_Get_Args_STRUCT_SIZE: _bindgen_ty_245 = 28;
-pub type _bindgen_ty_245 = ::std::os::raw::c_uint;
+pub const XLA_FFI_DeviceOrdinal_Get_Args_STRUCT_SIZE: _bindgen_ty_261 = 28;
+pub type _bindgen_ty_261 = ::std::os::raw::c_uint;
 pub type XLA_FFI_DeviceOrdinal_Get =
     ::std::option::Option<unsafe extern "C" fn(args: *mut XLA_FFI_DeviceOrdinal_Get_Args) -> *mut XLA_FFI_Error>;
 #[repr(C)]
@@ -972,8 +973,8 @@ const _: () = {
     ["Offset of field: XLA_FFI_Metadata::state_type_id"]
         [::std::mem::offset_of!(XLA_FFI_Metadata, state_type_id) - 40usize];
 };
-pub const XLA_FFI_Metadata_STRUCT_SIZE: _bindgen_ty_246 = 36;
-pub type _bindgen_ty_246 = ::std::os::raw::c_uint;
+pub const XLA_FFI_Metadata_STRUCT_SIZE: _bindgen_ty_262 = 36;
+pub type _bindgen_ty_262 = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct XLA_FFI_Metadata_Extension {
@@ -989,8 +990,8 @@ const _: () = {
     ["Offset of field: XLA_FFI_Metadata_Extension::metadata"]
         [::std::mem::offset_of!(XLA_FFI_Metadata_Extension, metadata) - 24usize];
 };
-pub const XLA_FFI_Metadata_Extension_STRUCT_SIZE: _bindgen_ty_247 = 32;
-pub type _bindgen_ty_247 = ::std::os::raw::c_uint;
+pub const XLA_FFI_Metadata_Extension_STRUCT_SIZE: _bindgen_ty_263 = 32;
+pub type _bindgen_ty_263 = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
 pub struct XLA_FFI_Api {
@@ -1068,12 +1069,11 @@ const _: () = {
     ["Offset of field: XLA_FFI_Api::XLA_FFI_CustomOptions_Get"]
         [::std::mem::offset_of!(XLA_FFI_Api, XLA_FFI_CustomOptions_Get) - 200usize];
 };
-pub const XLA_FFI_Api_STRUCT_SIZE: _bindgen_ty_248 = 208;
-pub type _bindgen_ty_248 = ::std::os::raw::c_uint;
+pub const XLA_FFI_Api_STRUCT_SIZE: _bindgen_ty_264 = 208;
+pub type _bindgen_ty_264 = ::std::os::raw::c_uint;
 unsafe extern "C" {
     pub fn XLA_FFI_GetApi() -> *const XLA_FFI_Api;
 }
-
 #[doc = " Re-export llvm::ThreadPool so as to avoid including the LLVM C API directly."]
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -6671,7 +6671,7 @@ const _: () = {
     ["Offset of field: MlirExecutionEngine::ptr"][::std::mem::offset_of!(MlirExecutionEngine, ptr) - 0usize];
 };
 unsafe extern "C" {
-    #[doc = " Creates an ExecutionEngine for the provided ModuleOp. The ModuleOp is\n expected to be \"translatable\" to LLVM IR (only contains operations in\n dialects that implement the `LLVMTranslationDialectInterface`). The module\n ownership stays with the client and can be destroyed as soon as the call\n returns. `optLevel` is the optimization level to be used for transformation\n and code generation. LLVM passes at `optLevel` are run before code\n generation. The number and array of paths corresponding to shared libraries\n that will be loaded are specified via `numPaths` and `sharedLibPaths`\n respectively.\n The `enablePIC` arguments controls the relocation model, when true the\n generated code is emitted as \"position independent\", making it possible to\n save it and reload it as a shared object in another process.\n TODO: figure out other options."]
+    #[doc = " Creates an ExecutionEngine for the provided ModuleOp. The ModuleOp is\n expected to be \"translatable\" to LLVM IR (only contains operations in\n dialects that implement the `LLVMTranslationDialectInterface`). The module\n ownership stays with the client and can be destroyed as soon as the call\n returns. `optLevel` is the optimization level to be used for transformation\n and code generation. LLVM passes at `optLevel` are run before code\n generation. The number and array of paths corresponding to shared libraries\n that will be loaded are specified via `numPaths` and `sharedLibPaths`\n respectively.\n The translations of the builtin and LLVM dialects are registered in the\n module's context automatically. Translations of any other dialect in the\n module must be registered by the caller beforehand, e.g. with\n `mlirRegisterAllLLVMTranslations`.\n The `enablePIC` arguments controls the relocation model, when true the\n generated code is emitted as \"position independent\", making it possible to\n save it and reload it as a shared object in another process.\n TODO: figure out other options."]
     pub fn mlirExecutionEngineCreate(
         op: MlirModule,
         optLevel: ::std::os::raw::c_int,
@@ -8546,15 +8546,6 @@ unsafe extern "C" {
     pub fn mlirGPUObjectAttrGetKernels(mlirObjectAttr: MlirAttribute) -> MlirAttribute;
 }
 unsafe extern "C" {
-    pub fn mlirRegisterGPUNVVMPasses();
-}
-unsafe extern "C" {
-    pub fn mlirCreateGPUNVVMGpuNVVMAttachTarget() -> MlirPass;
-}
-unsafe extern "C" {
-    pub fn mlirRegisterGPUNVVMGpuNVVMAttachTarget();
-}
-unsafe extern "C" {
     pub fn mlirRegisterGPUPasses();
 }
 unsafe extern "C" {
@@ -8562,6 +8553,12 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub fn mlirRegisterGPUGpuAsyncRegionPass();
+}
+unsafe extern "C" {
+    pub fn mlirCreateGPUGpuAttachSelectObjectPass() -> MlirPass;
+}
+unsafe extern "C" {
+    pub fn mlirRegisterGPUGpuAttachSelectObjectPass();
 }
 unsafe extern "C" {
     pub fn mlirCreateGPUGpuDecomposeMemrefsPass() -> MlirPass;
@@ -8598,6 +8595,15 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub fn mlirRegisterGPUGpuModuleToBinaryPass();
+}
+unsafe extern "C" {
+    pub fn mlirRegisterGPUNVVMPasses();
+}
+unsafe extern "C" {
+    pub fn mlirCreateGPUNVVMGpuNVVMAttachTarget() -> MlirPass;
+}
+unsafe extern "C" {
+    pub fn mlirRegisterGPUNVVMGpuNVVMAttachTarget();
 }
 unsafe extern "C" {
     pub fn mlirRegisterGPUROCDLPasses();

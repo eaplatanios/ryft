@@ -1,3 +1,5 @@
+use ryft_xla_sys::mlir::dialects::shardy::mlirShardyIsElementwise;
+
 use crate::{
     Attribute, AttributeRef, DetachedOp, DetachedRegion, DialectHandle, Error, IntegerAttributeRef, Location,
     Operation, OperationBuilder, StringRef, Type, Value, ValueRef, mlir_op, mlir_op_trait,
@@ -7,6 +9,14 @@ use super::attributes::{
     ManualAxesAttributeRef, MeshAttributeRef, ReductionOperation, TensorShardingAttributeRef,
     TensorShardingPerValueAttributeRef,
 };
+
+/// Returns whether Shardy treats this [`Operation`] as elementwise for sharding propagation. Broadcasting operations
+/// can satisfy this predicate even when individual operand shapes differ from the result shape. A StableHLO
+/// `bitcast_convert` requires a ranked input and result with the same shape.
+pub fn is_elementwise<'o, 'c: 'o, 't: 'c, O: Operation<'o, 'c, 't>>(operation: &O) -> bool {
+    let _guard = operation.context().borrow();
+    unsafe { mlirShardyIsElementwise(operation.to_c_api()) }
+}
 
 /// Name of the [`Attribute`] that is used to store [`AllGatherOperation::gathering_axes`].
 pub const GATHERING_AXES_ATTRIBUTE: &str = "gathering_axes";
@@ -873,8 +883,8 @@ mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
 
-    use crate::dialects::func;
     use crate::dialects::shardy::ReductionOperation;
+    use crate::dialects::{arith, func, stable_hlo};
     use crate::{
         Attribute, Block, Context, DialectHandle, Operation, Region, Size, StringRef, Type, TypeAndAttributes,
     };
@@ -923,6 +933,28 @@ mod tests {
             .attribute(attribute_name)
             .unwrap()
             .expect("failed to find SDY operation attribute for tests")
+    }
+
+    #[test]
+    fn test_is_elementwise() {
+        let context = Context::new();
+        let location = context.unknown_location();
+        let shape = [Size::Static(2), Size::Static(2)];
+        let tensor = context.tensor_type(context.float32_type(), &shape, None, location).unwrap();
+        let block = context.block(&[(tensor, location)]);
+        let input = block.argument(0).unwrap();
+        assert!(is_elementwise(&arith::addf(input, input, location).unwrap()));
+        assert!(!is_elementwise(&stable_hlo::transpose(input, &[1, 0], location).unwrap()));
+
+        let i32_tensor = context.tensor_type(context.signless_integer_type(32), &shape, None, location).unwrap();
+        assert!(is_elementwise(&stable_hlo::bitcast_convert(input, i32_tensor, location).unwrap()));
+        let i64_tensor =
+            context.tensor_type(context.signless_integer_type(64), &[Size::Static(2)], None, location).unwrap();
+        assert!(!is_elementwise(&stable_hlo::bitcast_convert(input, i64_tensor, location).unwrap()));
+
+        let unranked = context.unranked_tensor_type(context.signless_integer_type(32), location).unwrap();
+        assert!(!is_elementwise(&stable_hlo::bitcast_convert(input, unranked, location).unwrap()));
+        assert!(!is_elementwise(&OperationBuilder::new("stablehlo.bitcast_convert", location).build().unwrap()));
     }
 
     #[test]

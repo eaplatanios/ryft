@@ -30,7 +30,7 @@ sources throughout the audit, not current upstream `main` as a substitute for a 
 
 Inspect these sources before editing:
 
-- `crates/ryft-xla-sys/WORKSPACE`, `.bazelversion`, `.bazelrc`, `BUILD.bazel`, and `patches/` for source pins,
+- `crates/ryft-xla-sys/MODULE.bazel`, `.bazelversion`, `.bazelrc`, `BUILD.bazel`, and `patches/` for source pins,
   dependency initialization, toolchains, and local compatibility changes.
 - `crates/ryft-xla-sys/build.rs` and `Cargo.toml` for artifact selection, checksums, binding generation, and features.
 - `.github/workflows/build_ryft_xla_sys.yaml` for the current platform matrix, checks, artifact names, and publication.
@@ -41,13 +41,12 @@ Inspect these sources before editing:
 
 Update `XLA_COMMIT` and `XLA_SHA256` together. Change `JAX_COMMIT` and `JAX_SHA256` only when required by the selected
 upgrade, and inspect Mosaic compatibility whenever that pin changes. Synchronize the effective `rules_ml_toolchain` pin
-and initialization with the new OpenXLA revision, including any explicit local override in `WORKSPACE`. The current
-workspace can inherit this pin through OpenXLA's workspace initialization; do not invent a redundant override. Align
-hermetic `--repo_env` pins in `.bazelrc`, including ROCm distribution settings, with that toolchain and the selected
-OpenXLA configuration (e.g., `workspace3.bzl` and `third_party/gpus/rocm_configure.bzl`, or their current successors).
-Repository-rule mismatches can fail before compilation. Revalidate local patches and Bazel target names against the
-selected sources. Preserve Bazel sandboxing, a consistent MLIR C API target family, and registration retention as
-explained in the native README.
+and initialization with OpenXLA's `MODULE.bazel`. Bazel only applies module overrides from the root. Synchronize the
+required root overrides and fetch upstream patches by commit and integrity hash. Keep Ryft-specific patches local.
+Refresh `MODULE.bazel.lock`. Align hermetic `--repo_env` settings in `.bazelrc` with the selected toolchain, XLA's GPU
+build configuration, and ROCm redistribution metadata. Repository-rule mismatches can fail before compilation.
+Revalidate local patches and Bazel target names against the selected sources. Preserve Bazel sandboxing,
+a consistent MLIR C API target family, and registration retention as explained in the native README.
 
 ## Start the Native Build Early
 

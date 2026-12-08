@@ -14,10 +14,10 @@ diff --git a/xla/codegen/emitters/transforms/expand_float_ops.cc b/xla/codegen/e
 diff --git a/xla/codegen/emitters/transforms/tests/expand_float_ops.mlir b/xla/codegen/emitters/transforms/tests/expand_float_ops.mlir
 --- a/xla/codegen/emitters/transforms/tests/expand_float_ops.mlir
 +++ b/xla/codegen/emitters/transforms/tests/expand_float_ops.mlir
-@@ -219,3 +219,29 @@ module {
- // CHECK-LABEL: @minimumf_f8
- // CHECK-NOT: arith.minimumf {{.*}}f8E4M3FN
- // CHECK: arith.minimumf {{.*}} : f32
+@@ -354,3 +354,29 @@
+ // CHECK-NOT: arith.truncf
+ // CHECK-NO-F8-LABEL: @f8_to_f4
+ // CHECK-NO-F8-NOT: arith.truncf
 +
 +// -----
 +

@@ -24,7 +24,7 @@
 //!
 //! Matrix shapes, layouts, and compiler support impose further checks documented on each operation. Family names
 //! such as Blackwell do not imply support for every instruction family. The pinned CUDA 12.9 runtime admits
-//! compute capability 10.1; CUDA 13.2 uses compute capability 11.0 and PTX 9.0 instead. XLA checks this toolchain
+//! compute capability 10.1; CUDA 13.4 uses compute capability 11.0 and PTX 9.0 instead. XLA checks this toolchain
 //! distinction before execution. [`Options::with_tma`] selects whole-box global-to-shared transfers with checked
 //! descriptor geometry; completion still uses the canonical copy token.
 //!

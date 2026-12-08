@@ -643,6 +643,7 @@ mod tests {
             (DataType::F8E4M3B11FNUZ, [0x05, 0x80], "dense<[6.103520e-04, 0x80]> : tensor<2xf8E4M3B11FNUZ>"),
             (DataType::F8E5M2, [0x06, 0x7f], "dense<[9.155270e-05, 0x7F]> : tensor<2xf8E5M2>"),
             (DataType::F8E5M2FNUZ, [0x07, 0x80], "dense<[5.340580e-05, 0x80]> : tensor<2xf8E5M2FNUZ>"),
+            (DataType::F8E5M3FNU, [0x78, 0xff], "dense<[1.000000e+00, 0xFF]> : tensor<2xf8E5M3FNU>"),
             (DataType::F8E8M0FNU, [0x08, 0xff], "dense<[1.504630e-36, 0xFF]> : tensor<2xf8E8M0FNU>"),
         ] {
             let literal = Array::from_logical_bytes(ArrayType::new_static(data_type, [2]), &bits).unwrap();

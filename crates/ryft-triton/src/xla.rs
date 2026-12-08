@@ -70,14 +70,14 @@ impl KernelTarget for Target {
             Target::Cuda { major, minor } => {
                 if !matches!((*major, *minor), (8, 0) | (12, 1))
                     || !facts.platform_name().eq_ignore_ascii_case("cuda")
-                    || !matches!(facts.platform_version(), "cuda 12090" | "cuda 13020")
+                    || !matches!(facts.platform_version(), "cuda 12090" | "cuda 13040")
                     || facts.pjrt_version() != ryft_pjrt::VERSION
                     || !facts.has_ffi_extension()
                     || facts.devices().is_empty()
                 {
                     return Err(KernelEmbeddingError::Invalid {
                         message:
-                            "triton requires a qualified CUDA target and a pinned CUDA 12.9 or 13.2 PJRT FFI platform"
+                            "triton requires a qualified CUDA target and a pinned CUDA 12.9 or 13.4 PJRT FFI platform"
                                 .into(),
                     });
                 }
@@ -92,13 +92,13 @@ impl KernelTarget for Target {
                     facts.platform_version().strip_prefix("rocm ").and_then(|value| value.parse::<u32>().ok());
                 if !matches!(architecture.as_str(), "gfx908" | "gfx90a" | "gfx942")
                     || !facts.platform_name().eq_ignore_ascii_case("rocm")
-                    || version.is_none_or(|version| !(71_300_000..71_400_000).contains(&version))
+                    || version.is_none_or(|version| !(71_700_000..71_800_000).contains(&version))
                     || facts.pjrt_version() != ryft_pjrt::VERSION
                     || !facts.has_ffi_extension()
                     || facts.devices().is_empty()
                 {
                     return Err(KernelEmbeddingError::Invalid {
-                        message: "triton requires a supported AMD target and the HIP 7.13 PJRT FFI platform".into(),
+                        message: "triton requires a supported AMD target and the HIP 7.17 PJRT FFI platform".into(),
                     });
                 }
                 architecture.clone()
@@ -265,7 +265,7 @@ mod tests {
             "versions": {
                 "schema": COMPILER_SCHEMA_VERSION, "xla": XLA_VERSION, "jax": ryft_xla_sys::JAX_COMMIT,
                 "triton": TRITON_VERSION, "rocm_device_libs": "53996464fa8d94b182ac4aaa7dc3a109ab524f45",
-                "cuda_available": true, "rocm_available": true, "cuda_toolkit_version": 13020,
+                "cuda_available": true, "rocm_available": true, "cuda_toolkit_version": 13040,
                 "assembler_version": "13.0.88",
             },
             "lowering_sha256": lowering_sha256(), "target": Target::Cuda { major: 12, minor: 1 }, "warp_count": 4,
@@ -432,7 +432,7 @@ mod tests {
         let target = Target::Cuda { major: 12, minor: 1 };
         let facts = KernelExecutionFacts::new(
             "CUDA",
-            "cuda 13020",
+            "cuda 13040",
             ryft_pjrt::VERSION,
             true,
             BTreeMap::new(),
@@ -493,16 +493,16 @@ mod tests {
             )
         };
         let target = Target::Cuda { major: 12, minor: 1 };
-        for version in ["cuda 12090", "cuda 13020"] {
+        for version in ["cuda 12090", "cuda 13040"] {
             target.admit_execution(&facts(version, true)).unwrap();
         }
-        let result = Target::Cuda { major: 8, minor: 0 }.admit_execution(&facts("cuda 13020", true));
+        let result = Target::Cuda { major: 8, minor: 0 }.admit_execution(&facts("cuda 13040", true));
         assert!(matches!(result, Err(KernelEmbeddingError::Invalid { message })
             if message == "triton requires exact device compute capability `8.0`"));
-        for (version, ffi) in [("cuda 13020", false), ("cuda 12080", true)] {
+        for (version, ffi) in [("cuda 13040", false), ("cuda 13020", true), ("cuda 12080", true)] {
             assert!(
                 matches!(target.admit_execution(&facts(version, ffi)), Err(KernelEmbeddingError::Invalid { message })
-                if message == "triton requires a qualified CUDA target and a pinned CUDA 12.9 or 13.2 PJRT FFI platform")
+                if message == "triton requires a qualified CUDA target and a pinned CUDA 12.9 or 13.4 PJRT FFI platform")
             );
         }
     }
@@ -523,12 +523,12 @@ mod tests {
             )
         };
         let target = Target::Rocm { architecture: "gfx942".into() };
-        target.admit_execution(&facts("rocm 71300000", "gfx942")).unwrap();
-        let result = target.admit_execution(&facts("rocm 71300000", "gfx90a"));
+        target.admit_execution(&facts("rocm 71726434", "gfx942")).unwrap();
+        let result = target.admit_execution(&facts("rocm 71726434", "gfx90a"));
         assert!(matches!(result, Err(KernelEmbeddingError::Invalid { message })
             if message == "triton requires exact device compute capability `gfx942`"));
-        let result = target.admit_execution(&facts("rocm 71400000", "gfx90a"));
+        let result = target.admit_execution(&facts("rocm 71399004", "gfx942"));
         assert!(matches!(result, Err(KernelEmbeddingError::Invalid { message })
-            if message == "triton requires a supported AMD target and the HIP 7.13 PJRT FFI platform"));
+            if message == "triton requires a supported AMD target and the HIP 7.17 PJRT FFI platform"));
     }
 }

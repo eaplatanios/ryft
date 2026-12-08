@@ -157,6 +157,7 @@ impl DataTypeLoweringExtension for DataType {
             DataType::F8E4M3B11FNUZ => mlir_context.float8e4m3b11fnuz_type().as_ref(),
             DataType::F8E5M2 => mlir_context.float8e5m2_type().as_ref(),
             DataType::F8E5M2FNUZ => mlir_context.float8e5m2fnuz_type().as_ref(),
+            DataType::F8E5M3FNU => mlir_context.float8e5m3fnu_type().as_ref(),
             DataType::F8E8M0FNU => mlir_context.float8e8m0fnu_type().as_ref(),
             DataType::C64 => mlir_context.complex_type(mlir_context.float32_type()).as_ref(),
             DataType::C128 => mlir_context.complex_type(mlir_context.float64_type()).as_ref(),

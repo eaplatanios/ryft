@@ -61,6 +61,6 @@ diff --git a/third_party/xnnpack/workspace.bzl b/third_party/xnnpack/workspace.b
      tf_http_archive(
          name = "XNNPACK",
 +        patch_file = ["//third_party/xnnpack:integer_min_max.patch"],
-         sha256 = "62bdcc276bc2233c34771e29d8dbf5811efc09520067d0b5a364b88bd7269233",
-         strip_prefix = "XNNPACK-7baca675bedab9b8a835deb0a3148f9a3364788c",
-         urls = tf_mirror_urls("https://github.com/google/XNNPACK/archive/7baca675bedab9b8a835deb0a3148f9a3364788c.zip"),
+         sha256 = "bbb7db43cf58155881d17beac756c7f853fa10707fe1205ee2d41eff631c362e",
+         strip_prefix = "XNNPACK-794835be6cf35c27a8c8a47266a1b6226aaf2be8",
+         urls = tf_mirror_urls("https://github.com/google/XNNPACK/archive/794835be6cf35c27a8c8a47266a1b6226aaf2be8.zip"),

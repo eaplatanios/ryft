@@ -50,11 +50,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   operations.
 - Added the Shardy `ReductionOperation` enum along with the new reduction operation accessors and constructor
   parameters for tensor sharding attributes and the `all_reduce` and `reduce_scatter` operations.
+- Added `shardy::is_elementwise` for querying Shardy's sharding propagation behavior on MLIR operations.
+- Exposed the GPU object-selection constructor and destructor priority and the `gpu-attach-select-object` pass.
+- Added typed wrappers for the Triton `tt.clmul` and `tt.fpsan_compact_exp2` operations.
+- Extended StableHLO `dot_general` to accept extra operands and typed block scaling and sparsity configurations.
 
 ### Changed
 
-- Upgraded to the LLVM, StableHLO (v1.25.3), Shardy, and Triton revisions pinned by OpenXLA commit
-  `aaed3e0327d520ee375451ca42dd239ee40a50e6` and JAX commit `9564ca1d3df0d312cad4346458b8d41ce5204ff7`.
+- Upgraded to the LLVM, StableHLO (v1.27.2), Shardy, and Triton revisions pinned by OpenXLA commit
+  `81e0dbf11b269cffad51cfc546dab6f078249227` and JAX commit `9564ca1d3df0d312cad4346458b8d41ce5204ff7`.
 - Changed all `OperationBuilder::add_*` functions to return `Result<Self, Error>` and report context mismatches
   immediately. Callers must now handle each addition's result (for example, using `?` in builder chains). A failed
   addition consumes the builder and destroys its owned regions, including any rejected regions passed to that addition.

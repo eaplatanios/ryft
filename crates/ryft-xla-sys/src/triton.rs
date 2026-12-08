@@ -345,7 +345,7 @@ mod tests {
             let (cuda, rocm, toolkit) = match device.as_str() {
                 "cpu" => (false, false, 0),
                 "cuda-12" => (true, true, 12090),
-                "cuda-13" => (true, true, 13020),
+                "cuda-13" => (true, true, 13040),
                 "rocm-10" => (false, true, 0),
                 _ => panic!("unsupported Triton archive test device `{device}`"),
             };

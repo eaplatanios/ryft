@@ -4106,6 +4106,51 @@ mod tests {
     }
 
     #[test]
+    fn test_donate_borrowed_device_buffer() {
+        let client = test_cpu_client();
+        let program = Program::Mlir {
+            bytecode: indoc! {"
+                module {
+                  func.func @main(%input: tensor<4xi32> {tf.aliasing_output = 0 : i64}) -> tensor<4xi32> {
+                    %one = stablehlo.constant dense<1> : tensor<4xi32>
+                    %result = stablehlo.add %input, %one : tensor<4xi32>
+                    return %result : tensor<4xi32>
+                  }
+                }
+            "}
+            .as_bytes()
+            .to_vec(),
+        };
+        let executable = client.compile(&program, &test_compilation_options()).unwrap();
+        let device = executable.addressable_devices().unwrap()[0].clone();
+        for is_mutable in [false, true] {
+            let owner = client.buffer(&[0u8; 16], BufferType::I32, [4], None, device.clone(), None).unwrap();
+            owner.ready().unwrap().r#await().unwrap();
+            let ptr = unsafe { owner.as_ptr() }.unwrap();
+            let view = unsafe {
+                client.borrowed_on_device_buffer_with_mutability(
+                    ptr,
+                    move || drop(owner),
+                    BufferSpecification::new(BufferType::I32, [4]),
+                    device.clone(),
+                    None,
+                    is_mutable,
+                )
+            }
+            .unwrap();
+            let inputs = [ExecutionInput { buffer: Arc::new(view), donatable: true }];
+            let outputs = executable
+                .execute(vec![ExecutionDeviceInputs::from(inputs.as_slice())], vec![], 0, None, None, None, None, &[])
+                .unwrap()
+                .block_until_ready()
+                .unwrap();
+            let output = &outputs[0].outputs[0];
+            assert_eq!(unsafe { output.as_ptr() }.unwrap() == ptr, is_mutable);
+            assert_eq!(output.copy_to_host(None).unwrap().r#await().unwrap(), 1i32.to_ne_bytes().repeat(4));
+        }
+    }
+
+    #[test]
     fn test_loaded_executable_execute_with_native_token() {
         let client = test_cpu_client();
         let program = Program::Mlir {

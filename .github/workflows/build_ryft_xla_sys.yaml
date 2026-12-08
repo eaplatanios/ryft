@@ -21,8 +21,9 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
-  validate-release-tag:
-    if: ${{ !inputs.verify_published_only }}
+  release-tag:
+    outputs:
+      name: ${{ steps.pin.outputs.tag }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -30,14 +31,20 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.sha }}
+      - name: Read Release Tag from XLA Pin
+        id: pin
+        shell: bash
+        run: |
+          XLA_COMMIT_ID=$(sed -n 's/^XLA_COMMIT = "\([0-9a-f]\{40\}\)"$/\1/p' crates/ryft-xla-sys/MODULE.bazel)
+          [[ "$XLA_COMMIT_ID" =~ ^[0-9a-f]{40}$ ]] || { echo "invalid XLA commit identifier"; exit 1; }
+          echo "tag=ryft-xla-sys-$XLA_COMMIT_ID" >> "$GITHUB_OUTPUT"
       - name: Verify Release Tag Points to Build Source
+        if: ${{ !inputs.verify_published_only }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.pin.outputs.tag }}
         run: |
-          XLA_COMMIT_ID=$(sed -n 's/^XLA_COMMIT = "\([0-9a-f]\{40\}\)"$/\1/p' crates/ryft-xla-sys/WORKSPACE)
-          [[ "$XLA_COMMIT_ID" =~ ^[0-9a-f]{40}$ ]] || { echo "invalid XLA commit identifier"; exit 1; }
-          RELEASE_TAG="ryft-xla-sys-$XLA_COMMIT_ID"
           if ! gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" --silent; then
             echo "::error::Create and push $RELEASE_TAG at $GITHUB_SHA before native publication."
             exit 1
@@ -50,7 +57,7 @@ jobs:
 
   build:
     if: ${{ !inputs.verify_published_only }}
-    needs: ["validate-release-tag"]
+    needs: ["release-tag"]
     name: Build [${{ matrix.config.os }}-${{ matrix.config.architecture }}-${{ matrix.config.device }}]
     runs-on: ${{ matrix.config.runner }}
     strategy:
@@ -102,8 +109,6 @@ jobs:
             device: cpu
             platform: windows
             runner: runs-on=${{ github.run_id }}/image=windows22-base-x64/family=c7i-flex.16xlarge/volume=120g/spot=true/extras=s3-cache
-    outputs:
-      xla_commit_id: ${{ steps.extract_xla_commit_id.outputs.xla_commit_id }}
     steps:
       - uses: runs-on/action@v2
 
@@ -143,16 +148,10 @@ jobs:
           choco install llvm --version 18.1.8 -y
           echo "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - name: Install LLVM 18 & NUMA
+      - name: Install NUMA Headers for ROCm
         if: ${{ matrix.config.os == 'linux' && matrix.config.device == 'rocm-10' }}
         run: |
-          sudo apt purge llvm* clang* lld* -y
-          sudo apt autoremove -y
-          # The LLVM apt script requires these tools, which the runner image no longer ships (and the purge above can
-          # remove as orphaned dependencies).
           sudo apt-get update -qq
-          sudo apt-get install -y lsb-release wget software-properties-common gnupg
-          wget -qO- https://apt.llvm.org/llvm.sh | sudo bash -s -- 18
           sudo apt-get install libnuma-dev -y
 
       - name: Install CUDA 12
@@ -171,6 +170,7 @@ jobs:
           done
           sudo apt install -y --no-install-recommends cuda-12-9 cuda-toolkit-12-9 cuda-nvcc-12-9 cuda-nvrtc-dev-12-9
 
+      # The Triton compiler qualifies the system CUDA 13.0 assembler for PTX 9.0 independently of its build headers.
       - name: Install CUDA 13
         if: ${{ matrix.config.device == 'cuda-13' }}
         run: |
@@ -239,14 +239,6 @@ jobs:
           bazelisk-cache: true
           disk-cache: ${{ github.workflow }}
           repository-cache: true
-
-      - name: Extract XLA Commit ID
-        id: extract_xla_commit_id
-        shell: bash
-        run: |
-          XLA_COMMIT_ID=$(grep 'XLA_COMMIT = "' ryft/crates/ryft-xla-sys/WORKSPACE | sed 's/.*XLA_COMMIT = "\([^"]*\)".*/\1/')
-          echo "Extracted XLA Commit ID: $XLA_COMMIT_ID"
-          echo "xla_commit_id=$XLA_COMMIT_ID" >> "$GITHUB_OUTPUT"
 
       - name: Build `ryft-xla-sys` Archive and PJRT Plugin
         working-directory: ./ryft/crates/ryft-xla-sys
@@ -317,20 +309,30 @@ jobs:
       - name: Test `ryft-xla-sys` Library / Check Upstream API Coverage and Archive Symbols
         if: ${{ matrix.config.device == 'cpu' }}
         working-directory: ./ryft/crates/ryft-xla-sys
-        shell: bash
+        shell: python {0}
         env:
           RYFT_XLA_SYS_ARCHIVE: >-
             ${{ github.workspace }}/ryft/crates/ryft-xla-sys/${{ steps.build_native.outputs.archive }}
         run: |
-          OUTPUT_BASE=$(bazel info output_base)
-          python tests/symbol_contract_test.py \
-            --archive "$RYFT_XLA_SYS_ARCHIVE" \
-            --jax-root "$OUTPUT_BASE/external/jax" \
-            --xla-root "$OUTPUT_BASE/external/xla" \
-            --llvm-root "$OUTPUT_BASE/external/llvm-project" \
-            --ryft-xla-sys-root . \
-            --ryft-mlir-root ../ryft-mlir
-          python -m unittest tests/symbol_contract_test.py
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+
+          output_base = subprocess.check_output(["bazel", "info", "output_base"], text=True).strip()
+          repos = json.loads(subprocess.check_output(["bazel", "mod", "dump_repo_mapping", ""]))
+          external = Path(output_base) / "external"
+          subprocess.run([
+              sys.executable, "tests/symbol_contract_test.py",
+              "--archive", os.environ["RYFT_XLA_SYS_ARCHIVE"],
+              "--jax-root", external / repos["jax"],
+              "--xla-root", external / repos["xla"],
+              "--llvm-root", external / repos["llvm-project"],
+              "--ryft-xla-sys-root", ".",
+              "--ryft-mlir-root", "../ryft-mlir",
+          ], check=True)
+          subprocess.run([sys.executable, "-m", "unittest", "tests/symbol_contract_test.py"], check=True)
 
       # The CUDA plugins link JAX's Mosaic GPU runtime with static registration of the `mosaic_gpu_v2` XLA FFI target.
       # The version script hides every symbol except `GetPjrtApi`, so retention is proven through the registration
@@ -371,7 +373,7 @@ jobs:
   release:
     name: Release
     if: ${{ !inputs.verify_published_only }}
-    needs: ["build"]
+    needs: ["release-tag", "build"]
     runs-on: ubuntu-latest
     steps:
       - name: Download Artifacts
@@ -379,7 +381,7 @@ jobs:
       - name: Release Artifacts
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ryft-xla-sys-${{ needs.build.outputs.xla_commit_id }}
+          tag_name: ${{ needs.release-tag.outputs.name }}
           target_commitish: ${{ github.sha }}
           body: |
             Native build source: ${{ github.sha }}
@@ -388,8 +390,10 @@ jobs:
 
   verify-release:
     name: Verify Published Consumer [${{ matrix.config.os }}-${{ matrix.config.architecture }}-${{ matrix.config.device }}]
-    if: ${{ !cancelled() && (inputs.verify_published_only || (needs.build.result == 'success' && needs.release.result == 'success')) }}
-    needs: ["build", "release"]
+    if: >-
+      ${{ !cancelled() && needs.release-tag.result == 'success' &&
+          (inputs.verify_published_only || (needs.build.result == 'success' && needs.release.result == 'success')) }}
+    needs: ["release-tag", "build", "release"]
     permissions:
       contents: read
     runs-on: ${{ matrix.config.runner }}
@@ -448,11 +452,9 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.release-tag.outputs.name }}
           ARCHIVE_NAME: ryft-xla-sys-${{ matrix.config.os }}-${{ matrix.config.architecture }}-${{ matrix.config.device }}.tar.gz
         run: |
-          XLA_COMMIT_ID=$(sed -n 's/^XLA_COMMIT = "\([0-9a-f]\{40\}\)"$/\1/p' crates/ryft-xla-sys/WORKSPACE)
-          [[ "$XLA_COMMIT_ID" =~ ^[0-9a-f]{40}$ ]] || { echo "invalid XLA commit identifier"; exit 1; }
-          RELEASE_TAG="ryft-xla-sys-$XLA_COMMIT_ID"
           gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$ARCHIVE_NAME" --dir native-release
           echo "RYFT_XLA_SYS_ARCHIVE=$GITHUB_WORKSPACE/native-release/$ARCHIVE_NAME" >> "$GITHUB_ENV"
 
@@ -469,4 +471,5 @@ jobs:
             cargo test -p ryft-pjrt --lib
           else
             cargo test -p ryft-xla-sys --lib triton::tests
+            cargo test -p ryft-triton --lib
           fi

@@ -123,7 +123,8 @@ impl LowerableOperation for CumulativeOperation {
         }
 
         // Rounded pairwise identities stay neutral in any binary tree, independent of the window extent.
-        if matches!(kind, CumulativeKind::LogSumExp) && matches!(element_type, DataType::F8E8M0FNU | DataType::F6E2M3FN)
+        if matches!(kind, CumulativeKind::LogSumExp)
+            && matches!(element_type, DataType::F8E5M3FNU | DataType::F8E8M0FNU | DataType::F6E2M3FN)
         {
             return Err(Error::Lowering(LoweringError::UnsupportedOperation {
                 operation: CUMULATIVE_OPERATION_NAME.to_string(),
@@ -382,7 +383,11 @@ fn lower_sum_identity<'b, 'c: 'b, 't: 'c>(
     if element_type.is_floating_point()
         && !matches!(
             element_type,
-            DataType::F8E4M3FNUZ | DataType::F8E4M3B11FNUZ | DataType::F8E5M2FNUZ | DataType::F8E8M0FNU,
+            DataType::F8E4M3FNUZ
+                | DataType::F8E4M3B11FNUZ
+                | DataType::F8E5M2FNUZ
+                | DataType::F8E5M3FNU
+                | DataType::F8E8M0FNU,
         )
     {
         return ArrayType::scalar(element_type).lower_f64_splat(-0.0, block, location);

@@ -139,6 +139,10 @@ pub enum BufferType {
     /// more than would be expected given the number of exponent bits (i.e., bias set to `16`).
     F8E5M2FNUZ,
 
+    /// Unsigned 8-bit floating-point values with 5 exponent bits, 3 mantissa bits, and an exponent bias of 15.
+    /// The all-ones bit pattern encodes NaN. Every other bit pattern encodes a finite nonnegative value.
+    F8E5M3FNU,
+
     /// [`BufferType`] that represents 8-bit floating-point values that are represented using a
     /// [microscaling](https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf)
     /// format with 8 exponent bits and no mantissa or sign bits. Only unsigned finite values are supported
@@ -201,6 +205,7 @@ impl BufferType {
             ffi::PJRT_Buffer_Type_F8E4M3B11FNUZ => Self::F8E4M3B11FNUZ,
             ffi::PJRT_Buffer_Type_F8E5M2 => Self::F8E5M2,
             ffi::PJRT_Buffer_Type_F8E5M2FNUZ => Self::F8E5M2FNUZ,
+            ffi::PJRT_Buffer_Type_F8E5M3FNU => Self::F8E5M3FNU,
             ffi::PJRT_Buffer_Type_F8E8M0FNU => Self::F8E8M0FNU,
             ffi::PJRT_Buffer_Type_BF16 => Self::BF16,
             ffi::PJRT_Buffer_Type_F16 => Self::F16,
@@ -244,6 +249,7 @@ impl BufferType {
             Self::F8E4M3B11FNUZ => ffi::PJRT_Buffer_Type_F8E4M3B11FNUZ,
             Self::F8E5M2 => ffi::PJRT_Buffer_Type_F8E5M2,
             Self::F8E5M2FNUZ => ffi::PJRT_Buffer_Type_F8E5M2FNUZ,
+            Self::F8E5M3FNU => ffi::PJRT_Buffer_Type_F8E5M3FNU,
             Self::F8E8M0FNU => ffi::PJRT_Buffer_Type_F8E8M0FNU,
             Self::BF16 => ffi::PJRT_Buffer_Type_BF16,
             Self::F16 => ffi::PJRT_Buffer_Type_F16,
@@ -286,6 +292,7 @@ impl BufferType {
             "f8e4m3b11fnuz" => Ok(Self::F8E4M3B11FNUZ),
             "f8e5m2" => Ok(Self::F8E5M2),
             "f8e5m2fnuz" => Ok(Self::F8E5M2FNUZ),
+            "f8e5m3fnu" => Ok(Self::F8E5M3FNU),
             "f8e8m0fnu" => Ok(Self::F8E8M0FNU),
             "bf16" => Ok(Self::BF16),
             "f16" => Ok(Self::F16),
@@ -327,6 +334,7 @@ impl BufferType {
             crate::protos::BufferType::F8E4M3B11FNUZ => Self::F8E4M3B11FNUZ,
             crate::protos::BufferType::F8E5M2 => Self::F8E5M2,
             crate::protos::BufferType::F8E5M2FNUZ => Self::F8E5M2FNUZ,
+            crate::protos::BufferType::F8E5M3FNU => Self::F8E5M3FNU,
             crate::protos::BufferType::F8E8M0FNU => Self::F8E8M0FNU,
             crate::protos::BufferType::BF16 => Self::BF16,
             crate::protos::BufferType::F16 => Self::F16,
@@ -368,6 +376,7 @@ impl BufferType {
             Self::F8E4M3B11FNUZ => crate::protos::BufferType::F8E4M3B11FNUZ,
             Self::F8E5M2 => crate::protos::BufferType::F8E5M2,
             Self::F8E5M2FNUZ => crate::protos::BufferType::F8E5M2FNUZ,
+            Self::F8E5M3FNU => crate::protos::BufferType::F8E5M3FNU,
             Self::F8E8M0FNU => crate::protos::BufferType::F8E8M0FNU,
             Self::BF16 => crate::protos::BufferType::BF16,
             Self::F16 => crate::protos::BufferType::F16,
@@ -401,6 +410,7 @@ impl BufferType {
             | Self::F8E4M3B11FNUZ
             | Self::F8E5M2
             | Self::F8E5M2FNUZ
+            | Self::F8E5M3FNU
             | Self::F8E8M0FNU => size_of::<u8>(),
             Self::I16 => size_of::<i16>(),
             Self::I32 => size_of::<i32>(),
@@ -447,6 +457,7 @@ impl Display for BufferType {
             Self::F8E4M3B11FNUZ => "f8e4m3b11fnuz",
             Self::F8E5M2 => "f8e5m2",
             Self::F8E5M2FNUZ => "f8e5m2fnuz",
+            Self::F8E5M3FNU => "f8e5m3fnu",
             Self::F8E8M0FNU => "f8e8m0fnu",
             Self::BF16 => "bf16",
             Self::F16 => "f16",
@@ -2367,9 +2378,10 @@ impl<'s> Client<'s> {
     }
 
     /// Creates a new [`Buffer`] that wraps a borrowed (i.e., non-owned) on-device buffer that is already allocated
-    /// (typically by another library) on a specific [`Memory`]. The buffer may be mutated, for example, if the buffer
-    /// is donated when executing a PJRT program. Note that this function may not be implemented on all hardware
-    /// platforms, in which case it would return an [`Error::Unimplemented`].
+    /// (typically by another library) on a specific [`Memory`]. This requests a read-only view. Some plugins, including
+    /// GPU plugins, may still mutate the buffer on donation. To allow in-place donation on platforms that honor this
+    /// flag, use [`Self::borrowed_on_device_buffer_with_mutability`]. This function may not be implemented on all
+    /// hardware platforms, in which case it would return an [`Error::Unimplemented`].
     ///
     /// This function can be used for wrapping things like [DLPack](https://github.com/dmlc/dlpack) tensors
     /// and [Direct Memory Access (DMA)](https://en.wikipedia.org/wiki/Direct_memory_access)-mapped buffers
@@ -2381,9 +2393,10 @@ impl<'s> Client<'s> {
     /// # Safety
     ///
     /// This function is marked as **unsafe** because we cannot use the compiler to enforce that it is used correctly.
-    /// Specifically, the buffer pointed to by `device_buffer` needs to have the appropriate size that matches the
-    /// provided `specification` and it must also not be freed until the returned [`Buffer`] and aliases of it that may
-    /// be created are dropped. Furthermore, `on_drop_callback` needs to be implemented correctly to avoid memory leaks.
+    /// Specifically, the buffer pointed to by `ptr` needs to have the appropriate size that matches the provided
+    /// `specification` and it must also not be freed until the returned [`Buffer`] and aliases of it that may be
+    /// created are dropped. Furthermore, `drop_fn` needs to be implemented correctly to avoid memory leaks.
+    /// If the view is donated on a platform that can mutate it, its storage must allow exclusive writes.
     ///
     /// # Parameters
     ///
@@ -2397,6 +2410,7 @@ impl<'s> Client<'s> {
     ///     that indicates when the returned [`Buffer`] is ready to use. This is intended to support
     ///     [DLPack](https://github.com/dmlc/dlpack) on GPUs and is not expected to be supported on
     ///     all hardware platforms.
+    #[inline]
     pub unsafe fn borrowed_on_device_buffer<D: AsRef<[u64]>, M: HasDefaultMemory, F: FnOnce()>(
         &'_ self,
         ptr: *mut std::ffi::c_void,
@@ -2404,6 +2418,26 @@ impl<'s> Client<'s> {
         specification: BufferSpecification<D>,
         memory: M,
         stream: Option<*mut std::ffi::c_void>,
+    ) -> Result<Buffer<'_>, Error> {
+        unsafe { self.borrowed_on_device_buffer_with_mutability(ptr, drop_fn, specification, memory, stream, false) }
+    }
+
+    /// Creates a borrowed device buffer as in [`Self::borrowed_on_device_buffer`], passing `is_mutable` to PJRT.
+    /// A mutable view permits the plugin to overwrite the storage when the buffer is donated. CPU honors read-only
+    /// views. Some GPU plugins may overwrite donated buffers regardless of this flag.
+    ///
+    /// # Safety
+    ///
+    /// The requirements of [`Self::borrowed_on_device_buffer`] apply. For a mutable view the caller must also
+    /// ensure that PJRT can write the underlying storage exclusively when the buffer is donated.
+    pub unsafe fn borrowed_on_device_buffer_with_mutability<D: AsRef<[u64]>, M: HasDefaultMemory, F: FnOnce()>(
+        &'_ self,
+        ptr: *mut std::ffi::c_void,
+        drop_fn: F,
+        specification: BufferSpecification<D>,
+        memory: M,
+        stream: Option<*mut std::ffi::c_void>,
+        is_mutable: bool,
     ) -> Result<Buffer<'_>, Error> {
         use ffi::PJRT_Client_CreateViewOfDeviceBuffer_Args;
         let mut layout = unsafe { specification.layout.to_c_api() };
@@ -2427,6 +2461,7 @@ impl<'s> Client<'s> {
                 stream = stream.unwrap_or(std::ptr::null_mut()) as isize,
                 on_delete_callback = callback::<F>,
                 on_delete_callback_arg = Box::into_raw(Box::new(drop_fn)) as *mut std::ffi::c_void,
+                is_mutable = is_mutable,
             },
             { buffer },
         )
@@ -2875,6 +2910,7 @@ pub(crate) mod ffi {
     pub const PJRT_Buffer_Type_U1: PJRT_Buffer_Type = 31;
     pub const PJRT_Buffer_Type_F6E2M3FN: PJRT_Buffer_Type = 32;
     pub const PJRT_Buffer_Type_F6E3M2FN: PJRT_Buffer_Type = 33;
+    pub const PJRT_Buffer_Type_F8E5M3FNU: PJRT_Buffer_Type = 34;
 
     pub type PJRT_Buffer_MemoryLayout_Type = std::ffi::c_uint;
     pub const PJRT_Buffer_MemoryLayout_Type_Tiled: PJRT_Buffer_MemoryLayout_Type = 0;
@@ -3646,6 +3682,7 @@ pub(crate) mod ffi {
         pub stream: isize,
         pub buffer: *mut PJRT_Buffer,
         pub memory: *mut PJRT_Memory,
+        pub is_mutable: bool,
     }
 
     impl PJRT_Client_CreateViewOfDeviceBuffer_Args {
@@ -3665,6 +3702,7 @@ pub(crate) mod ffi {
                 user_arg: *mut std::ffi::c_void,
             ),
             on_delete_callback_arg: *mut std::ffi::c_void,
+            is_mutable: bool,
         ) -> Self {
             Self {
                 struct_size: size_of::<Self>(),
@@ -3681,6 +3719,7 @@ pub(crate) mod ffi {
                 stream,
                 buffer: std::ptr::null_mut(),
                 memory,
+                is_mutable,
             }
         }
     }
@@ -3908,6 +3947,7 @@ mod tests {
             BufferType::F8E4M3B11FNUZ,
             BufferType::F8E5M2,
             BufferType::F8E5M2FNUZ,
+            BufferType::F8E5M3FNU,
             BufferType::F8E8M0FNU,
             BufferType::BF16,
             BufferType::F16,
@@ -3950,6 +3990,7 @@ mod tests {
         assert_eq!(BufferType::F8E4M3B11FNUZ.element_size_in_bytes(), Ok(1));
         assert_eq!(BufferType::F8E5M2.element_size_in_bytes(), Ok(1));
         assert_eq!(BufferType::F8E5M2FNUZ.element_size_in_bytes(), Ok(1));
+        assert_eq!(BufferType::F8E5M3FNU.element_size_in_bytes(), Ok(1));
         assert_eq!(BufferType::F8E8M0FNU.element_size_in_bytes(), Ok(1));
         assert_eq!(BufferType::BF16.element_size_in_bytes(), Ok(2));
         assert_eq!(BufferType::F16.element_size_in_bytes(), Ok(2));

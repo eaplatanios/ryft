@@ -1370,14 +1370,14 @@ mod tests {
 
         let plugin = test_cpu_plugin();
         let client = test_cpu_client();
-        assert_eq!(client.attribute("stablehlo_current_version"), Ok(Value::i64_list([1, 25, 3])));
+        assert_eq!(client.attribute("stablehlo_current_version"), Ok(Value::i64_list([1, 27, 2])));
         assert_eq!(client.attribute("stablehlo_minimum_version"), Ok(Value::i64_list([0, 9, 0])));
         assert_eq!(client.attribute("xla_version"), Ok(Value::i64(2)));
         assert!(matches!(
             client.attribute("__missing__"),
             Err(Error::NotFound { message, .. }) if message.contains("__missing__")));
         let attributes = client.attributes().unwrap();
-        assert_eq!(attributes.get("stablehlo_current_version"), Some(&Value::i64_list([1, 25, 3])));
+        assert_eq!(attributes.get("stablehlo_current_version"), Some(&Value::i64_list([1, 27, 2])));
         assert_eq!(attributes.get("stablehlo_minimum_version"), Some(&Value::i64_list([0, 9, 0])));
         assert_eq!(attributes.get("xla_version"), Some(&Value::i64(2)));
         assert_eq!(attributes.get("__missing__"), None);
@@ -1409,17 +1409,15 @@ mod tests {
                     assert_eq!(client.platform_name().unwrap(), "cpu");
                     assert_eq!(client.platform_version().unwrap(), "cpu");
                 }
-                TestPlatform::Cuda12 => {
-                    assert_eq!(client.platform_name().unwrap(), "cuda");
-                    assert_eq!(client.platform_version().unwrap(), "cuda 12090");
-                }
-                TestPlatform::Cuda13 => {
-                    assert_eq!(client.platform_name().unwrap(), "cuda");
-                    assert_eq!(client.platform_version().unwrap(), "cuda 13020");
-                }
-                TestPlatform::Rocm10 => {
-                    assert_eq!(client.platform_name().unwrap(), "rocm");
-                    assert_eq!(client.platform_version().unwrap(), "7.0");
+                TestPlatform::Cuda12 | TestPlatform::Cuda13 | TestPlatform::Rocm10 => {
+                    // PJRT queries the loaded GPU runtime for its version on the first device.
+                    let name = if platform == TestPlatform::Rocm10 { "rocm" } else { "cuda" };
+                    assert_eq!(client.platform_name().unwrap(), name);
+                    let version = client.platform_version().unwrap();
+                    let (kind, encoded) = version.split_once(' ').unwrap();
+                    assert_eq!(kind, name);
+                    assert!(encoded.parse::<u32>().unwrap() > 0);
+                    assert_eq!(client.topology().unwrap().platform_version().unwrap(), version);
                 }
                 TestPlatform::Tpu => {
                     assert_eq!(client.platform_name().unwrap(), "tpu");

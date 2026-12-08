@@ -73,13 +73,13 @@ impl KernelOutputEmbedding<CompiledKernel> for CuTileEmbedding {
 impl KernelTarget for Target {
     fn admit_execution(&self, facts: &KernelExecutionFacts) -> Result<(), KernelEmbeddingError> {
         if !facts.platform_name().eq_ignore_ascii_case("cuda")
-            || facts.platform_version() != "cuda 13020"
+            || facts.platform_version() != "cuda 13040"
             || !facts.has_ffi_extension()
             || facts.pjrt_version() != ryft_pjrt::VERSION
             || facts.devices().is_empty()
         {
             return Err(KernelEmbeddingError::Invalid {
-                message: "cuTile requires the pinned CUDA 13.2 PJRT platform and FFI ABI".to_owned(),
+                message: "cuTile requires the pinned CUDA 13.4 PJRT platform and FFI ABI".to_owned(),
             });
         }
         let (major, minor) = self.compute_capability();
@@ -130,7 +130,7 @@ mod tests {
 
     /// Exact qualified Spark execution facts, without opening a native client.
     fn facts() -> KernelExecutionFacts {
-        facts_with("cuda 13020", devices())
+        facts_with("cuda 13040", devices())
     }
 
     #[test]
@@ -272,9 +272,9 @@ mod tests {
         ));
         let execution = facts_with("cuda 12090", devices());
         assert!(matches!(target.admit_execution(&execution), Err(KernelEmbeddingError::Invalid { message })
-            if message == "cuTile requires the pinned CUDA 13.2 PJRT platform and FFI ABI"));
-        let execution = facts_with("cuda 13020", Vec::new());
+            if message == "cuTile requires the pinned CUDA 13.4 PJRT platform and FFI ABI"));
+        let execution = facts_with("cuda 13040", Vec::new());
         assert!(matches!(target.admit_execution(&execution), Err(KernelEmbeddingError::Invalid { message })
-            if message == "cuTile requires the pinned CUDA 13.2 PJRT platform and FFI ABI"));
+            if message == "cuTile requires the pinned CUDA 13.4 PJRT platform and FFI ABI"));
     }
 }

@@ -28,10 +28,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
-- Upgraded the OpenXLA dependency pin to commit `aaed3e0327d520ee375451ca42dd239ee40a50e6` and the JAX dependency pin
-  to commit `9564ca1d3df0d312cad4346458b8d41ce5204ff7`, together with their LLVM, StableHLO, Shardy, and Triton pins.
-  Native builds use Bazel 8.8.2, CCCL 3.4.0, and XLA's pinned ROCm 10.1 development distribution. The pinned Triton
-  sources require C++20, so Linux builds use the glibc 2.31 sysroot with GCC 10's standard library.
+- Upgraded OpenXLA to `81e0dbf11b269cffad51cfc546dab6f078249227` with its LLVM, StableHLO, Shardy, and Triton
+  revisions. Adapted JAX `9564ca1d3df0d312cad4346458b8d41ce5204ff7` to XLA's relocated GPU lowering APIs
+  and LLVM's target-specific command-line options.
+- Migrated the native build to Bazel 9.3.3 modules. CPU and CUDA builds use the glibc 2.31 sysroot for C++20 support.
+  The CUDA 13 configuration uses SDK 13.4.1. ROCm builds use TheRock 10.2.0 and the glibc 2.35 sysroot.
+- Synchronized the Protobuf definitions for unsigned FP8, scheduler estimates and debug options, including the
+  retirement of debug option 475. Updated the generated XLA FFI and MLIR bindings and exposed Shardy's
+  elementwise classification to inline lowering.
 - Used LLVM's `bit_cast` in the Triton NVIDIA lowering to support the pinned Linux standard library.
 - Initialized the OpenXLA GPU client's stream options explicitly to support the pinned Linux standard library.
 - Limited CUDA Triton output to PTX 9.0 for the qualified CUDA 13.0 assembler.
@@ -70,7 +74,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   from Rust consumers that target the workspace baseline.
 - Compiled the native XLA/MLIR archive with hidden C++ symbol visibility while explicitly exporting source-owned C API
   entry points, avoiding symbol interposition with PJRT plugins that bundle their own XLA/MLIR copy.
-- Generated the native compiler's XLA, JAX, and Triton version metadata from the `WORKSPACE` pins, with Bazel
+- Generated the native compiler's XLA, JAX, and Triton version metadata from the Bazel source pins, with Bazel
   verifying the Triton revision against OpenXLA.
 
 ### Fixed

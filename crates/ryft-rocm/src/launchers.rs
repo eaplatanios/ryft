@@ -62,7 +62,7 @@ pub struct RocmKernelLauncher {
 }
 
 impl RocmKernelLauncher {
-    /// Creates the strict HIP 7.13 launcher with bounded default retention.
+    /// Creates the HIP launcher with bounded default retention.
     pub fn new() -> Result<Self, Error> {
         Self::with_cache_limits(128, 256 * 1024 * 1024)
     }

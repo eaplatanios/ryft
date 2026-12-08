@@ -6,7 +6,7 @@ stream and pointer arguments and retains them through its existing asynchronous 
 `RocmDeviceReader` copies device bytes to the host through a borrowed stream and waits for the copy, for host
 callbacks (e.g., Ryft's XLA `print` handler) that receive device pointers. It has never been run on an AMD GPU.
 
-The driver contract is HIP **7.13** on 64-bit Linux. Runtime major/minor are checked before versioned device properties
+The driver contract is HIP **7.13 or 7.17** on 64-bit Linux. Runtime major/minor are checked before versioned device properties
 or module APIs are used. Missing libraries, incompatible versions, graph capture, unsupported targets, and invalid
 launch geometry produce explicit errors. AMD hardware execution remains unqualified; deterministic native-call
 injection tests establish ownership and validation behavior, not hardware correctness.
@@ -38,6 +38,13 @@ for the headers was downloaded; its full distribution checksum was not verified.
 
 - `hip_runtime_api.h`: `2b10f6e53712d7d6fdc09ad74f1b8eb7feb7bbb0a71598d60ee408d19446df07`
 - `hip_version.h`: `1b328b56af5a6779c8d0c1bdbd5deaa060e81aea574d28a25630bbdead9348e4`
+
+TheRock 10.2.0 ships HIP 7.17. AMD's Ubuntu 24.04
+[`amdrocm-runtime-dev10.2` package](https://stable.repo.amd.com/rocm/core/packages/ubuntu2404/pool/main/amdrocm-runtime-dev10.2_10.2.0-2_amd64.deb)
+reports HIP `7.17.26434`. Its `hip_runtime_api.h` matches the
+[10.2 release source](https://github.com/ROCm/rocm-systems/blob/43fa692e568e65a1fb84f2d1c74415b042839f10/projects/hip/include/hip/hip_runtime_api.h)
+and has SHA-256 `06d7c70c870d4306087291d5559f3077a78719863470e6348e309fc62028bfed`.
+Both versions declare the same device properties fields and all 17 entry points used by this crate.
 
 The effective properties symbol is `hipGetDevicePropertiesR0600`. Its structure size, alignment and architecture-field
 layout were checked by a native Linux/aarch64 C probe and Linux/x86_64 compile-time assertions. No HIP runtime was

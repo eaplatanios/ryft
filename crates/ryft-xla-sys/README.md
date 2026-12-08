@@ -47,12 +47,12 @@ potentially different build time and runtime requirements:
   wget https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
   sudo dpkg -i cuda-keyring_1.1-1_all.deb
   sudo apt update -y
-  sudo apt install cuda-toolkit-12-8 \
-    libcublas-12-8 \
-    cuda-cudart-12-8 \
-    cuda-nvrtc-12-8 \
-    libcufft-12-8 \
-    libnvjitlink-12-8 \
+  sudo apt install cuda-toolkit-12-9 \
+    libcublas-12-9 \
+    cuda-cudart-12-9 \
+    cuda-nvrtc-12-9 \
+    libcufft-12-9 \
+    libnvjitlink-12-9 \
     libcudnn9-cuda-12 \
     libcudnn9-dev-cuda-12
   ```
@@ -66,19 +66,19 @@ potentially different build time and runtime requirements:
   `PJRT_PLUGIN_CUDA_13_LIB` is not set. Note that this plugin has various runtime dependencies that are not included
   in the shared library provided by this feature, including but not limited to: `cublas`, `cudart`, `cudnn`, `cufft`,
   `cupti`, `cusolver`, `cusparse`, `nccl`, `nvjitlink`, `nvptxcompiler`, `nccl`, `nvrtc`, and `nvshmem`. For Ubuntu
-  24.04 on x86-64, you can install the CUDA 13.2 dependencies used by the pinned build with these commands:
+  24.04 on x86-64, you can install the CUDA 13.4 dependencies used by the pinned build with these commands:
 
   ```bash
   wget https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
   sudo dpkg -i cuda-keyring_1.1-1_all.deb
   sudo apt update -y
-  sudo apt install cuda-toolkit-13-2 \
-    libcublas-13-2 \
-    cuda-cudart-13-2 \
-    cuda-nvrtc-13-2 \
-    libcufft-13-2 \
+  sudo apt install cuda-toolkit-13-4 \
+    libcublas-13-4 \
+    cuda-cudart-13-4 \
+    cuda-nvrtc-13-4 \
+    libcufft-13-4 \
     libnccl2 \
-    libnvjitlink-13-2 \
+    libnvjitlink-13-4 \
     libcudnn9-cuda-13 \
     libcudnn9-dev-cuda-13
   ```
@@ -99,17 +99,17 @@ potentially different build time and runtime requirements:
   `PJRT_PLUGIN_ROCM_10_LIB` environment variable. Note that, by default this crate will attempt to download
   a precompiled plugin from GitHub releases of `ryft`, if one can be found for the target platform and
   `PJRT_PLUGIN_ROCM_10_LIB` is not set. Note that this plugin has various ROCm runtime dependencies that are not
-  included in the shared library provided by this feature. The pinned XLA build uses AMD's ROCm 10.0.0 multiarch
+  included in the shared library provided by this feature. The pinned XLA build uses AMD's ROCm 10.2.0 multiarch
   distribution. Install a compatible AMD GPU driver, then use the matching runtime distribution with these commands:
 
   ```bash
-  wget https://stable.repo.amd.com/rocm/core/tarball/therock-dist-linux-multiarch-10.0.0.tar.gz
+  wget https://stable.repo.amd.com/rocm/core/tarball/therock-dist-linux-multiarch-10.2.0.tar.gz
   sha256sum --check <<'SHA256'
-  1c5e807875d26a2470ecc7323daa5b5b9009208a55c3290ac255a909cde15fc6  therock-dist-linux-multiarch-10.0.0.tar.gz
+  6ac0b54de1a410b9727c37607c4c2cb6b4795c3db0a9b01393bccc8d8d01e87b  therock-dist-linux-multiarch-10.2.0.tar.gz
   SHA256
-  mkdir -p rocm-10.0.0
-  tar -xzf therock-dist-linux-multiarch-10.0.0.tar.gz -C rocm-10.0.0
-  export LD_LIBRARY_PATH="$PWD/rocm-10.0.0/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  mkdir -p rocm-10.2.0
+  tar -xzf therock-dist-linux-multiarch-10.2.0.tar.gz -C rocm-10.2.0
+  export LD_LIBRARY_PATH="$PWD/rocm-10.2.0/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
   ```
 
 - **`tpu`:** Enables support for loading the PJRT [TPU](https://cloud.google.com/tpu) plugin for leveraging
@@ -231,12 +231,15 @@ Native ABI and ownership details are documented in the C header and Rust binding
 When upgrading the OpenXLA commit used by this crate, treat it as a cross-crate change and follow this checklist:
 
 1. Update all references to the old commit in this crate.
-    - Update `XLA_COMMIT` and `XLA_SHA256` in `WORKSPACE`.
+    - Update `XLA_COMMIT` and `XLA_SHA256` in `MODULE.bazel`.
     - Update any `build.rs` references that still point to the old commit.
     - Update `JAX_COMMIT` and `JAX_SHA256` only when required by the selected OpenXLA commit.
-    - Set `TRITON_COMMIT` in `WORKSPACE` to the revision in the selected OpenXLA tree's
+    - Set `TRITON_COMMIT` in `MODULE.bazel` to the revision in the selected OpenXLA tree's
       `third_party/triton/workspace.bzl`. Bazel verifies this pin when generating the source revision header for the
       native version query.
+    - Update the root module overrides for OpenXLA's toolchain and patched dependencies. Bazel only applies overrides
+      from the root module. Fetch upstream patches from the selected OpenXLA commit and verify their integrity hashes.
+      Keep Ryft-specific patches in `patches/`.
     - Align `.bazelversion` and dependency initialization with the selected OpenXLA sources. Keep Bazel sandboxing
       enabled as unsandboxed actions can pick up undeclared, checked-in generated headers from third-party repositories
       instead of the generated headers supplied by their declared dependencies.

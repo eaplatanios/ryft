@@ -499,7 +499,7 @@ fn tokens(source: &str) -> Result<Vec<&str>, Error> {
 fn cuda_ptx_version(versions: &Value) -> Option<&'static str> {
     match (versions["cuda_toolkit_version"].as_u64()?, versions["assembler_version"].as_str()?) {
         (12090, "12.9.86") => Some("8.8"),
-        (13020, "13.0.88") => Some("9.0"),
+        (13040, "13.0.88") => Some("9.0"),
         _ => None,
     }
 }
@@ -633,7 +633,7 @@ mod tests {
             "schema": COMPILER_SCHEMA_VERSION, "xla": XLA_VERSION, "jax": JAX_COMMIT, "triton": TRITON_VERSION,
             "rocm_device_libs": "53996464fa8d94b182ac4aaa7dc3a109ab524f45",
             "cuda_available": true, "rocm_available": true,
-            "cuda_toolkit_version": 13020, "assembler_version": "13.0.88",
+            "cuda_toolkit_version": 13040, "assembler_version": "13.0.88",
         })
     }
 

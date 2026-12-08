@@ -3516,7 +3516,7 @@ where
                                 "stablehlo.optimization_barrier" => Propagation::OptimizationBarrier,
                                 "func.call" | "stablehlo.case" | "stablehlo.if" => Propagation::DeclaredElsewhere,
                                 name if name.starts_with("sdy.") => Propagation::DeclaredElsewhere,
-                                name if ELEMENTWISE_OPERATIONS.contains(&name) => Propagation::Elementwise,
+                                _ if shardy::is_elementwise(&operation) => Propagation::Elementwise,
                                 _ => Propagation::Other,
                             };
                             Ok((operation, propagation))
@@ -4440,70 +4440,6 @@ impl PendingReduction {
         }
     }
 }
-
-// TODO(eaplatanios): Expose Shardy's `sdy::isElementwise` on the next `ryft-xla-sys` update and replace this list.
-/// StableHLO operations that the pinned
-/// [`sdy::isElementwise`](https://github.com/openxla/shardy/blob/57fffc23dfdf139b80013ad681701cee59c22f96/shardy/dialect/sdy/transforms/common/op_properties.cc#L30-L45)
-/// recognizes. In addition to operations with the elementwise or broadcasting-elementwise trait, Shardy recognizes
-/// `map` and shape-preserving `bitcast_convert`. [Inline lowering](ProgramInlineLoweringExtension::lower_inline)
-/// checks each operand's shape against the result's before propagating dimension shardings. This excludes
-/// shape-changing bitcasts and broadcast scalars. Shape equality alone would also admit a square transpose,
-/// which swaps the dimensions.
-const ELEMENTWISE_OPERATIONS: &[&str] = &[
-    "stablehlo.abs",
-    "stablehlo.add",
-    "stablehlo.and",
-    "stablehlo.atan2",
-    "stablehlo.bitcast_convert",
-    "stablehlo.cbrt",
-    "stablehlo.ceil",
-    "stablehlo.clamp",
-    "stablehlo.compare",
-    "stablehlo.complex",
-    "stablehlo.convert",
-    "stablehlo.cosine",
-    "stablehlo.count_leading_zeros",
-    "stablehlo.divide",
-    "stablehlo.exp2",
-    "stablehlo.exponential",
-    "stablehlo.exponential_minus_one",
-    "stablehlo.floor",
-    "stablehlo.fma",
-    "stablehlo.imag",
-    "stablehlo.is_finite",
-    "stablehlo.log",
-    "stablehlo.log2",
-    "stablehlo.log_plus_one",
-    "stablehlo.logistic",
-    "stablehlo.map",
-    "stablehlo.maximum",
-    "stablehlo.minimum",
-    "stablehlo.multiply",
-    "stablehlo.negate",
-    "stablehlo.not",
-    "stablehlo.or",
-    "stablehlo.popcnt",
-    "stablehlo.power",
-    "stablehlo.real",
-    "stablehlo.reduce_precision",
-    "stablehlo.remainder",
-    "stablehlo.round_nearest_afz",
-    "stablehlo.round_nearest_even",
-    "stablehlo.rsqrt",
-    "stablehlo.select",
-    "stablehlo.shift_left",
-    "stablehlo.shift_right_arithmetic",
-    "stablehlo.shift_right_logical",
-    "stablehlo.sign",
-    "stablehlo.sine",
-    "stablehlo.sqrt",
-    "stablehlo.subtract",
-    "stablehlo.tan",
-    "stablehlo.tanh",
-    "stablehlo.uniform_dequantize",
-    "stablehlo.uniform_quantize",
-    "stablehlo.xor",
-];
 
 /// Returns the private `func.func` named `symbol`, whose body is the lowering of `program`, for a module to hold.
 /// The function returns the outputs of `program`, without attributes. It takes the inputs of `program`, followed by

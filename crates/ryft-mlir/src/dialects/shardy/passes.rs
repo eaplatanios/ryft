@@ -94,6 +94,16 @@ mod tests {
         register_shardy_passes_and_pipelines();
         register_xla_shardy_passes_and_pipelines();
         register_xla_shardy_passes_and_pipelines();
+
+        let context = Context::new();
+        let manager = context.pass_manager_on_operation("builtin.module").unwrap();
+        assert_eq!(
+            manager
+                .as_operation_pass_manager()
+                .unwrap()
+                .parse_pass_pipeline("sdy-verify-single-mesh-consistency"),
+            Ok(())
+        );
     }
 
     #[test]

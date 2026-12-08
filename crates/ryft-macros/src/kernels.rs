@@ -33,7 +33,7 @@ const RESERVED_PREFIX: &str = "__kernel_";
 
 /// `DataType` variants that have a scalar element type, each paired with its element type identifier and whether that
 /// identifier is a primitive Rust scalar type rather than an item of `ryft-core`.
-const ELEMENT_TYPES: [(&str, &str, bool); 30] = [
+const ELEMENT_TYPES: [(&str, &str, bool); 31] = [
     ("F32", "f32", true),
     ("F64", "f64", true),
     ("I8", "i8", true),
@@ -54,6 +54,7 @@ const ELEMENT_TYPES: [(&str, &str, bool); 30] = [
     ("F8E4M3FNUZ", "f8e4m3fnuz", false),
     ("F8E5M2", "f8e5m2", false),
     ("F8E5M2FNUZ", "f8e5m2fnuz", false),
+    ("F8E5M3FNU", "f8e5m3fnu", false),
     ("F8E8M0FNU", "f8e8m0fnu", false),
     ("F6E2M3FN", "f6e2m3fn", false),
     ("F6E3M2FN", "f6e3m2fn", false),

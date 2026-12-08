@@ -115,7 +115,7 @@ use ryft_core::{
     Add, Array as CoreArray, ArrayAddressing, ArrayElement, ArrayType, Complex, ConvertElementType, DataType, Device,
     DeviceMesh, Layout, LogicalMesh, Max, MeshAxis, MeshAxisType, Min, Or, Placement, PlacementRequest, ProgramError,
     Sharding, Typed, UnreducedKind, decode_logical_bytes, f4e2m1fn, f6e2m3fn, f6e3m2fn, f8e3m4, f8e4m3, f8e4m3b11fnuz,
-    f8e4m3fn, f8e4m3fnuz, f8e5m2, f8e5m2fnuz, f8e8m0fnu, i1, i2, i4, u1, u2, u4,
+    f8e4m3fn, f8e4m3fnuz, f8e5m2, f8e5m2fnuz, f8e5m3fnu, f8e8m0fnu, i1, i2, i4, u1, u2, u4,
 };
 use ryft_pjrt::{
     Buffer, BufferSpecification, BufferType, Client, Device as PjrtDevice, DeviceId, Error as PjrtError,
@@ -1433,6 +1433,7 @@ pub(crate) fn collective_reduction(data_type: DataType, change: ReductionChange)
             | DataType::F8E4M3B11FNUZ
             | DataType::F8E5M2
             | DataType::F8E5M2FNUZ
+            | DataType::F8E5M3FNU
             | DataType::F8E8M0FNU
             | DataType::BF16
             | DataType::F16
@@ -1529,7 +1530,7 @@ pub(super) fn unreduced_sum_identity(data_type: DataType) -> Result<Option<Vec<u
         DataType::F4E2M1FN => vec![0x08],
         DataType::F6E2M3FN | DataType::F6E3M2FN => vec![0x20],
         DataType::F8E3M4 | DataType::F8E4M3 | DataType::F8E4M3FN | DataType::F8E5M2 => vec![0x80],
-        DataType::F8E4M3FNUZ | DataType::F8E4M3B11FNUZ | DataType::F8E5M2FNUZ => vec![0x00],
+        DataType::F8E4M3FNUZ | DataType::F8E4M3B11FNUZ | DataType::F8E5M2FNUZ | DataType::F8E5M3FNU => vec![0x00],
         DataType::BF16 | DataType::F16 => 0x8000u16.to_ne_bytes().to_vec(),
         DataType::F32 => (-0f32).to_ne_bytes().to_vec(),
         DataType::F64 => (-0f64).to_ne_bytes().to_vec(),
@@ -2556,6 +2557,7 @@ impl_host_value!(f8e4m3fnuz);
 impl_host_value!(f8e4m3b11fnuz);
 impl_host_value!(f8e5m2);
 impl_host_value!(f8e5m2fnuz);
+impl_host_value!(f8e5m3fnu);
 impl_host_value!(f8e8m0fnu);
 impl_host_value!(bf16);
 impl_host_value!(f16);

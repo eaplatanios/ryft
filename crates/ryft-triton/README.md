@@ -7,8 +7,8 @@ NVIDIA artifacts use the existing `ryft-cuda` launcher; AMD artifacts use the co
 
 ## Supported contract
 
-The linked native bridge passes compiler and integration checks on DGX Spark. Hardware qualification is limited to
-CUDA `12.1`; AMD products are compiled and inspected without device execution.
+The table records earlier compiler and hardware qualification. The upgraded OpenXLA archives still require
+qualification on these targets.
 
 | Target | Compiler qualification | Hardware qualification |
 | --- | --- | --- |
@@ -19,8 +19,8 @@ CUDA `12.1`; AMD products are compiled and inspected without device execution.
 Source revisions are the XLA and JAX revisions pinned by `ryft-xla-sys` (`ryft_xla_sys::XLA_COMMIT` and
 `ryft_xla_sys::JAX_COMMIT`) and the Triton revision that this XLA revision selects (`ryft_xla_sys::TRITON_COMMIT`),
 with the pinned XLA patches. The CUDA 12 archive uses CUDA 12.9 headers and assembler 12.9.86 for PTX 8.8. The CUDA 13
-archive uses CUDA 13.2 headers and assembler 13.0.88 for PTX 9.0. The runtime integration requires the pinned PJRT FFI
-contract. ROCm uses HIP 7.13 and the native compiler's embedded ROCm device-bitcode revision
+archive uses CUDA 13.4 headers and assembler 13.0.88 for PTX 9.0. The runtime integration requires the pinned PJRT FFI
+contract. TheRock 10.2 uses HIP 7.17 and the native compiler's embedded ROCm device-bitcode revision
 `53996464fa8d94b182ac4aaa7dc3a109ab524f45`; see `ryft-rocm` for its
 exact ABI contract. A full native build with CUDA configuration disabled has not been qualified.
 

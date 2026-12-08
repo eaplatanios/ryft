@@ -1,4 +1,4 @@
-//! Dynamically resolved HIP 7.13 operations, explicit primary-context activation, and stream-ordered device reads.
+//! Dynamically resolved HIP operations, explicit primary-context activation, and stream-ordered device reads.
 
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::Arc;
@@ -104,9 +104,9 @@ impl HipDriver {
     pub(crate) fn initialize(&self) -> Result<(), Error> {
         let mut version = 0;
         Self::check(unsafe { (self.runtime_version)(&mut version) }, "hipRuntimeGetVersion")?;
-        if version / 10_000_000 != 7 || version % 10_000_000 / 100_000 != 13 {
+        if !matches!(version / 100_000, 713 | 717) {
             return Err(Error::unavailable(format!(
-                "hip runtime version `{version}` does not implement the pinned `7.13` ABI"
+                "hip runtime version `{version}` is outside the supported HIP 7.13 and 7.17 releases"
             )));
         }
         Self::check(unsafe { (self.initialize)(0) }, "hipInit")
@@ -211,7 +211,7 @@ pub struct RocmDeviceReader {
 }
 
 impl RocmDeviceReader {
-    /// Loads `libamdhip64.so` and resolves the entry points of the HIP 7.13 driver contract of this crate.
+    /// Loads `libamdhip64.so` and resolves the entry points of the HIP driver contract of this crate.
     pub fn new() -> Result<Self, Error> {
         Ok(Self { driver: HipDriver::new()? })
     }
@@ -285,7 +285,7 @@ pub(crate) mod tests {
         next_module: 16,
         failure: None,
         failure_once: false,
-        version: 71_399_004,
+        version: 71_726_434,
         capture: 0,
         device: 0,
         argument: 0,
@@ -352,7 +352,7 @@ pub(crate) mod tests {
             next_module: 16,
             failure: None,
             failure_once: false,
-            version: 71_399_004,
+            version: 71_726_434,
             capture: 0,
             device: 0,
             argument: 0,
@@ -571,10 +571,14 @@ pub(crate) mod tests {
         let (_guard, driver) = driver();
         assert_eq!(driver.initialize(), Ok(()));
         assert_eq!(STATE.lock().unwrap().calls, ["version", "initialize"]);
-        STATE.lock().unwrap().version = 71_125_424;
+        STATE.lock().unwrap().version = 71_399_004;
+        assert_eq!(driver.initialize(), Ok(()));
+        STATE.lock().unwrap().version = 71_600_000;
         assert_eq!(
             driver.initialize(),
-            Err(Error::unavailable("hip runtime version `71125424` does not implement the pinned `7.13` ABI"))
+            Err(Error::unavailable(
+                "hip runtime version `71600000` is outside the supported HIP 7.13 and 7.17 releases"
+            ))
         );
     }
 

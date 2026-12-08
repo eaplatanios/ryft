@@ -35,11 +35,3 @@ diff --git a/jaxlib/mosaic/gpu/BUILD b/jaxlib/mosaic/gpu/BUILD
      srcs = CAPI_SOURCES,
      hdrs = CAPI_HEADERS,
      deps = [
-@@ -393,6 +395,7 @@
- 
- cc_test(
-     name = "custom_call_test",
-+    visibility = ["//visibility:public"],
-     srcs = ["custom_call_test.cc"],
-     args = ["--heap_check="],  # TODO(b/452513034): Enable heapcheck once the bug is fixed.
-     local_defines = [

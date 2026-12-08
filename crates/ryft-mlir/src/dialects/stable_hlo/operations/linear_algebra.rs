@@ -2,6 +2,7 @@ use ryft_xla_sys::bindings::{
     MlirAttribute, stablehloConvDimensionNumbersGet, stablehloDotAlgorithmGet, stablehloDotDimensionNumbersGet,
 };
 
+use crate::dialects::stable_hlo::{BlockScalingConfigAttributeRef, SparsityConfigAttributeRef};
 use crate::{
     Attribute, Context, DetachedOp, DialectHandle, Error, Float8Type, Float8TypeRef, FloatType, FloatTypeRef, Location,
     Operation, OperationBuilder, TryIntoWithContext, Type, Value, ValueRef, mlir_attribute_field, mlir_enum_attribute,
@@ -590,10 +591,18 @@ pub const DOT_PRECISION_ATTRIBUTE: &str = "precision_config";
 /// Name of the [`Attribute`] that is used to store [`DotGeneralOperation::algorithm`].
 pub const DOT_ALGORITHM_ATTRIBUTE: &str = "algorithm";
 
+/// Name of the [`DotGeneralOperation`] attribute that specifies block scaling.
+pub const DOT_BLOCK_SCALING_CONFIG_ATTRIBUTE: &str = "block_scaling_config";
+
+/// Name of the [`DotGeneralOperation`] attribute that specifies structured sparsity.
+pub const DOT_SPARSITY_CONFIG_ATTRIBUTE: &str = "sparsity_config";
+
 /// StableHLO [`Operation`] that computes the dot product between slices of two tensors and has configurable
 /// contracting and batch dimensions. It generalizes matrix multiplication to support batching as well as an arbitrary
-/// number of dimension contractions. Specifically, this operation has two input/operand tensors, `lhs` and `rhs`, and
-/// one output/result tensor, `result`, where `result[result_index] = dot_product` and:
+/// number of dimension contractions. The left-hand side input `lhs` and right-hand side input `rhs` can each carry
+/// block scaling or structured sparsity. Their configuration attributes use absolute operand indices to refer to scale,
+/// zero-point, and sparsity metadata tensors that follow the two inputs. For dense inputs without scaling, each element
+/// of the result tensor has value `result[result_index] = dot_product` as described below.
 ///
 ///   - `lhs_result_dims = [d for d in axes(lhs) and d not in lhs_batching_dims and d not in lhs_contracting_dims]`,
 ///     where `lhs_batching_dims` and `lhs_contracting_dims` are [`DotDimensionsAttributeRef::lhs_batching_dimensions`]
@@ -746,6 +755,12 @@ pub trait DotGeneralOperation<'o, 'c: 'o, 't: 'c>: Operation<'o, 'c, 't> {
         self.operand_value(1)
     }
 
+    /// Returns the additional scale, zero-point, and sparsity metadata operands in operation order. Index zero in
+    /// this iterator corresponds to absolute operand index two in the configuration attributes.
+    fn extended_operands(&self) -> impl Iterator<Item = Result<ValueRef<'o, 'c, 't>, Error>> {
+        self.operand_values().skip(2)
+    }
+
     /// Returns the [`DotDimensionsAttributeRef`] of this [`DotGeneralOperation`], specifying its
     /// batching and contracting dimensions.
     fn dimensions(&self) -> Result<DotDimensionsAttributeRef<'c, 't>, Error> {
@@ -802,6 +817,26 @@ pub trait DotGeneralOperation<'o, 'c: 'o, 't: 'c>: Operation<'o, 'c, 't> {
                 .transpose()
         }
     }
+
+    /// Returns the block scaling configuration for this dot product, if present.
+    fn block_scaling_config(&self) -> Result<Option<BlockScalingConfigAttributeRef<'c, 't>>, Error> {
+        self.attribute(DOT_BLOCK_SCALING_CONFIG_ATTRIBUTE)?
+            .map(|attr| {
+                attr.cast()
+                    .ok_or_else(|| Error::invalid_argument("invalid `block_scaling_config` in `stablehlo.dot_general`"))
+            })
+            .transpose()
+    }
+
+    /// Returns the structured sparsity configuration for this dot product, if present.
+    fn sparsity_config(&self) -> Result<Option<SparsityConfigAttributeRef<'c, 't>>, Error> {
+        self.attribute(DOT_SPARSITY_CONFIG_ATTRIBUTE)?
+            .map(|attr| {
+                attr.cast()
+                    .ok_or_else(|| Error::invalid_argument("invalid `sparsity_config` in `stablehlo.dot_general`"))
+            })
+            .transpose()
+    }
 }
 
 mlir_op!(DotGeneral);
@@ -811,6 +846,7 @@ mlir_op_trait!(DotGeneral, ZeroSuccessors);
 
 /// Constructs a new detached/owned [`DotGeneralOperation`] at the specified [`Location`]. Refer to the
 /// documentation of [`DotGeneralOperation`] for more information on the operation semantics.
+#[inline]
 pub fn dot_general<
     'lhs,
     'rhs,
@@ -829,11 +865,45 @@ pub fn dot_general<
     result_type: T,
     location: L,
 ) -> Result<DetachedDotGeneralOperation<'c, 't>, Error> {
+    dot_general_with_extensions(lhs, rhs, dimensions, precision, algorithm, &[], None, None, result_type, location)
+}
+
+/// Constructs a detached [`DotGeneralOperation`] with scale, zero-point, or sparsity metadata tensors.
+///
+/// # Parameters
+///
+///   - `extended_operands`: Additional tensors after the two dot inputs. Index zero in this slice is operand index two
+///     in either configuration.
+///   - `block_scaling_config`: Scale and optional zero-point operands for each dot input.
+///   - `sparsity_config`: Structured sparsity parameters and metadata operands for each dot input.
+pub fn dot_general_with_extensions<
+    'lhs,
+    'rhs,
+    'v,
+    'c: 'lhs + 'rhs + 'v,
+    't: 'c,
+    LHS: Value<'lhs, 'c, 't>,
+    RHS: Value<'rhs, 'c, 't>,
+    T: Type<'c, 't>,
+    L: Location<'c, 't>,
+>(
+    lhs: LHS,
+    rhs: RHS,
+    dimensions: DotDimensionsAttributeRef<'c, 't>,
+    precision: Option<(Precision, Precision)>,
+    algorithm: Option<DotAlgorithmAttributeRef<'c, 't>>,
+    extended_operands: &[ValueRef<'v, 'c, 't>],
+    block_scaling_config: Option<BlockScalingConfigAttributeRef<'c, 't>>,
+    sparsity_config: Option<SparsityConfigAttributeRef<'c, 't>>,
+    result_type: T,
+    location: L,
+) -> Result<DetachedDotGeneralOperation<'c, 't>, Error> {
     let context = location.context();
     context.load_dialect(DialectHandle::stable_hlo()?)?;
     let mut builder = OperationBuilder::new("stablehlo.dot_general", location)
         .add_operand(lhs)?
         .add_operand(rhs)?
+        .add_operands(extended_operands)?
         .add_attribute(DOT_DIMENSIONS_ATTRIBUTE, dimensions)?;
     if let Some((lhs_precision, rhs_precision)) = precision {
         builder = builder.add_attribute(
@@ -846,6 +916,12 @@ pub fn dot_general<
     }
     if let Some(algorithm) = algorithm {
         builder = builder.add_attribute(DOT_ALGORITHM_ATTRIBUTE, algorithm)?;
+    }
+    if let Some(config) = block_scaling_config {
+        builder = builder.add_attribute(DOT_BLOCK_SCALING_CONFIG_ATTRIBUTE, config)?;
+    }
+    if let Some(config) = sparsity_config {
+        builder = builder.add_attribute(DOT_SPARSITY_CONFIG_ATTRIBUTE, config)?;
     }
     builder.add_result(result_type)?.build().and_then(|operation| unsafe {
         operation
@@ -2316,6 +2392,9 @@ mod tests {
                 assert_eq!(op.dimensions().unwrap(), dimensions);
                 assert_eq!(op.precision().unwrap(), None);
                 assert_eq!(op.algorithm().unwrap(), Some(algorithm));
+                assert_eq!(op.extended_operands().count(), 0);
+                assert_eq!(op.block_scaling_config().unwrap(), None);
+                assert_eq!(op.sparsity_config().unwrap(), None);
                 assert_eq!(op.operands().collect::<Result<Vec<_>, _>>().unwrap().len(), 2);
                 assert_eq!(op.results().collect::<Result<Vec<_>, _>>().unwrap().len(), 1);
 
@@ -2374,6 +2453,75 @@ mod tests {
                         allow_imprecise_accumulation = true\
                       > : (tensor<2x2x2xi64>, tensor<2x2x2xi64>) -> tensor<2x2x2xi64>
                     return %0 : tensor<2x2x2xi64>
+                  }
+                }
+            "},
+        );
+    }
+
+    #[test]
+    fn test_dot_general_with_scaled_sparse_input() {
+        let context = Context::new();
+        let location = context.unknown_location();
+        let module = context.module(location).unwrap();
+        let f32 = context.float32_type();
+        let lhs = context.tensor_type(f32, &[Size::Static(2), Size::Static(2)], None, location).unwrap();
+        let rhs = context.tensor_type(f32, &[Size::Static(8), Size::Static(4)], None, location).unwrap();
+        let scale = context.tensor_type(f32, &[Size::Static(2), Size::Static(1)], None, location).unwrap();
+        let metadata = context
+            .tensor_type(context.i16_type(), &[Size::Static(2), Size::Static(1)], None, location)
+            .unwrap();
+        let result = context.tensor_type(f32, &[Size::Static(2), Size::Static(4)], None, location).unwrap();
+        let mut block = context.block(&[(lhs, location), (rhs, location), (scale, location), (metadata, location)]);
+        let ext = [block.argument(2).unwrap().into(), block.argument(3).unwrap().into()];
+        let scaling = context.stable_hlo_tensor_block_scaling_config(2, None, &[], &[], &[]).unwrap();
+        let block_scaling_config = Some(context.stable_hlo_block_scaling_config(Some(scaling), None).unwrap());
+        let sparsity = context.stable_hlo_tensor_sparsity_config(1, 4, 1, 2, 3).unwrap();
+        let sparsity_config = Some(context.stable_hlo_sparsity_config(Some(sparsity), None).unwrap());
+        let op = dot_general_with_extensions(
+            block.argument(0).unwrap(),
+            block.argument(1).unwrap(),
+            context.stable_hlo_dot_dimensions(&[], &[], &[1], &[0]).unwrap(),
+            None,
+            None,
+            &ext,
+            block_scaling_config,
+            sparsity_config,
+            result,
+            location,
+        )
+        .unwrap();
+        assert_eq!(op.extended_operands().collect::<Result<Vec<_>, _>>().unwrap(), ext);
+        assert_eq!(op.block_scaling_config().unwrap(), block_scaling_config);
+        assert_eq!(op.sparsity_config().unwrap(), sparsity_config);
+        let op = block.append_operation(op).unwrap();
+        block.append_operation(func::r#return(&[op.result(0).unwrap()], location).unwrap()).unwrap();
+        let function = func::func(
+            "extended_dot",
+            func::FuncAttributes {
+                arguments: vec![lhs.into(), rhs.into(), scale.into(), metadata.into()],
+                results: vec![result.into()],
+                ..Default::default()
+            },
+            block.try_into().unwrap(),
+            location,
+        )
+        .unwrap();
+        module.body().unwrap().append_operation(function).unwrap();
+        assert!(module.verify().unwrap());
+        assert_eq!(
+            module.to_string(),
+            indoc! {"
+                module {
+                  func.func @extended_dot(%arg0: tensor<2x2xf32>, %arg1: tensor<8x4xf32>, \
+                    %arg2: tensor<2x1xf32>, %arg3: tensor<2x1xi16>) -> tensor<2x4xf32> {
+                    %0 = stablehlo.dot_general %arg0, %arg1, [%arg2, %arg3], \
+                      contracting_dims = [1] x [0] {block_scaling_config = \
+                      #stablehlo.block_scaling_config<lhs = <scale_idx = 2>>, sparsity_config = \
+                      #stablehlo.sparsity_config<lhs = <num_non_zero = 1, block_size = 4, dimension = 1, \
+                      stride = 2, idx = 3>>} : (tensor<2x2xf32>, tensor<8x4xf32>, tensor<2x1xf32>, \
+                      tensor<2x1xi16>) -> tensor<2x4xf32>
+                    return %0 : tensor<2x4xf32>
                   }
                 }
             "},

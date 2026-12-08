@@ -119,6 +119,10 @@ pub enum FfiBufferType {
     /// more than would be expected given the number of exponent bits (i.e., bias set to `16`).
     F8E5M2FNUZ,
 
+    /// Unsigned 8-bit floating-point values with 5 exponent bits, 3 mantissa bits, and an exponent bias of 15.
+    /// The all-ones bit pattern encodes NaN. Every other bit pattern encodes a finite nonnegative value.
+    F8E5M3FNU,
+
     /// [`FfiBufferType`] that represents 8-bit floating-point values that are represented using a
     /// [microscaling](https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf)
     /// format with 8 exponent bits and no mantissa or sign bits. Only unsigned finite values are supported
@@ -179,6 +183,7 @@ impl FfiBufferType {
             ffi::XLA_FFI_DataType_F8E4M3B11FNUZ => Self::F8E4M3B11FNUZ,
             ffi::XLA_FFI_DataType_F8E5M2 => Self::F8E5M2,
             ffi::XLA_FFI_DataType_F8E5M2FNUZ => Self::F8E5M2FNUZ,
+            ffi::XLA_FFI_DataType_F8E5M3FNU => Self::F8E5M3FNU,
             ffi::XLA_FFI_DataType_F8E8M0FNU => Self::F8E8M0FNU,
             ffi::XLA_FFI_DataType_BF16 => Self::BF16,
             ffi::XLA_FFI_DataType_F16 => Self::F16,
@@ -219,6 +224,7 @@ impl FfiBufferType {
             Self::F8E4M3B11FNUZ => ffi::XLA_FFI_DataType_F8E4M3B11FNUZ,
             Self::F8E5M2 => ffi::XLA_FFI_DataType_F8E5M2,
             Self::F8E5M2FNUZ => ffi::XLA_FFI_DataType_F8E5M2FNUZ,
+            Self::F8E5M3FNU => ffi::XLA_FFI_DataType_F8E5M3FNU,
             Self::F8E8M0FNU => ffi::XLA_FFI_DataType_F8E8M0FNU,
             Self::BF16 => ffi::XLA_FFI_DataType_BF16,
             Self::F16 => ffi::XLA_FFI_DataType_F16,
@@ -259,6 +265,7 @@ impl FfiBufferType {
             "f8e4m3b11fnuz" => Ok(Self::F8E4M3B11FNUZ),
             "f8e5m2" => Ok(Self::F8E5M2),
             "f8e5m2fnuz" => Ok(Self::F8E5M2FNUZ),
+            "f8e5m3fnu" => Ok(Self::F8E5M3FNU),
             "f8e8m0fnu" => Ok(Self::F8E8M0FNU),
             "bf16" => Ok(Self::BF16),
             "f16" => Ok(Self::F16),
@@ -298,6 +305,7 @@ impl FfiBufferType {
             crate::protos::BufferType::F8E4M3B11FNUZ => Self::F8E4M3B11FNUZ,
             crate::protos::BufferType::F8E5M2 => Self::F8E5M2,
             crate::protos::BufferType::F8E5M2FNUZ => Self::F8E5M2FNUZ,
+            crate::protos::BufferType::F8E5M3FNU => Self::F8E5M3FNU,
             crate::protos::BufferType::F8E8M0FNU => Self::F8E8M0FNU,
             crate::protos::BufferType::BF16 => Self::BF16,
             crate::protos::BufferType::F16 => Self::F16,
@@ -337,6 +345,7 @@ impl FfiBufferType {
             Self::F8E4M3B11FNUZ => crate::protos::BufferType::F8E4M3B11FNUZ,
             Self::F8E5M2 => crate::protos::BufferType::F8E5M2,
             Self::F8E5M2FNUZ => crate::protos::BufferType::F8E5M2FNUZ,
+            Self::F8E5M3FNU => crate::protos::BufferType::F8E5M3FNU,
             Self::F8E8M0FNU => crate::protos::BufferType::F8E8M0FNU,
             Self::BF16 => crate::protos::BufferType::BF16,
             Self::F16 => crate::protos::BufferType::F16,
@@ -376,6 +385,7 @@ impl Display for FfiBufferType {
             Self::F8E4M3B11FNUZ => "f8e4m3b11fnuz",
             Self::F8E5M2 => "f8e5m2",
             Self::F8E5M2FNUZ => "f8e5m2fnuz",
+            Self::F8E5M3FNU => "f8e5m3fnu",
             Self::F8E8M0FNU => "f8e8m0fnu",
             Self::BF16 => "bf16",
             Self::F16 => "f16",
@@ -492,6 +502,7 @@ pub(crate) mod ffi {
     pub const XLA_FFI_DataType_F8E4M3FNUZ: XLA_FFI_DataType = 25;
     pub const XLA_FFI_DataType_F4E2M1FN: XLA_FFI_DataType = 32;
     pub const XLA_FFI_DataType_F8E8M0FNU: XLA_FFI_DataType = 33;
+    pub const XLA_FFI_DataType_F8E5M3FNU: XLA_FFI_DataType = 37;
 
     #[repr(C)]
     pub struct XLA_FFI_Buffer {
@@ -538,6 +549,7 @@ mod tests {
             FfiBufferType::F8E4M3B11FNUZ,
             FfiBufferType::F8E5M2,
             FfiBufferType::F8E5M2FNUZ,
+            FfiBufferType::F8E5M3FNU,
             FfiBufferType::F8E8M0FNU,
             FfiBufferType::BF16,
             FfiBufferType::F16,

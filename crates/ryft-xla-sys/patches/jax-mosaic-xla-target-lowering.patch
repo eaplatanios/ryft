@@ -1,0 +1,72 @@
+diff --git a/jaxlib/mosaic/gpu/BUILD b/jaxlib/mosaic/gpu/BUILD
+--- a/jaxlib/mosaic/gpu/BUILD
++++ b/jaxlib/mosaic/gpu/BUILD
+@@ -136,5 +136,5 @@
+         "@llvm-project//mlir:UBToLLVM",
+         "@llvm-project//mlir:VectorDialect",
+-        "@xla//xla/service/gpu/llvm_gpu_backend:nvptx_libdevice_path",
++        "@xla//xla/backends/gpu/target_lowering:nvptx_libdevice_path",
+     ],
+ )
+@@ -202,5 +202,6 @@
+         "@llvm-project//mlir:VectorDialect",
+         "@xla//xla/mosaic:pass_boilerplate",
+-        "@xla//xla/service/gpu/llvm_gpu_backend:load_ir_module",
++        "@xla//xla/backends/gpu/target_lowering:load_ir_module",
++        "@xla//xla/service/llvm_ir:llvm_command_line_options",
+         "@xla//xla/stream_executor/cuda:compilation_options",
+         "@xla//xla/stream_executor/cuda:compilation_provider",
+@@ -413,5 +414,5 @@
+         "@xla//xla/ffi/api:c_api",
+         "@xla//xla/ffi/api:record_api",
+-        "@xla//xla/service/gpu/llvm_gpu_backend:nvptx_libdevice_path",
++        "@xla//xla/backends/gpu/target_lowering:nvptx_libdevice_path",
+         "@xla//xla/service/llvm_ir:llvm_command_line_options",
+         "@xla//xla/stream_executor:device_address_allocator",
+diff --git a/jaxlib/mosaic/gpu/custom_call.cc b/jaxlib/mosaic/gpu/custom_call.cc
+--- a/jaxlib/mosaic/gpu/custom_call.cc
++++ b/jaxlib/mosaic/gpu/custom_call.cc
+@@ -163,5 +163,5 @@
+ #include "xla/ffi/record_ffi.h"
+ #include "xla/ffi/type_registry.h"
+-#include "xla/service/gpu/llvm_gpu_backend/nvptx_libdevice_path.h"
++#include "xla/backends/gpu/target_lowering/nvptx_libdevice_path.h"
+ #include "xla/service/llvm_ir/llvm_command_line_options.h"
+ #include "xla/status_macros.h"
+@@ -900,2 +900,4 @@
++  // NVPTX registers its command line options during target initialization.
++  mosaic::gpu::EnsureLLVMNVPTXTargetIsRegistered();
+   // Use `div.full` for float32 division---this generates better SASS.
+   const std::vector<std::string> llvm_cl_options{"-nvptx-prec-divf32=1"};
+@@ -906,3 +908,2 @@
+   // outside state/non-deterministic.
+   xla::llvm_ir::LLVMCommandLineOptionsLock llvm_lock(llvm_cl_options);
+-  mosaic::gpu::EnsureLLVMNVPTXTargetIsRegistered();
+diff --git a/jaxlib/mosaic/gpu/gpu_module_to_assembly.cc b/jaxlib/mosaic/gpu/gpu_module_to_assembly.cc
+--- a/jaxlib/mosaic/gpu/gpu_module_to_assembly.cc
++++ b/jaxlib/mosaic/gpu/gpu_module_to_assembly.cc
+@@ -49,3 +49,4 @@
+ #include "mlir/Target/LLVM/ModuleToObject.h"
+ #include "xla/mosaic/pass_boilerplate.h"
+-#include "xla/service/gpu/llvm_gpu_backend/load_ir_module.h"
++#include "xla/backends/gpu/target_lowering/load_ir_module.h"
++#include "xla/service/llvm_ir/llvm_command_line_options.h"
+@@ -70,5 +71,9 @@
+                    ::mlir::NVVM::NVVMTargetAttr target,
+                    std::vector<std::string> libraries_to_link)
++      // XLA parses NVPTX options into this context while holding its options lock.
+       : ModuleToObject(*gpu_module, target.getTriple(), target.getChip(),
+-                       target.getFeatures(), target.getO()),
++                       target.getFeatures(), target.getO(),
++                       /*initialLlvmIRCallback=*/{}, /*linkedLlvmIRCallback=*/{},
++                       /*optimizedLlvmIRCallback=*/{}, /*isaCallback=*/{},
++                       &xla::llvm_ir::LLVMCommandLineOptionsLock::GetLibraryOptions()),
+         libraries_to_link_(std::move(libraries_to_link)) {};
+diff --git a/jaxlib/mosaic/gpu/gpu_module_to_assembly_test.cc b/jaxlib/mosaic/gpu/gpu_module_to_assembly_test.cc
+--- a/jaxlib/mosaic/gpu/gpu_module_to_assembly_test.cc
++++ b/jaxlib/mosaic/gpu/gpu_module_to_assembly_test.cc
+@@ -64,3 +64,3 @@
+ #include "mlir/Target/LLVMIR/Dialect/NVVM/NVVMToLLVMIRTranslation.h"
+ #include "jaxlib/mosaic/dialect/gpu/mosaic_gpu.h"
+-#include "xla/service/gpu/llvm_gpu_backend/nvptx_libdevice_path.h"
++#include "xla/backends/gpu/target_lowering/nvptx_libdevice_path.h"

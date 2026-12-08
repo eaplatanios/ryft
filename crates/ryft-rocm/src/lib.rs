@@ -1,4 +1,4 @@
-//! Concrete HIP 7.13 HSACO loading and asynchronous kernel submission.
+//! Concrete HIP HSACO loading and asynchronous kernel submission.
 //!
 //! The caller owns device allocations, streams and execution completion. The launcher retains loaded modules and
 //! their primary contexts until synchronized eviction or shutdown. It creates neither streams nor outer buffers.

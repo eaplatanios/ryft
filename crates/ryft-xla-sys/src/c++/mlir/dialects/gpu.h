@@ -68,6 +68,10 @@ RYFT_XLA_SYS_EXPORT MlirAttribute mlirGpuKernelTableAttrGet(
 
 RYFT_XLA_SYS_EXPORT bool mlirAttributeIsAGpuSelectObjectAttr(MlirAttribute attribute);
 RYFT_XLA_SYS_EXPORT MlirAttribute mlirGpuSelectObjectAttrGet(MlirContext context, MlirAttribute target);
+RYFT_XLA_SYS_EXPORT MlirAttribute mlirGpuSelectObjectAttrGetWithPriority(
+    MlirContext context, MlirAttribute target, uint16_t priority);
+RYFT_XLA_SYS_EXPORT MlirAttribute mlirGpuSelectObjectAttrGetTarget(MlirAttribute attribute);
+RYFT_XLA_SYS_EXPORT uint16_t mlirGpuSelectObjectAttrGetPriority(MlirAttribute attribute);
 
 RYFT_XLA_SYS_EXPORT bool mlirAttributeIsAGpuEnumAttr(MlirAttribute attribute, enum MlirGpuEnumAttribute kind);
 RYFT_XLA_SYS_EXPORT MlirAttribute mlirGpuEnumAttrGet(

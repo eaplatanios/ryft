@@ -153,8 +153,8 @@ impl LowerableOperation for SortOperation {
 /// Canonicalizes one scalar floating-point sort key `value` of `data_type` inside a sort comparator for
 /// [`SortOrdering::Canonical`]. Negative zero becomes positive zero and every NaN becomes the same positive quiet NaN,
 /// so that the subsequent `TOTALORDER` comparisons treat signed zeros as equal and all NaNs as equal and greater than
-/// `+∞`. A step is omitted when `data_type` cannot need it. The `fnuz` formats and `f8e8m0fnu` have no negative zero,
-/// while the `f4`/`f6` formats have no NaN and the `fnuz` formats and `f8e8m0fnu` have a single NaN encoding.
+/// `+∞`. The `fnuz` and unsigned float8 formats each have a single NaN encoding and no negative zero. The `f4` and
+/// `f6` formats have no NaN encoding.
 fn lower_canonical_sort_key<'b, 'c: 'b, 't: 'c>(
     value: ValueRef<'b, 'c, 't>,
     data_type: DataType,
@@ -163,7 +163,11 @@ fn lower_canonical_sort_key<'b, 'c: 'b, 't: 'c>(
 ) -> Result<ValueRef<'b, 'c, 't>, Error> {
     let (has_negative_zero, has_multiple_nan_encodings) = match data_type {
         DataType::F4E2M1FN | DataType::F6E2M3FN | DataType::F6E3M2FN => (true, false),
-        DataType::F8E4M3FNUZ | DataType::F8E4M3B11FNUZ | DataType::F8E5M2FNUZ | DataType::F8E8M0FNU => (false, false),
+        DataType::F8E4M3FNUZ
+        | DataType::F8E4M3B11FNUZ
+        | DataType::F8E5M2FNUZ
+        | DataType::F8E5M3FNU
+        | DataType::F8E8M0FNU => (false, false),
         _ => (true, true),
     };
 

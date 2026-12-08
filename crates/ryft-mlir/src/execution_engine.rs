@@ -190,6 +190,9 @@ impl ExecutionEngine {
         enable_object_dump: bool,
         enable_pic: bool,
     ) -> Self {
+        // MLIR registers builtin and LLVM translations when creating an engine. Register the remaining translations
+        // here so modules using OpenMP can still be compiled without a separate registration step.
+        module.context().register_all_llvm_translations();
         Self {
             handle: unsafe {
                 mlirExecutionEngineCreate(

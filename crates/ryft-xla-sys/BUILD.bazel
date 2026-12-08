@@ -4,6 +4,7 @@ load("@llvm-project//mlir:tblgen.bzl", "gentbl_cc_library")
 load("@local_config_cuda//cuda:build_defs.bzl", "if_cuda_is_configured")
 load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
+load("@rules_cc//cc:cc_static_library.bzl", "cc_static_library")
 load("@rules_python//python:defs.bzl", "py_binary", "py_test")
 load("@xla//xla/tsl:tsl.bzl", "tsl_copts")
 load("//bazel:archive.bzl", "build_archive", "extract_headers")
@@ -61,7 +62,7 @@ TRITON_COMPILER_DEPENDENCIES = [
     "@triton//:TritonDialects",
     "@xla//xla:debug_options_flags",
     "@xla//xla/backends/gpu/codegen/triton:compilation_pipeline",
-    "@xla//xla/service/gpu/llvm_gpu_backend:amdgpu_backend",
+    "@xla//xla/backends/gpu/target_lowering:amdgpu_backend",
     "@xla//xla/service/gpu:target_constants",
     "@xla//xla/stream_executor/cuda:cuda_compute_capability",
     "@xla//xla/stream_executor/rocm:rocm_compute_capability",
@@ -86,6 +87,10 @@ XLA_DEPENDENCIES = [
     "@llvm-project//mlir:CAPIEmitC",
     "@llvm-project//mlir:CAPIExecutionEngine",
     "@llvm-project//mlir:CAPIGPU",
+    "@llvm-project//mlir:CAPIGPUNVVMPasses",
+    "@llvm-project//mlir:CAPIGPUROCDLPasses",
+    "@llvm-project//mlir:CAPIGPUSPIRVPasses",
+    "@llvm-project//mlir:CAPIGPUXeVMPasses",
     "@llvm-project//mlir:CAPIIndex",
     "@llvm-project//mlir:CAPIInterfaces",
     "@llvm-project//mlir:CAPIIR",
@@ -118,10 +123,12 @@ XLA_DEPENDENCIES = [
     "@llvm-project//mlir:ShapeDialect",
     "@llvm-project//mlir:Support",
     "@llvm-project//mlir:UBDialect",
+    "@shardy//shardy/dialect/sdy/transforms/common:op_properties",
     "@shardy//shardy/integrations/c:sdy_capi",
     "@stablehlo//:chlo_capi",
     "@stablehlo//:stablehlo_capi",
     "@stablehlo//:stablehlo_dialect_capi",
+    "@stablehlo//:stablehlo_ops",
     "@stablehlo//:vhlo_capi",
     "@xla//xla/ffi/api:c_api",
     "@xla//xla/mlir_hlo:CAPI",
@@ -148,7 +155,7 @@ XLA_DEPENDENCIES = [
     "//conditions:default": [":triton_tt_dialect"],
 }) + if_cuda_is_configured([
     "@local_config_cuda//cuda:cuda_headers",
-    "@xla//xla/service/gpu/llvm_gpu_backend:nvptx_backend",
+    "@xla//xla/backends/gpu/target_lowering:nvptx_backend",
     "@xla//xla/stream_executor/cuda:subprocess_compilation",
 ])
 
@@ -278,13 +285,8 @@ cc_library(
         "@triton//:include/triton/Dialect/Triton/IR/DiscardableAttributes.h",
         "@triton//:include/triton/Dialect/Triton/IR/Interfaces.h",
         "@triton//:include/triton/Dialect/Triton/IR/OpInterfaces.h",
-        "@triton//:include/triton/Dialect/Triton/IR/Traits.h",
         "@triton//:include/triton/Dialect/Triton/IR/Types.h",
         "@triton//:include/triton/Dialect/Triton/IR/Utility.h",
-    ],
-    copts = [
-        "-Iexternal/triton/include",
-        "-I$(BINDIR)/external/triton/include",
     ],
     deps = [
         "@llvm-project//llvm:Support",
@@ -304,6 +306,7 @@ cc_library(
         "@llvm-project//mlir:TensorDialect",
         "@llvm-project//mlir:Transforms",
         "@llvm-project//mlir:UBDialect",
+        "@triton//:TritonTraitsHeader",
         "@triton//:triton_attr_inc_gen",
         "@triton//:triton_canonicalize_inc_gen",
         "@triton//:triton_dialect_inc_gen",
@@ -331,7 +334,9 @@ cc_library(
         "src/c++/mlir/dialects/mosaic_tpu.cc",
         "src/c++/mlir/dialects/nvgpu.cc",
         "src/c++/mlir/dialects/shape.cc",
+        "src/c++/mlir/dialects/shardy.cc",
         "src/c++/mlir/dialects/sparse_tensor.cc",
+        "src/c++/mlir/dialects/stable_hlo.cc",
         "src/c++/mlir/dialects/transform.cc",
         "src/c++/mlir/dialects/triton.cc",
         "src/c++/mlir/dialects/triton_gpu.cc",
@@ -352,7 +357,9 @@ cc_library(
         "src/c++/mlir/dialects/mosaic_tpu.h",
         "src/c++/mlir/dialects/nvgpu.h",
         "src/c++/mlir/dialects/shape.h",
+        "src/c++/mlir/dialects/shardy.h",
         "src/c++/mlir/dialects/sparse_tensor.h",
+        "src/c++/mlir/dialects/stable_hlo.h",
         "src/c++/mlir/dialects/transform.h",
         "src/c++/mlir/dialects/triton.h",
         "src/c++/mlir/dialects/triton_gpu.h",
@@ -360,10 +367,7 @@ cc_library(
         "src/c++/profiler.h",
         "src/c++/triton_compiler.h",
     ],
-    copts = tsl_copts() + [
-        "-Iexternal/triton/include",
-        "-I$(BINDIR)/external/triton/include",
-    ],
+    copts = tsl_copts(),
     local_defines = select({
         "@local_config_cuda//:is_cuda_enabled": ["RYFT_TRITON_COMPILER=1", "RYFT_TRITON_CUDA=1"],
         "@local_config_rocm//rocm:using_hipcc": ["RYFT_TRITON_COMPILER=1"],

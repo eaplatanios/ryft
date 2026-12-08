@@ -6,11 +6,12 @@ use half::{bf16, f16};
 use crate::extensions::ffi::buffers::ffi::{
     XLA_FFI_DataType, XLA_FFI_DataType_BF16, XLA_FFI_DataType_C64, XLA_FFI_DataType_C128, XLA_FFI_DataType_F4E2M1FN,
     XLA_FFI_DataType_F8E3M4, XLA_FFI_DataType_F8E4M3, XLA_FFI_DataType_F8E4M3B11FNUZ, XLA_FFI_DataType_F8E4M3FN,
-    XLA_FFI_DataType_F8E4M3FNUZ, XLA_FFI_DataType_F8E5M2, XLA_FFI_DataType_F8E5M2FNUZ, XLA_FFI_DataType_F8E8M0FNU,
-    XLA_FFI_DataType_F16, XLA_FFI_DataType_F32, XLA_FFI_DataType_F64, XLA_FFI_DataType_PRED, XLA_FFI_DataType_S1,
-    XLA_FFI_DataType_S2, XLA_FFI_DataType_S4, XLA_FFI_DataType_S8, XLA_FFI_DataType_S16, XLA_FFI_DataType_S32,
-    XLA_FFI_DataType_S64, XLA_FFI_DataType_TOKEN, XLA_FFI_DataType_U1, XLA_FFI_DataType_U2, XLA_FFI_DataType_U4,
-    XLA_FFI_DataType_U8, XLA_FFI_DataType_U16, XLA_FFI_DataType_U32, XLA_FFI_DataType_U64,
+    XLA_FFI_DataType_F8E4M3FNUZ, XLA_FFI_DataType_F8E5M2, XLA_FFI_DataType_F8E5M2FNUZ, XLA_FFI_DataType_F8E5M3FNU,
+    XLA_FFI_DataType_F8E8M0FNU, XLA_FFI_DataType_F16, XLA_FFI_DataType_F32, XLA_FFI_DataType_F64,
+    XLA_FFI_DataType_PRED, XLA_FFI_DataType_S1, XLA_FFI_DataType_S2, XLA_FFI_DataType_S4, XLA_FFI_DataType_S8,
+    XLA_FFI_DataType_S16, XLA_FFI_DataType_S32, XLA_FFI_DataType_S64, XLA_FFI_DataType_TOKEN, XLA_FFI_DataType_U1,
+    XLA_FFI_DataType_U2, XLA_FFI_DataType_U4, XLA_FFI_DataType_U8, XLA_FFI_DataType_U16, XLA_FFI_DataType_U32,
+    XLA_FFI_DataType_U64,
 };
 use crate::extensions::ffi::errors::FfiError;
 use crate::extensions::ffi::handlers::FfiCallFrame;
@@ -43,6 +44,7 @@ pub enum FfiScalar {
     F8E4M3B11FNUZ(u8),
     F8E5M2(u8),
     F8E5M2FNUZ(u8),
+    F8E5M3FNU(u8),
     F8E8M0FNU(u8),
     BF16(bf16),
     F16(f16),
@@ -88,6 +90,7 @@ impl FfiScalar {
                 XLA_FFI_DataType_F8E4M3B11FNUZ => Ok(Self::F8E4M3B11FNUZ(Self::parse_value::<u8>(value, r#type)?)),
                 XLA_FFI_DataType_F8E5M2 => Ok(Self::F8E5M2(Self::parse_value::<u8>(value, r#type)?)),
                 XLA_FFI_DataType_F8E5M2FNUZ => Ok(Self::F8E5M2FNUZ(Self::parse_value::<u8>(value, r#type)?)),
+                XLA_FFI_DataType_F8E5M3FNU => Ok(Self::F8E5M3FNU(Self::parse_value::<u8>(value, r#type)?)),
                 XLA_FFI_DataType_F8E8M0FNU => Ok(Self::F8E8M0FNU(Self::parse_value::<u8>(value, r#type)?)),
                 XLA_FFI_DataType_BF16 => Ok(Self::BF16(bf16::from_bits(Self::parse_value::<u16>(value, r#type)?))),
                 XLA_FFI_DataType_F16 => Ok(Self::F16(f16::from_bits(Self::parse_value::<u16>(value, r#type)?))),
@@ -212,6 +215,7 @@ impl<'o> FfiArray<'o> {
             | XLA_FFI_DataType_F8E4M3B11FNUZ
             | XLA_FFI_DataType_F8E5M2
             | XLA_FFI_DataType_F8E5M2FNUZ
+            | XLA_FFI_DataType_F8E5M3FNU
             | XLA_FFI_DataType_F8E8M0FNU => size_of::<u8>(),
             XLA_FFI_DataType_BF16 | XLA_FFI_DataType_F16 => size_of::<u16>(),
             XLA_FFI_DataType_F32 => size_of::<f32>(),
