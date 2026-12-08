@@ -879,8 +879,6 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Canonical operation name for [`WindowMaskOperation`].
 pub const WINDOW_MASK_OPERATION_NAME: &str = "window_mask";
 
@@ -889,19 +887,18 @@ pub const WINDOW_MASK_OPERATION_NAME: &str = "window_mask";
 /// have a physical element data type and a static shape, and the output is a dense Boolean array with the shape,
 /// memory placement, dimension sharding, reduced axes, and manual variation of that selected referent view, without
 /// any pending reduction state, which is true exactly at the valid elements. A parameter window with
-/// [`BoundaryPolicy::Masked`](crate::mappings::BoundaryPolicy::Masked) is a fixed size tile whose elements beyond the
-/// edge of the full array are invalid padding at edge grid points, so its mask is false at those elements. Every
-/// element of every other reference (e.g., an in-bounds parameter window or scratch storage) is valid, so its mask is
-/// true everywhere.
+/// [`BoundaryPolicy::Masked`](crate::BoundaryPolicy::Masked) is a fixed size tile whose elements beyond the edge of the
+/// full array are invalid padding at edge grid points, so its mask is `false` at those elements. Every element of every
+/// other reference (e.g., an in-bounds parameter window or scratch storage) is valid, so its mask is `true` everywhere.
 ///
 /// This operation reads and writes no storage, so it declares no reference effects and its reference input is not a
 /// reference access. It is therefore legal before anything is written to a write-only output, it never conflicts with
 /// a pending [`AsyncCopyOperation`], and it is not an unmasked access of a padded window. Its output is the canonical
 /// mask of a [`MaskedStoreOperation`] that initializes a whole masked window, which is the Triton idiom
 /// `tl.store(pointer, value, mask=in_bounds_mask)`. The initialization analysis of
-/// [`validate_kernel_initialization`](crate::initialization::validate_kernel_initialization) credits such a store as a
-/// definite write of the whole reference. Like [`ScratchOperation`], this operation is meaningful only in a qualified
-/// kernel invocation, because window validity depends on the grid point.
+/// [`validate_kernel_initialization`](crate::validate_kernel_initialization) credits such a store as a definite write
+/// of the whole reference. Like [`ScratchOperation`], this operation is meaningful only in a qualified kernel
+/// invocation, because window validity depends on the grid point.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WindowMaskOperation {
@@ -912,7 +909,6 @@ pub struct WindowMaskOperation {
 
 impl WindowMaskOperation {
     /// Creates a window validity query for the whole reference.
-    #[inline]
     pub const fn new() -> Self {
         Self { transforms: Vec::new() }
     }
@@ -932,6 +928,7 @@ impl WindowMaskOperation {
 }
 
 impl Display for WindowMaskOperation {
+    #[inline]
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.render(formatter, 0)
     }
@@ -940,6 +937,7 @@ impl Display for WindowMaskOperation {
 impl Operation for WindowMaskOperation {
     type Type = ArrayIrType;
 
+    #[inline]
     fn name(&self) -> &'static str {
         WINDOW_MASK_OPERATION_NAME
     }
@@ -950,40 +948,49 @@ impl Operation for WindowMaskOperation {
         region_interfaces: &[RegionInterface<ArrayIrType>],
     ) -> Result<Vec<ArrayIrType>, TypeError> {
         let binding_count = self.transforms.iter().map(|transform| transform.binding_count()).sum::<usize>();
+
         check_count!("input", input_types, 1 + binding_count, TypeError);
         check_count!("region", region_interfaces, 0, TypeError);
+
         let ArrayIrType::Reference(reference) = &input_types[0] else {
             return Err(TypeError::invalid(format!(
-                "`{WINDOW_MASK_OPERATION_NAME}` input type `{}` must be an array reference",
-                input_types[0],
+                "`{}` input type `{}` must be an array reference",
+                WINDOW_MASK_OPERATION_NAME, input_types[0],
             )));
         };
+
         if matches!(reference.referent().data_type(), DataType::Token | DataType::Zero) {
             return Err(TypeError::invalid(format!(
-                "`{WINDOW_MASK_OPERATION_NAME}` referent element data type `{}` must be physical",
+                "`{}` referent element data type `{}` must be physical",
+                WINDOW_MASK_OPERATION_NAME,
                 reference.referent().data_type(),
             )));
         }
+
         let referent = infer_reference_view_type(
             reference.referent(),
             &self.transforms,
             &input_types[1..].iter().collect::<Vec<_>>(),
             ReferenceAccessMode::Read,
         )?;
+
         if referent.static_shape().is_none() {
             return Err(TypeError::invalid(format!(
                 "`{WINDOW_MASK_OPERATION_NAME}` referent type `{referent}` must have a static shape",
             )));
         }
+
         let sharding = referent
             .sharding()
             .map(|sharding| sharding.clone().with_unreduced_axes(Vec::<String>::new()))
             .transpose()
             .map_err(|error| TypeError::invalid(error.to_string()))?;
+
         let output_type = ArrayType::new(DataType::Boolean, referent.shape().clone())
             .with_memory(referent.memory())
             .with_sharding(sharding)
             .map_err(|error| TypeError::invalid(error.to_string()))?;
+
         Ok(vec![output_type.into()])
     }
 
@@ -1000,10 +1007,12 @@ impl Operation for WindowMaskOperation {
 impl ReferenceAccessOperation for WindowMaskOperation {
     type Transform = ArrayReferenceTransform;
 
+    #[inline]
     fn base_input_count(&self) -> usize {
         1
     }
 
+    #[inline]
     fn reference_access_descriptor(
         &self,
         _input_index: usize,
@@ -1018,7 +1027,7 @@ impl ReferenceAccessOperation for WindowMaskOperation {
         _transforms: Vec<ArrayReferenceTransform>,
     ) -> Result<Self, ProgramError> {
         Err(ProgramError::UnsupportedOperation {
-            message: format!("`{}` cannot replace the reference transforms at input {input_index}", self.name()),
+            message: format!("`{}` cannot replace the reference transforms at input {}", self.name(), input_index),
         })
     }
 }
@@ -1033,6 +1042,8 @@ impl<C: Domain<Type = ArrayIrType>> InterpretableOperation<C> for WindowMaskOper
         Err(ProgramError::custom(KernelMemoryError::RequiresKernelInvocation { operation: self.name() }))
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Canonical operation name for [`AsyncCopyOperation`].
 pub const ASYNC_COPY_OPERATION_NAME: &str = "async_copy";
