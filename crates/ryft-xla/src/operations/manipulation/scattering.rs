@@ -239,24 +239,46 @@ impl LowerableOperation for ScatterOperation {
                 .result(0)?
                 .as_ref()
         } else {
-            let combiner =
-                build_scatter_combiner_region(self.kind(), output_types[0].data_type(), mlir_context, location)?;
+            let element_type = output_types[0].data_type();
+            let combiner = build_scatter_combiner_region(self.kind(), element_type, mlir_context, location)?;
+
+            // XLA promotes an `E8M0` scatter's storage to `f32`. Its smallest encoding then reaches the combiner as
+            // an `f32` subnormal and can flush to zero before arithmetic. Scatter the byte encodings directly.
+            let (input, updates) = if element_type == DataType::F8E8M0FNU {
+                let input_type = input_types[0].clone().with_data_type(DataType::U8).lower(mlir_context, location)?;
+                let updates_type = input_types[2].clone().with_data_type(DataType::U8).lower(mlir_context, location)?;
+                let input =
+                    block.append_operation(stable_hlo::bitcast_convert(input_values[0], input_type, location)?)?;
+                let updates =
+                    block.append_operation(stable_hlo::bitcast_convert(input_values[2], updates_type, location)?)?;
+                (input.result(0)?.as_ref(), updates.result(0)?.as_ref())
+            } else {
+                (input_values[0], input_values[2])
+            };
 
             // Clipping can merge formerly unique indices and change their lexicographic order, and masked sentinels
             // likewise introduce duplicates. Do not propagate either promise through that normalization.
-            block
-                .append_operation(stable_hlo::scatter(
-                    &[input_values[0]],
-                    indices,
-                    &[input_values[2]],
-                    attribute,
-                    combiner,
-                    !adjust_indices && self.indices_are_sorted(),
-                    !adjust_indices && self.unique_indices(),
-                    location,
-                )?)?
-                .result(0)?
-                .as_ref()
+            let scatter = block.append_operation(stable_hlo::scatter(
+                &[input],
+                indices,
+                &[updates],
+                attribute,
+                combiner,
+                !adjust_indices && self.indices_are_sorted(),
+                !adjust_indices && self.unique_indices(),
+                location,
+            )?)?;
+
+            let result = scatter.result(0)?.as_ref();
+            if element_type == DataType::F8E8M0FNU {
+                let output_type = output_types[0].lower(mlir_context, location)?;
+                block
+                    .append_operation(stable_hlo::bitcast_convert(result, output_type, location)?)?
+                    .result(0)?
+                    .as_ref()
+            } else {
+                result
+            }
         };
 
         // Type inference gives the output type the requested sharding.
@@ -332,11 +354,28 @@ fn build_scatter_combiner_region<'c, 't>(
     location: LocationRef<'c, 't>,
 ) -> Result<DetachedRegion<'c, 't>, Error> {
     let scalar_tensor_type = ArrayType::scalar(element_type).lower(mlir_context, location)?;
-    let block = mlir_context.block(&[(scalar_tensor_type, location), (scalar_tensor_type, location)]);
+
+    let argument_type = if element_type == DataType::F8E8M0FNU {
+        ArrayType::scalar(DataType::U8).lower(mlir_context, location)?
+    } else {
+        scalar_tensor_type
+    };
+
+    let block = mlir_context.block(&[(argument_type, location), (argument_type, location)]);
+
     let mut region = mlir_context.region();
     let mut block_ref = region.append_block(block)?;
+
     let left = block_ref.argument(0)?.as_ref();
     let right = block_ref.argument(1)?.as_ref();
+    let (left, right) = if element_type == DataType::F8E8M0FNU {
+        let left = block_ref.append_operation(stable_hlo::bitcast_convert(left, scalar_tensor_type, location)?)?;
+        let right = block_ref.append_operation(stable_hlo::bitcast_convert(right, scalar_tensor_type, location)?)?;
+        (left.result(0)?.as_ref(), right.result(0)?.as_ref())
+    } else {
+        (left, right)
+    };
+
     let body_value = if element_type == DataType::Zero {
         left
     } else if matches!(element_type, DataType::I1 | DataType::U1) {
@@ -425,6 +464,15 @@ fn build_scatter_combiner_region<'c, 't>(
             let result = block_ref.append_operation(stable_hlo::convert(combined, scalar_tensor_type, location)?)?;
             result.result(0)?.as_ref()
         }
+    };
+
+    let body_value = if element_type == DataType::F8E8M0FNU {
+        block_ref
+            .append_operation(stable_hlo::bitcast_convert(body_value, argument_type, location)?)?
+            .result(0)?
+            .as_ref()
+    } else {
+        body_value
     };
 
     block_ref.append_operation(stable_hlo::r#return(&[body_value], location)?)?;
@@ -1540,6 +1588,23 @@ mod tests {
                     "{kind} over {data_type}",
                 );
             }
+        }
+
+        // Each quarter added to one rounds back to one. Narrowing only after both updates would round 1.5 to two.
+        // The two products of the smallest encoding with one-half must each round back to that encoding.
+        let input = replicated_array(&session, &mesh, DataType::F8E8M0FNU, &[4], &[0x7f, 0x00, 0x00, 0xff]);
+        let indices = replicated_array(&session, &mesh, DataType::I32, &[4, 1], &values_to_bytes(&[0i32, 0, 2, 2]));
+        let updates = replicated_array(&session, &mesh, DataType::F8E8M0FNU, &[4], &[0x7d, 0x7d, 0x7e, 0x7e]);
+        for (kind, expected) in [
+            (ScatterReductionKind::Add, [0x7f, 0x00, 0x7f, 0xff]),
+            (ScatterReductionKind::Mul, [0x7b, 0x00, 0x00, 0xff]),
+        ] {
+            assert_eq!(
+                input
+                    .scatter(&indices, &updates, &dimensions, kind, &ScatterOptions::default())?
+                    .copy_to_host_bytes()?,
+                expected,
+            );
         }
         Ok(())
     }

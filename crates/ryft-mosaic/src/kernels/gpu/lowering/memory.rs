@@ -284,10 +284,12 @@ impl<'c, 't> Lowering<'c, 't> {
         )?;
         self.tma_leader(block, |lowering, body| {
             let bytes = lowering.tma_i32(body, bytes as i32)?;
+            // The barrier address and transaction count are present. This arrival has no multicast mask or predicate.
+            let segments = lowering.context.dense_i32_array_attribute(&[1, 1, 0, 0])?;
             body.append_operation(nvvm::mbarrier_arrive_expect_tx(
                 &[barrier, bytes],
                 &[],
-                &[],
+                &[("operandSegmentSizes", segments.as_ref())],
                 false,
                 lowering.location,
             )?)?;
