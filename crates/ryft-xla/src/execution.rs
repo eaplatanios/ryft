@@ -288,8 +288,10 @@ impl Session {
         logical_inputs: impl IntoIterator<Item = Option<&'o Array>>,
         capture_count: usize,
     ) -> Result<(), Error> {
-        let foreign = |input: Option<&Array>| input.is_some_and(|input| !std::ptr::eq(input.client(), self.client()));
-        match logical_inputs.into_iter().position(foreign) {
+        match logical_inputs
+            .into_iter()
+            .position(|input| input.is_some_and(|input| !std::ptr::eq(input.client(), self.client())))
+        {
             Some(index) => Err(Error::Execution(ExecutionError::InputClientMismatch {
                 position: BoundaryPosition::from_logical_input(index, capture_count),
             })),
@@ -297,19 +299,15 @@ impl Session {
         }
     }
 
-    // TODO(eaplatanios): Review from here onwards.
-
     /// Enqueues a stateless `program` and returns its possibly still pending flat outputs together with the fence of
-    /// the whole execution, which also reports a failure of the producer of an input (refer to
-    /// `Self::submit_executable`). Programs with external reference state must flow through the stateful call
-    /// surface instead, which owns the reference transaction and the hidden outputs that carry final reference states.
-    ///
-    /// The backend may execute inline or return pending arrays and a completion fence. This function adds no wait
-    /// solely because public outputs are empty. Bounded dynamic boundaries can introduce additional waits. Inputs
-    /// below their bounds are padded to those bounds before launch (refer to
-    /// `Self::materialize_bounded_dynamic_inputs`), and each dynamic output reads its hidden extent scalar before
-    /// constructing the logical output type. Erased inputs of the zero data type await producer completion before
-    /// launch because they have no physical buffer to carry that dependency.
+    /// the whole execution, which also reports a failure of the producer of an input. Programs with external reference
+    /// state must flow through the stateful call surface instead, which owns the reference transaction and the hidden
+    /// outputs that carry final reference states. The backend may execute inline or return pending arrays and a
+    /// completion fence. This function adds no wait solely because public outputs are empty. Bounded dynamic boundaries
+    /// can introduce additional waits. Inputs below their bounds are padded to those bounds before launch, and each
+    /// dynamic output reads its hidden extent scalar before constructing the logical output type. Erased inputs of the
+    /// zero data type await producer completion before launch because they have no physical buffer to carry that
+    /// dependency.
     pub(crate) fn execute_async_using_arrays(
         &self,
         program: &CompiledProgram,
@@ -317,73 +315,6 @@ impl Session {
     ) -> Result<Execution<Vec<Array>>, Error> {
         self.execute_with_profiler_using_arrays(program, logical_inputs, None::<fn(&Session) -> Option<()>>, || {})
             .0
-    }
-
-    /// Submits a stateless `program` as [`Self::execute_async_using_arrays`] does and, when `start_profiler` is given,
-    /// starts a profiler right before the submission to PJRT. The profiled submission first waits for the producer
-    /// execution fences, the addressable input shard buffers, and the ordered predecessor tokens of this process, so
-    /// that the profiler observes only this execution. It does not wait for the send fences of outgoing arrays, which
-    /// depend on other processes. `start_profiler` runs only when all of those inputs succeeded. The executable is
-    /// submitted even when one failed, so the processes that take part in its collectives are never left waiting and
-    /// the failure reaches the outputs as it does without a profiler.
-    ///
-    /// `after_submission` runs synchronously on this thread, exactly once, right after PJRT accepts the submission and
-    /// before the outputs are reconstructed. It does not run for a call that fails before that, so it tells such a
-    /// call from one that fails while it reconstructs the outputs of submitted work.
-    ///
-    /// Returns the submission together with whatever `start_profiler` returned, so that the caller can stop a started
-    /// profiler on every path, including a submission that failed after the profiler started.
-    pub(crate) fn execute_with_profiler_using_arrays<P, F>(
-        &self,
-        program: &CompiledProgram,
-        logical_inputs: Vec<Array>,
-        start_profiler: Option<F>,
-        after_submission: impl FnOnce(),
-    ) -> (Result<Execution<Vec<Array>>, Error>, Option<P>)
-    where
-        F: FnOnce(&Session) -> Option<P>,
-    {
-        // Public call surfaces screen stateful programs out before reaching this entry point, because only the
-        // stateful call path owns holder leases and pending generations. A stateful program arriving here must
-        // therefore already carry state values as plain arrays (e.g., as ABI tests do), and its hidden outputs that
-        // carry final reference states are returned verbatim.
-        let mut profiler_state = None;
-        let result = (|| -> Result<Execution<Vec<Array>>, Error> {
-            let mut resources = self.prepare_execution_resources(program)?;
-            let prepared = self.prepare_execution(program, logical_inputs, &[])?;
-            let output_commitment = prepared.output_commitment;
-            let input_fences = prepared.input_fences();
-            let (arguments, input_refinements) = prepared.into_arguments()?;
-            let submission = self.prepare_submission(program, input_fences, &[])?;
-            if let Some(start_profiler) = start_profiler
-                && wait_for_local_inputs(&submission.input_fences, &arguments, submission.ordered_tokens.as_deref())
-            {
-                profiler_state = start_profiler(self);
-            }
-            let execution =
-                self.submit_executable(program, arguments, submission, &mut resources, |_| after_submission())?;
-            let (executable_outputs, fence) = execution.into_parts();
-            let mut executable_outputs = executable_outputs.into_iter().map(Some).collect::<Vec<_>>();
-            let outputs = self.reconstruct_outputs(
-                program,
-                &mut executable_outputs,
-                fence.clone(),
-                0..program.logical_output_types().len(),
-                output_commitment,
-            )?;
-            // Static outputs cannot disagree with the input refinements, so only builds with debug assertions
-            // re-validate them.
-            if program.execution_metadata().logical_output_metadata.is_none() || cfg!(debug_assertions) {
-                program.validate_output_refinements(&input_refinements, program.logical_output_types(), &outputs)?;
-            }
-            if executable_outputs.iter().any(Option::is_some) {
-                return Err(
-                    ProgramError::MalformedProgram("executable returned an unclaimed output".to_string()).into()
-                );
-            }
-            Ok(Execution::new(outputs, fence))
-        })();
-        (result, profiler_state)
     }
 
     /// Executes a program with array inputs. Output arrays retain completion, while an execution without outputs or
@@ -396,6 +327,80 @@ impl Session {
         let execution = self.execute_async_using_arrays(program, logical_inputs)?;
         wait_for_unobservable_execution(program, &execution)?;
         Ok(execution.into_output())
+    }
+
+    /// Submits a stateless `program` as [`Self::execute_async_using_arrays`] does and, when `start_profiler` is given,
+    /// starts a profiler right before the submission to PJRT. The profiled submission first waits for the producer
+    /// execution fences, the addressable input shard buffers, and the ordered predecessor tokens of this process, so
+    /// that the profiler observes only this execution. It does not wait for the send fences of outgoing arrays, which
+    /// depend on other processes. `start_profiler` runs only when all of those inputs succeeded. The executable is
+    /// submitted even when one failed, so the processes that take part in its collectives are never left waiting and
+    /// the failure reaches the outputs as it does without a profiler. `after_submission` runs synchronously on this
+    /// thread, exactly once, right after PJRT accepts the submission and before the outputs are reconstructed. It does
+    /// not run for a call that fails before that, so it tells such a call from one that fails while it reconstructs the
+    /// outputs of submitted work. Returns the submission together with whatever `start_profiler` returned, so that the
+    /// caller can stop a started profiler on every path, including a submission that failed after the profiler started.
+    pub(crate) fn execute_with_profiler_using_arrays<P, F>(
+        &self,
+        program: &CompiledProgram,
+        logical_inputs: Vec<Array>,
+        start_profiler: Option<F>,
+        after_submission: impl FnOnce(),
+    ) -> (Result<Execution<Vec<Array>>, Error>, Option<P>)
+    where
+        F: FnOnce(&Session) -> Option<P>,
+    {
+        // Public call surfaces screen stateful programs out before reaching this entry point, because only the stateful
+        // call path owns holder leases and pending generations. A stateful program arriving here must therefore already
+        // carry state values as plain arrays (e.g., as ABI tests do), and its hidden outputs that carry final reference
+        // states are returned verbatim.
+        let mut profiler_state = None;
+
+        // The closure lets the steps below return early with `?` while this function still returns the profiler state
+        // on every path, so that the caller can stop a profiler that started before a failure.
+        let result = (|| -> Result<Execution<Vec<Array>>, Error> {
+            let mut resources = self.prepare_execution_resources(program)?;
+            let prepared = self.prepare_execution(program, logical_inputs, &[])?;
+            let output_commitment = prepared.output_commitment;
+            let input_fences = prepared.input_fences();
+            let (arguments, input_refinements) = prepared.into_arguments()?;
+            let submission = self.prepare_submission(program, input_fences, &[])?;
+
+            if let Some(start_profiler) = start_profiler
+                && wait_for_local_inputs(&submission.input_fences, &arguments, submission.ordered_tokens.as_deref())
+            {
+                profiler_state = start_profiler(self);
+            }
+
+            let execution =
+                self.submit_executable(program, arguments, submission, &mut resources, |_| after_submission())?;
+            let (executable_outputs, fence) = execution.into_parts();
+            let mut executable_outputs = executable_outputs.into_iter().map(Some).collect::<Vec<_>>();
+
+            let outputs = self.reconstruct_outputs(
+                program,
+                &mut executable_outputs,
+                fence.clone(),
+                0..program.logical_output_types().len(),
+                output_commitment,
+            )?;
+
+            // Static outputs cannot disagree with the input refinements, so only builds with debug assertions
+            // re-validate them.
+            if program.execution_metadata().logical_output_metadata.is_none() || cfg!(debug_assertions) {
+                program.validate_output_refinements(&input_refinements, program.logical_output_types(), &outputs)?;
+            }
+
+            if executable_outputs.iter().any(Option::is_some) {
+                return Err(
+                    ProgramError::MalformedProgram("executable returned an unclaimed output".to_string()).into()
+                );
+            }
+
+            Ok(Execution::new(outputs, fence))
+        })();
+
+        (result, profiler_state)
     }
 
     /// Submits a compiled program without external reference state on flat `inputs` and, when `start_profiler` is
@@ -413,14 +418,19 @@ impl Session {
         F: FnOnce(&Session) -> Option<P>,
     {
         let mut profiler_state = None;
+
+        // The closure lets the steps below return early with `?` while this function still returns the profiler state
+        // on every path, so that the caller can stop a profiler that started before a failure.
         let result = (|| -> Result<Execution<Vec<Value>>, Error> {
             if program.requires_stateful_call() {
                 return Err(Error::Execution(ExecutionError::StatefulInvocationRequired));
             }
+
             check_count!("input", inputs, program.invocation().logical_input_types().len(), ProgramError);
+
             for (declared, input) in program.invocation().logical_input_types().iter().zip(&inputs) {
-                // Array inputs borrow their types, while the array IR type of other inputs is built only to report
-                // them.
+                // Array inputs borrow their types, while the array IR type of other inputs is built
+                // only to report them.
                 match input {
                     Value::Array(array) => validate_input_type(declared, &array.r#type())?,
                     input => validate_input_type(
@@ -429,27 +439,32 @@ impl Session {
                     )?,
                 }
             }
+
             let inputs = inputs
                 .into_iter()
                 .map(ValueProjection::<ArrayType>::into_projected)
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(ProgramError::from)?;
+
             let (execution_result, started) =
                 self.execute_with_profiler_using_arrays(program, inputs, start_profiler, after_submission);
+
             profiler_state = started;
             let (outputs, fence) = execution_result?.into_parts();
+
             program.validate_output_types(&outputs)?;
+
             Ok(Execution::new(outputs.into_iter().map(Value::Array).collect(), fence))
         })();
+
         (result, profiler_state)
     }
 
-    /// Submits a stateful `program` without profile-guidance dispatch and, when `start_profiler` is given, starts a
-    /// profiler right before the submission to PJRT. The profiled submission first waits, before it locks any
+    /// Submits a stateful `program` without profile-guidance dispatch and, when `start_profiler` is given,
+    /// starts a profiler right before the submission to PJRT. The profiled submission first waits, before it locks any
     /// reference, for the reference dependencies, the producer fences, the addressable shard buffers, and the ordered
     /// tokens of this process. `after_submission` runs as it does for [`Self::execute_with_profiler_using_arrays`],
-    /// before any reference state is published. Returns the execution together with whatever `start_profiler`
-    /// returned.
+    /// before any reference state is published. Returns the execution together with whatever `start_profiler` returned.
     pub(crate) fn execute_statefully_with_profiler<P, F>(
         &self,
         program: &CompiledProgram,
@@ -463,9 +478,11 @@ impl Session {
         if let Err(error) = validate_effect_dispatch() {
             return (StatefulExecution::ready(Err(error)), None);
         }
+
         if program.invocation().reference_states().is_empty() {
             let (execution, profiler_state) =
                 self.execute_with_profiler(program, inputs, start_profiler.take(), after_submission);
+
             let stateful = match execution {
                 Ok(execution) => {
                     let (outputs, fence) = execution.into_parts();
@@ -477,9 +494,16 @@ impl Session {
                 }
                 Err(error) => StatefulExecution::ready(Err(error)),
             };
+
             return (stateful, profiler_state);
         }
+
         let mut profiler_state = None;
+
+        // The closure lets every step below return early with `?`, while this function still returns the state of
+        // a profiler that was started before the failure, which the caller has to stop. An error that the closure
+        // returns happened before any reference state was published, so it becomes an execution that is already
+        // complete. A failure after that point is instead carried by a pending execution that the closure returns.
         let prepared = (|| -> Result<_, Error> {
             check_count!("input", inputs, program.invocation().logical_input_types().len(), ProgramError);
             let reference_state_input_indices = program
@@ -489,9 +513,9 @@ impl Session {
                 .map(|state| state.source().flat_input_index(program.invocation().capture_count()))
                 .collect::<Result<Vec<_>, _>>()?;
 
-            // Discharge retains each reference's position but replaces its type with the referent's array type.
-            // The compiled binding table restores that distinction without a signature supplied by the caller. Its
-            // indices are validated in increasing order during lowering and persistent executable restoration.
+            // Discharge retains each reference's position but replaces its type with the referent's array type. The
+            // compiled binding table restores that distinction without a signature supplied by the caller. Its indices
+            // are validated in increasing order during lowering and persistent executable restoration.
             for (index, (declared, input)) in program.invocation().logical_input_types().iter().zip(&inputs).enumerate()
             {
                 let expects_reference = reference_state_input_indices.binary_search(&index).is_ok();
@@ -516,7 +540,9 @@ impl Session {
             }
 
             let (captures, public_inputs) = inputs.split_at(program.invocation().capture_count());
+
             validate_reference_boundary(public_inputs.iter(), captures.iter()).map_err(ProgramError::from)?;
+
             let mut bindings = Vec::<(ReferenceId, ArrayReference<Array>)>::with_capacity(
                 program.invocation().reference_states().len(),
             );
@@ -526,40 +552,47 @@ impl Session {
                 let Value::Reference(reference) = &inputs[logical_input_index] else {
                     unreachable!("the kind of every input was validated above")
                 };
+
                 let reference = reference.handle();
                 let position =
                     BoundaryPosition::from_logical_input(logical_input_index, program.invocation().capture_count());
                 let executable_input_index =
                     program.invocation().boundary_mapping().input_mapping()[logical_input_index].unwrap();
                 let expected_sharding = &program.invocation().executable_input_shardings()[executable_input_index];
+
                 let declared_type = &program.invocation().logical_input_types()[logical_input_index];
                 let effective_type = if declared_type.sharding().is_some() {
                     declared_type.clone()
                 } else {
                     declared_type.clone().with_sharding(expected_sharding.clone())?
                 };
+
                 let actual_type = reference.r#type();
                 if !effective_type.is_refined_by(actual_type.referent()) {
                     return Err(Error::from(ProgramError::InvalidArgument {
                         message: format!(
-                            "external state {position} reference type `{}` does not refine effective compiled state \
-                             type `{effective_type}`",
+                            "external state {} reference type `{}` does not refine effective compiled state type `{}`",
+                            position,
                             actual_type.referent(),
+                            effective_type,
                         ),
                     }));
                 }
+
                 // The hidden output of a mutation has the effective compiled state type. Its holder requires an
                 // exact type match when storing the replacement, even for a layout that the input leaves open.
                 if state.is_mutated() && &effective_type != actual_type.referent() {
                     return Err(ProgramError::InvalidArgument {
                         message: format!(
-                            "mutated external state {position} requires reference type `{effective_type}` for its \
-                             replacement, but got `{}`",
+                            "mutated external state {} requires reference type `{}` for its replacement, but got `{}`",
+                            position,
+                            effective_type,
                             actual_type.referent(),
                         ),
                     }
                     .into());
                 }
+
                 if !reference.is_storage_root() {
                     return Err(Error::from(ProgramError::InvalidArgument {
                         message: format!(
@@ -568,11 +601,13 @@ impl Session {
                         ),
                     }));
                 }
+
                 bindings.push((reference.id(), reference.clone()));
             }
+
             // Every path in this repository that locks multiple holders acquires their guards in ascending identity
-            // order. This ordering is the invariant that prevents deadlocks between overlapping stateful calls, and it
-            // must be preserved while guards remain held from submission through the commit of hidden state
+            // order. This ordering is the invariant that prevents deadlocks between overlapping stateful calls, and
+            // it must be preserved while guards remain held from submission through the commit of hidden state
             // replacements below.
             bindings.sort_by_key(|(id, _)| *id);
             let guard_indices =
@@ -585,11 +620,13 @@ impl Session {
                 let Value::Reference(reference) = &inputs[logical_input_index] else {
                     unreachable!("reference bindings were validated before holder acquisition")
                 };
+
                 let guard_index = guard_indices[&reference.handle().id()];
                 if let Some(logical_output_index) = state.output_index() {
                     mutated_outputs.insert(guard_index, logical_output_index);
                 }
             }
+
             let mut inputs = Some(inputs);
 
             // Snapshot retries reuse the same invocation resources. Prepare them before acquiring reference guards.
@@ -614,6 +651,7 @@ impl Session {
             // before it can be submitted.
             let mut output_commitment;
             let mut submission: Option<PreparedSubmission> = None;
+            // TODO(eaplatanios): Can we avoid the label syntax here for control flow?
             let (
                 execution,
                 input_refinements,
@@ -631,6 +669,7 @@ impl Session {
                     let Value::Reference(reference) = &logical_inputs[logical_input_index] else {
                         unreachable!("reference bindings were validated before holder acquisition")
                     };
+
                     let snapshot = observations[guard_indices[&reference.handle().id()]].snapshot().clone();
                     if snapshot.mesh() != program.invocation().mesh() {
                         return Err(Error::from(ProgramError::InvalidArgument {
@@ -643,8 +682,11 @@ impl Session {
                             ),
                         }));
                     }
+
                     execution_inputs[logical_input_index] = Value::Array(snapshot);
                 }
+
+                // TODO(eaplatanios): Why do we need this drop statement?
                 drop(guards);
 
                 let arrays = execution_inputs
@@ -653,7 +695,9 @@ impl Session {
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(ProgramError::from)?;
                 let prepared_execution = self.prepare_execution(program, arrays, donation_overrides.as_slice())?;
+
                 output_commitment = prepared_execution.output_commitment;
+
                 let dependencies =
                     observations.iter().filter_map(|observation| observation.dependency().cloned()).collect::<Vec<_>>();
                 let input_fences = prepared_execution.input_fences();
@@ -674,12 +718,14 @@ impl Session {
                             prior_work_failed = true;
                         }
                     }
+
                     if let Some(prepared_submission) = &submission {
                         for fence in &prepared_submission.input_fences {
                             if fence.block_until_ready().is_err() {
                                 prior_work_failed = true;
                             }
                         }
+
                         if let Some(tokens) = &prepared_submission.ordered_tokens {
                             for token in tokens {
                                 match token.ready().and_then(|ready| ready.r#await()) {
@@ -689,6 +735,7 @@ impl Session {
                             }
                         }
                     }
+
                     for array in &prepared_execution.executable_inputs {
                         for shard in array.addressable_shards() {
                             if let Some(buffer) = shard.buffer()
@@ -704,6 +751,7 @@ impl Session {
                 if !guards.iter().zip(&observations).all(|(guard, observation)| observation.is_current(guard)) {
                     continue;
                 }
+
                 let mut read_only_guards = Vec::with_capacity(bindings.len() - mutated_outputs.len());
                 let mut prepared_replacements = Vec::with_capacity(mutated_outputs.len());
                 let mut read_leases = Vec::new();
@@ -719,7 +767,9 @@ impl Session {
                         read_only_guards.push(guard);
                     }
                 }
+
                 if !read_leases.is_empty() {
+                    // TODO(eaplatanios): Why do we need these drop statements here?
                     drop(prepared_replacements);
                     drop(read_only_guards);
                     for lease in read_leases {
@@ -735,42 +785,46 @@ impl Session {
                 // Observation validation under the ordered guards commits this attempt. Dropping the original logical
                 // inputs here releases only retry ownership, allowing ordinary inputs to remain donatable.
                 drop(inputs.take());
+
                 // Nothing has been submitted or published yet, so a failed projection simply releases the guards.
                 let (arguments, input_refinements) = prepared_execution.into_arguments()?;
                 let read_only_guard_storage = RefCell::new(read_only_guards);
                 let prepared_replacement_storage = RefCell::new(prepared_replacements);
                 let publication: RefCell<Option<ReferenceCompletion>> = RefCell::new(None);
                 let replacement_transactions = RefCell::new(Vec::with_capacity(mutated_outputs.len()));
-                let publish_references = |fence: &ExecutionFence| {
-                    after_submission();
-                    let mut completions = dependencies;
-                    completions.push(ReferenceCompletion::new(ExecutionCompletion { fence: fence.clone() }));
-                    #[cfg(test)]
-                    if let Some(injected) = tests::take_stateful_completion_injection() {
-                        completions.push(injected);
-                    }
-                    let completion = ReferenceCompletion::joined(completions);
-                    for guard in read_only_guard_storage.borrow_mut().iter_mut() {
-                        guard.preserve_value_until(completion.clone());
-                    }
-                    let mut transactions = replacement_transactions.borrow_mut();
-                    for (logical_output_index, prepared) in
-                        std::mem::take(&mut *prepared_replacement_storage.borrow_mut())
-                    {
-                        transactions.push((logical_output_index, prepared.begin(completion.clone())));
-                    }
-                    *publication.borrow_mut() = Some(completion);
-                };
+
                 if !prior_work_failed {
                     profiler_state = start_profiler.take().and_then(|start| start(self));
                 }
-                let execution = self.submit_executable(
-                    program,
-                    arguments,
-                    submission.take().unwrap(),
-                    &mut resources,
-                    publish_references,
-                );
+
+                let execution =
+                    self.submit_executable(program, arguments, submission.take().unwrap(), &mut resources, |fence| {
+                        after_submission();
+                        let mut completions = dependencies;
+                        completions.push(ReferenceCompletion::new(ExecutionCompletion { fence: fence.clone() }));
+
+                        // TODO(eaplatanios): Is it possible to avoid the need for the `#[cfg(test)]` here?
+                        //  I don't like mixing test code with production code like this and I would rather it is
+                        //  confined to the `tests` module.
+                        #[cfg(test)]
+                        if let Some(injected) = tests::take_stateful_completion_injection() {
+                            completions.push(injected);
+                        }
+
+                        let completion = ReferenceCompletion::joined(completions);
+                        for guard in read_only_guard_storage.borrow_mut().iter_mut() {
+                            guard.preserve_value_until(completion.clone());
+                        }
+
+                        let mut transactions = replacement_transactions.borrow_mut();
+                        for (logical_output_index, prepared) in
+                            std::mem::take(&mut *prepared_replacement_storage.borrow_mut())
+                        {
+                            transactions.push((logical_output_index, prepared.begin(completion.clone())));
+                        }
+
+                        *publication.borrow_mut() = Some(completion);
+                    });
                 break 'snapshot (
                     execution,
                     input_refinements,
@@ -780,7 +834,9 @@ impl Session {
                     prepared_replacement_storage.into_inner(),
                 );
             };
+
             let Some(completion) = publication else {
+                // TODO(eaplatanios): Why do we need these drop statements here?
                 drop(prepared_replacements);
                 drop(read_only_guards);
                 let Err(error) = execution else {
@@ -788,12 +844,18 @@ impl Session {
                 };
                 return Err(error);
             };
+
             debug_assert!(prepared_replacements.is_empty());
+
             // A submission that failed after the handoff and a failed reconstruction of the hidden final states both
             // leave the replacements that the submission began without a value, so both poison them below.
             let submitted = execution.and_then(|execution| {
                 let (executable_outputs, fence) = execution.into_parts();
                 let mut executable_outputs = executable_outputs.into_iter().map(Some).collect::<Vec<_>>();
+
+                // TODO(eaplatanios): Is it possible to avoid the need for the `#[cfg(test)]` here?
+                //  I don't like mixing test code with production code like this and I would rather it is confined
+                //  to the `tests` module.
                 #[cfg(test)]
                 if tests::take_stateful_failure_injection(
                     tests::StatefulFailureInjection::BeforeHiddenReplacementCommit,
@@ -802,6 +864,7 @@ impl Session {
                         "injected failure before hidden state replacement commit".to_string(),
                     )));
                 }
+
                 let hidden_outputs = self.reconstruct_outputs(
                     program,
                     &mut executable_outputs,
@@ -809,15 +872,18 @@ impl Session {
                     program.invocation().output_count()..program.logical_output_types().len(),
                     output_commitment,
                 )?;
+
                 let mut hidden_outputs = (program.invocation().output_count()..program.logical_output_types().len())
                     .zip(hidden_outputs)
                     .collect::<BTreeMap<_, _>>();
+
                 if replacement_transactions.len() != mutated_outputs.len() {
                     return Err(ProgramError::MalformedProgram(
                         "submitted reference replacement count does not match mutated reference count".to_string(),
                     )
                     .into());
                 }
+
                 let replacements = replacement_transactions
                     .iter()
                     .map(|(logical_output_index, _)| {
@@ -826,14 +892,17 @@ impl Session {
                         })
                     })
                     .collect::<Result<Vec<_>, ProgramError>>()?;
+
                 if !hidden_outputs.is_empty() {
                     return Err(ProgramError::MalformedProgram(
                         "hidden state output was not claimed by a mutated reference".to_string(),
                     )
                     .into());
                 }
+
                 Ok((executable_outputs, fence, replacements))
             });
+
             let (mut executable_outputs, fence, replacements) = match submitted {
                 Ok(submitted) => submitted,
                 Err(error) => {
@@ -841,10 +910,12 @@ impl Session {
                     for (_, transaction) in replacement_transactions {
                         transaction.poison(reason.clone());
                     }
+                    // TODO(eaplatanios): Why do we need the drop statement here?
                     drop(read_only_guards);
                     return Ok(StatefulExecution::pending(Err(error), completion, asynchronous_failure));
                 }
             };
+
             let mut submitted_replacements = replacement_transactions.into_iter().zip(replacements);
             let mut validated_replacements = Vec::with_capacity(mutated_outputs.len());
             while let Some(((_, transaction), replacement)) = submitted_replacements.next() {
@@ -865,6 +936,7 @@ impl Session {
             }
             let committed_replacement_guards =
                 validated_replacements.into_iter().map(|replacement| replacement.commit()).collect::<Vec<_>>();
+
             // Mutated hidden outputs are statically shaped under the current ABI, so neither queries of logical buffer
             // shapes nor materialization of runtime extents can wait for device execution during the replacement
             // commit. Release every reference guard before public reconstruction, where dynamic outputs may require
@@ -872,13 +944,19 @@ impl Session {
             drop(committed_replacement_guards);
             drop(read_only_guards);
 
+            // TODO(eaplatanios): Either avoid the closure here or add a comment explaining why it is necessary.
+            //  Even more so, the nested closures in let statements that we have here are pretty weird in my eyes.
             let public_result = (|| -> Result<_, Error> {
+                // TODO(eaplatanios): Is it possible to avoid the need for the `#[cfg(test)]` here?
+                //  I don't like mixing test code with production code like this and I would rather it is confined
+                //  to the `tests` module.
                 #[cfg(test)]
                 if tests::take_stateful_failure_injection(tests::StatefulFailureInjection::BeforePublicReconstruction) {
                     return Err(Error::Pjrt(PjrtError::internal(
                         "injected failure before public output reconstruction".to_string(),
                     )));
                 }
+
                 let public_outputs = self.reconstruct_outputs(
                     program,
                     &mut executable_outputs,
@@ -886,19 +964,27 @@ impl Session {
                     0..program.invocation().output_count(),
                     output_commitment,
                 )?;
+
                 program.validate_output_refinements(&input_refinements, program.output_types(), &public_outputs)?;
+
                 if executable_outputs.iter().any(Option::is_some) {
                     return Err(
                         ProgramError::MalformedProgram("executable returned an unclaimed output".to_string()).into()
                     );
                 }
+
                 program.validate_output_types(&public_outputs)?;
+
                 Ok(public_outputs.into_iter().map(Value::Array).collect())
             })();
+
             Ok(StatefulExecution::pending(public_result, completion, asynchronous_failure))
         })();
+
         (prepared.unwrap_or_else(|error| StatefulExecution::ready(Err(error))), profiler_state)
     }
+
+    // TODO(eaplatanios): Review from here onwards.
 
     /// Validates the program and prepares its runtime resources before input materialization and effect reservation.
     /// Everything that can reject the program from the program and this session alone is checked here, so that no
