@@ -494,11 +494,9 @@ impl Session {
             let stateful = match execution {
                 Ok(execution) => {
                     let (outputs, fence) = execution.into_parts();
-                    Execution::pending(
-                        Ok(outputs),
-                        ReferenceCompletion::new(ExecutionCompletion { fence }),
-                        asynchronous_failure,
-                    )
+                    Execution::pending(Ok(outputs), ReferenceCompletion::new(ExecutionCompletion { fence }), |reason| {
+                        Error::Execution(ExecutionError::AsynchronousFailure { reason })
+                    })
                 }
                 Err(error) => Execution::ready(Err(error)),
             };
@@ -907,7 +905,9 @@ impl Session {
                     for (_, transaction) in replacement_transactions {
                         transaction.poison(reason.clone());
                     }
-                    return Ok(Execution::pending(Err(error), completion, asynchronous_failure));
+                    return Ok(Execution::pending(Err(error), completion, |reason| {
+                        Error::Execution(ExecutionError::AsynchronousFailure { reason })
+                    }));
                 }
             };
 
@@ -924,7 +924,9 @@ impl Session {
                         for ((_, transaction), _) in submitted_replacements {
                             transaction.poison(reason.clone());
                         }
-                        return Ok(Execution::pending(Err(error.into()), completion, asynchronous_failure));
+                        return Ok(Execution::pending(Err(error.into()), completion, |reason| {
+                            Error::Execution(ExecutionError::AsynchronousFailure { reason })
+                        }));
                     }
                 }
             }
@@ -966,7 +968,9 @@ impl Session {
                 Ok(public_outputs.into_iter().map(Value::Array).collect())
             })();
 
-            Ok(Execution::pending(public_result, completion, asynchronous_failure))
+            Ok(Execution::pending(public_result, completion, |reason| {
+                Error::Execution(ExecutionError::AsynchronousFailure { reason })
+            }))
         })();
 
         (prepared.unwrap_or_else(|error| Execution::ready(Err(error))), profiler_state)
@@ -1330,7 +1334,9 @@ impl Session {
         if let Some(reservation) = &submission.effects
             && ordered
         {
-            let predecessor_tokens = reservation.wait_for_predecessor_tokens().map_err(asynchronous_failure)?;
+            let predecessor_tokens = reservation
+                .wait_for_predecessor_tokens()
+                .map_err(|reason| Error::Execution(ExecutionError::AsynchronousFailure { reason }))?;
             submission.ordered_tokens = Some(match predecessor_tokens {
                 Some(tokens) => tokens,
                 None => {
@@ -2388,7 +2394,7 @@ impl PreparedSubmission {
             && let Err(reason) = ReferenceCompletion::joined(reference_dependencies.iter().cloned()).r#await()
         {
             self.effects.take().unwrap().publish(Err(Arc::clone(&reason)), &ExecutionFence::new(Vec::new()));
-            return Err(asynchronous_failure(reason));
+            return Err(Error::Execution(ExecutionError::AsynchronousFailure { reason }));
         }
 
         if !input_fences.is_empty()
@@ -2434,8 +2440,6 @@ impl ReferenceCompletionBackend for ExecutionCompletion {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Checks the commitment of a public input against the physical devices of a fixed call boundary. The order identifies
 /// the device assigned to each partition. Logical mesh names and shardings can differ.
 pub(crate) fn validate_committed_input_devices(input: &Array, index: usize, mesh: &DeviceMesh) -> Result<(), Error> {
@@ -2451,25 +2455,23 @@ pub(crate) fn validate_committed_input_devices(input: &Array, index: usize, mesh
 
 /// Validates that an input whose runtime array is placed as `sharding`, the logical input at `logical_input_index` of
 /// an executable whose first `capture_count` inputs are captures, can enter that executable at the `expected` sharding
-/// of its executable input. A reshard moves shards but never completes a pending reduction, so the unreduced axes of
-/// a `sharding` that has any, and their kind, must be those of `expected`. An input without a pending reduction, which
-/// is the common case, costs one branch, and it is admitted whatever `expected` records, because a reshard can
-/// introduce a pending reduction.
+/// of its executable input. A reshard moves shards but never completes a pending reduction, so the unreduced axes of a
+/// `sharding` that has any, and their kind, must be those of `expected`. An input without a pending reduction, which is
+/// the common case, costs one branch, and it is admitted whatever `expected` records, because a reshard can introduce
+/// a pending reduction.
 ///
-/// Types record a pending reduction over explicit and manual mesh axes. They omit one over auto mesh axes (refer to
-/// [`ArrayType::with_sharding`]), so an executable that was compiled for the type of such an input expects it reduced,
-/// and nothing could carry the reduction across its boundary. An input whose pending reduction becomes that of
-/// `expected` once its auto mesh axes are dropped is therefore rejected with
-/// [`ExecutionError::UnreducedAutoAxisInput`], which names those axes. Any other difference is rejected with
-/// [`ExecutionError::PendingReductionMismatch`]. Type validation reports it first on the paths that validate the types
-/// of their inputs (refer to [`validate_input_type`]).
+/// Types record a pending reduction over explicit and manual mesh axes. They omit one over auto mesh axes, so an
+/// executable that was compiled for the type of such an input expects it reduced, and nothing could carry the reduction
+/// across its boundary. An input whose pending reduction becomes that of `expected` once its auto mesh axes are dropped
+/// is therefore rejected with [`ExecutionError::UnreducedAutoAxisInput`], which names those axes. Any other difference
+/// is rejected with [`ExecutionError::PendingReductionMismatch`]. Type validation reports it first on the paths that
+/// validate the types of their inputs.
 ///
-/// Compilation applies the same rule to every array that a function captures (i.e., an explicit capture or the array of
-/// a session constant). The executable receives a capture as it receives a public input without an input sharding
-/// override, which drops a pending reduction over auto mesh axes (refer to [`Sharding::without_auto_reduction_axes`]),
-/// so such a capture is rejected whatever the mesh of the function. Compilation applies the rule before it places a
-/// capture on the mesh of the function, because that placement would otherwise complete the reduction silently, as an
-/// execution never does for a public input.
+/// Compilation applies the same rule to every array that a function captures (i.e., an explicit capture or the array
+/// of a session constant). The executable receives a capture as it receives a public input without an input sharding
+/// override, which drops a pending reduction over auto mesh axes, so such a capture is rejected whatever the mesh of
+/// the function. Compilation applies the rule before it places a capture on the mesh of the function, because that
+/// placement would otherwise complete the reduction silently, as an execution never does for a public input.
 pub(crate) fn validate_input_reduction(
     sharding: &Sharding,
     expected: &Sharding,
@@ -2479,15 +2481,19 @@ pub(crate) fn validate_input_reduction(
     if sharding.unreduced_axes().is_empty() {
         return Ok(());
     }
+
     let same_reduction = |left: &Sharding, right: &Sharding| {
         left.unreduced_axes() == right.unreduced_axes()
             && (left.unreduced_axes().is_empty() || left.unreduced_kind() == right.unreduced_kind())
     };
+
     if same_reduction(sharding, expected) {
         return Ok(());
     }
+
     let position = BoundaryPosition::from_logical_input(logical_input_index, capture_count);
     let without_auto_axes = sharding.without_auto_reduction_axes();
+
     if !same_reduction(&without_auto_axes, expected) {
         return Err(Error::Execution(ExecutionError::PendingReductionMismatch {
             position,
@@ -2495,7 +2501,9 @@ pub(crate) fn validate_input_reduction(
             actual: Box::new(sharding.clone()),
         }));
     }
+
     let axes = sharding.unreduced_axes().difference(without_auto_axes.unreduced_axes()).cloned().collect();
+
     Err(Error::Execution(ExecutionError::UnreducedAutoAxisInput { position, axes }))
 }
 
@@ -2503,12 +2511,8 @@ pub(crate) fn validate_input_reduction(
 /// because an execution reshards its inputs as its executable expects. A reshard cannot change a pending reduction
 /// (i.e., the unreduced axes of a sharding and their kind), so the two types must agree on it. This is the rule by
 /// which an executable accepts its inputs. The type rule of a `call` accepts the inputs of a call by a stricter
-/// rule, because a call does not reshard its inputs (refer to `CallOperation::validate_input_types`).
+/// rule, because a call does not reshard its inputs.
 pub(crate) fn validate_input_type(declared: &ArrayType, actual: &ArrayType) -> Result<(), Error> {
-    // Calls of a specialization ordinarily pass inputs of exactly its declared types, which refine them trivially.
-    if declared == actual {
-        return Ok(());
-    }
     /// Returns the mesh axes and reduction kind of any pending reduction recorded by the array type.
     fn pending_reduction(r#type: &ArrayType) -> Option<(&BTreeSet<String>, UnreducedKind)> {
         r#type
@@ -2516,6 +2520,12 @@ pub(crate) fn validate_input_type(declared: &ArrayType, actual: &ArrayType) -> R
             .filter(|sharding| !sharding.unreduced_axes().is_empty())
             .map(|sharding| (sharding.unreduced_axes(), sharding.unreduced_kind()))
     }
+
+    // Calls of a specialization ordinarily pass inputs of exactly its declared types, which refine them trivially.
+    if declared == actual {
+        return Ok(());
+    }
+
     let declared_without_sharding = declared.clone().with_sharding(None)?;
     let actual_without_sharding = actual.clone().with_sharding(None)?;
     if pending_reduction(declared) == pending_reduction(actual)
@@ -2530,12 +2540,12 @@ pub(crate) fn validate_input_type(declared: &ArrayType, actual: &ArrayType) -> R
     }
 }
 
-/// Waits for the `input_fences`, the addressable device buffers of `arguments`, and the `ordered_tokens` of this
-/// process, which a profiled submission does before it starts its
+/// Waits for the `input_fences`, the addressable device buffers of `arguments`,
+/// and the `ordered_tokens` of this process, which a profiled submission does before it starts its
 /// [`Profiler`](ryft_pjrt::extensions::profiler::Profiler). Returns whether all of them succeeded. The send fences of
-/// outgoing arrays are left out, because they depend on other processes and waiting for them could deadlock a
-/// pipeline that spans processes. A caller that gets `false` skips the profiler and still submits the executable, so
-/// that the processes that take part in its collectives are never left waiting.
+/// outgoing arrays are left out, because they depend on other processes and waiting for them could deadlock a pipeline
+/// that spans processes. A caller that gets `false` skips the profiler and still submits the executable, so that the
+/// processes that take part in its collectives are never left waiting.
 fn wait_for_local_inputs(
     input_fences: &[ExecutionFence],
     arguments: &ExecutionArguments,
@@ -2547,6 +2557,7 @@ fn wait_for_local_inputs(
             succeeded = false;
         }
     }
+
     for device_inputs in arguments.inputs_by_device() {
         for input in device_inputs {
             if input.buffer.ready().and_then(|ready| ready.r#await()).is_err() {
@@ -2554,6 +2565,7 @@ fn wait_for_local_inputs(
             }
         }
     }
+
     if let Some(tokens) = ordered_tokens {
         for token in tokens {
             if token.ready().and_then(|ready| ready.r#await()).is_err() {
@@ -2561,6 +2573,7 @@ fn wait_for_local_inputs(
             }
         }
     }
+
     succeeded
 }
 
@@ -2575,12 +2588,6 @@ pub(crate) fn wait_for_unobservable_execution<T>(
         execution.fence().block_until_ready()?;
     }
     Ok(())
-}
-
-/// Returns the error that reports `reason`, the failure of the completion of a submitted execution or of one of the
-/// submissions that it depends on.
-fn asynchronous_failure(reason: Arc<str>) -> Error {
-    Error::Execution(ExecutionError::AsynchronousFailure { reason })
 }
 
 #[cfg(test)]
