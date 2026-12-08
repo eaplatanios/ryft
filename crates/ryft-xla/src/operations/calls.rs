@@ -1484,12 +1484,10 @@ impl CoreOperation for ExportedCallOperation {
         region_interfaces: &[RegionInterface<Type>],
     ) -> Result<Vec<Type>, TypeError> {
         check_count!("region", region_interfaces, 0, TypeError);
-        let exported_logical_input_types = self.function.logical_input_types();
-        if input_types.len() != exported_logical_input_types.len() {
+        let logical_input_count = self.function.hidden_input_count() + self.function.input_types().len();
+        if input_types.len() != logical_input_count {
             return Err(TypeError::invalid(format!(
-                "`{}` takes {} input(s), but it received {}",
-                EXPORTED_CALL_OPERATION_NAME,
-                exported_logical_input_types.len(),
+                "`{EXPORTED_CALL_OPERATION_NAME}` takes {logical_input_count} input(s), but it received {}",
                 input_types.len(),
             )));
         }
@@ -1501,8 +1499,11 @@ impl CoreOperation for ExportedCallOperation {
         // a bounded dynamic dimension), and the inputs together must instantiate the shared dimensions of the exported
         // input types consistently.
         let mut actual_types = Vec::with_capacity(input_types.len());
-        for (index, (input_type, exported_type)) in input_types.iter().zip(exported_logical_input_types).enumerate() {
+        for (index, (input_type, exported_type)) in
+            input_types.iter().zip(self.function.logical_input_types()).enumerate()
+        {
             let input_type = <&ArrayType>::try_from(input_type)?;
+            let exported_type = exported_type.as_ref();
             let actual_type = exported_type.clone().with_shape(input_type.shape().clone());
             if input_type.data_type() != exported_type.data_type()
                 || input_type.rank() != exported_type.rank()
@@ -1520,8 +1521,8 @@ impl CoreOperation for ExportedCallOperation {
         // the exported function defines in its outputs receive the fresh identities of this call. Hidden inputs are
         // static.
         let hidden_input_count = self.function.hidden_input_count();
-        let (exported_input_types, actual_types) =
-            (&exported_logical_input_types[hidden_input_count..], &actual_types[hidden_input_count..]);
+        let exported_input_types = self.function.input_types();
+        let actual_types = &actual_types[hidden_input_count..];
         let output_types = match &self.bindings {
             Some(bindings) => bindings.instantiated(actual_types)?,
             None => {
@@ -1724,8 +1725,9 @@ impl LowerableOperation for ExportedCallOperation {
     ) -> Result<Vec<ValueRef<'b, 'c, 't>>, Error> {
         let function = self.function.as_ref();
 
-        check_count!("input", input_values, function.logical_input_types().len(), ProgramError);
-        check_count!("input", input_types, function.logical_input_types().len(), ProgramError);
+        let logical_input_count = function.hidden_input_count() + function.input_types().len();
+        check_count!("input", input_values, logical_input_count, ProgramError);
+        check_count!("input", input_types, logical_input_count, ProgramError);
         check_count!("output", output_types, function.output_types().len(), ProgramError);
 
         // The platform index selects the body of the platform that the caller is lowered for, which the exported
@@ -1861,12 +1863,14 @@ impl LowerableOperation for ExportedCallOperation {
         let boundary_mapping = function.boundary_mapping();
         let mut arguments = Vec::with_capacity(boundary_mapping.input_array_count() + 2);
         let mut logical_values = vec![None; boundary_mapping.input_mapping().len()];
-        for (index, slot) in boundary_mapping.input_mapping().iter().enumerate() {
+        for (index, (slot, exported_type)) in
+            boundary_mapping.input_mapping().iter().zip(function.logical_input_types()).enumerate()
+        {
             let Some(slot) = slot else {
                 continue;
             };
 
-            let exported_type = &function.logical_input_types()[index];
+            let exported_type = exported_type.as_ref();
             let (value, input_type) = (input_values[index], &input_types[index]);
             let value = match input_type {
                 Type::Array(array_type) if array_type.shape() != exported_type.shape() => {

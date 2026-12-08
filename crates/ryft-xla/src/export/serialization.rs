@@ -6,6 +6,7 @@
 //! exported functions. [`ExportedFunction::deserialize`] reads the versions before the rest of the record, so that a
 //! record of another schema is reported as such rather than as malformed, and it validates everything that it reads.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -267,6 +268,7 @@ impl ExportedFunctionRecord {
     /// serialized exported function that computes the vector-Jacobian product of `function`, if any.
     fn encode(function: &ExportedFunction, vjp: Option<&[u8]>) -> Result<Self, Error> {
         let boundary_mapping = function.boundary_mapping();
+        let logical_input_types = function.logical_input_types().map(Cow::into_owned).collect::<Vec<_>>();
         let mut offset = function.module().len() as u64;
         let hidden_inputs = function
             .hidden_inputs()
@@ -291,13 +293,14 @@ impl ExportedFunctionRecord {
             stable_hlo_version: function.stable_hlo_version().to_string(),
             module_size: function.module().len() as u64,
             module_digest: hex::encode(Sha256::digest(function.module())),
-            signature: PersistentArraySignature::encode(function.logical_input_types(), function.output_types(), false)
-                .map_err(|error| match error {
+            signature: PersistentArraySignature::encode(&logical_input_types, function.output_types(), false).map_err(
+                |error| match error {
                     Error::Compilation(CompilationError::EncodingFailed { reason }) => {
                         ExportError::EncodingFailed { reason }.into()
                     }
                     error => error,
-                })?,
+                },
+            )?,
             input_structure: function.input_structure().clone(),
             output_structure: function.output_structure().clone(),
             hidden_inputs,
@@ -791,7 +794,7 @@ impl ExportedFunctionRecord {
         }
 
         Ok(ExportedFunction::new(
-            logical_input_types,
+            logical_input_types.into_iter().skip(hidden_input_count).collect(),
             output_types,
             self.input_structure,
             self.output_structure,
@@ -1190,7 +1193,7 @@ mod tests {
         );
         assert_eq!(
             malformed(&shortened),
-            format!("hidden input 0 has 12 bytes, but its type `{}` has 16", exported.logical_input_types()[0]),
+            format!("hidden input 0 has 12 bytes, but its type `{}` has 16", exported.hidden_inputs()[0].r#type()),
         );
     }
 

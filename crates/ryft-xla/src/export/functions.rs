@@ -188,12 +188,11 @@ pub struct ExportedFunction {
     module_shardings: Arc<OnceLock<ExportedModuleShardings>>,
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 impl ExportedFunction {
-    /// Creates an exported function from its parts, which the caller must have validated (refer to
-    /// [`ExportedFunction::deserialize`] for the invariants).
+    /// Creates an exported function from its parts, which the caller must have validated.
+    /// Refer to [`ExportedFunction::deserialize`] for information on its invariants.
     #[allow(clippy::too_many_arguments)]
+    #[inline]
     pub(super) fn new(
         input_types: Vec<ArrayType>,
         output_types: Vec<ArrayType>,
@@ -261,16 +260,14 @@ impl ExportedFunction {
     }
 
     /// Returns the flat input structure of this function, which is a [`Vec`] with one leaf per public input. Loading
-    /// accepts it for every exported function, whatever the input structure of the staged function was (refer to
-    /// [`Session::load_exported_function`]).
+    /// accepts it for every exported function, whatever the input structure of the staged function was.
     #[inline]
     pub fn flat_input_structure(&self) -> Vec<Placeholder> {
         vec![Placeholder; self.input_types().len()]
     }
 
     /// Returns the flat output structure of this function, which is a [`Vec`] with one leaf per public output. Loading
-    /// accepts it for every exported function, whatever the output structure of the staged function was (refer to
-    /// [`Session::load_exported_function`]).
+    /// accepts it for every exported function, whatever the output structure of the staged function was.
     #[inline]
     pub fn flat_output_structure(&self) -> Vec<Placeholder> {
         vec![Placeholder; self.output_types.len()]
@@ -312,6 +309,7 @@ impl ExportedFunction {
 
     /// Returns the sharding with which the module receives each public input, in logical order, or [`None`] for an
     /// input that the module never reads.
+    #[inline]
     pub fn input_shardings(&self) -> Vec<Option<Sharding>> {
         self.boundary_mapping.input_mapping()[self.hidden_inputs.len()..]
             .iter()
@@ -375,30 +373,30 @@ impl ExportedFunction {
     /// # Errors
     ///
     /// Returns [`ExportError::MalformedArtifact`] when the portable artifact cannot be deserialized.
+    #[inline]
     pub fn to_stable_hlo(&self) -> Result<String, Error> {
         let mlir_context = Self::mlir_context()?;
         Ok(self.deserialize_module(&mlir_context)?.to_string())
     }
 
     /// Calls this function with the flat public `inputs` in the context recovered from them, which binds one
-    /// [`ExportedCallOperation`] in the array IR context whose [`ArrayType`] projection `inputs` belong to (refer to
-    /// [`crate::operations::calls`]), as [`StagedFunction::call`] does for staged functions. The call runs eagerly on
-    /// the [`Array`]s of a [`Session`], is staged into a function that a session compiles, and composes with the
-    /// transforms that the operation supports. A function with bounded dynamic shapes accepts inputs whose extents are
-    /// static or bounded dynamic within the bounds of its input types. Use [`Self::call_in_context`] for a function
-    /// without public inputs, because no input exists from which to recover the context.
+    /// [`ExportedCallOperation`] in the array IR context whose [`ArrayType`] projection `inputs` belong to, as
+    /// [`StagedFunction::call`] does for staged functions. The call runs eagerly on the [`Array`]s of a [`Session`],
+    /// is staged into a function that a session compiles, and composes with the transforms that the operation supports.
+    /// A function with bounded dynamic shapes accepts inputs whose extents are static or bounded dynamic within the
+    /// bounds of its input types. Use [`Self::call_in_context`] for a function without public inputs, because no input
+    /// exists from which to recover the context.
     ///
-    /// When this function holds its VJP (refer to [`Self::vjp`]), the operation is called through a [`composite`] whose
-    /// reverse mode rule keeps the public inputs of the call as its residuals and calls the exported VJP with them and
-    /// the output cotangents, as JAX wraps the call of an exported function in a `custom_vjp`. Reverse mode
+    /// When this function holds its Vector-Jacobian Product (VJP), the operation is called through a [`composite`]
+    /// whose reverse mode rule keeps the public inputs of the call as its residuals and calls the exported VJP with
+    /// them and the output cotangents, as JAX wraps the call of an exported function in a `custom_vjp`. Reverse mode
     /// differentiation of the call is therefore supported to the order that this function was exported with, and a
     /// higher order reaches the forward mode rule of the innermost call, which rejects live tangents. Forward mode
     /// differentiation and batching are rejected whatever the order.
     ///
     /// # Errors
     ///
-    /// Returns [`ProgramError::InvalidInputCount`] when `inputs` is empty, and the errors of
-    /// [`Self::call_in_context`].
+    /// Returns [`ProgramError::InvalidInputCount`] when `inputs` is empty, and the errors of [`Self::call_in_context`].
     pub fn call<L, C>(&self, inputs: Vec<L>) -> Result<Vec<L>, ProgramError>
     where
         L: CoreValue<Type = ArrayType, Domain = ProjectedContext<C, ArrayType>>,
@@ -523,17 +521,6 @@ impl ExportedFunction {
         Ok(self.module_shardings.get_or_init(|| shardings))
     }
 
-    /// Creates an MLIR context with the dialects that the modules of exported functions use. Deserialization loads the
-    /// versioned StableHLO dialect itself, but the Shardy operations of a module are plain MLIR bytecode, which only a
-    /// context with the Shardy dialect can parse.
-    fn mlir_context() -> Result<MlirContext<'static>, Error> {
-        let mlir_context = MlirContext::new();
-        mlir_context.load_dialect(DialectHandle::func()?)?;
-        mlir_context.load_dialect(DialectHandle::stable_hlo()?)?;
-        mlir_context.load_dialect(DialectHandle::shardy()?)?;
-        Ok(mlir_context)
-    }
-
     /// Deserializes the portable artifact of the module into `mlir_context`.
     pub(crate) fn deserialize_module<'c, 't>(
         &self,
@@ -555,10 +542,10 @@ impl ExportedFunction {
     /// annotations must be the logical mesh of this function. Other modules have no boundary shardings. The entry
     /// function requests an automatic layout only on array slots whose public values request one.
     pub(crate) fn validate_module(&self, module: &Module<'_, '_>) -> Result<(), Error> {
-        let invalid = |reason: String| Error::from(ExportError::MalformedArtifact { reason });
         if !module.verify()? {
-            return Err(invalid("the module does not verify".to_string()));
+            return Err(ExportError::MalformedArtifact { reason: "the module does not verify".to_string() }.into());
         }
+
         let mlir_context = module.context();
         let location = mlir_context.unknown_location();
         let body = module.body()?;
@@ -566,14 +553,22 @@ impl ExportedFunction {
         let mut mesh = None;
         for operation in body.operations()? {
             let operation = operation?;
+
             let name = operation.name();
-            let name = name.as_str().map_err(|_| invalid("an operation name is not valid UTF-8".to_string()))?;
+            let name = name.as_str().map_err(|_| ExportError::MalformedArtifact {
+                reason: "an operation name is not valid UTF-8".to_string(),
+            })?;
+
             let symbol = if operation.has_attribute("sym_name") {
                 let symbol = operation.string_attribute("sym_name")?.string();
-                Some(symbol.as_str().map_err(|_| invalid("a symbol name is not valid UTF-8".to_string()))?.to_string())
+                let symbol = symbol.as_str().map_err(|_| ExportError::MalformedArtifact {
+                    reason: "a symbol name is not valid UTF-8".to_string(),
+                })?;
+                Some(symbol.to_string())
             } else {
                 None
             };
+
             match (name, symbol.as_deref()) {
                 // The operation is a `func.func`, which is the operation that `FuncOperationRef` refers to.
                 ("func.func", Some("main")) => entry = Some(unsafe { operation.cast::<FuncOperationRef>() }.unwrap()),
@@ -581,9 +576,16 @@ impl ExportedFunction {
                 _ => {}
             }
         }
-        let entry = entry.ok_or_else(|| invalid("the module has no entry function `main`".to_string()))?;
+
+        let entry = entry.ok_or_else(|| ExportError::MalformedArtifact {
+            reason: "the module has no entry function `main`".to_string(),
+        })?;
+
         if entry.has_attribute("sym_visibility") {
-            return Err(invalid("the entry function `main` of the module is not public".to_string()));
+            return Err(ExportError::MalformedArtifact {
+                reason: "the entry function `main` of the module is not public".to_string(),
+            }
+            .into());
         }
 
         // The entry function takes and returns exactly the slots of the boundary mapping, with the physical types that
@@ -600,27 +602,31 @@ impl ExportedFunction {
             .iter()
             .map(|array_type| Ok(array_type.lower(mlir_context, location)?.to_string()))
             .collect::<Result<Vec<_>, Error>>()?;
+
         if boundary_mapping.has_ordered_io() {
             let token_type = mlir_context.stable_hlo_token_type()?.to_string();
             expected_argument_types.push(token_type.clone());
             expected_result_types.push(token_type);
         }
+
         if boundary_mapping.platform_index_input_index().is_some() {
             expected_argument_types.push(ArrayType::scalar(DataType::I32).lower(mlir_context, location)?.to_string());
         }
+
         let function_type = entry.function_type()?;
         let argument_types =
             function_type.inputs().map(|r#type| Ok(r#type?.to_string())).collect::<Result<Vec<_>, Error>>()?;
         let result_types =
             function_type.outputs().map(|r#type| Ok(r#type?.to_string())).collect::<Result<Vec<_>, Error>>()?;
         if argument_types != expected_argument_types || result_types != expected_result_types {
-            return Err(invalid(format!(
+            let reason = format!(
                 "the entry function `main` has the type `({}) -> ({})`, but the contract describes `({}) -> ({})`",
                 argument_types.join(", "),
                 result_types.join(", "),
                 expected_argument_types.join(", "),
                 expected_result_types.join(", "),
-            )));
+            );
+            return Err(ExportError::MalformedArtifact { reason }.into());
         }
 
         let argument_attributes = entry.callable_argument_attributes()?;
@@ -642,9 +648,9 @@ impl ExportedFunction {
                 .enumerate()
                 .filter_map(|(index, attributes)| (attributes.get(&layout_mode) == Some(&automatic)).then_some(index));
             if !actual.eq(expected) {
-                return Err(invalid(format!(
-                    "the automatic {side} layouts of the entry function `main` do not match the contract",
-                )));
+                let reason =
+                    format!("the automatic {side} layouts of the entry function `main` do not match the contract");
+                return Err(ExportError::MalformedArtifact { reason }.into());
             }
         }
 
@@ -672,11 +678,13 @@ impl ExportedFunction {
                 })
                 .transpose()?;
             if argument_shardings.get(index).cloned().flatten() != expected {
-                return Err(invalid(format!(
-                    "the sharding of argument {index} of the entry function `main` does not match the contract",
-                )));
+                let reason = format!(
+                    "the sharding of argument {index} of the entry function `main` does not match the contract"
+                );
+                return Err(ExportError::MalformedArtifact { reason }.into());
             }
         }
+
         for index in 0..boundary_mapping.output_array_count() {
             let expected = match executable_output_shardings.get(index) {
                 Some(sharding) if self.shardy_partitioner => {
@@ -691,12 +699,14 @@ impl ExportedFunction {
                 }
                 _ => None,
             };
+
             if result_shardings.get(index).cloned().flatten() != expected {
-                return Err(invalid(format!(
-                    "the sharding of result {index} of the entry function `main` does not match the contract",
-                )));
+                let reason =
+                    format!("the sharding of result {index} of the entry function `main` does not match the contract");
+                return Err(ExportError::MalformedArtifact { reason }.into());
             }
         }
+
         // The mesh that the boundary shardings and the sharding constraints of the module refer to must be the logical
         // mesh of the contract. A detached operation prints in its generic form, so the expected mesh is printed inside
         // a module, as the mesh of the module is.
@@ -705,19 +715,32 @@ impl ExportedFunction {
             let module = mlir_context.module(location)?;
             Ok(module.body()?.append_operation(self.mesh.lower(location)?)?.to_string())
         };
+
         if (annotated || mesh.is_some()) && mesh != Some(expected_mesh()?) {
-            return Err(invalid(format!(
-                "the mesh `@{SHARDY_MESH_SYMBOL_NAME}` of the module is not the logical mesh `{}` of the contract",
-                self.mesh,
-            )));
+            let reason = format!(
+                "the mesh `@{}` of the module is not the logical mesh `{}` of the contract",
+                SHARDY_MESH_SYMBOL_NAME, self.mesh,
+            );
+            return Err(ExportError::MalformedArtifact { reason }.into());
         }
+
         Ok(())
     }
 
-    /// Calls `function` with the flat public `inputs` in `context` (refer to [`Self::call`]), through a composite with
-    /// a reverse mode rule that calls the VJP of `function` when `function` holds one. The hidden inputs of `function`
-    /// are lifted as host constants in the context that binds the [`ExportedCallOperation`], which takes them before
-    /// the public inputs.
+    /// Creates an MLIR context with the dialects that the modules of exported functions use. Deserialization loads the
+    /// versioned StableHLO dialect itself, but the Shardy operations of a module are plain MLIR bytecode, which only a
+    /// context with the Shardy dialect can parse.
+    fn mlir_context() -> Result<MlirContext<'static>, Error> {
+        let mlir_context = MlirContext::new();
+        mlir_context.load_dialect(DialectHandle::func()?)?;
+        mlir_context.load_dialect(DialectHandle::stable_hlo()?)?;
+        mlir_context.load_dialect(DialectHandle::shardy()?)?;
+        Ok(mlir_context)
+    }
+
+    /// Calls `function` with the flat public `inputs` in `context`, through a composite with a reverse mode rule that
+    /// calls the VJP of `function` when `function` holds one. The hidden inputs of `function` are lifted as host
+    /// constants in the context that binds the [`ExportedCallOperation`], which takes them before the public inputs.
     fn call_flat_in_context<C>(
         function: &Arc<Self>,
         context: &C,
@@ -792,8 +815,8 @@ impl ExportedFunction {
             .call(inputs)
     }
 
-    /// Stages the function that computes the vector-Jacobian product of `staged`, which takes the public inputs of
-    /// `staged` followed by the cotangents of its outputs and returns the cotangents of its inputs, as
+    /// Stages the function that computes the vector-Jacobian product of `staged`, which takes the public
+    /// inputs of `staged` followed by the cotangents of its outputs and returns the cotangents of its inputs, as
     /// [`CompiledFunction::gradient`](crate::CompiledFunction::gradient) stages the gradient of a function. It calls
     /// `staged`, so the captures of `staged` become captures of the result. Its options are those of `staged`, with
     /// the input sharding overrides of `staged` followed by its output sharding overrides as the input sharding
@@ -809,15 +832,21 @@ impl ExportedFunction {
         Output::Family: ParameterizedFamily<ArrayType> + ParameterizedFamily<Type> + ParameterizedFamily<Constant>,
     {
         let program = staged.staged_program();
-        let as_array_types = |types: &[Type]| {
-            types
-                .iter()
-                .map(|r#type| <&ArrayType>::try_from(r#type).cloned().map_err(ProgramError::from))
-                .collect::<Result<Vec<_>, _>>()
-        };
-        let mut input_types = as_array_types(program.input_types())?;
+
+        let mut input_types = program
+            .input_types()
+            .iter()
+            .map(|r#type| <&ArrayType>::try_from(r#type).cloned())
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(ProgramError::from)?;
         let input_count = input_types.len();
-        for output_type in as_array_types(program.output_types())? {
+        let output_types = program
+            .output_types()
+            .iter()
+            .map(<&ArrayType>::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(ProgramError::from)?;
+        for output_type in output_types {
             input_types.push(output_type.tangent().map_err(ProgramError::from)?);
         }
 
@@ -847,8 +876,8 @@ impl ExportedFunction {
                     .clone();
                 let (_, pullback) = context.vjp(
                     move |inputs, ()| {
-                        // The call imports the captures of the function into the trace, where they become captures of
-                        // the function that computes its vector-Jacobian product.
+                        // The call imports the captures of the function into the trace, where they become captures
+                        // of the function that computes its vector-Jacobian product.
                         let context = inputs
                             .first()
                             .ok_or(ProgramError::InvalidInputCount { expected: 1, actual: 0 })?
@@ -875,10 +904,9 @@ impl ExportedFunction {
 }
 
 /// Mesh axes that the shardings of the module of an exported function name, whether that module holds a manual
-/// computation, and whether it contains any dynamic or unranked tensor types (refer to
-/// [`ExportedFunction::module_shardings`]). The named axes and manual computation flag decide whether a call of the
-/// function can appear inside a manual region, and the dynamic tensor flag reports whether any operation result or
-/// block argument in the module has a dynamic or unranked tensor type.
+/// computation, and whether it contains any dynamic or unranked tensor types. The named axes and manual computation
+/// flag decide whether a call of the function can appear inside a manual region, and the dynamic tensor flag reports
+/// whether any operation result or block argument in the module has a dynamic or unranked tensor type.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ExportedModuleShardings {
     /// Mesh axes that a sharding of the module names, in a dimension or as a replicated or an unreduced axis.
@@ -940,6 +968,7 @@ impl ExportedModuleShardings {
         let mut result = Ok(());
         module.as_operation()?.walk(WalkOrder::PreOrder, |operation| {
             shardings.has_manual_computation |= operation.name().as_str() == Ok("sdy.manual_computation");
+
             for attribute in operation.attributes() {
                 result = attribute
                     .attribute()
@@ -949,10 +978,14 @@ impl ExportedModuleShardings {
                     return WalkResult::Interrupt;
                 }
             }
+
+            // The callback returns a `WalkResult`, so the closure lets `?` capture an error in `result`.
+            // The callback interrupts the walk on error, and the function propagates the error after the walk.
             result = (|| -> Result<(), Error> {
                 for operation_result in operation.results() {
                     shardings.has_dynamic_tensors |= is_dynamic_tensor(operation_result?.r#type()?);
                 }
+
                 for region in operation.regions() {
                     for block in region?.blocks()? {
                         let block = block?;
@@ -961,14 +994,19 @@ impl ExportedModuleShardings {
                         }
                     }
                 }
+
                 Ok(())
             })();
+
             if result.is_err() {
                 return WalkResult::Interrupt;
             }
+
             WalkResult::Advance
         });
+
         result?;
+
         Ok(shardings)
     }
 
