@@ -12,7 +12,10 @@ use ryft_core::{
 use ryft_mlir::Error as MlirError;
 use ryft_pjrt::Error as PjrtError;
 
-use crate::{ArrayError, CompilationError, ExecutionError, ExportError, LoweringError, RuntimeError, SessionError};
+use crate::{
+    ArrayError, CompilationError, ExecutionError, ExportError, KernelCustomCallError, KernelTuningError, LoweringError,
+    RuntimeError, SessionError,
+};
 
 /// Represents errors that can occur in the Ryft XLA backend. This type groups errors such as [`ArrayError`] and
 /// [`LoweringError`] in dedicated variants. Errors from `ryft-core`, PJRT, and MLIR retain their original types.
@@ -20,9 +23,8 @@ use crate::{ArrayError, CompilationError, ExecutionError, ExportError, LoweringE
 /// Core and array errors are boxed to keep this type compact. Converting either error allocates one box, and cloning
 /// the error clones its boxed value.
 ///
-/// Note that errors compare and hash by value, except for [`Self::Io`] and [`Self::Custom`], whose payloads have no
-/// value equality and are compared by identity instead (i.e., two such errors are equal when they share one payload,
-/// as the clones of one error do).
+/// Errors compare and hash by value. Payloads without value equality (e.g., [`Self::Io`] and [`Self::Custom`])
+/// compare and hash by identity, so clones of one error compare equal.
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum Error {
     #[error(transparent)]
@@ -42,6 +44,12 @@ pub enum Error {
 
     #[error(transparent)]
     Compilation(#[from] CompilationError),
+
+    #[error("{0}")]
+    KernelCall(#[from] KernelCustomCallError),
+
+    #[error("{0}")]
+    KernelTuning(#[from] KernelTuningError),
 
     #[error(transparent)]
     Execution(#[from] ExecutionError),
@@ -104,6 +112,8 @@ impl PartialEq for Error {
             (Self::Array(left), Self::Array(right)) => left == right,
             (Self::Lowering(left), Self::Lowering(right)) => left == right,
             (Self::Compilation(left), Self::Compilation(right)) => left == right,
+            (Self::KernelCall(left), Self::KernelCall(right)) => left == right,
+            (Self::KernelTuning(left), Self::KernelTuning(right)) => left == right,
             (Self::Execution(left), Self::Execution(right)) => left == right,
             (Self::Export(left), Self::Export(right)) => left == right,
             (Self::Runtime(left), Self::Runtime(right)) => left == right,
@@ -132,6 +142,8 @@ impl Hash for Error {
             Self::Array(error) => error.hash(state),
             Self::Lowering(error) => error.hash(state),
             Self::Compilation(error) => error.hash(state),
+            Self::KernelCall(error) => error.hash(state),
+            Self::KernelTuning(error) => error.hash(state),
             Self::Execution(error) => error.hash(state),
             Self::Export(error) => error.hash(state),
             Self::Runtime(error) => error.hash(state),
@@ -272,9 +284,8 @@ impl From<Error> for ProgramError {
             Error::Export(error) => Self::custom(error),
             Error::Runtime(error) => Self::custom(error),
             Error::Session(error) => Self::custom(error),
-            error @ (Error::Io(_) | Error::Custom(_)) => {
-                // The payloads of these errors have no value equality, so they travel as the errors themselves,
-                // which compare by the identity of their payloads.
+            error @ (Error::KernelCall(_) | Error::KernelTuning(_) | Error::Io(_) | Error::Custom(_)) => {
+                // Retain the XLA error and its equality semantics across the program boundary.
                 Self::custom(error)
             }
             Error::SizeLimitExceeded { message } => Self::custom(SizeLimitExceeded { message }),
@@ -332,8 +343,23 @@ mod tests {
             Error::SizeLimitExceeded { message: "too large".into() },
         );
 
-        // I/O and custom payloads have no value equality, so those errors compare and hash by the identity of their
-        // payloads, which the clones of one error share.
+        let invalid_kernel_call = || KernelCustomCallError::Invalid { message: "invalid launch payload".into() };
+        let kernel = Error::from(invalid_kernel_call());
+        assert_eq!(kernel, Error::from(invalid_kernel_call()));
+        assert_eq!(hash(&kernel), hash(&Error::from(invalid_kernel_call())));
+
+        let tuning = Error::from(KernelTuningError::Busy);
+        assert_eq!(tuning, Error::from(KernelTuningError::Busy));
+        assert_eq!(hash(&tuning), hash(&Error::from(KernelTuningError::Busy)));
+        assert_ne!(tuning, Error::from(KernelTuningError::Timeout));
+
+        // Opaque sources retain their identity across a clone.
+        let compiler = || Error::from(KernelCustomCallError::Compiler(Arc::new(io::Error::other("compiler failure"))));
+        let original = compiler();
+        assert_eq!(original, original.clone());
+        assert_eq!(hash(&original), hash(&original.clone()));
+        assert_ne!(original, compiler());
+
         let io = Error::from(io::Error::other("I/O failure"));
         assert_eq!(io, io.clone());
         assert_eq!(hash(&io), hash(&io.clone()));
@@ -495,6 +521,18 @@ mod tests {
         assert_eq!(error.to_string(), "I/O failure");
         assert_eq!(error, ProgramError::from(backend));
         assert_ne!(error, ProgramError::from(Error::from(io::Error::other("I/O failure"))));
+
+        let backend = Error::from(KernelCustomCallError::Invalid { message: "invalid launch payload".into() });
+        let error = ProgramError::from(backend.clone());
+        assert_eq!(error.downcast_custom::<Error>(), Some(&backend));
+        assert_eq!(error.to_string(), "invalid kernel custom call: invalid launch payload");
+        assert_eq!(error, ProgramError::from(backend));
+
+        let backend = Error::from(KernelTuningError::Timeout);
+        let error = ProgramError::from(backend.clone());
+        assert_eq!(error.downcast_custom::<Error>(), Some(&backend));
+        assert_eq!(error.to_string(), "kernel tuning time budget expired");
+        assert_eq!(error, ProgramError::from(backend));
     }
 
     #[test]

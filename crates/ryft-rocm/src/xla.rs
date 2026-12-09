@@ -56,7 +56,7 @@ const ROCM_RUNTIME_TYPE_ID: FfiTypeId = FfiTypeId::from_name(ROCM_RUNTIME_TYPE_N
 // Preserve concrete ROCm errors as platform errors.
 impl From<Error> for KernelCustomCallError {
     fn from(error: Error) -> Self {
-        Self::Platform(Box::new(error))
+        Self::Platform(Arc::new(error))
     }
 }
 
@@ -405,9 +405,10 @@ impl RuntimeProvider for RocmRuntimeProvider {
     ) -> Result<Arc<dyn RuntimeExtension>, XlaError> {
         requirement.validate_builtin(self.identifier())?;
         if !client.platform_name()?.eq_ignore_ascii_case("rocm") {
-            return Err(XlaError::custom(KernelCustomCallError::Invalid {
+            return Err(KernelCustomCallError::Invalid {
                 message: "rocm artifact calls require a rocm platform".to_owned(),
-            }));
+            }
+            .into());
         }
         Ok(Arc::new(RocmKernelRuntime::new(client)?))
     }
@@ -699,14 +700,11 @@ mod tests {
     fn test_runtime_provider_initialize() {
         let client = Platform::Cpu.client(None).unwrap();
         let provider = runtime_provider();
-        let error = provider
-            .initialize(client, &RuntimeRequirement::builtin(ROCM_KERNEL_CUSTOM_CALL_TARGET))
-            .err()
-            .unwrap();
-        assert!(
-            matches!(error.downcast_custom::<KernelCustomCallError>(), Some(KernelCustomCallError::Invalid { message })
-            if message == "rocm artifact calls require a rocm platform")
-        );
+        assert!(matches!(
+            provider.initialize(client, &RuntimeRequirement::builtin(ROCM_KERNEL_CUSTOM_CALL_TARGET)),
+            Err(XlaError::KernelCall(KernelCustomCallError::Invalid { message }))
+                if message == "rocm artifact calls require a rocm platform",
+        ));
         let requirement = RuntimeRequirement::new(ROCM_KERNEL_CUSTOM_CALL_TARGET, 2).unwrap();
         assert!(matches!(provider.initialize(client, &requirement),
             Err(XlaError::Runtime(RuntimeError::UnsupportedVersion { identifier, version: 2 }))

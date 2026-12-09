@@ -1,8 +1,13 @@
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
 
 use ryft_core::programs::serialization::SerializationEncoder;
 use ryft_core::{
@@ -14,9 +19,6 @@ use ryft_kernels::{
     KernelExtension as PortableKernelExtension, KernelSchedule, VerifiedKernel,
 };
 use ryft_pjrt::ExecutionFence;
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use thiserror::Error;
 
 use crate::compilation::options::PjrtCompilationOptionsExtension;
 use crate::execution::validate_input_type;
@@ -33,13 +35,12 @@ use crate::{
 
 // TODO(eaplatanios): Review this module.
 
-// TODO(eaplatanios): Promote kernel tuning errors to dedicated `ryft_xla::Error` variants after
-// this support leaves experimental status.
 /// Represents errors produced while preparing a [`KernelTuningRequest`], measuring schedules with a [`KernelTuner`],
 /// or persisting and loading measurements.
 ///
-/// Converting to [`crate::Error`] preserves the concrete error in [`crate::Error::Custom`].
-#[derive(Debug, Error)]
+/// Converting to [`crate::Error`] preserves the concrete error in [`crate::Error::KernelTuning`].
+/// Storage and JSON sources compare by identity and are shared by clones of the error.
+#[derive(Clone, Debug, Error)]
 pub enum KernelTuningError {
     /// Input or persisted metadata violates the bounded measurement contract.
     #[error("invalid kernel tuning request: {message}")]
@@ -76,16 +77,52 @@ pub enum KernelTuningError {
 
     /// Persistent storage failed checksum, envelope, or filesystem validation.
     #[error(transparent)]
-    Storage(#[from] std::io::Error),
+    Storage(Arc<std::io::Error>),
 
     /// Versioned measurement metadata could not be decoded.
     #[error(transparent)]
-    Payload(#[from] serde_json::Error),
+    Payload(Arc<serde_json::Error>),
 }
 
-impl From<KernelTuningError> for crate::Error {
-    fn from(error: KernelTuningError) -> Self {
-        Self::custom(error)
+impl From<std::io::Error> for KernelTuningError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Storage(Arc::new(error))
+    }
+}
+
+impl From<serde_json::Error> for KernelTuningError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Payload(Arc::new(error))
+    }
+}
+
+impl PartialEq for KernelTuningError {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Invalid { message: left }, Self::Invalid { message: right })
+            | (Self::Compiler { message: left }, Self::Compiler { message: right })
+            | (Self::Execution { message: left }, Self::Execution { message: right }) => left == right,
+            (Self::Busy, Self::Busy) | (Self::Cancelled, Self::Cancelled) | (Self::Timeout, Self::Timeout) => true,
+            (Self::CustomCall(left), Self::CustomCall(right)) => left == right,
+            (Self::Storage(left), Self::Storage(right)) => Arc::ptr_eq(left, right),
+            (Self::Payload(left), Self::Payload(right)) => Arc::ptr_eq(left, right),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for KernelTuningError {}
+
+impl Hash for KernelTuningError {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Self::Invalid { message } | Self::Compiler { message } | Self::Execution { message } => message.hash(state),
+            Self::Busy | Self::Cancelled | Self::Timeout => {}
+            Self::CustomCall(error) => error.hash(state),
+            Self::Storage(error) => Arc::as_ptr(error).hash(state),
+            Self::Payload(error) => Arc::as_ptr(error).hash(state),
+        }
     }
 }
 
@@ -1057,36 +1094,30 @@ fn compute_session_tuning_environment(
 
 /// Maps an XLA [`Error`] from lowering or candidate compilation into [`KernelTuningError`].
 fn map_xla_error(error: Error) -> KernelTuningError {
-    if let Some(custom_call_error) = error.downcast_custom::<KernelCustomCallError>() {
-        return match custom_call_error {
+    match error {
+        Error::KernelCall(error) => match error {
             KernelCustomCallError::Compiler(inner) => KernelTuningError::Compiler { message: inner.to_string() },
-            KernelCustomCallError::Invalid { message } => {
-                KernelTuningError::CustomCall(KernelCustomCallError::Invalid { message: message.clone() })
-            }
-            KernelCustomCallError::UnsupportedEffect { effect } => {
-                KernelTuningError::CustomCall(KernelCustomCallError::UnsupportedEffect { effect: *effect })
+            error @ (KernelCustomCallError::Invalid { .. } | KernelCustomCallError::UnsupportedEffect { .. }) => {
+                KernelTuningError::CustomCall(error)
             }
             other => KernelTuningError::Compiler { message: other.to_string() },
-        };
+        },
+        other => KernelTuningError::Compiler { message: other.to_string() },
     }
-    KernelTuningError::Compiler { message: error.to_string() }
 }
 
 /// Maps an XLA [`Error`] from seed preparation or trial execution into [`KernelTuningError`], classifying runtime
 /// failures as [`KernelTuningError::Execution`] rather than as compiler failures or invalid requests.
 fn map_execution_error(error: Error) -> KernelTuningError {
-    if let Some(custom_call_error) = error.downcast_custom::<KernelCustomCallError>() {
-        return match custom_call_error {
-            KernelCustomCallError::Invalid { message } => {
-                KernelTuningError::CustomCall(KernelCustomCallError::Invalid { message: message.clone() })
-            }
-            KernelCustomCallError::UnsupportedEffect { effect } => {
-                KernelTuningError::CustomCall(KernelCustomCallError::UnsupportedEffect { effect: *effect })
+    match error {
+        Error::KernelCall(error) => match error {
+            error @ (KernelCustomCallError::Invalid { .. } | KernelCustomCallError::UnsupportedEffect { .. }) => {
+                KernelTuningError::CustomCall(error)
             }
             other => KernelTuningError::Execution { message: other.to_string() },
-        };
+        },
+        other => KernelTuningError::Execution { message: other.to_string() },
     }
-    KernelTuningError::Execution { message: error.to_string() }
 }
 
 #[cfg(test)]
@@ -1461,7 +1492,9 @@ mod tests {
     fn test_error_from_kernel_tuning_error() {
         let error = crate::Error::from(KernelTuningError::Busy);
         assert_eq!(error.to_string(), "kernel tuner is busy");
-        assert!(matches!(error.downcast_custom::<KernelTuningError>(), Some(KernelTuningError::Busy)));
+        let crate::Error::KernelTuning(tuning) = &error else { unreachable!() };
+        assert!(matches!(tuning, KernelTuningError::Busy));
+        assert_eq!(std::error::Error::source(&error).unwrap().to_string(), "kernel tuner is busy");
     }
 
     #[test]

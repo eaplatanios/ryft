@@ -67,7 +67,7 @@ const CUDA_RUNTIME_TYPE_ID: FfiTypeId = FfiTypeId::from_name(CUDA_RUNTIME_TYPE_N
 // Preserve concrete CUDA errors as platform errors.
 impl From<Error> for KernelCustomCallError {
     fn from(error: Error) -> Self {
-        Self::Platform(Box::new(error))
+        Self::Platform(Arc::new(error))
     }
 }
 
@@ -601,9 +601,10 @@ impl RuntimeProvider for CudaRuntimeProvider {
     ) -> Result<Arc<dyn RuntimeExtension>, XlaError> {
         requirement.validate_builtin(self.identifier())?;
         if !client.platform_name()?.eq_ignore_ascii_case("cuda") {
-            return Err(XlaError::custom(KernelCustomCallError::Invalid {
+            return Err(KernelCustomCallError::Invalid {
                 message: "cuda artifact calls require a cuda platform".to_owned(),
-            }));
+            }
+            .into());
         }
         Ok(Arc::new(CudaKernelRuntime::new(client)?))
     }
@@ -1193,14 +1194,11 @@ mod tests {
     fn test_runtime_provider_initialize() {
         let client = Platform::Cpu.client(None).unwrap();
         let provider = runtime_provider();
-        let error = provider
-            .initialize(client, &RuntimeRequirement::builtin(CUDA_KERNEL_CUSTOM_CALL_TARGET))
-            .err()
-            .unwrap();
-        assert!(
-            matches!(error.downcast_custom::<KernelCustomCallError>(), Some(KernelCustomCallError::Invalid { message })
-            if message == "cuda artifact calls require a cuda platform")
-        );
+        assert!(matches!(
+            provider.initialize(client, &RuntimeRequirement::builtin(CUDA_KERNEL_CUSTOM_CALL_TARGET)),
+            Err(XlaError::KernelCall(KernelCustomCallError::Invalid { message }))
+                if message == "cuda artifact calls require a cuda platform",
+        ));
         let requirement = RuntimeRequirement::new(CUDA_KERNEL_CUSTOM_CALL_TARGET, 2).unwrap();
         assert!(matches!(provider.initialize(client, &requirement),
             Err(XlaError::Runtime(RuntimeError::UnsupportedVersion { identifier, version: 2 }))

@@ -25,7 +25,8 @@ use crate::compilation::programs::{
 };
 use crate::compilation::{BoundaryPosition, BoundarySide, CompilationError};
 use crate::execution::{validate_input_reduction, wait_for_unobservable_execution};
-use crate::kernels::{KERNEL_SCHEMA_ATTRIBUTE, select_kernels};
+use crate::kernels::is_kernel_custom_call;
+use crate::kernels::staging::select_kernels;
 use crate::lowering::programs::{
     CallTraversal, OutputShardingSource, ProgramLoweringAnalysisExtension, ProgramSessionConstants,
     RegionLoweringExtension, RegionReadAnalysis, entry_output_shardings, entry_outputs_with_compiler_chosen_placement,
@@ -1675,7 +1676,7 @@ impl Session {
                 .any(|region| {
                     region.instructions().iter().any(|instruction| match instruction.operation() {
                         Operation::CustomCall(operation) | Operation::Array(ArrayOperation::CustomCall(operation)) => {
-                            operation.attributes().iter().any(|(name, _)| name == KERNEL_SCHEMA_ATTRIBUTE)
+                            is_kernel_custom_call(operation)
                         }
                         _ => false,
                     })

@@ -1508,7 +1508,7 @@ impl KernelCompilerBinding {
     {
         let compiler_configuration = compiler
             .configuration_key(&target, &options, &schedule)
-            .map_err(|error| KernelCustomCallError::Compiler(Box::new(error)))?;
+            .map_err(|error| KernelCustomCallError::Compiler(Arc::new(error)))?;
         let adapter_configuration = adapter.configuration_key()?;
         let mut configuration = Vec::new();
         for component in [&compiler_configuration, &adapter_configuration] {
@@ -1519,7 +1519,7 @@ impl KernelCompilerBinding {
             target.admit_execution(facts)?;
             let current_configuration = compiler
                 .configuration_key(&target, &options, &schedule)
-                .map_err(|error| KernelCustomCallError::Compiler(Box::new(error)))?;
+                .map_err(|error| KernelCustomCallError::Compiler(Arc::new(error)))?;
             if current_configuration != compiler_configuration {
                 return Err(KernelCustomCallError::Invalid {
                     message: "selected kernel compiler configuration changed after binding".to_owned(),
@@ -1540,7 +1540,7 @@ impl KernelCompilerBinding {
                 .map_err(|error| KernelCustomCallError::Invalid { message: error.to_string() })?;
             let output = verified
                 .compile(&compiler, &target, &options, &schedule)
-                .map_err(|error| KernelCustomCallError::Compiler(Box::new(error)))?;
+                .map_err(|error| KernelCustomCallError::Compiler(Arc::new(error)))?;
             let facts_configuration = facts.configuration_key()?;
             // `CompiledKernel::from_output` appends the adapter key exactly once. This component retains the
             // compiler and execution facts identity, and the binding separately checks both captured configurations.

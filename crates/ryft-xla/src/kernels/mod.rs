@@ -111,6 +111,11 @@
 // TODO(eaplatanios): Review this module.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+use sha2::{Digest, Sha256};
+use thiserror::Error;
 
 use ryft_core::{
     ArrayType, Context, CustomCallOperation, DataType, EffectClass, Layout, Memory, MeshAxis, MeshAxisType, Operation,
@@ -121,34 +126,30 @@ use ryft_kernels::{
     NoKernelExtension, VerifiedKernel,
 };
 use ryft_mlir::dialects::stable_hlo::CustomCallMemoryLayouts;
-use sha2::{Digest, Sha256};
-use thiserror::Error;
 
 use crate::Type;
 
-mod aot;
+pub mod aot;
 pub mod distributed;
-mod staging;
-mod tuning;
+pub mod staging;
+pub mod tuning;
 
 pub use aot::{KernelAotBundle, KernelAotError, KernelCompilationReport, LoadedKernel};
 pub use distributed::{DistributedKernel, DistributedKernelError, DistributedKernelOptions};
-pub use tuning::{
-    KernelTuner, KernelTuningBudget, KernelTuningError, KernelTuningRequest, KernelTuningResult, KernelTuningRunner,
-    SessionKernelTuningRunner,
-};
-
-pub(crate) use staging::select_kernels;
 pub use staging::{
     KernelCompilerBinding, KernelDeviceFacts, KernelExecutionFacts, KernelExtension, KernelOperation, KernelTarget,
     stage_kernel, stage_kernel_with_fallback, stage_kernel_with_jvp, stage_kernel_with_rules, stage_kernel_with_vjp,
+};
+pub use tuning::{
+    KernelTuner, KernelTuningBudget, KernelTuningError, KernelTuningRequest, KernelTuningResult, KernelTuningRunner,
+    SessionKernelTuningRunner,
 };
 
 /// Reserved prefix for Ryft kernel custom call attributes.
 const KERNEL_ATTRIBUTE_PREFIX: &str = "ryft.kernel.";
 
 /// Custom-call attribute recording the schema version of a Ryft kernel call.
-pub(crate) const KERNEL_SCHEMA_ATTRIBUTE: &str = "ryft.kernel.schema";
+const KERNEL_SCHEMA_ATTRIBUTE: &str = "ryft.kernel.schema";
 
 /// Custom-call attribute recording the semantic digest of a Ryft kernel.
 const KERNEL_SEMANTIC_ATTRIBUTE: &str = "ryft.kernel.semantic";
@@ -159,57 +160,73 @@ const KERNEL_CONFIGURATION_ATTRIBUTE: &str = "ryft.kernel.configuration";
 /// Custom-call attribute recording the serialized provenance of a Ryft kernel.
 const KERNEL_PROVENANCE_ATTRIBUTE: &str = "ryft.kernel.provenance";
 
-// TODO(eaplatanios): Promote kernel custom call errors to dedicated `ryft_xla::Error` variants after
-// this support leaves experimental status.
-/// Represents errors produced while compiling a kernel or converting it to an XLA custom call through
-/// [`CompiledKernel`].
-///
-/// Converting to [`crate::Error`] preserves the concrete error in [`crate::Error::Custom`].
-#[derive(Debug, Error)]
+/// Represents errors produced while compiling a kernel or converting it to an XLA custom call
+/// through [`CompiledKernel`]. Converting to [`crate::Error`] preserves the concrete error in
+/// [`crate::Error::KernelCall`].
+/// Compiler, platform, and JSON sources compare by identity and are shared by clones of the error.
+#[derive(Clone, Debug, Error)]
 pub enum KernelCustomCallError {
-    /// PJRT registration or execution context setup failed.
     #[error(transparent)]
     Runtime(#[from] ryft_pjrt::Error),
 
-    /// Validation or runtime initialization owned by a platform integration failed, retaining its concrete error.
     #[error(transparent)]
-    Platform(Box<dyn std::error::Error + Send + Sync>),
+    Platform(Arc<dyn std::error::Error + Send + Sync>),
 
-    /// Versioned payload serialization or parsing failed.
     #[error(transparent)]
-    Payload(#[from] serde_json::Error),
+    Payload(Arc<serde_json::Error>),
 
-    /// Compiler admission or compilation failed, retaining the concrete source chain.
     #[error("kernel compilation failed: {0}")]
-    Compiler(#[source] Box<dyn std::error::Error + Send + Sync>),
+    Compiler(#[source] Arc<dyn std::error::Error + Send + Sync>),
 
-    /// A canonical type or custom call alias check failed.
     #[error(transparent)]
     Type(#[from] TypeError),
 
-    /// The output's signature, alias, payload, or execution contract is invalid.
     #[error("invalid kernel custom call: {message}")]
-    Invalid {
-        /// Exact contract mismatch.
-        message: String,
-    },
+    Invalid { message: String },
 
-    /// This bridge cannot represent an externally observable effect of the kernel.
     #[error("kernel custom call does not support external effect `{effect}`")]
-    UnsupportedEffect {
-        /// Effect that requires a separate supported token and handler contract.
-        effect: EffectClass,
-    },
+    UnsupportedEffect { effect: EffectClass },
+}
+
+impl From<serde_json::Error> for KernelCustomCallError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Payload(Arc::new(error))
+    }
+}
+
+impl PartialEq for KernelCustomCallError {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Runtime(left), Self::Runtime(right)) => left == right,
+            (Self::Platform(left), Self::Platform(right)) | (Self::Compiler(left), Self::Compiler(right)) => {
+                std::ptr::addr_eq(Arc::as_ptr(left), Arc::as_ptr(right))
+            }
+            (Self::Payload(left), Self::Payload(right)) => Arc::ptr_eq(left, right),
+            (Self::Type(left), Self::Type(right)) => left == right,
+            (Self::Invalid { message: left }, Self::Invalid { message: right }) => left == right,
+            (Self::UnsupportedEffect { effect: left }, Self::UnsupportedEffect { effect: right }) => left == right,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for KernelCustomCallError {}
+
+impl Hash for KernelCustomCallError {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Self::Runtime(error) => error.hash(state),
+            Self::Platform(error) | Self::Compiler(error) => Arc::as_ptr(error).cast::<()>().hash(state),
+            Self::Payload(error) => Arc::as_ptr(error).hash(state),
+            Self::Type(error) => error.hash(state),
+            Self::Invalid { message } => message.hash(state),
+            Self::UnsupportedEffect { effect } => effect.hash(state),
+        }
+    }
 }
 
 // TODO(eaplatanios): Review this module.
-
-// Experimental kernel integrations retain their concrete error payloads in the common custom carrier.
-impl From<KernelCustomCallError> for crate::Error {
-    fn from(error: KernelCustomCallError) -> Self {
-        Self::custom(error)
-    }
-}
 
 impl From<ryft_kernels::KernelError> for crate::Error {
     fn from(error: ryft_kernels::KernelError) -> Self {
@@ -276,10 +293,10 @@ where
     {
         let output = kernel
             .compile(compiler, target, options, schedule)
-            .map_err(|error| KernelCustomCallError::Compiler(Box::new(error)))?;
+            .map_err(|error| KernelCustomCallError::Compiler(Arc::new(error)))?;
         let configuration = compiler
             .configuration_key(target, options, schedule)
-            .map_err(|error| KernelCustomCallError::Compiler(Box::new(error)))?;
+            .map_err(|error| KernelCustomCallError::Compiler(Arc::new(error)))?;
         Self::from_output(kernel, &configuration, &output, adapter)
     }
 
@@ -408,6 +425,11 @@ where
         let custom_call = placed_custom_call(self.definition.operation(), &self.custom_call, &actual)?;
         context.bind(custom_call, Vec::new(), inputs)
     }
+}
+
+/// Returns whether the custom call carries the Ryft kernel schema marker.
+pub(crate) fn is_kernel_custom_call(operation: &CustomCallOperation) -> bool {
+    operation.attributes().iter().any(|(name, _)| name == KERNEL_SCHEMA_ATTRIBUTE)
 }
 
 /// Returns the custom call for `operation` with the physical declaration adapted to the possibly placed `input_types`.
@@ -835,11 +857,13 @@ pub(crate) mod tests {
     #[test]
     fn test_error_from_kernel_custom_call_error() {
         let error =
-            crate::Error::from(KernelCustomCallError::Compiler(Box::new(std::io::Error::other("compiler failed"))));
+            crate::Error::from(KernelCustomCallError::Compiler(Arc::new(std::io::Error::other("compiler failed"))));
         assert_eq!(error.to_string(), "kernel compilation failed: compiler failed");
-        let kernel = error.downcast_custom::<KernelCustomCallError>().unwrap();
+        let crate::Error::KernelCall(kernel) = &error else { unreachable!() };
         assert!(matches!(kernel, KernelCustomCallError::Compiler(_)));
-        assert_eq!(kernel.source().unwrap().to_string(), "compiler failed");
+        let source = error.source().unwrap();
+        assert_eq!(source.to_string(), "kernel compilation failed: compiler failed");
+        assert_eq!(source.source().unwrap().to_string(), "compiler failed");
     }
 
     #[test]

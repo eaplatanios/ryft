@@ -5430,20 +5430,14 @@ pub(crate) mod tests {
         let message = "cross-process kernel execution requires a qualified collective ordering and completion contract";
         assert!(matches!(
             session.prepare_execution_resources(&program),
-            Err(error) if matches!(
-                error.downcast_custom::<KernelCustomCallError>(),
-                Some(KernelCustomCallError::Invalid { message: actual }) if actual == message,
-            ),
+            Err(Error::KernelCall(KernelCustomCallError::Invalid { message: actual })) if actual == message,
         ));
 
         // An execution on a mesh of another process is rejected before it reaches resharding, donation, or PJRT
         // execution.
         assert!(matches!(
             session.execute_async_using_arrays(&program, vec![input]),
-            Err(error) if matches!(
-                error.downcast_custom::<KernelCustomCallError>(),
-                Some(KernelCustomCallError::Invalid { message: actual }) if actual == message,
-            ),
+            Err(Error::KernelCall(KernelCustomCallError::Invalid { message: actual })) if actual == message,
         ));
     }
 
