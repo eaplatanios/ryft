@@ -235,15 +235,21 @@ impl<V: Typed + Parameter, O> Region<V, O> {
         // record each identity once even when several input types refer to the same dynamic quantity. Note that the
         // complete ordered signature is also the dominance environment while walking the region. Every identity
         // appended after `input_count` is established internally, so one vector records availability and retains
-        // the final input/internal partition without copying identities into parallel collections.
+        // the final input/internal partition without copying identities into parallel collections. Each mention is
+        // also recorded with the position of its identity, so that the inputs that establish an identity can be
+        // listed later without visiting the input types again.
         let mut identities = Vec::new();
+        let mut input_mentions = Vec::new();
         for input in &self.input_ids {
             for (_, identity) in self.atoms[input.index()].r#type().identities() {
-                if !identities.contains(identity) {
+                let position = identities.iter().position(|candidate| candidate == identity).unwrap_or_else(|| {
                     identities.push(identity.clone());
-                }
+                    identities.len() - 1
+                });
+                input_mentions.push((position, *input));
             }
         }
+
         let input_count = identities.len();
 
         // A definition-position occurrence on a constant establishes one immutable Single Static Assignment (SSA) value
@@ -277,10 +283,11 @@ impl<V: Typed + Parameter, O> Region<V, O> {
         // Reference-position constant metadata must refer to an identity supplied by the boundary or defined by a
         // constant. Constants cannot depend on instruction results because all constants exist before execution.
         // Each of these references is recorded as a dependency of the constant on the atoms that establish the
-        // identity, because no use of an atom expresses it. The atoms that establish an identity are collected
-        // when the first constant refers to it.
+        // identity, because no use of an atom expresses it. The mentions of the inputs are grouped by identity when
+        // the first constant refers to an identity of the boundary, which keeps their order within each identity.
         let mut dependencies = ConstantTypeDependencies { references: Vec::new(), identities: Vec::new() };
         let mut dependency_identities = Vec::new();
+        let mut input_mentions_are_grouped = false;
         self.atoms.iter().enumerate().try_for_each(|(index, atom)| {
             let Some(value) = atom.as_constant() else {
                 return Ok(());
@@ -311,11 +318,18 @@ impl<V: Typed + Parameter, O> Region<V, O> {
                     let providers = if position >= input_count {
                         vec![defining_constants[position - input_count]]
                     } else {
-                        let mentions = |input: &&AtomId| {
-                            let r#type = self.atoms[input.index()].r#type();
-                            r#type.identities().any(|(_, candidate)| candidate == identity)
-                        };
-                        self.input_ids.iter().filter(mentions).copied().collect()
+                        if !std::mem::replace(&mut input_mentions_are_grouped, true) {
+                            input_mentions.sort_by_key(|(position, _)| *position);
+                        }
+
+                        let first = input_mentions.partition_point(|(candidate, _)| *candidate < position);
+                        let mut providers = input_mentions[first..]
+                            .iter()
+                            .take_while(|(candidate, _)| *candidate == position)
+                            .map(|(_, input)| *input)
+                            .collect::<Vec<_>>();
+                        providers.dedup();
+                        providers
                     };
                     dependencies.identities.push((identity.clone(), providers));
                     dependencies.identities.len() - 1
@@ -3197,8 +3211,8 @@ struct RenamedRegionSource<V: Value, O: Operation<Type = V::Type>> {
 /// region establish (e.g., a captured array whose extent is a captured dimension). Nothing reads the value of such an
 /// atom for the constant, so following the uses of atoms alone drops it, and a region that is rebuilt without it is
 /// rejected when it is sealed. This is the only record of those dependencies. Whatever decides which atoms of a
-/// region survive within its boundary (i.e., simplification, boundary pruning, and replay) applies it with
-/// [`Self::mark_live`] once the atoms that are used are known.
+/// region survive (i.e., simplification, boundary pruning, replay, filtering, and residual placement) applies it
+/// with [`Self::mark_live`] once the atoms that are used are known.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ConstantTypeDependencies<I> {
     /// Each constant whose type refers to an identity, paired with the position of that identity in `identities`.
@@ -3217,18 +3231,6 @@ impl<I> ConstantTypeDependencies<I> {
         self.references.is_empty()
     }
 
-    /// Returns each identity to which the type of `constant` refers, with the atoms that establish it.
-    pub(crate) fn of(&self, constant: AtomId) -> impl Iterator<Item = (&I, &[AtomId])> {
-        let first = self.references.partition_point(|(candidate, _)| candidate.index() < constant.index());
-        self.references[first..]
-            .iter()
-            .take_while(move |(candidate, _)| *candidate == constant)
-            .map(|(_, identity)| {
-                let (identity, providers) = &self.identities[*identity];
-                (identity, providers.as_slice())
-            })
-    }
-
     /// Returns the atoms that establish the identities to which the types of constants refer.
     pub(crate) fn providers(&self) -> impl Iterator<Item = AtomId> {
         self.identities.iter().flat_map(|(_, providers)| providers.iter().copied())
@@ -3236,9 +3238,16 @@ impl<I> ConstantTypeDependencies<I> {
 
     /// Marks the atoms that live constants need for their types and returns the newly marked atoms in atom order.
     /// `live` holds one flag per [`Atom`] of the sealed [`Region`] that owns these dependencies. A live atom that
-    /// establishes an identity satisfies its dependency. Otherwise, the first atom that establishes it is marked.
-    /// A worklist follows the dependencies of newly marked constants regardless of atom order.
-    pub(crate) fn mark_live(&self, live: &mut [bool]) -> Vec<AtomId> {
+    /// establishes an identity satisfies its dependency. Otherwise, `establish` receives that identity and the atoms
+    /// of the region that establish it, and returns the atom to mark, if any. A rebuild within the boundary of the
+    /// region marks the first of those atoms. A rebuild into another boundary marks nothing for an identity that the
+    /// inputs of that boundary establish, because an identity has one definition. Each identity is offered at most
+    /// once, and a worklist follows the dependencies of newly marked constants regardless of atom order.
+    pub(crate) fn mark_live<'d>(
+        &'d self,
+        live: &mut [bool],
+        mut establish: impl FnMut(&'d I, &'d [AtomId]) -> Option<AtomId>,
+    ) -> Vec<AtomId> {
         let mut marked = Vec::new();
         if self.is_empty() {
             return marked;
@@ -3251,11 +3260,13 @@ impl<I> ConstantTypeDependencies<I> {
                 return;
             }
 
-            let providers = &self.identities[identity].1;
-            if !providers.iter().any(|provider| live[provider.index()]) {
-                live[providers[0].index()] = true;
-                marked.push(providers[0]);
-                pending.push(providers[0]);
+            let (identity, providers) = &self.identities[identity];
+            if !providers.iter().any(|provider| live[provider.index()])
+                && let Some(atom) = establish(identity, providers.as_slice())
+            {
+                live[atom.index()] = true;
+                marked.push(atom);
+                pending.push(atom);
             }
         };
 
@@ -4277,21 +4288,25 @@ pub(crate) mod tests {
 
     #[test]
     fn test_region_arena_constant_type_dependencies() {
-        // The first constant refers to the identity that both inputs establish and the second one to the identity
-        // that the third one defines. The last constant refers to nothing.
-        let boundary = StructuralIdentity::new("boundary");
+        // The constants refer, in this order, to an identity that the first two inputs establish, to one that
+        // another constant defines, and to one that only the first input establishes. An input that mentions an
+        // identity more than once is listed once, and the last constant refers to nothing.
+        let first = StructuralIdentity::new("first");
+        let second = StructuralIdentity::new("second");
         let internal = StructuralIdentity::new("internal");
         let region: Region<StructuralType, StructuralOperation> = Region::new(
             vec![
-                Atom::Variable(StructuralType::reference(boundary.clone())),
-                Atom::Variable(StructuralType::reference(boundary.clone())),
-                Atom::Constant(StructuralType::reference(boundary.clone())),
+                Atom::Variable(StructuralType::new(Vec::new(), vec![second.clone(), first.clone()])),
+                Atom::Variable(StructuralType::new(Vec::new(), vec![first.clone(), first.clone()])),
+                Atom::Variable(StructuralType::new(Vec::new(), Vec::new())),
+                Atom::Constant(StructuralType::reference(first.clone())),
                 Atom::Constant(StructuralType::reference(internal.clone())),
                 Atom::Constant(StructuralType::definition(internal.clone())),
+                Atom::Constant(StructuralType::reference(second.clone())),
                 Atom::Constant(StructuralType::definition(StructuralIdentity::new("unrelated"))),
             ],
-            vec![AtomId::new(0), AtomId::new(1)],
-            vec![AtomId::new(2), AtomId::new(3)],
+            vec![AtomId::new(0), AtomId::new(1), AtomId::new(2)],
+            vec![AtomId::new(3), AtomId::new(4), AtomId::new(6)],
             Vec::new(),
         );
         let arena = RegionArena::from_regions(vec![region]).unwrap();
@@ -4299,20 +4314,19 @@ pub(crate) mod tests {
         assert_eq!(
             dependencies,
             &ConstantTypeDependencies {
-                references: vec![(AtomId::new(2), 0), (AtomId::new(3), 1)],
+                references: vec![(AtomId::new(3), 0), (AtomId::new(4), 1), (AtomId::new(6), 2)],
                 identities: vec![
-                    (boundary.clone(), vec![AtomId::new(0), AtomId::new(1)]),
-                    (internal, vec![AtomId::new(4)]),
+                    (first, vec![AtomId::new(0), AtomId::new(1)]),
+                    (internal, vec![AtomId::new(5)]),
+                    (second, vec![AtomId::new(0)]),
                 ],
             },
         );
         assert!(!dependencies.is_empty());
         assert_eq!(
-            dependencies.of(AtomId::new(2)).collect::<Vec<_>>(),
-            vec![(&boundary, [AtomId::new(0), AtomId::new(1)].as_slice())],
+            dependencies.providers().collect::<Vec<_>>(),
+            vec![AtomId::new(0), AtomId::new(1), AtomId::new(5), AtomId::new(0)],
         );
-        assert_eq!(dependencies.of(AtomId::new(4)).count(), 0);
-        assert_eq!(dependencies.providers().collect::<Vec<_>>(), vec![AtomId::new(0), AtomId::new(1), AtomId::new(4)]);
         assert!(arena.constant_type_dependencies(RegionId::new(1)).is_none());
     }
 
@@ -4331,16 +4345,37 @@ pub(crate) mod tests {
         // Only the dependencies of live constants are marked, and the first atom that establishes an identity is
         // marked when none of them is live.
         let mut live = vec![false, false, false, true, false];
-        assert_eq!(dependencies.mark_live(live.as_mut_slice()), vec![AtomId::new(4)]);
+        assert_eq!(
+            dependencies.mark_live(live.as_mut_slice(), |_, providers| Some(providers[0])),
+            vec![AtomId::new(4)]
+        );
         assert_eq!(live, vec![false, false, false, true, true]);
         let mut live = vec![false, false, true, false, false];
-        assert_eq!(dependencies.mark_live(live.as_mut_slice()), vec![AtomId::new(0)]);
+        assert_eq!(
+            dependencies.mark_live(live.as_mut_slice(), |_, providers| Some(providers[0])),
+            vec![AtomId::new(0)]
+        );
         assert_eq!(live, vec![true, false, true, false, false]);
 
         // An atom that already establishes the identity satisfies the dependency, whichever one it is.
         let mut live = vec![false, true, true, false, false];
-        assert_eq!(dependencies.mark_live(live.as_mut_slice()), Vec::new());
+        assert_eq!(dependencies.mark_live(live.as_mut_slice(), |_, providers| Some(providers[0])), Vec::new());
         assert_eq!(live, vec![false, true, true, false, false]);
+
+        // The caller decides what is marked for an identity that no live atom establishes. It is asked once for
+        // each such identity, and nothing is marked when it returns nothing.
+        let mut offered = Vec::new();
+        let mut live = vec![false, false, true, true, false];
+        let marked = dependencies.mark_live(live.as_mut_slice(), |identity, providers| {
+            offered.push((identity.clone(), providers.to_vec()));
+            (providers.len() == 1).then_some(providers[0])
+        });
+        assert_eq!(marked, vec![AtomId::new(4)]);
+        assert_eq!(live, vec![false, false, true, true, true]);
+        assert_eq!(
+            offered,
+            vec![(first.clone(), vec![AtomId::new(0), AtomId::new(1)]), (second.clone(), vec![AtomId::new(4)])],
+        );
 
         // A constant that is marked can have dependencies of its own, whatever the order of the atoms.
         for references in
@@ -4354,7 +4389,7 @@ pub(crate) mod tests {
             };
             let mut live = if ascending { vec![true, false, false] } else { vec![false, false, true] };
             assert_eq!(
-                dependencies.mark_live(live.as_mut_slice()),
+                dependencies.mark_live(live.as_mut_slice(), |_, providers| Some(providers[0])),
                 if ascending { vec![AtomId::new(1), AtomId::new(2)] } else { vec![AtomId::new(0), AtomId::new(1)] },
             );
             assert_eq!(live, vec![true, true, true]);
@@ -4363,7 +4398,7 @@ pub(crate) mod tests {
         let dependencies =
             ConstantTypeDependencies::<StructuralIdentity> { references: Vec::new(), identities: Vec::new() };
         assert!(dependencies.is_empty());
-        assert_eq!(dependencies.mark_live(&mut []), Vec::new());
+        assert_eq!(dependencies.mark_live(&mut [], |_, providers| Some(providers[0])), Vec::new());
     }
 
     #[test]

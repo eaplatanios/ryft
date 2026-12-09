@@ -1422,7 +1422,7 @@ impl<'r, V: Value, O: Operation<Type = V::Type>, RuntimeValue: Clone> RegionInte
         let mut live_for_types = Vec::new();
         if !dependencies.is_empty() {
             live_for_types = remaining_uses.iter().map(|remaining_uses| *remaining_uses > 0).collect();
-            dependencies.mark_live(live_for_types.as_mut_slice());
+            dependencies.mark_live(live_for_types.as_mut_slice(), |_, providers| Some(providers[0]));
         }
 
         for (atom_index, atom) in atoms.iter().enumerate() {

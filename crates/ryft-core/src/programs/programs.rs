@@ -11,7 +11,7 @@ use crate::parameters::{Parameter, ParameterError, Parameterized, ParameterizedF
 use crate::programs::ProgramError;
 use crate::programs::atoms::{Atom, AtomId};
 use crate::programs::effects::EffectsSummary;
-use crate::programs::identities::{TypeIdentityPosition, TypeIdentityRenaming, TypeIdentitySignature};
+use crate::programs::identities::{TypeIdentityRenaming, TypeIdentitySignature};
 use crate::programs::instructions::{Instruction, InstructionId};
 use crate::programs::operations::{Operation, OperationBoundaryPruning};
 use crate::programs::regions::{
@@ -838,7 +838,8 @@ impl<V: Value, O: Operation<Type = V::Type>, Input: Parameterized<V>, Output: Pa
                 }
 
                 let dependencies = self.regions.constant_type_dependencies(region_id).unwrap();
-                let identity_constants = dependencies.mark_live(needed_atoms.as_mut_slice());
+                let identity_constants =
+                    dependencies.mark_live(needed_atoms.as_mut_slice(), |_, providers| Some(providers[0]));
                 let live_instructions = live_instructions
                     .into_iter()
                     .enumerate()
@@ -997,20 +998,27 @@ impl<V: Value, O: Operation<Type = V::Type>, Input: Parameterized<V>, Output: Pa
     /// program keeps only the [`Instruction`]s reachable from `outputs`, from the provided `keep_alive` atoms, or from
     /// observable effects or deferred work (refer to [`Self::into_simplified`]), in their program order, and lifts
     /// embedded constants directly into the result. Entries of `inputs` that are not reachable from any requested
-    /// output, keep-alive atom, or retained instruction are dropped. The types of the retained constants are the
-    /// exception, and the inputs are settled before the constants. When the type of a retained constant refers to a
-    /// [`TypeIdentity`](crate::TypeIdentity) that no constant defines and no retained input establishes, the first
-    /// entry of `inputs` that establishes it is kept. A constant whose type defines an identity to which the type of a
-    /// retained constant refers is then retained too, unless one of the retained inputs establishes that identity. The
-    /// returned index vector lists, in order, the positions of `inputs` that remain live and become the public inputs
-    /// of the rebuilt program, so that callers can map rebuilt inputs back to the original boundary.
+    /// output, keep-alive atom, or retained instruction are dropped. The returned index vector lists, in order, the
+    /// positions of `inputs` that remain live and become the public inputs of the rebuilt program, so that callers can
+    /// map rebuilt inputs back to the original boundary.
+    ///
+    /// The types of the retained constants are the one exception. Such a type can refer to a
+    /// [`TypeIdentity`](crate::TypeIdentity) that another constant defines or that inputs of this program establish,
+    /// and the rebuilt program must establish it too. A retained input whose type mentions the identity does that.
+    /// So does the constant that defines it, which is retained when no retained input mentions the identity. When
+    /// neither applies, one of the entries of `inputs` that are inputs of this program and establish the identity is
+    /// kept. An entry that is the only one to establish some such identity is kept first, and each identity that is
+    /// still not established then takes the first entry of `inputs` that establishes it. The choice does not depend on
+    /// the order of the constants, and it is not always the smallest possible set of inputs. An entry of `inputs` that
+    /// an [`Instruction`] produces is never kept for its type alone, because keeping it can change which constants and
+    /// instructions remain. List it in `keep_alive` to have it establish the identities that its type mentions.
     ///
     /// Each [`Atom::Variable`] reachable from an output or keep-alive atom must either appear in `inputs` or be
     /// produced by an [`Instruction`] of this program. Reaching any other source variable (e.g., an original program
     /// input that was not selected) is reported as a [`ProgramError::MalformedProgram`]. So is a retained constant
-    /// whose type refers to a [`TypeIdentity`](crate::TypeIdentity) that no constant defines and no entry of `inputs`
-    /// establishes. Every entry of `inputs` must be an [`Atom::Variable`] and must appear at most once.
-    /// [`Atom::Constant`]s are rebuilt automatically and need not be listed.
+    /// whose type refers to a [`TypeIdentity`](crate::TypeIdentity) that nothing establishes under the rules above.
+    /// Every entry of `inputs` must be an [`Atom::Variable`] and must appear at most once. [`Atom::Constant`]s are
+    /// rebuilt automatically and need not be listed.
     ///
     /// An entry of `inputs` that an [`Instruction`] of this program produces cuts the program there. The rebuilt
     /// program takes that atom as an input, and the instruction is removed when nothing else retains it. The selection
@@ -1530,80 +1538,78 @@ impl<V: Value, O: Operation<Type = V::Type>, Input: Parameterized<V>, Output: Pa
             }
         }
 
-        // The type of a constant can refer to an identity that another constant defines or that a selected input
-        // establishes (e.g., a constant whose extent is a dimension that an input provides). Nothing needs to read
-        // the value of that constant or input, so the walk above can miss it. A constant that defines such an
-        // identity is retained only when no live input establishes it, because an identity has one definition, and
-        // an identity that nothing else provides must come from a selected input, the first of which is kept.
-        //
-        // Keeping an input can make a constant unnecessary, together with whatever the type of that constant refers
-        // to, so each round decides again from the inputs that are live at that point. A round keeps inputs for the
-        // identities to which the constants that are needed for their values refer, which no later round can make
-        // unnecessary, and otherwise for one identity that was reached through another constant.
-        let identities_of = |input: AtomId, identities: &mut Vec<<V::Type as Type>::Identity>| {
-            let r#type = self.atoms()[input.index()].r#type();
-            for (_, identity) in r#type.identities() {
-                if !identities.contains(identity) {
-                    identities.push(identity.clone());
-                }
-            }
-        };
-
-        let mut live_input_identities = None;
-        let mut first_providers = None;
-        let identity_constants = loop {
-            let (mut constants, undefined_identities, direct_count) =
-                constant_identity_dependencies(self.atoms(), needed.as_mut_slice(), |identity| {
-                    live_input_identities
-                        .get_or_insert_with(|| {
-                            let mut identities = Vec::new();
-                            for (input, _) in inputs.iter().zip(&input_liveness).filter(|(_, live)| **live) {
-                                identities_of(*input, &mut identities);
-                            }
-                            identities
-                        })
-                        .contains(identity)
-                });
-
-            if undefined_identities.is_empty() {
-                constants.sort_unstable_by_key(|constant| constant.index());
-                break constants;
-            }
-
-            // The constants of this round are decided again in the next one.
-            for constant in constants {
-                needed[constant.index()] = false;
-            }
-
-            let live_input_identities = live_input_identities.get_or_insert_with(Vec::new);
-            let first_providers = first_providers.get_or_insert_with(|| {
+        // The type of a constant can refer to an identity that another constant defines or that inputs of this
+        // program establish (e.g., a constant whose extent is a dimension that an input provides). Nothing needs to
+        // read the value of that constant or input, so the walk above can miss it. The dependencies that were recorded
+        // when this program was sealed name the atoms that establish each such identity, and a live one of them
+        // satisfies the dependency. So does a selected instruction result that is used and whose type mentions the
+        // identity. A constant that defines that identity is then not retained, because an identity has one
+        // definition, and neither is whatever only the type of that constant refers to.
+        let dependencies = self.regions.constant_type_dependencies(self.entry).unwrap();
+        let mut result_identities = None;
+        let mut unestablished = Vec::new();
+        let identity_constants = dependencies.mark_live(needed.as_mut_slice(), |identity, providers| {
+            let result_identities = result_identities.get_or_insert_with(|| {
                 let mut identities = Vec::new();
-                let mut first_providers = Vec::new();
-                for (position, input) in inputs.iter().enumerate() {
-                    identities_of(*input, &mut identities);
-                    first_providers.resize(identities.len(), position);
+                for (input, _) in inputs.iter().zip(&input_liveness).filter(|(_, live)| **live) {
+                    if instruction_by_output[input.index()].is_some() {
+                        let r#type = self.atoms()[input.index()].r#type();
+                        for (_, identity) in r#type.identities() {
+                            if !identities.contains(identity) {
+                                identities.push(identity.clone());
+                            }
+                        }
+                    }
                 }
-                identities.into_iter().zip(first_providers).collect::<Vec<_>>()
+                identities
             });
 
-            for identity in &undefined_identities[..direct_count.max(1)] {
-                if live_input_identities.contains(identity) {
-                    continue;
-                }
-
-                let first_provider = first_providers
-                    .iter()
-                    .find_map(|(candidate, position)| (candidate == identity).then_some(*position));
-                let Some(first_provider) = first_provider else {
-                    return Err(ProgramError::MalformedProgram(format!(
-                        "a retained constant refers to type identity {identity}, which no selected input establishes",
-                    )));
-                };
-
-                input_liveness[first_provider] = true;
-                identities_of(inputs[first_provider], live_input_identities);
+            if result_identities.contains(identity) {
+                None
+            } else if self.atoms()[providers[0].index()].as_constant().is_some() {
+                Some(providers[0])
+            } else {
+                unestablished.push((identity, providers));
+                None
             }
-        };
+        });
+
+        // What remains are identities that only inputs of this program establish, none of which is used. Keeping
+        // one of those inputs cannot affect anything else, because the identities that its type mentions have no
+        // other definition. An input that is the only selected one to establish an identity is kept first, and each
+        // identity that is still not established then takes the first selected input that establishes it. Neither
+        // step depends on the order of the constants. An instruction result is never kept for its type alone,
+        // because keeping it can change which constants and instructions remain.
+        let mut alternatives = Vec::new();
+        let mut missing = None;
+        for (identity, providers) in unestablished {
+            let mut positions = providers.iter().filter_map(|provider| input_position[provider.index()]);
+            match positions.clone().min() {
+                Some(first) if positions.nth(1).is_none() => input_liveness[first] = true,
+                Some(first) => alternatives.push((first, providers)),
+                None if missing.is_none_or(|(provider, _): (AtomId, _)| providers[0].index() < provider.index()) => {
+                    missing = Some((providers[0], identity));
+                }
+                None => {}
+            }
+        }
+
+        if let Some((_, identity)) = missing {
+            return Err(ProgramError::MalformedProgram(format!(
+                "a retained constant refers to type identity {identity}, which neither a used input nor a selected \
+                 input of this program establishes",
+            )));
+        }
+
+        alternatives.sort_unstable_by_key(|(first, _)| *first);
+        for (first, providers) in alternatives {
+            let is_established = providers
+                .iter()
+                .any(|provider| input_position[provider.index()].is_some_and(|position| input_liveness[position]));
+            if !is_established {
+                input_liveness[first] = true;
+            }
+        }
 
         // A selected input that something uses takes the place of the definition of its atom, so the instruction
         // that produces that atom cannot remain.
@@ -1908,7 +1914,8 @@ impl<'o, V: Value, O: Operation<Type = V::Type>> RegionPruningAnalysis<'o, V, O>
         instructions.reverse();
 
         // The types of the live constants can depend on inputs and constants that nothing reads, which are kept too.
-        arena.constant_type_dependencies(region).unwrap().mark_live(live.as_mut_slice());
+        let dependencies = arena.constant_type_dependencies(region).unwrap();
+        dependencies.mark_live(live.as_mut_slice(), |_, providers| Some(providers[0]));
 
         let region_pruning = Rc::new(RegionPruning { live_atoms: live, instructions });
         self.prunings[region.index()].insert(used_outputs.to_vec(), region_pruning.clone());
@@ -1927,83 +1934,6 @@ struct ProgramLivenessAnalysis {
     /// Constants that nothing uses and that are retained for the [`TypeIdentity`](crate::TypeIdentity)s that their
     /// types define.
     identity_constants: Vec<AtomId>,
-}
-
-/// Finds what the types of the retained constants of an entry [`Region`] need when [`Program::into_filtered`] gives
-/// that region a new boundary. Within the boundary of a sealed region, the recorded dependencies answer this. The
-/// filter cannot use them, because the inputs that it selects are not the inputs of the region, and one of them
-/// can establish an identity that a constant of the region defines.
-///
-/// `needed` marks the atoms that are retained. This function follows the identities to which the types of the marked
-/// constants refer, transitively and breadth first, and marks each constant that it adds. An identity for which
-/// `is_established` returns `true` (i.e., one that the retained inputs establish) needs no constant, unless a marked
-/// constant already defines it. Returns the constants that were added, the identities that are not established and
-/// that no constant defines, each of them once, and how many of the first of those identities the constants that were
-/// marked on entry refer to directly. The definitions of all the constants are indexed once, and only when a marked
-/// constant refers to an identity.
-#[allow(clippy::type_complexity)]
-fn constant_identity_dependencies<V: Value, F: FnMut(&<V::Type as Type>::Identity) -> bool>(
-    atoms: &[Atom<V>],
-    needed: &mut [bool],
-    mut is_established: F,
-) -> (Vec<AtomId>, Vec<<V::Type as Type>::Identity>, usize) {
-    let mut pending = atoms
-        .iter()
-        .enumerate()
-        .filter_map(|(index, atom)| (needed[index] && atom.as_constant().is_some()).then_some(index))
-        .collect::<Vec<_>>();
-    let mut definitions = None;
-    let mut visited_identities = Vec::new();
-    let mut constants = Vec::new();
-    let mut undefined_identities = Vec::new();
-    let marked_count = pending.len();
-    let mut direct_count = 0;
-    let mut next = 0;
-    while let Some(index) = pending.get(next).copied() {
-        let r#type = atoms[index].r#type();
-        for (position, identity) in r#type.identities() {
-            if position != TypeIdentityPosition::Reference || visited_identities.contains(identity) {
-                continue;
-            }
-
-            visited_identities.push(identity.clone());
-            let definition = definitions
-                .get_or_insert_with(|| {
-                    let mut definitions = Vec::new();
-                    for (index, atom) in atoms.iter().enumerate().filter(|(_, atom)| atom.as_constant().is_some()) {
-                        let r#type = atom.r#type();
-                        definitions.extend(
-                            r#type
-                                .identities()
-                                .filter(|(position, _)| *position == TypeIdentityPosition::Definition)
-                                .map(|(_, identity)| (identity.clone(), index)),
-                        );
-                    }
-                    definitions
-                })
-                .iter()
-                .find_map(|(candidate, index)| (candidate == identity).then_some(*index));
-
-            match definition {
-                Some(definition) if needed[definition] => {}
-                _ if is_established(identity) => {}
-                Some(definition) => {
-                    needed[definition] = true;
-                    constants.push(AtomId::new(definition));
-                    pending.push(definition);
-                }
-                None => undefined_identities.push(identity.clone()),
-            }
-        }
-
-        next += 1;
-
-        if next <= marked_count {
-            direct_count = undefined_identities.len();
-        }
-    }
-
-    (constants, undefined_identities, direct_count)
 }
 
 /// State of [`Program::into_pruned`], which determines the pruning of regions under sets of used outputs and emits
@@ -2669,11 +2599,11 @@ mod tests {
     }
 
     /// Generates a program whose types share dimensions in every way that rebuilding a program must preserve. Its
-    /// inputs are scalars, vectors with symbolic extents, and dimensions. Its constants are captured dimensions,
-    /// which define an extent, and captured vectors, whose types refer to an extent that an input or a captured
-    /// dimension establishes. Its instructions are checked conversions to dimensions, broadcasts to one or two extents,
-    /// arithmetic, and prints, which are retained when unused. Returns [`None`] when the generated program is not
-    /// well-formed.
+    /// inputs are scalars, vectors and matrices with symbolic extents, and dimensions. Its constants are captured
+    /// dimensions, which define an extent, and captured vectors, whose types refer to an extent that an input or a
+    /// captured dimension establishes. Its instructions are checked conversions to dimensions, broadcasts to one or
+    /// two extents, arithmetic, and prints, which are retained when unused. Returns [`None`] when the generated
+    /// program is not well-formed.
     fn random_capture_program(random: &mut TestRandom) -> Option<RandomCaptureProgram> {
         #[derive(Clone, Copy, PartialEq)]
         enum Kind {
@@ -2725,6 +2655,15 @@ mod tests {
 
             let index = random.below(variables.len());
             atoms.push((builder.add_input(vector(&variables[index])), Kind::Vector(index)));
+        }
+
+        for _ in 0..random.below(3) {
+            if !variables.is_empty() {
+                let extents = [random.below(variables.len()), random.below(variables.len())];
+                let shape =
+                    Shape::new(extents.iter().map(|index| Dimension::Dynamic(variables[*index].clone())).collect());
+                atoms.push((builder.add_input(ArrayType::new(DataType::F64, shape).into()), Kind::Matrix));
+            }
         }
 
         for _ in 0..random.below(2) {
@@ -2840,6 +2779,44 @@ mod tests {
         let outputs = results.into_iter().filter(|_| random.below(2) == 0).collect::<Vec<_>>();
         let output_count = outputs.len();
         builder.build(outputs, vec![Placeholder; input_count], vec![Placeholder; output_count]).ok()
+    }
+
+    /// Returns a copy of `program`, which must have no nested regions, that declares its constants in the opposite
+    /// order, together with the atom of that copy for each atom of `program`.
+    fn with_reversed_constants(program: &TestCaptureProgram) -> (TestCaptureProgram, Vec<AtomId>) {
+        let mut builder = ProgramBuilder::<TestCapture, TestIrOperation>::new();
+        let mut atoms = vec![None; program.atoms().len()];
+        for input in program.input_ids() {
+            atoms[input.index()] = Some(builder.add_input(program.atoms()[input.index()].r#type().into_owned()));
+        }
+
+        for (index, atom) in program.atoms().iter().enumerate().rev() {
+            if let Atom::Constant(value) = atom {
+                atoms[index] = Some(builder.add_constant(value.clone()));
+            }
+        }
+
+        for instruction in program.instructions() {
+            let inputs = instruction.inputs().iter().map(|input| atoms[input.index()].unwrap()).collect();
+            let outputs =
+                builder.add_instruction(instruction.operation().clone(), Vec::new(), inputs, None).unwrap().to_vec();
+            for (source, output) in instruction.outputs().iter().zip(outputs) {
+                atoms[source.index()] = Some(output);
+            }
+        }
+
+        let outputs = program.output_ids().iter().map(|output| atoms[output.index()].unwrap()).collect::<Vec<_>>();
+        let input_count = program.input_ids().len();
+        let output_count = outputs.len();
+        let reversed = builder
+            .build::<Vec<TestCapture>, Vec<TestCapture>>(
+                outputs,
+                vec![Placeholder; input_count],
+                vec![Placeholder; output_count],
+            )
+            .unwrap();
+
+        (reversed, atoms.into_iter().map(Option::unwrap).collect())
     }
 
     /// Replays `program` into a new program over inputs of the same types, which fails when `program` lost something
@@ -6119,8 +6096,9 @@ mod tests {
                 in (%0)"},
         );
 
-        // The matrix is the only selected input, and it is kept for the extent that only inputs establish. It
-        // establishes the other extent too, so the captured dimension that defines that one is not retained.
+        // The matrix is the only selected input, and nothing uses it. It is the result of an instruction, so it is
+        // not kept for the extent that only an input of the program establishes. Once it is listed as kept alive,
+        // it establishes both extents, so the captured dimension that defines the other one is not retained.
         let length = DimensionVariable::new("length", DimensionBounds::positive(Some(8)).unwrap());
         let width = DimensionVariable::new("width", DimensionBounds::positive(Some(8)).unwrap());
         let vector = |extent: &DimensionVariable| {
@@ -6142,7 +6120,13 @@ mod tests {
                 vec![Placeholder; 2],
             )
             .unwrap();
-        let (filtered, live) = program.into_filtered(&[matrix], &[first, second], &[]).unwrap();
+        assert!(matches!(
+            program.clone().into_filtered(&[matrix], &[first, second], &[]),
+            Err(ProgramError::MalformedProgram(message))
+                if message == "a retained constant refers to type identity length, which neither a used input nor a \
+                               selected input of this program establishes",
+        ));
+        let (filtered, live) = program.into_filtered(&[matrix], &[first, second], &[matrix]).unwrap();
         assert_eq!(live, vec![0]);
         assert_eq!(
             filtered.to_string(),
@@ -6188,6 +6172,121 @@ mod tests {
     }
 
     #[test]
+    fn test_program_into_filtered_keeps_inputs_independently_of_constant_order() {
+        // The returned constants refer to `first` and `second` and one of them defines `third`. Of the inputs of
+        // the program, the first one establishes `first`, the second one `first` and `second`, and the third one
+        // `first`. The result of the instruction mentions `first` and `third`.
+        let first = StructuralIdentity::new("first");
+        let second = StructuralIdentity::new("second");
+        let third = StructuralIdentity::new("third");
+        let references = |identities: &[&StructuralIdentity]| StructuralType {
+            definitions: Vec::new(),
+            references: identities.iter().map(|identity| (*identity).clone()).collect(),
+        };
+        for reversed in [false, true] {
+            let mut builder = ProgramBuilder::<StructuralType, StructuralOperation>::new();
+            let x = builder.add_input(references(&[&first]));
+            let y = builder.add_input(references(&[&first, &second]));
+            let z = builder.add_input(references(&[&first]));
+            let mut constants = vec![references(&[&first]), references(&[&second])];
+            if reversed {
+                constants.reverse();
+            }
+
+            let mut outputs = constants.into_iter().map(|constant| builder.add_constant(constant)).collect::<Vec<_>>();
+            outputs.push(builder.add_constant(StructuralType::definition(third.clone())));
+            let operand = builder.add_constant(references(&[&first, &third]));
+            let result = builder.add_instruction(StructuralOperation, Vec::new(), vec![operand], None).unwrap()[0];
+            let program = builder
+                .build::<Vec<StructuralType>, Vec<StructuralType>>(
+                    outputs.clone(),
+                    vec![Placeholder; 3],
+                    vec![Placeholder; 3],
+                )
+                .unwrap();
+
+            // Only one selected input establishes `second`, and it establishes `first` too, so nothing else is kept,
+            // in whatever order the constants were declared. The result of the instruction is never kept for its
+            // type, which would give `third` a second definition.
+            let filter = |inputs: &[AtomId], outputs: &[AtomId]| {
+                program.clone().into_filtered(inputs, outputs, &[]).map(|(_, live)| live)
+            };
+            assert_eq!(filter(&[result, x, y, z], &outputs), Ok(vec![2]));
+            assert_eq!(filter(&[result, z, y, x], &outputs), Ok(vec![2]));
+
+            // Several selected inputs establish `first`, and the first of them is kept.
+            let first_output = outputs[usize::from(reversed)];
+            assert_eq!(filter(&[result, z, x], &[first_output]), Ok(vec![1]));
+            assert_eq!(filter(&[result, x, y, z], &[first_output]), Ok(vec![1]));
+
+            // An input that is used establishes `first` already.
+            assert_eq!(filter(&[result, x, z], &[first_output, z]), Ok(vec![2]));
+
+            // No selected input of the program establishes `second`.
+            assert_eq!(
+                filter(&[result, x, z], &outputs),
+                Err(ProgramError::MalformedProgram(
+                    "a retained constant refers to type identity second, which neither a used input nor a selected \
+                     input of this program establishes"
+                        .to_string()
+                )),
+            );
+        }
+    }
+
+    #[test]
+    fn test_program_into_filtered_keeps_instruction_results_only_when_asked() {
+        // One returned constant refers to `second`, which another constant defines with a type that refers to
+        // `third`. The other returned constant refers to `first`. The inputs of the program establish `first` and
+        // `third`, and neither is selected. The result of the instruction mentions `first` and `second`.
+        let first = StructuralIdentity::new("first");
+        let second = StructuralIdentity::new("second");
+        let third = StructuralIdentity::new("third");
+        for reversed in [false, true] {
+            let mut builder = ProgramBuilder::<StructuralType, StructuralOperation>::new();
+            builder.add_input(StructuralType::reference(first.clone()));
+            builder.add_input(StructuralType::reference(third.clone()));
+            let mut constants =
+                vec![StructuralType::reference(second.clone()), StructuralType::reference(first.clone())];
+            if reversed {
+                constants.reverse();
+            }
+
+            let outputs = constants.into_iter().map(|constant| builder.add_constant(constant)).collect::<Vec<_>>();
+            builder.add_constant(StructuralType { definitions: vec![second.clone()], references: vec![third.clone()] });
+            let operand = builder.add_constant(StructuralType {
+                definitions: Vec::new(),
+                references: vec![first.clone(), second.clone()],
+            });
+            let result = builder.add_instruction(StructuralOperation, Vec::new(), vec![operand], None).unwrap()[0];
+            let program = builder
+                .build::<Vec<StructuralType>, Vec<StructuralType>>(
+                    outputs.clone(),
+                    vec![Placeholder; 2],
+                    vec![Placeholder; 2],
+                )
+                .unwrap();
+
+            // Keeping the result would establish `first` and `second` and make `third` unnecessary, but the filter
+            // does not choose that on its own. The identity that it reports does not depend on the order of the
+            // constants.
+            assert!(matches!(
+                program.clone().into_filtered(&[result], &outputs, &[]),
+                Err(ProgramError::MalformedProgram(message))
+                    if message == "a retained constant refers to type identity first, which neither a used input nor \
+                                   a selected input of this program establishes",
+            ));
+
+            // The caller chooses it by keeping it alive.
+            let (filtered, live) = program.clone().into_filtered(&[result], &outputs, &[result]).unwrap();
+            assert_eq!(live, vec![0]);
+            assert_eq!(filtered.atoms().len(), 3);
+            assert_eq!(filtered.atoms().iter().filter(|atom| atom.is_variable()).count(), 1);
+            assert!(filtered.instructions().is_empty());
+        }
+    }
+
+    #[test]
     fn test_program_into_filtered_keeps_random_programs_sealed() {
         let mut random = TestRandom::new();
         for case in 0..RANDOM_PROGRAM_COUNT {
@@ -6197,7 +6296,11 @@ mod tests {
                 continue;
             };
             let entry_inputs = program.entry_region().input_ids().to_vec();
-            let outputs = outputs.into_iter().filter(|_| random.below(3) != 0).collect::<Vec<_>>();
+            // The constants are returned more often than the generator returns them, because what a filter must
+            // keep for types depends on which constants remain.
+            let is_constant = |atom: &AtomId| program.atoms()[atom.index()].as_constant().is_some();
+            let mut outputs = outputs.into_iter().filter(|_| random.below(3) != 0).collect::<Vec<_>>();
+            outputs.extend(atoms.iter().copied().filter(|atom| is_constant(atom) && random.below(2) == 0));
             let keep_alive = if random.below(4) == 0 { vec![atoms[random.below(atoms.len())]] } else { Vec::new() };
 
             // A filter over the inputs of the program succeeds whatever it is asked to return. Its result keeps the
@@ -6212,7 +6315,28 @@ mod tests {
             // with a result that can be replayed, or is rejected for one of the documented reasons.
             let mut inputs = entry_inputs.into_iter().filter(|_| random.below(4) != 0).collect::<Vec<_>>();
             inputs.extend(instruction_outputs.into_iter().filter(|_| random.below(3) == 0));
-            match program.clone().into_filtered(&inputs, &outputs, &keep_alive) {
+            let filtered = program.clone().into_filtered(&inputs, &outputs, &keep_alive);
+
+            // Declaring the constants in the opposite order changes neither whether the filter succeeds nor which
+            // inputs and instructions it keeps.
+            let (reversed, reversed_atoms) = with_reversed_constants(&program);
+            let reversed_atoms =
+                |atoms: &[AtomId]| atoms.iter().map(|atom| reversed_atoms[atom.index()]).collect::<Vec<_>>();
+            let reversed_filtered = reversed.into_filtered(
+                &reversed_atoms(&inputs),
+                &reversed_atoms(&outputs),
+                &reversed_atoms(&keep_alive),
+            );
+            assert_eq!(
+                reversed_filtered.map(|(filtered, live)| (live, filtered.instructions().len())).map_err(|_| ()),
+                filtered
+                    .as_ref()
+                    .map(|(filtered, live)| (live.clone(), filtered.instructions().len()))
+                    .map_err(|_| ()),
+                "case {case}:\n{program}",
+            );
+
+            match filtered {
                 Ok((filtered, _)) => {
                     assert_eq!(replay_capture_program(&filtered), Ok(()), "case {case}:\n{program}");
                 }
@@ -6225,14 +6349,15 @@ mod tests {
                     assert!(
                         message.ends_with("is produced by an instruction that the filtered program retains")
                             || message.ends_with("is not a selected input and has no producer")
-                            || message.ends_with("which no selected input establishes")
+                            || message.ends_with("nor a selected input of this program establishes")
                             || message.ends_with("more than once in this region"),
                         "case {case}: {error:?}\n{program}",
                     );
 
-                    // Keeping every selected input alive only adds constraints, so it cannot succeed instead.
-                    let mut keep_alive = keep_alive;
-                    keep_alive.extend(inputs.iter().copied());
+                    // The filter chooses among the selected inputs of the program on its own, so keeping all of
+                    // them alive cannot succeed instead.
+                    let mut keep_alive = keep_alive.clone();
+                    keep_alive.extend(inputs.iter().copied().filter(|input| program.input_ids().contains(input)));
                     assert!(
                         program.clone().into_filtered(&inputs, &outputs, &keep_alive).is_err(),
                         "case {case}: {error:?}\n{program}",
