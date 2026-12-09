@@ -3198,7 +3198,7 @@ struct RenamedRegionSource<V: Value, O: Operation<Type = V::Type>> {
 /// atom for the constant, so following the uses of atoms alone drops it, and a region that is rebuilt without it is
 /// rejected when it is sealed. This is the only record of those dependencies. Whatever decides which atoms of a
 /// region survive within its boundary (i.e., simplification, boundary pruning, and replay) applies it with
-/// [`mark_constant_type_dependencies`] once the atoms that are used are known.
+/// [`Self::mark_live`] once the atoms that are used are known.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ConstantTypeDependencies<I> {
     /// Each constant whose type refers to an identity, paired with the position of that identity in `identities`.
@@ -3233,54 +3233,48 @@ impl<I> ConstantTypeDependencies<I> {
     pub(crate) fn providers(&self) -> impl Iterator<Item = AtomId> {
         self.identities.iter().flat_map(|(_, providers)| providers.iter().copied())
     }
-}
 
-/// Marks in `live`, which has one flag for each [`Atom`] of a sealed [`Region`], the atoms that the live constants
-/// of that region need for their types, and returns the atoms that it marked in atom order. `dependencies` are the
-/// [`RegionArena::constant_type_dependencies`] of the region. A dependency on an identity is satisfied when any atom
-/// that establishes that identity is live, and otherwise the first such atom is marked. A constant that is marked can
-/// have dependencies of its own, which are followed from a worklist, so the work is proportional to the number of
-/// dependencies whatever the order of the atoms.
-pub(crate) fn mark_constant_type_dependencies<I>(
-    dependencies: &ConstantTypeDependencies<I>,
-    live: &mut [bool],
-) -> Vec<AtomId> {
-    let mut marked = Vec::new();
-    if dependencies.is_empty() {
-        return marked;
+    /// Marks the atoms that live constants need for their types and returns the newly marked atoms in atom order.
+    /// `live` holds one flag per [`Atom`] of the sealed [`Region`] that owns these dependencies. A live atom that
+    /// establishes an identity satisfies its dependency. Otherwise, the first atom that establishes it is marked.
+    /// A worklist follows the dependencies of newly marked constants regardless of atom order.
+    pub(crate) fn mark_live(&self, live: &mut [bool]) -> Vec<AtomId> {
+        let mut marked = Vec::new();
+        if self.is_empty() {
+            return marked;
+        }
+
+        let mut satisfied = vec![false; self.identities.len()];
+        let mut pending = Vec::new();
+        let mut satisfy = |identity: usize, live: &mut [bool], pending: &mut Vec<AtomId>| {
+            if std::mem::replace(&mut satisfied[identity], true) {
+                return;
+            }
+
+            let providers = &self.identities[identity].1;
+            if !providers.iter().any(|provider| live[provider.index()]) {
+                live[providers[0].index()] = true;
+                marked.push(providers[0]);
+                pending.push(providers[0]);
+            }
+        };
+
+        for (constant, identity) in &self.references {
+            if live[constant.index()] {
+                satisfy(*identity, live, &mut pending);
+            }
+        }
+
+        while let Some(constant) = pending.pop() {
+            let first = self.references.partition_point(|(candidate, _)| candidate.index() < constant.index());
+            for (_, identity) in self.references[first..].iter().take_while(|(candidate, _)| *candidate == constant) {
+                satisfy(*identity, live, &mut pending);
+            }
+        }
+
+        marked.sort_unstable_by_key(|atom| atom.index());
+        marked
     }
-
-    let mut satisfied = vec![false; dependencies.identities.len()];
-    let mut pending = Vec::new();
-    let mut satisfy = |identity: usize, live: &mut [bool], pending: &mut Vec<AtomId>| {
-        if std::mem::replace(&mut satisfied[identity], true) {
-            return;
-        }
-
-        let providers = &dependencies.identities[identity].1;
-        if !providers.iter().any(|provider| live[provider.index()]) {
-            live[providers[0].index()] = true;
-            marked.push(providers[0]);
-            pending.push(providers[0]);
-        }
-    };
-
-    for (constant, identity) in &dependencies.references {
-        if live[constant.index()] {
-            satisfy(*identity, live, &mut pending);
-        }
-    }
-
-    while let Some(constant) = pending.pop() {
-        let first = dependencies.references.partition_point(|(candidate, _)| candidate.index() < constant.index());
-        for (_, identity) in dependencies.references[first..].iter().take_while(|(candidate, _)| *candidate == constant)
-        {
-            satisfy(*identity, live, &mut pending);
-        }
-    }
-
-    marked.sort_unstable_by_key(|atom| atom.index());
-    marked
 }
 
 /// Returns a boolean mask over `region_count` [`Region`]s that represent which regions are reachable when walking
@@ -4323,7 +4317,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_mark_constant_type_dependencies() {
+    fn test_constant_type_dependencies_mark_live() {
         let first = StructuralIdentity::new("first");
         let second = StructuralIdentity::new("second");
         let dependencies = ConstantTypeDependencies {
@@ -4337,15 +4331,15 @@ pub(crate) mod tests {
         // Only the dependencies of live constants are marked, and the first atom that establishes an identity is
         // marked when none of them is live.
         let mut live = vec![false, false, false, true, false];
-        assert_eq!(mark_constant_type_dependencies(&dependencies, live.as_mut_slice()), vec![AtomId::new(4)]);
+        assert_eq!(dependencies.mark_live(live.as_mut_slice()), vec![AtomId::new(4)]);
         assert_eq!(live, vec![false, false, false, true, true]);
         let mut live = vec![false, false, true, false, false];
-        assert_eq!(mark_constant_type_dependencies(&dependencies, live.as_mut_slice()), vec![AtomId::new(0)]);
+        assert_eq!(dependencies.mark_live(live.as_mut_slice()), vec![AtomId::new(0)]);
         assert_eq!(live, vec![true, false, true, false, false]);
 
         // An atom that already establishes the identity satisfies the dependency, whichever one it is.
         let mut live = vec![false, true, true, false, false];
-        assert_eq!(mark_constant_type_dependencies(&dependencies, live.as_mut_slice()), Vec::new());
+        assert_eq!(dependencies.mark_live(live.as_mut_slice()), Vec::new());
         assert_eq!(live, vec![false, true, true, false, false]);
 
         // A constant that is marked can have dependencies of its own, whatever the order of the atoms.
@@ -4360,7 +4354,7 @@ pub(crate) mod tests {
             };
             let mut live = if ascending { vec![true, false, false] } else { vec![false, false, true] };
             assert_eq!(
-                mark_constant_type_dependencies(&dependencies, live.as_mut_slice()),
+                dependencies.mark_live(live.as_mut_slice()),
                 if ascending { vec![AtomId::new(1), AtomId::new(2)] } else { vec![AtomId::new(0), AtomId::new(1)] },
             );
             assert_eq!(live, vec![true, true, true]);
@@ -4369,7 +4363,7 @@ pub(crate) mod tests {
         let dependencies =
             ConstantTypeDependencies::<StructuralIdentity> { references: Vec::new(), identities: Vec::new() };
         assert!(dependencies.is_empty());
-        assert_eq!(mark_constant_type_dependencies(&dependencies, &mut []), Vec::new());
+        assert_eq!(dependencies.mark_live(&mut []), Vec::new());
     }
 
     #[test]

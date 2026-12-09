@@ -90,7 +90,6 @@ use crate::contexts::{Context, Domain, EagerContext};
 use crate::macros::check_count;
 use crate::operations::GuardOperation;
 use crate::parameters::{ParameterError, Parameterized, ParameterizedFamily};
-use crate::programs::regions::mark_constant_type_dependencies;
 use crate::programs::{
     Atom, AtomId, AttachedRegions, EmptyRegionDriver, Instruction, Operation, OperationProvider, Program, ProgramError,
     RegionDriver, RegionRef, RegionReplayMappings, ReplayRegionDriver, Type, TypeError, TypeIdentityPosition,
@@ -1423,7 +1422,7 @@ impl<'r, V: Value, O: Operation<Type = V::Type>, RuntimeValue: Clone> RegionInte
         let mut live_for_types = Vec::new();
         if !dependencies.is_empty() {
             live_for_types = remaining_uses.iter().map(|remaining_uses| *remaining_uses > 0).collect();
-            mark_constant_type_dependencies(dependencies, live_for_types.as_mut_slice());
+            dependencies.mark_live(live_for_types.as_mut_slice());
         }
 
         for (atom_index, atom) in atoms.iter().enumerate() {
