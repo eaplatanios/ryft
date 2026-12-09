@@ -8,8 +8,8 @@ its corresponding metadata.
 By default, `ryft-cuda` has no PJRT, XLA, or CUDA toolkit build dependency. Kernel execution requires a CUDA
 12.0-or-newer driver; artifact construction does not require a CUDA installation. Frameworks supply the CUDA contexts,
 streams, and device allocations. The optional `xla` feature adds `ryft_cuda::xla`, which adapts PJRT clients and XLA
-FFI execution contexts and buffers to the launcher, embeds CUDA artifacts in XLA programs through
-`CudaKernelEmbedding`, and provides the CUDA kernel runtime of Ryft sessions through `ryft_cuda::xla::runtime_provider`.
+FFI execution contexts and buffers to the launcher. `CudaKernelCustomCallAdapter` builds XLA custom calls from
+CUDA artifacts, and `ryft_cuda::xla::runtime_provider` supplies the CUDA kernel runtime of Ryft sessions.
 Sessions do not install that runtime by default, so add the provider to their `RuntimeExtensions`. The `cuda-12` and
 `cuda-13` features include `xla` and select the corresponding PJRT plugin.
 `CudaDeviceReader` copies device bytes to the host through a borrowed stream and waits for the copies, for host
@@ -109,8 +109,8 @@ Enable `cutile` for the target, immutable output, and validated manifest decoder
 `ryft-kernels`, `serde`, and `serde_json` dependencies. Enable `cutile-compiler` where ahead-of-time compilation runs;
 it includes `cutile` and adds the compiler and `tempfile` dependency. Both features are disabled by default, preserving
 the existing lightweight CUDA APIs. Python is not needed for manifest validation, CUDA loading, invocation, or
-executable reload. With the `xla` feature, `ryft_cuda::xla::CuTileEmbedding` embeds cuTile artifacts in XLA programs
-through the shared CUDA artifact embedding.
+executable reload. With the `xla` feature, `ryft_cuda::xla::CuTileCustomCallAdapter` builds XLA custom calls for cuTile
+artifacts through the shared CUDA adapter.
 
 ### Installation and identity
 

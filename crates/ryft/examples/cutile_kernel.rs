@@ -9,7 +9,7 @@
 //!   2. On the GPU, inside an XLA program, where the cuTile compiler of `ryft-cuda` turns it into a CUDA kernel.
 //!
 //! `ryft-xla` knows nothing about CUDA kernels. Everything that is specific to them comes from `ryft-cuda` (i.e., the
-//! compiler, the embedding of its output into an XLA custom call, and the runtime that launches the kernel).
+//! compiler, the adapter that turns its output into an XLA custom call, and the runtime that launches the kernel).
 //!
 //! The example requires an NVIDIA GPU, the CUDA PJRT plugin, and a Python installation with the cuTile compiler,
 //! whose interpreter the `RYFT_CUTILE_PYTHON` environment variable names:
@@ -29,8 +29,9 @@ use ryft::{
     Array, ArrayType, CompilationTracer, DataType, Device, DeviceMesh, LogicalMesh, MeshAxis, MeshAxisType,
     StagedFunction, kernel,
 };
+// TODO(eaplatanios): This should be `ryft::cuda`.
 use ryft_cuda::kernels::cutile::{Compiler, Options as CuTileOptions, Target};
-use ryft_cuda::xla::CuTileEmbedding;
+use ryft_cuda::xla::CuTileCustomCallAdapter;
 
 /// Computes `a * x + y` over two vectors of the same size. The attributes declare the data type and the rank of each
 /// input and the shape of the output in terms of the inputs. The body loads the inputs, computes with ordinary array
@@ -68,7 +69,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     )?;
 
     // Step 3. Select the compiler for the kernels of the program. A binding pairs a compiler (with its target, options,
-    // and schedule) with the embedding that turns the output of that compiler into an XLA custom call. cuTile compiles
+    // and schedule) with the adapter that converts the compiler output into an XLA custom call. cuTile compiles
     // for one compute capability, which is that of the device here.
     let PjrtValue::String(capability) = device.attribute("compute_capability")? else {
         return Err("the device does not report its compute capability".into());
@@ -80,7 +81,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         Target::new(major.parse()?, minor.parse()?)?,
         CuTileOptions::default(),
         KernelSchedule::default(),
-        CuTileEmbedding,
+        CuTileCustomCallAdapter,
         // Limit on the work of the verifier that checks the kernel before it is compiled.
         1024,
     )?;

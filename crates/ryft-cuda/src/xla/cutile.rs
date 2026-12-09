@@ -1,28 +1,29 @@
-//! cuTile output embedding through the shared CUDA artifact handler.
+//! XLA custom calls for cuTile output through the shared CUDA artifact handler.
 //!
 //! The adapter owns source compilation, its manifest, and physical argument expansion. This integration validates
 //! logical array types and actual execution devices, then delegates artifact persistence and launch to the existing
-//! CUDA embedding. Neither loading an executable nor executing it requires the Python compiler.
+//! CUDA adapter. Neither loading an executable nor executing it requires the Python compiler.
 
 use ryft_core::{CustomCallOperation, EffectClass, Typed};
 use ryft_kernels::VerifiedKernel;
-use ryft_xla::{KernelEmbeddingError, KernelExecutionFacts, KernelOutputEmbedding, KernelTarget};
+use ryft_xla::{KernelCustomCallAdapter, KernelCustomCallError, KernelExecutionFacts, KernelTarget};
 use sha2::{Digest, Sha256};
 
 use crate::kernels::cutile::{
     Argument, COMPILER_SCHEMA_VERSION, CUDA_TILE_VERSION, CompiledKernel, TILEIRAS_VERSION, Target,
 };
-use crate::xla::{CUDA_KERNEL_CUSTOM_CALL_TARGET, CudaKernelEmbedding, CudaKernelParameterBinding};
+use crate::xla::{CUDA_KERNEL_CUSTOM_CALL_TARGET, CudaKernelCustomCallAdapter, CudaKernelParameterBinding};
 
 // TODO(eaplatanios): Review this module.
 
-/// Embeds a validated cuTile artifact using the existing CUDA launcher owned by the session, which requires the CUDA
+/// Adapts a validated cuTile artifact for the session's CUDA launcher, which requires the CUDA
 /// kernel runtime of [`runtime_provider`](crate::xla::runtime_provider).
 #[derive(Copy, Clone, Debug, Default)]
-pub struct CuTileEmbedding;
+pub struct CuTileCustomCallAdapter;
 
-impl KernelOutputEmbedding<CompiledKernel> for CuTileEmbedding {
-    fn configuration_key(&self) -> Result<Vec<u8>, KernelEmbeddingError> {
+impl KernelCustomCallAdapter<CompiledKernel> for CuTileCustomCallAdapter {
+    fn configuration_key(&self) -> Result<Vec<u8>, KernelCustomCallError> {
+        // The legacy label is part of persisted compiler binding identities.
         Ok(format!(
             "cuTile embedding 1; compiler schema {COMPILER_SCHEMA_VERSION}; cuda-tile {CUDA_TILE_VERSION}; \
              tileiras {TILEIRAS_VERSION}; cutile_python_v2; cuda envelope 1; static i32 shapes and strides"
@@ -34,21 +35,21 @@ impl KernelOutputEmbedding<CompiledKernel> for CuTileEmbedding {
         &self,
         kernel: &VerifiedKernel<'_>,
         output: &CompiledKernel,
-    ) -> Result<CustomCallOperation, KernelEmbeddingError> {
+    ) -> Result<CustomCallOperation, KernelCustomCallError> {
         if output.semantic_key() != kernel.definition().semantic_key()? {
-            return Err(KernelEmbeddingError::Invalid {
+            return Err(KernelCustomCallError::Invalid {
                 message: "cuTile artifact belongs to a different kernel definition".to_owned(),
             });
         }
         let logical = kernel.definition().operation();
         if !logical.prefetch_types().is_empty() {
-            return Err(KernelEmbeddingError::Invalid {
-                message: "cuTile requires scalar prefetch specialization before embedding".to_owned(),
+            return Err(KernelCustomCallError::Invalid {
+                message: "cuTile requires scalar prefetch specialization before custom call construction".to_owned(),
             });
         }
         let types = logical.parameters().iter().map(|parameter| parameter.r#type().into_owned()).collect::<Vec<_>>();
         if output.parameter_types() != types {
-            return Err(KernelEmbeddingError::Invalid {
+            return Err(KernelCustomCallError::Invalid {
                 message: "cuTile parameter types differ from the logical kernel boundary".to_owned(),
             });
         }
@@ -60,10 +61,13 @@ impl KernelOutputEmbedding<CompiledKernel> for CuTileEmbedding {
                 Argument::I32(value) => CudaKernelParameterBinding::I32(value),
             })
             .collect();
-        let embedding = CudaKernelEmbedding::from_parameters(CUDA_KERNEL_CUSTOM_CALL_TARGET.to_owned(), parameters)
-            .with_row_major_layouts(true)
-            .with_assertions(kernel.definition().body().effects().classes().contains(EffectClass::OrderedAssertion));
-        Ok(embedding
+        let adapter =
+            CudaKernelCustomCallAdapter::from_parameters(CUDA_KERNEL_CUSTOM_CALL_TARGET.to_owned(), parameters)
+                .with_row_major_layouts(true)
+                .with_assertions(
+                    kernel.definition().body().effects().classes().contains(EffectClass::OrderedAssertion),
+                );
+        Ok(adapter
             .custom_call(kernel, output.artifact())?
             .with_attribute("ryft.cutile.schema", i64::from(COMPILER_SCHEMA_VERSION))
             .with_attribute("ryft.cutile.configuration", hex::encode(Sha256::digest(output.configuration_key()))))
@@ -71,14 +75,14 @@ impl KernelOutputEmbedding<CompiledKernel> for CuTileEmbedding {
 }
 
 impl KernelTarget for Target {
-    fn admit_execution(&self, facts: &KernelExecutionFacts) -> Result<(), KernelEmbeddingError> {
+    fn admit_execution(&self, facts: &KernelExecutionFacts) -> Result<(), KernelCustomCallError> {
         if !facts.platform_name().eq_ignore_ascii_case("cuda")
             || facts.platform_version() != "cuda 13040"
             || !facts.has_ffi_extension()
             || facts.pjrt_version() != ryft_pjrt::VERSION
             || facts.devices().is_empty()
         {
-            return Err(KernelEmbeddingError::Invalid {
+            return Err(KernelCustomCallError::Invalid {
                 message: "cuTile requires the pinned CUDA 13.4 PJRT platform and FFI ABI".to_owned(),
             });
         }
@@ -86,7 +90,7 @@ impl KernelTarget for Target {
         let capability = format!("{major}.{minor}");
         for device in facts.devices() {
             if device.attributes().get("compute_capability") != Some(&ryft_pjrt::Value::String(capability.clone())) {
-                return Err(KernelEmbeddingError::Invalid {
+                return Err(KernelCustomCallError::Invalid {
                     message: format!("cuTile requires exact device compute capability `{capability}`"),
                 });
             }
@@ -134,9 +138,9 @@ mod tests {
     }
 
     #[test]
-    fn test_cu_tile_embedding_configuration_key() {
+    fn test_cu_tile_custom_call_adapter_configuration_key() {
         assert_eq!(
-            String::from_utf8(CuTileEmbedding.configuration_key().unwrap()).unwrap(),
+            String::from_utf8(CuTileCustomCallAdapter.configuration_key().unwrap()).unwrap(),
             concat!(
                 "cuTile embedding 1; compiler schema 1; cuda-tile 1.5.0; ",
                 "tileiras 13.3.36; cutile_python_v2; cuda envelope 1; static i32 shapes and strides",
@@ -245,7 +249,7 @@ mod tests {
             target.clone(),
             Options::default(),
             KernelSchedule::default(),
-            CuTileEmbedding,
+            CuTileCustomCallAdapter,
             1,
         )
         .unwrap();
@@ -254,7 +258,7 @@ mod tests {
             target,
             Options::default(),
             KernelSchedule::default(),
-            CuTileEmbedding,
+            CuTileCustomCallAdapter,
             1,
         )
         .unwrap();
@@ -267,14 +271,14 @@ mod tests {
         target.admit_execution(&facts()).unwrap();
         assert!(matches!(
             Target::new(12, 0).unwrap().admit_execution(&facts()),
-            Err(KernelEmbeddingError::Invalid { message })
+            Err(KernelCustomCallError::Invalid { message })
                 if message == "cuTile requires exact device compute capability `12.0`",
         ));
         let execution = facts_with("cuda 12090", devices());
-        assert!(matches!(target.admit_execution(&execution), Err(KernelEmbeddingError::Invalid { message })
+        assert!(matches!(target.admit_execution(&execution), Err(KernelCustomCallError::Invalid { message })
             if message == "cuTile requires the pinned CUDA 13.4 PJRT platform and FFI ABI"));
         let execution = facts_with("cuda 13040", Vec::new());
-        assert!(matches!(target.admit_execution(&execution), Err(KernelEmbeddingError::Invalid { message })
+        assert!(matches!(target.admit_execution(&execution), Err(KernelCustomCallError::Invalid { message })
             if message == "cuTile requires the pinned CUDA 13.4 PJRT platform and FFI ABI"));
     }
 }

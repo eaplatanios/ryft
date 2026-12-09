@@ -1,15 +1,15 @@
-//! Direct Triton artifacts embedded through the existing concrete platform runtime.
+//! XLA custom calls for direct Triton artifacts through the platform runtime.
 //!
-//! [`TritonEmbedding`] validates a [`CompiledKernel`] against the logical kernel boundary and delegates its concrete
-//! artifact to the CUDA embedding of `ryft_cuda::xla` or to the ROCm embedding of `ryft_rocm::xla`. Executing an
-//! artifact therefore requires the kernel runtime of its platform (i.e., `ryft_cuda::xla::runtime_provider` or
-//! `ryft_rocm::xla::runtime_provider`) in the session's runtime extensions.
+//! [`TritonCustomCallAdapter`] validates a [`CompiledKernel`] against the logical kernel boundary and delegates its
+//! artifact to the custom call adapter in `ryft_cuda::xla` or `ryft_rocm::xla`. Add the runtime provider for the
+//! artifact's platform to the session's runtime extensions (i.e., `ryft_cuda::xla::runtime_provider` or
+//! `ryft_rocm::xla::runtime_provider`).
 
 use ryft_core::{CustomCallOperation, EffectClass, Typed};
-use ryft_cuda::xla::{CUDA_KERNEL_CUSTOM_CALL_TARGET, CudaKernelEmbedding, CudaKernelParameterBinding};
+use ryft_cuda::xla::{CUDA_KERNEL_CUSTOM_CALL_TARGET, CudaKernelCustomCallAdapter, CudaKernelParameterBinding};
 use ryft_kernels::VerifiedKernel;
-use ryft_rocm::xla::{ROCM_KERNEL_CUSTOM_CALL_TARGET, RocmKernelEmbedding};
-use ryft_xla::{KernelEmbeddingError, KernelExecutionFacts, KernelOutputEmbedding, KernelTarget};
+use ryft_rocm::xla::{ROCM_KERNEL_CUSTOM_CALL_TARGET, RocmKernelCustomCallAdapter};
+use ryft_xla::{KernelCustomCallAdapter, KernelCustomCallError, KernelExecutionFacts, KernelTarget};
 use sha2::{Digest, Sha256};
 
 use crate::kernels::{Artifact, COMPILER_SCHEMA_VERSION, CompiledKernel, Target};
@@ -18,10 +18,11 @@ use crate::kernels::{Artifact, COMPILER_SCHEMA_VERSION, CompiledKernel, Target};
 
 /// Validates direct Triton output against the logical boundary and delegates concrete artifact execution.
 #[derive(Copy, Clone, Debug, Default)]
-pub struct TritonEmbedding;
+pub struct TritonCustomCallAdapter;
 
-impl KernelOutputEmbedding<CompiledKernel> for TritonEmbedding {
-    fn configuration_key(&self) -> Result<Vec<u8>, KernelEmbeddingError> {
+impl KernelCustomCallAdapter<CompiledKernel> for TritonCustomCallAdapter {
+    fn configuration_key(&self) -> Result<Vec<u8>, KernelCustomCallError> {
+        // The legacy label is part of persisted compiler binding identities.
         Ok(format!(
             "Triton embedding 1; compiler schema {COMPILER_SCHEMA_VERSION}; cuda envelope 1; \
              rocm envelope 1; static global pointers"
@@ -33,21 +34,21 @@ impl KernelOutputEmbedding<CompiledKernel> for TritonEmbedding {
         &self,
         kernel: &VerifiedKernel<'_>,
         output: &CompiledKernel,
-    ) -> Result<CustomCallOperation, KernelEmbeddingError> {
+    ) -> Result<CustomCallOperation, KernelCustomCallError> {
         let logical = kernel.definition().operation();
         if output.semantic_key() != kernel.definition().semantic_key()? || !logical.prefetch_types().is_empty() {
-            return Err(KernelEmbeddingError::Invalid {
+            return Err(KernelCustomCallError::Invalid {
                 message: "triton artifact differs from the specialized kernel definition".into(),
             });
         }
         let types = logical.parameters().iter().map(|parameter| parameter.r#type().into_owned()).collect::<Vec<_>>();
         if output.parameter_types() != types {
-            return Err(KernelEmbeddingError::Invalid {
+            return Err(KernelCustomCallError::Invalid {
                 message: "triton parameter types differ from the logical kernel boundary".into(),
             });
         }
         let operation = match output.artifact() {
-            Artifact::Cuda(artifact) => CudaKernelEmbedding::from_parameters(
+            Artifact::Cuda(artifact) => CudaKernelCustomCallAdapter::from_parameters(
                 CUDA_KERNEL_CUSTOM_CALL_TARGET.into(),
                 (0..types.len()).map(CudaKernelParameterBinding::Array).collect(),
             )
@@ -55,7 +56,7 @@ impl KernelOutputEmbedding<CompiledKernel> for TritonEmbedding {
             .with_assertions(kernel.definition().body().effects().classes().contains(EffectClass::OrderedAssertion))
             .custom_call(kernel, artifact)?,
             Artifact::Rocm(artifact) => {
-                RocmKernelEmbedding::new(ROCM_KERNEL_CUSTOM_CALL_TARGET.into()).custom_call(kernel, artifact)?
+                RocmKernelCustomCallAdapter::new(ROCM_KERNEL_CUSTOM_CALL_TARGET.into()).custom_call(kernel, artifact)?
             }
         };
         Ok(operation
@@ -65,7 +66,7 @@ impl KernelOutputEmbedding<CompiledKernel> for TritonEmbedding {
 }
 
 impl KernelTarget for Target {
-    fn admit_execution(&self, facts: &KernelExecutionFacts) -> Result<(), KernelEmbeddingError> {
+    fn admit_execution(&self, facts: &KernelExecutionFacts) -> Result<(), KernelCustomCallError> {
         let capability = match self {
             Target::Cuda { major, minor } => {
                 if !matches!((*major, *minor), (8, 0) | (12, 1))
@@ -75,7 +76,7 @@ impl KernelTarget for Target {
                     || !facts.has_ffi_extension()
                     || facts.devices().is_empty()
                 {
-                    return Err(KernelEmbeddingError::Invalid {
+                    return Err(KernelCustomCallError::Invalid {
                         message:
                             "triton requires a qualified CUDA target and a pinned CUDA 12.9 or 13.4 PJRT FFI platform"
                                 .into(),
@@ -97,7 +98,7 @@ impl KernelTarget for Target {
                     || !facts.has_ffi_extension()
                     || facts.devices().is_empty()
                 {
-                    return Err(KernelEmbeddingError::Invalid {
+                    return Err(KernelCustomCallError::Invalid {
                         message: "triton requires a supported AMD target and the HIP 7.17 PJRT FFI platform".into(),
                     });
                 }
@@ -107,7 +108,7 @@ impl KernelTarget for Target {
         if facts.devices().iter().any(|device| {
             device.attributes().get("compute_capability") != Some(&ryft_pjrt::Value::String(capability.clone()))
         }) {
-            return Err(KernelEmbeddingError::Invalid {
+            return Err(KernelCustomCallError::Invalid {
                 message: format!("triton requires exact device compute capability `{capability}`"),
             });
         }
@@ -153,7 +154,7 @@ mod tests {
         };
 
         use crate::kernels::{Compiler, Options as TritonOptions, Target};
-        use crate::xla::TritonEmbedding;
+        use crate::xla::TritonCustomCallAdapter;
 
         /// Writes a workgroup tile and copies a slice whose elements are assigned to different lanes.
         #[kernel(crate = "ryft_kernels", requires = input.shape()[0] == 256)]
@@ -167,7 +168,7 @@ mod tests {
         }
 
         #[test]
-        fn test_triton_embedding_executes_read_written_slice() {
+        fn test_triton_custom_call_adapter_executes_read_written_slice() {
             if std::env::var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() != Some("1")
                 || std::env::var("RYFT_TEST_EXECUTION_PLATFORM").ok().as_deref() != Some("cuda-13")
             {
@@ -217,7 +218,7 @@ mod tests {
                     target.clone(),
                     TritonOptions::default(),
                     schedule,
-                    TritonEmbedding,
+                    TritonCustomCallAdapter,
                     1024,
                 )
                 .unwrap();
@@ -316,7 +317,7 @@ mod tests {
         }
     }
 
-    /// Exercises the native compiler and embedding contracts without requiring a device runtime.
+    /// Exercises the native compiler and custom call adapter contracts without requiring a device runtime.
     #[kernel(crate = "ryft_kernels")]
     fn vector(
         #[input(data_type = F32, rank = 1)] left: &ryft_core::Array,
@@ -327,16 +328,16 @@ mod tests {
     }
 
     #[test]
-    fn test_triton_embedding_configuration_key() {
+    fn test_triton_custom_call_adapter_configuration_key() {
         assert_eq!(
-            String::from_utf8(TritonEmbedding.configuration_key().unwrap()).unwrap(),
+            String::from_utf8(TritonCustomCallAdapter.configuration_key().unwrap()).unwrap(),
             "Triton embedding 1; compiler schema 1; cuda envelope 1; \
              rocm envelope 1; static global pointers"
         );
     }
 
     #[test]
-    fn test_triton_embedding_custom_call() {
+    fn test_triton_custom_call_adapter_custom_call() {
         if std::env::var("RYFT_RUN_TRITON_COMPILER_TESTS").ok().as_deref() != Some("1") {
             return;
         }
@@ -353,7 +354,7 @@ mod tests {
         ] {
             let compiled =
                 compiler.compile(&verified, &target, &Options::default(), &KernelSchedule::default()).unwrap();
-            let operation = TritonEmbedding.custom_call(&verified, &compiled).unwrap();
+            let operation = TritonCustomCallAdapter.custom_call(&verified, &compiled).unwrap();
             assert_eq!(operation.target_name(), expected_target);
             assert_eq!(
                 &operation.attributes()[operation.attributes().len() - 2..],
@@ -367,14 +368,14 @@ mod tests {
             );
             match target {
                 Target::Cuda { .. } => {
-                    CudaKernelEmbedding::from_custom_call(&verified, &operation).unwrap();
+                    CudaKernelCustomCallAdapter::from_custom_call(&verified, &operation).unwrap();
                 }
                 Target::Rocm { .. } => {
-                    RocmKernelEmbedding::from_custom_call(&verified, &operation).unwrap();
+                    RocmKernelCustomCallAdapter::from_custom_call(&verified, &operation).unwrap();
                 }
             }
-            assert!(matches!(TritonEmbedding.custom_call(&changed, &compiled),
-                Err(KernelEmbeddingError::Invalid { message })
+            assert!(matches!(TritonCustomCallAdapter.custom_call(&changed, &compiled),
+                Err(KernelCustomCallError::Invalid { message })
                     if message == "triton artifact differs from the specialized kernel definition"));
         }
     }
@@ -392,7 +393,7 @@ mod tests {
             target.clone(),
             Options::default(),
             KernelSchedule::default(),
-            TritonEmbedding,
+            TritonCustomCallAdapter,
             1,
         )
         .unwrap();
@@ -401,7 +402,7 @@ mod tests {
             target,
             Options::default(),
             KernelSchedule::default(),
-            TritonEmbedding,
+            TritonCustomCallAdapter,
             1,
         )
         .unwrap();
@@ -447,7 +448,7 @@ mod tests {
             &RecordedProducer(historical_configuration()),
             &target,
             &Options::default(),
-            &TritonEmbedding,
+            &TritonCustomCallAdapter,
             &facts,
             b"vector-256",
             vec![KernelSchedule::default()],
@@ -459,7 +460,7 @@ mod tests {
             &Compiler::from_configuration(&configuration()).unwrap(),
             &target,
             &Options::default(),
-            &TritonEmbedding,
+            &TritonCustomCallAdapter,
             &facts,
             b"vector-256",
             vec![KernelSchedule::default()],
@@ -497,11 +498,11 @@ mod tests {
             target.admit_execution(&facts(version, true)).unwrap();
         }
         let result = Target::Cuda { major: 8, minor: 0 }.admit_execution(&facts("cuda 13040", true));
-        assert!(matches!(result, Err(KernelEmbeddingError::Invalid { message })
+        assert!(matches!(result, Err(KernelCustomCallError::Invalid { message })
             if message == "triton requires exact device compute capability `8.0`"));
         for (version, ffi) in [("cuda 13040", false), ("cuda 13020", true), ("cuda 12080", true)] {
             assert!(
-                matches!(target.admit_execution(&facts(version, ffi)), Err(KernelEmbeddingError::Invalid { message })
+                matches!(target.admit_execution(&facts(version, ffi)), Err(KernelCustomCallError::Invalid { message })
                 if message == "triton requires a qualified CUDA target and a pinned CUDA 12.9 or 13.4 PJRT FFI platform")
             );
         }
@@ -525,10 +526,10 @@ mod tests {
         let target = Target::Rocm { architecture: "gfx942".into() };
         target.admit_execution(&facts("rocm 71726434", "gfx942")).unwrap();
         let result = target.admit_execution(&facts("rocm 71726434", "gfx90a"));
-        assert!(matches!(result, Err(KernelEmbeddingError::Invalid { message })
+        assert!(matches!(result, Err(KernelCustomCallError::Invalid { message })
             if message == "triton requires exact device compute capability `gfx942`"));
         let result = target.admit_execution(&facts("rocm 71399004", "gfx942"));
-        assert!(matches!(result, Err(KernelEmbeddingError::Invalid { message })
+        assert!(matches!(result, Err(KernelCustomCallError::Invalid { message })
             if message == "triton requires a supported AMD target and the HIP 7.17 PJRT FFI platform"));
     }
 }

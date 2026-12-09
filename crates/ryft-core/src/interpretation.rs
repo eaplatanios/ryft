@@ -90,6 +90,7 @@ use crate::contexts::{Context, Domain, EagerContext};
 use crate::macros::check_count;
 use crate::operations::GuardOperation;
 use crate::parameters::{ParameterError, Parameterized, ParameterizedFamily};
+use crate::programs::regions::mark_constant_type_dependencies;
 use crate::programs::{
     Atom, AtomId, AttachedRegions, EmptyRegionDriver, Instruction, Operation, OperationProvider, Program, ProgramError,
     RegionDriver, RegionRef, RegionReplayMappings, ReplayRegionDriver, Type, TypeError, TypeIdentityPosition,
@@ -1424,6 +1425,19 @@ impl<'r, V: Value, O: Operation<Type = V::Type>, RuntimeValue: Clone> RegionInte
             }
         }
 
+        // A constant that nothing reads is lifted too when the type of a live constant depends on it (e.g., a
+        // captured dimension that is the extent of a captured array), so that a replay that stages what it lifts
+        // also stages the definition that this type needs.
+        let dependencies = region.constant_type_dependencies();
+        if !dependencies.is_empty() {
+            let mut live = remaining_uses.iter().map(|remaining_uses| *remaining_uses > 0).collect::<Vec<_>>();
+            for dependency in mark_constant_type_dependencies(dependencies, live.as_mut_slice()) {
+                if let Atom::Constant(value) = &atoms[dependency.index()] {
+                    values[dependency.index()] = Some(lift_fn(dependency, value)?);
+                }
+            }
+        }
+
         let maximum_input_count = instructions.iter().map(|instruction| instruction.inputs().len()).max().unwrap_or(0);
         Ok(Self {
             region,
@@ -1838,6 +1852,33 @@ mod tests {
                 ("neg", Provenance::scope(ProvenanceScope::new("outer"), Provenance::unknown())),
             ],
         );
+    }
+
+    #[test]
+    fn test_program_interpret_lifts_constants_that_constant_types_depend_on() {
+        // Nothing reads the constant that defines the identity, and the type of the constant that is returned
+        // refers to it. The third constant is not needed at all.
+        let identity = StructuralIdentity::new("identity");
+        let mut builder = ProgramBuilder::<StructuralType, StructuralOperation>::new();
+        let definition = builder.add_constant(StructuralType::definition(identity.clone()));
+        builder.add_constant(StructuralType::definition(StructuralIdentity::new("unrelated")));
+        let reference = builder.add_constant(StructuralType::reference(identity));
+        let program = builder
+            .build::<Vec<StructuralType>, Vec<StructuralType>>(vec![reference], Vec::new(), vec![Placeholder])
+            .unwrap();
+        let mut lifted_constants = Vec::new();
+        assert_eq!(
+            program.interpret_with(
+                Vec::new(),
+                |atom_id, _| {
+                    lifted_constants.push(atom_id);
+                    Ok::<_, ProgramError>(atom_id)
+                },
+                |_, _| Ok(Vec::new()),
+            ),
+            Ok(vec![reference]),
+        );
+        assert_eq!(lifted_constants, vec![reference, definition]);
     }
 
     #[test]

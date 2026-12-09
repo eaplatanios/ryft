@@ -1,41 +1,112 @@
-//! Typed embedding of compiler outputs into the existing XLA custom call and compilation lifecycle.
+//! Kernel staging, compilation, and execution in XLA programs.
 //!
-//! Compiler outputs retain their adapter ownership. A [`KernelOutputEmbedding`], owned by XLA, validates and
-//! translates one concrete output type. [`CompiledKernel`] retains the verified source until that selection is
-//! complete and emits the canonical custom call into ordinary staging. Existing XLA lowering, executable caching,
-//! persistence, and PJRT fences then own the program. This module does not introduce a second executable or module
-//! cache.
+//! # Staging and Compilation
 //!
-//! [`stage_kernel`] preserves the complete kernel call through batching, control flow, and rematerialization.
+//! [`stage_kernel`] attaches a kernel call and its body to the surrounding program, where they remain available to
+//! batching, control flow, and rematerialization. The body can contain portable operations and [`KernelExtension`]
+//! operations enabled by the configured [`KernelCompilerBinding`]. During lowering, XLA uses that binding to compile
+//! the body and replace the kernel call with a custom call. The resulting program uses the same executable caching,
+//! persistence, and PJRT completion fences as other XLA programs.
+//!
+//! Platform crates own their compiler outputs and implement the [`KernelCustomCallAdapter`] trait defined here to
+//! validate and translate those outputs into custom calls. [`CompiledKernel`] retains the verified source alongside
+//! the selected custom call. Use [`CompiledKernel::bind`] to stage a custom call that has already been selected.
+//!
 //! Differentiation requires an explicit [`stage_kernel_with_jvp`], [`stage_kernel_with_vjp`], or pure
-//! [`stage_kernel_with_fallback`] contract, or retained custom derivative rules (i.e., [`stage_kernel_with_rules`]).
-//! Specialize scalar-prefetched values with [`KernelDefinition::specialize_prefetch`] before XLA staging, because
-//! transforms never read captured device buffers back to the host. Local per-shard compilation retains full sharding
-//! metadata and requires every manual axis to be bound by an enclosing shard map with the same axis descriptor.
-//! Automatic partitioning and collectives are rejected.
+//! [`stage_kernel_with_fallback`] contract, or custom derivative rules retained with [`stage_kernel_with_rules`].
+//! Specialize scalar prefetch values with [`KernelDefinition::specialize_prefetch`] before XLA staging, because
+//! transforms never read captured device buffers back to the host.
+//!
+//! Per-shard compilation retains the full sharding metadata and requires inputs to be local to the device. Each axis
+//! that an input is sharded over or varies along must be manual and bound by an enclosing shard map with the same axis
+//! descriptor. Kernel selection relies on the surrounding program to perform any necessary partitioning and
+//! collectives. Verification rejects unsupported operations in portable kernel bodies, including SPMD collectives,
+//! before native compilation.
+//!
+//! Platform crates also supply the [`RuntimeProvider`](crate::RuntimeProvider) implementations that execute their
+//! custom calls. Register the platform's provider, such as `ryft_cuda::xla::runtime_provider`, with
+//! [`RuntimeExtensions::with_provider`](crate::RuntimeExtensions::with_provider) when configuring the session.
+//!
+//! ## Example
+//!
+//! Given a portable kernel with at least one array input and a session configured with the corresponding runtime
+//! provider, stage a function, compile it for the selected mesh, and await its outputs.
+//!
+//! ```no_run
+//! # use ryft_core::{DeviceMesh, StagedFunction};
+//! # use ryft_kernels::KernelDefinition;
+//! # use ryft_xla::{CompilationOptions, Error, KernelCompilerBinding, Session, Type, Value, stage_kernel};
+//!
+//! fn run_kernel(
+//!     session: &Session,
+//!     mesh: DeviceMesh,
+//!     binding: KernelCompilerBinding,
+//!     definition: &KernelDefinition,
+//!     inputs: Vec<Value>,
+//! ) -> Result<Vec<Value>, Error> {
+//!     let options = CompilationOptions::new(mesh).with_kernel_compiler_binding(binding);
+//!     let staged = StagedFunction::<Session, Vec<Type>, Vec<Type>>::stage(
+//!         |_, _, inputs| Ok(stage_kernel(inputs[0].context(), definition, &inputs)?),
+//!         Vec::new(),
+//!         definition.operation().input_types(),
+//!         options,
+//!     )?;
+//!     let compiled = staged.lower(session)?.compile(session)?;
+//!     compiled.executable().execute_async(session, inputs).r#await()
+//! }
+//! ```
+//!
+//! # Tuning
 //!
 //! [`KernelTuningRequest`] defines a finite, fingerprinted schedule search. Call [`KernelTuner::load`] or
-//! [`KernelTuner::run`] explicitly, sharing a tuner per device and controlling external contention. Samples measure
-//! host submission through actual completion, and any readback owned by the runner must be part of its declared
-//! methodology.
-//! Cancellation stops further submissions and awaits work already submitted. Measurements do not imply portable
-//! performance rankings or timing of device work alone.
+//! [`KernelTuner::run`] explicitly. [`KernelTuner::for_session`] uses the session compilation cache's auxiliary disk
+//! storage when configured. Share one tuner per device to serialize measurements, and coordinate other processes and
+//! unrelated device workloads separately.
 //!
-//! [`KernelAotBundle`] exports checked portable source, [`KernelCompilationReport`], StableHLO, compatibility facts,
-//! and the existing complete executable envelope. Import checks compatibility before native loading and returns a
-//! [`LoadedKernel`] using the ordinary asynchronous execution path. Unsupported source codecs fail explicitly, and
-//! recompilation after incompatibility is an explicit caller decision. [`DistributedKernel`] coordinates functional
-//! calls over an existing distributed runtime using explicit host transfers and the canonical pending completion.
-//! See [`distributed`] for ordering, cancellation, topology admission, and publication semantics.
+//! Samples measure host submission through completion of the whole [`Execution`](ryft_core::Execution), including
+//! dispatch and synchronization. The runner declares any readback included in the measurement. Preparation and warmup
+//! count toward the deadline and lie outside the samples. Cancellation and deadlines are cooperative. The runner stops
+//! submitting work, retains its buffers, and awaits every submitted invocation. Compare schedules under the measured
+//! device and workload conditions.
 //!
-//! Platform crates own their compiler outputs, their [`KernelOutputEmbedding`]s, and the
-//! [`RuntimeProvider`](crate::RuntimeProvider)s that execute the embedded calls, and they configure this module only
-//! through its public interfaces. Sessions install no platform kernel runtime, so the provider that the crate of a
-//! platform exposes as `xla::runtime_provider` (e.g., in `ryft-cuda`) must be added to the session's runtime extensions
-//! with [`RuntimeExtensions::with_provider`](crate::RuntimeExtensions::with_provider). Embedded calls of every platform
-//! retain the same staging, persistence, and completion path over the whole execution. AOT loading without a compiler
-//! reconstructs the binding with recorded compiler configuration, but it still requires a compatible runtime and
-//! device. Unsupported portable operations fail before native compilation.
+//! # Ahead-of-Time Deployment
+//!
+//! For ahead-of-time (AOT) deployment, [`KernelAotBundle::compile`] packages checked portable source, a
+//! [`KernelCompilationReport`], StableHLO, compatibility metadata, and the complete serialized XLA executable,
+//! including native backend artifacts. The core source codec determines which kernels the bundle can store and
+//! reports unsupported source before native compilation. [`KernelAotBundle::from_bytes`] decodes and validates the
+//! bundle. [`KernelAotBundle::load`] checks the supplied compiler binding's identity and the live execution
+//! environment before loading the executable. This path returns a [`LoadedKernel`] for asynchronous execution
+//! without invoking the compiler. Callers can explicitly recompile the retained source if compatibility changes.
+//! Load bundles from trusted sources because their checksums detect corruption and provide no producer authentication.
+//!
+//! # Distributed Execution
+//!
+//! Native kernel calls require a fixed device mesh whose devices are all addressable by the submitting process.
+//! XLA checks the mesh before resharding inputs, donating buffers, or submitting work, including for restored
+//! executables and stateful calls. The PJRT [`ExecutionFence`](ryft_pjrt::ExecutionFence) joins completion and
+//! asynchronous failures across all participating local devices.
+//!
+//! The [`DistributedRuntime`](crate::DistributedRuntime) owns compilation agreement. Its
+//! [`artifact exchange`](crate::DistributedRuntime::new_compilation_artifact_exchange) compares ordered rounds,
+//! process counts, launch identity, and exact persistent compilation keys before exchanging checksummed artifacts.
+//! The keys include kernel compiler, target, plugin, and topology identities. Native launch still requires a
+//! fully addressable local mesh even when processes agree on the artifact.
+//!
+//! [`DistributedKernel`] provides experimental coordination of local invocations across processes through explicit
+//! host transfers. Each participant uses one local device and calls the same kernel with the same compiler
+//! configuration in the same order. For each input, the participant identifies the process supplying its value.
+//! Transfers use local PJRT downloads and uploads and bounded chunks in the runtime's key-value store, including on
+//! CPU. This route supports functional inputs and outputs and rejects external references and observable I/O.
+//!
+//! [`DistributedKernel::call_async`] blocks for preflight and host transfers before submission, then returns an
+//! execution handle that retains the runtime and native fence. Awaiting the handle drives the distributed readiness
+//! barrier. Readiness queries report cached terminal results. [`DistributedKernel::call`] submits and awaits the same
+//! path. Outputs stay private until all participants advertise successful native completion. A network failure after
+//! readiness can still prevent a participant from receiving its outputs.
+//!
+//! Use a trusted runtime service and cooperative participants. The key-value store allocates returned values before
+//! receivers can check their size, and the service retains records for the lifetime of the runtime launch.
 
 // TODO(eaplatanios): Review this module.
 
@@ -73,29 +144,29 @@ pub use staging::{
     stage_kernel, stage_kernel_with_fallback, stage_kernel_with_jvp, stage_kernel_with_rules, stage_kernel_with_vjp,
 };
 
-/// Reserved prefix for custom-call attributes owned by Ryft kernel embedding.
+/// Reserved prefix for Ryft kernel custom call attributes.
 const KERNEL_ATTRIBUTE_PREFIX: &str = "ryft.kernel.";
 
-/// Custom-call attribute recording the schema version of an embedded Ryft kernel.
+/// Custom-call attribute recording the schema version of a Ryft kernel call.
 pub(crate) const KERNEL_SCHEMA_ATTRIBUTE: &str = "ryft.kernel.schema";
 
-/// Custom-call attribute recording the semantic digest of an embedded Ryft kernel.
+/// Custom-call attribute recording the semantic digest of a Ryft kernel.
 const KERNEL_SEMANTIC_ATTRIBUTE: &str = "ryft.kernel.semantic";
 
-/// Custom-call attribute recording the compiler and embedding configuration digest of an embedded Ryft kernel.
+/// Custom-call attribute recording the digest of the compiler and adapter configurations.
 const KERNEL_CONFIGURATION_ATTRIBUTE: &str = "ryft.kernel.configuration";
 
-/// Custom-call attribute recording serialized provenance origins of an embedded Ryft kernel.
+/// Custom-call attribute recording the serialized provenance of a Ryft kernel.
 const KERNEL_PROVENANCE_ATTRIBUTE: &str = "ryft.kernel.provenance";
 
-// TODO(eaplatanios): Promote kernel embedding errors to dedicated `ryft_xla::Error` variants after
+// TODO(eaplatanios): Promote kernel custom call errors to dedicated `ryft_xla::Error` variants after
 // this support leaves experimental status.
-/// Represents errors produced while compiling a kernel or embedding it as an XLA custom call through
+/// Represents errors produced while compiling a kernel or converting it to an XLA custom call through
 /// [`CompiledKernel`].
 ///
 /// Converting to [`crate::Error`] preserves the concrete error in [`crate::Error::Custom`].
 #[derive(Debug, Error)]
-pub enum KernelEmbeddingError {
+pub enum KernelCustomCallError {
     /// PJRT registration or execution context setup failed.
     #[error(transparent)]
     Runtime(#[from] ryft_pjrt::Error),
@@ -108,7 +179,7 @@ pub enum KernelEmbeddingError {
     #[error(transparent)]
     Payload(#[from] serde_json::Error),
 
-    /// Adapter admission or compilation failed, retaining the concrete source chain.
+    /// Compiler admission or compilation failed, retaining the concrete source chain.
     #[error("kernel compilation failed: {0}")]
     Compiler(#[source] Box<dyn std::error::Error + Send + Sync>),
 
@@ -117,14 +188,14 @@ pub enum KernelEmbeddingError {
     Type(#[from] TypeError),
 
     /// The output's signature, alias, payload, or execution contract is invalid.
-    #[error("invalid kernel embedding: {message}")]
+    #[error("invalid kernel custom call: {message}")]
     Invalid {
         /// Exact contract mismatch.
         message: String,
     },
 
     /// This bridge cannot represent an externally observable effect of the kernel.
-    #[error("kernel embedding does not support external effect `{effect}`")]
+    #[error("kernel custom call does not support external effect `{effect}`")]
     UnsupportedEffect {
         /// Effect that requires a separate supported token and handler contract.
         effect: EffectClass,
@@ -134,8 +205,8 @@ pub enum KernelEmbeddingError {
 // TODO(eaplatanios): Review this module.
 
 // Experimental kernel integrations retain their concrete error payloads in the common custom carrier.
-impl From<KernelEmbeddingError> for crate::Error {
-    fn from(error: KernelEmbeddingError) -> Self {
+impl From<KernelCustomCallError> for crate::Error {
+    fn from(error: KernelCustomCallError) -> Self {
         Self::custom(error)
     }
 }
@@ -146,40 +217,39 @@ impl From<ryft_kernels::KernelError> for crate::Error {
     }
 }
 
-/// Conversion, owned by XLA, of one compiler output owned by an adapter into a canonical custom call.
+/// Validates a kernel compiler's typed output and converts it into an XLA custom call.
 ///
 /// Implementations are trusted integration code, so they must validate the output's version, physical argument map,
-/// required buffers, target requirements, and serialized payload before returning. An adapter output never needs to
-/// depend on this trait, because the XLA integration implements the trait for its own bridge over the foreign output
-/// type. Ready and deferred outputs use the same boundary, and a deferred bridge additionally validates its native
-/// decoder and compiler input schema. Registration and target capability checks must precede native loading or
-/// execution.
+/// required buffers, target requirements, and serialized payload before returning. The XLA integration supplies the
+/// adapter for the compiler's output type, which can stay independent of XLA. Both ready and deferred outputs use
+/// this trait, and an adapter for deferred output also validates its native decoder and compiler input schema.
+/// Registration and target capability checks must precede native loading or execution.
 ///
 /// [`CompiledKernel`] independently validates the logical signature, operation-local aliases, and effects, adds
-/// semantic and compiler identity, and discharges only the reference state that the definition proves local. A bridge
-/// cannot request external reference state slots or alter the kernel's logical inputs and outputs. An embedding
-/// implementing native checked assertions must return precisely [`EffectClass::OrderedAssertion`], preserving their
-/// token chain, because a pure call cannot discharge or silently discard an observable assertion.
-pub trait KernelOutputEmbedding<Output, Extension: Operation<Type = Type> = NoKernelExtension> {
+/// semantic and compiler identity, and discharges only the reference state that the definition proves local. An adapter
+/// must preserve the kernel's logical inputs and outputs and leave reference state discharge to [`CompiledKernel`].
+/// An adapter implementing native checked assertions must return precisely [`EffectClass::OrderedAssertion`],
+/// preserving their token chain, because the assertions remain observable even when the outputs are unused.
+pub trait KernelCustomCallAdapter<Output, Extension: Operation<Type = Type> = NoKernelExtension> {
     /// Returns deterministic bytes covering target names, physical mappings, payload schemas, and plugin ABI facts.
-    fn configuration_key(&self) -> Result<Vec<u8>, KernelEmbeddingError>;
+    fn configuration_key(&self) -> Result<Vec<u8>, KernelCustomCallError>;
 
     /// Validates the typed output and builds its complete target call, including payload attributes.
     fn custom_call(
         &self,
         kernel: &VerifiedKernel<'_, Extension>,
         output: &Output,
-    ) -> Result<CustomCallOperation, KernelEmbeddingError>;
+    ) -> Result<CustomCallOperation, KernelCustomCallError>;
 }
 
-/// Selected compiler output together with the immutable source definition and its canonical custom call embedding.
+/// Verified source definition and the canonical custom call built from its compiler output.
 ///
 /// Selection is explicit, and no constructor falls back to another compiler. The retained definition prevents an opaque
 /// payload from masquerading as an unverified kernel. Binding emits the selected custom call only after validating
 /// the exact logical inputs. Its attributes participate in existing StableHLO-based compilation and persistence keys.
 #[derive(Clone, Debug)]
 pub struct CompiledKernel<Extension: Operation<Type = Type> = NoKernelExtension> {
-    /// Immutable body and boundary that were verified before compilation and embedding.
+    /// Immutable body and boundary verified before compilation and custom call construction.
     definition: KernelDefinition<Extension>,
 
     /// Canonical array custom call selected for this exact definition and compiler configuration.
@@ -190,7 +260,7 @@ impl<Extension> CompiledKernel<Extension>
 where
     Extension: PortableKernelExtension,
 {
-    /// Admits and compiles the verified definition with one explicitly selected adapter, then embeds its typed output.
+    /// Admits and compiles the verified definition with one explicitly selected compiler, then adapts its typed output.
     /// Compiler configuration is recorded even when it does not alter the emitted native bytes.
     pub fn from_compiler<C, B>(
         kernel: &VerifiedKernel<'_, Extension>,
@@ -198,31 +268,31 @@ where
         target: &C::Target,
         options: &C::Options,
         schedule: &KernelSchedule,
-        embedding: &B,
-    ) -> Result<Self, KernelEmbeddingError>
+        adapter: &B,
+    ) -> Result<Self, KernelCustomCallError>
     where
         C: KernelCompiler<Extension, Error: 'static + Send + Sync>,
-        B: KernelOutputEmbedding<C::Output, Extension>,
+        B: KernelCustomCallAdapter<C::Output, Extension>,
     {
         let output = kernel
             .compile(compiler, target, options, schedule)
-            .map_err(|error| KernelEmbeddingError::Compiler(Box::new(error)))?;
+            .map_err(|error| KernelCustomCallError::Compiler(Box::new(error)))?;
         let configuration = compiler
             .configuration_key(target, options, schedule)
-            .map_err(|error| KernelEmbeddingError::Compiler(Box::new(error)))?;
-        Self::from_output(kernel, &configuration, &output, embedding)
+            .map_err(|error| KernelCustomCallError::Compiler(Box::new(error)))?;
+        Self::from_output(kernel, &configuration, &output, adapter)
     }
 
-    /// Embeds an already available typed output, permitting use with only a runtime when its native format supports
-    /// it. `configuration` must be the complete key emitted by the compiler that produced `output`, and an integration
-    /// must validate persisted adapter, schema, and plugin compatibility before invoking this constructor on reloaded
-    /// output. The embedding configuration is independently included in the resulting custom call identity.
-    pub fn from_output<Output, B: KernelOutputEmbedding<Output, Extension>>(
+    /// Builds a custom call from an available typed output, permitting use with only a runtime when the output format
+    /// supports it. `configuration` must be the complete key emitted by the compiler that produced `output`. Before
+    /// using this constructor on reloaded output, the caller must validate the persisted adapter, schema, and plugin
+    /// compatibility. The resulting custom call identity includes the adapter configuration separately.
+    pub fn from_output<Output, B: KernelCustomCallAdapter<Output, Extension>>(
         kernel: &VerifiedKernel<'_, Extension>,
         configuration: &[u8],
         output: &Output,
-        embedding: &B,
-    ) -> Result<Self, KernelEmbeddingError> {
+        adapter: &B,
+    ) -> Result<Self, KernelCustomCallError> {
         // The immutable verified definition owns every body reference input and forbids reference constants,
         // captures, consumption, and escaping references. Removing only this local OrderedState is semantic
         // reference discharge at the operation boundary. External effects need a separately supported token ABI.
@@ -231,21 +301,21 @@ where
         // static qualification completes, which the verification of `kernel` has discharged.
         let effects = kernel.effects();
         if effects.has_explicit_ordered_state() {
-            return Err(KernelEmbeddingError::UnsupportedEffect { effect: EffectClass::OrderedState });
+            return Err(KernelCustomCallError::UnsupportedEffect { effect: EffectClass::OrderedState });
         }
         let mut required_effect = None;
         for effect in effects.classes() {
             match effect {
                 EffectClass::OrderedState => (),
                 EffectClass::OrderedAssertion => required_effect = Some(effect),
-                _ => return Err(KernelEmbeddingError::UnsupportedEffect { effect }),
+                _ => return Err(KernelCustomCallError::UnsupportedEffect { effect }),
             }
         }
-        let mut custom_call = embedding.custom_call(kernel, output)?;
-        // An assertion is observable even when every array output is unused. A trusted embedding must implement
+        let mut custom_call = adapter.custom_call(kernel, output)?;
+        // An assertion is observable even when every array output is unused. A trusted adapter must implement
         // that exact effect with its native handler and preserve the canonical assertion token chain.
         if custom_call.effect_class() != required_effect {
-            return Err(KernelEmbeddingError::UnsupportedEffect {
+            return Err(KernelCustomCallError::UnsupportedEffect {
                 effect: required_effect.or(custom_call.effect_class()).unwrap(),
             });
         }
@@ -253,7 +323,7 @@ where
         let expected = logical.output_types();
         let actual = custom_call.output_types().iter().cloned().map(Type::Array).collect::<Vec<_>>();
         if actual != expected {
-            return Err(KernelEmbeddingError::Invalid {
+            return Err(KernelCustomCallError::Invalid {
                 message: "compiler output types differ from the logical kernel outputs".to_owned(),
             });
         }
@@ -263,26 +333,26 @@ where
             .map(|alias| (alias.output_index(), alias.input_index()))
             .collect::<Vec<_>>();
         if aliases != logical.aliases() {
-            return Err(KernelEmbeddingError::Invalid {
+            return Err(KernelCustomCallError::Invalid {
                 message: "compiler aliases differ from the logical kernel aliases".to_owned(),
             });
         }
         if custom_call.target_name().is_empty() || custom_call.target_name().contains('\0') {
-            return Err(KernelEmbeddingError::Invalid {
+            return Err(KernelCustomCallError::Invalid {
                 message: "custom-call target must be nonempty and contain no NUL".to_owned(),
             });
         }
         let mut names = BTreeSet::new();
         for (name, _) in custom_call.attributes() {
             if name.starts_with(KERNEL_ATTRIBUTE_PREFIX) || !names.insert(name) {
-                return Err(KernelEmbeddingError::Invalid {
+                return Err(KernelCustomCallError::Invalid {
                     message: format!("duplicate or reserved custom-call attribute `{name}`"),
                 });
             }
         }
-        let embedding_configuration = embedding.configuration_key()?;
+        let adapter_configuration = adapter.configuration_key()?;
         let mut configuration_hash = Sha256::new();
-        for component in [configuration, embedding_configuration.as_slice()] {
+        for component in [configuration, adapter_configuration.as_slice()] {
             configuration_hash.update((component.len() as u64).to_le_bytes());
             configuration_hash.update(component);
         }
@@ -315,7 +385,7 @@ where
         Ok(Self { definition: kernel.definition().clone(), custom_call })
     }
 
-    /// Returns the immutable source retained across adapter selection.
+    /// Returns the immutable source retained when the custom call was built.
     pub fn definition(&self) -> &KernelDefinition<Extension> {
         &self.definition
     }
@@ -340,8 +410,7 @@ where
     }
 }
 
-/// Returns the physical `custom_call` that a compiler embedding selected for the kernel call `operation`, declared for
-/// a call on inputs of `input_types`, which may be placed.
+/// Returns the custom call for `operation` with the physical declaration adapted to the possibly placed `input_types`.
 ///
 /// The output of a read-write parameter is the storage of its input, and a custom call requires an aliased output to
 /// have exactly the type of the input that it aliases. A kernel call types that output accordingly, so the returned
@@ -366,7 +435,7 @@ pub(crate) fn placed_custom_call(
         if let (Some(output), Some(Type::Array(r#type))) =
             (output_types.get_mut(alias.output_index()), logical.get(alias.output_index()))
         {
-            // The physical layout of the declaration belongs to the embedding and is kept.
+            // Keep the physical layout declared by the adapter.
             *output = r#type.clone().with_layout(output.layout().cloned());
         }
     }
@@ -406,20 +475,20 @@ pub(crate) fn placed_custom_call(
 
 /// Validates that `inputs` and `outputs` are dense row-major device buffers of static shape, which is what a native
 /// kernel that addresses its buffers with strides fixed at compilation requires, and returns their complete row-major
-/// operand and result layouts. `owner` names the integration in the error message. An embedding calls this function
-/// on the parameter types of its kernel, and binding the embedded call then requires every input to have the memory
+/// operand and result layouts. `owner` names the integration in the error message. An adapter calls this function
+/// on the parameter types of its kernel, and binding the custom call then requires every input to have the memory
 /// and layout of its parameter.
 pub fn dense_memory_layouts(
     inputs: &[ArrayType],
     outputs: &[ArrayType],
     owner: &str,
-) -> Result<CustomCallMemoryLayouts, KernelEmbeddingError> {
+) -> Result<CustomCallMemoryLayouts, KernelCustomCallError> {
     for r#type in inputs.iter().chain(outputs) {
         if r#type.memory() != Memory::Device
             || r#type.static_shape().is_none()
             || matches!(r#type.data_type(), DataType::Zero | DataType::Token)
         {
-            return Err(KernelEmbeddingError::Invalid {
+            return Err(KernelCustomCallError::Invalid {
                 message: format!("{owner} requires static device array buffers"),
             });
         }
@@ -431,7 +500,7 @@ pub fn dense_memory_layouts(
                 Layout::Strided(_) => false,
             };
             if !valid {
-                return Err(KernelEmbeddingError::Invalid {
+                return Err(KernelCustomCallError::Invalid {
                     message: format!("{owner} requires untiled dense row-major array layouts"),
                 });
             }
@@ -443,20 +512,20 @@ pub fn dense_memory_layouts(
     })
 }
 
-/// Requires the array inputs of a kernel call to be manual shards that are already local, because adapter selection
-/// never synthesizes partitioning or a collective. The parameter types of a kernel are physical, so `inputs` are the
-/// types of the values that the call receives. Every diagnostic names the input and what keeps it from being local.
+/// Requires the array inputs of a kernel call to be manual shards that are already local, because kernel selection
+/// relies on the surrounding program for partitioning and collectives. The parameter types of a kernel are physical,
+/// so `inputs` are the types of the values that the call receives. Every diagnostic names the input and what keeps
+/// it from being local.
 pub(crate) fn validate_kernel_sharding(
     inputs: &[ArrayType],
     bound_axes: &BTreeMap<String, MeshAxis>,
-) -> Result<(), KernelEmbeddingError> {
-    let invalid = |message: String| KernelEmbeddingError::Invalid { message };
+) -> Result<(), KernelCustomCallError> {
     for (index, input) in inputs.iter().enumerate() {
         let Some(sharding) = input.sharding() else { continue };
         if !sharding.unreduced_axes().is_empty() || !sharding.reduced_axes().is_empty() {
-            return Err(invalid(format!(
-                "kernel input {index} carries a pending reduction, which a kernel cannot complete"
-            )));
+            return Err(KernelCustomCallError::Invalid {
+                message: format!("kernel input {index} carries a pending reduction, which a kernel cannot complete"),
+            });
         }
         let mut axes = sharding.varying_manual_axes().clone();
         for dimension in sharding.dimensions() {
@@ -464,10 +533,12 @@ pub(crate) fn validate_kernel_sharding(
                 ShardingDimension::Replicated => {}
                 ShardingDimension::Sharded(names) => axes.extend(names.iter().cloned()),
                 ShardingDimension::Unconstrained => {
-                    return Err(invalid(format!(
-                        "kernel input {index} has an unconstrained dimension placement, so it is not known to be a \
-                         local shard"
-                    )));
+                    return Err(KernelCustomCallError::Invalid {
+                        message: format!(
+                            "kernel input {index} has an unconstrained dimension placement, so it is not known to be \
+                             a local shard"
+                        ),
+                    });
                 }
             }
         }
@@ -475,7 +546,7 @@ pub(crate) fn validate_kernel_sharding(
             sharding.mesh().axis_type(axis) != Some(MeshAxisType::Manual)
                 || sharding.mesh().axis_index(axis).map(|index| &sharding.mesh().axes()[index]) != bound_axes.get(*axis)
         }) {
-            return Err(invalid(unbound_kernel_axis_message(index, axis)));
+            return Err(KernelCustomCallError::Invalid { message: unbound_kernel_axis_message(index, axis) });
         }
     }
     Ok(())
@@ -574,9 +645,9 @@ pub(crate) mod tests {
     pub(super) struct FixtureTarget(pub(super) bool);
 
     impl KernelTarget for FixtureTarget {
-        fn admit_execution(&self, facts: &KernelExecutionFacts) -> Result<(), KernelEmbeddingError> {
+        fn admit_execution(&self, facts: &KernelExecutionFacts) -> Result<(), KernelCustomCallError> {
             if facts.platform_name() != "fixture" {
-                return Err(KernelEmbeddingError::Invalid {
+                return Err(KernelCustomCallError::Invalid {
                     message: "fixture execution platform mismatch".to_owned(),
                 });
             }
@@ -585,10 +656,10 @@ pub(crate) mod tests {
     }
 
     /// Deferred output written by hand, whose identity includes its actual handler selection.
-    pub(super) struct FixtureEmbedding(pub(super) &'static str);
+    pub(super) struct FixtureAdapter(pub(super) &'static str);
 
-    impl<Extension: PortableKernelExtension> KernelOutputEmbedding<(), Extension> for FixtureEmbedding {
-        fn configuration_key(&self) -> Result<Vec<u8>, KernelEmbeddingError> {
+    impl<Extension: PortableKernelExtension> KernelCustomCallAdapter<(), Extension> for FixtureAdapter {
+        fn configuration_key(&self) -> Result<Vec<u8>, KernelCustomCallError> {
             Ok(self.0.as_bytes().to_vec())
         }
 
@@ -596,7 +667,7 @@ pub(crate) mod tests {
             &self,
             kernel: &VerifiedKernel<'_, Extension>,
             output: &(),
-        ) -> Result<CustomCallOperation, KernelEmbeddingError> {
+        ) -> Result<CustomCallOperation, KernelCustomCallError> {
             let _ = output;
             Ok(CustomCallOperation::new(
                 self.0,
@@ -613,7 +684,7 @@ pub(crate) mod tests {
             FixtureTarget(true),
             options,
             KernelSchedule::default(),
-            FixtureEmbedding("ryft.test.aot"),
+            FixtureAdapter("ryft.test.aot"),
             1,
         )
         .unwrap()
@@ -686,10 +757,10 @@ pub(crate) mod tests {
     }
 
     /// XLA decoder integration for the fixture's explicit deferred schema.
-    struct DeferredEmbedding;
+    struct DeferredAdapter;
 
-    impl KernelOutputEmbedding<DeferredCopy> for DeferredEmbedding {
-        fn configuration_key(&self) -> Result<Vec<u8>, KernelEmbeddingError> {
+    impl KernelCustomCallAdapter<DeferredCopy> for DeferredAdapter {
+        fn configuration_key(&self) -> Result<Vec<u8>, KernelCustomCallError> {
             Ok(b"ryft.test.deferred_copy.schema1".to_vec())
         }
 
@@ -697,15 +768,15 @@ pub(crate) mod tests {
             &self,
             kernel: &VerifiedKernel<'_>,
             output: &DeferredCopy,
-        ) -> Result<CustomCallOperation, KernelEmbeddingError> {
+        ) -> Result<CustomCallOperation, KernelCustomCallError> {
             if output.schema != 1 {
-                return Err(KernelEmbeddingError::Invalid {
+                return Err(KernelCustomCallError::Invalid {
                     message: format!("unsupported deferred copy schema `{}`", output.schema),
                 });
             }
             let logical = kernel.definition().operation();
             if logical.parameters().len() != 1 || logical.parameters()[0].access() != KernelParameterAccess::ReadWrite {
-                return Err(KernelEmbeddingError::Invalid {
+                return Err(KernelCustomCallError::Invalid {
                     message: "deferred copy expects one read-write parameter".to_owned(),
                 });
             }
@@ -762,12 +833,12 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_error_from_kernel_embedding_error() {
+    fn test_error_from_kernel_custom_call_error() {
         let error =
-            crate::Error::from(KernelEmbeddingError::Compiler(Box::new(std::io::Error::other("compiler failed"))));
+            crate::Error::from(KernelCustomCallError::Compiler(Box::new(std::io::Error::other("compiler failed"))));
         assert_eq!(error.to_string(), "kernel compilation failed: compiler failed");
-        let kernel = error.downcast_custom::<KernelEmbeddingError>().unwrap();
-        assert!(matches!(kernel, KernelEmbeddingError::Compiler(_)));
+        let kernel = error.downcast_custom::<KernelCustomCallError>().unwrap();
+        assert!(matches!(kernel, KernelCustomCallError::Compiler(_)));
         assert_eq!(kernel.source().unwrap().to_string(), "compiler failed");
     }
 
@@ -785,9 +856,9 @@ pub(crate) mod tests {
         let verified = VerifiedKernel::new(&definition, 1).unwrap();
         let schedule = KernelSchedule::default();
         let first =
-            CompiledKernel::from_compiler(&verified, &Compiler, &true, &1, &schedule, &DeferredEmbedding).unwrap();
+            CompiledKernel::from_compiler(&verified, &Compiler, &true, &1, &schedule, &DeferredAdapter).unwrap();
         let second =
-            CompiledKernel::from_compiler(&verified, &Compiler, &true, &2, &schedule, &DeferredEmbedding).unwrap();
+            CompiledKernel::from_compiler(&verified, &Compiler, &true, &2, &schedule, &DeferredAdapter).unwrap();
         assert_eq!(first.definition().semantic_key().unwrap(), second.definition().semantic_key().unwrap());
         assert_ne!(first.custom_call().to_string(), second.custom_call().to_string());
         assert_eq!(
@@ -796,19 +867,19 @@ pub(crate) mod tests {
         );
         assert!(first.custom_call().effects().classes().is_empty());
         assert!(matches!(
-            CompiledKernel::from_compiler(&verified, &Compiler, &false, &1, &schedule, &DeferredEmbedding),
-            Err(KernelEmbeddingError::Compiler(error))
+            CompiledKernel::from_compiler(&verified, &Compiler, &false, &1, &schedule, &DeferredAdapter),
+            Err(KernelCustomCallError::Compiler(error))
                 if error.to_string() == "kernel compiler is unavailable: fixture target unavailable",
         ));
     }
 
     #[test]
     fn test_compiled_kernel_from_output() {
-        /// Changes only the embedding ABI identity, preserving the emitted payload and logical call.
-        struct Embedding(&'static [u8]);
+        /// Changes only the adapter ABI identity, preserving the emitted payload and logical call.
+        struct Adapter(&'static [u8]);
 
-        impl KernelOutputEmbedding<DeferredCopy> for Embedding {
-            fn configuration_key(&self) -> Result<Vec<u8>, KernelEmbeddingError> {
+        impl KernelCustomCallAdapter<DeferredCopy> for Adapter {
+            fn configuration_key(&self) -> Result<Vec<u8>, KernelCustomCallError> {
                 Ok(self.0.to_vec())
             }
 
@@ -816,32 +887,26 @@ pub(crate) mod tests {
                 &self,
                 kernel: &VerifiedKernel<'_>,
                 output: &DeferredCopy,
-            ) -> Result<CustomCallOperation, KernelEmbeddingError> {
-                DeferredEmbedding.custom_call(kernel, output)
+            ) -> Result<CustomCallOperation, KernelCustomCallError> {
+                DeferredAdapter.custom_call(kernel, output)
             }
         }
 
         let definition = definition();
         let verified = VerifiedKernel::new(&definition, 1).unwrap();
         let output = DeferredCopy { schema: 1 };
-        let first = CompiledKernel::from_output(&verified, b"a", &output, &Embedding(b"bc")).unwrap();
-        let repeated = CompiledKernel::from_output(&verified, b"a", &output, &Embedding(b"bc")).unwrap();
-        let changed = CompiledKernel::from_output(&verified, b"a", &output, &Embedding(b"bd")).unwrap();
-        let repartitioned = CompiledKernel::from_output(&verified, b"ab", &output, &Embedding(b"c")).unwrap();
+        let first = CompiledKernel::from_output(&verified, b"a", &output, &Adapter(b"bc")).unwrap();
+        let repeated = CompiledKernel::from_output(&verified, b"a", &output, &Adapter(b"bc")).unwrap();
+        let changed = CompiledKernel::from_output(&verified, b"a", &output, &Adapter(b"bd")).unwrap();
+        let repartitioned = CompiledKernel::from_output(&verified, b"ab", &output, &Adapter(b"c")).unwrap();
         assert_eq!(first.custom_call().to_string(), repeated.custom_call().to_string());
         assert_ne!(first.custom_call().to_string(), changed.custom_call().to_string());
         assert_ne!(first.custom_call().to_string(), repartitioned.custom_call().to_string());
-        let compiled = CompiledKernel::from_compiler(
-            &verified,
-            &Compiler,
-            &true,
-            &1,
-            &KernelSchedule::default(),
-            &Embedding(b"bc"),
-        )
-        .unwrap();
-        let embedded = CompiledKernel::from_output(&verified, &1u32.to_le_bytes(), &output, &Embedding(b"bc")).unwrap();
-        assert_eq!(compiled.custom_call().to_string(), embedded.custom_call().to_string());
+        let compiled =
+            CompiledKernel::from_compiler(&verified, &Compiler, &true, &1, &KernelSchedule::default(), &Adapter(b"bc"))
+                .unwrap();
+        let adapted = CompiledKernel::from_output(&verified, &1u32.to_le_bytes(), &output, &Adapter(b"bc")).unwrap();
+        assert_eq!(compiled.custom_call().to_string(), adapted.custom_call().to_string());
     }
 
     #[test]
@@ -855,7 +920,7 @@ pub(crate) mod tests {
         .unwrap();
         let verified = VerifiedKernel::new(&definition, 1).unwrap();
         let compiled =
-            CompiledKernel::from_output(&verified, b"configuration", &DeferredCopy { schema: 1 }, &DeferredEmbedding)
+            CompiledKernel::from_output(&verified, b"configuration", &DeferredCopy { schema: 1 }, &DeferredAdapter)
                 .unwrap();
         assert_eq!(
             compiled.custom_call().to_string(),
@@ -875,7 +940,7 @@ pub(crate) mod tests {
         let unknown = super::tests::definition();
         let unknown = VerifiedKernel::new(&unknown, 1).unwrap();
         let compiled =
-            CompiledKernel::from_output(&unknown, b"configuration", &DeferredCopy { schema: 1 }, &DeferredEmbedding)
+            CompiledKernel::from_output(&unknown, b"configuration", &DeferredCopy { schema: 1 }, &DeferredAdapter)
                 .unwrap();
         assert_eq!(
             compiled.custom_call().to_string(),
@@ -898,18 +963,18 @@ pub(crate) mod tests {
         let definition = definition();
         let verified = VerifiedKernel::new(&definition, 1).unwrap();
         assert!(matches!(
-            CompiledKernel::from_output(&verified, b"configuration", &DeferredCopy { schema: 2 }, &DeferredEmbedding),
-            Err(KernelEmbeddingError::Invalid { message }) if message == "unsupported deferred copy schema `2`",
+            CompiledKernel::from_output(&verified, b"configuration", &DeferredCopy { schema: 2 }, &DeferredAdapter),
+            Err(KernelCustomCallError::Invalid { message }) if message == "unsupported deferred copy schema `2`",
         ));
     }
 
     #[test]
     fn test_compiled_kernel_from_output_rejects_changed_aliases_and_effects() {
-        /// Supplies an intentionally mismatched typed embedding to test the independent logical checks.
-        struct ChangedEmbedding(bool);
+        /// Supplies an intentionally mismatched adapter to test the independent logical checks.
+        struct ChangedAdapter(bool);
 
-        impl KernelOutputEmbedding<()> for ChangedEmbedding {
-            fn configuration_key(&self) -> Result<Vec<u8>, KernelEmbeddingError> {
+        impl KernelCustomCallAdapter<()> for ChangedAdapter {
+            fn configuration_key(&self) -> Result<Vec<u8>, KernelCustomCallError> {
                 Ok(b"ryft.test.changed.schema1".to_vec())
             }
 
@@ -917,7 +982,7 @@ pub(crate) mod tests {
                 &self,
                 kernel: &VerifiedKernel<'_>,
                 output: &(),
-            ) -> Result<CustomCallOperation, KernelEmbeddingError> {
+            ) -> Result<CustomCallOperation, KernelCustomCallError> {
                 let _ = (kernel, output);
                 let operation = CustomCallOperation::new("test.changed", vec![ArrayType::scalar(DataType::I32)]);
                 if self.0 {
@@ -930,13 +995,13 @@ pub(crate) mod tests {
         let definition = definition();
         let verified = VerifiedKernel::new(&definition, 1).unwrap();
         assert!(matches!(
-            CompiledKernel::from_output(&verified, b"config", &(), &ChangedEmbedding(false)),
-            Err(KernelEmbeddingError::Invalid { message })
+            CompiledKernel::from_output(&verified, b"config", &(), &ChangedAdapter(false)),
+            Err(KernelCustomCallError::Invalid { message })
                 if message == "compiler aliases differ from the logical kernel aliases",
         ));
         assert!(matches!(
-            CompiledKernel::from_output(&verified, b"config", &(), &ChangedEmbedding(true)),
-            Err(KernelEmbeddingError::UnsupportedEffect { effect: EffectClass::OrderedIo })
+            CompiledKernel::from_output(&verified, b"config", &(), &ChangedAdapter(true)),
+            Err(KernelCustomCallError::UnsupportedEffect { effect: EffectClass::OrderedIo })
         ));
     }
 
@@ -960,8 +1025,8 @@ pub(crate) mod tests {
             let definition = KernelDefinition::new(logical, body).unwrap();
             let verified = VerifiedKernel::new(&definition, 1).unwrap();
             assert!(matches!(
-                CompiledKernel::from_output(&verified, b"config", &DeferredCopy { schema: 1 }, &DeferredEmbedding),
-                Err(KernelEmbeddingError::UnsupportedEffect { effect: actual }) if actual == effect,
+                CompiledKernel::from_output(&verified, b"config", &DeferredCopy { schema: 1 }, &DeferredAdapter),
+                Err(KernelCustomCallError::UnsupportedEffect { effect: actual }) if actual == effect,
             ));
         }
     }
@@ -969,10 +1034,10 @@ pub(crate) mod tests {
     #[test]
     fn test_compiled_kernel_from_output_mapping_assertions() {
         /// Implements the assertion of the mapping with a native handler and the canonical assertion token chain.
-        struct AssertingEmbedding;
+        struct AssertingAdapter;
 
-        impl KernelOutputEmbedding<DeferredCopy> for AssertingEmbedding {
-            fn configuration_key(&self) -> Result<Vec<u8>, KernelEmbeddingError> {
+        impl KernelCustomCallAdapter<DeferredCopy> for AssertingAdapter {
+            fn configuration_key(&self) -> Result<Vec<u8>, KernelCustomCallError> {
                 Ok(b"ryft.test.asserting_copy.schema1".to_vec())
             }
 
@@ -980,8 +1045,8 @@ pub(crate) mod tests {
                 &self,
                 kernel: &VerifiedKernel<'_>,
                 output: &DeferredCopy,
-            ) -> Result<CustomCallOperation, KernelEmbeddingError> {
-                Ok(DeferredEmbedding.custom_call(kernel, output)?.with_effect_class(EffectClass::OrderedAssertion))
+            ) -> Result<CustomCallOperation, KernelCustomCallError> {
+                Ok(DeferredAdapter.custom_call(kernel, output)?.with_effect_class(EffectClass::OrderedAssertion))
             }
         }
 
@@ -992,12 +1057,12 @@ pub(crate) mod tests {
         let verified = VerifiedKernel::new(&definition, 2).unwrap();
         let output = DeferredCopy { schema: 1 };
 
-        // An embedding without the assertion would discard an observable failure of the mapping.
+        // An adapter without the assertion would discard an observable failure of the mapping.
         assert!(matches!(
-            CompiledKernel::from_output(&verified, b"configuration", &output, &DeferredEmbedding),
-            Err(KernelEmbeddingError::UnsupportedEffect { effect: EffectClass::OrderedAssertion }),
+            CompiledKernel::from_output(&verified, b"configuration", &output, &DeferredAdapter),
+            Err(KernelCustomCallError::UnsupportedEffect { effect: EffectClass::OrderedAssertion }),
         ));
-        let compiled = CompiledKernel::from_output(&verified, b"configuration", &output, &AssertingEmbedding).unwrap();
+        let compiled = CompiledKernel::from_output(&verified, b"configuration", &output, &AssertingAdapter).unwrap();
         assert_eq!(compiled.custom_call().effects().classes(), assertion);
 
         // The emitted custom call is ordered through the assertion token chain.
@@ -1041,7 +1106,7 @@ pub(crate) mod tests {
     fn test_compiled_kernel_from_output_qualification_assertion() {
         // An in-place copy whose windows visit the elements in reverse order has no affine proof, so qualification
         // enumerates its grid. Beyond the staging budget its call declares an assertion that keeps it until it is
-        // verified, which a pure embedding of the verified kernel need not implement.
+        // verified, which a pure custom call for the verified kernel need not implement.
         let maximum = DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS;
         for programs in [maximum, maximum + 1] {
             let call = mapped_call(
@@ -1066,8 +1131,8 @@ pub(crate) mod tests {
             assert_eq!(definition.effects().classes().contains(EffectClass::OrderedAssertion), programs > maximum);
             let verified = VerifiedKernel::new(&definition, programs).unwrap();
             assert!(!verified.effects().classes().contains(EffectClass::OrderedAssertion));
-            let embedding = FixtureEmbedding("ryft.test.aot");
-            let compiled = CompiledKernel::from_output(&verified, b"configuration", &(), &embedding).unwrap();
+            let adapter = FixtureAdapter("ryft.test.aot");
+            let compiled = CompiledKernel::from_output(&verified, b"configuration", &(), &adapter).unwrap();
             assert!(compiled.custom_call().effects().classes().is_empty());
         }
 
@@ -1081,10 +1146,10 @@ pub(crate) mod tests {
     #[test]
     fn test_compiled_kernel_from_output_rejects_invalid_custom_calls() {
         /// Returns a fixed custom call so that each test case isolates one boundary check.
-        struct FixedEmbedding(CustomCallOperation);
+        struct FixedAdapter(CustomCallOperation);
 
-        impl KernelOutputEmbedding<()> for FixedEmbedding {
-            fn configuration_key(&self) -> Result<Vec<u8>, KernelEmbeddingError> {
+        impl KernelCustomCallAdapter<()> for FixedAdapter {
+            fn configuration_key(&self) -> Result<Vec<u8>, KernelCustomCallError> {
                 Ok(b"ryft.test.fixed.schema1".to_vec())
             }
 
@@ -1092,7 +1157,7 @@ pub(crate) mod tests {
                 &self,
                 kernel: &VerifiedKernel<'_>,
                 output: &(),
-            ) -> Result<CustomCallOperation, KernelEmbeddingError> {
+            ) -> Result<CustomCallOperation, KernelCustomCallError> {
                 let _ = (kernel, output);
                 Ok(self.0.clone())
             }
@@ -1103,14 +1168,14 @@ pub(crate) mod tests {
         let scalar = ArrayType::scalar(DataType::I32);
         let changed_output = CustomCallOperation::new("test.fixed", vec![ArrayType::scalar(DataType::F32)]);
         assert!(matches!(
-            CompiledKernel::from_output(&verified, b"config", &(), &FixedEmbedding(changed_output)),
-            Err(KernelEmbeddingError::Invalid { message })
+            CompiledKernel::from_output(&verified, b"config", &(), &FixedAdapter(changed_output)),
+            Err(KernelCustomCallError::Invalid { message })
                 if message == "compiler output types differ from the logical kernel outputs",
         ));
         let empty_target = CustomCallOperation::new("", vec![scalar.clone()]).with_input_output_alias(0, 0).unwrap();
         assert!(matches!(
-            CompiledKernel::from_output(&verified, b"config", &(), &FixedEmbedding(empty_target)),
-            Err(KernelEmbeddingError::Invalid { message })
+            CompiledKernel::from_output(&verified, b"config", &(), &FixedAdapter(empty_target)),
+            Err(KernelCustomCallError::Invalid { message })
                 if message == "custom-call target must be nonempty and contain no NUL",
         ));
         let reserved_attribute = CustomCallOperation::new("test.fixed", vec![scalar])
@@ -1118,8 +1183,8 @@ pub(crate) mod tests {
             .unwrap()
             .with_attribute(KERNEL_SCHEMA_ATTRIBUTE, 1i64);
         assert!(matches!(
-            CompiledKernel::from_output(&verified, b"config", &(), &FixedEmbedding(reserved_attribute)),
-            Err(KernelEmbeddingError::Invalid { message })
+            CompiledKernel::from_output(&verified, b"config", &(), &FixedAdapter(reserved_attribute)),
+            Err(KernelCustomCallError::Invalid { message })
                 if message == "duplicate or reserved custom-call attribute `ryft.kernel.schema`",
         ));
     }
@@ -1129,7 +1194,7 @@ pub(crate) mod tests {
         let definition = definition();
         let verified = VerifiedKernel::new(&definition, 1).unwrap();
         let compiled =
-            CompiledKernel::from_output(&verified, b"configuration", &DeferredCopy { schema: 1 }, &DeferredEmbedding)
+            CompiledKernel::from_output(&verified, b"configuration", &DeferredCopy { schema: 1 }, &DeferredAdapter)
                 .unwrap();
         let (_, program) = TracingContext::<Constant, Operation>::trace(
             |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| compiled.bind(inputs[0].context(), &inputs),
@@ -1162,7 +1227,7 @@ pub(crate) mod tests {
             ProgramError::Type(TypeError::invalid("`kernel_call` input types do not match its logical signature")),
         );
 
-        // The buffers that a kernel receives are those of its signature, which its embedding validated when it built
+        // The buffers that a kernel receives are those of its signature, which its adapter validated when it built
         // the call, so an input in other memory or with another layout is rejected here and never reaches lowering.
         let error = TracingContext::<Constant, Operation>::trace(
             |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| compiled.bind(inputs[0].context(), &inputs),
@@ -1207,7 +1272,7 @@ pub(crate) mod tests {
             &verified,
             b"fixture configuration",
             &DeferredCopy { schema: 1 },
-            &DeferredEmbedding,
+            &DeferredAdapter,
         )
         .unwrap();
         let scalar = ArrayType::scalar(DataType::I32);
@@ -1259,12 +1324,12 @@ pub(crate) mod tests {
         let column_major = matrix.with_layout(Layout::Tiled(TiledLayout::new(vec![0, 1], vec![])));
         assert!(matches!(
             dense_memory_layouts(&[column_major], &[], "fixture kernel"),
-            Err(KernelEmbeddingError::Invalid { message })
+            Err(KernelCustomCallError::Invalid { message })
                 if message == "fixture kernel requires untiled dense row-major array layouts",
         ));
         assert!(matches!(
             dense_memory_layouts(&[scalar.with_memory(Memory::Host { pinned: false })], &[], "fixture kernel"),
-            Err(KernelEmbeddingError::Invalid { message })
+            Err(KernelCustomCallError::Invalid { message })
                 if message == "fixture kernel requires static device array buffers",
         ));
     }
@@ -1281,13 +1346,13 @@ pub(crate) mod tests {
         validate_kernel_sharding(std::slice::from_ref(&local), &bound).unwrap();
         assert!(matches!(
             validate_kernel_sharding(std::slice::from_ref(&local), &BTreeMap::new()),
-            Err(KernelEmbeddingError::Invalid { message }) if message == unbound_kernel_axis_message(0, "device"),
+            Err(KernelCustomCallError::Invalid { message }) if message == unbound_kernel_axis_message(0, "device"),
         ));
         let mismatched =
             BTreeMap::from([("device".to_owned(), MeshAxis::new("device", 4, MeshAxisType::Manual).unwrap())]);
         assert!(matches!(
             validate_kernel_sharding(&[local], &mismatched),
-            Err(KernelEmbeddingError::Invalid { message }) if message == unbound_kernel_axis_message(0, "device"),
+            Err(KernelCustomCallError::Invalid { message }) if message == unbound_kernel_axis_message(0, "device"),
         ));
         let replicated = ArrayType::new_static(DataType::F32, [8])
             .with_sharding(Sharding::replicated(mesh.clone(), 1))
@@ -1298,7 +1363,7 @@ pub(crate) mod tests {
             .unwrap();
         assert!(matches!(
             validate_kernel_sharding(&[unconstrained], &bound),
-            Err(KernelEmbeddingError::Invalid { message })
+            Err(KernelCustomCallError::Invalid { message })
                 if message == "kernel input 0 has an unconstrained dimension placement, so it is not known to be a \
                                local shard",
         ));
@@ -1307,7 +1372,7 @@ pub(crate) mod tests {
             .unwrap();
         assert!(matches!(
             validate_kernel_sharding(&[pending], &bound),
-            Err(KernelEmbeddingError::Invalid { message })
+            Err(KernelCustomCallError::Invalid { message })
                 if message == "kernel input 0 carries a pending reduction, which a kernel cannot complete",
         ));
         assert_eq!(

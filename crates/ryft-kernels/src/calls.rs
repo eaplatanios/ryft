@@ -1499,12 +1499,12 @@ impl<Extension: Operation<Type = ArrayIrType>> KernelDefinition<Extension> {
 
     /// Returns the observable effects of one application of this definition, which is the authoritative summary for
     /// every consumer that decides whether a call may be eliminated, replaced, or reordered (e.g., a pure fallback
-    /// or a compiler embedding). Like the effects of its call, they describe a definition that passes
+    /// or a backend that builds a custom call). Like the effects of its call, they describe a definition that passes
     /// [`verify_kernel_call`](crate::authoring::verify_kernel_call). It combines the effects of the call itself (refer
     /// to [`KernelCallOperation`], whose mappings, scalar prefetch conversions, and window checks may fail) with those
     /// of the body, which is exactly what an enclosing program derives for an instruction that applies the call. The
     /// reference state of the body is local to the call and appears as [`EffectClass::OrderedState`] without an
-    /// explicit declaration, which is the state that an embedding may discharge at the call boundary. A consumer
+    /// explicit declaration, which lets a backend discharge that state when it replaces the kernel call. A consumer
     /// that holds a [`VerifiedKernel`](crate::compilation::VerifiedKernel) of this definition uses
     /// [`VerifiedKernel::effects`](crate::compilation::VerifiedKernel::effects) instead, which excludes the assertion
     /// that verification discharges.

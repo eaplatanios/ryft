@@ -1,10 +1,3 @@
-//! Complete kernel deployments with ahead-of-time (AOT) compilation and XLA's existing executable persistence contract.
-//!
-//! Bundles carry checked portable source, lowering diagnostics, compatibility metadata, and the complete serialized
-//! PJRT executable, including backend artifacts. Import never recompiles. Source eligibility is the core codec's
-//! contract, and callers can explicitly recompile the retained source when compatibility changes. Checksums detect
-//! corruption, not an untrusted producer, so executable bundles must come from a trusted source.
-
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,7 +10,7 @@ use ryft_pjrt::Execution;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::kernels::KernelEmbeddingError;
+use crate::kernels::KernelCustomCallError;
 use crate::kernels::staging::{KernelCompilerBinding, KernelExecutionFacts, stage_kernel};
 use crate::{Array, CompilationAnalysis, CompilationOptions, CompiledProgram, Error, Session, Type};
 
@@ -43,9 +36,9 @@ pub enum KernelAotError {
     #[error(transparent)]
     Serialization(#[from] serde_json::Error),
 
-    /// Source verification or compiler embedding failed.
+    /// Source verification or custom call construction failed.
     #[error(transparent)]
-    Embedding(#[from] KernelEmbeddingError),
+    CustomCall(#[from] KernelCustomCallError),
 
     /// Existing XLA compilation, persistence, or runtime checks failed.
     #[error(transparent)]
@@ -63,7 +56,7 @@ impl From<KernelAotError> for crate::Error {
 
 /// Timings and compiler diagnostics correlated with one exact kernel definition.
 ///
-/// Lowering includes adapter compilation, and compilation includes the ordinary executable cache lookup. These are
+/// Lowering includes kernel compilation, and XLA compilation includes the ordinary executable cache lookup. These are
 /// host wall times, not device launch durations. PJRT's existing analysis retains optional counters and raw
 /// properties. Unsupported register, spill, occupancy, and TMEM measurements must not be inferred from other memory
 /// counters.
@@ -72,13 +65,13 @@ pub struct KernelCompilationReport {
     /// SHA-256 of the canonical semantic identity.
     semantic_digest: String,
 
-    /// SHA-256 of the identity of the selected compiler, target, options, and embedding.
+    /// SHA-256 of the identity of the selected compiler, target, options, and custom call adapter.
     configuration_digest: String,
 
     /// Instruction provenance descriptions, in source order.
     provenance: Vec<String>,
 
-    /// Host time in source staging and lowering, including adapter selection.
+    /// Host time in source staging and lowering, including selection of the kernel custom call.
     lowering_duration: Duration,
 
     /// Host time in the XLA compilation or executable cache lookup.
@@ -95,7 +88,7 @@ impl KernelCompilationReport {
         &self.semantic_digest
     }
 
-    /// Returns the SHA-256 of the identity of the selected compiler, target, options, and embedding.
+    /// Returns the SHA-256 of the identity of the selected compiler, target, options, and custom call adapter.
     #[inline]
     pub fn configuration_digest(&self) -> &str {
         &self.configuration_digest
@@ -107,7 +100,7 @@ impl KernelCompilationReport {
         &self.provenance
     }
 
-    /// Returns the host time in source staging and lowering, including adapter selection.
+    /// Returns the host time in source staging and lowering, including selection of the kernel custom call.
     #[inline]
     pub fn lowering_duration(&self) -> Duration {
         self.lowering_duration
@@ -404,11 +397,11 @@ impl LoadedKernel {
     /// Rejects external effects which cannot be rolled back by discarding functional outputs.
     pub(crate) fn validate_distributed_effects(&self) -> Result<(), KernelAotError> {
         if self.effects.has_explicit_ordered_state() {
-            return Err(KernelEmbeddingError::UnsupportedEffect { effect: EffectClass::OrderedState }.into());
+            return Err(KernelCustomCallError::UnsupportedEffect { effect: EffectClass::OrderedState }.into());
         }
         for effect in self.effects.classes() {
             if !matches!(effect, EffectClass::OrderedAssertion | EffectClass::OrderedState) {
-                return Err(KernelEmbeddingError::UnsupportedEffect { effect }.into());
+                return Err(KernelCustomCallError::UnsupportedEffect { effect }.into());
             }
         }
         Ok(())
@@ -788,7 +781,7 @@ pub(crate) mod tests {
             loaded.effects = Effects::new(EffectClasses::single(effect), vec![]).unwrap().summary();
             assert!(matches!(
                 loaded.validate_distributed_effects(),
-                Err(KernelAotError::Embedding(KernelEmbeddingError::UnsupportedEffect { effect: actual }))
+                Err(KernelAotError::CustomCall(KernelCustomCallError::UnsupportedEffect { effect: actual }))
                     if actual == effect,
             ));
         }

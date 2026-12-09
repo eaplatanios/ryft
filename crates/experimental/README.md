@@ -116,7 +116,7 @@ read-write parameter, repeated read-only arguments backed by the same device all
 the unchanged vector definition. A separate `shard_map` case builds a kernel from the actual local tracer type on a
 single-device manual mesh, retaining its varying-manual-axis metadata through native execution. A fractional matmul case
 uses non-TF32-representable operands and an exact independently computed FP32 result to detect reduced precision. They select
-`ryft_cuda::kernels::cutile` through `CuTileEmbedding`, validate the adapter manifest against the verified body and
+`ryft_cuda::kernels::cutile` through `CuTileCustomCallAdapter`, validate the adapter manifest against the verified body and
 cubin, and serialize/reload the enclosing XLA executable in a fresh session after setting the compiler's cancellation
 flag.
 The reload and execution path must not invoke Python. Existing handwritten cuTile ABI probes remain separate.

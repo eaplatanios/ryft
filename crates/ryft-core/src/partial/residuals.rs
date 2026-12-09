@@ -1844,7 +1844,7 @@ impl<V: Value<Type: 'static>, O: Operation<Type = V::Type> + OperationPayloadPro
                 }
             }
             Some(ResidualPlan::Constant) | None => match &known_program.atoms()[atom.index()] {
-                Atom::Constant(value) => builder.add_constant(value.clone()),
+                Atom::Constant(_) => copy_atom(known_program, atom, atoms, builder)?,
                 Atom::Variable(_) => {
                     return Err(ProgramError::MalformedProgram(format!(
                         "known atom {atom} is neither saved nor recomputed by the residual plan",
@@ -3266,7 +3266,8 @@ fn copy_instruction<V: Value, O: Operation<Type = V::Type>>(
 }
 
 /// Returns the atom of `builder` that copies atom `atom` of `program`, using `atoms` to map the atoms of `program` that
-/// were already copied and copying constants on first use.
+/// were already copied and copying constants on first use. The constants that the type of a copied constant depends
+/// on are copied with it (refer to [`RegionArena::constant_type_dependencies`](crate::programs::RegionArena)).
 fn copy_atom<V: Value, O: Operation<Type = V::Type>>(
     program: &Program<V, O, Vec<V>, Vec<V>>,
     atom: AtomId,
@@ -3280,6 +3281,16 @@ fn copy_atom<V: Value, O: Operation<Type = V::Type>>(
         Atom::Constant(value) => {
             let copy = builder.add_constant(value.clone());
             atoms[atom.index()] = Some(copy);
+
+            // The type of this constant can depend on constants that nothing reads, which are copied with it.
+            let dependencies = program.entry_region_ref().constant_type_dependencies();
+            let first = dependencies.partition_point(|(constant, _)| constant.index() < atom.index());
+            for (_, dependency) in dependencies[first..].iter().take_while(|(constant, _)| *constant == atom) {
+                if program.atoms()[dependency.index()].as_constant().is_some() {
+                    copy_atom(program, *dependency, atoms, builder)?;
+                }
+            }
+
             Ok(copy)
         }
         Atom::Variable(_) => Err(ProgramError::UnboundAtomId { id: atom }),
@@ -3490,6 +3501,7 @@ mod tests {
         ReshapeOperation, ScanOperation, SinOperation, TagOperation, TransferToMemoryOperation, WhileOperation,
     };
     use crate::partial::values::PartialEvaluationOutput;
+    use crate::programs::regions::tests::{StructuralIdentity, StructuralOperation, StructuralType};
     use crate::programs::{
         Effects, InputRegionProvenance, OutputRegionProvenance, ReferenceType, RegionDataFlow, RegionInterface,
         RegionSlot, TypeError,
@@ -4058,6 +4070,37 @@ mod tests {
                 Ok(ResidualDecision::<NoStorage>::Recompute)
             }
         })
+    }
+
+    #[test]
+    fn test_copy_atom_copies_constants_that_constant_types_depend_on() {
+        // Nothing reads the constant that defines the identity, and the type of the constant that is copied refers
+        // to it. The unrelated constant is not copied.
+        let identity = StructuralIdentity::new("identity");
+        let mut builder = ProgramBuilder::<StructuralType, StructuralOperation>::new();
+        builder.add_constant(StructuralType::definition(StructuralIdentity::new("unrelated")));
+        let definition = builder.add_constant(StructuralType::definition(identity.clone()));
+        let reference = builder.add_constant(StructuralType::reference(identity.clone()));
+        let program = builder
+            .build::<Vec<StructuralType>, Vec<StructuralType>>(vec![reference], Vec::new(), vec![Placeholder])
+            .unwrap();
+        let mut builder = ProgramBuilder::<StructuralType, StructuralOperation>::new();
+        let mut atoms = vec![None; program.atoms().len()];
+        let copy = copy_atom(&program, reference, &mut atoms, &mut builder).unwrap();
+        assert_eq!(atoms, vec![None, Some(AtomId::new(1)), Some(AtomId::new(0))]);
+        assert_eq!(copy_atom(&program, definition, &mut atoms, &mut builder), Ok(AtomId::new(1)));
+        assert_eq!(
+            builder.atoms(),
+            &[
+                Atom::Constant(StructuralType::reference(identity.clone())),
+                Atom::Constant(StructuralType::definition(identity)),
+            ],
+        );
+        assert!(
+            builder
+                .build::<Vec<StructuralType>, Vec<StructuralType>>(vec![copy], Vec::new(), vec![Placeholder])
+                .is_ok()
+        );
     }
 
     #[test]

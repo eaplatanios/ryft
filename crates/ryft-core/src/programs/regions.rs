@@ -210,9 +210,26 @@ impl<V: Typed + Parameter, O> Region<V, O> {
     /// internal identity. Explicit [`Operation::defined_type_identities`] can establish one shared identity across
     /// result references and repeated intrinsic definitions. Every result reference must either forward an instruction
     /// input identity or refer to an identity established by this instruction.
+    #[cfg(test)]
     pub(crate) fn type_identity_signature(
         &self,
     ) -> Result<TypeIdentitySignature<<V::Type as Type>::Identity>, TypeError>
+    where
+        O: Operation<Type = V::Type>,
+    {
+        self.type_identities().map(|(signature, _)| signature)
+    }
+
+    /// Derives the [`TypeIdentitySignature`] of this [`Region`], as [`Self::type_identity_signature`] documents it,
+    /// together with the dependencies that the types of its constants place on its other [`Atom`]s. Each dependency
+    /// pairs a constant with the atom that establishes a [`TypeIdentity`](crate::TypeIdentity) to which the type of
+    /// that constant refers. That atom is the constant whose type defines the identity, or the first input of this
+    /// region whose type mentions it. Nothing reads the value of that atom on behalf of the constant, so this is the
+    /// only record of the dependency, and whatever removes unused atoms must treat it as a use. The dependencies are
+    /// ordered by constant.
+    fn type_identities(
+        &self,
+    ) -> Result<(TypeIdentitySignature<<V::Type as Type>::Identity>, Vec<(AtomId, AtomId)>), TypeError>
     where
         O: Operation<Type = V::Type>,
     {
@@ -222,10 +239,12 @@ impl<V: Typed + Parameter, O> Region<V, O> {
         // appended after `input_count` is established internally, so one vector records availability and retains
         // the final input/internal partition without copying identities into parallel collections.
         let mut identities = Vec::new();
+        let mut establishing_atoms = Vec::new();
         for input in &self.input_ids {
             for (_, identity) in self.atoms[input.index()].r#type().identities() {
                 if !identities.contains(identity) {
                     identities.push(identity.clone());
+                    establishing_atoms.push(*input);
                 }
             }
         }
@@ -234,7 +253,10 @@ impl<V: Typed + Parameter, O> Region<V, O> {
         // A definition-position occurrence on a constant establishes one immutable Single Static Assignment (SSA) value
         // just like a definition-position instruction result. Process all such definitions before constant references
         // so the atom-table order does not impose an artificial dominance relationship among constants.
-        self.atoms.iter().filter_map(Atom::as_constant).try_for_each(|value| {
+        self.atoms.iter().enumerate().try_for_each(|(index, atom)| {
+            let Some(value) = atom.as_constant() else {
+                return Ok(());
+            };
             let r#type = value.r#type();
             r#type.identities().try_for_each(|(position, identity)| {
                 if position != TypeIdentityPosition::Definition {
@@ -246,25 +268,35 @@ impl<V: Typed + Parameter, O> Region<V, O> {
                     )));
                 }
                 identities.push(identity.clone());
+                establishing_atoms.push(AtomId::new(index));
                 Ok(())
             })
         })?;
 
         // Reference-position constant metadata must refer to an identity supplied by the boundary or defined by a
         // constant. Constants cannot depend on instruction results because all constants exist before execution.
-        self.atoms.iter().filter_map(Atom::as_constant).try_for_each(|value| {
+        // Each of these references is recorded as a dependency of the constant on the atom that establishes the
+        // identity, because no use of an atom expresses it.
+        let mut constant_type_dependencies = Vec::new();
+        self.atoms.iter().enumerate().try_for_each(|(index, atom)| {
+            let Some(value) = atom.as_constant() else {
+                return Ok(());
+            };
             let r#type = value.r#type();
             r#type.identities().try_for_each(|(position, identity)| {
                 if position != TypeIdentityPosition::Reference {
                     return Ok(());
                 }
-                if identities.contains(identity) {
-                    Ok(())
-                } else {
-                    Err(TypeError::invalid(format!(
+                let Some(position) = identities.iter().position(|candidate| candidate == identity) else {
+                    return Err(TypeError::invalid(format!(
                         "constant type references identity {identity} which is not established by a region input",
-                    )))
+                    )));
+                };
+                let dependency = (AtomId::new(index), establishing_atoms[position]);
+                if dependency.0 != dependency.1 && constant_type_dependencies.last() != Some(&dependency) {
+                    constant_type_dependencies.push(dependency);
                 }
+                Ok(())
             })
         })?;
 
@@ -364,7 +396,7 @@ impl<V: Typed + Parameter, O> Region<V, O> {
 
         // The resulting signature transfers the dominance environment directly (caller-established identities occupy
         // its prefix and identities established within the region occupy its suffix).
-        Ok(TypeIdentitySignature::new(identities, input_count))
+        Ok((TypeIdentitySignature::new(identities, input_count), constant_type_dependencies))
     }
 
     /// Returns the [`RegionTransformCache`] that contains the structural transforms already derived
@@ -474,6 +506,9 @@ struct RegionWithMetadata<V: Typed + Parameter, O> {
 
     /// Structurally closed [`TypeIdentitySignature`] of `region`.
     type_identity_signature: TypeIdentitySignature<<V::Type as Type>::Identity>,
+
+    /// Dependencies that the types of the constants of `region` place on its other [`Atom`]s.
+    constant_type_dependencies: Vec<(AtomId, AtomId)>,
 
     /// Lazily derived boundary interface, shared only between faithful copies of this sealed region. Copies keep it,
     /// so only mutations that preserve the boundary and effects are allowed.
@@ -600,11 +635,12 @@ impl<V: Value, O: Operation<Type = V::Type>> RegionWithMetadata<V, O> {
                 })?))
             },
         )?;
-        let type_identity_signature = region.type_identity_signature()?;
+        let (type_identity_signature, constant_type_dependencies) = region.type_identities()?;
         Ok(Self {
             region,
             effects,
             type_identity_signature,
+            constant_type_dependencies,
             interface: OnceLock::new(),
             simplification_is_identity: OnceLock::new(),
         })
@@ -664,6 +700,7 @@ impl<V: Typed + Parameter + Debug, O: Debug> Debug for RegionWithMetadata<V, O> 
             .field("region", &self.region)
             .field("effects", &self.effects)
             .field("type_identity_signature", &self.type_identity_signature)
+            .field("constant_type_dependencies", &self.constant_type_dependencies)
             .finish()
     }
 }
@@ -858,6 +895,13 @@ impl<V: Value, O: Operation<Type = V::Type>> RegionArena<V, O> {
     #[inline]
     pub fn type_identity_signature(&self, id: RegionId) -> Option<&TypeIdentitySignature<<V::Type as Type>::Identity>> {
         self.regions.get(id.index()).map(|region| &region.type_identity_signature)
+    }
+
+    /// Returns the dependencies that the types of the constants of the [`Region`] with the provided [`RegionId`] place
+    /// on its other [`Atom`]s. Refer to [`mark_constant_type_dependencies`] for more information.
+    #[inline]
+    pub(crate) fn constant_type_dependencies(&self, id: RegionId) -> Option<&[(AtomId, AtomId)]> {
+        self.regions.get(id.index()).map(|region| region.constant_type_dependencies.as_slice())
     }
 
     /// Returns the lazily derived and cached [`RegionInterface`] of the [`Region`] with the provided [`RegionId`] in
@@ -1554,6 +1598,13 @@ impl<'r, V: Value, O: Operation<Type = V::Type>> RegionRef<'r, V, O> {
     #[inline]
     pub fn type_identity_signature(self) -> &'r TypeIdentitySignature<<V::Type as Type>::Identity> {
         self.arena.type_identity_signature(self.id).unwrap()
+    }
+
+    /// Returns the dependencies that the types of the constants of this [`Region`] place on its other [`Atom`]s.
+    /// Refer to [`mark_constant_type_dependencies`] for more information.
+    #[inline]
+    pub(crate) fn constant_type_dependencies(self) -> &'r [(AtomId, AtomId)] {
+        self.arena.constant_type_dependencies(self.id).unwrap()
     }
 
     /// Returns the [`RegionContentIdentity`] of the sealed [`Region`] this view points at, which is the same handle
@@ -3111,6 +3162,31 @@ struct RenamedRegionSource<V: Value, O: Operation<Type = V::Type>> {
     arena: RegionArena<V, O>,
 }
 
+/// Marks in `live`, which has one flag for each [`Atom`] of a sealed [`Region`], the atoms that the live constants
+/// of that region need for their types, and returns the atoms that it marked in atom order. `dependencies` are the
+/// [`RegionArena::constant_type_dependencies`] of the region. The type of a constant can refer to a
+/// [`TypeIdentity`](crate::TypeIdentity) that another constant defines or that an input of the region establishes
+/// (e.g., a captured array whose extent is a captured dimension). Nothing reads the value of that other atom for the
+/// constant, so following the uses of atoms alone drops it, and a region that is rebuilt without it is rejected when
+/// it is sealed. Whatever decides which atoms of a region survive within its boundary (i.e., simplification, boundary
+/// pruning, replay, and the placement of residuals) calls this function once the atoms that are used are known.
+/// A constant that it marks can have dependencies of its own, so it repeats until nothing changes.
+pub(crate) fn mark_constant_type_dependencies(dependencies: &[(AtomId, AtomId)], live: &mut [bool]) -> Vec<AtomId> {
+    let mut marked = Vec::new();
+    let mut changed = !dependencies.is_empty();
+    while changed {
+        changed = false;
+        for (constant, dependency) in dependencies {
+            if live[constant.index()] && !std::mem::replace(&mut live[dependency.index()], true) {
+                marked.push(*dependency);
+                changed = true;
+            }
+        }
+    }
+    marked.sort_unstable_by_key(|atom| atom.index());
+    marked
+}
+
 /// Returns a boolean mask over `region_count` [`Region`]s that represent which regions are reachable when walking
 /// attached region edges from `seeds` with `region_fn` resolving each visited [`RegionId`]. Attachments form a Directed
 /// Acyclic Graph (DAG) in which one shared region can be reachable through many paths, so this is an iterative worklist
@@ -4107,6 +4183,47 @@ pub(crate) mod tests {
             Err(ProgramError::MalformedProgram(message))
                 if message == "instruction references region ^0 which has not been sealed yet",
         ));
+    }
+
+    #[test]
+    fn test_region_arena_constant_type_dependencies() {
+        // The first constant refers to the identity that the input establishes and the second one to the identity
+        // that the third one defines. The last constant refers to nothing.
+        let boundary = StructuralIdentity::new("boundary");
+        let internal = StructuralIdentity::new("internal");
+        let region: Region<StructuralType, StructuralOperation> = Region::new(
+            vec![
+                Atom::Variable(StructuralType::reference(boundary.clone())),
+                Atom::Constant(StructuralType::reference(boundary)),
+                Atom::Constant(StructuralType::reference(internal.clone())),
+                Atom::Constant(StructuralType::definition(internal)),
+                Atom::Constant(StructuralType::definition(StructuralIdentity::new("unrelated"))),
+            ],
+            vec![AtomId::new(0)],
+            vec![AtomId::new(1), AtomId::new(2)],
+            Vec::new(),
+        );
+        let arena = RegionArena::from_regions(vec![region]).unwrap();
+        let dependencies = arena.constant_type_dependencies(RegionId::new(0)).unwrap();
+        assert_eq!(dependencies, &[(AtomId::new(1), AtomId::new(0)), (AtomId::new(2), AtomId::new(3))]);
+        assert_eq!(arena.constant_type_dependencies(RegionId::new(1)), None);
+
+        // Only the dependencies of live constants are marked.
+        let mut live = vec![false, false, true, false, false];
+        assert_eq!(mark_constant_type_dependencies(dependencies, live.as_mut_slice()), vec![AtomId::new(3)]);
+        assert_eq!(live, vec![false, false, true, true, false]);
+        let mut live = vec![false, true, true, true, false];
+        assert_eq!(mark_constant_type_dependencies(dependencies, live.as_mut_slice()), vec![AtomId::new(0)]);
+        assert_eq!(live, vec![true, true, true, true, false]);
+
+        // A dependency that is marked can have dependencies of its own, whatever their order.
+        let dependencies = [(AtomId::new(1), AtomId::new(0)), (AtomId::new(2), AtomId::new(1))];
+        let mut live = vec![false, false, true];
+        assert_eq!(
+            mark_constant_type_dependencies(&dependencies, live.as_mut_slice()),
+            vec![AtomId::new(0), AtomId::new(1)],
+        );
+        assert_eq!(live, vec![true, true, true]);
     }
 
     #[test]

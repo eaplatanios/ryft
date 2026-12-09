@@ -962,7 +962,7 @@ mod gpu {
     use ryft_core::{Device, DeviceMesh, LogicalMesh, MeshAxis, MeshAxisType, ProgramError, ProjectedValue, Typed};
     use ryft_kernels::{KernelExtension as PortableKernelExtension, KernelOperation, KernelSchedule};
     use ryft_mosaic::kernels::gpu::{Compiler, GpuOperation, Options as MosaicOptions, Target};
-    use ryft_mosaic::xla::MosaicGpuEmbedding;
+    use ryft_mosaic::xla::MosaicGpuCustomCallAdapter;
     use ryft_xla::kernels::{KernelCompilerBinding, KernelExtension, stage_kernel};
     use ryft_xla::{
         Array as XlaArray, ArrayCompilationTracer, CompilationOptions, CompiledFunction, Error, FromPjrt, Session,
@@ -986,7 +986,7 @@ mod gpu {
                     device_target(client),
                     MosaicOptions::default(),
                     KernelSchedule::default(),
-                    MosaicGpuEmbedding,
+                    MosaicGpuCustomCallAdapter,
                     1024,
                 )
                 .unwrap();
@@ -1056,7 +1056,7 @@ mod gpu {
             target,
             options,
             KernelSchedule::default(),
-            MosaicGpuEmbedding,
+            MosaicGpuCustomCallAdapter,
             1024,
         )
         .unwrap();
@@ -1652,7 +1652,7 @@ mod cutile {
         LogicalMesh, MeshAxis, MeshAxisType, StagedFunction as CoreStagedFunction,
     };
     use ryft_cuda::kernels::cutile::{CompiledKernel, Compiler, Options as CuTileOptions, Target};
-    use ryft_cuda::xla::CuTileEmbedding;
+    use ryft_cuda::xla::CuTileCustomCallAdapter;
     use ryft_kernels::{KernelSchedule, VerifiedKernel};
     use ryft_xla::kernels::{KernelCompilerBinding, stage_kernel};
     use ryft_xla::{Array as XlaArray, Error, FromPjrt, Session, Value};
@@ -1680,7 +1680,7 @@ mod cutile {
                     Target::new(major.parse().unwrap(), minor.parse().unwrap()).unwrap(),
                     CuTileOptions::default(),
                     KernelSchedule::default(),
-                    CuTileEmbedding,
+                    CuTileCustomCallAdapter,
                     1024,
                 )
                 .unwrap();
@@ -1752,7 +1752,8 @@ mod cutile {
         );
         let verified = VerifiedKernel::new(&case.definition, 1024).unwrap();
         let output = verified.compile(&compiler, &target, &options, &schedule).unwrap();
-        let binding = KernelCompilerBinding::new(compiler, target, options, schedule, CuTileEmbedding, 1024).unwrap();
+        let binding =
+            KernelCompilerBinding::new(compiler, target, options, schedule, CuTileCustomCallAdapter, 1024).unwrap();
         let mesh = DeviceMesh::new(
             LogicalMesh::new(vec![MeshAxis::new("device", 1, MeshAxisType::Auto).unwrap()]).unwrap(),
             vec![Device::from_pjrt(&device).unwrap()],
@@ -1947,7 +1948,7 @@ mod cutile {
                     target,
                     CuTileOptions::default(),
                     KernelSchedule::default(),
-                    CuTileEmbedding,
+                    CuTileCustomCallAdapter,
                     1024,
                 )
                 .unwrap();
@@ -2123,7 +2124,7 @@ mod tuning {
     };
     use ryft_kernels::{KernelCompiler, KernelSchedule, VerifiedKernel};
     use ryft_xla::kernels::{
-        KernelCompilerBinding, KernelExecutionFacts, KernelOutputEmbedding, KernelTarget, KernelTuner,
+        KernelCompilerBinding, KernelCustomCallAdapter, KernelExecutionFacts, KernelTarget, KernelTuner,
         KernelTuningBudget, KernelTuningError, KernelTuningRequest, KernelTuningRunner, stage_kernel,
     };
     use ryft_xla::{Array as XlaArray, CompilationOptions, FromPjrt, Session, Value};
@@ -2220,18 +2221,18 @@ mod tuning {
     }
 
     /// Measures two explicit schedule choices through the same real runtime and functional workload.
-    fn measure<Compiler, Embedding>(
+    fn measure<Compiler, Adapter>(
         client: &'static crate::Client<'static>,
         compiler: Compiler,
         target: Compiler::Target,
         options: Compiler::Options,
-        embedding: Embedding,
+        adapter: Adapter,
         cancellation: &AtomicBool,
     ) where
         Compiler: 'static + Clone + Send + Sync + KernelCompiler<Error: 'static + Send + Sync>,
         Compiler::Target: 'static + Clone + Send + Sync + KernelTarget,
         Compiler::Options: 'static + Clone + Send + Sync,
-        Embedding: 'static + Clone + Send + Sync + KernelOutputEmbedding<Compiler::Output>,
+        Adapter: 'static + Clone + Send + Sync + KernelCustomCallAdapter<Compiler::Output>,
     {
         let case = kernel_cases().into_iter().find(|case| case.name == "vector_add").unwrap();
         let device = client.addressable_devices().unwrap().remove(0);
@@ -2259,7 +2260,7 @@ mod tuning {
             &compiler,
             &target,
             &options,
-            &embedding,
+            &adapter,
             &facts,
             environment.as_bytes(),
             candidates.clone(),
@@ -2274,7 +2275,7 @@ mod tuning {
                     target.clone(),
                     options.clone(),
                     schedule.clone(),
-                    embedding.clone(),
+                    adapter.clone(),
                     1024,
                 )
                 .unwrap();
@@ -2329,7 +2330,7 @@ mod tuning {
                     compiler,
                     ryft_triton::kernels::Target::Cuda { major: major.parse().unwrap(), minor: minor.parse().unwrap() },
                     ryft_triton::kernels::Options::default(),
-                    ryft_triton::xla::TritonEmbedding,
+                    ryft_triton::xla::TritonCustomCallAdapter,
                     &AtomicBool::new(false),
                 );
                 executed = true;
@@ -2357,7 +2358,7 @@ mod tuning {
                     ryft_mosaic::kernels::gpu::Compiler,
                     ryft_mosaic::kernels::gpu::Target::new(major.parse().unwrap(), minor.parse().unwrap()).unwrap(),
                     ryft_mosaic::kernels::gpu::Options::default(),
-                    ryft_mosaic::xla::MosaicGpuEmbedding,
+                    ryft_mosaic::xla::MosaicGpuCustomCallAdapter,
                     &AtomicBool::new(false),
                 );
                 executed = true;
@@ -2390,7 +2391,7 @@ mod tuning {
                     compiler,
                     ryft_cuda::kernels::cutile::Target::new(major.parse().unwrap(), minor.parse().unwrap()).unwrap(),
                     ryft_cuda::kernels::cutile::Options::default(),
-                    ryft_cuda::xla::CuTileEmbedding,
+                    ryft_cuda::xla::CuTileCustomCallAdapter,
                     &cancellation,
                 );
                 executed = true;
@@ -2677,7 +2678,7 @@ mod triton {
     };
     use ryft_kernels::{KernelCompiler, KernelSchedule};
     use ryft_triton::kernels::{Compiler, Options as TritonOptions, Target};
-    use ryft_triton::xla::TritonEmbedding;
+    use ryft_triton::xla::TritonCustomCallAdapter;
     use ryft_xla::kernels::{KernelCompilerBinding, stage_kernel};
     use ryft_xla::{Array as XlaArray, CompilationOptions, FromPjrt, Session, Value};
 
@@ -2706,7 +2707,7 @@ mod triton {
             device_target(client),
             TritonOptions::default(),
             KernelSchedule::default(),
-            TritonEmbedding,
+            TritonCustomCallAdapter,
             1024,
         )
         .unwrap();
@@ -2879,12 +2880,13 @@ mod triton {
                     target.clone(),
                     options.clone(),
                     schedule.clone(),
-                    TritonEmbedding,
+                    TritonCustomCallAdapter,
                     1024,
                 )
                 .unwrap();
                 let deployment_binding =
-                    KernelCompilerBinding::new(deployment, target, options, schedule, TritonEmbedding, 1024).unwrap();
+                    KernelCompilerBinding::new(deployment, target, options, schedule, TritonCustomCallAdapter, 1024)
+                        .unwrap();
                 assert_eq!(binding.configuration(), deployment_binding.configuration());
                 execute_aot_case(&_plugin, client, binding, deployment_binding, "triton");
                 executed = true;

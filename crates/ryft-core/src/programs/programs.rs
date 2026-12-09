@@ -16,7 +16,7 @@ use crate::programs::instructions::{Instruction, InstructionId};
 use crate::programs::operations::{Operation, OperationBoundaryPruning};
 use crate::programs::regions::{
     InputRegionProvenance, Region, RegionArena, RegionDataFlowRegionBoundary, RegionId, RegionInterface,
-    RegionLiveness, RegionRef, RegionSimplificationShape, reachable_region_mask,
+    RegionLiveness, RegionRef, RegionSimplificationShape, mark_constant_type_dependencies, reachable_region_mask,
 };
 use crate::programs::types::{Type, Typed, TypedProgram, type_identities_needing_runtime_checks};
 use crate::programs::values::{Value, ValueId, ValueProjection};
@@ -770,7 +770,8 @@ impl<V: Value, O: Operation<Type = V::Type>, Input: Parameterized<V>, Output: Pa
     ///
     /// A constant that nothing uses is removed, unless its type defines a [`TypeIdentity`](crate::TypeIdentity) that
     /// the type of a constant that remains refers to (e.g., a captured dimension that is the extent of a captured
-    /// array). Such a constant is kept, after the other [`Atom`]s of its region.
+    /// array). Such constants are kept after the other [`Atom`]s of their region, in their existing order. Refer to
+    /// [`mark_constant_type_dependencies`] for more information.
     ///
     /// Live [`Atom`]s, [`Instruction`]s, and parameter structures move into the returned [`Program`], and regions that
     /// simplification leaves unchanged keep their sealed contents. Clone this [`Program`] first to keep the original.
@@ -828,14 +829,16 @@ impl<V: Value, O: Operation<Type = V::Type>, Input: Parameterized<V>, Output: Pa
                     }
                 }
 
-                // The inputs of a region all remain, so only constants can be missing for the identities.
-                let (identity_constants, _) =
-                    constant_identity_dependencies(region.atoms(), needed_atoms.as_mut_slice(), |_| false);
+                // Atoms that the constants that remain need only for their types are moved after the others,
+                // in atom order, so that simplifying the result again numbers them in the same way.
+                let dependencies = self.regions.constant_type_dependencies(region_id).unwrap();
+                let identity_constants = mark_constant_type_dependencies(dependencies, needed_atoms.as_mut_slice());
                 let live_instructions = live_instructions
                     .into_iter()
                     .enumerate()
                     .filter_map(|(instruction_index, live)| live.then_some(instruction_index))
                     .collect();
+
                 (live_instructions, identity_constants)
             })
             .collect::<Vec<_>>();
@@ -927,9 +930,10 @@ impl<V: Value, O: Operation<Type = V::Type>, Input: Parameterized<V>, Output: Pa
     /// them with different uses, but instructions whose regions and kept boundaries agree share one pruned copy.
     ///
     /// Instructions that nothing uses are removed as in [`Self::into_simplified`], including in the pruned regions,
-    /// while instructions with effects that remain observable when unused or that carry deferred work are kept. When
-    /// no instruction prunes its boundary, this returns the program unchanged, retaining its transform caches.
-    /// Otherwise, the rebuilt regions start over with no derived transforms.
+    /// while instructions with effects that remain observable when unused or that carry deferred work are kept. So are
+    /// the region inputs and constants that the types of the remaining constants depend on. When no instruction prunes
+    /// its boundary, this returns the program unchanged, retaining its transform caches. Otherwise, the rebuilt regions
+    /// start over with no derived transforms.
     ///
     /// Pruning is separate from [`Self::into_simplified`] because it changes the interfaces of region-carrying
     /// instructions and unshares their regions, which most transforms rely on staying as traced (e.g., a shared callee
@@ -988,11 +992,12 @@ impl<V: Value, O: Operation<Type = V::Type>, Input: Parameterized<V>, Output: Pa
     /// observable effects or deferred work (refer to [`Self::into_simplified`]), in their program order, and lifts
     /// embedded constants directly into the result. Entries of `inputs` that are not reachable from any requested
     /// output, keep-alive atom, or retained instruction are dropped. The types of the retained constants are the
-    /// exception. A constant whose type defines a [`TypeIdentity`](crate::TypeIdentity) that the type of a retained
-    /// constant refers to is retained too, and when no constant defines that identity and no retained input establishes
-    /// it, the first entry of `inputs` that does is kept. The returned index vector lists, in order, the positions of
-    /// `inputs` that remain live and become the public inputs of the rebuilt program, so that callers can map rebuilt
-    /// inputs back to the original boundary.
+    /// exception, and the inputs are settled before the constants. When the type of a retained constant refers to a
+    /// [`TypeIdentity`](crate::TypeIdentity) that no constant defines and no retained input establishes, the first
+    /// entry of `inputs` that establishes it is kept. A constant whose type defines an identity to which the type of a
+    /// retained constant refers is then retained too, unless one of the retained inputs establishes that identity. The
+    /// returned index vector lists, in order, the positions of `inputs` that remain live and become the public inputs
+    /// of the rebuilt program, so that callers can map rebuilt inputs back to the original boundary.
     ///
     /// Each [`Atom::Variable`] reachable from an output or keep-alive atom must either appear in `inputs` or be
     /// produced by an [`Instruction`] of this program. Reaching any other source variable (e.g., an original program
@@ -1521,28 +1526,11 @@ impl<V: Value, O: Operation<Type = V::Type>, Input: Parameterized<V>, Output: Pa
 
         // The type of a constant can refer to an identity that another constant defines or that a selected input
         // establishes (e.g., a constant whose extent is a dimension that an input provides). Nothing needs to read
-        // the value of that constant or input, so the walk above can miss it. A constant that defines the identity is
-        // retained unless a live input already establishes it, and otherwise the first selected input that establishes
-        // it is kept. The identities of the live inputs are collected once, and only if they are needed.
-        let mut live_input_identities = None;
-        let (identity_constants, boundary_identities) =
-            constant_identity_dependencies(self.atoms(), needed.as_mut_slice(), |identity| {
-                live_input_identities
-                    .get_or_insert_with(|| {
-                        let mut identities = Vec::new();
-                        for (input, _) in inputs.iter().zip(&input_liveness).filter(|(_, live)| **live) {
-                            let r#type = self.atoms()[input.index()].r#type();
-                            for (_, identity) in r#type.identities() {
-                                if !identities.contains(identity) {
-                                    identities.push(identity.clone());
-                                }
-                            }
-                        }
-                        identities
-                    })
-                    .contains(identity)
-            });
-
+        // the value of that constant or input, so the walk above can miss it. The inputs are settled first. An
+        // identity that no constant defines must come from a selected input, and the first one that establishes
+        // it is kept unless a live one does.
+        let (candidate_constants, boundary_identities) =
+            constant_identity_dependencies(self.atoms(), needed.clone().as_mut_slice(), |_| false);
         if !boundary_identities.is_empty() {
             let mut providers = vec![Vec::new(); boundary_identities.len()];
             for (position, input) in inputs.iter().enumerate() {
@@ -1566,6 +1554,32 @@ impl<V: Value, O: Operation<Type = V::Type>, Input: Parameterized<V>, Output: Pa
                     input_liveness[*first] = true;
                 }
             }
+        }
+
+        // The constants follow from the inputs that are now final. A constant that defines an identity is retained
+        // only when no live input establishes that identity, because an identity has one definition. The identities
+        // of the live inputs are collected once, and only if they are needed.
+        let mut identity_constants = Vec::new();
+        if !candidate_constants.is_empty() {
+            let mut live_input_identities = None;
+            let is_established = |identity: &<V::Type as Type>::Identity| {
+                live_input_identities
+                    .get_or_insert_with(|| {
+                        let mut identities = Vec::new();
+                        for (input, _) in inputs.iter().zip(&input_liveness).filter(|(_, live)| **live) {
+                            let r#type = self.atoms()[input.index()].r#type();
+                            for (_, identity) in r#type.identities() {
+                                if !identities.contains(identity) {
+                                    identities.push(identity.clone());
+                                }
+                            }
+                        }
+                        identities
+                    })
+                    .contains(identity)
+            };
+            identity_constants = constant_identity_dependencies(self.atoms(), needed.as_mut_slice(), is_established).0;
+            identity_constants.sort_unstable_by_key(|constant| constant.index());
         }
 
         // A selected input that something uses takes the place of the definition of its atom, so the instruction
@@ -1870,6 +1884,9 @@ impl<'o, V: Value, O: Operation<Type = V::Type>> RegionPruningAnalysis<'o, V, O>
         }
         instructions.reverse();
 
+        // The types of the live constants can depend on inputs and constants that nothing reads, which are kept too.
+        mark_constant_type_dependencies(arena.constant_type_dependencies(region).unwrap(), live.as_mut_slice());
+
         let region_pruning = Rc::new(RegionPruning { live_atoms: live, instructions });
         self.prunings[region.index()].insert(used_outputs.to_vec(), region_pruning.clone());
         Ok(region_pruning)
@@ -1889,17 +1906,17 @@ struct ProgramLivenessAnalysis {
     identity_constants: Vec<AtomId>,
 }
 
-/// Finds the constants of `atoms` that must be retained only because their types define a
-/// [`TypeIdentity`](crate::TypeIdentity) that the type of a retained constant refers to. Nothing uses the value of such
-/// a constant, so following the uses of [`Atom`]s alone drops it, and the rebuilt [`Region`] is then rejected because
-/// one of its constants refers to an identity that nothing establishes.
+/// Finds what the types of the retained constants of an entry [`Region`] need when [`Program::into_filtered`] gives
+/// that region a new boundary. Within the boundary of a sealed region, the recorded dependencies answer this. The
+/// filter cannot use them, because the inputs that it selects are not the inputs of the region, and one of them
+/// can establish an identity that a constant of the region defines.
 ///
 /// `needed` marks the atoms that are retained. This function follows the identities to which the types of the marked
 /// constants refer, transitively, and marks each constant that it adds. An identity for which `is_established`
-/// returns `true` (i.e., one that the retained inputs of the region establish) needs no constant, unless a marked
-/// constant already defines it. Returns the constants that were added, in the order in which they were found, and the
-/// identities that are not established and that no constant defines, each of them once. The definitions of all the
-/// constants are indexed once, and only when a marked constant refers to an identity.
+/// returns `true` (i.e., one that the retained inputs establish) needs no constant, unless a marked constant already
+/// defines it. Returns the constants that were added and the identities that are not established and that no constant
+/// defines, each of them once. The definitions of all the constants are indexed once, and only when a marked constant
+/// refers to an identity.
 fn constant_identity_dependencies<V: Value, F: FnMut(&<V::Type as Type>::Identity) -> bool>(
     atoms: &[Atom<V>],
     needed: &mut [bool],
@@ -2132,11 +2149,18 @@ impl<'o, V: Value, O: Operation<Type = V::Type>> BoundaryPruner<'o, V, O> {
             .map(|(output, _)| resolve(*output, &mut atoms, &mut mapping))
             .collect::<Result<Vec<_>, _>>()?;
 
-        // A constant that nothing uses is copied too when the type of a copied constant refers to an identity that
-        // it defines.
-        let mut copied = mapping.iter().map(Option::is_some).collect::<Vec<_>>();
-        for constant in constant_identity_dependencies(source_atoms, copied.as_mut_slice(), |_| false).0 {
-            define(constant, &mut atoms, &mut mapping);
+        // A constant that nothing uses is copied too when the type of a copied constant depends on it. Such constants
+        // follow the other atoms, in atom order.
+        let mut dependencies = source
+            .constant_type_dependencies()
+            .iter()
+            .map(|(_, dependency)| *dependency)
+            .filter(|dependency| region_pruning.live_atoms[dependency.index()])
+            .filter(|dependency| source_atoms[dependency.index()].as_constant().is_some())
+            .collect::<Vec<_>>();
+        dependencies.sort_unstable_by_key(|dependency| dependency.index());
+        for dependency in dependencies {
+            resolve(dependency, &mut atoms, &mut mapping)?;
         }
 
         self.regions.push(Region::new(atoms, input_ids, output_ids, instructions));
@@ -4693,17 +4717,25 @@ mod tests {
 
     #[test]
     fn test_program_into_simplified_keeps_constants_that_constant_types_depend_on() {
-        // Nothing uses the value of the captured dimension, and it is the extent of the captured vector.
+        // Nothing uses the values of the captured dimensions, and they are the extents of the captured vectors, which
+        // are returned against the order in which they were added.
         let length = DimensionVariable::new("length", DimensionBounds::positive(Some(8)).unwrap());
-        let vector = ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Dynamic(length.clone())]));
+        let width = DimensionVariable::new("width", DimensionBounds::positive(Some(8)).unwrap());
+
+        let vector = |extent: &DimensionVariable| {
+            ArrayIrType::from(ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Dynamic(extent.clone())])))
+        };
+
         let mut builder = ProgramBuilder::<CaptureReference<ArrayIrType>, TestIrOperation>::new();
-        builder.add_constant(CaptureReference::new(0, DimensionType::from(length).into()));
-        let captured = builder.add_constant(CaptureReference::new(1, vector.into()));
+        builder.add_constant(CaptureReference::new(0, DimensionType::from(length.clone()).into()));
+        let first = builder.add_constant(CaptureReference::new(1, vector(&length)));
+        builder.add_constant(CaptureReference::new(2, DimensionType::from(width.clone()).into()));
+        let second = builder.add_constant(CaptureReference::new(3, vector(&width)));
         let program = builder
             .build::<Vec<CaptureReference<ArrayIrType>>, Vec<CaptureReference<ArrayIrType>>>(
-                vec![captured],
+                vec![second, first],
                 Vec::new(),
-                vec![Placeholder],
+                vec![Placeholder; 2],
             )
             .unwrap();
         let simplified = program.into_simplified().unwrap();
@@ -4711,10 +4743,14 @@ mod tests {
             simplified.to_string(),
             indoc! {"
                 lambda  .
-                let %0:f64[length] = const capture#1:f64[length]
-                    %1:dimension<length ∈ [1, 8)> = const capture#0:dimension<length ∈ [1, 8)>
-                in (%0)"},
+                let %0:f64[width] = const capture#3:f64[width]
+                    %1:f64[length] = const capture#1:f64[length]
+                    %2:dimension<length ∈ [1, 8)> = const capture#0:dimension<length ∈ [1, 8)>
+                    %3:dimension<width ∈ [1, 8)> = const capture#2:dimension<width ∈ [1, 8)>
+                in (%0, %1)"},
         );
+
+        // The dimensions keep their order, so simplifying the result again changes nothing.
         assert_eq!(simplified.clone().into_simplified().unwrap().to_string(), simplified.to_string());
     }
 
@@ -4876,6 +4912,78 @@ mod tests {
                             %3:f64[] = neg %0
                             %4:dimension<length ∈ [1, 8)> = const capture#0:dimension<length ∈ [1, 8)>
                         in (%3)
+                    },
+                    false=^0,
+                ]
+                in (%3)"},
+        );
+    }
+
+    #[test]
+    fn test_program_into_pruned_keeps_inputs_that_constant_types_depend_on() {
+        // Nothing in the branch reads its first input, which establishes the extent of the captured vector that the
+        // branch prints. That input and the operand that feeds it are kept.
+        let length = DimensionVariable::new("length", DimensionBounds::positive(Some(8)).unwrap());
+        let vector = ArrayIrType::from(ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Dynamic(length)])));
+        let mut branch_builder = ProgramBuilder::<CaptureReference<ArrayIrType>, TestIrOperation>::new();
+        branch_builder.add_input(vector.clone());
+        let scalar = branch_builder.add_input(ArrayType::scalar(DataType::F64).into());
+        let captured = branch_builder.add_constant(CaptureReference::new(0, vector.clone()));
+        branch_builder
+            .add_instruction(
+                ArrayIrOperation::Array(ArrayOperation::Print(PrintOperation::new("x"))),
+                Vec::new(),
+                vec![captured],
+                None,
+            )
+            .unwrap();
+        let negated = branch_builder
+            .add_instruction(
+                ArrayIrOperation::Array(ArrayOperation::Neg(NegOperation::new())),
+                Vec::new(),
+                vec![scalar],
+                None,
+            )
+            .unwrap()[0];
+        let branch = branch_builder
+            .build::<Vec<CaptureReference<ArrayIrType>>, Vec<CaptureReference<ArrayIrType>>>(
+                vec![negated],
+                vec![Placeholder; 2],
+                vec![Placeholder],
+            )
+            .unwrap();
+        let mut builder = ProgramBuilder::<CaptureReference<ArrayIrType>, TestIrOperation>::new();
+        let branch = builder.import_program(branch);
+        let predicate = builder.add_input(ArrayType::scalar(DataType::Boolean).into());
+        let x = builder.add_input(vector);
+        let y = builder.add_input(ArrayType::scalar(DataType::F64).into());
+        let outputs = builder
+            .add_instruction(
+                ConditionOperation::<ArrayIrType>::new(),
+                vec![branch, branch],
+                vec![predicate, x, y],
+                None,
+            )
+            .unwrap()
+            .to_vec();
+        let program = builder
+            .build::<Vec<CaptureReference<ArrayIrType>>, Vec<CaptureReference<ArrayIrType>>>(
+                outputs,
+                vec![Placeholder; 3],
+                vec![Placeholder],
+            )
+            .unwrap();
+        assert_eq!(
+            program.into_pruned().unwrap().to_string(),
+            indoc! {"
+                lambda %0:bool[], %1:f64[length], %2:f64[] .
+                let %3:f64[] = condition %0 %1 %2 [
+                    true=^0={
+                        lambda %0:f64[length], %1:f64[] .
+                        let %2:f64[length] = const capture#0:f64[length]
+                            %3:f64[length] = print [label=x] %2
+                            %4:f64[] = neg %1
+                        in (%4)
                     },
                     false=^0,
                 ]
@@ -5619,6 +5727,40 @@ mod tests {
                 let %0:f64[length] = const capture#1:f64[length]
                     %1:dimension<length ∈ [1, 8)> = const capture#0:dimension<length ∈ [1, 8)>
                 in (%0)"},
+        );
+
+        // The matrix is the only selected input, and it is kept for the extent that only inputs establish. It
+        // establishes the other extent too, so the captured dimension that defines that one is not retained.
+        let length = DimensionVariable::new("length", DimensionBounds::positive(Some(8)).unwrap());
+        let width = DimensionVariable::new("width", DimensionBounds::positive(Some(8)).unwrap());
+        let vector = |extent: &DimensionVariable| {
+            ArrayIrType::from(ArrayType::new(DataType::F64, Shape::new(vec![Dimension::Dynamic(extent.clone())])))
+        };
+        let mut builder = ProgramBuilder::<CaptureReference<ArrayIrType>, TestIrOperation>::new();
+        let input = builder.add_input(ArrayType::scalar(DataType::F64).into());
+        let rows = builder.add_input(DimensionType::from(length.clone()).into());
+        let columns = builder.add_constant(CaptureReference::new(0, DimensionType::from(width.clone()).into()));
+        let first = builder.add_constant(CaptureReference::new(1, vector(&length)));
+        let second = builder.add_constant(CaptureReference::new(2, vector(&width)));
+        let matrix = builder
+            .add_instruction(DynamicBroadcastOperation::new(Vec::new()), Vec::new(), vec![input, rows, columns], None)
+            .unwrap()[0];
+        let program = builder
+            .build::<Vec<CaptureReference<ArrayIrType>>, Vec<CaptureReference<ArrayIrType>>>(
+                vec![first, second],
+                vec![Placeholder; 2],
+                vec![Placeholder; 2],
+            )
+            .unwrap();
+        let (filtered, live) = program.into_filtered(&[matrix], &[first, second], &[]).unwrap();
+        assert_eq!(live, vec![0]);
+        assert_eq!(
+            filtered.to_string(),
+            indoc! {"
+                lambda %0:f64[length, width] .
+                let %1:f64[length] = const capture#1:f64[length]
+                    %2:f64[width] = const capture#2:f64[width]
+                in (%1, %2)"},
         );
     }
 

@@ -2622,7 +2622,7 @@ pub(crate) mod tests {
         session_with_remote_devices, shard_values, test_compilation_options, values_from_bytes, values_to_bytes,
     };
     use crate::{
-        ArrayCompilationTracer, CompilationOptions, Constant, KernelEmbeddingError, KernelExecutionFacts,
+        ArrayCompilationTracer, CompilationOptions, Constant, KernelCustomCallError, KernelExecutionFacts,
         LogicalMeshExtension, LoweredProgram, OpenDimensions, Operation, PRINT_CUSTOM_CALL_TARGET, Reference,
         RetainedArray, RuntimeError, RuntimeExtension, RuntimeExtensions, RuntimeProvider, RuntimeRequirement,
         SessionError, ShardingExtension, StatefulCompiledFunction, compile, compile_statefully, stage,
@@ -5431,8 +5431,8 @@ pub(crate) mod tests {
         assert!(matches!(
             session.prepare_execution_resources(&program),
             Err(error) if matches!(
-                error.downcast_custom::<KernelEmbeddingError>(),
-                Some(KernelEmbeddingError::Invalid { message: actual }) if actual == message,
+                error.downcast_custom::<KernelCustomCallError>(),
+                Some(KernelCustomCallError::Invalid { message: actual }) if actual == message,
             ),
         ));
 
@@ -5441,8 +5441,8 @@ pub(crate) mod tests {
         assert!(matches!(
             session.execute_async_using_arrays(&program, vec![input]),
             Err(error) if matches!(
-                error.downcast_custom::<KernelEmbeddingError>(),
-                Some(KernelEmbeddingError::Invalid { message: actual }) if actual == message,
+                error.downcast_custom::<KernelCustomCallError>(),
+                Some(KernelCustomCallError::Invalid { message: actual }) if actual == message,
             ),
         ));
     }

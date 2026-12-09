@@ -334,7 +334,7 @@ pub struct SessionCompilationOptions {
     /// options, by option name. Refer to [`Self::with_pjrt_compilation_option_override`] for more information.
     pjrt_compilation_option_overrides: Canonical<BTreeMap<String, OptionOverride>>,
 
-    /// Explicit compiler and typed embedding used to select retained portable kernel calls.
+    /// Explicit compiler and custom call adapter used to select retained portable kernel calls.
     kernel_compiler_binding: Option<KernelCompilerBinding>,
 
     /// Backend representation used to lower ragged dots, or [`None`] to fall back to the session setting (which
@@ -390,7 +390,7 @@ impl SessionCompilationOptions {
         self
     }
 
-    /// Selects one immutable compiler and typed embedding for portable kernel calls.
+    /// Selects one immutable compiler and custom call adapter for portable kernel calls.
     #[inline]
     pub fn with_kernel_compiler_binding(mut self, binding: KernelCompilerBinding) -> Self {
         self.kernel_compiler_binding = Some(binding);
@@ -433,7 +433,7 @@ impl SessionCompilationOptions {
         options
     }
 
-    /// Returns the explicit compiler and typed embedding used to select retained portable kernel calls.
+    /// Returns the explicit compiler and custom call adapter used to select retained portable kernel calls.
     #[inline]
     pub fn kernel_compiler_binding(&self) -> Option<&KernelCompilerBinding> {
         self.kernel_compiler_binding.as_ref()
@@ -742,7 +742,7 @@ impl CompilationOptions {
         self
     }
 
-    /// Selects one immutable compiler and typed embedding for portable kernel calls in this compilation, overriding
+    /// Selects one immutable compiler and custom call adapter for portable kernel calls in this compilation, overriding
     /// any kernel compiler binding configured on the session.
     #[inline]
     pub fn with_kernel_compiler_binding(mut self, binding: KernelCompilerBinding) -> Self {
@@ -864,7 +864,7 @@ impl CompilationOptions {
         self.session_options.pjrt_compilation_option_overrides()
     }
 
-    /// Returns the explicit compiler and typed embedding used to select retained portable kernel calls.
+    /// Returns the explicit compiler and custom call adapter used to select retained portable kernel calls.
     #[inline]
     pub fn kernel_compiler_binding(&self) -> Option<&KernelCompilerBinding> {
         self.session_options.kernel_compiler_binding()

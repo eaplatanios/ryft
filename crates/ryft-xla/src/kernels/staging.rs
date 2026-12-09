@@ -1,5 +1,3 @@
-//! XLA staging carriers for portable and enabled adapter kernels with ordinary attached computation regions.
-
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::{Debug, Display, Formatter};
@@ -33,7 +31,7 @@ use ryft_kernels::{
 use ryft_mlir::ValueRef;
 
 use crate::kernels::{
-    CompiledKernel, KernelEmbeddingError, KernelOutputEmbedding, placed_custom_call, unbound_kernel_axis_message,
+    CompiledKernel, KernelCustomCallAdapter, KernelCustomCallError, placed_custom_call, unbound_kernel_axis_message,
     validate_kernel_sharding,
 };
 use crate::lowering::programs::{CallTraversal, RegionLoweringExtension};
@@ -797,12 +795,16 @@ fn unbound_batch_placement(
     axes: Vec<String>,
     bound_axes: &[(String, NamedAxis)],
 ) -> Result<Option<(LogicalMesh, Vec<String>)>, BatchingError> {
-    let is_bound = |axis: &&String| {
-        bound_axes.iter().any(|(name, binding)| {
-            name == *axis && matches!(binding, NamedAxis::Mesh { mesh: bound, .. } if bound.has_same_topology(&mesh))
+    let bound_count = axes
+        .iter()
+        .filter(|axis| {
+            bound_axes.iter().any(|(name, binding)| {
+                name == *axis
+                    && matches!(binding, NamedAxis::Mesh { mesh: bound, .. } if bound.has_same_topology(&mesh))
+            })
         })
-    };
-    match axes.iter().filter(is_bound).count() {
+        .count();
+    match bound_count {
         0 => Ok(Some((mesh, axes))),
         bound if bound == axes.len() => Ok(None),
         _ => Err(BatchingError::UnsupportedOperation {
@@ -843,8 +845,6 @@ fn batch_in_shard_map<C>(
 where
     C: Context<Type = Type, Constant = Constant, Operation = Operation>,
 {
-    let unsupported = |message: String| BatchingError::UnsupportedOperation { message };
-
     // The map transfers nothing and converts nothing, so the packed inputs must already be the declared inputs of the
     // kernel up to their batch axes and their shardings, as on the ordinary path.
     let unbatched_types = inputs.iter().map(ArrayIrBatch::unbatched_type).collect::<Vec<_>>();
@@ -856,10 +856,12 @@ where
     }
     let explicit_count = axes.iter().filter(|axis| mesh.axis_type(axis) == Some(MeshAxisType::Explicit)).count();
     if explicit_count != 0 && explicit_count != axes.len() {
-        return Err(unsupported(format!(
-            "kernel batch axis is placed on {}, which mixes explicit and manual mesh axes",
-            ShardingDimension::Sharded(axes),
-        )));
+        return Err(BatchingError::UnsupportedOperation {
+            message: format!(
+                "kernel batch axis is placed on {}, which mixes explicit and manual mesh axes",
+                ShardingDimension::Sharded(axes),
+            ),
+        });
     }
     let map_mesh = mesh.with_axis_types(&axes, MeshAxisType::Manual).map_err(ProgramError::custom)?;
 
@@ -869,7 +871,9 @@ where
     for (index, input) in inputs.iter().enumerate() {
         let r#type = input.value().r#type();
         let Type::Array(r#type) = r#type.as_ref() else {
-            return Err(unsupported("kernel batching accepts only ordinary array inputs".to_owned()));
+            return Err(BatchingError::UnsupportedOperation {
+                message: "kernel batching accepts only ordinary array inputs".to_owned(),
+            });
         };
 
         // The map makes only the axes of the batch manual. An input that is also placed on another axis that no
@@ -883,7 +887,7 @@ where
                 _ => None,
             })
         }) {
-            return Err(unsupported(unbound_kernel_axis_message(index, axis)));
+            return Err(BatchingError::UnsupportedOperation { message: unbound_kernel_axis_message(index, axis) });
         }
 
         // A mapped input enters the map split along its batch axis, so that every device receives its own batch items.
@@ -908,8 +912,8 @@ where
     for (index, parameter) in definition.operation().parameters().iter().enumerate() {
         let input = match parameter.access() {
             KernelParameterAccess::WriteOnly => None,
-            _ => Some(packed.next().ok_or_else(|| {
-                unsupported("kernel batching requires one input for every readable parameter".to_owned())
+            _ => Some(packed.next().ok_or_else(|| BatchingError::UnsupportedOperation {
+                message: "kernel batching requires one input for every readable parameter".to_owned(),
             })?),
         };
         let axis = input.map_or(Some(0), ArrayIrBatch::batch_axis_position);
@@ -919,10 +923,9 @@ where
             // Only the batch axis of the output of a mapped parameter is placed on the mesh.
             (_, Some(axis), _) => {
                 let mut dimensions = vec![ShardingDimension::Replicated; parameter.r#type().rank() + 1];
-                *dimensions
-                    .get_mut(axis)
-                    .ok_or_else(|| unsupported("kernel batch axis is out of bounds for its parameter".to_owned()))? =
-                    ShardingDimension::Sharded(axes.clone());
+                *dimensions.get_mut(axis).ok_or_else(|| BatchingError::UnsupportedOperation {
+                    message: "kernel batch axis is out of bounds for its parameter".to_owned(),
+                })? = ShardingDimension::Sharded(axes.clone());
                 output_shardings.push(Sharding::new(map_mesh.clone(), dimensions).map_err(ProgramError::custom)?);
                 outputs.push(Ok(axis));
             }
@@ -956,7 +959,9 @@ where
         .iter()
         .zip(&local_input_types)
         .find_map(|(input, r#type)| Some(r#type.static_shape()?.dimensions()[input.batch_axis_position()?]))
-        .ok_or_else(|| unsupported("kernel batching requires a mapped input with a static shape".to_owned()))?;
+        .ok_or_else(|| BatchingError::UnsupportedOperation {
+            message: "kernel batching requires a mapped input with a static shape".to_owned(),
+        })?;
     // Staging the body of the local kernel verifies it like every other staged call.
     let local = unbatched.batched_unverified(local_batch_size, &batch_axes).map_err(ProgramError::custom)?;
     let body = kernel_program(&local, local_input_types.into_iter().map(Type::Array).collect())?;
@@ -1067,10 +1072,10 @@ impl KernelCall for XlaArray {
 /// Binds an unselected kernel with its real body attached to the surrounding XLA program.
 ///
 /// Portable instructions and enabled typed extensions remain visible to ordinary region, effect, and reference
-/// traversal. Compiler selection belongs to the enclosing XLA session's immutable compilation options. Staging itself
-/// neither invokes an adapter nor acquires native runtime resources. Bind concrete scalar-prefetch values with
-/// [`KernelDefinition::specialize_prefetch`] before staging when they are intended as compile-time parameters. XLA
-/// capture references cannot be materialized as host scalars by partial evaluation without an explicit transfer.
+/// traversal. Lowering uses the enclosing XLA session's immutable compilation options to select the compiler and
+/// custom call adapter. Staging records the call without acquiring native runtime resources. Before staging, use
+/// [`KernelDefinition::specialize_prefetch`] to turn scalar prefetch values into compile-time parameters.
+/// Partial evaluation requires an explicit transfer to materialize XLA capture references as host scalars.
 pub fn stage_kernel<C, Extension>(
     context: &C,
     definition: &KernelDefinition<Extension>,
@@ -1165,7 +1170,7 @@ where
 /// not count when the definition is verified within that budget (refer to [`VerifiedKernel::effects`]), and it is
 /// retained when that qualification is inconclusive, whereas a definition that fails it is rejected with the error of
 /// that failure. State that the body declares explicitly (e.g., through an external call) is observable and is
-/// rejected, as it is at the compiled embedding boundary. Existing canonical JVP
+/// rejected, as it is at the compiled custom call boundary. Existing canonical JVP
 /// construction derives the fallback rule, so reverse mode uses the same primitive transpose machinery and
 /// rematerialization can recompute only the explicitly selected pure derivative computation.
 pub fn stage_kernel_with_fallback<C, Extension>(
@@ -1178,12 +1183,11 @@ where
     C: Context<Type = Type, Constant = Constant, Operation = Operation>,
     Extension: PortableKernelExtension + Into<KernelExtension>,
 {
-    let signature =
-        || ProgramError::Type(TypeError::invalid("pure kernel fallback must preserve the complete signature"));
+    let signature_error_message = "pure kernel fallback must preserve the complete signature";
     if fallback.input_types() != definition.operation().input_types()
         || fallback.output_types() != definition.operation().output_types()
     {
-        return Err(signature());
+        return Err(ProgramError::Type(TypeError::invalid(signature_error_message)));
     }
 
     // The fallback is declared over the physical signature. For placed inputs it is staged again over their types, so
@@ -1202,7 +1206,7 @@ where
             actual_types.clone(),
         )?;
         if output_types != definition.operation().output_types_for(&actual_types)? {
-            return Err(signature());
+            return Err(ProgramError::Type(TypeError::invalid(signature_error_message)));
         }
         restaged = program.into_flat_program();
         &restaged
@@ -1330,17 +1334,17 @@ impl KernelExecutionFacts {
 
     /// Selects the facts of the devices of `mesh`, in mesh order, from the [`Target`] of the execution owner,
     /// without loading an additional device runtime.
-    pub fn from_target(target: &Target, mesh: &DeviceMesh) -> Result<Self, KernelEmbeddingError> {
+    pub fn from_target(target: &Target, mesh: &DeviceMesh) -> Result<Self, KernelCustomCallError> {
         let devices = mesh
             .devices()
             .iter()
             .map(|mesh_device| {
-                let device = target.device(mesh_device.id()).ok_or_else(|| KernelEmbeddingError::Invalid {
+                let device = target.device(mesh_device.id()).ok_or_else(|| KernelCustomCallError::Invalid {
                     message: format!("kernel execution device {} is not visible to the live client", mesh_device.id()),
                 })?;
                 Ok(KernelDeviceFacts { kind: device.kind().to_owned(), attributes: device.attributes().clone() })
             })
-            .collect::<Result<Vec<_>, KernelEmbeddingError>>()?;
+            .collect::<Result<Vec<_>, KernelCustomCallError>>()?;
         Ok(Self {
             platform_name: target.platform_name().to_owned(),
             platform_version: target.platform_version().to_owned(),
@@ -1354,7 +1358,7 @@ impl KernelExecutionFacts {
     /// Encodes platform, plugin and ordered device capabilities using exact attribute variants and floating-point bits.
     /// Profiling and tuning records can hash these same bytes to reject incompatible measurements. Logical placement
     /// and process/device identifiers remain part of the caller's mesh contract, independently of capability identity.
-    pub fn configuration_key(&self) -> Result<Vec<u8>, KernelEmbeddingError> {
+    pub fn configuration_key(&self) -> Result<Vec<u8>, KernelCustomCallError> {
         /// Encodes the finite PJRT attribute family without lossy floating-point formatting.
         fn attributes(values: &BTreeMap<String, ryft_pjrt::Value>) -> serde_json::Value {
             serde_json::Value::Array(
@@ -1426,58 +1430,58 @@ impl KernelExecutionFacts {
 /// A successful check grants no fallback, implicit target substitution, or unchecked runtime feature support.
 pub trait KernelTarget {
     /// Validates this immutable compilation target against all actual selected execution devices and the plugin ABI.
-    fn admit_execution(&self, facts: &KernelExecutionFacts) -> Result<(), KernelEmbeddingError>;
+    fn admit_execution(&self, facts: &KernelExecutionFacts) -> Result<(), KernelCustomCallError>;
 }
 
-/// One explicitly enabled compiler and typed embedding selected by the enclosing XLA compilation options.
+/// One explicitly enabled compiler and its custom call adapter, selected by the enclosing XLA compilation options.
 ///
 /// The binding is immutable and uses a complete configuration key for equality and hashing. It does not own an
 /// executable, runtime registry, or cache. Each selection revalidates the current attached body before invoking the
 /// captured typed adapter. There is no fallback to another compiler or host interpretation.
 #[derive(Clone)]
 pub struct KernelCompilerBinding {
-    /// Complete adapter and embedding identity, with unambiguous component lengths.
+    /// Complete compiler and adapter identity, with unambiguous component lengths.
     configuration: Vec<u8>,
 
     /// Host verifier work limit, which affects admission work but not compiled kernel semantics.
     maximum_programs: usize,
 
-    /// Typed adapter and embedding retained behind the selection boundary owned by XLA.
+    /// Typed compiler and adapter retained behind the selection boundary owned by XLA.
     compile: Arc<
         dyn Fn(
                 &KernelDefinition<KernelExtension>,
                 &KernelExecutionFacts,
-            ) -> Result<CustomCallOperation, KernelEmbeddingError>
+            ) -> Result<CustomCallOperation, KernelCustomCallError>
             + Send
             + Sync,
     >,
 }
 
 impl KernelCompilerBinding {
-    /// Binds a typed adapter and embedding with their immutable target, options, and schedule.
+    /// Binds a compiler and custom call adapter with an immutable target, options, and schedule.
     ///
-    /// The embedding supplies every integration choice through its configuration key, including handler target,
+    /// The adapter supplies every integration choice through its configuration key, including handler target,
     /// physical mapping, payload schema, and plugin ABI requirements. `maximum_programs` bounds core verification work.
     pub fn new<C, B>(
         compiler: C,
         target: C::Target,
         options: C::Options,
         schedule: KernelSchedule,
-        embedding: B,
+        adapter: B,
         maximum_programs: usize,
-    ) -> Result<Self, KernelEmbeddingError>
+    ) -> Result<Self, KernelCustomCallError>
     where
         C: 'static + Send + Sync + KernelCompiler<Error: 'static + Send + Sync>,
         C::Target: 'static + Send + Sync + KernelTarget,
         C::Options: 'static + Send + Sync,
-        B: 'static + Send + Sync + KernelOutputEmbedding<C::Output>,
+        B: 'static + Send + Sync + KernelCustomCallAdapter<C::Output>,
     {
         Self::new_with_extensions::<C, B, NoKernelExtension>(
             compiler,
             target,
             options,
             schedule,
-            embedding,
+            adapter,
             maximum_programs,
         )
     }
@@ -1485,29 +1489,29 @@ impl KernelCompilerBinding {
     /// Binds an explicitly selected extension family without changing portable constructor inference.
     ///
     /// Before compilation, the current attached body is reconstructed into this exact family. An operation owned by
-    /// another family fails conversion rather than falling back to a different compiler. Validation and embedding
-    /// then use the same path through execution facts and immutable configuration as ordinary portable kernels.
+    /// another family fails conversion rather than falling back to a different compiler. Validation and custom call
+    /// construction use the same path through execution facts and immutable configuration as ordinary portable kernels.
     pub fn new_with_extensions<C, B, Extension>(
         compiler: C,
         target: C::Target,
         options: C::Options,
         schedule: KernelSchedule,
-        embedding: B,
+        adapter: B,
         maximum_programs: usize,
-    ) -> Result<Self, KernelEmbeddingError>
+    ) -> Result<Self, KernelCustomCallError>
     where
         C: 'static + Send + Sync + KernelCompiler<Extension, Error: 'static + Send + Sync>,
         C::Target: 'static + Send + Sync + KernelTarget,
         C::Options: 'static + Send + Sync,
-        B: 'static + Send + Sync + KernelOutputEmbedding<C::Output, Extension>,
+        B: 'static + Send + Sync + KernelCustomCallAdapter<C::Output, Extension>,
         Extension: 'static + Send + Sync + PortableKernelExtension + TryFrom<KernelExtension, Error = ProgramError>,
     {
-        let adapter_configuration = compiler
+        let compiler_configuration = compiler
             .configuration_key(&target, &options, &schedule)
-            .map_err(|error| KernelEmbeddingError::Compiler(Box::new(error)))?;
-        let embedding_configuration = embedding.configuration_key()?;
+            .map_err(|error| KernelCustomCallError::Compiler(Box::new(error)))?;
+        let adapter_configuration = adapter.configuration_key()?;
         let mut configuration = Vec::new();
-        for component in [&adapter_configuration, &embedding_configuration] {
+        for component in [&compiler_configuration, &adapter_configuration] {
             configuration.extend_from_slice(&(component.len() as u64).to_le_bytes());
             configuration.extend_from_slice(component);
         }
@@ -1515,52 +1519,52 @@ impl KernelCompilerBinding {
             target.admit_execution(facts)?;
             let current_configuration = compiler
                 .configuration_key(&target, &options, &schedule)
-                .map_err(|error| KernelEmbeddingError::Compiler(Box::new(error)))?;
-            if current_configuration != adapter_configuration {
-                return Err(KernelEmbeddingError::Invalid {
+                .map_err(|error| KernelCustomCallError::Compiler(Box::new(error)))?;
+            if current_configuration != compiler_configuration {
+                return Err(KernelCustomCallError::Invalid {
                     message: "selected kernel compiler configuration changed after binding".to_owned(),
                 });
             }
-            if embedding.configuration_key()? != embedding_configuration {
-                return Err(KernelEmbeddingError::Invalid {
-                    message: "selected kernel embedding configuration changed after binding".to_owned(),
+            if adapter.configuration_key()? != adapter_configuration {
+                return Err(KernelCustomCallError::Invalid {
+                    message: "selected kernel custom call adapter configuration changed after binding".to_owned(),
                 });
             }
             let body = definition
                 .body()
                 .map_operations(|operation| operation.clone().map_extension(Extension::try_from))
-                .map_err(|error| KernelEmbeddingError::Invalid { message: error.to_string() })?;
+                .map_err(|error| KernelCustomCallError::Invalid { message: error.to_string() })?;
             let definition = KernelDefinition::new(definition.operation().clone(), body)
-                .map_err(|error| KernelEmbeddingError::Invalid { message: error.to_string() })?;
+                .map_err(|error| KernelCustomCallError::Invalid { message: error.to_string() })?;
             let verified = VerifiedKernel::new(&definition, maximum_programs)
-                .map_err(|error| KernelEmbeddingError::Invalid { message: error.to_string() })?;
+                .map_err(|error| KernelCustomCallError::Invalid { message: error.to_string() })?;
             let output = verified
                 .compile(&compiler, &target, &options, &schedule)
-                .map_err(|error| KernelEmbeddingError::Compiler(Box::new(error)))?;
+                .map_err(|error| KernelCustomCallError::Compiler(Box::new(error)))?;
             let facts_configuration = facts.configuration_key()?;
-            // The common embedding boundary appends the embedding key exactly once. This component retains
+            // `CompiledKernel::from_output` appends the adapter key exactly once. This component retains the
             // compiler and execution facts identity, and the binding separately checks both captured configurations.
             let mut configuration = Vec::new();
-            configuration.extend_from_slice(&(adapter_configuration.len() as u64).to_le_bytes());
-            configuration.extend_from_slice(&adapter_configuration);
+            configuration.extend_from_slice(&(compiler_configuration.len() as u64).to_le_bytes());
+            configuration.extend_from_slice(&compiler_configuration);
             configuration.extend_from_slice(&(facts_configuration.len() as u64).to_le_bytes());
             configuration.extend_from_slice(&facts_configuration);
-            Ok(CompiledKernel::from_output(&verified, &configuration, &output, &embedding)?.custom_call().clone())
+            Ok(CompiledKernel::from_output(&verified, &configuration, &output, &adapter)?.custom_call().clone())
         });
         Ok(Self { configuration, maximum_programs, compile })
     }
 
-    /// Returns the complete deterministic adapter and XLA embedding configuration identity.
+    /// Returns the complete deterministic identity of the compiler and custom call adapter configurations.
     pub fn configuration(&self) -> &[u8] {
         &self.configuration
     }
 
-    /// Compiles the current attached body after core verification and exact admission by the selected adapter.
+    /// Verifies and compiles the attached body using the selected target, then builds its custom call.
     pub(crate) fn compile(
         &self,
         definition: &KernelDefinition<KernelExtension>,
         facts: &KernelExecutionFacts,
-    ) -> Result<CustomCallOperation, KernelEmbeddingError> {
+    ) -> Result<CustomCallOperation, KernelCustomCallError> {
         (self.compile)(definition, facts)
     }
 }
@@ -1597,8 +1601,8 @@ impl std::hash::Hash for KernelCompilerBinding {
 pub(crate) fn select_kernels(
     program: &FlatProgram<Session>,
     binding: Option<&KernelCompilerBinding>,
-    execution_facts: impl FnOnce() -> Result<KernelExecutionFacts, KernelEmbeddingError>,
-) -> Result<Option<FlatProgram<Session>>, KernelEmbeddingError> {
+    execution_facts: impl FnOnce() -> Result<KernelExecutionFacts, KernelCustomCallError>,
+) -> Result<Option<FlatProgram<Session>>, KernelCustomCallError> {
     // A selected call owns its entire body. Do not separately select descendants that its compiler consumes.
     // Ordinary computation edges remain visible, and dormant rule edges are retained without being compiled.
     let mut executable_regions = HashMap::<_, BTreeMap<String, MeshAxis>>::new();
@@ -1645,7 +1649,7 @@ pub(crate) fn select_kernels(
     if !has_kernel {
         return Ok(None);
     }
-    let binding = binding.ok_or_else(|| KernelEmbeddingError::Invalid {
+    let binding = binding.ok_or_else(|| KernelCustomCallError::Invalid {
         message: "kernel call has no explicitly enabled XLA compiler binding".to_owned(),
     })?;
     let facts = execution_facts()?;
@@ -1664,9 +1668,9 @@ pub(crate) fn select_kernels(
                             instruction.operation()
                     {
                         let body = RegionRef::new(program.regions(), instruction.regions()[0])
-                            .map_err(|error| KernelEmbeddingError::Invalid { message: error.to_string() })?;
+                            .map_err(|error| KernelCustomCallError::Invalid { message: error.to_string() })?;
                         let definition = definition_from_body(operation, body)
-                            .map_err(|error| KernelEmbeddingError::Invalid { message: error.to_string() })?;
+                            .map_err(|error| KernelCustomCallError::Invalid { message: error.to_string() })?;
                         // The parameter types of a kernel are physical, so the placement to validate is that of the
                         // values that the call receives.
                         let input_types = instruction
@@ -1683,13 +1687,16 @@ pub(crate) fn select_kernels(
                         // declared for the placement of the values that the call receives and must give its outputs
                         // the types that the kernel call gave them, since the instruction keeps its output atoms.
                         let compiled = binding.compile(&definition, &facts)?;
-                        let atom_type = |atom: &AtomId| region.atoms()[atom.index()].r#type().into_owned();
                         let compiled = placed_custom_call(
                             operation,
                             &compiled,
-                            &instruction.inputs().iter().map(atom_type).collect::<Vec<_>>(),
+                            &instruction
+                                .inputs()
+                                .iter()
+                                .map(|atom| region.atoms()[atom.index()].r#type().into_owned())
+                                .collect::<Vec<_>>(),
                         )
-                        .map_err(|error| KernelEmbeddingError::Invalid { message: error.to_string() })?;
+                        .map_err(|error| KernelCustomCallError::Invalid { message: error.to_string() })?;
                         selected = true;
                         return Ok(Instruction::new(
                             compiled.into(),
@@ -1701,7 +1708,7 @@ pub(crate) fn select_kernels(
                     }
                     Ok(instruction.clone())
                 })
-                .collect::<Result<Vec<_>, KernelEmbeddingError>>()?;
+                .collect::<Result<Vec<_>, KernelCustomCallError>>()?;
             Ok(Region::new(
                 region.atoms().to_vec(),
                 region.input_ids().to_vec(),
@@ -1709,14 +1716,14 @@ pub(crate) fn select_kernels(
                 instructions,
             ))
         })
-        .collect::<Result<Vec<_>, KernelEmbeddingError>>()?;
+        .collect::<Result<Vec<_>, KernelCustomCallError>>()?;
     if !selected {
         return Ok(None);
     }
     let arena = RegionArena::from_regions(regions)
-        .map_err(|error| KernelEmbeddingError::Invalid { message: error.to_string() })?;
+        .map_err(|error| KernelCustomCallError::Invalid { message: error.to_string() })?;
     let selected = RegionRef::new(&arena, program.entry())
-        .map_err(|error| KernelEmbeddingError::Invalid { message: error.to_string() })?
+        .map_err(|error| KernelCustomCallError::Invalid { message: error.to_string() })?
         .to_program();
     // Only the regions that lowering emits for the platform of the execution facts must be free of kernel operations
     // (refer to `emitted_regions`), as lowering never emits the others. The regions are those of the built-in
@@ -1731,7 +1738,7 @@ pub(crate) fn select_kernels(
             .iter()
             .find(|instruction| matches!(instruction.operation(), Operation::Kernel(_)))
         {
-            return Err(KernelEmbeddingError::Invalid {
+            return Err(KernelCustomCallError::Invalid {
                 message: format!(
                     "kernel operation `{}` remains outside a selected kernel call",
                     instruction.operation().name()
@@ -1938,8 +1945,8 @@ mod tests {
     };
     use ryft_pjrt::{ClientOptions, CpuClientOptions};
 
-    use crate::kernels::tests::{FixtureCompiler as Compiler, FixtureEmbedding as Embedding, FixtureTarget, binding};
-    use crate::kernels::{KERNEL_SCHEMA_ATTRIBUTE, KernelEmbeddingError, KernelOutputEmbedding, KernelTarget};
+    use crate::kernels::tests::{FixtureAdapter as Adapter, FixtureCompiler as Compiler, FixtureTarget, binding};
+    use crate::kernels::{KERNEL_SCHEMA_ATTRIBUTE, KernelCustomCallAdapter, KernelCustomCallError, KernelTarget};
     use crate::tests::{ADD_ONE_CUSTOM_CALL_TARGET, cpu_client, ensure_add_one_handler_registered};
     use crate::{
         Array, ArrayCompilationTracer, ArrayConstant, ArrayTracer, CompilationOptions, FromPjrt, Platform, Session,
@@ -2031,8 +2038,8 @@ mod tests {
         }
     }
 
-    /// Deterministic execution facts for the embedding fixture written by hand.
-    fn facts() -> Result<KernelExecutionFacts, KernelEmbeddingError> {
+    /// Deterministic execution facts for the adapter fixture written by hand.
+    fn facts() -> Result<KernelExecutionFacts, KernelCustomCallError> {
         Ok(KernelExecutionFacts {
             platform_name: "fixture".to_owned(),
             platform_version: "1".to_owned(),
@@ -3658,19 +3665,19 @@ mod tests {
         let simplified = program.clone().into_simplified().unwrap();
         assert_eq!(simplified.to_string(), program.to_string());
 
-        // Selection requires an embedding that preserves the assertion of the mapping.
+        // Selection requires an adapter that preserves the assertion of the mapping.
         let binding = KernelCompilerBinding::new(
             Compiler,
             FixtureTarget(true),
             1,
             KernelSchedule::default(),
-            Embedding("ryft.test.aot"),
+            Adapter("ryft.test.aot"),
             2,
         )
         .unwrap();
         assert!(matches!(
             select_kernels(&program, Some(&binding), facts),
-            Err(KernelEmbeddingError::UnsupportedEffect { effect: EffectClass::OrderedAssertion }),
+            Err(KernelCustomCallError::UnsupportedEffect { effect: EffectClass::OrderedAssertion }),
         ));
     }
 
@@ -4299,9 +4306,8 @@ mod tests {
 
     #[test]
     fn test_kernel_execution_facts_ignore_the_bodies_of_scans_without_iterations() {
-        // A lowered program records the execution facts of its target when it embeds a compiled kernel (i.e., a custom
-        // call that carries `ryft.kernel.schema`), and not when that call is only in the body of a scan that admits no
-        // iteration, because lowering then emits nothing of its body (refer to `omits_regions`).
+        // A lowered program records its target's execution facts when it contains a custom call carrying
+        // `ryft.kernel.schema`. Lowering omits the bodies of scans with zero iterations (refer to `omits_regions`).
         let client = crate::tests::cpu_client(1);
         let mesh = DeviceMesh::new(
             LogicalMesh::new(vec![]).unwrap(),
@@ -4319,7 +4325,7 @@ mod tests {
         let body = body
             .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder; 2], vec![Placeholder])
             .unwrap();
-        let embeds_kernels = |length: usize| {
+        let contains_kernel_calls = |length: usize| {
             let mut builder = ProgramBuilder::<Constant, Operation>::new();
             let carry = builder.add_input(scalar.clone().into());
             let region = builder.import_region(body.entry_region_ref());
@@ -4337,8 +4343,8 @@ mod tests {
                 .kernel_execution_facts()
                 .is_some()
         };
-        assert!(!embeds_kernels(0));
-        assert!(embeds_kernels(1));
+        assert!(!contains_kernel_calls(0));
+        assert!(contains_kernel_calls(1));
     }
 
     #[test]
@@ -4387,7 +4393,7 @@ mod tests {
             FixtureTarget(true),
             1,
             KernelSchedule::default(),
-            Embedding("first"),
+            Adapter("first"),
             1,
         )
         .unwrap();
@@ -4396,7 +4402,7 @@ mod tests {
             FixtureTarget(true),
             1,
             KernelSchedule::default(),
-            Embedding("first"),
+            Adapter("first"),
             1,
         )
         .unwrap();
@@ -4405,7 +4411,7 @@ mod tests {
             FixtureTarget(true),
             1,
             KernelSchedule::default(),
-            Embedding("second"),
+            Adapter("second"),
             1,
         )
         .unwrap();
@@ -4462,12 +4468,12 @@ mod tests {
             FixtureTarget(true),
             1,
             KernelSchedule::default(),
-            Embedding("fixture"),
+            Adapter("fixture"),
             1,
         )
         .unwrap();
         assert!(matches!(select_kernels(&program, Some(&portable), facts),
-            Err(KernelEmbeddingError::Invalid { message })
+            Err(KernelCustomCallError::Invalid { message })
                 if message == "portable kernel compiler binding cannot consume kernel extension operation `fixture.identity`"));
 
         let binding = KernelCompilerBinding::new_with_extensions::<_, _, FixtureExtension<0>>(
@@ -4475,7 +4481,7 @@ mod tests {
             FixtureTarget(true),
             1,
             KernelSchedule::default(),
-            Embedding("fixture"),
+            Adapter("fixture"),
             1,
         )
         .unwrap();
@@ -4494,12 +4500,12 @@ mod tests {
             FixtureTarget(true),
             1,
             KernelSchedule::default(),
-            Embedding("fixture"),
+            Adapter("fixture"),
             1,
         )
         .unwrap();
         assert!(matches!(select_kernels(&program, Some(&other), facts),
-            Err(KernelEmbeddingError::Invalid { message })
+            Err(KernelCustomCallError::Invalid { message })
                 if message == "kernel extension operation `fixture.identity` does not belong to the family of the \
                     selected compiler"));
     }
@@ -4530,7 +4536,7 @@ mod tests {
         let second = binding.compile(&definition, &changed).unwrap();
         assert_ne!(first.attributes(), second.attributes());
         changed.platform_name = "other".to_owned();
-        assert!(matches!(binding.compile(&definition, &changed), Err(KernelEmbeddingError::Invalid { message })
+        assert!(matches!(binding.compile(&definition, &changed), Err(KernelCustomCallError::Invalid { message })
             if message == "fixture execution platform mismatch"));
         // Target mismatch wins over adapter rejection, proving the execution check precedes compiler admission.
         let unavailable = KernelCompilerBinding::new(
@@ -4538,24 +4544,24 @@ mod tests {
             FixtureTarget(false),
             1,
             KernelSchedule::default(),
-            Embedding("fixture"),
+            Adapter("fixture"),
             1,
         )
         .unwrap();
-        assert!(matches!(unavailable.compile(&definition, &changed), Err(KernelEmbeddingError::Invalid { message })
+        assert!(matches!(unavailable.compile(&definition, &changed), Err(KernelCustomCallError::Invalid { message })
             if message == "fixture execution platform mismatch"));
     }
 
     #[test]
-    fn test_kernel_compiler_binding_compile_rejects_changed_embedding() {
-        /// Embedding with externally mutable configuration to exercise the immutable binding contract.
-        struct MutableEmbedding {
+    fn test_kernel_compiler_binding_compile_rejects_changed_adapter() {
+        /// Adapter with externally mutable configuration to exercise the immutable binding contract.
+        struct MutableAdapter {
             /// Configuration shared with the caller after the binding is created.
             configuration: Arc<AtomicUsize>,
         }
 
-        impl KernelOutputEmbedding<()> for MutableEmbedding {
-            fn configuration_key(&self) -> Result<Vec<u8>, KernelEmbeddingError> {
+        impl KernelCustomCallAdapter<()> for MutableAdapter {
+            fn configuration_key(&self) -> Result<Vec<u8>, KernelCustomCallError> {
                 Ok(self.configuration.load(Ordering::SeqCst).to_le_bytes().to_vec())
             }
 
@@ -4563,8 +4569,8 @@ mod tests {
                 &self,
                 kernel: &VerifiedKernel<'_>,
                 output: &(),
-            ) -> Result<CustomCallOperation, KernelEmbeddingError> {
-                Embedding("fixture").custom_call(kernel, output)
+            ) -> Result<CustomCallOperation, KernelCustomCallError> {
+                Adapter("fixture").custom_call(kernel, output)
             }
         }
 
@@ -4574,7 +4580,7 @@ mod tests {
             FixtureTarget(true),
             1,
             KernelSchedule::default(),
-            MutableEmbedding { configuration: Arc::clone(&configuration) },
+            MutableAdapter { configuration: Arc::clone(&configuration) },
             1,
         )
         .unwrap();
@@ -4585,8 +4591,8 @@ mod tests {
         configuration.store(1, Ordering::SeqCst);
         assert!(matches!(
             binding.compile(&definition, &facts().unwrap()),
-            Err(KernelEmbeddingError::Invalid { message })
-                if message == "selected kernel embedding configuration changed after binding",
+            Err(KernelCustomCallError::Invalid { message })
+                if message == "selected kernel custom call adapter configuration changed after binding",
         ));
     }
 
@@ -4643,7 +4649,7 @@ mod tests {
             FixtureTarget(true),
             1,
             KernelSchedule::default(),
-            Embedding("fixture"),
+            Adapter("fixture"),
             1,
         )
         .unwrap();
@@ -4654,7 +4660,7 @@ mod tests {
         configuration.store(1, Ordering::SeqCst);
         assert!(matches!(
             binding.compile(&definition, &facts().unwrap()),
-            Err(KernelEmbeddingError::Invalid { message })
+            Err(KernelCustomCallError::Invalid { message })
                 if message == "selected kernel compiler configuration changed after binding",
         ));
     }
@@ -4774,7 +4780,7 @@ mod tests {
         );
         assert!(matches!(
             select_kernels(&body, Some(&binding), facts),
-            Err(KernelEmbeddingError::Invalid { message }) if message == unbound_kernel_axis_message(0, "device"),
+            Err(KernelCustomCallError::Invalid { message }) if message == unbound_kernel_axis_message(0, "device"),
         ));
 
         // An independently built equal program selects the same keyed custom call, so it reuses the same entry.
@@ -5072,7 +5078,7 @@ mod tests {
 
     #[test]
     fn test_select_kernels_missing_binding() {
-        assert!(matches!(select_kernels(&program(), None, facts), Err(KernelEmbeddingError::Invalid { message })
+        assert!(matches!(select_kernels(&program(), None, facts), Err(KernelCustomCallError::Invalid { message })
             if message == "kernel call has no explicitly enabled XLA compiler binding"));
     }
 
@@ -5098,7 +5104,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             select_kernels(&program, Some(&binding(1)), facts),
-            Err(KernelEmbeddingError::Invalid { message })
+            Err(KernelCustomCallError::Invalid { message })
                 if message == "kernel operation `add` remains outside a selected kernel call",
         ));
 
@@ -5126,7 +5132,7 @@ mod tests {
         assert!(select_kernels(&scan(0), Some(&binding(1)), facts).unwrap().is_some());
         assert!(matches!(
             select_kernels(&scan(1), Some(&binding(1)), facts),
-            Err(KernelEmbeddingError::Invalid { message })
+            Err(KernelCustomCallError::Invalid { message })
                 if message == "kernel operation `add` remains outside a selected kernel call",
         ));
     }
@@ -5138,12 +5144,14 @@ mod tests {
             FixtureTarget(false),
             1,
             KernelSchedule::default(),
-            Embedding("ryft.test.selected"),
+            Adapter("ryft.test.selected"),
             1,
         )
         .unwrap();
-        assert!(matches!(select_kernels(&program(), Some(&binding), facts), Err(KernelEmbeddingError::Compiler(error))
-            if error.to_string() == "kernel compiler is unavailable: fixture target unavailable"));
+        assert!(
+            matches!(select_kernels(&program(), Some(&binding), facts), Err(KernelCustomCallError::Compiler(error))
+            if error.to_string() == "kernel compiler is unavailable: fixture target unavailable")
+        );
     }
 
     #[test]
@@ -5155,14 +5163,14 @@ mod tests {
             FixtureTarget(true),
             u32::MAX,
             KernelSchedule::default(),
-            Embedding("fixture"),
+            Adapter("fixture"),
             1,
         )
         .unwrap();
         let successful = binding(1);
         let failure = select_kernels(&program, Some(&failing), facts).unwrap_err();
         assert!(
-            matches!(&failure, KernelEmbeddingError::Compiler(error) if error.to_string() == "fixture compiler failed")
+            matches!(&failure, KernelCustomCallError::Compiler(error) if error.to_string() == "fixture compiler failed")
         );
         assert_eq!(failure.source().unwrap().to_string(), "fixture compiler failed");
         assert_eq!(program.to_string(), original);
@@ -5222,7 +5230,7 @@ mod tests {
         let binding = binding(1);
         assert!(matches!(
             select_kernels(&changed, Some(&binding), facts),
-            Err(KernelEmbeddingError::UnsupportedEffect { effect: EffectClass::OrderedIo })
+            Err(KernelCustomCallError::UnsupportedEffect { effect: EffectClass::OrderedIo })
         ));
     }
 
@@ -5345,7 +5353,7 @@ mod tests {
         struct CpuTarget;
 
         impl KernelTarget for CpuTarget {
-            fn admit_execution(&self, facts: &KernelExecutionFacts) -> Result<(), KernelEmbeddingError> {
+            fn admit_execution(&self, facts: &KernelExecutionFacts) -> Result<(), KernelCustomCallError> {
                 let _ = facts;
                 Ok(())
             }
@@ -5392,10 +5400,10 @@ mod tests {
             }
         }
 
-        struct AddOneEmbedding;
+        struct AddOneAdapter;
 
-        impl<Extension: PortableKernelExtension> KernelOutputEmbedding<(), Extension> for AddOneEmbedding {
-            fn configuration_key(&self) -> Result<Vec<u8>, KernelEmbeddingError> {
+        impl<Extension: PortableKernelExtension> KernelCustomCallAdapter<(), Extension> for AddOneAdapter {
+            fn configuration_key(&self) -> Result<Vec<u8>, KernelCustomCallError> {
                 Ok(ADD_ONE_CUSTOM_CALL_TARGET.as_bytes().to_vec())
             }
 
@@ -5403,7 +5411,7 @@ mod tests {
                 &self,
                 kernel: &VerifiedKernel<'_, Extension>,
                 output: &(),
-            ) -> Result<CustomCallOperation, KernelEmbeddingError> {
+            ) -> Result<CustomCallOperation, KernelCustomCallError> {
                 let _ = output;
                 Ok(CustomCallOperation::new(
                     ADD_ONE_CUSTOM_CALL_TARGET,
@@ -5420,7 +5428,7 @@ mod tests {
         )
         .unwrap();
         let cpu_binding =
-            KernelCompilerBinding::new(CpuCompiler, CpuTarget, (), KernelSchedule::default(), AddOneEmbedding, 1)
+            KernelCompilerBinding::new(CpuCompiler, CpuTarget, (), KernelSchedule::default(), AddOneAdapter, 1)
                 .unwrap();
         let session = Session::builder()
             .client(client)

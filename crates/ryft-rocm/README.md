@@ -22,12 +22,12 @@ obligations form the safety contract of the borrowed-handle constructors and lau
 
 ## XLA integration
 
-By default, this crate does not depend on PJRT or XLA. The optional `xla` feature adds `ryft_rocm::xla`, which holds
-`RocmKernelEmbedding` (embedding of an HSACO artifact in an XLA custom call with the `ROCM_KERNEL_CUSTOM_CALL_TARGET`
-target, i.e., `ryft.kernel.rocm`) and the ROCm kernel runtime that executes such calls. Sessions do not install that
-runtime by default, so add `ryft_rocm::xla::runtime_provider()` to the session's `RuntimeExtensions` with
-`RuntimeExtensions::with_provider`. The `rocm-10` feature includes `xla` and selects the ROCm PJRT plugin. Embedding
-and payload validation run on hosts without HIP, and the runtime has never been run on an AMD GPU.
+By default, this crate does not depend on PJRT or XLA. The optional `xla` feature adds `ryft_rocm::xla`.
+`RocmKernelCustomCallAdapter` builds XLA custom calls from HSACO artifacts, and the ROCm kernel runtime executes
+calls to `ROCM_KERNEL_CUSTOM_CALL_TARGET` (i.e., `ryft.kernel.rocm`). Add `ryft_rocm::xla::runtime_provider()` to the
+session's `RuntimeExtensions` with `RuntimeExtensions::with_provider`. The `rocm-10` feature includes `xla` and selects
+the ROCm PJRT plugin. Custom call construction and validation run on hosts without HIP, and the runtime has never been
+run on an AMD GPU.
 
 ## Native source contract
 

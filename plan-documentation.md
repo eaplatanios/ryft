@@ -128,7 +128,7 @@ thing that exists for every page. The old files stay recoverable with `git show 
   `Operation`), and it reaches each platform (i.e., CPU, CUDA, ROCm, TPU, Neuron, Metal, and MPS) through a PJRT
   plugin. `ryft-kernels` defines the kernel language and the `KernelCompiler` trait, and neither it nor `ryft-xla`
   depends on a kernel compiler. `ryft-cuda`, `ryft-triton`, and `ryft-mosaic` add compilers from the outside, through
-  `KernelCompiler`, `KernelOutputEmbedding`, and `RuntimeProvider`. No current README or page says any of this.
+  `KernelCompiler`, `KernelCustomCallAdapter`, and `RuntimeProvider`. No current README or page says any of this.
 - **Maturity differs by platform and kernel compiler.** cuTile and Triton work on CUDA, Mosaic GPU is experimental,
   the ROCm launcher has never run on hardware, Mosaic TPU has only MLIR dialect bindings, and Metal and MPS lack
   Shardy and ordered effects. The site needs one honest support matrix that every guide links to.
@@ -331,11 +331,11 @@ A page with these tabs has three parts.
    `fn session() -> Result<Session, Box<dyn Error>>`). Each tab shows the `Cargo.toml` features it needs, what the
    compiler needs installed, and the code. The functions differ in three places only.
 
-   | Tab        | Runtime provider added to the session | Compiler, target, and options                                   | Embedding            |
-   |------------|---------------------------------------|-----------------------------------------------------------------|----------------------|
-   | cuTile     | `ryft_cuda::xla::runtime_provider()`  | `ryft_cuda::kernels::cutile`, with a Python interpreter that has cuTile | `CuTileEmbedding`    |
-   | Triton     | `ryft_cuda::xla::runtime_provider()`  | `ryft_triton::kernels`, with `Target::Cuda { major, minor }`     | `TritonEmbedding`    |
-   | Mosaic GPU | None, because PJRT runs these kernels | `ryft_mosaic::kernels::gpu`                                      | `MosaicGpuEmbedding` |
+   | Tab        | Runtime provider added to the session | Compiler, target, and options                                         | Custom call adapter           |
+   |------------|---------------------------------------|-----------------------------------------------------------------------|-------------------------------|
+   | cuTile     | `ryft_cuda::xla::runtime_provider()`    | `ryft_cuda::kernels::cutile`, with a Python interpreter that has cuTile | `CuTileCustomCallAdapter`     |
+   | Triton     | `ryft_cuda::xla::runtime_provider()`    | `ryft_triton::kernels`, with `Target::Cuda { major, minor }`            | `TritonCustomCallAdapter`     |
+   | Mosaic GPU | None, because PJRT runs these kernels  | `ryft_mosaic::kernels::gpu`                                            | `MosaicGpuCustomCallAdapter`  |
 
 3. **The call, shown once below the tabs.** It places the inputs on the session, calls the kernel function, copies
    the result to the host, and compares it with the result of the interpreter.
@@ -892,7 +892,7 @@ page.
 |----------------------|------------------------------------------------------------------|-------------------------------------|-------|
 | A backend            | `Context`, `Value`, and the operation traits                     | `ryft-xla`                          | Writing a Backend |
 | A platform under XLA | Nothing in Rust. A PJRT plugin is loaded by `ryft-pjrt`.         | The `cuda-13` feature               | Sessions and Platforms |
-| A kernel compiler    | `KernelCompiler`, `KernelOutputEmbedding`, and `RuntimeProvider` | `ryft-cuda`, `ryft-triton`, `ryft-mosaic` | Kernels |
+| A kernel compiler    | `KernelCompiler`, `KernelCustomCallAdapter`, and `RuntimeProvider` | `ryft-cuda`, `ryft-triton`, `ryft-mosaic` | Kernels |
 | An operation         | `Operation` and its rule traits                                  | The operations of `ryft-core`       | Adding a New Operation |
 | A derivative rule    | `composite(f).with_jvp(...)` or `.with_vjp(...)`                 |                                     | Custom Derivatives |
 | A lowering rule or a runtime | `LowerableOperation` and `RuntimeProvider`               | `ryft-cuda`                         | Lowering Rules and Runtime Extensions |
@@ -971,7 +971,7 @@ both. Its README says which, in one or two sentences inside "How it fits in Ryft
 | `ryft` (main README) | The whole picture (section 8.5). |
 | `ryft-core`        | It defines the traits that everything else plugs into (i.e., `Context`, `Value`, `Operation`, and the rule traits of each transform), and it depends on no backend. The built-in array backend is one implementation of these traits and serves as the reference. Users add operations, derivative rules, and batching and rematerialization policies without changing the crate. |
 | `ryft-macros`      | Its macros are the short way to extend Ryft (i.e., `#[derive(Parameterized)]` for your own types, `#[derive(Operation)]` for new operations, `#[capability]` for new value capabilities, and `#[kernel]` for kernels). |
-| `ryft-xla`         | It is a backend built only on public traits of `ryft-core`, so another backend can be written the same way. It runs on several platforms through PJRT plugins. It can be extended itself, with kernel compilers (`KernelCompilerBinding` and `KernelOutputEmbedding`), runtimes (`RuntimeProvider`), custom calls, and lowering rules, and it depends on no kernel compiler crate. |
+| `ryft-xla`         | It is a backend built only on public traits of `ryft-core`, so another backend can be written the same way. It runs on several platforms through PJRT plugins. It can be extended itself, with kernel compilers (`KernelCompilerBinding` and `KernelCustomCallAdapter`), runtimes (`RuntimeProvider`), custom calls, and lowering rules, and it depends on no kernel compiler crate. |
 | `ryft-kernels`     | It defines the kernel language and the `KernelCompiler` trait, and it runs kernels on the host. Compilers for devices are separate crates, and one kernel works with all of them. |
 | `ryft-cuda`        | It is a kernel compiler (cuTile) and a kernel runtime for NVIDIA GPUs, added from the outside. Neither `ryft-kernels` nor `ryft-xla` depends on it. |
 | `ryft-triton`      | It is a second compiler for the same kernels, and it reuses the kernel runtimes of `ryft-cuda` and `ryft-rocm` instead of adding its own. |

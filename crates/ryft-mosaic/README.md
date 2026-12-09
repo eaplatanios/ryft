@@ -32,7 +32,7 @@ argument layout; the native compilation provider validates the installed PTX ass
 configuration key includes the pinned XLA/JAX revisions and Mosaic serialization versions.
 
 Use `Compiler::module` to inspect verified MLIR, or compile a `VerifiedKernel` to obtain binary source and its exact
-hash. XLA execution is configured separately through `ryft_mosaic::xla::MosaicGpuEmbedding`, which the optional `xla`
+hash. XLA execution is configured separately through `ryft_mosaic::xla::MosaicGpuCustomCallAdapter`, which the optional `xla`
 feature enables together with the `GpuOperation` conversions for `ryft_xla` staging. Macro-authored vector addition,
 reduction and tiled matrix multiplication are in [`experimental/src/kernels.rs`](../experimental/src/kernels.rs),
 alongside an explicit asynchronous-copy fixture.

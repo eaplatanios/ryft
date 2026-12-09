@@ -67,7 +67,7 @@ let verified = VerifiedKernel::new(&definition, 1024)?;
 let compiled = verified.compile(&compiler, &target, &options, &schedule)?;
 ```
 
-For XLA, enable this crate's `xla` feature and pass these choices with `ryft_triton::xla::TritonEmbedding` to
+For XLA, enable this crate's `xla` feature and pass these choices with `ryft_triton::xla::TritonCustomCallAdapter` to
 `KernelCompilerBinding::new`, then select the binding through `CompilationOptions::with_kernel_compiler_binding`. CUDA artifacts execute
 through the CUDA kernel runtime of `ryft-cuda` and ROCm artifacts through the ROCm kernel runtime of `ryft-rocm`.
 Sessions install neither, so add `ryft_cuda::xla::runtime_provider()` or `ryft_rocm::xla::runtime_provider()` to the
@@ -81,8 +81,9 @@ architecture, warp count, pipeline stages and scratch budget. It contains no exe
 The schema stays at 1 until the first release, so records from earlier development builds are rejected by their
 contents and must be regenerated, together with any AOT bundle or tuning record that depends on them.
 Cancellation and output-capture limits do not change emitted-code identity.
-Concrete artifacts validate entry symbols, exact pointer arguments, target formats and resources before embedding.
-XLA adds its runtime/device facts and embedding ABI to the binding and AOT compatibility checks.
+Concrete artifacts validate entry symbols, exact pointer arguments, target formats and resources before custom call
+construction. XLA includes its runtime and device facts and the custom call adapter's ABI in compatibility checks for
+compiler bindings and AOT bundles.
 
 Save the bytes returned by `KernelCompiler::configuration_key` alongside the `KernelAotBundle`. At deployment,
 `Compiler::from_configuration` validates those recorded bytes without querying the linked compiler.

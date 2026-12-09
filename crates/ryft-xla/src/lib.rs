@@ -13,9 +13,9 @@
 //! configures them, and the [`compilation`] module documents the lifecycle in detail. [`Operation`] is the backend's
 //! operation family, the [`lowering`] module lowers programs of that family to MLIR, and the [`execution`] module
 //! executes compiled programs. The [`export`] module exports staged functions as portable artifacts that other
-//! processes load,
+//! processes load.
 //!
-//! The [`kernels`] module embeds natively compiled kernels into this lifecycle, and [`DistributedRuntime`] sets up
+//! The [`kernels`] module integrates compiled kernels into this lifecycle, and [`DistributedRuntime`] sets up
 //! multi-process jobs. Errors of every public entry point are reported as [`Error`].
 
 pub mod arrays;
@@ -54,8 +54,8 @@ pub use execution::{ExecutionArguments, ExecutionError};
 pub use export::{ExportError, ExportOptions, ExportedFunction};
 pub use kernels::{
     CompiledKernel, DistributedKernel, DistributedKernelError, DistributedKernelOptions, KernelAotBundle,
-    KernelAotError, KernelCompilationReport, KernelCompilerBinding, KernelDeviceFacts, KernelEmbeddingError,
-    KernelExecutionFacts, KernelExtension, KernelOperation, KernelOutputEmbedding, KernelTarget, KernelTuner,
+    KernelAotError, KernelCompilationReport, KernelCompilerBinding, KernelCustomCallAdapter, KernelCustomCallError,
+    KernelDeviceFacts, KernelExecutionFacts, KernelExtension, KernelOperation, KernelTarget, KernelTuner,
     KernelTuningBudget, KernelTuningError, KernelTuningRequest, KernelTuningResult, KernelTuningRunner, LoadedKernel,
     SessionKernelTuningRunner, stage_kernel, stage_kernel_with_fallback, stage_kernel_with_jvp,
     stage_kernel_with_rules, stage_kernel_with_vjp,

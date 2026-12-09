@@ -208,7 +208,7 @@ impl<'o, Extension: Operation<Type = ArrayIrType>> VerifiedKernel<'o, Extension>
     }
 
     /// Returns the observable effects of one application of the verified definition, which is the summary for every
-    /// consumer that replaces the call after verifying it (e.g., a compiler embedding). They are the
+    /// consumer that replaces the call after verifying it (e.g., a backend that builds a custom call). They are the
     /// [`KernelDefinition::effects`] without the assertion that the call declares only because static qualification
     /// may run out of the staging budget (refer to [`KernelCallOperation`](crate::calls::KernelCallOperation)). This
     /// verification completed that qualification, so no failure remains behind that assertion. The assertions of the

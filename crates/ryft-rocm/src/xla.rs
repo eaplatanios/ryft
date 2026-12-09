@@ -1,9 +1,8 @@
-//! XLA integration of ROCm artifacts, including their custom call embedding, payload reconstruction, and runtime.
+//! XLA integration of ROCm artifacts, including custom call construction, payload reconstruction, and execution.
 //!
-//! [`RocmKernelEmbedding`] embeds a validated HSACO [`RocmKernelArtifact`] into an XLA custom call whose versioned
-//! payload records the artifact together with its pointer bindings, and [`RocmKernelEmbedding::from_custom_call`]
-//! reconstructs and validates that payload before any native loading. Embedding and payload validation are available
-//! on hosts without HIP.
+//! [`RocmKernelCustomCallAdapter`] builds XLA custom calls from validated HSACO [`RocmKernelArtifact`]s. The versioned
+//! payload records each artifact and its pointer bindings. [`RocmKernelCustomCallAdapter::from_custom_call`] reads and
+//! validates the payload before native loading. Hosts without HIP can build and validate these calls.
 //!
 //! Calls with the [`ROCM_KERNEL_CUSTOM_CALL_TARGET`] target require the ROCm kernel runtime, which loads the HIP
 //! runtime, registers the shared native handler with the PJRT plugin, and launches artifacts on the invocation's
@@ -32,8 +31,8 @@ use ryft_pjrt::extensions::ffi::{
 use ryft_xla::kernels::dense_memory_layouts;
 use ryft_xla::kernels::distributed::validate_kernel_participants;
 use ryft_xla::{
-    CustomCallOperationExtension, Error as XlaError, ExecutionResources, KernelEmbeddingError, KernelOutputEmbedding,
-    RuntimeExtension, RuntimeProvider, RuntimeRequirement, ToPjrt, Type,
+    CustomCallOperationExtension, Error as XlaError, ExecutionResources, KernelCustomCallAdapter,
+    KernelCustomCallError, RuntimeExtension, RuntimeProvider, RuntimeRequirement, ToPjrt, Type,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -54,8 +53,8 @@ const ROCM_RUNTIME_TYPE_NAME: &str = "ryft.kernel.rocm.runtime";
 /// Explicit native type ID registered under [`ROCM_RUNTIME_TYPE_NAME`] and used to look up the session runtime.
 const ROCM_RUNTIME_TYPE_ID: FfiTypeId = FfiTypeId::from_name(ROCM_RUNTIME_TYPE_NAME);
 
-// ROCm errors are platform errors of kernel embedding, which retain the concrete error.
-impl From<Error> for KernelEmbeddingError {
+// Preserve concrete ROCm errors as platform errors.
+impl From<Error> for KernelCustomCallError {
     fn from(error: Error) -> Self {
         Self::Platform(Box::new(error))
     }
@@ -67,9 +66,9 @@ impl From<Error> for XlaError {
     }
 }
 
-/// Embeds a validated HSACO artifact with one pointer per canonical logical parameter.
+/// Adapts a validated HSACO artifact with one pointer per canonical logical parameter.
 ///
-/// CPU hosts can embed and validate artifacts without loading the HIP runtime. Select
+/// CPU hosts can build and validate custom calls without loading the HIP runtime. Select
 /// [`ROCM_KERNEL_CUSTOM_CALL_TARGET`] and add [`runtime_provider`] to the session's runtime extensions to use the
 /// built-in native handler, whose runtime loads HIP when the session initializes it for a ROCm client. Other target
 /// names select explicitly registered handlers with the same payload contract.
@@ -78,12 +77,12 @@ impl From<Error> for XlaError {
 /// write-only parameters use result buffers. Read-write aliases, scalar prefetch, and device assertion transports
 /// are rejected. The session owns native modules until every submitted fence over a whole execution completes.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RocmKernelEmbedding {
+pub struct RocmKernelCustomCallAdapter {
     /// Explicitly selected registered handler.
     target_name: String,
 }
 
-impl RocmKernelEmbedding {
+impl RocmKernelCustomCallAdapter {
     /// Selects an existing handler. The built-in handler is [`ROCM_KERNEL_CUSTOM_CALL_TARGET`].
     pub fn new(target_name: String) -> Self {
         Self { target_name }
@@ -94,12 +93,12 @@ impl RocmKernelEmbedding {
     pub fn from_custom_call<Extension: Operation<Type = Type>>(
         kernel: &VerifiedKernel<'_, Extension>,
         operation: &CustomCallOperation,
-    ) -> Result<(Self, RocmKernelArtifact), KernelEmbeddingError> {
+    ) -> Result<(Self, RocmKernelArtifact), KernelCustomCallError> {
         let attribute = |name: &str| {
             let values = operation.attributes().iter().filter(|(key, _)| key == name).collect::<Vec<_>>();
             match values.as_slice() {
                 [(_, CustomCallAttribute::String(value))] => Ok(value.as_str()),
-                _ => Err(KernelEmbeddingError::Invalid {
+                _ => Err(KernelCustomCallError::Invalid {
                     message: format!("expected exactly one string attribute `{name}`"),
                 }),
             }
@@ -108,29 +107,31 @@ impl RocmKernelEmbedding {
         if payload.len() > RocmEnvelope::MAXIMUM_PAYLOAD_BYTES
             || hex::encode(Sha256::digest(payload.as_bytes())) != attribute("ryft.rocm.sha256")?
         {
-            return Err(KernelEmbeddingError::Invalid {
+            return Err(KernelCustomCallError::Invalid {
                 message: "rocm payload exceeds its size limit or has an invalid digest".into(),
             });
         }
         let envelope: RocmEnvelope = serde_json::from_str(payload)?;
         let artifact = envelope.artifact()?;
-        let embedding = Self::new(operation.target_name().to_owned());
-        let expected = embedding.custom_call(kernel, &artifact)?;
+        let adapter = Self::new(operation.target_name().to_owned());
+        let expected = adapter.custom_call(kernel, &artifact)?;
         if operation.effect_class() != expected.effect_class()
             || operation.output_types() != expected.output_types()
             || operation.input_output_aliases() != expected.input_output_aliases()
             || expected.attributes().iter().any(|attribute| !operation.attributes().contains(attribute))
         {
-            return Err(KernelEmbeddingError::Invalid {
+            return Err(KernelCustomCallError::Invalid {
                 message: "rocm custom-call signature differs from its verified kernel".into(),
             });
         }
-        Ok((embedding, artifact))
+        Ok((adapter, artifact))
     }
 }
 
-impl<Extension: Operation<Type = Type>> KernelOutputEmbedding<RocmKernelArtifact, Extension> for RocmKernelEmbedding {
-    fn configuration_key(&self) -> Result<Vec<u8>, KernelEmbeddingError> {
+impl<Extension: Operation<Type = Type>> KernelCustomCallAdapter<RocmKernelArtifact, Extension>
+    for RocmKernelCustomCallAdapter
+{
+    fn configuration_key(&self) -> Result<Vec<u8>, KernelCustomCallError> {
         Ok(serde_json::to_vec(&(1u32, &self.target_name))?)
     }
 
@@ -138,46 +139,46 @@ impl<Extension: Operation<Type = Type>> KernelOutputEmbedding<RocmKernelArtifact
         &self,
         kernel: &VerifiedKernel<'_, Extension>,
         artifact: &RocmKernelArtifact,
-    ) -> Result<CustomCallOperation, KernelEmbeddingError> {
+    ) -> Result<CustomCallOperation, KernelCustomCallError> {
         let logical = kernel.definition().operation();
         let effects = kernel.definition().body().effects();
         if effects.has_explicit_ordered_state() {
-            return Err(KernelEmbeddingError::UnsupportedEffect { effect: EffectClass::OrderedState });
+            return Err(KernelCustomCallError::UnsupportedEffect { effect: EffectClass::OrderedState });
         }
         for effect in effects.classes() {
             if effect != EffectClass::OrderedState {
-                return Err(KernelEmbeddingError::UnsupportedEffect { effect });
+                return Err(KernelCustomCallError::UnsupportedEffect { effect });
             }
         }
         let mut parallel = 1usize;
         for axis in logical.grid().axes() {
             let Dimension::Static(extent) = axis.extent() else {
-                return Err(KernelEmbeddingError::Invalid {
-                    message: "rocm embedding requires a static parallel grid".into(),
+                return Err(KernelCustomCallError::Invalid {
+                    message: "rocm custom call adapter requires a static parallel grid".into(),
                 });
             };
             if axis.execution() != GridExecution::Parallel {
-                return Err(KernelEmbeddingError::Invalid {
-                    message: "rocm embedding requires a static parallel grid".into(),
+                return Err(KernelCustomCallError::Invalid {
+                    message: "rocm custom call adapter requires a static parallel grid".into(),
                 });
             }
             parallel = parallel.checked_mul(*extent).filter(|count| *count <= i32::MAX as usize).ok_or_else(|| {
-                KernelEmbeddingError::Invalid { message: "rocm grid exceeds the signed native launch range".into() }
+                KernelCustomCallError::Invalid { message: "rocm grid exceeds the signed native launch range".into() }
             })?;
         }
         if artifact.launch_dimensions().grid() != [parallel.max(1) as u32, 1, 1] {
-            return Err(KernelEmbeddingError::Invalid {
+            return Err(KernelCustomCallError::Invalid {
                 message: "rocm artifact grid differs from the verified parallel grid".into(),
             });
         }
 
         if !logical.prefetch_types().is_empty() || !logical.aliases().is_empty() {
-            return Err(KernelEmbeddingError::Invalid {
-                message: "rocm embedding requires specialized prefetch and no read-write aliases".into(),
+            return Err(KernelCustomCallError::Invalid {
+                message: "rocm custom call adapter requires specialized prefetch and no read-write aliases".into(),
             });
         }
         if artifact.parameter_count() != logical.parameters().len() {
-            return Err(KernelEmbeddingError::Invalid {
+            return Err(KernelCustomCallError::Invalid {
                 message: "rocm artifact argument count differs from the logical signature".into(),
             });
         }
@@ -191,8 +192,8 @@ impl<Extension: Operation<Type = Type>> KernelOutputEmbedding<RocmKernelArtifact
                 || r#type.data_type() != DataType::F32
                 || r#type.static_shape().is_none()
             {
-                return Err(KernelEmbeddingError::Invalid {
-                    message: "rocm pointer embedding requires static F32 device arrays".into(),
+                return Err(KernelCustomCallError::Invalid {
+                    message: "rocm pointer arguments require static F32 device arrays".into(),
                 });
             }
             parameter_types
@@ -226,7 +227,7 @@ impl<Extension: Operation<Type = Type>> KernelOutputEmbedding<RocmKernelArtifact
         };
         let payload = serde_json::to_string(&envelope)?;
         if payload.len() > RocmEnvelope::MAXIMUM_PAYLOAD_BYTES {
-            return Err(KernelEmbeddingError::Invalid { message: "rocm payload exceeds its size limit".into() });
+            return Err(KernelCustomCallError::Invalid { message: "rocm payload exceeds its size limit".into() });
         }
         let operation = CustomCallOperation::new(self.target_name.clone(), outputs)
             .with_attribute("ryft.rocm.sha256", hex::encode(Sha256::digest(payload.as_bytes())))
@@ -234,7 +235,7 @@ impl<Extension: Operation<Type = Type>> KernelOutputEmbedding<RocmKernelArtifact
         if self.target_name == ROCM_KERNEL_CUSTOM_CALL_TARGET {
             return operation
                 .with_runtime_requirements([RuntimeRequirement::builtin(ROCM_KERNEL_CUSTOM_CALL_TARGET)])
-                .map_err(|error| KernelEmbeddingError::Invalid { message: error.to_string() });
+                .map_err(|error| KernelCustomCallError::Invalid { message: error.to_string() });
         }
         Ok(operation)
     }
@@ -306,13 +307,13 @@ impl RocmEnvelope {
     const MAXIMUM_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 
     /// Validates canonical argument ordering and reconstructs native metadata before loading.
-    fn artifact(&self) -> Result<RocmKernelArtifact, KernelEmbeddingError> {
+    fn artifact(&self) -> Result<RocmKernelArtifact, KernelCustomCallError> {
         if self.version != 1
             || self.argument_bindings.len() != self.parameter_types.len()
             || self.input_count.checked_add(self.output_count) != Some(self.parameter_types.len())
         {
-            return Err(KernelEmbeddingError::Invalid {
-                message: "invalid rocm embedding schema or parameter count".into(),
+            return Err(KernelCustomCallError::Invalid {
+                message: "invalid rocm custom call schema or parameter count".into(),
             });
         }
         let mut inputs = 0;
@@ -331,13 +332,13 @@ impl RocmEnvelope {
                 }
             };
             if !valid {
-                return Err(KernelEmbeddingError::Invalid {
+                return Err(KernelCustomCallError::Invalid {
                     message: "rocm buffer bindings do not follow canonical declaration order".into(),
                 });
             }
         }
         if inputs != self.input_count || outputs != self.output_count {
-            return Err(KernelEmbeddingError::Invalid {
+            return Err(KernelCustomCallError::Invalid {
                 message: "rocm buffer counts differ from the declared signature".into(),
             });
         }
@@ -404,7 +405,7 @@ impl RuntimeProvider for RocmRuntimeProvider {
     ) -> Result<Arc<dyn RuntimeExtension>, XlaError> {
         requirement.validate_builtin(self.identifier())?;
         if !client.platform_name()?.eq_ignore_ascii_case("rocm") {
-            return Err(XlaError::custom(KernelEmbeddingError::Invalid {
+            return Err(XlaError::custom(KernelCustomCallError::Invalid {
                 message: "rocm artifact calls require a rocm platform".to_owned(),
             }));
         }
@@ -558,12 +559,12 @@ mod tests {
     }
 
     #[test]
-    fn test_kernel_embedding_error_from_error() {
-        let error = KernelEmbeddingError::from(Error::Unavailable { message: "missing HIP runtime".into() });
+    fn test_kernel_custom_call_error_from_error() {
+        let error = KernelCustomCallError::from(Error::Unavailable { message: "missing HIP runtime".into() });
         assert_eq!(error.to_string(), "missing HIP runtime");
         assert!(matches!(
             error,
-            KernelEmbeddingError::Platform(error) if matches!(
+            KernelCustomCallError::Platform(error) if matches!(
                 error.downcast_ref::<Error>(),
                 Some(Error::Unavailable { message }) if message == "missing HIP runtime",
             ),
@@ -581,21 +582,21 @@ mod tests {
     }
 
     #[test]
-    fn test_rocm_kernel_embedding_new() {
-        let embedding = RocmKernelEmbedding::new(ROCM_KERNEL_CUSTOM_CALL_TARGET.to_owned());
-        assert_eq!(embedding.target_name, ROCM_KERNEL_CUSTOM_CALL_TARGET);
+    fn test_rocm_kernel_custom_call_adapter_new() {
+        let adapter = RocmKernelCustomCallAdapter::new(ROCM_KERNEL_CUSTOM_CALL_TARGET.to_owned());
+        assert_eq!(adapter.target_name, ROCM_KERNEL_CUSTOM_CALL_TARGET);
     }
 
     #[test]
-    fn test_rocm_kernel_embedding_from_custom_call() {
+    fn test_rocm_kernel_custom_call_adapter_from_custom_call() {
         let r#type = ArrayType::new_static(DataType::F32, [256]);
         let definition = vector::definition(&r#type, &r#type).unwrap();
         let verified = VerifiedKernel::new(&definition, 1).unwrap();
-        let embedding = RocmKernelEmbedding::new(ROCM_KERNEL_CUSTOM_CALL_TARGET.to_owned());
+        let adapter = RocmKernelCustomCallAdapter::new(ROCM_KERNEL_CUSTOM_CALL_TARGET.to_owned());
         let artifact = artifact();
-        let operation = embedding.custom_call(&verified, &artifact).unwrap();
-        let (decoded, restored) = RocmKernelEmbedding::from_custom_call(&verified, &operation).unwrap();
-        assert_eq!(decoded, embedding);
+        let operation = adapter.custom_call(&verified, &artifact).unwrap();
+        let (decoded, restored) = RocmKernelCustomCallAdapter::from_custom_call(&verified, &operation).unwrap();
+        assert_eq!(decoded, adapter);
         assert_eq!(restored.image(), artifact.image());
         assert_eq!(restored.launch_dimensions(), artifact.launch_dimensions());
         assert_eq!(decoded.custom_call(&verified, &restored).unwrap().to_string(), operation.to_string());
@@ -606,26 +607,27 @@ mod tests {
             }
         }
         let corrupted = corrupted.with_attribute("ryft.rocm.sha256", "corrupted");
-        assert!(matches!(RocmKernelEmbedding::from_custom_call(&verified, &corrupted),
-            Err(KernelEmbeddingError::Invalid { message })
+        assert!(matches!(RocmKernelCustomCallAdapter::from_custom_call(&verified, &corrupted),
+            Err(KernelCustomCallError::Invalid { message })
                 if message == "rocm payload exceeds its size limit or has an invalid digest"));
     }
 
     #[test]
-    fn test_rocm_kernel_embedding_configuration_key() {
-        let embedding = RocmKernelEmbedding::new(ROCM_KERNEL_CUSTOM_CALL_TARGET.to_owned());
+    fn test_rocm_kernel_custom_call_adapter_configuration_key() {
+        let adapter = RocmKernelCustomCallAdapter::new(ROCM_KERNEL_CUSTOM_CALL_TARGET.to_owned());
         assert_eq!(
-            <RocmKernelEmbedding as KernelOutputEmbedding<RocmKernelArtifact>>::configuration_key(&embedding).unwrap(),
+            <RocmKernelCustomCallAdapter as KernelCustomCallAdapter<RocmKernelArtifact>>::configuration_key(&adapter)
+                .unwrap(),
             br#"[1,"ryft.kernel.rocm"]"#
         );
     }
 
     #[test]
-    fn test_rocm_kernel_embedding_custom_call() {
+    fn test_rocm_kernel_custom_call_adapter_custom_call() {
         let r#type = ArrayType::new_static(DataType::F32, [256]);
         let definition = vector::definition(&r#type, &r#type).unwrap();
         let verified = VerifiedKernel::new(&definition, 1).unwrap();
-        let operation = RocmKernelEmbedding::new(ROCM_KERNEL_CUSTOM_CALL_TARGET.to_owned())
+        let operation = RocmKernelCustomCallAdapter::new(ROCM_KERNEL_CUSTOM_CALL_TARGET.to_owned())
             .custom_call(&verified, &artifact())
             .unwrap();
         assert_eq!(operation.target_name(), ROCM_KERNEL_CUSTOM_CALL_TARGET);
@@ -638,20 +640,20 @@ mod tests {
     }
 
     #[test]
-    fn test_rocm_kernel_embedding_custom_call_rejects_changed_grid() {
+    fn test_rocm_kernel_custom_call_adapter_custom_call_rejects_changed_grid() {
         let r#type = ArrayType::new_static(DataType::F32, [256]);
         let definition = vector::definition(&r#type, &r#type).unwrap();
         let artifact = artifact()
             .with_launch_dimensions(RocmKernelLaunchDimensions::new([2, 1, 1], [256, 1, 1], 0).unwrap())
             .unwrap();
-        assert!(matches!(RocmKernelEmbedding::new(ROCM_KERNEL_CUSTOM_CALL_TARGET.to_owned())
+        assert!(matches!(RocmKernelCustomCallAdapter::new(ROCM_KERNEL_CUSTOM_CALL_TARGET.to_owned())
             .custom_call(&VerifiedKernel::new(&definition, 1).unwrap(), &artifact),
-            Err(KernelEmbeddingError::Invalid { message })
+            Err(KernelCustomCallError::Invalid { message })
                 if message == "rocm artifact grid differs from the verified parallel grid"));
     }
 
     #[test]
-    fn test_rocm_kernel_embedding_custom_call_rejects_effects() {
+    fn test_rocm_kernel_custom_call_adapter_custom_call_rejects_effects() {
         for effect in [EffectClass::OrderedIo, EffectClass::OrderedState, EffectClass::OrderedAssertion] {
             let logical = definition().operation().clone();
             let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
@@ -669,20 +671,20 @@ mod tests {
             let body = builder.build(vec![], vec![Placeholder], vec![]).unwrap();
             let definition = KernelDefinition::new(logical, body).unwrap();
             let verified = VerifiedKernel::new(&definition, 1).unwrap();
-            let result =
-                RocmKernelEmbedding::new(ROCM_KERNEL_CUSTOM_CALL_TARGET.to_owned()).custom_call(&verified, &artifact());
+            let result = RocmKernelCustomCallAdapter::new(ROCM_KERNEL_CUSTOM_CALL_TARGET.to_owned())
+                .custom_call(&verified, &artifact());
             assert!(matches!(result,
-                Err(KernelEmbeddingError::UnsupportedEffect { effect: actual }) if actual == effect));
+                Err(KernelCustomCallError::UnsupportedEffect { effect: actual }) if actual == effect));
         }
     }
 
     #[test]
-    fn test_rocm_kernel_embedding_custom_call_rejects_aliases() {
+    fn test_rocm_kernel_custom_call_adapter_custom_call_rejects_aliases() {
         let definition = definition();
         let verified = VerifiedKernel::new(&definition, 1).unwrap();
-        let embedding = RocmKernelEmbedding::new(ROCM_KERNEL_CUSTOM_CALL_TARGET.to_owned());
-        assert!(matches!(embedding.custom_call(&verified, &artifact()), Err(KernelEmbeddingError::Invalid { message })
-            if message == "rocm embedding requires specialized prefetch and no read-write aliases"));
+        let adapter = RocmKernelCustomCallAdapter::new(ROCM_KERNEL_CUSTOM_CALL_TARGET.to_owned());
+        assert!(matches!(adapter.custom_call(&verified, &artifact()), Err(KernelCustomCallError::Invalid { message })
+            if message == "rocm custom call adapter requires specialized prefetch and no read-write aliases"));
     }
 
     #[test]
@@ -702,7 +704,7 @@ mod tests {
             .err()
             .unwrap();
         assert!(
-            matches!(error.downcast_custom::<KernelEmbeddingError>(), Some(KernelEmbeddingError::Invalid { message })
+            matches!(error.downcast_custom::<KernelCustomCallError>(), Some(KernelCustomCallError::Invalid { message })
             if message == "rocm artifact calls require a rocm platform")
         );
         let requirement = RuntimeRequirement::new(ROCM_KERNEL_CUSTOM_CALL_TARGET, 2).unwrap();
@@ -726,10 +728,10 @@ mod tests {
             input_count: 1,
             output_count: 0,
         };
-        assert!(matches!(envelope.artifact(), Err(KernelEmbeddingError::Invalid { message })
+        assert!(matches!(envelope.artifact(), Err(KernelCustomCallError::Invalid { message })
             if message == "rocm buffer bindings do not follow canonical declaration order"));
         envelope.version = 2;
-        assert!(matches!(envelope.artifact(), Err(KernelEmbeddingError::Invalid { message })
-            if message == "invalid rocm embedding schema or parameter count"));
+        assert!(matches!(envelope.artifact(), Err(KernelCustomCallError::Invalid { message })
+            if message == "invalid rocm custom call schema or parameter count"));
     }
 }

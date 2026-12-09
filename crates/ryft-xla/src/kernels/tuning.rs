@@ -1,11 +1,3 @@
-//! Bounded schedule measurements using completion of whole invocations and the existing auxiliary disk cache.
-//!
-//! Samples measure host submission through [`Execution::await`], including dispatch and synchronization.
-//! They are not device timestamps. Preparation and warmup are excluded from samples but included in the deadline.
-//! Cancellation and deadlines are cooperative, so submitted work is always awaited, and its buffers must remain owned
-//! by the runner until completion. Share one [`KernelTuner`] for a device to serialize measurements. Other processes
-//! and unrelated device workloads remain the caller's responsibility. No golden performance threshold is assumed.
-
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,7 +24,7 @@ use crate::kernels::staging::{
     KernelCompilerBinding, KernelExecutionFacts, KernelExtension, KernelTarget, kernel_program,
 };
 use crate::kernels::{
-    KernelEmbeddingError, KernelOutputEmbedding, unbound_kernel_axis_message, validate_kernel_sharding,
+    KernelCustomCallAdapter, KernelCustomCallError, unbound_kernel_axis_message, validate_kernel_sharding,
 };
 use crate::{
     Array, CompilationOptions, CompiledProgram, Error, ExtentBucketing, FeedbackDirectedProfile,
@@ -78,9 +70,9 @@ pub enum KernelTuningError {
     #[error("kernel tuning execution failed: {message}")]
     Execution { message: String },
 
-    /// Existing XLA embedding validation failed.
+    /// Kernel custom call construction or validation failed.
     #[error(transparent)]
-    Embedding(#[from] KernelEmbeddingError),
+    CustomCall(#[from] KernelCustomCallError),
 
     /// Persistent storage failed checksum, envelope, or filesystem validation.
     #[error(transparent)]
@@ -134,19 +126,19 @@ impl KernelTuningBudget {
     }
 }
 
-/// Immutable, fingerprinted search request with exact semantic, compiler, embedding, device, and workload identity.
+/// Immutable, fingerprinted search request with exact semantic, compiler, adapter, device, and workload identity.
 #[derive(Clone, Debug)]
 pub struct KernelTuningRequest {
     /// Finite schedules in stable caller order, with duplicates rejected.
     candidates: Vec<KernelSchedule>,
 
     /// Compiler configuration key of each candidate, in candidate order, captured from the single set of queries in
-    /// [`Self::new`]. Together with `embedding_configuration`, it determines the exact
+    /// [`Self::new`]. Together with `adapter_configuration`, it determines the exact
     /// [`KernelCompilerBinding::configuration`] that a binding for the candidate must have.
     compiler_configurations: Vec<Vec<u8>>,
 
-    /// Embedding configuration key, which every candidate shares, so the request stores it only once.
-    embedding_configuration: Vec<u8>,
+    /// Custom call adapter configuration key, which every candidate shares, so the request stores it only once.
+    adapter_configuration: Vec<u8>,
 
     /// Validated limits, also included in persistent identity.
     budget: KernelTuningBudget,
@@ -163,14 +155,14 @@ impl KernelTuningRequest {
     ///
     /// `environment` must identify workload inputs, driver or runtime settings not covered by `facts`, contention
     /// policy, and any preparation behavior that can affect measurements. Reuse is valid only for identical workloads
-    /// and environments. The compiler and embedding supply their existing complete configuration identities.
+    /// and environments. The compiler and adapter supply their existing complete configuration identities.
     #[allow(clippy::too_many_arguments)]
-    pub fn new<Extension, Compiler, Embedding>(
+    pub fn new<Extension, Compiler, Adapter>(
         kernel: &VerifiedKernel<'_, Extension>,
         compiler: &Compiler,
         target: &Compiler::Target,
         options: &Compiler::Options,
-        embedding: &Embedding,
+        adapter: &Adapter,
         facts: &KernelExecutionFacts,
         environment: &[u8],
         candidates: Vec<KernelSchedule>,
@@ -180,7 +172,7 @@ impl KernelTuningRequest {
         Extension: PortableKernelExtension,
         Compiler: KernelCompiler<Extension>,
         Compiler::Target: KernelTarget,
-        Embedding: KernelOutputEmbedding<Compiler::Output, Extension>,
+        Adapter: KernelCustomCallAdapter<Compiler::Output, Extension>,
     {
         if candidates.is_empty() || candidates.len() > budget.maximum_candidates || environment.is_empty() {
             return Err(KernelTuningError::Invalid {
@@ -188,7 +180,7 @@ impl KernelTuningRequest {
             });
         }
         target.admit_execution(facts)?;
-        let embedding_configuration = embedding.configuration_key()?;
+        let adapter_configuration = adapter.configuration_key()?;
         let mut compiler_configurations = Vec::with_capacity(candidates.len());
         for (index, schedule) in candidates.iter().enumerate() {
             if candidates[..index].contains(schedule) {
@@ -220,13 +212,13 @@ impl KernelTuningRequest {
             1,
             "host-submit-completion-upper-median-v1",
             semantic,
-            &embedding_configuration,
+            &adapter_configuration,
             facts.configuration_key()?,
             environment,
             &budget,
             keys,
         ))?;
-        let request = Self { candidates, compiler_configurations, embedding_configuration, budget, identity };
+        let request = Self { candidates, compiler_configurations, adapter_configuration, budget, identity };
         request.validate_identity_size()?;
         Ok(request)
     }
@@ -380,8 +372,8 @@ impl KernelTuner {
         cancelled: &AtomicBool,
     ) -> Result<KernelTuningResult, KernelTuningError> {
         let started = Instant::now();
-        let validate_progress = || validate_tuning_progress(cancelled, started, request.budget.maximum_time);
-        validate_progress()?;
+        let maximum_time = request.budget.maximum_time;
+        validate_tuning_progress(cancelled, started, maximum_time)?;
         let _guard = match self.gate.try_lock() {
             Ok(guard) => guard,
             Err(TryLockError::WouldBlock) => return Err(KernelTuningError::Busy),
@@ -389,20 +381,20 @@ impl KernelTuner {
         };
         let mut samples = Vec::with_capacity(request.candidates.len());
         for schedule in &request.candidates {
-            validate_progress()?;
+            validate_tuning_progress(cancelled, started, maximum_time)?;
             runner.prepare(schedule)?;
-            validate_progress()?;
+            validate_tuning_progress(cancelled, started, maximum_time)?;
             for _ in 0..request.budget.warmups {
                 runner.execute().r#await()?;
-                validate_progress()?;
+                validate_tuning_progress(cancelled, started, maximum_time)?;
             }
             let mut candidate = Vec::with_capacity(request.budget.repeats);
             for _ in 0..request.budget.repeats {
-                validate_progress()?;
+                validate_tuning_progress(cancelled, started, maximum_time)?;
                 let submitted = Instant::now();
                 runner.execute().r#await()?;
                 let elapsed = submitted.elapsed();
-                validate_progress()?;
+                validate_tuning_progress(cancelled, started, maximum_time)?;
                 candidate.push(elapsed);
             }
             samples.push(candidate);
@@ -420,7 +412,7 @@ impl KernelTuner {
         if bytes.len() > MAXIMUM_RECORD_BYTES {
             return Err(KernelTuningError::Invalid { message: "measurement record exceeds size limit".into() });
         }
-        validate_progress()?;
+        validate_tuning_progress(cancelled, started, maximum_time)?;
         if let Some(cache) = &self.cache {
             cache.put_auxiliary("kernel-tuning-v1", &request.identity, &bytes)?;
         }
@@ -432,14 +424,14 @@ impl KernelTuner {
 /// [`KernelSchedule`]s against one [`VerifiedKernel`].
 ///
 /// [`Self::new`] validates single-process mesh addressability and builds its [`KernelTuningRequest`] from a single set
-/// of compiler and embedding configuration queries without allocating device buffers or invoking external compiler
+/// of compiler and adapter configuration queries without allocating device buffers or invoking external compiler
 /// tools. During [`Self::tune`], undonated outer seed [`Array`]s are materialized and awaited lazily on the first
 /// candidate preparation (inside [`KernelTuner::run`]'s gate, cooperative cancellation check, and `maximum_time`
 /// budget), each candidate's [`KernelCompilerBinding::configuration`] is verified against the fingerprinted request
 /// before compilation, and trials submit asynchronously via [`Session`] wrapping the whole-invocation
 /// [`ExecutionFence`] in [`Execution`]. [`Self::new`] rejects a kernel that writes no parameter and has no
-/// effect other than the local reference state that its embedding discharges, because nothing would then use the
-/// embedded call, so lowering or XLA removes it, and no trial would run the kernel.
+/// effect other than the local reference state that `CompiledKernel` discharges, because nothing would then use the
+/// custom call, so lowering or XLA removes it, and no trial would run the kernel.
 pub struct SessionKernelTuningRunner {
     /// Session owning native runtime resources and compilation caches.
     session: Session,
@@ -463,7 +455,7 @@ pub struct SessionKernelTuningRunner {
     /// Qualification budget forwarded to [`KernelCompilerBinding::new`].
     maximum_programs: usize,
 
-    /// Per-candidate [`KernelCompilerBinding`] factory capturing the caller's compiler, target, options, and embedding.
+    /// Creates a [`KernelCompilerBinding`] for each candidate using the configured compiler and custom call adapter.
     binding_factory: BindingFactory,
 
     /// Optional lazy seed generator evaluated once on the first candidate preparation.
@@ -480,14 +472,14 @@ impl SessionKernelTuningRunner {
     /// Constructs a [`SessionKernelTuningRunner`] and its paired [`KernelTuningRequest`] for a single-process
     /// [`Session`] workload without allocating device buffers or invoking compiler admission.
     #[allow(clippy::too_many_arguments)]
-    pub fn new<Extension, Compiler, Embedding>(
+    pub fn new<Extension, Compiler, Adapter>(
         session: &Session,
         compilation_options: CompilationOptions,
         kernel: &VerifiedKernel<'_, Extension>,
         compiler: Compiler,
         target: Compiler::Target,
         options: Compiler::Options,
-        embedding: Embedding,
+        adapter: Adapter,
         environment: &[u8],
         candidates: Vec<KernelSchedule>,
         budget: KernelTuningBudget,
@@ -502,7 +494,7 @@ impl SessionKernelTuningRunner {
         Compiler: 'static + Send + Sync + KernelCompiler<Extension, Error: 'static + Send + Sync>,
         Compiler::Target: 'static + Send + Sync + KernelTarget,
         Compiler::Options: 'static + Send + Sync,
-        Embedding: 'static + Send + Sync + KernelOutputEmbedding<Compiler::Output, Extension>,
+        Adapter: 'static + Send + Sync + KernelCustomCallAdapter<Compiler::Output, Extension>,
     {
         if environment.is_empty() {
             return Err(KernelTuningError::Invalid {
@@ -514,8 +506,8 @@ impl SessionKernelTuningRunner {
                 message: "session kernel tuning options cannot enable profile-guided optimization".into(),
             });
         }
-        // Embedding discharges the local reference state of a kernel, so a kernel that writes no element of a
-        // parameter and has no other effect becomes an embedded call that nothing uses. That is a kernel without
+        // `CompiledKernel` discharges the local reference state of a kernel, so a kernel that writes no element of a
+        // parameter and has no other effect becomes an custom call that nothing uses. That is a kernel without
         // results as well as one whose results are all empty arrays, which XLA computes without the call. Lowering or
         // XLA then removes the call, and the trials would measure an empty program.
         let effects = kernel.effects();
@@ -570,7 +562,7 @@ impl SessionKernelTuningRunner {
             &compiler,
             &target,
             &options,
-            &embedding,
+            &adapter,
             &facts,
             &effective_environment,
             candidates,
@@ -580,14 +572,14 @@ impl SessionKernelTuningRunner {
         let compiler = Arc::new(compiler);
         let target = Arc::new(target);
         let options = Arc::new(options);
-        let embedding = Arc::new(embedding);
+        let adapter = Arc::new(adapter);
         let binding_factory: BindingFactory = Box::new(move |schedule, maximum_programs| {
             KernelCompilerBinding::new_with_extensions::<_, _, Extension>(
                 SharedKernelCompiler(Arc::clone(&compiler)),
                 SharedKernelTarget(Arc::clone(&target)),
                 Arc::clone(&options),
                 schedule.clone(),
-                SharedKernelEmbedding(Arc::clone(&embedding)),
+                SharedKernelCustomCallAdapter(Arc::clone(&adapter)),
                 maximum_programs,
             )
         });
@@ -723,10 +715,10 @@ impl SessionKernelTuningRunner {
         validate_tuning_progress(cancelled, started, maximum_time)?;
         let binding = (self.binding_factory)(schedule, self.maximum_programs)?;
 
-        // The configuration of a binding frames each of the compiler and embedding configurations with its length as a
+        // The configuration of a binding frames each of the compiler and adapter configurations with its length as a
         // little endian `u64`.
         let mut remaining = binding.configuration();
-        let unchanged = [&self.request.compiler_configurations[candidate_index], &self.request.embedding_configuration]
+        let unchanged = [&self.request.compiler_configurations[candidate_index], &self.request.adapter_configuration]
             .into_iter()
             .all(|component| {
                 let Some((length, rest)) = remaining.split_first_chunk::<{ size_of::<u64>() }>() else {
@@ -739,9 +731,10 @@ impl SessionKernelTuningRunner {
                 true
             });
         if !unchanged || !remaining.is_empty() {
-            return Err(KernelEmbeddingError::Invalid {
-                message: "selected kernel compiler or embedding configuration changed after request construction"
-                    .to_owned(),
+            return Err(KernelCustomCallError::Invalid {
+                message:
+                    "selected kernel compiler or custom call adapter configuration changed after request construction"
+                        .to_owned(),
             }
             .into());
         }
@@ -785,7 +778,8 @@ impl SessionKernelTuningRunner {
 }
 
 /// Type-erased factory constructing a [`KernelCompilerBinding`] for one candidate [`KernelSchedule`].
-type BindingFactory = Box<dyn Fn(&KernelSchedule, usize) -> Result<KernelCompilerBinding, KernelEmbeddingError> + Send>;
+type BindingFactory =
+    Box<dyn Fn(&KernelSchedule, usize) -> Result<KernelCompilerBinding, KernelCustomCallError> + Send>;
 
 /// Lazy seed input generator evaluated during candidate preparation, and retried until seeds materialize cleanly.
 type SeedGenerator = Box<dyn FnMut(&Session) -> Result<Vec<Array>, Error> + Send>;
@@ -893,21 +887,21 @@ where
 struct SharedKernelTarget<T>(Arc<T>);
 
 impl<T: KernelTarget> KernelTarget for SharedKernelTarget<T> {
-    fn admit_execution(&self, facts: &KernelExecutionFacts) -> Result<(), KernelEmbeddingError> {
+    fn admit_execution(&self, facts: &KernelExecutionFacts) -> Result<(), KernelCustomCallError> {
         self.0.admit_execution(facts)
     }
 }
 
-/// Shared [`Arc`] wrapper forwarding [`KernelOutputEmbedding`] across multiple candidate bindings without requiring
+/// Shared [`Arc`] wrapper forwarding [`KernelCustomCallAdapter`] across multiple candidate bindings without requiring
 /// `Clone`.
-struct SharedKernelEmbedding<E>(Arc<E>);
+struct SharedKernelCustomCallAdapter<E>(Arc<E>);
 
-impl<Output, Extension, E> KernelOutputEmbedding<Output, Extension> for SharedKernelEmbedding<E>
+impl<Output, Extension, E> KernelCustomCallAdapter<Output, Extension> for SharedKernelCustomCallAdapter<E>
 where
     Extension: PortableKernelExtension,
-    E: KernelOutputEmbedding<Output, Extension>,
+    E: KernelCustomCallAdapter<Output, Extension>,
 {
-    fn configuration_key(&self) -> Result<Vec<u8>, KernelEmbeddingError> {
+    fn configuration_key(&self) -> Result<Vec<u8>, KernelCustomCallError> {
         self.0.configuration_key()
     }
 
@@ -915,7 +909,7 @@ where
         &self,
         kernel: &VerifiedKernel<'_, Extension>,
         output: &Output,
-    ) -> Result<ryft_core::CustomCallOperation, KernelEmbeddingError> {
+    ) -> Result<ryft_core::CustomCallOperation, KernelCustomCallError> {
         self.0.custom_call(kernel, output)
     }
 }
@@ -958,10 +952,10 @@ fn validate_tuning_progress(
 
 /// Validates explicit [`CompilationOptions::input_shardings`] before auto-axis stripping so top-level kernel tuning
 /// rejects partitioned, unconstrained, or unreduced overrides across `Auto`, `Explicit`, and `Manual` mesh axes alike.
-fn validate_kernel_sharding_overrides(shardings: &[Sharding]) -> Result<(), KernelEmbeddingError> {
+fn validate_kernel_sharding_overrides(shardings: &[Sharding]) -> Result<(), KernelCustomCallError> {
     for (index, sharding) in shardings.iter().enumerate() {
         if !sharding.unreduced_axes().is_empty() || !sharding.reduced_axes().is_empty() {
-            return Err(KernelEmbeddingError::Invalid {
+            return Err(KernelCustomCallError::Invalid {
                 message: format!("kernel input {index} carries a pending reduction, which a kernel cannot complete"),
             });
         }
@@ -971,7 +965,7 @@ fn validate_kernel_sharding_overrides(shardings: &[Sharding]) -> Result<(), Kern
                 ShardingDimension::Replicated => {}
                 ShardingDimension::Sharded(names) => axes.extend(names.iter().cloned()),
                 ShardingDimension::Unconstrained => {
-                    return Err(KernelEmbeddingError::Invalid {
+                    return Err(KernelCustomCallError::Invalid {
                         message: format!(
                             "kernel input {index} has an unconstrained dimension placement, so it is not known to be \
                              a local shard",
@@ -981,7 +975,7 @@ fn validate_kernel_sharding_overrides(shardings: &[Sharding]) -> Result<(), Kern
             }
         }
         if let Some(axis) = axes.iter().next() {
-            return Err(KernelEmbeddingError::Invalid { message: unbound_kernel_axis_message(index, axis) });
+            return Err(KernelCustomCallError::Invalid { message: unbound_kernel_axis_message(index, axis) });
         }
     }
     Ok(())
@@ -1063,14 +1057,14 @@ fn compute_session_tuning_environment(
 
 /// Maps an XLA [`Error`] from lowering or candidate compilation into [`KernelTuningError`].
 fn map_xla_error(error: Error) -> KernelTuningError {
-    if let Some(embedding_error) = error.downcast_custom::<KernelEmbeddingError>() {
-        return match embedding_error {
-            KernelEmbeddingError::Compiler(inner) => KernelTuningError::Compiler { message: inner.to_string() },
-            KernelEmbeddingError::Invalid { message } => {
-                KernelTuningError::Embedding(KernelEmbeddingError::Invalid { message: message.clone() })
+    if let Some(custom_call_error) = error.downcast_custom::<KernelCustomCallError>() {
+        return match custom_call_error {
+            KernelCustomCallError::Compiler(inner) => KernelTuningError::Compiler { message: inner.to_string() },
+            KernelCustomCallError::Invalid { message } => {
+                KernelTuningError::CustomCall(KernelCustomCallError::Invalid { message: message.clone() })
             }
-            KernelEmbeddingError::UnsupportedEffect { effect } => {
-                KernelTuningError::Embedding(KernelEmbeddingError::UnsupportedEffect { effect: *effect })
+            KernelCustomCallError::UnsupportedEffect { effect } => {
+                KernelTuningError::CustomCall(KernelCustomCallError::UnsupportedEffect { effect: *effect })
             }
             other => KernelTuningError::Compiler { message: other.to_string() },
         };
@@ -1081,13 +1075,13 @@ fn map_xla_error(error: Error) -> KernelTuningError {
 /// Maps an XLA [`Error`] from seed preparation or trial execution into [`KernelTuningError`], classifying runtime
 /// failures as [`KernelTuningError::Execution`] rather than as compiler failures or invalid requests.
 fn map_execution_error(error: Error) -> KernelTuningError {
-    if let Some(embedding_error) = error.downcast_custom::<KernelEmbeddingError>() {
-        return match embedding_error {
-            KernelEmbeddingError::Invalid { message } => {
-                KernelTuningError::Embedding(KernelEmbeddingError::Invalid { message: message.clone() })
+    if let Some(custom_call_error) = error.downcast_custom::<KernelCustomCallError>() {
+        return match custom_call_error {
+            KernelCustomCallError::Invalid { message } => {
+                KernelTuningError::CustomCall(KernelCustomCallError::Invalid { message: message.clone() })
             }
-            KernelEmbeddingError::UnsupportedEffect { effect } => {
-                KernelTuningError::Embedding(KernelEmbeddingError::UnsupportedEffect { effect: *effect })
+            KernelCustomCallError::UnsupportedEffect { effect } => {
+                KernelTuningError::CustomCall(KernelCustomCallError::UnsupportedEffect { effect: *effect })
             }
             other => KernelTuningError::Execution { message: other.to_string() },
         };
@@ -1167,17 +1161,17 @@ mod tests {
     struct Target;
 
     impl KernelTarget for Target {
-        fn admit_execution(&self, facts: &KernelExecutionFacts) -> Result<(), KernelEmbeddingError> {
+        fn admit_execution(&self, facts: &KernelExecutionFacts) -> Result<(), KernelCustomCallError> {
             let _ = facts;
             Ok(())
         }
     }
 
-    /// Fixture embedding with a distinct ABI identity.
-    struct Embedding(u8);
+    /// Fixture adapter with a distinct ABI identity.
+    struct Adapter(u8);
 
-    impl KernelOutputEmbedding<()> for Embedding {
-        fn configuration_key(&self) -> Result<Vec<u8>, KernelEmbeddingError> {
+    impl KernelCustomCallAdapter<()> for Adapter {
+        fn configuration_key(&self) -> Result<Vec<u8>, KernelCustomCallError> {
             Ok(vec![self.0])
         }
 
@@ -1185,7 +1179,7 @@ mod tests {
             &self,
             kernel: &VerifiedKernel<'_>,
             output: &(),
-        ) -> Result<CustomCallOperation, KernelEmbeddingError> {
+        ) -> Result<CustomCallOperation, KernelCustomCallError> {
             let _ = (kernel, output);
             Ok(CustomCallOperation::new("fixture", vec![]))
         }
@@ -1243,7 +1237,7 @@ mod tests {
     /// Varies independently owned identity components while retaining one semantic workload.
     fn request_with(
         options: u8,
-        embedding: u8,
+        adapter: u8,
         platform_version: &str,
         environment: &[u8],
         candidates: Vec<KernelSchedule>,
@@ -1257,7 +1251,7 @@ mod tests {
             &Compiler,
             &Target,
             &options,
-            &Embedding(embedding),
+            &Adapter(adapter),
             &KernelExecutionFacts::new(
                 "fixture",
                 platform_version,
@@ -1272,7 +1266,7 @@ mod tests {
         )
     }
 
-    /// Name of the FFI target that [`register_noop_handler`] registers and [`DynamicEmbedding`] calls.
+    /// Name of the FFI target that [`register_noop_handler`] registers and [`DynamicAdapter`] calls.
     const NOOP_TARGET_NAME: &str = "ryft.tests.session_kernel_tuning_noop";
 
     /// Registers, once per process, a CPU FFI handler for [`NOOP_TARGET_NAME`] that leaves its outputs untouched.
@@ -1352,15 +1346,15 @@ mod tests {
         }
     }
 
-    /// Embeds a kernel as a call of [`NOOP_TARGET_NAME`], with a configuration key that `tag` can change after a
+    /// Builds a kernel custom call to [`NOOP_TARGET_NAME`], with a configuration key that `tag` can change after a
     /// request was built.
-    struct DynamicEmbedding {
+    struct DynamicAdapter {
         /// Interior mutable configuration key.
         tag: Arc<AtomicU8>,
     }
 
-    impl KernelOutputEmbedding<()> for DynamicEmbedding {
-        fn configuration_key(&self) -> Result<Vec<u8>, KernelEmbeddingError> {
+    impl KernelCustomCallAdapter<()> for DynamicAdapter {
+        fn configuration_key(&self) -> Result<Vec<u8>, KernelCustomCallError> {
             Ok(vec![self.tag.load(Ordering::SeqCst)])
         }
 
@@ -1368,7 +1362,7 @@ mod tests {
             &self,
             kernel: &VerifiedKernel<'_>,
             output: &(),
-        ) -> Result<CustomCallOperation, KernelEmbeddingError> {
+        ) -> Result<CustomCallOperation, KernelCustomCallError> {
             let _ = output;
             let operation = kernel.definition().operation();
             let output_types = operation
@@ -1419,7 +1413,7 @@ mod tests {
     }
 
     /// Constructs a [`SessionKernelTuningRunner`] with options `7`, a [`CountingCompiler`] that records its compiled
-    /// schedules in `compiled_schedules`, and a [`DynamicEmbedding`].
+    /// schedules in `compiled_schedules`, and a [`DynamicAdapter`].
     fn session_runner(
         session: &Session,
         compilation_options: CompilationOptions,
@@ -1436,7 +1430,7 @@ mod tests {
             CountingCompiler { compiled_schedules, dynamic_tag: Arc::new(AtomicU8::new(1)) },
             Target,
             7,
-            DynamicEmbedding { tag: Arc::new(AtomicU8::new(9)) },
+            DynamicAdapter { tag: Arc::new(AtomicU8::new(9)) },
             environment,
             candidates,
             budget,
@@ -1497,13 +1491,13 @@ mod tests {
     #[test]
     fn test_kernel_tuning_request_new_identity_and_search_validation() {
         let baseline = request();
-        for (options, embedding, platform, environment) in [
+        for (options, adapter, platform, environment) in [
             (3, 2, "1", b"empty-workload".as_slice()),
             (1, 3, "1", b"empty-workload".as_slice()),
             (1, 2, "2", b"empty-workload".as_slice()),
             (1, 2, "1", b"different-workload".as_slice()),
         ] {
-            let changed = request_with(options, embedding, platform, environment, baseline.candidates.clone()).unwrap();
+            let changed = request_with(options, adapter, platform, environment, baseline.candidates.clone()).unwrap();
             assert_ne!(baseline.identity, changed.identity);
         }
         assert!(matches!(
@@ -1905,7 +1899,7 @@ mod tests {
                     &vector_kernel,
                     b"partitioned-input",
                 ),
-                Err(KernelTuningError::Embedding(KernelEmbeddingError::Invalid { message }))
+                Err(KernelTuningError::CustomCall(KernelCustomCallError::Invalid { message }))
                     if message == unbound_kernel_axis_message(0, "x"),
             ));
             let replicated = Sharding::replicated(two_device_mesh.logical_mesh().clone(), 1);
@@ -1958,8 +1952,8 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
 
         // A kernel that only reads its `ReadOnly` parameter keeps its call through lowering, because the read is a
-        // reference effect. The embedding discharges that local effect, which leaves a custom call without outputs or
-        // effects that XLA removes, so no trial would run the kernel.
+        // reference effect. `CompiledKernel` discharges it, leaving a custom call without outputs or effects that XLA
+        // removes, so no trial would run the kernel.
         let call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
             vec![whole_array_parameter(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadOnly).unwrap()],
@@ -1994,7 +1988,7 @@ mod tests {
         let session = Session::builder().client(client).build().unwrap();
 
         // A kernel whose only result is an empty array writes no element. XLA computes an empty result without the
-        // embedded call and removes it, so no trial would run the kernel.
+        // custom call and removes it, so no trial would run the kernel.
         let empty = ArrayType::new_static(DataType::F32, [0]);
         let call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
@@ -2200,7 +2194,7 @@ mod tests {
         .unwrap();
         assert_eq!(runner.request().candidates(), session_candidates().as_slice());
         assert_eq!(runner.request().compiler_configurations, vec![vec![7, 1, 1], vec![7, 1, 2]]);
-        assert_eq!(runner.request().embedding_configuration, vec![9]);
+        assert_eq!(runner.request().adapter_configuration, vec![9]);
     }
 
     #[test]
@@ -2336,7 +2330,7 @@ mod tests {
             AdmitAndCompileCompiler { calls: Arc::clone(&calls) },
             Target,
             7,
-            DynamicEmbedding { tag: Arc::new(AtomicU8::new(9)) },
+            DynamicAdapter { tag: Arc::new(AtomicU8::new(9)) },
             b"admit-and-compile-uncached",
             session_candidates(),
             KernelTuningBudget::new(4, 1, 2, Duration::from_secs(10)).unwrap(),
@@ -2359,11 +2353,11 @@ mod tests {
         let definition = mixed_kernel_definition();
         let kernel = VerifiedKernel::new(&definition, 16).unwrap();
 
-        // Interior mutable compiler and embedding configurations that change after request construction are caught by
+        // Interior mutable compiler and adapter configurations that change after request construction are caught by
         // comparing the binding configuration with the request, before anything is compiled.
-        for (compiler_tag, embedding_tag) in [(2, 9), (1, 10)] {
+        for (compiler_tag, adapter_tag) in [(2, 9), (1, 10)] {
             let compiler_drift = Arc::new(AtomicU8::new(1));
-            let embedding_drift = Arc::new(AtomicU8::new(9));
+            let adapter_drift = Arc::new(AtomicU8::new(9));
             let compiled_schedules = Arc::new(Mutex::new(Vec::new()));
             let mut runner = SessionKernelTuningRunner::new(
                 &session,
@@ -2375,19 +2369,19 @@ mod tests {
                 },
                 Target,
                 7,
-                DynamicEmbedding { tag: Arc::clone(&embedding_drift) },
+                DynamicAdapter { tag: Arc::clone(&adapter_drift) },
                 b"configuration-drift",
                 vec![session_candidates()[0].clone()],
                 KernelTuningBudget::new(4, 1, 2, Duration::from_secs(10)).unwrap(),
             )
             .unwrap();
             compiler_drift.store(compiler_tag, Ordering::SeqCst);
-            embedding_drift.store(embedding_tag, Ordering::SeqCst);
+            adapter_drift.store(adapter_tag, Ordering::SeqCst);
             assert!(matches!(
                 runner.tune(&tuner, &AtomicBool::new(false)),
-                Err(KernelTuningError::Embedding(KernelEmbeddingError::Invalid { message }))
+                Err(KernelTuningError::CustomCall(KernelCustomCallError::Invalid { message }))
                     if message
-                        == "selected kernel compiler or embedding configuration changed after request construction",
+                        == "selected kernel compiler or custom call adapter configuration changed after request construction",
             ));
             assert!(compiled_schedules.lock().unwrap().is_empty());
         }
@@ -2462,7 +2456,7 @@ mod tests {
             CancellingCompiler { cancelled: Arc::clone(&cancelled) },
             Target,
             7,
-            DynamicEmbedding { tag: Arc::new(AtomicU8::new(9)) },
+            DynamicAdapter { tag: Arc::new(AtomicU8::new(9)) },
             b"cancelled-kernel-compilation",
             vec![session_candidates()[0].clone()],
             KernelTuningBudget::new(4, 1, 2, Duration::from_secs(10)).unwrap(),
@@ -2509,22 +2503,22 @@ mod tests {
 
         // A failed seed generator call is an execution failure, and the generator is retained so that the next `tune`
         // call retries it instead of falling back to the default zero seed inputs.
-        let seed_error =
-            || -> Error { ProgramError::InvalidArgument { message: "transient seed upload failure".into() }.into() };
         let retry_attempts = Arc::new(AtomicUsize::new(0));
         let retry_generator_attempts = Arc::clone(&retry_attempts);
         let mut retry_seed_inputs = scalar_seed_inputs(mesh.clone(), [3.0, 4.0]);
         let mut retry_runner = runner(b"retryable-seed", Duration::from_secs(5), Arc::new(Mutex::new(Vec::new())))
             .with_seed_inputs(b"threes-and-fours", move |session| {
                 if retry_generator_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
-                    return Err(seed_error());
+                    return Err(
+                        ProgramError::InvalidArgument { message: "transient seed upload failure".into() }.into()
+                    );
                 }
                 retry_seed_inputs(session)
             })
             .unwrap();
         assert!(matches!(
             retry_runner.tune(&tuner, &AtomicBool::new(false)),
-            Err(KernelTuningError::Execution { message }) if message == seed_error().to_string(),
+            Err(KernelTuningError::Execution { message }) if message == "transient seed upload failure",
         ));
         assert_eq!(retry_attempts.load(Ordering::SeqCst), 1);
         assert!(retry_runner.tune(&tuner, &AtomicBool::new(false)).is_ok());

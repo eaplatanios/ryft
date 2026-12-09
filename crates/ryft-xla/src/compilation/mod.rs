@@ -33,7 +33,7 @@
 //!   - **Domain Lifecycle (i.e., [`domains`] and [`programs`]):** [`domains`] implements
 //!     [`CompilationDomain`](ryft_core::CompilationDomain) and
 //!     [`CompilationCacheDomain`](ryft_core::CompilationCacheDomain) for [`Session`](crate::Session). Lowering
-//!     validates the target mesh, prunes dead instructions, selects embedded kernels, discharges references, checks
+//!     validates the target mesh, prunes dead instructions, selects kernel custom calls, discharges references, checks
 //!     data-derived dimension use, selects the Shardy partitioner or replicated execution, resolves the logical input
 //!     and output boundaries, and lowers to StableHLO and Shardy MLIR as a [`LoweredProgram`]. Compilation builds a
 //!     [`CompiledProgram`] through PJRT, retaining the shared [`InvocationMetadata`] contract, and integrates

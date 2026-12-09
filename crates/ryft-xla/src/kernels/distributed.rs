@@ -1,34 +1,3 @@
-//! Experimental distributed kernel execution and native participant admission.
-//!
-//! Native kernels currently execute only on a fixed, fully addressable, single-process device mesh. Multiple local
-//! devices share the existing PJRT [`ExecutionFence`], whose terminal result joins every participating device,
-//! including asynchronous failures. The check in this module runs at the common XLA submission boundary before input
-//! resharding, donation, or device submission, including restored executables and stateful calls.
-//!
-//! Compilation agreement already belongs to [`DistributedRuntime`]. Its
-//! [`compilation_artifact_exchange`](crate::DistributedRuntime::new_compilation_artifact_exchange) compares ordered rounds,
-//! process counts, launch identity, and exact persistent compilation keys before exchanging checksummed artifacts.
-//! Kernel compiler, target, plugin, and topology identities participate in those keys. Artifact agreement does not
-//! establish collective completion and cannot authorize a cross-process launch.
-//!
-//! [`DistributedKernel`] provides an explicit functional route through host transfers over the existing distributed
-//! runtime. It coordinates per-process local kernels, PJRT downloads and uploads, and bounded KV chunks. It does not
-//! submit a native multi-process mesh. CPU needs no cross-host PJRT extension for this route, and the presence of such
-//! an extension on an accelerator platform does not change its transport or imply native collective qualification.
-//! External references and observable I/O are rejected.
-//!
-//! [`DistributedKernel::call_async`] returns the existing [`Execution`]. Preflight and host transfers block
-//! before submission, and its completion retains the existing native fence and runtime. Awaiting completes the
-//! distributed readiness barrier. No background worker advances that barrier, and readiness queries only report cached
-//! terminal results. Blocking [`DistributedKernel::call`] delegates to this same path.
-//!
-//! The runtime service and participants must be trusted and cooperative. Published and reassembled chunks are bounded,
-//! but the existing KV API allocates returned values before this layer can inspect their lengths, so this is not an
-//! allocation firewall against hostile peers. KV records remain scoped to the runtime launch until its service is
-//! destroyed. Cross-process in-place reference publication remains unsupported, so all outputs are functional and
-//! private until successful completion. Readiness of every participant means native completion, not atomic delivery to
-//! every host after a network fault.
-
 // TODO(eaplatanios): Review this module.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -42,7 +11,7 @@ use ryft_pjrt::{Client, Execution as PjrtExecution, ExecutionFence, KeyValueStor
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::kernels::KernelEmbeddingError;
+use crate::kernels::KernelCustomCallError;
 use crate::kernels::aot::{KernelAotError, LoadedKernel};
 use crate::kernels::staging::KernelExecutionFacts;
 use crate::{Array, DistributedRuntime, Error, FromPjrt};
@@ -119,7 +88,7 @@ pub enum DistributedKernelError {
 
     /// Live local participant admission failed.
     #[error(transparent)]
-    Embedding(#[from] KernelEmbeddingError),
+    CustomCall(#[from] KernelCustomCallError),
 }
 
 impl From<DistributedKernelError> for crate::Error {
@@ -744,17 +713,17 @@ impl Drop for KernelCompletion {
 }
 
 /// Rejects participant sets without a qualified collective completion contract before any native submission.
-pub fn validate_kernel_participants(client: &Client<'_>, mesh: &DeviceMesh) -> Result<(), KernelEmbeddingError> {
+pub fn validate_kernel_participants(client: &Client<'_>, mesh: &DeviceMesh) -> Result<(), KernelCustomCallError> {
     let process = client.process_index()?;
     if mesh.devices().iter().any(|device| device.process_index() != process) {
-        return Err(KernelEmbeddingError::Invalid {
+        return Err(KernelCustomCallError::Invalid {
             message: "cross-process kernel execution requires a qualified collective ordering and completion contract"
                 .to_owned(),
         });
     }
     let addressable = client.addressable_devices()?.iter().map(Device::from_pjrt).collect::<Result<Vec<_>, _>>()?;
     if mesh.devices().iter().any(|device| !addressable.contains(device)) {
-        return Err(KernelEmbeddingError::Invalid {
+        return Err(KernelCustomCallError::Invalid {
             message: "kernel execution requires every mesh device to be addressable by the submitting client"
                 .to_owned(),
         });
@@ -1246,7 +1215,7 @@ mod tests {
         let expected =
             "cross-process kernel execution requires a qualified collective ordering and completion contract";
         assert!(matches!(validate_kernel_participants(client, &mesh),
-            Err(KernelEmbeddingError::Invalid { message }) if message == expected));
+            Err(KernelCustomCallError::Invalid { message }) if message == expected));
     }
 
     #[test]
@@ -1259,6 +1228,6 @@ mod tests {
         .unwrap();
         let expected = "kernel execution requires every mesh device to be addressable by the submitting client";
         assert!(matches!(validate_kernel_participants(client, &mesh),
-            Err(KernelEmbeddingError::Invalid { message }) if message == expected));
+            Err(KernelCustomCallError::Invalid { message }) if message == expected));
     }
 }
