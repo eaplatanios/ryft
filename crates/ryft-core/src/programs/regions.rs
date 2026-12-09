@@ -392,20 +392,12 @@ impl<V: Typed + Parameter, O> Region<V, O> {
         self.transform_cache = RegionTransformCache::new();
     }
 
-    /// Returns whether output-rooted simplification emits every atom and instruction in this region in its original
-    /// position. This region must already be sealed and have no instruction retained when unused. Matching the next
-    /// expected source index proves that the emitted atom mapping and instruction order are both the identity,
-    /// without rebuilding either.
+    /// Returns whether simplification emits every atom and instruction in this region in its original position. This
+    /// region must already be sealed and have no instruction retained when unused. Simplification keeps the live
+    /// instructions in program order and numbers the inputs first, then each constant where it is first used and each
+    /// instruction output where it is defined. The rebuild is therefore the identity exactly when the atoms are
+    /// already numbered that way and every instruction is live, which this checks without rebuilding anything.
     pub(super) fn simplification_is_identity(&self) -> bool {
-        /// A source dependency visit or instruction emission in simplification's post-order walk.
-        enum Step {
-            /// Visits the next source atom, reusing any already emitted prefix atom.
-            Visit(AtomId),
-
-            /// Checks one instruction after every input has been emitted.
-            Emit(usize),
-        }
-
         let shape = RegionSimplificationShape::of(self);
         if !shape.atoms_pin_every_instruction
             || !shape.atoms_are_instruction_ordered
@@ -414,48 +406,53 @@ impl<V: Typed + Parameter, O> Region<V, O> {
             return false;
         }
 
-        let instruction_by_output = self.instruction_by_output();
-        let mut pending = Vec::new();
+        // An atom that is used was either emitted already or is the constant that the rebuild emits next.
+        let atoms = self.atoms();
         let mut next_atom = self.input_ids().len();
-        let mut next_instruction = 0;
-        for output in self.output_ids().iter().copied() {
-            pending.push(Step::Visit(output));
-            while let Some(step) = pending.pop() {
-                match step {
-                    Step::Visit(atom) if atom.index() < next_atom => {}
-                    Step::Visit(atom) => match &self.atoms()[atom.index()] {
-                        Atom::Constant(_) => {
-                            if atom.index() != next_atom {
-                                return false;
-                            }
-                            next_atom += 1;
-                        }
-                        Atom::Variable(_) => {
-                            let Some(instruction) = instruction_by_output[atom.index()] else {
-                                return false;
-                            };
-                            pending.push(Step::Emit(instruction));
-                            pending.extend(
-                                self.instructions()[instruction].inputs().iter().rev().copied().map(Step::Visit),
-                            );
-                        }
-                    },
-                    Step::Emit(instruction) => {
-                        if instruction != next_instruction {
-                            return false;
-                        }
-                        for output in self.instructions()[instruction].outputs() {
-                            if output.index() != next_atom {
-                                return false;
-                            }
-                            next_atom += 1;
-                        }
-                        next_instruction += 1;
-                    }
+        let is_emitted_at_use = |atom: AtomId, next_atom: &mut usize| {
+            if atom.index() < *next_atom {
+                return true;
+            }
+            let is_next_constant =
+                atom.index() == *next_atom && matches!(atoms.get(atom.index()), Some(Atom::Constant(_)));
+            *next_atom += usize::from(is_next_constant);
+            is_next_constant
+        };
+
+        for instruction in self.instructions() {
+            if !instruction.inputs().iter().all(|input| is_emitted_at_use(*input, &mut next_atom)) {
+                return false;
+            }
+            for output in instruction.outputs() {
+                if output.index() != next_atom {
+                    return false;
                 }
+                next_atom += 1;
             }
         }
-        next_atom == self.atoms().len() && next_instruction == self.instructions().len()
+
+        if !self.output_ids().iter().all(|output| is_emitted_at_use(*output, &mut next_atom))
+            || next_atom != atoms.len()
+        {
+            return false;
+        }
+
+        // Every atom is defined before its uses at this point, so one backward pass finds a dead instruction.
+        let mut used = vec![false; atoms.len()];
+        for output in self.output_ids() {
+            used[output.index()] = true;
+        }
+
+        for instruction in self.instructions().iter().rev() {
+            if !instruction.outputs().iter().any(|output| used[output.index()]) {
+                return false;
+            }
+            for input in instruction.inputs() {
+                used[input.index()] = true;
+            }
+        }
+
+        true
     }
 }
 
@@ -702,13 +699,12 @@ pub(super) struct RegionSimplificationShape {
     atoms_pin_every_instruction: bool,
 
     /// Boolean indicating whether the source [`Instruction`]s' first output [`Atom`] identifiers strictly increase
-    /// with instruction order. Atom evidence pins each instruction to the atoms it produces, but the rebuild emits
-    /// instructions in the order in which their outputs are reached, not in source instruction order. Those two
-    /// orders agree exactly when the source [`Region`] numbers its atoms in instruction order, which every
-    /// [`ProgramBuilder`] region does because each instruction appends its outputs to the atom table as it is added.
-    /// A hand-built region that numbers its atoms against its instruction order can instead be rebuilt with a permuted,
-    /// data-independent, instruction sequence that the mapping alone cannot distinguish from the identity, so when this
-    /// is `false`, identity recognition is refused.
+    /// with instruction order. Atom evidence pins each instruction to the atoms it produces, and the rebuild keeps
+    /// the instructions in program order and numbers their outputs in that order. Every [`ProgramBuilder`] region
+    /// already numbers its atoms that way, because each instruction appends its outputs to the atom table as it is
+    /// added. A hand-built region that numbers its atoms against its instruction order is renumbered by the rebuild,
+    /// which is not the identity, so when this is `false`, identity recognition is refused without consulting the
+    /// mapping.
     atoms_are_instruction_ordered: bool,
 }
 
@@ -871,7 +867,7 @@ impl<V: Value, O: Operation<Type = V::Type>> RegionArena<V, O> {
         self.regions.get(id.index()).map(|region| region.interface())
     }
 
-    /// Returns whether output-rooted simplification preserves a sealed pure body exactly, without considering
+    /// Returns whether simplification preserves a sealed pure body exactly, without considering
     /// whether its descendants change or whether other arena entries become unreachable.
     #[inline]
     pub(super) fn simplification_is_identity(&self, id: RegionId) -> Option<bool> {
@@ -1277,10 +1273,10 @@ impl<'r, V: Value, O: Operation<Type = V::Type>> RegionRef<'r, V, O> {
     /// Returns the [`EffectsSummary`] of the [`Instruction`] at `instruction_index`, combining its operation's
     /// intrinsic summary with the recursively derived summaries of attached computation regions. Dormant rule
     /// regions are excluded according to their declared [`RegionRole`], except for the deferred work that a
-    /// [`DeferredRule`](RegionRole::DeferredRule) region with effects places on the instruction. Because the union
-    /// retains the observable-when-unused property of either side, the summary of an instruction whose intrinsic
-    /// declaration is discardable (e.g., allocation-only) still retains it when any nested computation has an
-    /// observable consequence.
+    /// [`DeferredRule`](RegionRole::DeferredRule) region with observable effects places on the instruction. Because
+    /// the union retains the observable-when-unused property of either side, the summary of an instruction whose
+    /// intrinsic declaration is discardable (e.g., allocation-only) still retains it when any nested computation
+    /// has an observable consequence.
     pub fn instruction_effects(self, instruction_index: usize) -> Result<EffectsSummary, ProgramError> {
         let instruction = self.instructions().get(instruction_index).ok_or_else(|| {
             ProgramError::MalformedProgram(format!(
@@ -1685,9 +1681,11 @@ pub enum RegionRole {
     /// (e.g., the attached rule of a [`CompositeTransposeOperation`](crate::CompositeTransposeOperation), which
     /// transposition replays). Like a [`Rule`](Self::Rule) region, it does not execute during ordinary
     /// interpretation, so its [`EffectClasses`] do not belong to the owning computation. Unlike a [`Rule`](Self::Rule)
-    /// region though, a region with effects or deferred work makes the owning operation carry
+    /// region though, a region that is retained when unused (i.e., one with deferred work, or with effects that are
+    /// observable even when nothing uses its results) makes the owning operation carry
     /// [deferred work](crate::Effects#deferred-work), so that transforms retain the operation (e.g., dead code
     /// elimination keeps it even when its outputs are unused) until the transform that executes the region replaces it.
+    /// Other effects of the region (e.g., an allocation) place no obligation on the operation.
     DeferredRule,
 }
 

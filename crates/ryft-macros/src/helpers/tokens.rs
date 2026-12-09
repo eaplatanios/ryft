@@ -1,4 +1,7 @@
+use proc_macro2::{Ident, TokenStream, TokenTree};
 use quote::ToTokens;
+
+use crate::helpers::idents::same_name;
 
 /// Helper private module making sure that [`TokensHelpers`] is a sealed trait. Refer to
 /// [this page](https://predr.ag/blog/definitive-guide-to-sealed-traits-in-rust/) for more information
@@ -35,11 +38,50 @@ impl<V: ToTokens + ?Sized> TokensHelpers for V {
     }
 }
 
+/// Returns whether any leaf token in `tokens` satisfies `predicate`. Descends into delimited groups and passes only
+/// their contents to the predicate.
+pub(crate) fn any_leaf_token(tokens: TokenStream, predicate: &impl Fn(&TokenTree) -> bool) -> bool {
+    tokens.into_iter().any(|token| match token {
+        TokenTree::Group(group) => any_leaf_token(group.stream(), predicate),
+        token => predicate(&token),
+    })
+}
+
+/// Returns whether `tokens` contain any of the given `identifiers`, in their raw or ordinary spelling, or any lifetime,
+/// recognized by its leading `'`.
+pub(crate) fn contains_identifier_or_lifetime(tokens: TokenStream, identifiers: &[&Ident]) -> bool {
+    any_leaf_token(tokens, &|token| match token {
+        TokenTree::Ident(ident) => identifiers.iter().any(|identifier| same_name(identifier, ident)),
+        TokenTree::Punct(punct) => punct.as_char() == '\'',
+        _ => false,
+    })
+}
+
+/// Returns whether `tokens`, including tokens nested inside delimited groups, contain `ident`, in its raw or ordinary
+/// spelling, without a preceding `::`. For example, `Family<P>` matches `Family`, while `other::Family<P>` does not.
+pub(crate) fn contains_unqualified_identifier(tokens: TokenStream, ident: &Ident) -> bool {
+    let mut colons = 0;
+    tokens.into_iter().any(|token| {
+        let is_qualified = colons == 2;
+        colons = match &token {
+            TokenTree::Punct(punct) if punct.as_char() == ':' => colons + 1,
+            _ => 0,
+        };
+        match token {
+            TokenTree::Group(group) => contains_unqualified_identifier(group.stream(), ident),
+            TokenTree::Ident(candidate) => !is_qualified && same_name(&candidate, ident),
+            _ => false,
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    use pretty_assertions::assert_eq;
+    use proc_macro2::{TokenStream, TokenTree};
     use quote::quote;
 
-    use super::TokensHelpers;
+    use super::{TokensHelpers, any_leaf_token, contains_identifier_or_lifetime, contains_unqualified_identifier};
 
     #[test]
     fn test_to_compact_string() {
@@ -54,5 +96,47 @@ mod tests {
         let r#type: syn::Type = syn::parse_quote!(Vec<Vec<u8>>);
         assert!(r#type.tokens_eq(&quote!(Vec<Vec<u8>>)));
         assert!(!r#type.tokens_eq(&quote!(std::vec::Vec<Vec<u8>>)));
+    }
+
+    #[test]
+    fn test_any_leaf_token() {
+        let is_macro = |token: &TokenTree| match token {
+            TokenTree::Punct(punct) => punct.as_char() == '!',
+            _ => false,
+        };
+        assert!(any_leaf_token(quote!(transform!()), &is_macro));
+        assert!(any_leaf_token(quote!(Box<[(u8, transform!(V))]>), &is_macro));
+        assert!(!any_leaf_token(quote!(Box<[(u8, fn(V))]>), &is_macro));
+        assert!(!any_leaf_token(TokenStream::new(), &is_macro));
+    }
+
+    #[test]
+    fn test_contains_identifier_or_lifetime() {
+        let n: syn::Ident = syn::parse_quote!(N);
+        let v: syn::Ident = syn::parse_quote!(V);
+        assert!(contains_identifier_or_lifetime(quote!(LayoutOperation<N>), &[&n]));
+        assert!(contains_identifier_or_lifetime(quote!(Box<[(u8, fn(V))]>), &[&n, &v]));
+        assert!(contains_identifier_or_lifetime(quote!(&'static str), &[]));
+        assert!(contains_identifier_or_lifetime(quote!(LayoutOperation<r#N>), &[&n]));
+        assert!(contains_identifier_or_lifetime(quote!(LayoutOperation<N>), &[&syn::parse_quote!(r#N)]));
+        assert!(!contains_identifier_or_lifetime(quote!(LayoutOperation<1>), &[&n]));
+        assert!(!contains_identifier_or_lifetime(quote!(ScanOperation<V>), &[&n]));
+        assert!(!contains_identifier_or_lifetime(quote!(Nested<Name>), &[&n, &v]));
+    }
+
+    #[test]
+    fn test_contains_unqualified_identifier() {
+        let family: syn::Ident = syn::parse_quote!(Family);
+        assert!(contains_unqualified_identifier(quote!(Family<P>), &family));
+        assert!(contains_unqualified_identifier(quote!(Box<Node<Family<P>>>), &family));
+        assert!(contains_unqualified_identifier(quote!(fn(node: Family<P>) -> [(u8, Family<P>); 2]), &family));
+        assert!(contains_unqualified_identifier(quote!(<Family<P> as Policy>::Payload), &family));
+        assert!(contains_unqualified_identifier(quote!(Box<Node<r#Family<P>>>), &family));
+        assert!(contains_unqualified_identifier(quote!(Family<P>), &syn::parse_quote!(r#Family)));
+        assert!(!contains_unqualified_identifier(quote!(other::Family<P>), &family));
+        assert!(!contains_unqualified_identifier(quote!(other::r#Family<P>), &family));
+        assert!(!contains_unqualified_identifier(quote!(Box<Node<crate::other::Family<P>>>), &family));
+        assert!(!contains_unqualified_identifier(quote!(Box<Node<P>>), &family));
+        assert!(!contains_unqualified_identifier(TokenStream::new(), &family));
     }
 }

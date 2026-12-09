@@ -8225,9 +8225,9 @@ mod tests {
             evaluation.program.to_string(),
             formatdoc! {"
                 lambda %0:f32[n] .
-                let %1:dimension<2> = const 2
-                    %2:f32[n] = add %0 %0
-                    %3:dimension<2>, %4:f32[2] = {guard} %1 %2
+                let %1:f32[n] = add %0 %0
+                    %2:dimension<2> = const 2
+                    %3:dimension<2>, %4:f32[2] = {guard} %2 %1
                     %5:f32[2] = mul %4 %4
                 in (%5)"},
         );
@@ -8301,13 +8301,13 @@ mod tests {
             evaluation.program.to_string(),
             indoc! {r#"
                 lambda %0:f32[n], %1:ref<f32[n]> .
-                let %2:dimension<2> = const 2
-                    %3:f32[n] = add %0 %0
+                let %2:f32[n] = add %0 %0
+                    %3:dimension<2> = const 2
                     %4:dimension<n ∈ [1, 8)>, %5:f32[n] = guard [
                         boundary="partial evaluation",
                         declared_types=[dimension<n ∈ [1, 8)>, f32[n], ref<f32[n]>],
                         retained_identities=[n],
-                    ] %2 %3 %1
+                    ] %3 %2 %1
                     () = reference_write %1 %5
                 in ()"#},
         );
@@ -8751,9 +8751,9 @@ mod tests {
                 let %5:f64[], %6:f64[], %7:f64[], %8:f64[] = condition %1 %0 %2 %3 %4 [
                     true={
                         lambda %0:f64[], %1:f64[], %2:f64[], %3:f64[] .
-                        let %4:f64[] = mul %1 %0
-                            %5:f64[] = sin %0
-                        in (%2, %4, %3, %5)
+                        let %4:f64[] = sin %0
+                            %5:f64[] = mul %1 %0
+                        in (%2, %5, %3, %4)
                     },
                     false={
                         lambda %0:f64[], %1:f64[], %2:f64[], %3:f64[] .
@@ -11835,22 +11835,22 @@ mod tests {
             indoc! {"
                 lambda %0:bool[2], %1:f64[2], %2:f64[2] .
                 let %3:f64[2] = stop_gradient %1
-                    %4:f64[2] = select %0 %1 %3
-                    %5:f64[] = const 2.0
-                    %6:f64[2] = broadcast [output_type=f64[2], output_axes=[]] %5
-                    %7:f64[2] = mul %4 %6
-                    %8:f64[2] = select %0 %3 %1
-                    %9:f64[2] = sin %8
-                    %10:f64[2] = select %0 %7 %9
-                    %11:f64[2] = broadcast [output_type=f64[2], output_axes=[]] %5
-                    %12:f64[2] = stop_gradient %2
-                    %13:f64[2] = select %0 %2 %12
-                    %14:f64[2] = mul %11 %13
-                    %15:f64[2] = cos %8
-                    %16:f64[2] = select %0 %12 %2
-                    %17:f64[2] = mul %15 %16
-                    %18:f64[2] = select %0 %14 %17
-                in (%10, %18)"},
+                    %4:f64[2] = stop_gradient %2
+                    %5:f64[2] = select %0 %1 %3
+                    %6:f64[2] = select %0 %2 %4
+                    %7:f64[] = const 2.0
+                    %8:f64[2] = broadcast [output_type=f64[2], output_axes=[]] %7
+                    %9:f64[2] = mul %5 %8
+                    %10:f64[2] = broadcast [output_type=f64[2], output_axes=[]] %7
+                    %11:f64[2] = mul %10 %6
+                    %12:f64[2] = select %0 %3 %1
+                    %13:f64[2] = select %0 %4 %2
+                    %14:f64[2] = sin %12
+                    %15:f64[2] = cos %12
+                    %16:f64[2] = mul %15 %13
+                    %17:f64[2] = select %0 %9 %14
+                    %18:f64[2] = select %0 %11 %16
+                in (%17, %18)"},
         );
         assert_eq!(
             batched.interpret(vec![
@@ -12222,26 +12222,26 @@ mod tests {
                 matrix(&[11.0, 24.0, 39.0, 44.0, 55.0, 66.0]),
                 indoc! {"
                     lambda %0:dimension<2>, %1:bool[2], %2:f64[2, 3], %3:f64[2, 3] .
-                    let %4:dimension<3> = constant [value=3]
-                        %5:bool[2, 3] = broadcast [output_axes=[0]] %1 %0 %4
+                    let %4:f64[2, 3] = stop_gradient %2
+                        %5:f64[2, 3] = stop_gradient %3
                         %6:dimension<3> = constant [value=3]
                         %7:bool[2, 3] = broadcast [output_axes=[0]] %1 %0 %6
-                        %8:f64[2, 3] = stop_gradient %2
-                        %9:f64[2, 3] = select %7 %2 %8
-                        %10:f64[2, 3] = mul %9 %9
-                        %11:dimension<3> = constant [value=3]
-                        %12:bool[2, 3] = broadcast [output_axes=[0]] %1 %0 %11
-                        %13:f64[2, 3] = stop_gradient %3
-                        %14:f64[2, 3] = select %12 %3 %13
-                        %15:f64[2, 3] = add %10 %14
-                        %16:dimension<3> = constant [value=3]
-                        %17:bool[2, 3] = broadcast [output_axes=[0]] %1 %0 %16
-                        %18:f64[2, 3] = select %17 %8 %2
-                        %19:dimension<3> = constant [value=3]
-                        %20:bool[2, 3] = broadcast [output_axes=[0]] %1 %0 %19
-                        %21:f64[2, 3] = select %20 %13 %3
-                        %22:f64[2, 3] = add %18 %21
-                        %23:f64[2, 3] = select %5 %15 %22
+                        %8:f64[2, 3] = select %7 %2 %4
+                        %9:dimension<3> = constant [value=3]
+                        %10:bool[2, 3] = broadcast [output_axes=[0]] %1 %0 %9
+                        %11:f64[2, 3] = select %10 %3 %5
+                        %12:f64[2, 3] = mul %8 %8
+                        %13:f64[2, 3] = add %12 %11
+                        %14:dimension<3> = constant [value=3]
+                        %15:bool[2, 3] = broadcast [output_axes=[0]] %1 %0 %14
+                        %16:f64[2, 3] = select %15 %4 %2
+                        %17:dimension<3> = constant [value=3]
+                        %18:bool[2, 3] = broadcast [output_axes=[0]] %1 %0 %17
+                        %19:f64[2, 3] = select %18 %5 %3
+                        %20:f64[2, 3] = add %16 %19
+                        %21:dimension<3> = constant [value=3]
+                        %22:bool[2, 3] = broadcast [output_axes=[0]] %1 %0 %21
+                        %23:f64[2, 3] = select %22 %13 %20
                     in (%0, %23)"},
             ),
         ] {
@@ -13327,18 +13327,18 @@ mod tests {
             linearization.tangent().to_string(),
             indoc! {"
                 lambda %0:ref<f32[3]>, %1:bool[] .
-                let %2:f32[3] = zero [type=f32[3]]
-                    %3:ref<f32[3]> = condition %1 %0 [
-                        true={
-                            lambda %0:ref<f32[3]> .
-                            in (%0)
-                        },
-                        false={
-                            lambda %0:ref<f32[3]> .
-                            in (%0)
-                        },
-                    ]
-                in (%2, %3)"},
+                let %2:ref<f32[3]> = condition %1 %0 [
+                    true={
+                        lambda %0:ref<f32[3]> .
+                        in (%0)
+                    },
+                    false={
+                        lambda %0:ref<f32[3]> .
+                        in (%0)
+                    },
+                ]
+                    %3:f32[3] = zero [type=f32[3]]
+                in (%3, %2)"},
         );
     }
 
@@ -14364,10 +14364,10 @@ mod tests {
                     true={
                         lambda %0:f64[], %1:f64[], %2:f64[], %3:f64[] .
                         let %4:f64[] = sin %0
-                            %5:f64[] = sin %2
-                            %6:f64[] = cos %0
-                            %7:f64[] = mul %6 %3
-                        in (%4, %5, %7)
+                            %5:f64[] = cos %0
+                            %6:f64[] = mul %5 %3
+                            %7:f64[] = sin %2
+                        in (%4, %7, %6)
                     },
                     false={
                         lambda %0:f64[], %1:f64[], %2:f64[], %3:f64[] .
@@ -14392,9 +14392,9 @@ mod tests {
                     true={
                         lambda %0:f64[], %1:f64[], %2:f64[] .
                         let %3:f64[] = sin %0
-                            %4:f64[] = sin %2
-                            %5:f64[] = cos %0
-                        in (%3, %4, %5)
+                            %4:f64[] = cos %0
+                            %5:f64[] = sin %2
+                        in (%3, %5, %4)
                     },
                     false={
                         lambda %0:f64[], %1:f64[], %2:f64[] .
@@ -15252,13 +15252,13 @@ mod tests {
                     %3:bool[3] = compare [direction=GreaterThan] %0 %2
                     %4:f64[3] = stop_gradient %0
                     %5:f64[3] = select %3 %0 %4
-                    %6:f64[3] = sqrt %5
-                    %7:f64[3] = select %3 %4 %0
-                    %8:f64[3] = select %3 %6 %7
-                    %9:f64[3] = zero [type=f64[3]]
-                    %10:f64[3] = add %6 %6
-                    %11:f64[3] = zero [type=f64[3]]
-                in (%8, %3, %9, %10, %11)"},
+                    %6:f64[3] = zero [type=f64[3]]
+                    %7:f64[3] = sqrt %5
+                    %8:f64[3] = add %7 %7
+                    %9:f64[3] = select %3 %4 %0
+                    %10:f64[3] = zero [type=f64[3]]
+                    %11:f64[3] = select %3 %7 %9
+                in (%11, %3, %6, %8, %10)"},
         );
         assert_eq!(
             linearization.tangent().to_string(),
@@ -15335,13 +15335,13 @@ mod tests {
                     %4:bool[3] = compare [direction=GreaterThan] %1 %3
                     %5:f64[3] = stop_gradient %1
                     %6:f64[3] = select %4 %1 %5
-                    %7:f64[3] = sqrt %6
-                    %8:f64[3] = select %4 %5 %1
-                    %9:f64[3] = select %4 %7 %8
-                    %10:f64[3] = zero [type=f64[3]]
-                    %11:f64[3] = add %7 %7
-                    %12:f64[3] = zero [type=f64[3]]
-                in (%0, %9, %4, %10, %11, %12)"},
+                    %7:f64[3] = zero [type=f64[3]]
+                    %8:f64[3] = sqrt %6
+                    %9:f64[3] = add %8 %8
+                    %10:f64[3] = select %4 %5 %1
+                    %11:f64[3] = zero [type=f64[3]]
+                    %12:f64[3] = select %4 %8 %10
+                in (%0, %12, %4, %7, %9, %11)"},
         );
         assert_eq!(
             linearization.tangent().to_string(),

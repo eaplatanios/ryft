@@ -5258,10 +5258,10 @@ mod tests {
             rendered_primal,
             indoc! {"
                 lambda %0:f64[source, 4] .
-                let %1:dimension<2> = const 2
-                    %2:dimension<source ∈ [0, 9)> = dimension_size [axis=0] %0
-                    %3:dimension<source * 2 ∈ [0, 17)> = dimension_mul %2 %1
-                    %4:f64[2, source * 2] = reshape %0 %1 %3
+                let %1:dimension<source ∈ [0, 9)> = dimension_size [axis=0] %0
+                    %2:dimension<2> = const 2
+                    %3:dimension<source * 2 ∈ [0, 17)> = dimension_mul %1 %2
+                    %4:f64[2, source * 2] = reshape %0 %2 %3
                     %5:dimension<source ∈ [0, 9)> = dimension_size [axis=0] %0
                 in (%4, %3, %5)
             "}
@@ -5586,10 +5586,10 @@ mod tests {
             linearization.primal().to_string(),
             indoc! {"
                 lambda %0:f64[extent, extent] .
-                let %1:f64[extent, extent] = transpose [permutation=[1, 0]] %0
-                    %2:dimension<extent ∈ [0, 5)> = dimension_size [axis=0] %0
-                    %3:f64[extent, extent] = reshape [requires_runtime_assertion=false] %1 %2 %2
-                in (%3, %2)
+                let %1:dimension<extent ∈ [0, 5)> = dimension_size [axis=0] %0
+                    %2:f64[extent, extent] = transpose [permutation=[1, 0]] %0
+                    %3:f64[extent, extent] = reshape [requires_runtime_assertion=false] %2 %1 %1
+                in (%3, %1)
             "}
             .trim_end(),
         );

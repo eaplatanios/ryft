@@ -152,11 +152,11 @@ pub use references::{
     ReferenceDischargeTarget, ReferenceDischargeTargets, ReferenceDischargeValue, ReferenceDischargeableOperation,
     ReferenceDischargeableType, ReferenceError, ReferenceGeneration, ReferenceId, ReferenceIdentity,
     ReferenceMemberType, ReferenceObservation, ReferenceRegionInputBinding, ReferenceReplacementPreparation,
-    ReferenceReplacementTransaction, ReferenceRoot, ReferenceSource, ReferenceTransform, ReferenceTransformPath,
-    ReferenceTransitiveAccess, ReferenceType, ReferenceTypeRefinements, ReferenceView, ReferenceViewAnalysis,
-    ReferenceViewAnalysisError, ReferenceViewOverlap, TakenReferenceGuard, ValidatedPendingReplacementTransaction,
-    batch_reference_transforms, infer_reference_view_type, rewrite_reference_access_transforms,
-    validate_reference_boundary, validated_reference_access_descriptors,
+    ReferenceReplacementTransaction, ReferenceRoot, ReferenceSource, ReferenceTransform, ReferenceTransformIdentity,
+    ReferenceTransformPath, ReferenceTransitiveAccess, ReferenceType, ReferenceTypeRefinements, ReferenceView,
+    ReferenceViewAnalysis, ReferenceViewAnalysisError, ReferenceViewOverlap, TakenReferenceGuard,
+    ValidatedPendingReplacementTransaction, batch_reference_transforms, infer_reference_view_type,
+    rewrite_reference_access_transforms, validate_reference_boundary, validated_reference_access_descriptors,
 };
 pub use regions::{
     AttachedRegions, EmptyRegionDriver, InputRegionProvenance, OutputRegionProvenance, Region, RegionArena,

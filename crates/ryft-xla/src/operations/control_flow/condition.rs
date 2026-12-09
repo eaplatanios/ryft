@@ -2007,11 +2007,11 @@ mod tests {
                             lambda %0:f64[n] .
                             let %1:f64[] = reduce [kind=sum, axes=[0]] %0
                                 %2:dimension<n ∈ [0, 5)> = dimension_size [axis=0] %0
-                                %3:f64[n] = broadcast [output_axes=[]] %1 %2
-                                %4:dimension<n ∈ [0, 5)> = dimension_size [axis=0] %0
+                                %3:dimension<n ∈ [0, 5)> = dimension_size [axis=0] %0
+                                %4:f64[n] = broadcast [output_axes=[]] %1 %3
                                 %5:dimension<n ∈ [0, 5)> = dimension_size [axis=0] %0
                                 %6:f64[n] = zero [type=f64[n]] %5
-                            in (%3, %4, %2, %6)
+                            in (%4, %2, %3, %6)
                         },
                         false={
                             lambda %0:f64[n] .
@@ -2082,11 +2082,11 @@ mod tests {
                             lambda %0:f64[n] .
                             let %1:f64[] = reduce [kind=sum, axes=[0]] %0
                                 %2:dimension<n ∈ [0, 5)> = dimension_size [axis=0] %0
-                                %3:f64[n] = broadcast [output_axes=[]] %1 %2
-                                %4:dimension<n ∈ [0, 5)> = dimension_size [axis=0] %0
+                                %3:dimension<n ∈ [0, 5)> = dimension_size [axis=0] %0
+                                %4:f64[n] = broadcast [output_axes=[]] %1 %3
                                 %5:dimension<n ∈ [0, 5)> = dimension_size [axis=0] %0
                                 %6:f64[n] = zero [type=f64[n]] %5
-                            in (%3, %4, %2, %6)
+                            in (%4, %2, %3, %6)
                         },
                         false={
                             lambda %0:f64[n] .

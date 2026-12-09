@@ -3002,9 +3002,8 @@ impl ShardMapOperation {
         let fused_body = Arc::unwrap_or_clone(fused_body).with_outputs(&output_indices)?;
         let simplified_body = fused_body.clone().into_simplified()?;
 
-        // A no-op cleanup keeps the staged order and existing transform caches instead of adopting the instruction
-        // order that simplification derives from the outputs. Removing instructions remains necessary even when every
-        // output is live.
+        // A cleanup that removes nothing keeps the staged body, with its atom numbering and its existing transform
+        // caches. Removing instructions remains necessary even when every output is live.
         let instruction_count = fused_body.regions().iter().map(|region| region.instructions().len()).sum::<usize>();
         let fused_body = if simplified_body.regions().iter().map(|region| region.instructions().len()).sum::<usize>()
             < instruction_count
@@ -17336,9 +17335,9 @@ mod tests {
                     body={{
                         lambda %0:{local}, %1:{local} .
                         let %2:{local} = sin %0
-                            %3:{local} = mul %2 %1
-                            %4:{local} = cos %0
-                        in (%3, %4, %2)
+                            %3:{local} = cos %0
+                            %4:{local} = mul %2 %1
+                        in (%4, %3, %2)
                     }},
                 ]
                 in (%2, %3, %1, %4)"},
@@ -19519,10 +19518,10 @@ mod tests {
                 ] %1 %2 [
                     body={{
                         lambda %0:f32[], %1:f32[3, 1][sharding={batched_varying}] .
-                        let %2:i64[] = convert_element_type [data_type=i64] %0
-                            %3:dimension<n ∈ [0, 5)> = dimension_from_scalar [bounds=[0, 5)] %2
-                            %4:dimension<3> = constant [value=3]
-                            %5:f32[3, n][sharding={batched_varying}] = broadcast [output_axes=[0, 1]] %1 %4 %3
+                        let %2:dimension<3> = constant [value=3]
+                            %3:i64[] = convert_element_type [data_type=i64] %0
+                            %4:dimension<n ∈ [0, 5)> = dimension_from_scalar [bounds=[0, 5)] %3
+                            %5:f32[3, n][sharding={batched_varying}] = broadcast [output_axes=[0, 1]] %1 %2 %4
                             %6:f32[3, 2][sharding={batched_varying}] = cast [
                                 type=f32[3, 2][sharding={batched_varying}],
                                 inputs=[f32[3, n][sharding={batched_varying}]],
@@ -19697,15 +19696,15 @@ mod tests {
                     body={
                         lambda %0:ref<f32[2][sharding={mesh<['x'=2:manual]>, [{}]}]>, \
                             %1:f32[3, 2][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}] .
-                        let %2:f32[2][sharding={mesh<['x'=2:manual]>, [{}]}] = reference_read %0
-                            %3:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = \
-                                parallel_vary [axis_name=\"x\"] %2
-                            %4:dimension<3> = constant [value=3]
+                        let %2:dimension<3> = constant [value=3]
+                            %3:f32[2][sharding={mesh<['x'=2:manual]>, [{}]}] = reference_read %0
+                            %4:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = \
+                                parallel_vary [axis_name=\"x\"] %3
                             %5:dimension<2> = constant [value=2]
                             %6:f32[3, 2][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}] = broadcast [
                                 output_axes=[1],
                                 output_sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}},
-                            ] %3 %4 %5
+                            ] %4 %2 %5
                             %7:f32[3, 2][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}] = add %6 %1
                         in (%7)
                     },
@@ -20611,13 +20610,13 @@ mod tests {
                                 shape=[2, 2, 2],
                                 output_sharding={xy_cube},
                             ] %3
-                            %5:u64[][sharding={y_scalar}] = \
-                                axis_index [axis_name=\"y\", mesh=['x'=2:manual, 'y'=2:manual]]
-                            %6:u64[][sharding={xy_scalar}] = parallel_vary [axis_name=\"x\"] %5
-                            %7:u64[][sharding={xy_scalar}] = zero [
+                            %5:u64[][sharding={xy_scalar}] = zero [
                                 type=u64[][sharding={xy_scalar}],
                             ]
-                            %8:f32[1, 2, 2][sharding={xy_cube}] = dynamic_slice [sizes=[1, 2, 2]] %4 %6 %7 %7
+                            %6:u64[][sharding={y_scalar}] = \
+                                axis_index [axis_name=\"y\", mesh=['x'=2:manual, 'y'=2:manual]]
+                            %7:u64[][sharding={xy_scalar}] = parallel_vary [axis_name=\"x\"] %6
+                            %8:f32[1, 2, 2][sharding={xy_cube}] = dynamic_slice [sizes=[1, 2, 2]] %4 %7 %5 %5
                             %9:f32[2, 2][sharding={xy_varying}] = reshape [
                                 shape=[2, 2],
                                 output_sharding={xy_varying},
@@ -20709,12 +20708,12 @@ mod tests {
                                 shape=[2, 2, 4],
                                 output_sharding={y_cube},
                             ] %3
-                            %5:u64[][sharding={y_scalar}] = \
-                                axis_index [axis_name=\"y\", mesh=['x'=2:manual, 'y'=2:manual]]
-                            %6:u64[][sharding={y_scalar}] = zero [
+                            %5:u64[][sharding={y_scalar}] = zero [
                                 type=u64[][sharding={y_scalar}],
                             ]
-                            %7:f32[1, 2, 4][sharding={y_cube}] = dynamic_slice [sizes=[1, 2, 4]] %4 %5 %6 %6
+                            %6:u64[][sharding={y_scalar}] = \
+                                axis_index [axis_name=\"y\", mesh=['x'=2:manual, 'y'=2:manual]]
+                            %7:f32[1, 2, 4][sharding={y_cube}] = dynamic_slice [sizes=[1, 2, 4]] %4 %6 %5 %5
                             %8:f32[2, 4][sharding={y_varying}] = reshape [
                                 shape=[2, 4],
                                 output_sharding={y_varying},
@@ -20845,13 +20844,13 @@ mod tests {
                                 shape=[2, 1, 2],
                                 output_sharding={xy_cube},
                             ] %4
-                            %6:u64[][sharding={y_scalar}] = \
-                                axis_index [axis_name=\"y\", mesh=['x'=2:manual, 'y'=2:manual]]
-                            %7:u64[][sharding={xy_scalar}] = parallel_vary [axis_name=\"x\"] %6
-                            %8:u64[][sharding={xy_scalar}] = zero [
+                            %6:u64[][sharding={xy_scalar}] = zero [
                                 type=u64[][sharding={xy_scalar}],
                             ]
-                            %9:f32[1, 1, 2][sharding={xy_cube}] = dynamic_slice [sizes=[1, 1, 2]] %5 %7 %8 %8
+                            %7:u64[][sharding={y_scalar}] = \
+                                axis_index [axis_name=\"y\", mesh=['x'=2:manual, 'y'=2:manual]]
+                            %8:u64[][sharding={xy_scalar}] = parallel_vary [axis_name=\"x\"] %7
+                            %9:f32[1, 1, 2][sharding={xy_cube}] = dynamic_slice [sizes=[1, 1, 2]] %5 %8 %6 %6
                             %10:f32[1, 2][sharding={xy_varying}] = reshape [
                                 shape=[1, 2],
                                 output_sharding={xy_varying},
@@ -20932,13 +20931,13 @@ mod tests {
                                 shape=[2, 1],
                                 output_sharding={split_sharding},
                             ] %4
-                            %6:{index} = axis_index [axis_name=\"x\", mesh=['x'=2:manual]]
-                            %7:{index}@Host[Pinned] = transfer_to_memory [destination=Host[Pinned]] %6
-                            %8:{index}@Host[Pinned] = zero [
+                            %6:{index}@Host[Pinned] = zero [
                                 type={index}@Host[Pinned],
                             ]
+                            %7:{index} = axis_index [axis_name=\"x\", mesh=['x'=2:manual]]
+                            %8:{index}@Host[Pinned] = transfer_to_memory [destination=Host[Pinned]] %7
                             %9:f32[1, 1][sharding={split_sharding}]@Host[Pinned] = \
-                                dynamic_slice [sizes=[1, 1]] %5 %7 %8
+                                dynamic_slice [sizes=[1, 1]] %5 %8 %6
                             %10:f32[1][sharding={varying}]@Host[Pinned] = \
                                 reshape [shape=[1], output_sharding={varying}] %9
                         in (%10)
@@ -21010,10 +21009,10 @@ mod tests {
                                 shape=[2, 1, 2],
                                 output_sharding={mesh<['x'=2:manual, 'y'=2:manual]>, [{}, {}, {}]},
                             ] %1
-                            %3:u64[] = axis_index [axis_name=\"y\"]
-                            %4:u64[] = zero [type=u64[]]
+                            %3:u64[] = zero [type=u64[]]
+                            %4:u64[] = axis_index [axis_name=\"y\"]
                             %5:f32[1, 1, 2][sharding={mesh<['x'=2:manual, 'y'=2:manual]>, [{}, {}, {}]}] = \
-                                dynamic_slice [sizes=[1, 1, 2]] %2 %3 %4 %4
+                                dynamic_slice [sizes=[1, 1, 2]] %2 %4 %3 %3
                             %6:f32[1, 2][sharding={mesh<['x'=2:manual, 'y'=2:manual]>, [{}, {}]}] = \
                                 reshape [shape=[1, 2], \
                                 output_sharding={mesh<['x'=2:manual, 'y'=2:manual]>, [{}, {}]}] %5
@@ -21130,11 +21129,11 @@ mod tests {
                                 shape=[2, 2],
                                 output_sharding={x_matrix},
                             ] %5
-                            %7:u64[][sharding={x_scalar}] = axis_index [axis_name=\"x\", mesh={mesh}]
-                            %8:u64[][sharding={x_scalar}] = zero [
+                            %7:u64[][sharding={x_scalar}] = zero [
                                 type=u64[][sharding={x_scalar}],
                             ]
-                            %9:f32[1, 2][sharding={x_matrix}] = dynamic_slice [sizes=[1, 2]] %6 %7 %8
+                            %8:u64[][sharding={x_scalar}] = axis_index [axis_name=\"x\", mesh={mesh}]
+                            %9:f32[1, 2][sharding={x_matrix}] = dynamic_slice [sizes=[1, 2]] %6 %8 %7
                             %10:f32[2][sharding={x_varying}] = reshape [
                                 shape=[2],
                                 output_sharding={x_varying},
@@ -21235,9 +21234,9 @@ mod tests {
                                 shape=[2, 1],
                                 output_sharding={matrix},
                             ] %3
-                            %5:u64[][sharding={scalar}] = axis_index [axis_name=\"x\", mesh=['x'=2:manual]]
-                            %6:u64[][sharding={scalar}] = zero [type=u64[][sharding={scalar}]]
-                            %7:f32[1, 1][sharding={matrix}] = dynamic_slice [sizes=[1, 1]] %4 %5 %6
+                            %5:u64[][sharding={scalar}] = zero [type=u64[][sharding={scalar}]]
+                            %6:u64[][sharding={scalar}] = axis_index [axis_name=\"x\", mesh=['x'=2:manual]]
+                            %7:f32[1, 1][sharding={matrix}] = dynamic_slice [sizes=[1, 1]] %4 %6 %5
                             %8:f32[1][sharding={varying}] = reshape [shape=[1], output_sharding={varying}] %7
                         in (%8)
                     }},
@@ -21337,9 +21336,9 @@ mod tests {
                                 shape=[2, 1],
                                 output_sharding={matrix},
                             ] %3
-                            %5:u64[][sharding={scalar}] = axis_index [axis_name=\"x\", mesh=['x'=2:manual]]
-                            %6:u64[][sharding={scalar}] = zero [type=u64[][sharding={scalar}]]
-                            %7:f32[1, 1][sharding={matrix}] = dynamic_slice [sizes=[1, 1]] %4 %5 %6
+                            %5:u64[][sharding={scalar}] = zero [type=u64[][sharding={scalar}]]
+                            %6:u64[][sharding={scalar}] = axis_index [axis_name=\"x\", mesh=['x'=2:manual]]
+                            %7:f32[1, 1][sharding={matrix}] = dynamic_slice [sizes=[1, 1]] %4 %6 %5
                             %8:f32[1][sharding={varying}] = reshape [shape=[1], output_sharding={varying}] %7
                         in (%8)
                     }},
@@ -21603,12 +21602,12 @@ mod tests {
                             ] %1 %0 [
                                 primal={{
                                     lambda %0:dimension<2>, %1:{local} .
-                                    let %2:f32[2][sharding={varying}] = parallel_vary [axis_name=\"x\"] %1
-                                        %3:{local} = parallel_reduce [kind=sum, axis_name=\"x\", mesh=['x'=2:manual]] %2
-                                        %4:{local} = one_like %1
-                                        %5:{local} = one_like %1
-                                        %6:{local} = add %4 %5
-                                        %7:{local} = div %3 %6
+                                    let %2:{local} = one_like %1
+                                        %3:{local} = one_like %1
+                                        %4:{local} = add %2 %3
+                                        %5:f32[2][sharding={varying}] = parallel_vary [axis_name=\"x\"] %1
+                                        %6:{local} = parallel_reduce [kind=sum, axis_name=\"x\", mesh=['x'=2:manual]] %5
+                                        %7:{local} = div %6 %4
                                     in (%7)
                                 }},
                             ]
@@ -21617,9 +21616,9 @@ mod tests {
                                 shape=[2, 1],
                                 output_sharding={matrix},
                             ] %3
-                            %5:u64[][sharding={scalar}] = axis_index [axis_name=\"x\", mesh=['x'=2:manual]]
-                            %6:u64[][sharding={scalar}] = zero [type=u64[][sharding={scalar}]]
-                            %7:f32[1, 1][sharding={matrix}] = dynamic_slice [sizes=[1, 1]] %4 %5 %6
+                            %5:u64[][sharding={scalar}] = zero [type=u64[][sharding={scalar}]]
+                            %6:u64[][sharding={scalar}] = axis_index [axis_name=\"x\", mesh=['x'=2:manual]]
+                            %7:f32[1, 1][sharding={matrix}] = dynamic_slice [sizes=[1, 1]] %4 %6 %5
                             %8:f32[1][sharding={varying}] = reshape [shape=[1], output_sharding={varying}] %7
                         in (%8)
                     }},
@@ -21752,11 +21751,11 @@ mod tests {
                                 shape=[2, 1],
                                 output_sharding={matrix},
                             ] %3
-                            %5:u64[][sharding={scalar}] = axis_index [axis_name=\"y\", mesh={mesh}]
-                            %6:u64[][sharding={scalar}] = zero [
+                            %5:u64[][sharding={scalar}] = zero [
                                 type=u64[][sharding={scalar}],
                             ]
-                            %7:f32[1, 1][sharding={matrix}] = dynamic_slice [sizes=[1, 1]] %4 %5 %6
+                            %6:u64[][sharding={scalar}] = axis_index [axis_name=\"y\", mesh={mesh}]
+                            %7:f32[1, 1][sharding={matrix}] = dynamic_slice [sizes=[1, 1]] %4 %6 %5
                             %8:f32[1][sharding={varying}] = reshape [
                                 shape=[1],
                                 output_sharding={varying},
@@ -22654,12 +22653,12 @@ mod tests {
                                     shape=[2, 1, 2],
                                     output_sharding={split_sharding},
                                 ] %2
-                                %4:{index} = axis_index [axis_name=\"y\", mesh=['x'=2:manual, 'y'=2:manual]]
-                                %5:{offset} = parallel_vary [axis_name=\"x\"] %4
-                                %6:{offset} = zero [
+                                %4:{offset} = zero [
                                     type={offset},
                                 ]
-                                %7:{slice} = dynamic_slice [sizes=[1, 1, 2]] %3 %5 %6 %6
+                                %5:{index} = axis_index [axis_name=\"y\", mesh=['x'=2:manual, 'y'=2:manual]]
+                                %6:{offset} = parallel_vary [axis_name=\"x\"] %5
+                                %7:{slice} = dynamic_slice [sizes=[1, 1, 2]] %3 %6 %4 %4
                                 %8:{block} = reshape [
                                     shape=[1, 2],
                                     output_sharding={block_sharding},
@@ -22770,9 +22769,9 @@ mod tests {
                                 shape=[2, 1],
                                 output_sharding={split_sharding},
                             ] %3
-                            %5:{index} = axis_index [axis_name=\"x\", mesh=['x'=2:manual]]
-                            %6:{index} = zero [type={index}]
-                            %7:{slice} = dynamic_slice [sizes=[1, 1]] %4 %5 %6
+                            %5:{index} = zero [type={index}]
+                            %6:{index} = axis_index [axis_name=\"x\", mesh=['x'=2:manual]]
+                            %7:{slice} = dynamic_slice [sizes=[1, 1]] %4 %6 %5
                             %8:{block} = reshape [shape=[1], output_sharding={block_sharding}] %7
                         in (%8)
                     }},
@@ -22867,9 +22866,9 @@ mod tests {
                                 shape=[2, 1],
                                 output_sharding={split_sharding},
                             ] %2
-                            %4:{index} = axis_index [axis_name=\"x\", mesh=['x'=2:manual]]
-                            %5:{index} = zero [type={index}]
-                            %6:{slice} = dynamic_slice [sizes=[1, 1]] %3 %4 %5
+                            %4:{index} = zero [type={index}]
+                            %5:{index} = axis_index [axis_name=\"x\", mesh=['x'=2:manual]]
+                            %6:{slice} = dynamic_slice [sizes=[1, 1]] %3 %5 %4
                             %7:{block} = reshape [shape=[1], output_sharding={block_sharding}] %6
                         in (%7)
                     }},
@@ -23358,19 +23357,19 @@ mod tests {
                         body={{
                             lambda  .
                             let %0:u64[4] = iota [type=u64[4], dimension=0]
-                                %1:{placed} = broadcast [output_type={placed}, output_axes=[0]] %0
-                                %2:{varying} = parallel_vary [axis_name=\"x\"] %1
-                                %3:u64[2, 2][sharding={split_sharding}] = reshape [
+                                %1:{index} = axis_index [axis_name=\"x\", mesh=['x'=2:manual]]
+                                %2:{sum} = parallel_reduce [kind=sum, axis_name=\"x\", mesh=['x'=2:manual]] %1
+                                %3:{placed} = broadcast [output_type={placed}, output_axes=[0]] %0
+                                %4:{varying} = parallel_vary [axis_name=\"x\"] %3
+                                %5:u64[2, 2][sharding={split_sharding}] = reshape [
                                     shape=[2, 2],
                                     output_sharding={split_sharding},
-                                ] %2
-                                %4:{index} = axis_index [axis_name=\"x\", mesh=['x'=2:manual]]
-                                %5:{index} = zero [type={index}]
-                                %6:u64[1, 2][sharding={split_sharding}] = dynamic_slice [sizes=[1, 2]] %3 %4 %5
-                                %7:{block} = reshape [shape=[2], output_sharding={block_sharding}] %6
-                                %8:{index} = axis_index [axis_name=\"x\", mesh=['x'=2:manual]]
-                                %9:{sum} = parallel_reduce [kind=sum, axis_name=\"x\", mesh=['x'=2:manual]] %8
-                            in (%7, %9)
+                                ] %4
+                                %6:{index} = zero [type={index}]
+                                %7:{index} = axis_index [axis_name=\"x\", mesh=['x'=2:manual]]
+                                %8:u64[1, 2][sharding={split_sharding}] = dynamic_slice [sizes=[1, 2]] %5 %7 %6
+                                %9:{block} = reshape [shape=[2], output_sharding={block_sharding}] %8
+                            in (%9, %2)
                         }},
                     ]
                 in (%2)"
@@ -23608,18 +23607,18 @@ mod tests {
                     ] %0 [
                         body={
                             lambda %0:f32[3, 2][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}] .
-                            let %1:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = \
+                            let %1:dimension<3> = constant [value=3]
+                                %2:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = \
                                 reduce [kind=sum, axes=[0]] %0
-                                %2:dimension<3> = constant [value=3]
                                 %3:dimension<2> = constant [value=2]
                                 %4:f32[3, 2][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}] = \
                                     broadcast [
                                     output_axes=[1],
                                     output_sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}},
-                                ] %1 %2 %3
+                                ] %2 %1 %3
                                 %5:f32[3, 2][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}] = \
                                     mul %4 %0
-                            in (%5, %1)
+                            in (%5, %2)
                         },
                     ]
                     %4:f32[3][sharding={mesh<['x'=2:manual]>, [{}]}] = reduce [kind=sum, axes=[1]] %2
@@ -23642,19 +23641,19 @@ mod tests {
                             lambda %0:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}], \
                                 %1:f32[3, 2][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}], \
                                 %2:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] .
-                            let %3:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = mul %2 %0
-                                %4:dimension<3> = constant [value=3]
+                            let %3:dimension<3> = constant [value=3]
+                                %4:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = mul %2 %0
                                 %5:dimension<2> = constant [value=2]
                                 %6:f32[3, 2][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}] = \
                                     broadcast [
                                     output_axes=[1],
                                     output_sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}},
-                                ] %0 %4 %5
+                                ] %0 %3 %5
                                 %7:f32[3, 2][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}] = \
                                     mul %1 %6
                                 %8:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = \
                                     reduce [kind=sum, axes=[0]] %7
-                                %9:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = add %3 %8
+                                %9:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = add %4 %8
                             in (%9)
                         },
                     ]
@@ -24209,10 +24208,10 @@ mod tests {
                     body={{
                         lambda %0:f32[], %1:f32[], %2:f32[] .
                         let %3:f32[] = sin %0
-                            %4:f32[] = cos %1
-                            %5:f32[] = cos %0
-                            %6:f32[] = mul %5 %2
-                        in (%3, %4, %6)
+                            %4:f32[] = cos %0
+                            %5:f32[] = mul %4 %2
+                            %6:f32[] = cos %1
+                        in (%3, %6, %5)
                     }},
                 ]
                     %6:f32[] = zero [type=f32[]]
@@ -24261,10 +24260,10 @@ mod tests {
                     body={{
                         lambda %0:{flag}, %1:{scalar}, %2:{scalar}, %3:{scalar} .
                         let %4:{scalar} = sin %1
-                            %5:{scalar} = cos %2
-                            %6:{scalar} = cos %1
-                            %7:{scalar} = mul %6 %3
-                        in (%0, %4, %5, %1, %7, %3)
+                            %5:{scalar} = cos %1
+                            %6:{scalar} = mul %5 %3
+                            %7:{scalar} = cos %2
+                        in (%0, %4, %7, %1, %6, %3)
                     }},
                 ]
                     %10:{scalar} = zero [type={scalar}]
@@ -24379,9 +24378,9 @@ mod tests {
                     body={{
                         lambda %0:{local}, %1:{local} .
                         let %2:{local} = sin %0
-                            %3:{local} = mul %2 %1
-                            %4:{local} = cos %0
-                        in (%3, %4, %2)
+                            %3:{local} = cos %0
+                            %4:{local} = mul %2 %1
+                        in (%4, %3, %2)
                     }},
                 ]
                 in (%2, %3, %1, %4)"},
@@ -24427,15 +24426,15 @@ mod tests {
                     body={{
                         lambda %0:{local}, %1:{local}, %2:{local}, %3:{local} .
                         let %4:{local} = sin %0
-                            %5:{local} = mul %4 %1
+                            %5:{local} = cos %0
                             %6:{local} = cos %0
-                            %7:{local} = mul %6 %2
-                            %8:{local} = mul %1 %7
-                            %9:{local} = mul %4 %3
-                            %10:{local} = add %8 %9
-                            %11:{local} = cos %0
-                            %12:{local} = sin %0
-                        in (%5, %10, %11, %12, %6, %4, %7)
+                            %7:{local} = sin %0
+                            %8:{local} = mul %6 %2
+                            %9:{local} = mul %4 %1
+                            %10:{local} = mul %1 %8
+                            %11:{local} = mul %4 %3
+                            %12:{local} = add %10 %11
+                        in (%9, %12, %5, %7, %6, %4, %8)
                     }},
                 ]
                 in (%4, %5, %6, %7, %2, %8, %1, %9, %10, %3)"},
@@ -24459,22 +24458,22 @@ mod tests {
                         lambda %0:{local}, %1:{local}, %2:{local}, %3:{local}, %4:{local}, %5:{local}, %6:{local}, \
                             %7:{local}, %8:{local}, %9:{local}, %10:{local}, %11:{local} .
                         let %12:{local} = mul %4 %0
-                            %13:{local} = mul %8 %12
-                            %14:{local} = mul %9 %1
-                            %15:{local} = add %13 %14
-                            %16:{local} = mul %10 %1
-                            %17:{local} = mul %5 %0
-                            %18:{local} = neg %17
-                            %19:{local} = mul %6 %18
-                            %20:{local} = mul %7 %2
-                            %21:{local} = add %19 %20
-                            %22:{local} = mul %8 %21
-                            %23:{local} = add %16 %22
+                            %13:{local} = mul %5 %0
+                            %14:{local} = neg %13
+                            %15:{local} = mul %6 %14
+                            %16:{local} = mul %7 %2
+                            %17:{local} = add %15 %16
+                            %18:{local} = mul %8 %12
+                            %19:{local} = mul %9 %1
+                            %20:{local} = add %18 %19
+                            %21:{local} = mul %10 %1
+                            %22:{local} = mul %8 %17
+                            %23:{local} = add %21 %22
                             %24:{local} = mul %11 %12
                             %25:{local} = mul %9 %3
                             %26:{local} = add %24 %25
                             %27:{local} = add %23 %26
-                        in (%15, %27)
+                        in (%20, %27)
                     }},
                 ]
                 in (%12, %13)"},
@@ -24529,10 +24528,10 @@ mod tests {
                         lambda %0:{promoted} .
                         let %1:{scalar} = reshape [shape=[]] %0
                             %2:{scalar} = sin %1
-                            %3:{promoted} = reshape [shape=[1]] %2
-                            %4:{scalar} = cos %1
-                            %5:{promoted} = reshape [shape=[1], output_sharding={promoted_sharding}] %4
-                        in (%3, %5)
+                            %3:{scalar} = cos %1
+                            %4:{promoted} = reshape [shape=[1]] %2
+                            %5:{promoted} = reshape [shape=[1], output_sharding={promoted_sharding}] %3
+                        in (%4, %5)
                     }},
                 ]
                 in (%1, %2)"},
@@ -24582,19 +24581,19 @@ mod tests {
                     body={{
                         lambda %0:{promoted}, %1:{promoted} .
                         let %2:{scalar} = reshape [shape=[]] %0
-                            %3:{scalar} = sin %2
-                            %4:{promoted} = reshape [shape=[1]] %3
+                            %3:{scalar} = reshape [shape=[]] %1
+                            %4:{scalar} = sin %2
                             %5:{scalar} = cos %2
-                            %6:{scalar} = reshape [shape=[]] %1
-                            %7:{scalar} = mul %5 %6
-                            %8:{promoted} = reshape [shape=[1]] %7
-                            %9:{scalar} = cos %2
-                            %10:{promoted} = reshape [shape=[1], output_sharding={promoted_sharding}] %9
-                            %11:{scalar} = sin %2
-                            %12:{promoted} = reshape [shape=[1], output_sharding={promoted_sharding}] %11
-                            %13:{promoted} = reshape [shape=[1], output_sharding={promoted_sharding}] %6
-                            %14:{promoted} = reshape [shape=[1], output_sharding={promoted_sharding}] %5
-                        in (%4, %8, %10, %12, %13, %14)
+                            %6:{scalar} = cos %2
+                            %7:{scalar} = sin %2
+                            %8:{scalar} = mul %6 %3
+                            %9:{promoted} = reshape [shape=[1]] %4
+                            %10:{promoted} = reshape [shape=[1]] %8
+                            %11:{promoted} = reshape [shape=[1], output_sharding={promoted_sharding}] %5
+                            %12:{promoted} = reshape [shape=[1], output_sharding={promoted_sharding}] %7
+                            %13:{promoted} = reshape [shape=[1], output_sharding={promoted_sharding}] %3
+                            %14:{promoted} = reshape [shape=[1], output_sharding={promoted_sharding}] %6
+                        in (%9, %10, %11, %12, %13, %14)
                     }},
                 ]
                 in (%2, %3, %4, %5, %6, %7)"},
@@ -24615,20 +24614,20 @@ mod tests {
                         lambda %0:{promoted}, %1:{promoted}, %2:{promoted}, %3:{promoted}, %4:{promoted}, \
                             %5:{promoted} .
                         let %6:{scalar} = reshape [shape=[], output_sharding={scalar_sharding}] %2
-                            %7:{scalar} = reshape [shape=[]] %0
-                            %8:{scalar} = mul %6 %7
-                            %9:{promoted} = reshape [shape=[1]] %8
-                            %10:{scalar} = reshape [shape=[], output_sharding={scalar_sharding}] %4
-                            %11:{scalar} = reshape [shape=[], output_sharding={scalar_sharding}] %3
-                            %12:{scalar} = mul %11 %7
-                            %13:{scalar} = neg %12
-                            %14:{scalar} = mul %10 %13
-                            %15:{scalar} = reshape [shape=[], output_sharding={scalar_sharding}] %5
-                            %16:{scalar} = reshape [shape=[]] %1
-                            %17:{scalar} = mul %15 %16
-                            %18:{scalar} = add %14 %17
-                            %19:{promoted} = reshape [shape=[1]] %18
-                        in (%9, %19)
+                            %7:{scalar} = reshape [shape=[], output_sharding={scalar_sharding}] %3
+                            %8:{scalar} = reshape [shape=[], output_sharding={scalar_sharding}] %4
+                            %9:{scalar} = reshape [shape=[], output_sharding={scalar_sharding}] %5
+                            %10:{scalar} = reshape [shape=[]] %0
+                            %11:{scalar} = reshape [shape=[]] %1
+                            %12:{scalar} = mul %6 %10
+                            %13:{scalar} = mul %7 %10
+                            %14:{scalar} = neg %13
+                            %15:{scalar} = mul %8 %14
+                            %16:{scalar} = mul %9 %11
+                            %17:{scalar} = add %15 %16
+                            %18:{promoted} = reshape [shape=[1]] %12
+                            %19:{promoted} = reshape [shape=[1]] %17
+                        in (%18, %19)
                     }},
                 ]
                 in (%6, %7)"},
@@ -24824,13 +24823,13 @@ mod tests {
                             inputs=[{local}],
                         ] %0
                             %2:{packed} = sin %1
-                            %3:{row} = reduce [kind=sum, axes=[1]] %2
-                            %4:{packed} = cos %1
+                            %3:{packed} = cos %1
+                            %4:{row} = reduce [kind=sum, axes=[1]] %2
                             %5:{local} = cast [
                                 type={local},
                                 inputs=[{packed}],
-                            ] %4
-                        in (%3, %5)
+                            ] %3
+                        in (%4, %5)
                     }},
                 ]
                 in (%1, %2)"},
@@ -24916,10 +24915,10 @@ mod tests {
                         lambda %0:{scalar} .
                         let %1:{varying} = parallel_vary [axis_name=\"x\"] %0
                             %2:{varying} = sin %1
-                            %3:{scalar} = parallel_reduce [kind=sum, axis_name=\"x\", mesh=['x'=2:manual]] %2
-                            %4:{varying} = cos %1
-                            %5:{promoted} = reshape [shape=[1], output_sharding={promoted_sharding}] %4
-                        in (%3, %5)
+                            %3:{varying} = cos %1
+                            %4:{scalar} = parallel_reduce [kind=sum, axis_name=\"x\", mesh=['x'=2:manual]] %2
+                            %5:{promoted} = reshape [shape=[1], output_sharding={promoted_sharding}] %3
+                        in (%4, %5)
                     }},
                 ]
                 in (%1, %2)"},
@@ -25292,15 +25291,15 @@ mod tests {
                     body={{
                         lambda %0:{local} .
                         let %1:ref<{local}> = reference_new %0
-                            %2:{local} = reference_read %1
-                            %3:{local} = {primal} %1 %0 [
+                            %2:{local} = {primal} %1 %0 [
                                 primal={{
                                     lambda %0:ref<{local}>, %1:{local} .
                                     let %2:{local} = sin %1
                                     in (%2)
                                 }},
                             ]
-                        in (%3, %2)
+                            %3:{local} = reference_read %1
+                        in (%2, %3)
                     }},
                 ]
                 in (%1, %2, %0)"},
@@ -25395,10 +25394,10 @@ mod tests {
                         body={{
                             lambda %0:{scalar} .
                             let %1:ref<{scalar}> = reference_new %0
-                                %2:{scalar} = reference_read %1
-                                %3:{scalar} = sin %0
-                                %4:{scalar} = cos %0
-                            in (%3, %2, %4)
+                                %2:{scalar} = sin %0
+                                %3:{scalar} = cos %0
+                                %4:{scalar} = reference_read %1
+                            in (%2, %4, %3)
                         }},
                     ]
                     in (%1, %2, %3)"},
@@ -25480,20 +25479,20 @@ mod tests {
                     body={{
                         lambda %0:{local} .
                         let %1:ref<{local}> = reference_new %0
-                            %2:{local} = mul %0 %0
-                            () = reference_write %1 %2
-                            %3:{local} = reference_read %1
-                            %4:{local} = sin %0
-                            %5:{local} = cos %0
-                        in (%4, %3, %5)
+                            %2:{local} = sin %0
+                            %3:{local} = cos %0
+                            %4:{local} = mul %0 %0
+                            () = reference_write %1 %4
+                            %5:{local} = reference_read %1
+                        in (%2, %5, %3)
                     }},
                 ]
-                in (%1, %0, %2, %3)"},
+                in (%1, %2, %3, %0)"},
         );
         assert_eq!(
             linearization.pullback().unwrap().program().to_string(),
             formatdoc! {"
-                lambda %0:{global}, %1:f32[4], %2:{global}, %3:{global} .
+                lambda %0:{global}, %1:{global}, %2:{global}, %3:f32[4] .
                 let %4:{global} = shard_map [
                     mesh=['x'=2:manual],
                     input_shardings=[{sharding}, {sharding}, {sharding}, {sharding}],
@@ -25504,9 +25503,9 @@ mod tests {
                 ] %0 %1 %2 %3 [
                     body={{
                         lambda %0:{local}, %1:{local}, %2:{local}, %3:{local} .
-                        let %4:ref<{local}> = reference_new %2
+                        let %4:ref<{local}> = reference_new %1
                             %5:{local} = reference_read %4
-                            %6:{local} = mul %3 %0
+                            %6:{local} = mul %2 %0
                             %7:{local} = mul %6 %5
                         in (%7)
                     }},
@@ -25973,12 +25972,12 @@ mod tests {
                                 inputs=[{n_local}],
                                 checked=true,
                             ] %4
-                            %6:i64[] = dimension_to_scalar %3
-                            %7:{count_replicated} = broadcast [output_type={count_replicated}, output_axes=[]] %6
-                            %8:{n} = dimension_size [axis=0] %4
-                            %9:i64[] = dimension_to_scalar %8
+                            %6:{n} = dimension_size [axis=0] %4
+                            %7:i64[] = dimension_to_scalar %3
+                            %8:{count_replicated} = broadcast [output_type={count_replicated}, output_axes=[]] %7
+                            %9:i64[] = dimension_to_scalar %6
                             %10:{count_replicated} = broadcast [output_type={count_replicated}, output_axes=[]] %9
-                        in (%5, %7, %10)
+                        in (%5, %8, %10)
                     }},
                 ]
                 in (%2, %3, %4)"#},
@@ -26078,18 +26077,18 @@ mod tests {
                                 inputs=[{two_local}, {n}],
                                 checked=true,
                             ] %1 %3
-                            %5:{n_local} = add %4 %4
-                            %6:{two_local} = cast [
+                            %5:{n} = dimension_size [axis=0] %4
+                            %6:{n_local} = add %4 %4
+                            %7:{two_local} = cast [
                                 type={two_local},
                                 inputs=[{n_local}, {two_local}],
-                            ] %5 %1
-                            %7:{n} = dimension_size [axis=0] %4
-                            %8:{n} = dimension_size [axis=0] %5
-                            %9:i64[] = dimension_to_scalar %7
+                            ] %6 %1
+                            %8:{n} = dimension_size [axis=0] %6
+                            %9:i64[] = dimension_to_scalar %5
                             %10:{count_replicated} = broadcast [output_type={count_replicated}, output_axes=[]] %9
                             %11:i64[] = dimension_to_scalar %8
                             %12:{count_replicated} = broadcast [output_type={count_replicated}, output_axes=[]] %11
-                        in (%6, %10, %12)
+                        in (%7, %10, %12)
                     }},
                 ]
                     %6:{four_global} = shard_map [
@@ -26143,18 +26142,18 @@ mod tests {
                                 inputs=[{two_local}, {n}],
                                 checked=true,
                             ] %1 %3
-                            %5:{n_local} = add %4 %4
-                            %6:{two_local} = cast [
+                            %5:{n} = dimension_size [axis=0] %4
+                            %6:{n_local} = add %4 %4
+                            %7:{two_local} = cast [
                                 type={two_local},
                                 inputs=[{n_local}, {two_local}],
-                            ] %5 %1
-                            %7:{n} = dimension_size [axis=0] %4
-                            %8:i64[] = dimension_to_scalar %7
-                            %9:{count_replicated} = broadcast [output_type={count_replicated}, output_axes=[]] %8
-                            %10:{n} = dimension_size [axis=0] %5
-                            %11:i64[] = dimension_to_scalar %10
+                            ] %6 %1
+                            %8:{n} = dimension_size [axis=0] %6
+                            %9:i64[] = dimension_to_scalar %5
+                            %10:{count_replicated} = broadcast [output_type={count_replicated}, output_axes=[]] %9
+                            %11:i64[] = dimension_to_scalar %8
                             %12:{count_replicated} = broadcast [output_type={count_replicated}, output_axes=[]] %11
-                        in (%6, %9, %12)
+                        in (%7, %10, %12)
                     }},
                 ]
                 in (%2, %3, %4)"#},
@@ -26861,17 +26860,17 @@ mod tests {
                     ] %0 %1 [
                         body={{
                             lambda %0:{local_seed}, %1:{local_index} .
-                            let %2:{varying} = zero [type={varying}]
-                                %3:ref<{varying}> = reference_new %2
+                            let %2:{replicated} = zero [type={replicated}]
+                                %3:ref<{replicated}> = reference_new %2
                                 %4:u64[][sharding={index_sharding}] = \
                                     reshape [shape=[], output_sharding={index_sharding}] %1
-                                () = reference_add_update [transforms=[index(axis=0, index=dynamic)]] %3 %0 %4
-                                %5:{varying} = reference_freeze %3
-                                %6:{replicated} = zero [type={replicated}]
-                                %7:ref<{replicated}> = reference_new %6
-                                %8:{replicated} = parallel_reduce [kind=sum, axis_name=\"x\", mesh=['x'=2:manual]] %5
-                                () = reference_add_update %7 %8
-                                %9:{replicated} = reference_freeze %7
+                                %5:{varying} = zero [type={varying}]
+                                %6:ref<{varying}> = reference_new %5
+                                () = reference_add_update [transforms=[index(axis=0, index=dynamic)]] %6 %0 %4
+                                %7:{varying} = reference_freeze %6
+                                %8:{replicated} = parallel_reduce [kind=sum, axis_name=\"x\", mesh=['x'=2:manual]] %7
+                                () = reference_add_update %3 %8
+                                %9:{replicated} = reference_freeze %3
                             in (%9)
                         }},
                     ]
@@ -28088,10 +28087,10 @@ mod tests {
                             type={x_local_type},
                         ]
                             %5:ref<{x_local_type}> = reference_new %4
-                            () = reference_add_update %5 %0
-                            () = reference_add_update %3 %1
                             %6:{replicated_type} = zero [type={replicated_type}]
                             %7:ref<{replicated_type}> = reference_new %6
+                            () = reference_add_update %5 %0
+                            () = reference_add_update %3 %1
                             () = reference_add_update %7 %2
                             %8:{x_local_type} = reference_freeze %5
                             %9:{replicated_type} = reference_freeze %7
@@ -28185,9 +28184,9 @@ mod tests {
                 ] %0 %1 [
                     body={{
                         lambda %0:{local_type}, %1:ref<{local_type}> .
-                        let () = reference_add_update %1 %0
-                            %2:{local_type} = zero [type={local_type}]
+                        let %2:{local_type} = zero [type={local_type}]
                             %3:ref<{local_type}> = reference_new %2
+                            () = reference_add_update %1 %0
                             () = reference_add_update %3 %0
                             %4:{local_type} = reference_freeze %3
                         in (%4)
@@ -28238,13 +28237,13 @@ mod tests {
                         lambda %0:{local_type}, %1:ref<{local_type}> .
                         let %2:{local_type} = zero [type={local_type}]
                             %3:ref<{local_type}> = reference_new %2
-                            () = reference_add_update %3 %0
-                            () = reference_add_update %1 %0
                             %4:{local_type} = zero [type={local_type}]
                             %5:ref<{local_type}> = reference_new %4
                             () = reference_add_update %5 %0
-                            %6:{local_type} = reference_freeze %5
-                            %7:{local_type} = reference_freeze %3
+                            () = reference_add_update %1 %0
+                            () = reference_add_update %3 %0
+                            %6:{local_type} = reference_freeze %3
+                            %7:{local_type} = reference_freeze %5
                         in (%6, %7)
                     }},
                 ]

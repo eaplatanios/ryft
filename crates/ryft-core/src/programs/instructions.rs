@@ -176,12 +176,16 @@ impl<O: Operation> Instruction<O> {
                     }
                     RegionRole::DeferredRule => {
                         // A deferred rule region does not execute during ordinary interpretation either, but a later
-                        // transform of the operation executes it. When it has effects or deferred work of its own, the
-                        // operation therefore carries deferred work until that transform replaces it.
-                        if region_effects == EffectsSummary::PURE {
-                            EffectsSummary::PURE
-                        } else {
+                        // transform of the operation executes it. When executing it has an observable consequence even
+                        // if nothing uses its results, or when it has deferred work of its own, the operation therefore
+                        // carries deferred work until that transform replaces it. Other effects (e.g., an allocation)
+                        // place no obligation on the operation. This also makes the obligation independent of work
+                        // that simplification removes from the region, which never removes what is retained when
+                        // unused.
+                        if region_effects.is_retained_when_unused() {
                             EffectsSummary::DEFERRED_WORK
+                        } else {
+                            EffectsSummary::PURE
                         }
                     }
                 }))
@@ -194,7 +198,7 @@ impl<O: Operation> Instruction<O> {
 mod tests {
     use pretty_assertions::assert_eq;
 
-    use crate::programs::effects::{EffectClass, EffectClasses, Effects};
+    use crate::programs::effects::{EffectClass, EffectClasses, Effects, ReferenceEffect};
     use crate::programs::regions::RegionSlot;
     use crate::tests::TestRegionOperation;
 
@@ -209,7 +213,7 @@ mod tests {
     fn test_instruction_effects_summary() {
         // Regions `0`, `1`, and `2` are attached as a computation, a rule, and a deferred rule. A computation region
         // contributes its complete summary, a rule region contributes nothing, and a deferred rule region contributes
-        // deferred work exactly when it has effects or deferred work of its own.
+        // deferred work exactly when it has deferred work of its own or effects that are observable when unused.
         let instruction = Instruction::new(
             TestRegionOperation::WithRegions(
                 const {
@@ -226,6 +230,9 @@ mod tests {
         );
         let effectful = Effects::explicit(EffectClasses::single(EffectClass::OrderedIo)).summary();
         let deferred = Effects::empty().clone().with_deferred_work().summary();
+        let allocation = Effects::new(EffectClasses::NONE, vec![ReferenceEffect::Allocate { output_index: 0 }])
+            .unwrap()
+            .summary();
         let summary =
             |summaries: [EffectsSummary; 3]| instruction.effects_summary(|region| Ok(summaries[region.index()]));
         assert_eq!(summary([EffectsSummary::PURE; 3]), Ok(EffectsSummary::PURE));
@@ -234,6 +241,8 @@ mod tests {
         assert_eq!(summary([EffectsSummary::PURE, deferred, EffectsSummary::PURE]), Ok(EffectsSummary::PURE));
         assert_eq!(summary([EffectsSummary::PURE, EffectsSummary::PURE, effectful]), Ok(EffectsSummary::DEFERRED_WORK));
         assert_eq!(summary([EffectsSummary::PURE, EffectsSummary::PURE, deferred]), Ok(EffectsSummary::DEFERRED_WORK));
+        assert_eq!(summary([allocation, EffectsSummary::PURE, EffectsSummary::PURE]), Ok(allocation));
+        assert_eq!(summary([EffectsSummary::PURE, EffectsSummary::PURE, allocation]), Ok(EffectsSummary::PURE));
 
         // The number of attached regions must match the operation's region slots.
         let mismatched = Instruction::new(

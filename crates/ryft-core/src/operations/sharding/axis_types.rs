@@ -1294,7 +1294,7 @@ mod tests {
                                 options=Untiled,
                                 output_variance=Varying,
                                 mesh=['x'=2:manual, 'y'=2:auto],
-                            ] %1 %2 %3 %4
+                            ] %1 %4 %2 %3
                             %6:f32[2, 2][sharding={mesh<['x'=2:manual, 'y'=2:auto]>, [{}, {}], varying_manual={'x'}}] \
                         = reduce [kind=sum, axes=[0]] %5
                             %7:f32[2, 2][sharding={mesh<['x'=2:manual, 'y'=2:explicit]>, [{}, {'y'}], \

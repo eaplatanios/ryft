@@ -226,9 +226,10 @@ where
         // The immutable verified definition owns every body reference input and forbids reference constants,
         // captures, consumption, and escaping references. Removing only this local OrderedState is semantic
         // reference discharge at the operation boundary. External effects need a separately supported token ABI.
-        // The effects of the definition include the assertions of mappings that may fail, which the custom call
-        // must preserve like assertions of the body.
-        let effects = kernel.definition().effects();
+        // The effects of the verified kernel include the assertions of mappings that may fail, which the custom call
+        // must preserve like assertions of the body. They exclude the assertion that keeps a call alive until its
+        // static qualification completes, which the verification of `kernel` has discharged.
+        let effects = kernel.effects();
         if effects.has_explicit_ordered_state() {
             return Err(KernelEmbeddingError::UnsupportedEffect { effect: EffectClass::OrderedState });
         }
@@ -506,9 +507,10 @@ pub(crate) mod tests {
         ReferenceWrite, Sharding, ShardingError, TiledLayout, Tracer, TracingContext,
     };
     use ryft_kernels::{
-        BlockMapping, BlockMappingError, BoundaryPolicy, Grid, GridAxis, GridExecution, KernelCallOperation,
-        KernelCompilationError, KernelError, KernelOperation as PortableKernelOperation, KernelParameter,
-        KernelParameterAccess,
+        BlockMapping, BlockMappingError, BoundaryPolicy, DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS, Grid,
+        GridAxis, GridExecution, KernelCallOperation, KernelCompilationError, KernelError,
+        KernelOperation as PortableKernelOperation, KernelParameter, KernelParameterAccess, MappingExpression,
+        ParameterWindow, mapped_call,
     };
 
     use crate::lowering::programs::{LoweringOptions, ProgramLoweringExtension};
@@ -1033,6 +1035,47 @@ pub(crate) mod tests {
             }}
         "#}
         );
+    }
+
+    #[test]
+    fn test_compiled_kernel_from_output_qualification_assertion() {
+        // An in-place copy whose windows visit the elements in reverse order has no affine proof, so qualification
+        // enumerates its grid. Beyond the staging budget its call declares an assertion that keeps it until it is
+        // verified, which a pure embedding of the verified kernel need not implement.
+        let maximum = DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS;
+        for programs in [maximum, maximum + 1] {
+            let call = mapped_call(
+                Grid::new(vec![GridAxis::parallel(programs)]).unwrap(),
+                vec![(
+                    ArrayType::new_static(DataType::U8, vec![programs]),
+                    KernelParameterAccess::ReadWrite,
+                    ParameterWindow::ElementStarts {
+                        block_shape: vec![1],
+                        boundary: BoundaryPolicy::InBounds,
+                        starts: vec![MappingExpression::Constant(programs - 1) - MappingExpression::GridCoordinate(0)],
+                    },
+                )],
+                vec![],
+            )
+            .unwrap();
+            let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+                references[0].write(&references[0].read()?)?;
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(definition.effects().classes().contains(EffectClass::OrderedAssertion), programs > maximum);
+            let verified = VerifiedKernel::new(&definition, programs).unwrap();
+            assert!(!verified.effects().classes().contains(EffectClass::OrderedAssertion));
+            let embedding = FixtureEmbedding("ryft.test.aot");
+            let compiled = CompiledKernel::from_output(&verified, b"configuration", &(), &embedding).unwrap();
+            assert!(compiled.custom_call().effects().classes().is_empty());
+        }
+
+        // The assertion of a mapping that may fail at a launch is not discharged by verification.
+        let definition = mapping_assertion_definition();
+        let verified = VerifiedKernel::new(&definition, 2).unwrap();
+        assert_eq!(verified.effects(), definition.effects());
+        assert!(verified.effects().classes().contains(EffectClass::OrderedAssertion));
     }
 
     #[test]

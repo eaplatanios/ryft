@@ -22,11 +22,13 @@ use ryft_core::{
     TransposableOperation, TranspositionContext, TranspositionDriver, Type as CoreType, TypeError,
     TypeIdentityRenaming, Typed, TypedProgram, Value,
 };
-use ryft_kernels::authoring::KernelCallFamily;
+use ryft_kernels::authoring::{KernelCallFamily, verify_kernel_call};
+use ryft_kernels::transforms::prepare_batched_inputs;
 use ryft_kernels::{
     KernelCall, KernelCallOperation, KernelCompiler, KernelCompletionProtocol, KernelDefinition,
-    KernelExtension as PortableKernelExtension, KernelExtensionMemory, KernelOperation as PortableKernelOperation,
-    KernelParameterAccess, KernelSchedule, NoKernelExtension, VerifiedKernel,
+    KernelExtension as PortableKernelExtension, KernelExtensionMemory, KernelInitializationError,
+    KernelOperation as PortableKernelOperation, KernelParameterAccess, KernelSchedule, NoKernelExtension,
+    VerifiedKernel,
 };
 use ryft_mlir::ValueRef;
 
@@ -742,18 +744,30 @@ where
             });
         };
         let definition = definition_from_body(call, driver.region(0)?)?;
+
         // One kernel call runs on one device, so a batch that is placed on mesh axes outside of every manual region
         // is batched per device inside a `shard_map` over those axes. Scalar prefetched inputs are not parameters and
-        // must be specialized before batching, which the ordinary path reports.
-        if call.prefetch_types().is_empty()
-            && let bound_axes = context.parent().manual_axes()
-            && let Some((mesh, axes)) = unbound_batch_placement(inputs, &bound_axes)?
-        {
-            return batch_in_shard_map(context.parent(), &definition, inputs, &mesh, axes, &bound_axes);
+        // must be specialized before batching, which the ordinary path reports. The placement is the batch-axis
+        // sharding that preparing the inputs reconciles, and not the placement of the packed inputs alone, because the
+        // batching context may place the batch explicitly while a mapped input is unplaced. The copy that batching
+        // broadcasts from a placed replicated input then carries that placement, and one call could not hold it.
+        let bound_axes = context.parent().manual_axes();
+        let (inputs, explicit_batch_size, mesh, axis_sharding) = prepare_batched_inputs(context, &definition, inputs)?;
+        let placement = match (mesh, axis_sharding) {
+            (Some(mesh), ShardingDimension::Sharded(axes))
+                if call.prefetch_types().is_empty()
+                    && inputs.iter().any(|input| input.batch_axis_position().is_some()) =>
+            {
+                unbound_batch_placement(mesh, axes, &bound_axes)?
+            }
+            _ => None,
+        };
+        if let Some((mesh, axes)) = placement {
+            return batch_in_shard_map(context.parent(), &definition, &inputs, &mesh, axes, &bound_axes);
         }
-        let (definition, axes) = definition
-            .batched_inputs(inputs, ryft_kernels::DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS)
-            .map_err(ProgramError::custom)?;
+        // Staging verifies the batched call like every other staged call.
+        let (definition, axes) =
+            definition.batched_inputs_unverified(&inputs, explicit_batch_size).map_err(ProgramError::custom)?;
         let values = stage_kernel(
             context.parent(),
             &definition,
@@ -767,55 +781,37 @@ where
     }
 }
 
-/// Returns the mesh and the mesh axes that the mapped `inputs` of a kernel place their batch axes on when no enclosing
-/// manual region binds those axes, and [`None`] when the batch is not placed on mesh axes, when it is already the
-/// local batch of an enclosing manual region, or when the mapped inputs do not agree on the placement (which
-/// [`KernelDefinition::batched_inputs`] then reports).
+/// Returns `mesh` and `axes`, the mesh axes that the batch axis of a kernel call is placed on, when no enclosing
+/// manual region binds those axes, and [`None`] when the batch is already the local batch of an enclosing manual
+/// region.
 ///
 /// `bound_axes` are the mesh axes that the enclosing manual regions made manual (refer to
 /// [`MeshContext::manual_axes`]). A batch dimension that is placed on such axes is a local shard, whether or not the
 /// region tracks manual variation, and one that is placed on other axes is a global value.
-fn unbound_batch_placement<V: Value<Type = Type>>(
-    inputs: &[ArrayIrBatch<V>],
+///
+/// # Errors
+///
+/// Returns [`BatchingError::UnsupportedOperation`] when the enclosing manual regions bind only a part of `axes`.
+fn unbound_batch_placement(
+    mesh: LogicalMesh,
+    axes: Vec<String>,
     bound_axes: &[(String, NamedAxis)],
 ) -> Result<Option<(LogicalMesh, Vec<String>)>, BatchingError> {
-    let mut placement = None::<Option<(LogicalMesh, Vec<String>)>>;
-    for input in inputs {
-        let Some(axis) = input.batch_axis_position() else { continue };
-        let r#type = input.value().r#type();
-        let Type::Array(r#type) = r#type.as_ref() else { return Ok(None) };
-        let current = match r#type.sharding().map(|sharding| (sharding, &sharding.dimensions()[axis])) {
-            Some((sharding, ShardingDimension::Sharded(axes))) => {
-                let is_bound = |axis: &&String| {
-                    bound_axes.iter().any(|(name, binding)| {
-                        name == *axis
-                            && matches!(binding, NamedAxis::Mesh { mesh, .. }
-                                if mesh.has_same_topology(sharding.mesh()))
-                    })
-                };
-                match axes.iter().filter(is_bound).count() {
-                    0 => Some((sharding.mesh().clone(), axes.clone())),
-                    bound if bound == axes.len() => None,
-                    _ => {
-                        return Err(BatchingError::UnsupportedOperation {
-                            message: format!(
-                                "kernel batch axis is placed on {}, of which an enclosing manual region binds only a \
-                                 part",
-                                sharding.dimensions()[axis],
-                            ),
-                        });
-                    }
-                }
-            }
-            _ => None,
-        };
-        match &placement {
-            None => placement = Some(current),
-            Some(previous) if previous != &current => return Ok(None),
-            Some(_) => {}
-        }
+    let is_bound = |axis: &&String| {
+        bound_axes.iter().any(|(name, binding)| {
+            name == *axis && matches!(binding, NamedAxis::Mesh { mesh: bound, .. } if bound.has_same_topology(&mesh))
+        })
+    };
+    match axes.iter().filter(is_bound).count() {
+        0 => Ok(Some((mesh, axes))),
+        bound if bound == axes.len() => Ok(None),
+        _ => Err(BatchingError::UnsupportedOperation {
+            message: format!(
+                "kernel batch axis is placed on {}, of which an enclosing manual region binds only a part",
+                ShardingDimension::Sharded(axes),
+            ),
+        }),
     }
-    Ok(placement.flatten())
 }
 
 /// Batches `definition` over packed `inputs` whose batch axes are placed on the `axes` of `mesh`, by staging a
@@ -829,6 +825,10 @@ fn unbound_batch_placement<V: Value<Type = Type>>(
 /// shardings of the map place the batch axis of every output on those axes. The outputs are typed over `mesh`, which
 /// types the axes either as manual or, for a caller in JAX's explicit sharding mode, as explicit (refer to
 /// [`ShardMapBoundary::caller_mesh`]).
+///
+/// The input of a read-write parameter that the body only reads may stay replicated (refer to
+/// [`prepare_batched_inputs`]). The output of that parameter is that input, so the local kernel declares the parameter
+/// read-only and the returned output is the input itself, which keeps its placement and stays unbatched.
 ///
 /// An input that is also placed on a mesh axis outside of `axes` that no enclosing manual region binds (i.e., none of
 /// `bound_axes`) is rejected, because one device would hold only a part of it.
@@ -885,39 +885,57 @@ where
         }) {
             return Err(unsupported(unbound_kernel_axis_message(index, axis)));
         }
-        input_shardings.push(match r#type.sharding() {
-            Some(sharding) => {
-                Sharding::new(map_mesh.clone(), sharding.dimensions().to_vec()).map_err(ProgramError::custom)?
-            }
-            None => Sharding::replicated(map_mesh.clone(), r#type.rank()),
-        });
+
+        // A mapped input enters the map split along its batch axis, so that every device receives its own batch items.
+        // The mapped inputs that are placed either place their batch axes on `axes` already or replicate them, while
+        // an unplaced mapped input and the copy that batching broadcasts from an unplaced replicated input of a
+        // mutated read-write parameter carry no placement.
+        let mut dimensions = match r#type.sharding() {
+            Some(sharding) => sharding.dimensions().to_vec(),
+            None => vec![ShardingDimension::Replicated; r#type.rank()],
+        };
+        if let Some(axis) = input.batch_axis_position() {
+            dimensions[axis] = ShardingDimension::Sharded(axes.clone());
+        }
+        input_shardings.push(Sharding::new(map_mesh.clone(), dimensions).map_err(ProgramError::custom)?);
         input_types.push(r#type.clone());
     }
     let mut packed = inputs.iter();
+    let mut unbatched = Cow::Borrowed(definition);
     let mut batch_axes = Vec::with_capacity(definition.operation().parameters().len());
     let mut output_shardings = Vec::new();
-    let mut output_axes = Vec::new();
-    for parameter in definition.operation().parameters() {
-        let axis = if parameter.access() == KernelParameterAccess::WriteOnly {
-            Some(0)
-        } else {
-            let input = packed.next().ok_or_else(|| {
+    let mut outputs = Vec::new();
+    for (index, parameter) in definition.operation().parameters().iter().enumerate() {
+        let input = match parameter.access() {
+            KernelParameterAccess::WriteOnly => None,
+            _ => Some(packed.next().ok_or_else(|| {
                 unsupported("kernel batching requires one input for every readable parameter".to_owned())
-            })?;
-            input.batch_axis_position()
+            })?),
         };
+        let axis = input.map_or(Some(0), ArrayIrBatch::batch_axis_position);
         batch_axes.push(axis);
-        if parameter.access() != KernelParameterAccess::ReadOnly {
-            // Every writable parameter is mapped, and only the batch axis of its output is placed on the mesh.
-            let axis =
-                axis.ok_or_else(|| unsupported("writable kernel parameters require a mapped batch axis".to_owned()))?;
-            let mut dimensions = vec![ShardingDimension::Replicated; parameter.r#type().rank() + 1];
-            *dimensions
-                .get_mut(axis)
-                .ok_or_else(|| unsupported("kernel batch axis is out of bounds for its parameter".to_owned()))? =
-                ShardingDimension::Sharded(axes.clone());
-            output_shardings.push(Sharding::new(map_mesh.clone(), dimensions).map_err(ProgramError::custom)?);
-            output_axes.push(Some(axis));
+        match (parameter.access(), axis, input) {
+            (KernelParameterAccess::ReadOnly, _, _) => {}
+            // Only the batch axis of the output of a mapped parameter is placed on the mesh.
+            (_, Some(axis), _) => {
+                let mut dimensions = vec![ShardingDimension::Replicated; parameter.r#type().rank() + 1];
+                *dimensions
+                    .get_mut(axis)
+                    .ok_or_else(|| unsupported("kernel batch axis is out of bounds for its parameter".to_owned()))? =
+                    ShardingDimension::Sharded(axes.clone());
+                output_shardings.push(Sharding::new(map_mesh.clone(), dimensions).map_err(ProgramError::custom)?);
+                outputs.push(Ok(axis));
+            }
+            // Preparing the inputs maps every read-write parameter that the body mutates, so the body only reads a
+            // parameter whose input stays replicated, and the output of that parameter is its input. The local kernel
+            // declares the parameter read-only, because a read-write input must vary along the manual axes like the
+            // mapped inputs, and the caller keeps the replicated input as the output.
+            (_, None, Some(input)) => {
+                let shared = unbatched.with_parameter_access(index, KernelParameterAccess::ReadOnly);
+                unbatched = Cow::Owned(shared.map_err(ProgramError::custom)?);
+                outputs.push(Err(input));
+            }
+            (_, None, None) => unreachable!("every write-only parameter is mapped"),
         }
     }
 
@@ -939,9 +957,8 @@ where
         .zip(&local_input_types)
         .find_map(|(input, r#type)| Some(r#type.static_shape()?.dimensions()[input.batch_axis_position()?]))
         .ok_or_else(|| unsupported("kernel batching requires a mapped input with a static shape".to_owned()))?;
-    let local = definition
-        .batched(local_batch_size, &batch_axes, ryft_kernels::DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS)
-        .map_err(ProgramError::custom)?;
+    // Staging the body of the local kernel verifies it like every other staged call.
+    let local = unbatched.batched_unverified(local_batch_size, &batch_axes).map_err(ProgramError::custom)?;
     let body = kernel_program(&local, local_input_types.into_iter().map(Type::Array).collect())?;
     let operation =
         ShardMapOperation::from_program(&body, input_types.into_iter().map(Type::Array).collect(), boundary)
@@ -951,10 +968,13 @@ where
         vec![body],
         &inputs.iter().map(|input| input.value().clone()).collect::<Vec<_>>(),
     )?;
-    values
+    let mut values = values.into_iter();
+    outputs
         .into_iter()
-        .zip(output_axes)
-        .map(|(value, axis)| ArrayIrBatch::new(value, axis.map(|axis| axis as isize)))
+        .map(|output| match output {
+            Ok(axis) => ArrayIrBatch::new(values.next().unwrap(), Some(axis as isize)),
+            Err(input) => Ok(input.clone()),
+        })
         .collect::<Result<Vec<_>, _>>()
 }
 
@@ -1141,10 +1161,13 @@ where
 /// the fallback is staged again over their types and must give the outputs of the call. The fallback cannot contain
 /// references or effects, and the native call cannot have observable effects beyond its confined local reference state,
 /// which [`KernelDefinition::effects`] summarizes together with the assertions of its mappings and scalar prefetch
-/// conversions. State that the body declares explicitly (e.g., through an external call) is observable and is rejected,
-/// as it is at the compiled embedding boundary. Existing canonical JVP construction derives the fallback rule, so
-/// reverse mode uses the same primitive transpose machinery and rematerialization can recompute only the explicitly
-/// selected pure derivative computation.
+/// conversions. The assertion that a call declares only because its qualification may exceed the staging budget does
+/// not count when the definition is verified within that budget (refer to [`VerifiedKernel::effects`]), and it is
+/// retained when that qualification is inconclusive, whereas a definition that fails it is rejected with the error of
+/// that failure. State that the body declares explicitly (e.g., through an external call) is observable and is
+/// rejected, as it is at the compiled embedding boundary. Existing canonical JVP
+/// construction derives the fallback rule, so reverse mode uses the same primitive transpose machinery and
+/// rematerialization can recompute only the explicitly selected pure derivative computation.
 pub fn stage_kernel_with_fallback<C, Extension>(
     context: &C,
     definition: &KernelDefinition<Extension>,
@@ -1185,8 +1208,19 @@ where
         &restaged
     };
     // Only the private reference state of the body may be dropped with the primal. State that the body declares
-    // explicitly (e.g., an external call) is observable, like every other effect class.
-    let effects = definition.effects();
+    // explicitly (e.g., an external call) is observable, like every other effect class. An assertion may only stand
+    // for a qualification that the call alone cannot predict to finish, which verifying the definition discharges.
+    let mut effects = definition.effects();
+    if effects.classes().contains(EffectClass::OrderedAssertion) {
+        match VerifiedKernel::new(definition, ryft_kernels::DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS) {
+            Ok(verified) => effects = verified.effects(),
+            Err(
+                KernelInitializationError::QualificationLimit { .. }
+                | KernelInitializationError::UnsupportedLaunch { .. },
+            ) => {}
+            Err(error) => return Err(ProgramError::custom(error)),
+        }
+    }
     if effects.has_explicit_ordered_state()
         || effects.classes().into_iter().any(|effect| effect != EffectClass::OrderedState)
     {
@@ -1708,7 +1742,9 @@ pub(crate) fn select_kernels(
     Ok(Some(selected))
 }
 
-/// Converts a verified definition's body into the XLA value universe without hiding its region graph.
+/// Verifies `definition` with [`verify_kernel_call`] and converts its body into the XLA value universe without hiding
+/// its region graph. Every staging path of a kernel call converts its body here, so a definition that fails static
+/// qualification is rejected before its call is staged.
 ///
 /// This is a structural conversion of the whole arena, like
 /// [`Program::map_operations`](ryft_core::Program::map_operations), so atom and region identifiers stay stable,
@@ -1717,6 +1753,7 @@ pub(crate) fn select_kernels(
 fn stage_body<Extension: PortableKernelExtension + Into<KernelExtension>>(
     definition: &KernelDefinition<Extension>,
 ) -> Result<FlatProgram<Session>, ProgramError> {
+    verify_kernel_call(definition).map_err(ProgramError::custom)?;
     let body = definition.body();
     let regions = body
         .regions()
@@ -1886,15 +1923,16 @@ mod tests {
         DeviceMesh, DimensionBounds, DimensionFromScalarOperation, DimensionType, DimensionValue, DimensionVariable,
         EffectClass, EmptyRegionDriver, LiftedCustomRules, LogicalMesh, Memory, MeshAxis, MeshAxisType, NamedAxis,
         NothingSavable, PartialEvaluation, PartitionedProgram, ProgramBuilder as CoreProgramBuilder,
-        RecursiveBatchingDriver, RecursiveReferenceDischargeDriver, ReferenceDischargeTarget, ReferenceRead,
-        ReferenceReadOperation, ReferenceSource, ReferenceType, ReferenceWrite, ReferenceWriteOperation, RegionDriver,
-        RegionRef, RematerializeOperation, ReshapeOperation, ResidualPolicyReference, ReverseModeDifferentiate,
-        ScanOperation, ShardMapBoundary, ShardMapOperation, Sharding, ShardingDimension, StagedFunction,
-        StagingContext, TransferToMemoryOperation, TypedProgram, WhileOperation,
+        RecursiveBatchingDriver, RecursiveReferenceDischargeDriver, ReferenceAddUpdate, ReferenceAtomicAddUpdate,
+        ReferenceDischargeTarget, ReferenceNewOperation, ReferenceRead, ReferenceReadOperation, ReferenceSource,
+        ReferenceType, ReferenceWrite, ReferenceWriteOperation, RegionDriver, RegionRef, RematerializeOperation,
+        ReshapeOperation, ResidualPolicyReference, ReverseModeDifferentiate, ScanOperation, ShardMapBoundary,
+        ShardMapOperation, Sharding, ShardingDimension, StagedFunction, StagingContext, TransferToMemoryOperation,
+        TypedProgram, WhileOperation,
     };
     use ryft_kernels::authoring::{KernelCallContext, call_kernel_in};
     use ryft_kernels::{
-        BlockMapping, BoundaryPolicy, Grid, KernelCompilationError, KernelCompiler, KernelParameter,
+        BlockMapping, BoundaryPolicy, Grid, GridAxis, KernelCompilationError, KernelCompiler, KernelParameter,
         KernelParameterAccess, KernelSchedule, MappingExpression, ParameterWindow, TileLoadOperation, VerifiedKernel,
         mapped_call, whole_array_parameter,
     };
@@ -2617,6 +2655,273 @@ mod tests {
         };
         let body = program.region_ref(program.instructions()[0].regions()[0]).unwrap();
         assert_eq!(definition_from_body(call, body).unwrap().operation().input_types(), program.input_types().as_ref());
+
+        // A positive symbolic batch extent needs no batch grid axis when every input is replicated, so the unbatched
+        // call is staged once and its result is replicated.
+        let scalar = ArrayType::scalar(DataType::F32);
+        let call = KernelCallOperation::new(
+            Grid::new(vec![]).unwrap(),
+            vec![
+                whole_array_parameter(scalar.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+                whole_array_parameter(scalar.clone(), KernelParameterAccess::WriteOnly).unwrap(),
+            ],
+        )
+        .unwrap();
+        let copy: KernelDefinition =
+            KernelDefinition::trace(call, |(references, _)| references[1].write(&references[0].read()?)).unwrap();
+        let callees = [Arc::new(stage_body(&copy).unwrap())];
+        let regions = AttachedRegions::Callees(&callees);
+        let driver = RecursiveBatchingDriver::new(&regions);
+        let items = DimensionType::new("n", DimensionBounds::new(1, Some(9)).unwrap());
+        let (_, program) = TracingContext::<Constant, Operation>::trace(
+            |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
+                let context =
+                    BatchingContext::<_, ArrayIrBatchingPolicy>::new(inputs[0].context().clone(), inputs[0].clone());
+                let outputs =
+                    KernelOperation::new(PortableKernelOperation::<NoKernelExtension>::Call(copy.operation().clone()))
+                        .batch(&context, &driver, &[ArrayIrBatch::new(inputs[1].clone(), None)?])?;
+                assert_eq!(outputs.iter().map(ArrayIrBatch::batch_axis_position).collect::<Vec<_>>(), vec![None]);
+                Ok::<_, ProgramError>(outputs.into_iter().map(ArrayIrBatch::into_value).collect::<Vec<_>>())
+            },
+            vec![Type::Dimension(items), Type::Array(scalar)],
+        )
+        .unwrap();
+        assert_eq!(
+            program.to_string(),
+            indoc! {"
+                lambda %0:dimension<n ∈ [1, 9)>, %1:f32[] .
+                let %2:f32[] = kernel_call [
+                    grid=[],
+                    parameter_0=read-only f32[] [] InBounds,
+                    mapping_0={
+                        lambda  .
+                        in ()
+                    },
+                    parameter_1=write-only f32[] [] InBounds,
+                    mapping_1={
+                        lambda  .
+                        in ()
+                    },
+                ] %1 [
+                    body={
+                        lambda %0:ref<f32[]>, %1:ref<f32[]> .
+                        let %2:f32[] = reference_read %0
+                            () = reference_write %1 %2
+                        in ()
+                    },
+                ]
+                in (%2)
+            "}
+            .trim_end(),
+        );
+    }
+
+    /// Returns a kernel whose parameters are a read-only `i32[2]` input and a read-write `i32[2]` accumulator, and
+    /// whose body adds the input into the accumulator, atomically when `atomic` is set.
+    fn accumulate_definition(atomic: bool) -> KernelDefinition {
+        let vector = ArrayType::new_static(DataType::I32, [2]);
+        let call = KernelCallOperation::new(
+            Grid::new(vec![]).unwrap(),
+            vec![
+                whole_array_parameter(vector.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+                whole_array_parameter(vector, KernelParameterAccess::ReadWrite).unwrap(),
+            ],
+        )
+        .unwrap();
+        KernelDefinition::trace(call, |(references, _)| {
+            let input = references[0].read()?;
+            if atomic { references[1].atomic_add_update(&input) } else { references[1].add_update(&input) }
+        })
+        .unwrap()
+    }
+
+    /// Batches a call of `definition`, whose parameters are a read-only `i32[2]` input and a read-write `i32[2]`
+    /// accumulator, over a batch of 4 items along axis 0 of a mapped input of type `packed` and a replicated
+    /// accumulator of type `accumulator`, in a batching context that places the batch axis as `axis_sharding`. Returns
+    /// the staged program together with the batch axis of every output.
+    fn batch_replicated_accumulator(
+        definition: &KernelDefinition,
+        packed: ArrayType,
+        accumulator: ArrayType,
+        axis_sharding: ShardingDimension,
+    ) -> (FlatProgram<Session>, Vec<Option<usize>>) {
+        let callees = [Arc::new(stage_body(definition).unwrap())];
+        let regions = AttachedRegions::Callees(&callees);
+        let driver = RecursiveBatchingDriver::new(&regions);
+        let mut axes = Vec::new();
+        let (_, program) = TracingContext::<Constant, Operation>::trace(
+            |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
+                let parent = inputs[0].context();
+                let extent = parent.constant(Constant::Dimension(DimensionValue::constant(4).unwrap()));
+                let context = BatchingContext::<_, ArrayIrBatchingPolicy>::new(parent.clone(), extent)
+                    .with_axis_sharding(axis_sharding.clone());
+                let outputs = KernelOperation::new(PortableKernelOperation::<NoKernelExtension>::Call(
+                    definition.operation().clone(),
+                ))
+                .batch(
+                    &context,
+                    &driver,
+                    &[ArrayIrBatch::new(inputs[0].clone(), Some(0))?, ArrayIrBatch::replicated(inputs[1].clone())],
+                )?;
+                axes = outputs.iter().map(ArrayIrBatch::batch_axis_position).collect();
+                Ok::<_, ProgramError>(outputs.into_iter().map(ArrayIrBatch::into_value).collect::<Vec<_>>())
+            },
+            vec![Type::Array(packed), Type::Array(accumulator)],
+        )
+        .unwrap();
+        (program, axes)
+    }
+
+    #[test]
+    fn test_kernel_operation_batch_replicated_atomic_read_write() {
+        // Every batch item accumulates atomically into its own copy of the replicated accumulator, which batching
+        // broadcasts to a leading batch axis.
+        let definition = accumulate_definition(true);
+        let accumulator = ArrayType::new_static(DataType::I32, [2]);
+        let (program, axes) = batch_replicated_accumulator(
+            &definition,
+            ArrayType::new_static(DataType::I32, [4, 2]),
+            accumulator.clone(),
+            ShardingDimension::Replicated,
+        );
+        assert_eq!(axes, vec![Some(0)]);
+        assert_eq!(
+            program.to_string(),
+            indoc! {"
+                lambda %0:i32[4, 2], %1:i32[2] .
+                let %2:dimension<4> = const 4
+                    %3:i32[4, 2] = broadcast [output_type=i32[4, 2], output_axes=[1]] %1
+                    %4:i32[4, 2] = kernel_call [
+                        grid=[4:parallel],
+                        identities=[0, 0, 0],
+                        identity_0_bounds=[0, 4),
+                        parameter_0=read-only i32[4, 2] [1, 2] InBounds,
+                        mapping_0={
+                            lambda %0:dimension<batch ∈ [0, 4)> .
+                            let %1:dimension<0> = const 0
+                            in (%0, %1)
+                        },
+                        parameter_1=read-write i32[4, 2] [1, 2] InBounds,
+                        mapping_1={
+                            lambda %0:dimension<batch ∈ [0, 4)> .
+                            let %1:dimension<0> = const 0
+                            in (%0, %1)
+                        },
+                    ] %0 %3 [
+                        body={
+                            lambda %0:ref<i32[1, 2]>, %1:ref<i32[1, 2]>, %2:dimension<batch ∈ [0, 4)> .
+                            let %3:i32[2] = reference_read [transforms=[index(axis=0, index=0)]] %0
+                                () = reference_atomic_add_update [transforms=[index(axis=0, index=0)]] %1 %3
+                            in ()
+                        },
+                    ]
+                in (%4)
+            "}
+            .trim_end(),
+        );
+
+        // A batch that is placed on a mesh axis that no enclosing manual region binds is batched per device inside a
+        // `shard_map`, which splits the broadcast accumulator along its batch axis like the mapped input.
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let sharding =
+            Sharding::new(mesh, vec![ShardingDimension::sharded(["x"]), ShardingDimension::Replicated]).unwrap();
+        let packed = ArrayType::new_static(DataType::I32, [4, 2]).with_sharding(sharding).unwrap();
+        let (program, axes) =
+            batch_replicated_accumulator(&definition, packed, accumulator, ShardingDimension::Replicated);
+        assert_eq!(axes, vec![Some(0)]);
+        assert_eq!(
+            program.to_string(),
+            indoc! {"
+                lambda %0:i32[4, 2][sharding={mesh<['x'=2:manual]>, [{'x'}, {}]}], %1:i32[2] .
+                let %2:dimension<4> = const 4
+                    %3:i32[4, 2] = broadcast [output_type=i32[4, 2], output_axes=[1]] %1
+                    %4:i32[4, 2][sharding={mesh<['x'=2:manual]>, [{'x'}, {}]}] = shard_map [
+                        mesh=['x'=2:manual],
+                        input_shardings=[{mesh<['x'=2:manual]>, [{'x'}, {}]}, {mesh<['x'=2:manual]>, [{'x'}, {}]}],
+                        output_shardings=[{mesh<['x'=2:manual]>, [{'x'}, {}]}],
+                        manual_axes=['x'],
+                        global_input_types=[i32[4, 2][sharding={mesh<['x'=2:manual]>, [{'x'}, {}]}], i32[4, 2][sharding={mesh<['x'=2:manual]>, [{'x'}, {}]}]],
+                        global_output_types=[i32[4, 2][sharding={mesh<['x'=2:manual]>, [{'x'}, {}]}]],
+                    ] %0 %3 [
+                        body={
+                            lambda %0:i32[2, 2][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}], %1:i32[2, 2][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}] .
+                            let %2:i32[2, 2][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}] = kernel_call [
+                                grid=[2:parallel],
+                                identities=[0, 0, 0],
+                                identity_0_bounds=[0, 2),
+                                parameter_0=read-only i32[2, 2] [1, 2] InBounds,
+                                mapping_0={
+                                    lambda %0:dimension<batch ∈ [0, 2)> .
+                                    let %1:dimension<0> = const 0
+                                    in (%0, %1)
+                                },
+                                parameter_1=read-write i32[2, 2] [1, 2] InBounds,
+                                mapping_1={
+                                    lambda %0:dimension<batch ∈ [0, 2)> .
+                                    let %1:dimension<0> = const 0
+                                    in (%0, %1)
+                                },
+                            ] %0 %1 [
+                                body={
+                                    lambda %0:ref<i32[1, 2]>, %1:ref<i32[1, 2]>, %2:dimension<batch ∈ [0, 2)> .
+                                    let %3:i32[2] = reference_read [transforms=[index(axis=0, index=0)]] %0
+                                        () = reference_atomic_add_update [transforms=[index(axis=0, index=0)]] %1 %3
+                                    in ()
+                                },
+                            ]
+                            in (%2)
+                        },
+                    ]
+                in (%4)
+            "}
+            .trim_end(),
+        );
+    }
+
+    #[test]
+    fn test_kernel_operation_batch_replicated_read_write() {
+        // Every batch item updates its own copy of the replicated accumulator non-atomically.
+        let (program, axes) = batch_replicated_accumulator(
+            &accumulate_definition(false),
+            ArrayType::new_static(DataType::I32, [4, 2]),
+            ArrayType::new_static(DataType::I32, [2]),
+            ShardingDimension::Replicated,
+        );
+        assert_eq!(axes, vec![Some(0)]);
+        assert_eq!(
+            program.to_string(),
+            indoc! {"
+                lambda %0:i32[4, 2], %1:i32[2] .
+                let %2:dimension<4> = const 4
+                    %3:i32[4, 2] = broadcast [output_type=i32[4, 2], output_axes=[1]] %1
+                    %4:i32[4, 2] = kernel_call [
+                        grid=[4:parallel],
+                        identities=[0, 0, 0],
+                        identity_0_bounds=[0, 4),
+                        parameter_0=read-only i32[4, 2] [1, 2] InBounds,
+                        mapping_0={
+                            lambda %0:dimension<batch ∈ [0, 4)> .
+                            let %1:dimension<0> = const 0
+                            in (%0, %1)
+                        },
+                        parameter_1=read-write i32[4, 2] [1, 2] InBounds,
+                        mapping_1={
+                            lambda %0:dimension<batch ∈ [0, 4)> .
+                            let %1:dimension<0> = const 0
+                            in (%0, %1)
+                        },
+                    ] %0 %3 [
+                        body={
+                            lambda %0:ref<i32[1, 2]>, %1:ref<i32[1, 2]>, %2:dimension<batch ∈ [0, 4)> .
+                            let %3:i32[2] = reference_read [transforms=[index(axis=0, index=0)]] %0
+                                () = reference_add_update [transforms=[index(axis=0, index=0)]] %1 %3
+                            in ()
+                        },
+                    ]
+                in (%4)
+            "}
+            .trim_end(),
+        );
     }
 
     /// Batches `definition`, whose only input is an `f32[3]` item, along axis 1 of a packed `f32[3, 4]` input with
@@ -2696,6 +3001,161 @@ mod tests {
         let call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), parameters).unwrap();
         KernelDefinition::trace(call, |(references, _)| references[references.len() - 1].write(&references[0].read()?))
             .unwrap()
+    }
+
+    #[test]
+    fn test_kernel_operation_batch_replicated_read_write_explicit_placement() {
+        // The batching context places the batch on a mesh axis, while the mapped input is unplaced and the replicated
+        // accumulator is placed. The copy of the accumulator that batching broadcasts is then sharded along its batch
+        // axis, so the kernel is batched per device inside a `shard_map` like a batch that the mapped input places.
+        let expected = indoc! {"
+                lambda %0:i32[4, 2], %1:i32[2][sharding={mesh<['x'=2:explicit]>, [{}]}] .
+                let %2:dimension<4> = const 4
+                    %3:i32[4, 2][sharding={mesh<['x'=2:explicit]>, [{'x'}, {}]}] = broadcast [
+                        output_type=i32[4, 2][sharding={mesh<['x'=2:explicit]>, [{'x'}, {}]}],
+                        output_axes=[1],
+                    ] %1
+                    %4:i32[4, 2][sharding={mesh<['x'=2:explicit]>, [{'x'}, {}]}] = shard_map [
+                        mesh=['x'=2:manual],
+                        caller_mesh=['x'=2:explicit],
+                        input_shardings=[{mesh<['x'=2:manual]>, [{'x'}, {}]}, {mesh<['x'=2:manual]>, [{'x'}, {}]}],
+                        output_shardings=[{mesh<['x'=2:manual]>, [{'x'}, {}]}],
+                        manual_axes=['x'],
+                        global_input_types=[i32[4, 2][sharding={mesh<['x'=2:manual]>, [{'x'}, {}]}], i32[4, 2][sharding={mesh<['x'=2:manual]>, [{'x'}, {}]}]],
+                        global_output_types=[i32[4, 2][sharding={mesh<['x'=2:explicit]>, [{'x'}, {}]}]],
+                    ] %0 %3 [
+                        body={
+                            lambda %0:i32[2, 2][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}], %1:i32[2, 2][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}] .
+                            let %2:i32[2, 2][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}] = kernel_call [
+                                grid=[2:parallel],
+                                identities=[0, 0, 0],
+                                identity_0_bounds=[0, 2),
+                                parameter_0=read-only i32[2, 2] [1, 2] InBounds,
+                                mapping_0={
+                                    lambda %0:dimension<batch ∈ [0, 2)> .
+                                    let %1:dimension<0> = const 0
+                                    in (%0, %1)
+                                },
+                                parameter_1=read-write i32[2, 2] [1, 2] InBounds,
+                                mapping_1={
+                                    lambda %0:dimension<batch ∈ [0, 2)> .
+                                    let %1:dimension<0> = const 0
+                                    in (%0, %1)
+                                },
+                            ] %0 %1 [
+                                body={
+                                    lambda %0:ref<i32[1, 2]>, %1:ref<i32[1, 2]>, %2:dimension<batch ∈ [0, 2)> .
+                                    let %3:i32[2] = reference_read [transforms=[index(axis=0, index=0)]] %0
+                                        () = reference_add_update [transforms=[index(axis=0, index=0)]] %1 %3
+                                    in ()
+                                },
+                            ]
+                            in (%2)
+                        },
+                    ]
+                in (%4)
+            "};
+        for (atomic, update) in [(false, "reference_add_update"), (true, "reference_atomic_add_update")] {
+            let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+            let accumulator =
+                ArrayType::new_static(DataType::I32, [2]).with_sharding(Sharding::replicated(mesh, 1)).unwrap();
+            let (program, axes) = batch_replicated_accumulator(
+                &accumulate_definition(atomic),
+                ArrayType::new_static(DataType::I32, [4, 2]),
+                accumulator,
+                ShardingDimension::sharded(["x"]),
+            );
+            assert_eq!(axes, vec![Some(0)]);
+            assert_eq!(program.to_string(), expected.trim_end().replace("reference_add_update", update));
+        }
+    }
+
+    #[test]
+    fn test_kernel_operation_batch_replicated_unmutated_read_write_explicit_placement() {
+        // The body only reads its read-write parameter, so batching leaves the replicated input of that parameter
+        // unmapped. Its output is that input, and it stays replicated when the batch is placed on a mesh axis.
+        let vector = ArrayType::new_static(DataType::I32, [2]);
+        let call = KernelCallOperation::new(
+            Grid::new(vec![]).unwrap(),
+            vec![
+                whole_array_parameter(vector.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+                whole_array_parameter(vector.clone(), KernelParameterAccess::ReadWrite).unwrap(),
+                whole_array_parameter(vector.clone(), KernelParameterAccess::WriteOnly).unwrap(),
+            ],
+        )
+        .unwrap();
+        let definition = KernelDefinition::trace(call, |(references, _)| {
+            let sum = references[0].context().bind(
+                ArrayIrOperation::from(ArrayOperation::Add(AddOperation::new())),
+                vec![],
+                &[references[0].read()?, references[1].read()?],
+            )?;
+            references[2].write(&sum[0])
+        })
+        .unwrap();
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
+        let (program, axes) = batch_replicated_accumulator(
+            &definition,
+            ArrayType::new_static(DataType::I32, [4, 2]),
+            vector.with_sharding(Sharding::replicated(mesh, 1)).unwrap(),
+            ShardingDimension::sharded(["x"]),
+        );
+        assert_eq!(axes, vec![None, Some(0)]);
+        assert_eq!(
+            program.to_string(),
+            indoc! {"
+                lambda %0:i32[4, 2], %1:i32[2][sharding={mesh<['x'=2:explicit]>, [{}]}] .
+                let %2:dimension<4> = const 4
+                    %3:i32[4, 2][sharding={mesh<['x'=2:explicit]>, [{'x'}, {}]}] = shard_map [
+                        mesh=['x'=2:manual],
+                        caller_mesh=['x'=2:explicit],
+                        input_shardings=[{mesh<['x'=2:manual]>, [{'x'}, {}]}, {mesh<['x'=2:manual]>, [{}]}],
+                        output_shardings=[{mesh<['x'=2:manual]>, [{'x'}, {}]}],
+                        manual_axes=['x'],
+                        global_input_types=[i32[4, 2][sharding={mesh<['x'=2:manual]>, [{'x'}, {}]}], i32[2][sharding={mesh<['x'=2:manual]>, [{}]}]],
+                        global_output_types=[i32[4, 2][sharding={mesh<['x'=2:explicit]>, [{'x'}, {}]}]],
+                    ] %0 %1 [
+                        body={
+                            lambda %0:i32[2, 2][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}], %1:i32[2][sharding={mesh<['x'=2:manual]>, [{}]}] .
+                            let %2:i32[2, 2][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}] = kernel_call [
+                                grid=[2:parallel],
+                                identities=[0, 0, 0, 0],
+                                identity_0_bounds=[0, 2),
+                                parameter_0=read-only i32[2, 2] [1, 2] InBounds,
+                                mapping_0={
+                                    lambda %0:dimension<batch ∈ [0, 2)> .
+                                    let %1:dimension<0> = const 0
+                                    in (%0, %1)
+                                },
+                                parameter_1=read-only i32[2] [2] InBounds,
+                                mapping_1={
+                                    lambda %0:dimension<batch ∈ [0, 2)> .
+                                    let %1:dimension<0> = const 0
+                                    in (%1)
+                                },
+                                parameter_2=write-only i32[2, 2] [1, 2] InBounds,
+                                mapping_2={
+                                    lambda %0:dimension<batch ∈ [0, 2)> .
+                                    let %1:dimension<0> = const 0
+                                    in (%0, %1)
+                                },
+                            ] %0 %1 [
+                                body={
+                                    lambda %0:ref<i32[1, 2]>, %1:ref<i32[2]>, %2:ref<i32[1, 2]>, %3:dimension<batch ∈ [0, 2)> .
+                                    let %4:i32[2] = reference_read [transforms=[index(axis=0, index=0)]] %0
+                                        %5:i32[2] = reference_read %1
+                                        %6:i32[2] = add %4 %5
+                                        () = reference_write [transforms=[index(axis=0, index=0)]] %2 %6
+                                    in ()
+                                },
+                            ]
+                            in (%2)
+                        },
+                    ]
+                in (%1, %3)
+            "}
+            .trim_end(),
+        );
     }
 
     #[test]
@@ -3100,6 +3560,34 @@ mod tests {
     }
 
     #[test]
+    fn test_stage_kernel_rejects_unqualified_definition() {
+        // A write-only output that the body never writes fails qualification. Its call declares no effect, so staging
+        // reports the failure instead of staging a call that simplification could delete.
+        let unwritten = KernelCallOperation::new(
+            Grid::new(vec![]).unwrap(),
+            vec![
+                whole_array_parameter(ArrayType::new_static(DataType::I32, [4]), KernelParameterAccess::WriteOnly)
+                    .unwrap(),
+            ],
+        )
+        .unwrap();
+        let unwritten: KernelDefinition = KernelDefinition::trace(unwritten, |_| Ok(())).unwrap();
+        let incomplete = ProgramError::custom(KernelInitializationError::IncompleteBody { parameter: 0 });
+        assert_eq!(Operation::stage_kernel_call(&unwritten).err(), Some(incomplete.clone()));
+        let mut error = None;
+        TracingContext::<Constant, Operation>::trace(
+            |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
+                error = stage_kernel(inputs[0].context(), &unwritten, &[]).err();
+                Ok::<_, ProgramError>(Vec::<Tracer<TracingContext<Constant, Operation>>>::new())
+            },
+            vec![Type::Array(ArrayType::scalar(DataType::I32))],
+        )
+        .unwrap();
+        assert_eq!(error, Some(incomplete.clone()));
+        assert_eq!(kernel_program(&unwritten, vec![]).err(), Some(incomplete));
+    }
+
+    #[test]
     fn test_stage_kernel_unused_outputs_preserve_assertions() {
         let logical = crate::kernels::tests::definition().operation().clone();
         let definition = KernelDefinition::<NoKernelExtension>::trace(logical, |(references, _)| {
@@ -3492,6 +3980,74 @@ mod tests {
             assert_eq!(output_types, vec![placed.clone()]);
             assert_eq!(program.instructions().len(), 1);
         }
+    }
+
+    #[test]
+    fn test_stage_kernel_with_fallback_qualification_assertion() {
+        // Stages a kernel that leaves its read-write input as it is, with an identity fallback. The windows of the
+        // `overlapping` kernel share elements, so its call declares an assertion beyond the staging budget, because
+        // the call alone cannot tell that the body never writes them. Verification within that budget discharges it.
+        // The `reversed` kernel copies its elements in place in an order that has no affine proof, so its
+        // qualification does not finish beyond the budget and its assertion remains. A kernel that reads scratch
+        // storage before writing it fails qualification at every budget, and is rejected with that failure whether
+        // or not its call declares the assertion.
+        let maximum = ryft_kernels::DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS;
+        let stage = |programs: usize, is_reversed: bool, reads_scratch: bool| {
+            let vector = ArrayType::new_static(DataType::F32, [programs + 1]);
+            let (block_extent, start) = if is_reversed {
+                (1, MappingExpression::Constant(programs) - MappingExpression::GridCoordinate(0))
+            } else {
+                (2, MappingExpression::GridCoordinate(0))
+            };
+            let call = mapped_call(
+                Grid::new(vec![GridAxis::parallel(programs)]).unwrap(),
+                vec![(
+                    vector.clone(),
+                    KernelParameterAccess::ReadWrite,
+                    ParameterWindow::ElementStarts {
+                        block_shape: vec![block_extent],
+                        boundary: BoundaryPolicy::InBounds,
+                        starts: vec![start],
+                    },
+                )],
+                vec![],
+            )
+            .unwrap();
+            let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+                if reads_scratch {
+                    ryft_kernels::scratch::<f32, _>(references[0].context(), [1], 4)?.read()?;
+                }
+                let block = references[0].read()?;
+                if is_reversed { references[0].write(&block) } else { Ok(()) }
+            })
+            .unwrap();
+            assert_eq!(definition.effects().classes().contains(EffectClass::OrderedAssertion), programs > maximum);
+            let mut fallback = ProgramBuilder::<Constant, Operation>::new();
+            let input = fallback.add_input(Type::Array(vector.clone()));
+            let fallback = fallback
+                .build::<Vec<Constant>, Vec<Constant>>(vec![input], vec![Placeholder], vec![Placeholder])
+                .unwrap();
+            TracingContext::<Constant, Operation>::trace(
+                |inputs: Vec<Tracer<TracingContext<Constant, Operation>>>| {
+                    stage_kernel_with_fallback(inputs[0].context(), &definition, &fallback, &inputs)
+                },
+                vec![Type::Array(vector)],
+            )
+            .map(|(output_types, program)| (output_types.len(), program.instructions().len()))
+        };
+        assert_eq!(stage(maximum, false, false), Ok((1, 1)));
+        assert_eq!(stage(maximum + 1, false, false), Ok((1, 1)));
+        assert_eq!(stage(maximum, true, false), Ok((1, 1)));
+        assert_eq!(
+            stage(maximum + 1, true, false),
+            Err(ProgramError::UnsupportedOperation {
+                message: "pure kernel fallback cannot replace observable kernel effects".to_owned(),
+            }),
+        );
+        let uninitialized =
+            "kernel instruction ^0[1] reads uninitialized elements of allocation at ^0[0] output 0".to_owned();
+        assert_eq!(stage(maximum, false, true).map_err(|error| error.to_string()), Err(uninitialized.clone()));
+        assert_eq!(stage(maximum + 1, false, true).map_err(|error| error.to_string()), Err(uninitialized));
     }
 
     #[test]
@@ -4132,7 +4688,9 @@ mod tests {
     fn test_select_kernels_in_shard_map() {
         // Builds a `shard_map` whose body applies a kernel to its local shard and returns that body and the program,
         // so that independently built equal programs can be compared. With `Some(request)`, the kernel also reshapes
-        // the value of its parameter, requesting a replicated output sharding when `request` is `true`.
+        // the value of its parameter, requesting a replicated output sharding when `request` is `true`, and reads
+        // the result back from a local reference, which keeps the reshape in the body. The result cannot be written
+        // to the parameter, because a parameter is physical and has no sharding.
         let build = |reshape: Option<bool>| {
             let mesh = LogicalMesh::new(vec![MeshAxis::new("device", 2, MeshAxisType::Manual).unwrap()]).unwrap();
             let sharding =
@@ -4155,7 +4713,9 @@ mod tests {
                             .with_output_sharding(request.then(|| Sharding::replicated(mesh.clone(), 1)));
                         let value = references[0].read()?;
                         let operation = ArrayIrOperation::Array(ArrayOperation::Reshape(operation));
-                        references[0].context().bind(operation, vec![], std::slice::from_ref(&value))?;
+                        let reshaped = references[0].context().bind(operation, vec![], std::slice::from_ref(&value))?;
+                        let local = references[0].context().bind(ReferenceNewOperation::new(), vec![], &reshaped)?;
+                        references[0].context().bind(ReferenceReadOperation::new(), vec![], &local)?;
                         references[0].write(&value)?;
                     }
                     Ok(())
@@ -4690,7 +5250,6 @@ mod tests {
         let operation = crate::kernels::tests::definition().operation().clone();
         let mut builder = CoreProgramBuilder::<ArrayIrValue<CoreArray>, PortableKernelOperation>::new();
         let reference = builder.add_input(operation.body_input_types()[0].clone());
-        let literal = builder.add_constant(ArrayIrValue::Array(CoreArray::scalar(40i32).unwrap()));
         let explicit = builder
             .add_instruction(
                 PortableKernelOperation::Portable(
@@ -4701,6 +5260,7 @@ mod tests {
                 None,
             )
             .unwrap()[0];
+        let literal = builder.add_constant(ArrayIrValue::Array(CoreArray::scalar(40i32).unwrap()));
         let sum = builder
             .add_instruction(
                 PortableKernelOperation::Portable(ArrayOperation::Add(AddOperation::<ArrayType>::new()).into()),
@@ -4723,9 +5283,9 @@ mod tests {
             definition.body().to_string(),
             indoc! {"
                 lambda %0:ref<i32[]> .
-                let %1:i32[] = const 40
-                    %2:i32[] = constant [value=2]
-                    %3:i32[] = add %1 %2
+                let %1:i32[] = constant [value=2]
+                    %2:i32[] = const 40
+                    %3:i32[] = add %2 %1
                     () = reference_write %0 %3
                 in ()
             "}
@@ -4736,9 +5296,9 @@ mod tests {
             staged.to_string(),
             indoc! {"
                 lambda %0:ref<i32[]> .
-                let %1:i32[] = constant [value=40]
-                    %2:i32[] = constant [value=2]
-                    %3:i32[] = add %1 %2
+                let %1:i32[] = constant [value=2]
+                    %2:i32[] = constant [value=40]
+                    %3:i32[] = add %2 %1
                     () = reference_write %0 %3
                 in ()
             "}

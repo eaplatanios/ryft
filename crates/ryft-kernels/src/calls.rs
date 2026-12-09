@@ -37,9 +37,14 @@
 //! Dynamic signatures are specialized before or after tracing. [`KernelParameter::from_refined_types`] fixes full array
 //! shapes before a body is traced, while [`KernelDefinition::specialize_grid`] and
 //! [`KernelDefinition::specialize_prefetch`] bind grid extents and scalar prefetched values of an existing definition
-//! without retracing its body. These functions and [`KernelDefinition::simplified`] produce a new definition that is
-//! validated again, so no validation remains attached to changed semantics. Construction and validation failures are
-//! reported as [`KernelError`]s.
+//! without retracing its body. These functions produce a new definition that is validated again, so no validation
+//! remains attached to changed semantics. Construction and validation failures are reported as [`KernelError`]s.
+//!
+//! A definition holds its body in simplified form. [`KernelDefinition::new`] removes dead work with
+//! [`Program::into_simplified`](ryft_core::Program::into_simplified) before it validates the body, so an instruction
+//! that has no observable consequence and whose results nothing uses is never part of a kernel. Validation,
+//! qualification, interpretation, scheduling, serialization, semantic keys, and every compiler adapter therefore see
+//! the same instructions, and none of them depends on whether a caller simplified the body first.
 //!
 //! # Semantic Keys
 //!
@@ -74,6 +79,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::grids::{Grid, GridError, SerializedGridAxis};
+use crate::initialization::may_exceed_qualification_limit;
+use crate::interpretation::DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS;
 use crate::mappings::{BlockMapping, BlockMappingError, BoundaryPolicy};
 use crate::operations::{KernelExtension, KernelOperation, NoKernelExtension};
 use crate::serialization::{KernelSerializationError, encode_semantic_key};
@@ -439,8 +446,16 @@ pub const KERNEL_CALL_OPERATION_NAME: &str = "kernel_call";
 /// placed input is the local shard that one device can run the kernel on is decided where a kernel is compiled for a
 /// backend and not here.
 ///
-/// The call declares an [`EffectClass::OrderedAssertion`] of its own whenever any of the following conditions may
-/// cause specialization, qualification, or window evaluation to fail.
+/// The effects of a call describe a qualified definition. Staging through
+/// [`KernelCallFamily::stage_kernel_call`](crate::authoring::KernelCallFamily::stage_kernel_call) (and therefore
+/// [`KernelCallContext::call_kernel`](crate::authoring::KernelCallContext::call_kernel) and
+/// [`call_kernel_in`](crate::authoring::call_kernel_in)) verifies the definition with
+/// [`verify_kernel_call`](crate::authoring::verify_kernel_call) first, which rejects every launch that fails static
+/// qualification (e.g., a write-only output that the body never writes). A builder that places a hand-built
+/// [`KernelCallOperation`] or [`KernelDefinition`] in a program directly must call
+/// [`verify_kernel_call`](crate::authoring::verify_kernel_call) itself, because the call declares no effect for such a
+/// failure. On a verified definition, the call declares an [`EffectClass::OrderedAssertion`] of its own whenever any
+/// of the following conditions may cause specialization, launch-time qualification, or window evaluation to fail.
 ///
 ///   - A mapping program has an assertion effect (e.g., a division by a prefetched dimension that may be zero).
 ///   - A scalar prefetched value is converted to a dimension, which fails for a negative or out-of-bounds value even
@@ -448,11 +463,21 @@ pub const KERNEL_CALL_OPERATION_NAME: &str = "kernel_call";
 ///   - The grid retains an unspecialized dynamic extent, or an empty grid accompanies a non-empty write-only output.
 ///   - A parameter's [`BlockMapping`] cannot prove from the grid extents, the mapping output bounds, and the full
 ///     array shape that [`BlockMapping::evaluate`] succeeds for every grid point.
+///   - Static qualification may run out of [`DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS`], the budget that
+///     staging verifies with, because the grid has more points than that and qualifying a parameter enumerates them,
+///     or because the launch has more carry cases than that (refer to
+///     [`validate_kernel_initialization`](crate::initialization::validate_kernel_initialization)). The call alone
+///     decides this, so every read-write parameter counts as one that the body writes non-atomically, and a call may
+///     declare the assertion although the qualification of its definition finishes. Staging cannot decide such a
+///     call, and a consumer with a larger budget may still find that it fails. A consumer that verifies the definition
+///     discharges this assertion, so the effects of a [`VerifiedKernel`](crate::compilation::VerifiedKernel) exclude
+///     it.
 ///
 /// Such a failure is observable even when the results of the call are unused, so simplification retains the call and
 /// preserves its order relative to other ordered effects. A call whose mapping programs are total, that converts no
-/// scalar prefetched value, and whose windows are proven (e.g., whole array windows, or tiles whose grid fits the
-/// array) declares no effect, so it is eliminated like pure work when its body is pure as well.
+/// scalar prefetched value, whose windows are proven (e.g., whole array windows, or tiles whose grid fits the array),
+/// and whose qualification cannot run out of the staging budget by the last condition declares no effect, so it is
+/// eliminated like pure work when its body is pure as well.
 /// [`KernelDefinition::effects`] combines these effects with those of the body.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct KernelCallOperation {
@@ -1000,7 +1025,7 @@ impl KernelCallOperation {
 
     /// Returns the effect classes of the mapping programs together with those of converting each scalar prefetched
     /// value to a dimension. These cover every failure that [`Self::specialize_prefetch`] can raise, and
-    /// [`Operation::effects`] adds grid and window checks to them.
+    /// [`Self::effect_classes`] adds grid and window checks to them.
     pub(crate) fn mapping_program_effects(&self) -> EffectClasses {
         let initial = if self.parameters.is_empty() && !self.prefetch_types.is_empty() {
             DimensionFromScalarOperation::new(DimensionVariable::new("prefetch", DimensionBounds::unbounded()).into())
@@ -1019,6 +1044,43 @@ impl KernelCallOperation {
                 },
             )
         })
+    }
+
+    /// Returns the effect classes of this call itself, which exclude those of its body. `is_verified` states that
+    /// static qualification of the definition of this call has succeeded, which discharges the assertion that the
+    /// call otherwise declares for a qualification that may run out of the staging budget. The assertions of the
+    /// mappings, the scalar prefetch conversions, and the launch-time grid and window checks remain, because they
+    /// depend on values that qualification does not have.
+    pub(crate) fn effect_classes(&self, is_verified: bool) -> EffectClasses {
+        // The mappings of every grid point run before its body, after every scalar prefetched value is converted to a
+        // dimension, and launch qualification and window evaluation check the grid and every selected window against
+        // its full array. A failure of any of these is observable even when the results of the call are unused, so
+        // their assertions belong to the call itself. Static qualification failures need no assertion here, because
+        // staging rejects them through `verify_kernel_call`, unless qualification may run out of the staging budget
+        // first. A consumer with a larger budget can then still find such a failure, so the call keeps an assertion
+        // until one verifies it. The body effects reach the call through its attached computation region, and a
+        // mapping has no references, so the reference state of the body stays the only state of the call.
+        let classes = self.mapping_program_effects();
+        let grid_extents = self.grid.axes().iter().map(|axis| axis.extent().clone()).collect::<Vec<_>>();
+        let has_dynamic_grid = grid_extents.iter().any(|extent| matches!(extent, Dimension::Dynamic(_)));
+        let has_uncovered_empty_launch = grid_extents.contains(&Dimension::Static(0))
+            && self.parameters.iter().any(|parameter| {
+                parameter.access == KernelParameterAccess::WriteOnly
+                    && parameter.r#type.static_shape().is_none_or(|shape| !shape.dimensions().contains(&0))
+            });
+        let has_partial_windows = self
+            .parameters
+            .iter()
+            .any(|parameter| !parameter.mapping.has_total_windows_for_grid(&grid_extents, parameter.r#type.shape()));
+        if has_dynamic_grid
+            || has_uncovered_empty_launch
+            || has_partial_windows
+            || (!is_verified && may_exceed_qualification_limit(self, DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS))
+        {
+            classes.union(EffectClasses::single(EffectClass::OrderedAssertion))
+        } else {
+            classes
+        }
     }
 
     /// Encodes this [`KernelCallOperation`] into its [`SerializedKernelCallOperation`] wire representation using
@@ -1166,27 +1228,7 @@ impl Operation for KernelCallOperation {
     }
 
     fn effects(&self) -> Cow<'_, Effects> {
-        // The mappings of every grid point run before its body, after every scalar prefetched value is converted to a
-        // dimension, and launch qualification and window evaluation check the grid and every selected window against
-        // its full array. A failure of any of these is observable even when the results of the call are unused, so
-        // their assertions belong to the call itself. The body effects reach the call through its attached computation
-        // region, and a mapping has no references, so the reference state of the body stays the only state of the
-        // call.
-        let mut classes = self.mapping_program_effects();
-        let grid_extents = self.grid.axes().iter().map(|axis| axis.extent().clone()).collect::<Vec<_>>();
-        let has_dynamic_grid = grid_extents.iter().any(|extent| matches!(extent, Dimension::Dynamic(_)));
-        let has_uncovered_empty_launch = grid_extents.contains(&Dimension::Static(0))
-            && self.parameters.iter().any(|parameter| {
-                parameter.access == KernelParameterAccess::WriteOnly
-                    && parameter.r#type.static_shape().is_none_or(|shape| !shape.dimensions().contains(&0))
-            });
-        let has_partial_windows = self
-            .parameters
-            .iter()
-            .any(|parameter| !parameter.mapping.has_total_windows_for_grid(&grid_extents, parameter.r#type.shape()));
-        if has_dynamic_grid || has_uncovered_empty_launch || has_partial_windows {
-            classes = classes.union(EffectClasses::single(EffectClass::OrderedAssertion));
-        }
+        let classes = self.effect_classes(false);
         if classes.is_empty() { Cow::Borrowed(Effects::empty()) } else { Cow::Owned(Effects::explicit(classes)) }
     }
 
@@ -1316,8 +1358,8 @@ pub type KernelTracer<Extension = NoKernelExtension> =
 /// independent of the version of serialized kernel sources and of adapter artifact and executable persistence versions.
 pub const KERNEL_KEY_VERSION: u32 = 1;
 
-/// Immutable body and its validated logical call boundary. Rewrites produce a new [`FlatProgram`] and must construct
-/// a new definition so reference validation cannot remain attached to changed semantics.
+/// Immutable simplified body and its validated logical call boundary. Rewrites produce a new [`FlatProgram`] and must
+/// construct a new definition so reference validation cannot remain attached to changed semantics.
 ///
 /// This boundary validation does not yet grant execution, because initialization, output coverage, and parallel races
 /// are checked by the kernel execution verifier (i.e., [`VerifiedKernel`](crate::compilation::VerifiedKernel)). The
@@ -1338,19 +1380,25 @@ impl<Extension> KernelDefinition<Extension>
 where
     Extension: ReferenceAccessOperation<Type = ArrayIrType, Transform = ArrayReferenceTransform>,
 {
-    /// Validates the actual body and its call interface before retaining either. Reference constants, reference
-    /// outputs, undeclared accesses, incompatible block types, and [`shard_map`](ryft_core::ShardMapOperation)
-    /// instructions anywhere in the attached region closure of the body fail before a definition becomes observable.
+    /// Simplifies `body` with [`Program::into_simplified`](ryft_core::Program::into_simplified) and validates the
+    /// result and its call interface before retaining either. Simplification removes dead work, which is every
+    /// instruction that has no observable consequence and whose results nothing uses, and it keeps observable effects
+    /// and their relative order, including reference accesses whose results are unused. The definition holds only the
+    /// simplified body, so dead work is neither validated nor reported. Reference constants, reference outputs,
+    /// undeclared accesses, incompatible block types, and [`shard_map`](ryft_core::ShardMapOperation) instructions
+    /// anywhere in the attached region closure of the simplified body fail before a definition becomes observable.
     ///
     /// # Errors
     ///
-    /// Returns [`KernelError::UnsupportedOperation`] for a `shard_map` in the body, [`KernelError::Type`] when the body
-    /// interface does not match the call signature, and [`KernelError::Validation`] when [`validate_kernel_body`]
-    /// rejects the reference accesses of the body.
+    /// Returns [`KernelError::Program`] when simplification fails, [`KernelError::UnsupportedOperation`] for a
+    /// `shard_map` in the simplified body, [`KernelError::Type`] when the body interface does not match the call
+    /// signature, and [`KernelError::Validation`] when [`validate_kernel_body`] rejects the reference accesses of the
+    /// simplified body.
     pub fn new(
         operation: KernelCallOperation,
         body: FlatProgram<EagerContext<ArrayIrValue<Array>, KernelOperation<Extension>>>,
     ) -> Result<Self, KernelError> {
+        let body = body.into_simplified()?;
         let references = operation.validate_body(body.entry_region_ref())?;
         Ok(Self { operation, body, references })
     }
@@ -1403,6 +1451,31 @@ where
         )?;
         Self::new(operation, body.into_flat_program())
     }
+
+    /// Returns this definition with `access` as the declared access of the parameter at `index` and the same body,
+    /// which is validated against the new declaration. This changes the functional signature of the call (refer to
+    /// [`KernelCallOperation`]). For example, a read-write parameter that the body only reads may be declared
+    /// read-only, which removes its result, because that result is its input.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelError::Type`] when `index` is not a parameter of the call, and the errors of [`Self::new`]
+    /// when the body does not conform to `access` (e.g., when it writes a parameter that becomes read-only).
+    pub fn with_parameter_access(&self, index: usize, access: KernelParameterAccess) -> Result<Self, KernelError> {
+        let call = &self.operation;
+        let mut parameters = call.parameters.clone();
+        let parameter = parameters
+            .get_mut(index)
+            .ok_or_else(|| TypeError::invalid(format!("`{KERNEL_CALL_OPERATION_NAME}` has no parameter {index}")))?;
+        *parameter = parameter.clone().with_access(access);
+        let operation = KernelCallOperation::from_parts(
+            call.grid.clone(),
+            parameters,
+            call.prefetch_types.clone(),
+            call.coordinate_types.clone(),
+        )?;
+        Self::new(operation, self.body.clone())
+    }
 }
 
 impl<Extension: Operation<Type = ArrayIrType>> KernelDefinition<Extension> {
@@ -1426,11 +1499,15 @@ impl<Extension: Operation<Type = ArrayIrType>> KernelDefinition<Extension> {
 
     /// Returns the observable effects of one application of this definition, which is the authoritative summary for
     /// every consumer that decides whether a call may be eliminated, replaced, or reordered (e.g., a pure fallback
-    /// or a compiler embedding). It combines the effects of the call itself (refer to [`KernelCallOperation`], whose
-    /// mappings, scalar prefetch conversions, and window checks may fail) with those of the body, which is exactly
-    /// what an enclosing program derives for an instruction that applies the call. The reference state of the body is
-    /// local to the call and appears as [`EffectClass::OrderedState`] without an explicit declaration, which is the
-    /// state that an embedding may discharge at the call boundary.
+    /// or a compiler embedding). Like the effects of its call, they describe a definition that passes
+    /// [`verify_kernel_call`](crate::authoring::verify_kernel_call). It combines the effects of the call itself (refer
+    /// to [`KernelCallOperation`], whose mappings, scalar prefetch conversions, and window checks may fail) with those
+    /// of the body, which is exactly what an enclosing program derives for an instruction that applies the call. The
+    /// reference state of the body is local to the call and appears as [`EffectClass::OrderedState`] without an
+    /// explicit declaration, which is the state that an embedding may discharge at the call boundary. A consumer
+    /// that holds a [`VerifiedKernel`](crate::compilation::VerifiedKernel) of this definition uses
+    /// [`VerifiedKernel::effects`](crate::compilation::VerifiedKernel::effects) instead, which excludes the assertion
+    /// that verification discharges.
     pub fn effects(&self) -> EffectsSummary {
         self.operation.effects().summary().union(self.body.effects())
     }
@@ -1488,17 +1565,6 @@ where
         inputs.extend(values.iter().cloned().map(|value| builder.add_constant(ArrayIrValue::Array(value))));
         let outputs = builder.splice_program(&self.body, &inputs)?;
         Self::new(operation, builder.build(outputs, vec![Placeholder; remaining], vec![])?)
-    }
-
-    /// Removes dead work with the existing program simplifier and validates the resulting body boundary again.
-    /// Observable effects and their relative order survive, including reference writes whose results are unused.
-    /// This returns a new definition, and any previous executable verification applies only to the original definition.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`KernelError::Program`] when simplification fails, and the errors of [`Self::new`].
-    pub fn simplified(&self) -> Result<Self, KernelError> {
-        Self::new(self.operation.clone(), self.body.clone().into_simplified()?)
     }
 }
 
@@ -1619,24 +1685,25 @@ mod tests {
     use indoc::{formatdoc, indoc};
     use pretty_assertions::assert_eq;
     use ryft_core::{
-        ArrayOperation, ArrayReferenceTransformIndex, AtomId, AxisError, COMPOSITE_OPERATION_NAME,
+        AddOperation, ArrayOperation, ArrayReferenceTransformIndex, AtomId, AxisError, COMPOSITE_OPERATION_NAME,
         COMPOSITE_TRANSPOSE_OPERATION_NAME, CompositeAttribute, CompositeJvpRule, CompositeKey, CompositeOperation,
         CompositeTransposeOperation, ConditionOperation, ConstantOperation, Context, CustomCallAttribute,
         CustomCallOperation, CustomRuleDefinition, CustomRuleRegistration, DIMENSION_DIV_OPERATION_NAME,
         DIMENSION_FROM_SCALAR_OPERATION_NAME, DimensionError, DimensionMulOperation, DimensionValue,
         GUARD_OPERATION_NAME, GatherDimensionNumbers, GatherMode, GatherOperation, GuardOperation, Layout,
-        MAX_DIMENSION_EXTENT, Memory, MeshAxis, MeshAxisType, NamedComposite, NothingSavable, Provenance,
-        ProvenanceScope, REFERENCE_READ_OPERATION_NAME, REFERENCE_WRITE_OPERATION_NAME, REMATERIALIZE_OPERATION_NAME,
-        ReduceOperation, ReductionKind, ReferenceRead, ReferenceReadOperation, ReferenceWrite, ReferenceWriteOperation,
-        RegionId, RematerializeOperation, ReshapeOperation, ResidualPolicyReference, SHARD_MAP_OPERATION_NAME,
-        ScatterDimensionNumbers, ScatterMode, ScatterOperation, ScatterReductionKind, Shape, ShardMapBoundary,
-        ShardMapOperation, ShardingDimension, TiledLayout, UnreducedKind, ZeroOperation,
+        MAX_DIMENSION_EXTENT, Memory, MeshAxis, MeshAxisType, NamedComposite, NothingSavable, PrintOperation,
+        Provenance, ProvenanceScope, REFERENCE_READ_OPERATION_NAME, REFERENCE_WRITE_OPERATION_NAME,
+        REMATERIALIZE_OPERATION_NAME, ReduceOperation, ReductionKind, ReferenceFreezeOperation, ReferenceRead,
+        ReferenceReadOperation, ReferenceWrite, ReferenceWriteOperation, RegionId, RematerializeOperation,
+        ReshapeOperation, ResidualPolicyReference, SHARD_MAP_OPERATION_NAME, ScatterDimensionNumbers, ScatterMode,
+        ScatterOperation, ScatterReductionKind, Shape, ShardMapBoundary, ShardMapOperation, ShardingDimension,
+        TiledLayout, UnreducedKind, ZeroOperation,
     };
 
     use crate::authoring::{MappingExpression, ParameterWindow, mapped_call, whole_array_parameter};
     use crate::grids::{GridAxis, GridExecution};
     use crate::initialization::KernelInitializationError;
-    use crate::memory::{MaskedStoreOperation, WindowMaskOperation};
+    use crate::memory::{MaskedStoreOperation, ScratchOperation, WindowMaskOperation};
     use crate::operations::tests::TestExtension;
     use crate::serialization::KernelSerializationError;
 
@@ -3297,6 +3364,56 @@ mod tests {
     }
 
     #[test]
+    fn test_kernel_call_operation_effects_qualification_limit() {
+        let assertion = Effects::explicit(EffectClasses::single(EffectClass::OrderedAssertion));
+
+        // Every grid point selects the element after its coordinate, which leaves the first element out, so no
+        // separable tiling proof describes the windows and qualifying a write-only output enumerates the grid.
+        let shifted = |programs: usize, access: KernelParameterAccess| {
+            mapped_call(
+                Grid::new(vec![GridAxis::parallel(programs)]).unwrap(),
+                vec![(
+                    ArrayType::new_static(DataType::I32, vec![programs + 1]),
+                    access,
+                    ParameterWindow::ElementStarts {
+                        block_shape: vec![1],
+                        boundary: BoundaryPolicy::InBounds,
+                        starts: vec![MappingExpression::GridCoordinate(0) + MappingExpression::Constant(1)],
+                    },
+                )],
+                vec![],
+            )
+            .unwrap()
+        };
+        let maximum = DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS;
+        let programs = maximum + 1;
+        let unwritten = shifted(programs, KernelParameterAccess::WriteOnly);
+        assert_eq!(unwritten.parameters()[0].mapping().tiling_axes(), None);
+
+        // A grid within the staging budget is qualified when its call is staged, so its call is pure, and so is a call
+        // whose parameters are never enumerated, like an input with affine windows that do not overlap. A grid beyond
+        // the budget whose qualification enumerates it keeps an assertion.
+        assert_eq!(shifted(maximum, KernelParameterAccess::WriteOnly).effects().as_ref(), Effects::empty());
+        assert_eq!(shifted(programs, KernelParameterAccess::ReadOnly).effects().as_ref(), Effects::empty());
+        assert_eq!(shifted(programs, KernelParameterAccess::ReadWrite).effects().as_ref(), Effects::empty());
+        assert_eq!(unwritten.effects().as_ref(), &assertion);
+
+        // The body never writes its output, which qualification reports once its budget covers the grid. Staging
+        // cannot tell, so the unused call survives simplification and fails where it is interpreted.
+        let definition: KernelDefinition = KernelDefinition::trace(unwritten, |_| Ok(())).unwrap();
+        let limit = ProgramError::custom(KernelInitializationError::QualificationLimit { programs, maximum });
+        assert_eq!(definition.interpret(vec![], maximum), Err(limit.clone()));
+        assert_eq!(
+            definition.interpret(vec![], programs),
+            Err(ProgramError::custom(KernelInitializationError::IncompleteBody { parameter: 0 })),
+        );
+        let program = unused_call_program(&definition);
+        let simplified = program.clone().into_simplified().unwrap();
+        assert_eq!(simplified.to_string(), program.to_string());
+        assert_eq!(simplified.interpret(vec![]), Err(limit));
+    }
+
+    #[test]
     fn test_kernel_call_operation_rename_type_identities() {
         // Identity renaming on a static call preserves its signature and rendering.
         let static_call = copy_definition().operation().clone();
@@ -3517,6 +3634,111 @@ mod tests {
     }
 
     #[test]
+    fn test_kernel_definition_new_simplifies_bodies() {
+        // The unused `zero` and the unused sum of the value that is read are dead work, and the read stays because a
+        // reference access is observable.
+        let operation = copy_definition().operation().clone();
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+        let input = builder.add_input(operation.parameters()[0].body_type());
+        let output = builder.add_input(operation.parameters()[1].body_type());
+        builder
+            .add_instruction(
+                ArrayIrOperation::from(ArrayOperation::Zero(ZeroOperation::new(ArrayType::scalar(DataType::I32)))),
+                vec![],
+                vec![],
+                None,
+            )
+            .unwrap();
+        let initial = builder.add_constant(ArrayIrValue::Array(Array::scalar(9i32).unwrap()));
+        builder
+            .add_instruction(ReferenceWriteOperation::new(), vec![], vec![output, initial], None)
+            .unwrap();
+        let value = builder.add_instruction(ReferenceReadOperation::new(), vec![], vec![input], None).unwrap()[0];
+        builder
+            .add_instruction(
+                ArrayIrOperation::from(ArrayOperation::Add(AddOperation::new())),
+                vec![],
+                vec![value, value],
+                None,
+            )
+            .unwrap();
+        builder.add_instruction(ReferenceWriteOperation::new(), vec![], vec![output, value], None).unwrap();
+        let body = builder.build(vec![], vec![Placeholder; 2], vec![]).unwrap();
+        assert_eq!(
+            body.to_string(),
+            indoc! {"
+                lambda %0:ref<i32[]>, %1:ref<i32[]> .
+                let %2:i32[] = zero [type=i32[]]
+                    %3:i32[] = const 9
+                    () = reference_write %1 %3
+                    %4:i32[] = reference_read %0
+                    %5:i32[] = add %4 %4
+                    () = reference_write %1 %4
+                in ()"},
+        );
+        let definition = KernelDefinition::new(operation.clone(), body.clone()).unwrap();
+        assert_eq!(
+            definition.body().to_string(),
+            indoc! {"
+                lambda %0:ref<i32[]>, %1:ref<i32[]> .
+                let %2:i32[] = const 9
+                    () = reference_write %1 %2
+                    %3:i32[] = reference_read %0
+                    () = reference_write %1 %3
+                in ()"},
+        );
+        assert_eq!(definition.body().interface(), body.interface());
+        assert_eq!(definition.body().effects(), body.effects());
+        let input = Array::scalar(17i32).unwrap();
+        assert_eq!(definition.interpret(vec![input.clone()], 1), Ok(vec![input]));
+
+        // A body that a caller simplified first, and the body of a definition, give the same definition.
+        let simplified = body.into_simplified().unwrap();
+        assert_eq!(simplified.to_string(), definition.body().to_string());
+        for body in [simplified, definition.body().clone()] {
+            let rebuilt = KernelDefinition::new(operation.clone(), body).unwrap();
+            assert_eq!(rebuilt.body().to_string(), definition.body().to_string());
+            assert_eq!(rebuilt.semantic_key().unwrap(), definition.semantic_key().unwrap());
+        }
+    }
+
+    #[test]
+    fn test_kernel_definition_new_keeps_instruction_order() {
+        // The mask of the scratch is taken before the scratch is frozen and is written afterward. Taking the mask
+        // declares no reference access, so only its position keeps it ahead of the instruction that consumes the
+        // scratch, and a definition that moved it to its first use would be rejected.
+        let operation = KernelCallOperation::new(
+            Grid::new(vec![]).unwrap(),
+            vec![
+                whole_array_parameter(ArrayType::new_static(DataType::Boolean, [2]), KernelParameterAccess::WriteOnly)
+                    .unwrap(),
+            ],
+        )
+        .unwrap();
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+        let output = builder.add_input(operation.body_input_types()[0].clone());
+        let scratch = builder
+            .add_instruction(
+                ScratchOperation::new(ArrayType::new_static(DataType::F32, [2]), 4).unwrap(),
+                vec![],
+                vec![],
+                None,
+            )
+            .unwrap()[0];
+        let initial = builder.add_constant(ArrayIrValue::Array(Array::vector(vec![1f32, 2.0]).unwrap()));
+        builder
+            .add_instruction(ReferenceWriteOperation::new(), vec![], vec![scratch, initial], None)
+            .unwrap();
+        let mask = builder.add_instruction(WindowMaskOperation::new(), vec![], vec![scratch], None).unwrap()[0];
+        builder.add_instruction(ReferenceFreezeOperation::new(), vec![], vec![scratch], None).unwrap();
+        builder.add_instruction(ReferenceWriteOperation::new(), vec![], vec![output, mask], None).unwrap();
+        let body = builder.build(vec![], vec![Placeholder], vec![]).unwrap();
+        let definition = KernelDefinition::new(operation, body.clone()).unwrap();
+        assert_eq!(definition.body().to_string(), body.to_string());
+        assert_eq!(definition.interpret(vec![], 1), Ok(vec![Array::vector(vec![true, true]).unwrap()]));
+    }
+
+    #[test]
     fn test_kernel_definition_new_rejects_shard_maps() {
         // A kernel body runs on one device, so a `shard_map` anywhere in the attached region closure of its body is
         // rejected, whether it is applied in the body itself or inside a nested region.
@@ -3543,10 +3765,10 @@ mod tests {
 
         // Scalar copy kernel whose body also runs `apply` on a constant of the placed type `r#type` between its read
         // and its write. Kernel parameters are physical, so only such a constant can have the global type of a
-        // `shard_map` boundary.
+        // `shard_map` boundary. The body prints the result of `apply`, which keeps it live.
         fn definition(
             r#type: &ArrayType,
-            apply: impl FnOnce(&mut ProgramBuilder<ArrayIrValue<Array>, KernelOperation>, AtomId),
+            apply: impl FnOnce(&mut ProgramBuilder<ArrayIrValue<Array>, KernelOperation>, AtomId) -> AtomId,
         ) -> (Result<KernelDefinition, KernelError>, RegionId) {
             let scalar = ArrayType::scalar(DataType::I32);
             let operation = KernelCallOperation::new(
@@ -3563,7 +3785,9 @@ mod tests {
             let value = builder.add_instruction(ReferenceReadOperation::new(), vec![], vec![input], None).unwrap()[0];
             let placed =
                 builder.add_constant(ArrayIrValue::Array(Array::from_elements(r#type.clone(), &[0i32]).unwrap()));
-            apply(&mut builder, placed);
+            let result = apply(&mut builder, placed);
+            let print = ArrayOperation::<Array>::Print(PrintOperation::new("result"));
+            builder.add_instruction(print, vec![], vec![result], None).unwrap();
             builder.add_instruction(ReferenceWriteOperation::new(), vec![], vec![output, value], None).unwrap();
             let body = builder.build(vec![], vec![Placeholder; 2], vec![]).unwrap();
             let entry = body.entry_region_ref().id();
@@ -3582,7 +3806,7 @@ mod tests {
             let body = builder.import_program(body);
             builder
                 .add_instruction(ArrayIrOperation::ShardMap(operation), vec![body], vec![value], None)
-                .unwrap();
+                .unwrap()[0]
         });
         let error = result.unwrap_err();
         assert_eq!(
@@ -3635,7 +3859,7 @@ mod tests {
                     vec![predicate, value],
                     None,
                 )
-                .unwrap();
+                .unwrap()[0]
         });
         assert_eq!(
             result.unwrap_err(),
@@ -3765,6 +3989,38 @@ mod tests {
                 let () = reference_write %1 %3
                 in ()"},
         );
+    }
+
+    #[test]
+    fn test_kernel_definition_with_parameter_access() {
+        // The body of a copy only reads its source, which may therefore be declared with or without a result.
+        let copy = copy_definition();
+        assert_eq!(copy.operation().output_types().len(), 1);
+        let aliased = copy.with_parameter_access(0, KernelParameterAccess::ReadWrite).unwrap();
+        assert_eq!(aliased.operation().parameters()[0].access(), KernelParameterAccess::ReadWrite);
+        assert_eq!(aliased.operation().input_types(), copy.operation().input_types());
+        assert_eq!(aliased.operation().output_types().len(), 2);
+        assert_eq!(aliased.operation().coordinate_types(), copy.operation().coordinate_types());
+        assert_eq!(aliased.body().to_string(), copy.body().to_string());
+        assert_eq!(aliased.mutated_inputs(), vec![false]);
+        let restored = aliased.with_parameter_access(0, KernelParameterAccess::ReadOnly).unwrap();
+        assert_eq!(restored.operation(), copy.operation());
+        assert_eq!(restored.semantic_key().unwrap(), copy.semantic_key().unwrap());
+
+        // The body writes its destination, which a read-only declaration does not admit.
+        assert!(matches!(
+            copy.with_parameter_access(1, KernelParameterAccess::ReadOnly),
+            Err(KernelError::Validation(KernelValidationError::DisallowedAccess {
+                input_index: 1,
+                access: KernelParameterAccess::ReadOnly,
+                mode: ReferenceAccessMode::Write,
+                ..
+            })),
+        ));
+        assert!(matches!(
+            copy.with_parameter_access(2, KernelParameterAccess::ReadOnly),
+            Err(KernelError::Type(error)) if error.to_string() == "`kernel_call` has no parameter 2",
+        ));
     }
 
     #[test]
@@ -3944,57 +4200,6 @@ mod tests {
     }
 
     #[test]
-    fn test_kernel_definition_simplified() {
-        let operation = copy_definition().operation().clone();
-        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
-        let input = builder.add_input(operation.parameters()[0].body_type());
-        let output = builder.add_input(operation.parameters()[1].body_type());
-        builder
-            .add_instruction(
-                ArrayIrOperation::from(ArrayOperation::Zero(ZeroOperation::new(ArrayType::scalar(DataType::I32)))),
-                vec![],
-                vec![],
-                None,
-            )
-            .unwrap();
-        let initial = builder.add_constant(ArrayIrValue::Array(Array::scalar(9i32).unwrap()));
-        builder
-            .add_instruction(ReferenceWriteOperation::new(), vec![], vec![output, initial], None)
-            .unwrap();
-        let value = builder.add_instruction(ReferenceReadOperation::new(), vec![], vec![input], None).unwrap()[0];
-        builder.add_instruction(ReferenceWriteOperation::new(), vec![], vec![output, value], None).unwrap();
-        let definition =
-            KernelDefinition::new(operation, builder.build(vec![], vec![Placeholder; 2], vec![]).unwrap()).unwrap();
-        let simplified = definition.simplified().unwrap();
-        assert_eq!(
-            definition.body().to_string(),
-            indoc! {"
-                lambda %0:ref<i32[]>, %1:ref<i32[]> .
-                let %2:i32[] = zero [type=i32[]]
-                    %3:i32[] = const 9
-                    () = reference_write %1 %3
-                    %4:i32[] = reference_read %0
-                    () = reference_write %1 %4
-                in ()"},
-        );
-        assert_eq!(
-            simplified.body().to_string(),
-            indoc! {"
-                lambda %0:ref<i32[]>, %1:ref<i32[]> .
-                let %2:i32[] = const 9
-                    () = reference_write %1 %2
-                    %3:i32[] = reference_read %0
-                    () = reference_write %1 %3
-                in ()"},
-        );
-        assert_eq!(simplified.body().interface(), definition.body().interface());
-        assert_eq!(simplified.body().effects(), definition.body().effects());
-        let input = Array::scalar(17i32).unwrap();
-        assert_eq!(simplified.interpret(vec![input.clone()], 1), Ok(vec![input]));
-        assert_eq!(simplified.simplified().unwrap().semantic_key().unwrap(), simplified.semantic_key().unwrap());
-    }
-
-    #[test]
     fn test_kernel_definition_semantic_key() {
         let first = dynamic_definition("first", 4, true);
         let renamed = dynamic_definition("second", 4, true);
@@ -4153,8 +4358,9 @@ mod tests {
 
     #[test]
     fn test_kernel_definition_semantic_key_shardings() {
-        // Builds a kernel without parameters whose body reshapes an `f32[4]` constant that carries `sharding`. Kernel
-        // parameters are physical, so a sharding can only appear on such a body value.
+        // Builds a kernel without parameters whose body reshapes an `f32[4]` constant that carries `sharding` and
+        // prints the result, which keeps it live. Kernel parameters are physical, so a sharding can only appear on such
+        // a body value.
         let definition = |sharding: Option<Sharding>| {
             let r#type = ArrayType::new_static(DataType::F32, [4]).with_sharding(sharding).unwrap();
             let call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), vec![]).unwrap();
@@ -4162,7 +4368,9 @@ mod tests {
             let shape = r#type.shape().clone();
             let value = builder.add_constant(ArrayIrValue::Array(Array::from_elements(r#type, &[0.0f32; 4]).unwrap()));
             let reshape = ArrayOperation::<Array>::Reshape(ReshapeOperation::new(shape.clone(), shape));
-            builder.add_instruction(reshape, vec![], vec![value], None).unwrap();
+            let reshaped = builder.add_instruction(reshape, vec![], vec![value], None).unwrap()[0];
+            let print = ArrayOperation::<Array>::Print(PrintOperation::new("reshaped"));
+            builder.add_instruction(print, vec![], vec![reshaped], None).unwrap();
             KernelDefinition::new(call, builder.build(vec![], vec![], vec![]).unwrap()).unwrap()
         };
         let mesh = |name: &str, size: usize, r#type: MeshAxisType| {
@@ -4207,7 +4415,8 @@ mod tests {
     #[test]
     fn test_kernel_definition_semantic_key_output_shardings() {
         // Builds a kernel without parameters whose body reduces an `f32[4, 2]` constant sharded along `x` over its
-        // first axis with `operation`. Kernel parameters are physical, so only a body value can be sharded.
+        // first axis with `operation` and prints the result, which keeps it live. Kernel parameters are physical, so
+        // only a body value can be sharded.
         let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Explicit).unwrap()]).unwrap();
         let definition = |operation: ReduceOperation| {
             let sharding =
@@ -4218,9 +4427,11 @@ mod tests {
             let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
             let input = Array::from_elements(input_type, &[0.0f32; 8]).unwrap();
             let input = builder.add_constant(ArrayIrValue::Array(input));
-            builder
+            let reduced = builder
                 .add_instruction(ArrayOperation::<Array>::Reduce(operation), vec![], vec![input], None)
-                .unwrap();
+                .unwrap()[0];
+            let print = ArrayOperation::<Array>::Print(PrintOperation::new("reduced"));
+            builder.add_instruction(print, vec![], vec![reduced], None).unwrap();
             KernelDefinition::new(call, builder.build(vec![], vec![], vec![]).unwrap()).unwrap()
         };
         let reduce = || ReduceOperation::new(vec![0], ReductionKind::Sum);
@@ -4246,11 +4457,15 @@ mod tests {
 
     #[test]
     fn test_kernel_definition_semantic_key_preserves_custom_attribute_kinds_and_bits() {
+        // Builds a kernel whose body applies a foreign call with one attribute. The call has no results, so it declares
+        // a side effect, which keeps it in the body.
         let definition = |attribute| {
             let mut body = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
             body.add_instruction(
                 ArrayIrOperation::CustomCall(
-                    CustomCallOperation::new("test.foreign", vec![]).with_attribute("value", attribute),
+                    CustomCallOperation::new("test.foreign", vec![])
+                        .with_attribute("value", attribute)
+                        .with_side_effect(),
                 ),
                 vec![],
                 vec![],
@@ -4284,7 +4499,7 @@ mod tests {
                     definition.body().to_string(),
                     formatdoc! {"
                         lambda  .
-                        let () = custom_call [target=test.foreign, {rendering}]
+                        let () = custom_call [target=test.foreign, {rendering}, has_side_effect=true]
                         in ()"},
                 );
             }
@@ -4390,7 +4605,7 @@ mod tests {
     #[test]
     fn test_kernel_definition_semantic_key_composites() {
         // Builds a kernel whose body applies `operation` to one scalar constant, with `region_count` attached regions
-        // that are each the scalar identity.
+        // that are each the scalar identity, and writes its result to the only parameter.
         let scalar_type: ArrayIrType = ArrayType::scalar(DataType::F32).into();
         let definition = |operation: ArrayIrOperation<Array>, region_count: usize| {
             let mut identity = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
@@ -4402,15 +4617,21 @@ mod tests {
                     vec![Placeholder],
                 )
                 .unwrap();
+            let call = KernelCallOperation::new(
+                Grid::new(vec![]).unwrap(),
+                vec![
+                    whole_array_parameter(ArrayType::scalar(DataType::F32), KernelParameterAccess::WriteOnly).unwrap(),
+                ],
+            )
+            .unwrap();
             let mut body = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+            let output = body.add_input(call.parameters()[0].body_type());
             let regions = (0..region_count).map(|_| body.import_program(identity.clone())).collect::<Vec<_>>();
             let input = body.add_constant(ArrayIrValue::Array(Array::scalar(1f32).unwrap()));
-            body.add_instruction(KernelOperation::Portable(operation), regions, vec![input], None).unwrap();
-            KernelDefinition::new(
-                KernelCallOperation::new(Grid::new(vec![]).unwrap(), vec![]).unwrap(),
-                body.build(vec![], vec![], vec![]).unwrap(),
-            )
-            .unwrap()
+            let result =
+                body.add_instruction(KernelOperation::Portable(operation), regions, vec![input], None).unwrap()[0];
+            body.add_instruction(ReferenceWriteOperation::new(), vec![], vec![output, result], None).unwrap();
+            KernelDefinition::new(call, body.build(vec![], vec![Placeholder], vec![]).unwrap()).unwrap()
         };
 
         // A call with attached rules is encoded structurally, because its rules are regions of the body.
@@ -4532,7 +4753,8 @@ mod tests {
 
     #[test]
     fn test_kernel_definition_semantic_key_rejects_rematerialize() {
-        // Builds a kernel whose body applies `operation` to one scalar constant through an attached scalar identity.
+        // Builds a kernel whose body applies `operation` to one scalar constant through an attached scalar identity and
+        // writes its result to the only parameter.
         let scalar_type: ArrayIrType = ArrayType::scalar(DataType::F32).into();
         let definition = |operation: ArrayIrOperation<Array>| {
             let mut identity = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
@@ -4544,15 +4766,21 @@ mod tests {
                     vec![Placeholder],
                 )
                 .unwrap();
+            let call = KernelCallOperation::new(
+                Grid::new(vec![]).unwrap(),
+                vec![
+                    whole_array_parameter(ArrayType::scalar(DataType::F32), KernelParameterAccess::WriteOnly).unwrap(),
+                ],
+            )
+            .unwrap();
             let mut body = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+            let output = body.add_input(call.parameters()[0].body_type());
             let region = body.import_program(identity);
             let input = body.add_constant(ArrayIrValue::Array(Array::scalar(1f32).unwrap()));
-            body.add_instruction(KernelOperation::Portable(operation), vec![region], vec![input], None).unwrap();
-            KernelDefinition::new(
-                KernelCallOperation::new(Grid::new(vec![]).unwrap(), vec![]).unwrap(),
-                body.build(vec![], vec![], vec![]).unwrap(),
-            )
-            .unwrap()
+            let result =
+                body.add_instruction(KernelOperation::Portable(operation), vec![region], vec![input], None).unwrap()[0];
+            body.add_instruction(ReferenceWriteOperation::new(), vec![], vec![output, result], None).unwrap();
+            KernelDefinition::new(call, body.build(vec![], vec![Placeholder], vec![]).unwrap()).unwrap()
         };
 
         // Each registration mints a new policy identity that is local to the process, so calls in either family have

@@ -10,7 +10,8 @@ pages instead of page doctests (section 5.2), a rustdoc build that covers featur
 crates (section 5.6), README corrections moved to phase 1, and a first publication with a small set of pages
 (section 12). A second review pass added a build script defect that blocks the rustdoc build (section 5.6), the
 remaining README code blocks that do not compile (section 2.3), and a cleaner split between phase 1 and the first
-publication.
+publication. Revised again on 2026-12-08 with hosting on GitHub Pages (section 5.7), tabs for the kernel compilers
+(section 5.3), and extensibility as a main message of the entry page and the READMEs (section 8.5).
 
 **Scope:** a documentation website with guides in the spirit of the [JAX documentation](https://docs.jax.dev), a
 simple training loop on the entry page and in the main README, a rewrite of every crate README, and the tooling that
@@ -38,6 +39,10 @@ keeps all of it compiled and current.
 6. **The entry page example already works on both backends.** A 60-line program that defines a small model, takes
    gradients, and trains with Adam was compiled and run against the current tree through the `ryft` facade, on
    built-in arrays and on XLA (section 8). The training loop is the same text in both tabs.
+7. **Show that Ryft is built to be extended.** The core does not depend on any backend, and the XLA backend does not
+   depend on any kernel compiler. Backends (e.g., built-in arrays and XLA) and kernel compilers (e.g., cuTile,
+   Triton, and Mosaic GPU) are separate crates that plug in through public traits. The entry page, the main README,
+   and the crate READMEs say this with one shared diagram and concrete links (section 8.5).
 
 ## 2. Where Things Stand Today
 
@@ -118,6 +123,12 @@ thing that exists for every page. The old files stay recoverable with `git show 
   everywhere. A function that is generic over the backend and also calls `differentiate_at` needs a long `where`
   clause today (i.e., the 30-line `TrainingDomain` helper in `mlp.rs`). Guides should use concrete backends in each
   tab and share only the model code.
+- **The crates are layered so that Ryft can be extended.** `ryft-core` depends only on `ryft-macros`, so the core
+  knows no backend. `ryft-xla` is a backend built on the public traits of the core (i.e., `Context`, `Value`, and
+  `Operation`), and it reaches each platform (i.e., CPU, CUDA, ROCm, TPU, Neuron, Metal, and MPS) through a PJRT
+  plugin. `ryft-kernels` defines the kernel language and the `KernelCompiler` trait, and neither it nor `ryft-xla`
+  depends on a kernel compiler. `ryft-cuda`, `ryft-triton`, and `ryft-mosaic` add compilers from the outside, through
+  `KernelCompiler`, `KernelOutputEmbedding`, and `RuntimeProvider`. No current README or page says any of this.
 - **Maturity differs by platform and kernel compiler.** cuTile and Triton work on CUDA, Mosaic GPU is experimental,
   the ROCm launcher has never run on hardware, Mosaic TPU has only MLIR dialect bindings, and Metal and MPS lack
   Shardy and ordered effects. The site needs one honest support matrix that every guide links to.
@@ -132,6 +143,8 @@ thing that exists for every page. The old files stay recoverable with `git show 
 - Every example compiles and runs in CI. An API change that breaks a guide fails a check in the same pull request.
 - Each crate README states what the crate does, shows one working example, explains where the crate sits in Ryft,
   and links to the guides and to the API reference.
+- A reader of the entry page or the main README learns in the first screen that Ryft is built to be extended, which
+  backends and kernel compilers exist today, and where to start when adding one.
 - The language is plain. A guide uses the names that the field already uses and introduces a Ryft term only when
   Ryft has a concept that needs one.
 
@@ -230,7 +243,9 @@ Two details of the `ryft-docs` manifest matter from the start.
 - **Native crates are optional.** `ryft-mlir`, `ryft-pjrt`, `ryft-triton`, and `ryft-mosaic` depend on `ryft-xla-sys`
   unconditionally, and `ryft` enables `xla` by default. `ryft-docs` therefore depends on `ryft` with default features
   off, and on `ryft-xla`, `ryft-cuda`, `ryft-triton`, and `ryft-mosaic` only behind its own `xla` feature. Otherwise
-  the built-in backend tests would still run the `ryft-xla-sys` build script and need the native archive.
+  the built-in backend tests would still run the `ryft-xla-sys` build script and need the native archive. The kernel
+  compiler tabs (section 5.3) add three more features, `cutile`, `triton`, and `mosaic-gpu`, with the same names and
+  dependencies as the features of `ryft-experimental`.
 - **Binary size on macOS.** The unit test binary of `ryft-core` already needed `strip = "symbols"` to stay under the
   2 GiB limit for executables on macOS (see the workspace `Cargo.toml`). The `ryft-docs` test binary links the XLA
   archive and many generic instantiations, so phase 1 measures it and adds
@@ -288,8 +303,8 @@ between pages (i.e., the `global` option of `mdbook-tabs`).
 
 This design means the code in the XLA tab is identical for CPU and CUDA, so CPU CI runs exactly what the page shows,
 and a GPU machine runs the same tests with `--features cuda-13`. Pages where CUDA code really differs (e.g., memory
-allocator options, profile-guided optimization, and kernels) show the CUDA-specific code directly and mark it
-`no_run` in CPU CI.
+allocator options and profile-guided optimization) show the CUDA-specific code directly and mark it `no_run` in CPU
+CI. Kernels have their own tabs, described at the end of this section.
 
 To keep the tabs small, model and loss code is written once over `A: ArrayOperations` and shown above the tabs. Each
 tab then shows one complete function (e.g., `main`), so the included region starts at column zero and can be copied
@@ -299,6 +314,44 @@ before the computation and a `copy_to_host()` when printing (section 8.2). Neith
 
 Pages that apply to one backend have no tabs. Compilation, sessions, export, and the XLA pages are XLA-only. Program
 rendering and interpretation examples use the built-in backend.
+
+**Kernel compiler tabs.** The kernel pages use a second tab group, with one tab per kernel compiler (i.e.,
+**"cuTile"**, **"Triton"**, and **"Mosaic GPU"**). It has its own `global` key, so the choice of compiler is
+remembered across the kernel pages and does not move the backend tabs. This fits how kernels work in Ryft. A
+`#[kernel]` function does not depend on any compiler, and the compiler is chosen when the session is created, through
+a `KernelCompilerBinding` in the compilation options of the session. The same kernel then runs on a GPU by calling its
+function on XLA arrays. The tests of `ryft-experimental` already run one shared kernel (`vector_add`) through all three
+compilers with code that is generic over the compiler, so the tabs show a difference that is real and small.
+
+A page with these tabs has three parts.
+
+1. **The kernel, shown once above the tabs.** It is also called on built-in arrays there, which runs the reference
+   interpreter on the host and gives the expected result. This part needs no GPU and runs in CPU CI.
+2. **The tabs, with one complete function per compiler** that creates the session (e.g.,
+   `fn session() -> Result<Session, Box<dyn Error>>`). Each tab shows the `Cargo.toml` features it needs, what the
+   compiler needs installed, and the code. The functions differ in three places only.
+
+   | Tab        | Runtime provider added to the session | Compiler, target, and options                                   | Embedding            |
+   |------------|---------------------------------------|-----------------------------------------------------------------|----------------------|
+   | cuTile     | `ryft_cuda::xla::runtime_provider()`  | `ryft_cuda::kernels::cutile`, with a Python interpreter that has cuTile | `CuTileEmbedding`    |
+   | Triton     | `ryft_cuda::xla::runtime_provider()`  | `ryft_triton::kernels`, with `Target::Cuda { major, minor }`     | `TritonEmbedding`    |
+   | Mosaic GPU | None, because PJRT runs these kernels | `ryft_mosaic::kernels::gpu`                                      | `MosaicGpuEmbedding` |
+
+3. **The call, shown once below the tabs.** It places the inputs on the session, calls the kernel function, copies
+   the result to the host, and compares it with the result of the interpreter.
+
+Rules for these tabs.
+
+- **One kernel for all tabs.** The example kernel must be in the subset that all three compilers support. Triton is
+  the narrowest (i.e., `F32` arrays with static shapes). The first choice is `vector_add`, which the existing tests
+  cover on all three. Features that only one compiler has (e.g., the extension operations of Mosaic GPU, which need
+  `KernelCompilerBinding::new_with_extensions`) are shown on the page of that compiler, without tabs.
+- **Testing.** The code in the tabs is `no_run`. It is compiled in CPU CI with the three features enabled, and it
+  runs on a GPU machine behind the environment variables that the existing kernel tests use (e.g.,
+  `RYFT_PJRT_RUN_TRITON_KERNELS=1`). A tab is added only after its code has run on a GPU.
+- **Maturity is stated in the tab.** Mosaic GPU is experimental and needs a recent NVIDIA GPU, and its tab says so
+  in one line and links to Platform Support.
+- **No tabs for compilers that cannot run.** Mosaic TPU and ROCm have rows in the Platform Support matrix and no tab.
 
 ### 5.4 Output and rendered programs
 
@@ -469,7 +522,7 @@ The "Tabs" column says which backends the examples run on. "Both" means built-in
 | Page                                   | Covers                                                                                  | Tabs     | Priority |
 |----------------------------------------|-----------------------------------------------------------------------------------------|----------|----------|
 | Parameter Structures **(added)**       | `Parameterized` and its derive, leaves and paths, mapping and filtering, `Parameterwise` arithmetic. The equivalent of JAX pytrees. It comes first because the entry page example starts with `#[derive(Parameterized)]`. | Built-in | P0 |
-| Backends and Contexts                  | What a value, a type, a backend, and a context are. Eager execution and tracing. How Ryft finds the context from the arrays, and the few cases that need `in_context` (e.g., empty inputs and array IR values on XLA). Which backend to use for what. | Both | P0 |
+| Backends and Contexts                  | What a value, a type, a backend, and a context are. Eager execution and tracing. How Ryft finds the context from the arrays, and the few cases that need `in_context` (e.g., empty inputs and array IR values on XLA). Which backend to use for what, and that a backend is a separate crate built on public traits of the core. | Both | P0 |
 | Writing Backend-Independent Code       | The `A: ArrayOperations` bound, what it includes, and what to do when a function also differentiates. | Both | P0 |
 | Errors and Operators **(added)**       | `Result` everywhere, the operator sugar, why examples clone before `+` and `*`, when operators panic and when they poison a tracer, the error types. It is in the launch set because the first example already shows `?` and `.clone()`. | Built-in | P0 |
 | Transforms and Programs **(added)**    | How transforms work by running a function on tracers. `trace`, reading a rendered program, `interpret`, and how transforms compose. | Built-in | P0 |
@@ -552,11 +605,14 @@ The "Tabs" column says which backends the examples run on. "Both" means built-in
 | Page                            | Covers                                                                                          | Tabs     | Priority |
 |---------------------------------|-------------------------------------------------------------------------------------------------|----------|----------|
 | The Kernel Language             | `#[kernel]`, inputs and outputs, grids, block mappings, masking at boundaries, running a kernel on the host, verification. | Built-in | P1 |
-| Using Kernels in Programs **(added)** | Calling a `#[kernel]` function on XLA arrays and inside compiled and batched functions, choosing a compiler, and the `stage_kernel_with_*` functions for derivative rules, fallbacks, and kernels without inputs. | XLA | P2 |
-| CUDA                            | The cuTile compiler, its toolchain, and launching precompiled CUDA artifacts with `ryft-cuda`.   | XLA      | P2       |
-| Triton                          | The Triton compiler, the supported subset, and targets.                                          | XLA      | P2       |
-| Mosaic GPU                      | The Mosaic GPU compiler, targets, and its experimental status.                                   | XLA      | P2       |
-| Tuning and Ahead-of-Time Bundles **(added)** | Schedule tuning and compiling kernels ahead of time.                                | XLA      | P2       |
+| Using Kernels in Programs **(added)** | One kernel run with each compiler, in kernel compiler tabs (section 5.3). Then calling a `#[kernel]` function inside compiled and batched functions, and the `stage_kernel_with_*` functions for derivative rules, fallbacks, and kernels without inputs. | Kernel compilers | P2 |
+| CUDA                            | The cuTile compiler, its toolchain, its options, and launching precompiled CUDA artifacts with `ryft-cuda`. | None | P2 |
+| Triton                          | The Triton compiler, the supported subset, targets, and options.                                 | None     | P2       |
+| Mosaic GPU                      | The Mosaic GPU compiler, targets, options, extension operations, and its experimental status.    | None     | P2       |
+| Tuning and Ahead-of-Time Bundles **(added)** | Schedule tuning and compiling kernels ahead of time.                                | Kernel compilers | P2 |
+
+"Using Kernels in Programs" is the page that shows the same kernel on every compiler. The three compiler pages then
+cover only what is specific to each one, so the setup code is not repeated on them.
 
 ### XLA Backend
 
@@ -573,6 +629,7 @@ The "Tabs" column says which backends the examples run on. "Both" means built-in
 
 | Page                               | Covers                                                                                       | Tabs     | Priority |
 |------------------------------------|----------------------------------------------------------------------------------------------|----------|----------|
+| Architecture and Extension Points **(added)** | The crate layers in one diagram, then one table of what can be added (i.e., a backend, a platform, a kernel compiler, an operation, a transform rule, a lowering rule, an optimizer, and a checkpoint format), the trait to implement for each, the crate in this repository that already does it, and the guide to read (section 8.5). | None | P0 |
 | Custom Calls and Native Code       | Calling native functions from a program and registering handlers.                             | XLA      | P2       |
 | Lowering Rules and Runtime Extensions | Replacing how an operation or a named composite is lowered, and adding runtime providers.  | XLA      | P2       |
 | Writing a Backend                  | Implementing the value, context, and operation traits for a new backend.                      | Built-in | P2       |
@@ -599,7 +656,7 @@ The "Tabs" column says which backends the examples run on. "Both" means built-in
 - **Checkpointing** moves under a new "Training" section next to optimizers, because readers look for them together.
 - **Compilation** and **Sharding and Parallelism** are new sections. They are two of Ryft's main features and had
   no place in the list. JAX gives each several pages.
-- Totals are 63 pages, of which 23 are P0, 19 are P1, and 21 are P2.
+- Totals are 64 pages, of which 24 are P0, 19 are P1, and 21 are P2.
 
 ## 8. Entry Page and Main README Example
 
@@ -762,27 +819,99 @@ Quickstart, because the compiled version adds type annotations that distract fro
 
 ### 8.3 Entry page layout
 
-1. Title and one sentence that says what Ryft is.
+1. Title and one sentence that says what Ryft is. The sentence includes that Ryft is built to be extended with new
+   backends, kernel compilers, and operations.
 2. Three cards, which are "Arrays and operations on any backend", "Transforms: differentiation, batching, and
-   compilation", and "Runs on CPUs, GPUs, and other accelerators through XLA".
-3. The example above in tabs, with its output.
+   compilation", and "Built to be extended: backends, kernel compilers, operations, and transform rules plug in
+   through public traits". Running on CPUs, GPUs, and other accelerators moves into the third card, as what the XLA
+   backend provides.
+3. The example above in tabs, with its output. One sentence under it points out that the two tabs are two backends
+   running the same model code.
 4. Three links, to Installation, the Quickstart, and Ryft for JAX Users.
-5. A list of the guide sections with one line each.
-6. The crates that build on the core (i.e., optimizers, checkpoints, models, and kernels).
+5. A "Built to be extended" section (section 8.5), with the diagram, the list of what exists today, and a link to
+   Architecture and Extension Points.
+6. A list of the guide sections with one line each.
+7. The crates that build on the core (i.e., optimizers, checkpoints, models, and kernels).
 
 ### 8.4 Main README layout
 
-1. Title, one-paragraph description, and badges for crates.io, docs.rs, and the guide.
+1. Title, one-paragraph description, and badges for crates.io, docs.rs, and the guide. The description says that
+   Ryft is built to be extended and names the backends and kernel compilers that exist today.
 2. An accurate status note that says the APIs still change and no longer says the core is unusable.
 3. The built-in arrays version of the example, then a short "Run it on a GPU" block with the `Cargo.toml` feature
    line and the three changed places, and a link to the Quickstart.
-4. A feature list with links to the guides.
-5. A crate map, as a box-drawing diagram of the layers followed by a table with one line per crate.
+4. A "Built to be extended" section (section 8.5). Its diagram is also the crate map, so the README has one diagram
+   and not two. A table with one line per crate follows it.
+5. A feature list with links to the guides.
 6. Installation in brief, with a link to the Installation page.
 7. Why "Ryft", license, and acknowledgements, unchanged.
 
 The low-level StableHLO example leaves the main README. It stays as `examples/stable_hlo_matmul.rs` and is shown in
 the `ryft-mlir` and `ryft-pjrt` READMEs and on the Low-Level Bindings page.
+
+### 8.5 The "Built to be extended" section
+
+The entry page and the main README carry the same section, and the Architecture and Extension Points page expands
+it. It has three parts.
+
+**A diagram of the layers.** It shows the core in the middle, what plugs in below it, and what builds on top. The
+sketch below is a starting point, and the spike of phase 0 measures how wide it can be on the site.
+
+```text
+        your code       ryft-models       ryft-optimizers       ryft-checkpoints
+┌──────────────────────────────────────────────────────────────────────────────┐
+│ ryft-core      arrays, operations, programs, and transforms                  │
+│ ryft-kernels   the kernel language                                           │
+└───────────────────┬──────────────────────────────────────┬───────────────────┘
+                    │ backends                             │ kernel compilers
+     ┌──────────────┴──────────────┐        ┌──────────────┴──────────────┐
+     │ built-in arrays (ryft-core) │        │ cuTile      (ryft-cuda)     │
+     │ XLA (ryft-xla)              │        │ Triton      (ryft-triton)   │
+     │   CPU, CUDA, and others     │        │ Mosaic GPU  (ryft-mosaic)   │
+     │ your backend                │        │ your compiler               │
+     └─────────────────────────────┘        └─────────────────────────────┘
+```
+
+**What exists today, and how it plugs in.** A short list, with each claim stated as a fact about the code.
+
+- Backends. Built-in arrays ship in `ryft-core`. XLA is a separate crate that uses only public traits of the core,
+  and it runs on CPUs, NVIDIA GPUs, and other accelerators through PJRT plugins.
+- Kernel compilers. One `#[kernel]` function compiles with cuTile, Triton, or Mosaic GPU, and it also runs on the
+  host. Each compiler is its own crate, and the XLA backend does not depend on any of them. The line links to the
+  page with the kernel compiler tabs (section 5.3).
+- Operations and transform rules. A new operation is a type that implements `Operation`, usually with
+  `#[derive(Operation)]`. Derivative rules can be replaced for any function with `composite`, and batching and
+  rematerialization take policies.
+- Libraries. Optimizers, checkpoint formats and file systems, and models are ordinary crates on top of the core.
+  A custom optimizer implements `Optimizer`, and a model is a plain parameter structure.
+
+**Where to start.** One link per kind of extension, taken from the table on the Architecture and Extension Points
+page.
+
+| To add               | Implement                                                        | Example in this repository          | Guide |
+|----------------------|------------------------------------------------------------------|-------------------------------------|-------|
+| A backend            | `Context`, `Value`, and the operation traits                     | `ryft-xla`                          | Writing a Backend |
+| A platform under XLA | Nothing in Rust. A PJRT plugin is loaded by `ryft-pjrt`.         | The `cuda-13` feature               | Sessions and Platforms |
+| A kernel compiler    | `KernelCompiler`, `KernelOutputEmbedding`, and `RuntimeProvider` | `ryft-cuda`, `ryft-triton`, `ryft-mosaic` | Kernels |
+| An operation         | `Operation` and its rule traits                                  | The operations of `ryft-core`       | Adding a New Operation |
+| A derivative rule    | `composite(f).with_jvp(...)` or `.with_vjp(...)`                 |                                     | Custom Derivatives |
+| A lowering rule or a runtime | `LowerableOperation` and `RuntimeProvider`               | `ryft-cuda`                         | Lowering Rules and Runtime Extensions |
+| An optimizer         | `Optimizer`                                                      | `ryft-optimizers`                   | Optimizers |
+| A checkpoint format  | `ArrayFormat` and `FileSystem`                                   | `ryft-checkpoints`                  | Checkpointing |
+
+Rules for this section, wherever it appears.
+
+- **Facts, not adjectives.** The text says what can be added and which trait does it. It does not call Ryft
+  "flexible" or "pluggable" without saying how.
+- **Maturity stays visible.** Every backend, platform, and compiler that is named links to Platform Support, and
+  anything experimental or unverified is marked where it is named (e.g., Mosaic GPU, ROCm, Metal, and MPS).
+- **Only links that work.** The guides in the table are written in different phases. Until a guide exists, its row
+  links to the API reference of the trait, and the row gains the guide link when the page is published. The
+  Architecture and Extension Points page is in the first publication, so the section always has one link to it.
+- **The claims are checked.** Two of them are about dependencies, so the documentation workflow checks that
+  `ryft-core` depends on no other Ryft crate except `ryft-macros`, and that `ryft-xla` does not depend on `ryft-cuda`,
+  `ryft-triton`, `ryft-mosaic`, or `ryft-rocm` (e.g., with `cargo tree`). The trait names in the table are rustdoc
+  links, which the rustdoc build checks.
 
 ## 9. Crate READMEs
 
@@ -796,7 +925,8 @@ Every crate README follows the same order, so readers know where to look.
 4. **Example.** One complete program that is doctested (section 5.2), with `no_run` when it needs a GPU, a native
    archive built with GPU support, a download, or a multi-process launch.
 5. **How it fits in Ryft.** Two or three sentences that name the crates below and above it, and whether `ryft`
-   re-exports it.
+   re-exports it. Where it applies, this section also says how the crate takes part in extending Ryft (section 9.3),
+   with a link to Architecture and Extension Points.
 6. **Feature flags**, where the crate has any.
 7. **Learn more.** Links to the relevant guides and to the crate's API reference.
 8. **License.**
@@ -829,6 +959,29 @@ verification notes in `ryft-cuda` and `ryft-triton`) stays, below the template s
 
 The `python/README.md` file documents the JAX parity tools and is out of scope, apart from a link from the
 contributor documentation.
+
+### 9.3 Extensibility in each README
+
+A crate either defines something that others implement, or it implements something that another crate defines, or
+both. Its README says which, in one or two sentences inside "How it fits in Ryft". Crates that are not in the table
+(i.e., `ryft-xla-sys`, `ryft-experiments`, `ryft-experimental`, and `ryft-macros-tests`) need no such sentence.
+
+| Crate              | What its README points out |
+|--------------------|----------------------------|
+| `ryft` (main README) | The whole picture (section 8.5). |
+| `ryft-core`        | It defines the traits that everything else plugs into (i.e., `Context`, `Value`, `Operation`, and the rule traits of each transform), and it depends on no backend. The built-in array backend is one implementation of these traits and serves as the reference. Users add operations, derivative rules, and batching and rematerialization policies without changing the crate. |
+| `ryft-macros`      | Its macros are the short way to extend Ryft (i.e., `#[derive(Parameterized)]` for your own types, `#[derive(Operation)]` for new operations, `#[capability]` for new value capabilities, and `#[kernel]` for kernels). |
+| `ryft-xla`         | It is a backend built only on public traits of `ryft-core`, so another backend can be written the same way. It runs on several platforms through PJRT plugins. It can be extended itself, with kernel compilers (`KernelCompilerBinding` and `KernelOutputEmbedding`), runtimes (`RuntimeProvider`), custom calls, and lowering rules, and it depends on no kernel compiler crate. |
+| `ryft-kernels`     | It defines the kernel language and the `KernelCompiler` trait, and it runs kernels on the host. Compilers for devices are separate crates, and one kernel works with all of them. |
+| `ryft-cuda`        | It is a kernel compiler (cuTile) and a kernel runtime for NVIDIA GPUs, added from the outside. Neither `ryft-kernels` nor `ryft-xla` depends on it. |
+| `ryft-triton`      | It is a second compiler for the same kernels, and it reuses the kernel runtimes of `ryft-cuda` and `ryft-rocm` instead of adding its own. |
+| `ryft-mosaic`      | It is a third compiler for the same kernels. It also adds its own kernel operations through `KernelExtension`, which shows that a compiler can extend the kernel language. |
+| `ryft-rocm`        | It is a kernel runtime for AMD GPUs, added the same way as the one in `ryft-cuda`. The status note says it has not run on hardware. |
+| `ryft-pjrt`        | It loads PJRT plugins, which is how the XLA backend reaches new hardware without changes to Ryft. |
+| `ryft-mlir`        | It wraps MLIR dialects, and a new dialect can be added next to the existing ones. |
+| `ryft-optimizers`  | Every optimizer implements one trait (`Optimizer`) and works on any backend. A custom optimizer or schedule implements `Optimizer` or `Schedule`. |
+| `ryft-checkpoints` | Array formats, file systems, and the policies that decide when to save and what to keep are traits (e.g., `ArrayFormat`, `FileSystem`, and `PreservationPolicy`) with built-in implementations. |
+| `ryft-models`      | Models are plain parameter structures over any backend, so they need no base class or registry. |
 
 ## 10. Rustdoc and Crate Metadata
 
@@ -869,6 +1022,12 @@ Each phase ends with something that can be reviewed on its own.
 - [ ] Confirm the decisions in section 14.
 - [x] Verify the entry page example on built-in arrays and on the XLA CPU plugin (section 8, done 2026-12-07).
 - [ ] Run the XLA version of the entry page example on CUDA.
+- [ ] Run one kernel on a GPU with each of cuTile, Triton, and Mosaic GPU in the form the kernel compiler tabs will
+      show (section 5.3), i.e., a binding in the compilation options of the session and a direct call of the kernel
+      function on XLA arrays. This call path has a unit test with a test compiler on the CPU, and the existing GPU
+      tests and `cutile_kernel.rs` go through `StagedFunction::stage` and `stage_kernel` instead. If the direct call
+      does not work with a compiler, the shared part below the tabs uses `stage_kernel`, and the tabs stay the same.
+      Also confirm that `ryft-docs` compiles with the three kernel compiler features in CPU CI.
 - [ ] Build a three-page mdBook spike with one tabbed example whose code is included from a compiled file. Confirm
       region includes, synchronized tabs, KaTeX, callouts, the `<details>` notes, how many columns a box-drawing
       diagram can use, and the look of the entry page with mdBook 0.5.4.
@@ -889,6 +1048,8 @@ Nothing is deployed in this phase.
 - [ ] Add the README doctest hook to every crate with a README example (section 5.2).
 - [ ] Rewrite the main README around the training loop (section 8.4), and rewrite the READMEs of `ryft-core` and
       `ryft-xla`. Until the site is live, their "Learn more" links point at rustdoc, and phase 2a adds guide links.
+      The main README gets its "Built to be extended" section here (section 8.5), and the two crate READMEs get their
+      extensibility sentences (section 9.3). Add the dependency check of section 8.5 to `docs.yaml`.
 - [ ] Replace the stale documentation section of `CONTRIBUTING.md` with the new workflow (i.e., how to build the
       book, where guide code lives, and how to add a page).
 - [ ] Create `crates/ryft-docs` with optional native dependencies, the entry page example and its tests on both
@@ -903,10 +1064,12 @@ Nothing is deployed in this phase.
 
 ### Phase 2a: First publication
 
-- [ ] Write the 13 pages that a new reader needs first. They are the entry page in full (section 8.3),
+- [ ] Write the 14 pages that a new reader needs first. They are the entry page in full (section 8.3),
       Installation, Quickstart, Ryft for JAX Users, Parameter Structures, Backends and Contexts, Errors and
       Operators, Creating Arrays, Introduction to Differentiation, Just-In-Time Compilation, Sessions and Platforms,
-      Glossary, and Platform Support. The last two are in this set because every other page links to them.
+      Architecture and Extension Points, Glossary, and Platform Support. The last two are in this set because every
+      other page links to them, and Architecture and Extension Points is in it because the entry page and the main
+      README link to it.
 - [ ] Write the crate-level documentation of `ryft-core` and `ryft-macros`, and add the docs.rs metadata.
 - [ ] Add the deployment step to `docs.yaml`, publish the site, and add guide links to the READMEs.
 
@@ -914,8 +1077,8 @@ Nothing is deployed in this phase.
 
 - [ ] Write the remaining 10 P0 pages, starting with Introduction to Batching and Optimizers, because the entry
       page and the Quickstart already use both.
-- [ ] Bring the other crate READMEs to the template (section 9), and add the new examples for `ryft-models`,
-      `ryft-mosaic`, and `ryft-rocm`.
+- [ ] Bring the other crate READMEs to the template (section 9), with the extensibility sentences of section 9.3,
+      and add the new examples for `ryft-models`, `ryft-mosaic`, and `ryft-rocm`.
 
 ### Phase 3: Core guides
 
@@ -960,6 +1123,8 @@ Pages within a phase are independent once their examples exist, so they can be w
 - **Stale statements:** after phase 1, a search for "Coming Soon", "next few weeks", "should not be dependent", and
   `plan-pallas.md` returns nothing in any README, and a search for `rust,ignore` returns nothing in any README or
   page.
+- **Extensibility claims:** the dependency check of section 8.5 passes, and every backend, platform, and kernel
+  compiler named in a "Built to be extended" section has a row in Platform Support.
 - **Rendering:** the entry page, one tabbed page, and one page with math are checked in a browser at desktop and
   mobile widths, in the light and dark themes.
 - **GPU:** the guide tests with `--features cuda-13`, by hand, before the site is announced.
@@ -997,5 +1162,5 @@ Pages within a phase are independent once their examples exist, so they can be w
   falls back to building from source with Bazel. The documentation workflow would then fail, and so would a reader
   who follows the git dependency on the Installation page. Until releases exist, that page names a revision that is
   known to have published artifacts rather than the tip of `main`.
-- **63 pages is a lot of writing.** The priorities exist so the site can go live with 13 pages and grow. A page that
+- **64 pages is a lot of writing.** The priorities exist so the site can go live with 14 pages and grow. A page that
   is not written yet is absent from the sidebar, so the site never shows a list of titles that lead nowhere.

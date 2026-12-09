@@ -4549,26 +4549,26 @@ mod tests {
                     %26:f32[n / 4] = broadcast [output_axes=[]] %2 %17
                     %27:f32[n / 4] = mul %25 %26
                     %28:f32[n / 4] = clamp %3 %27 %4
-                    %29:f32[n / 4, 4] = broadcast [output_axes=[0]] %28 %17 %14
-                    %30:f32[n] = reshape %29 %11
-                    %31:f32[n] = div %0 %30
-                    %32:f32[n] = clamp %5 %31 %6
-                    %33:f32[n] = broadcast [output_axes=[]] %8 %11
-                    %34:u32[n] = convert_element_type [data_type=u32, bitcast=true] %32
+                    %29:f8e8m0fnu[n / 4] = convert_element_type [data_type=f8e8m0fnu] %28
+                    %30:f32[n / 4, 4] = broadcast [output_axes=[0]] %28 %17 %14
+                    %31:f32[n] = reshape %30 %11
+                    %32:f32[n] = div %0 %31
+                    %33:f32[n] = clamp %5 %32 %6
+                    %34:u32[n] = convert_element_type [data_type=u32, bitcast=true] %33
                     %35:f32[n] = broadcast [output_axes=[]] %7 %11
                     %36:u32[n] = convert_element_type [data_type=u32, bitcast=true] %35
                     %37:u32[n] = and %34 %36
                     %38:f32[n] = convert_element_type [data_type=f32, bitcast=true] %37
-                    %39:f32[n] = broadcast [output_axes=[]] %9 %11
-                    %40:f32[n] = clamp %33 %38 %39
-                    %41:f32[n] = broadcast [output_axes=[]] %10 %11
-                    %42:f32[n] = mul %40 %41
-                    %43:f32[n] = div %32 %42
-                    %44:f32[n] = round %43
-                    %45:f32[n] = mul %44 %42
-                    %46:f8e4m3fn[n] = convert_element_type [data_type=f8e4m3fn] %45
-                    %47:f8e8m0fnu[n / 4] = convert_element_type [data_type=f8e8m0fnu] %28
-                in (%46, %47)
+                    %39:f32[n] = broadcast [output_axes=[]] %8 %11
+                    %40:f32[n] = broadcast [output_axes=[]] %9 %11
+                    %41:f32[n] = clamp %39 %38 %40
+                    %42:f32[n] = broadcast [output_axes=[]] %10 %11
+                    %43:f32[n] = mul %41 %42
+                    %44:f32[n] = div %33 %43
+                    %45:f32[n] = round %44
+                    %46:f32[n] = mul %45 %43
+                    %47:f8e4m3fn[n] = convert_element_type [data_type=f8e4m3fn] %46
+                in (%47, %29)
             "}
             .trim_end(),
         );
@@ -6867,28 +6867,28 @@ mod tests {
             evaluation.program().to_string(),
             indoc! {r#"
                 lambda %0:f32[8], %1:f32[scale] .
-                let %2:dimension<scale ∈ [0, 9)> = dimension_size [axis=0] %1
-                    %3:dimension<0> = const 0
-                    %4:bool[] = compare [direction=GreaterThan] %2 %3
-                    %5:dimension<8> = const 8
+                let %2:bf16[8] = convert_element_type [data_type=bf16] %0
+                    %3:dimension<scale ∈ [0, 9)> = dimension_size [axis=0] %1
+                    %4:dimension<0> = const 0
+                    %5:bool[] = compare [direction=GreaterThan] %3 %4
                     %6:dimension<1> = const 1
-                    () = assert [message="scale extent must be positive", labels=["scale"]] %4 %2
-                    %7:dimension<max(scale, 1) ∈ [1, 9)> = dimension_max %2 %6
-                    %8:dimension<8 % max(scale, 1) ∈ [0, 8)> = dimension_rem %5 %7
-                    %9:bool[] = compare [direction=Equal] %8 %3
-                    %10:dimension<2> = const 2
+                    () = assert [message="scale extent must be positive", labels=["scale"]] %5 %3
+                    %7:dimension<max(scale, 1) ∈ [1, 9)> = dimension_max %3 %6
+                    %8:dimension<8> = const 8
+                    %9:dimension<8 % max(scale, 1) ∈ [0, 8)> = dimension_rem %8 %7
+                    %10:bool[] = compare [direction=Equal] %9 %4
                     () = assert [
                         message="element extent must be divisible by scale extent",
                         labels=["elements", "scale"],
-                    ] %9 %5 %2
-                    %11:dimension<8 / max(scale, 1) ∈ [1, 9)> = dimension_div %5 %7
-                    %12:bool[] = compare [direction=LessThanOrEqual] %10 %11
-                    () = assert [message="block ratio must be at least two", labels=["ratio"]] %12 %11
-                    %13:f32[scale, 8 / max(scale, 1)] = broadcast [output_axes=[0]] %1 %2 %11
-                    %14:f32[8] = reshape %13 %5
-                    %15:bf16[8] = convert_element_type [data_type=bf16] %0
-                    %16:bf16[8] = convert_element_type [data_type=bf16] %14
-                    %17:bf16[8] = mul %15 %16
+                    ] %10 %8 %3
+                    %11:dimension<8 / max(scale, 1) ∈ [1, 9)> = dimension_div %8 %7
+                    %12:dimension<2> = const 2
+                    %13:bool[] = compare [direction=LessThanOrEqual] %12 %11
+                    () = assert [message="block ratio must be at least two", labels=["ratio"]] %13 %11
+                    %14:f32[scale, 8 / max(scale, 1)] = broadcast [output_axes=[0]] %1 %3 %11
+                    %15:f32[8] = reshape %14 %8
+                    %16:bf16[8] = convert_element_type [data_type=bf16] %15
+                    %17:bf16[8] = mul %2 %16
                 in (%17)
             "#}
             .trim_end(),
@@ -8286,26 +8286,27 @@ mod tests {
                             %3:f32[4, 1][sharding={mesh<['x'=2:manual]>, [{}, {}]}], \
                             %4:f32[2, 1][sharding={mesh<['x'=2:manual]>, [{}, {}]}], \
                             %5:f32[][sharding={mesh<['x'=2:manual]>, []}] .
-                        let %6:f32[4, 1][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}] = \
+                        let %6:f32[][sharding={mesh<['x'=2:manual]>, []}] = mul %2 %5
+                            %7:f32[4, 1][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}] = \
                                 parallel_vary [axis_name=\"x\"] %3
-                            %7:f32[1, 2][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}] = \
+                            %8:f32[1, 2][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}] = \
                                 parallel_vary [axis_name=\"x\"] %1
-                            %8:f32[2, 1][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}] = \
+                            %9:f32[2, 1][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}] = \
                                 parallel_vary [axis_name=\"x\"] %4
-                            %9:f32[1, 1][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}] = scaled_dot [
+                            %10:f32[1, 1][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}] = \
+                            scaled_dot [
                                 dimensions=(lhs_contracting=[1], rhs_contracting=[0], lhs_batching=[], rhs_batching=[]),
                                 accumulation_type=f32,
                                 lhs_scale=true,
                                 rhs_scale=true,
-                            ] %0 %6 %7 %8
-                            %10:f32[][sharding={mesh<['x'=2:manual]>, []}] = mul %2 %5
+                            ] %0 %7 %8 %9
                             %11:f32[1, 1][sharding={mesh<['x'=2:manual]>, [{}, {}]}] = \
                                 broadcast [\
                                     output_type=f32[1, 1][sharding={mesh<['x'=2:manual]>, [{}, {}]}], \
-                                    output_axes=[]] %10
+                                    output_axes=[]] %6
                             %12:f32[1, 1][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}] = \
                                 parallel_vary [axis_name=\"x\"] %11
-                            %13:f32[1, 1][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}] = mul %9 %12
+                            %13:f32[1, 1][sharding={mesh<['x'=2:manual]>, [{}, {}], varying_manual={'x'}}] = mul %10 %12
                         in (%13)
                     },
                 ]

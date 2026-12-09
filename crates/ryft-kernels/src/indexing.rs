@@ -63,14 +63,14 @@
 //! [`ScatterMode::Drop`](ryft_core::ScatterMode::Drop) to drop stores. Negative indices never wrap to the opposite
 //! array edge, and the explicit scalar fill of a gather preserves its exact encoding.
 //!
-//! Read the qualified reference with [`ReferenceRead`](ryft_core::ReferenceRead) before gathering or scattering, and
-//! publish the result with [`ReferenceWrite`](ryft_core::ReferenceWrite). This composition reads the complete source
-//! window. Indexed stores are read-modify-write operations over the whole window and require an already initialized
-//! destination, even when the selected indices happen to cover every element. Existing reference effects enforce that
-//! contract and reject unordered overlapping mutable windows. The composition does not establish partial write-only
-//! initialization or create an additional reference view representation. More selective reference effects require a
-//! separate proof before admission, and an inactive query mask alone does not waive the initialization of the whole
-//! window.
+//! Inside a kernel call, read the reference with [`ReferenceRead`](ryft_core::ReferenceRead) before gathering or
+//! scattering, and publish the result with [`ReferenceWrite`](ryft_core::ReferenceWrite). This composition reads the
+//! complete source window. Indexed stores are read-modify-write operations over the whole window and require an already
+//! initialized destination, even when the selected indices happen to cover every element. Existing reference effects
+//! enforce that contract and reject unordered overlapping mutable windows. The composition does not establish partial
+//! write-only initialization or create an additional reference view representation. More selective reference effects
+//! require a separate proof before admission, and an inactive query mask alone does not waive the initialization of
+//! the whole window.
 
 use std::borrow::Cow;
 use std::fmt::Display;

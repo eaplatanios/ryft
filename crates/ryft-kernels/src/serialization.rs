@@ -556,22 +556,31 @@ mod tests {
             "kernel source serialization does not support `guard`",
         );
 
-        // Nested kernel calls are key-only and rejected in transport mode.
-        let inner = KernelDefinition::<NoKernelExtension>::trace(
-            KernelCallOperation::new(Grid::new(vec![]).unwrap(), vec![]).unwrap(),
-            |_| Ok(()),
-        )
+        // Nested kernel calls are key-only and rejected in transport mode. The outer body writes the result of the
+        // nested call, which writes a constant.
+        let output_call = || {
+            KernelCallOperation::new(
+                Grid::new(vec![]).unwrap(),
+                vec![whole_array_parameter(r#type.clone(), KernelParameterAccess::WriteOnly).unwrap()],
+            )
+            .unwrap()
+        };
+        let inner = KernelDefinition::<NoKernelExtension>::trace(output_call(), |(references, _)| {
+            let context = references[0].context();
+            let value = context.lift(ArrayIrValue::Array(Array::scalar(1f32)?))?;
+            context.bind(ReferenceWriteOperation::new(), vec![], &[references[0].clone(), value])?;
+            Ok(())
+        })
         .unwrap();
         let mut outer = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+        let output = outer.add_input(output_call().parameters()[0].body_type());
         let inner_body = outer.import_program(inner.body().clone());
-        outer
+        let value = outer
             .add_instruction(KernelOperation::Call(inner.operation().clone()), vec![inner_body], vec![], None)
-            .unwrap();
-        let nested = KernelDefinition::new(
-            KernelCallOperation::new(Grid::new(vec![]).unwrap(), vec![]).unwrap(),
-            outer.build(vec![], vec![], vec![]).unwrap(),
-        )
-        .unwrap();
+            .unwrap()[0];
+        outer.add_instruction(ReferenceWriteOperation::new(), vec![], vec![output, value], None).unwrap();
+        let nested =
+            KernelDefinition::new(output_call(), outer.build(vec![], vec![Placeholder], vec![]).unwrap()).unwrap();
         assert_eq!(
             nested.to_source().unwrap_err(),
             KernelSerializationError::Unsupported { feature: "nested `kernel_call`".to_owned() },
@@ -612,20 +621,24 @@ mod tests {
         let Some(wide) = MAX_DIMENSION_EXTENT.checked_add(1) else {
             return;
         };
+        // Builds a body that prints a zero array whose first extent is `extent`, which keeps the zero live.
         let definition = |extent: usize, dynamic: bool| {
             let grid = Grid::new(vec![GridAxis::new(Dimension::Static(2), GridExecution::Parallel)]).unwrap();
             let call = KernelCallOperation::new(grid, vec![]).unwrap();
             let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
             let coordinate = builder.add_input(call.body_input_types().remove(0));
-            if dynamic {
+            let zero = if dynamic {
                 let shape = Shape::new(vec![Dimension::Static(extent), call.coordinate_types()[0].dimension().clone()]);
                 let operation = ArrayIrOperation::Zero(ZeroOperation::new(ArrayType::new(DataType::F32, shape)));
-                builder.add_instruction(operation, vec![], vec![coordinate], None).unwrap();
+                builder.add_instruction(operation, vec![], vec![coordinate], None).unwrap()[0]
             } else {
                 let r#type = ArrayType::new_static(DataType::F32, [extent, 0]);
                 let operation = ArrayIrOperation::Array(ArrayOperation::Zero(ZeroOperation::new(r#type)));
-                builder.add_instruction(operation, vec![], vec![], None).unwrap();
-            }
+                builder.add_instruction(operation, vec![], vec![], None).unwrap()[0]
+            };
+            builder
+                .add_instruction(ArrayOperation::Print(PrintOperation::new("zero")), vec![], vec![zero], None)
+                .unwrap();
             KernelDefinition::new(call, builder.build(vec![], vec![Placeholder], vec![]).unwrap()).unwrap()
         };
         let error = KernelSerializationError::Unsupported {
@@ -647,12 +660,16 @@ mod tests {
 
     #[test]
     fn test_kernel_definition_to_source_record_budget() {
+        // Builds a body that prints a zero array of rank `rank`, which keeps the zero live.
         let definition = |rank: usize| {
             let call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), vec![]).unwrap();
             let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
             let r#type = ArrayType::new_static(DataType::F32, vec![1; rank]);
             let operation = ArrayIrOperation::Array(ArrayOperation::Zero(ZeroOperation::new(r#type)));
-            builder.add_instruction(operation, vec![], vec![], None).unwrap();
+            let zero = builder.add_instruction(operation, vec![], vec![], None).unwrap()[0];
+            builder
+                .add_instruction(ArrayOperation::Print(PrintOperation::new("zero")), vec![], vec![zero], None)
+                .unwrap();
             KernelDefinition::new(call, builder.build(vec![], Vec::<Placeholder>::new(), vec![]).unwrap()).unwrap()
         };
         let valid = definition(1_000);
@@ -1216,18 +1233,21 @@ mod tests {
             1..2,
         );
 
-        // Singleton dynamic bounds survive roundtripping intact.
+        // Singleton dynamic bounds survive roundtripping intact. The body prints its broadcast, which keeps it live.
         let extent = DimensionVariable::new("programs", DimensionBounds::new(2, Some(3)).unwrap());
         let grid = Grid::new(vec![GridAxis::new(Dimension::Dynamic(extent), GridExecution::Sequential)]).unwrap();
         let dynamic_definition =
             KernelDefinition::trace(KernelCallOperation::new(grid, vec![]).unwrap(), |(_, coordinates)| {
                 let context = coordinates[0].context();
                 let value = context.lift(ArrayIrValue::Array(Array::scalar(1.5f32)?))?;
-                context.bind(
-                    ArrayIrOperation::Broadcast(DynamicBroadcastOperation::new(vec![])),
-                    vec![],
-                    &[value, coordinates[0].clone()],
-                )?;
+                let broadcast = context
+                    .bind(
+                        ArrayIrOperation::Broadcast(DynamicBroadcastOperation::new(vec![])),
+                        vec![],
+                        &[value, coordinates[0].clone()],
+                    )?
+                    .remove(0);
+                context.bind(ArrayOperation::Print(PrintOperation::new("broadcast")), vec![], &[broadcast])?;
                 Ok(())
             })
             .unwrap();

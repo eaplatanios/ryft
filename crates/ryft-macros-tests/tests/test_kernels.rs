@@ -6,16 +6,16 @@ extern crate ryft_kernels as kernels_alias;
 
 use core_alias::{
     Abs, AddOperation, Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayType, Atan2, Ceil,
-    ComparisonDirection, Condition, Context, ConvertElementType, Cos, DataType, Erf, Exp, ExpM1, Floor, Ln1p, Log,
-    LogAddExp, LogicalMesh, Logistic, Max, Memory, MeshAxis, MeshAxisType, Min, Neg, NestedTracingContext, Pow,
+    Compare, ComparisonDirection, Condition, Context, ConvertElementType, Cos, DataType, Erf, Exp, ExpM1, Floor, Ln1p,
+    Log, LogAddExp, LogicalMesh, Logistic, Max, Memory, MeshAxis, MeshAxisType, Min, Neg, NestedTracingContext, Pow,
     ProjectedValue, Reduce, ReductionKind, ReferenceAtomicAddUpdate, ReferenceRead, ReferenceWrite, Rem, Round, Rsqrt,
-    Sharding, Sign, Sin, Sqrt, Tan, Tanh, Tracer, TracingContext, TypeError, Typed, bf16, f16,
+    Select, Sharding, Sign, Sin, Sqrt, Tan, Tanh, Tracer, TracingContext, TypeError, Typed, bf16, f16,
 };
 use indoc::indoc;
 use kernels_alias::{
     BoundaryPolicy, Grid, GridAxis, GridExecution, KernelDefinition, KernelError, KernelOperation,
-    KernelParameterAccess, MappingExpression, ParameterWindow, async_copy, compare, compare_dimension, dot, for_loop,
-    full, mapped_call, masked_load_or, ones, scratch, select, tile_load, tile_store, wait, window_mask, zeros,
+    KernelParameterAccess, MappingExpression, ParameterWindow, async_copy, compare_dimension, dot, for_loop, full,
+    mapped_call, masked_load_or, ones, scratch, tile_load, wait, window_mask, zeros,
 };
 use pretty_assertions::assert_eq;
 
@@ -168,6 +168,20 @@ mod relative {
     #[kernels::kernel(crate = "kernels")]
     pub(super) fn zero(#[output(data_type = F32, shape = [3])] output: &mut Array) {
         output.store(zeros::<Element>([3]));
+    }
+}
+
+/// Kernel with the default namespace next to a local module named `ryft`, which the generated paths must not name.
+mod shadowed {
+    mod ryft {}
+
+    /// Copies a vector.
+    #[::ryft::kernel]
+    pub(super) fn copy(
+        #[input(data_type = I32, rank = 1)] input: &Array,
+        #[output(data_type = I32, shape = [input.shape()[0]])] output: &mut Array,
+    ) {
+        output.store(input.load());
     }
 }
 
@@ -337,6 +351,19 @@ fn reverse_blocks(
     output.store(input.load());
 }
 
+/// Copies the block of 2 elements at block index `COORDINATE_BLOCK` and the block of 2 elements that starts at element
+/// `COORDINATE_BLOCK` of a vector of 6 elements, through window metadata that names a constant.
+#[kernels_alias::kernel(crate = "kernels_alias", grid(i = 1))]
+fn constant_windows(
+    #[input(data_type = I32, rank = 1, block = [2], index = [i + COORDINATE_BLOCK])] blocks: &Array,
+    #[input(data_type = I32, rank = 1, block = [2], start = [COORDINATE_BLOCK])] elements: &Array,
+    #[output(data_type = I32, shape = [2], block = [2], index = [i])] block_output: &mut Array,
+    #[output(data_type = I32, shape = [2], block = [2], index = [i])] element_output: &mut Array,
+) {
+    block_output.store(blocks.load());
+    element_output.store(elements.load());
+}
+
 /// Copies the last two columns of a matrix through a static slice.
 #[kernels_alias::kernel(crate = "kernels_alias")]
 fn columns(
@@ -490,6 +517,222 @@ fn negated_remainder(
     output.store(-(left.load() % right.load()));
 }
 
+/// Combines a vector with unsuffixed literals, which take its element type, as either input of an operation.
+#[kernels_alias::kernel(crate = "kernels_alias")]
+fn unsuffixed_literals(
+    #[input(data_type = F32, rank = 1)] input: &Array,
+    #[output(data_type = F32, shape = [input.shape()[0]])] scaled: &mut Array,
+    #[output(data_type = F32, shape = [input.shape()[0]])] rectified: &mut Array,
+    #[output(data_type = F32, shape = [input.shape()[0]])] complemented: &mut Array,
+    #[output(data_type = Boolean, shape = [input.shape()[0]])] positive: &mut Array,
+) {
+    scaled.store(input.load() * 2.0);
+    rectified.store(input.load().max(0.0));
+    complemented.store(1 - input.load());
+    positive.store(0.5 < input.load());
+}
+
+/// Adds an integer literal beyond the `i32` range to a 64-bit integer vector.
+#[kernels_alias::kernel(crate = "kernels_alias")]
+fn wide_integer_literal(
+    #[input(data_type = I64, rank = 1)] input: &Array,
+    #[output(data_type = I64, shape = [input.shape()[0]])] output: &mut Array,
+) {
+    output.store(input.load() + 3_000_000_000);
+}
+
+/// Compares a byte vector with an integer literal that its element type cannot represent.
+#[kernels_alias::kernel(crate = "kernels_alias")]
+fn out_of_range_integer_literal(
+    #[input(data_type = U8, rank = 1)] input: &Array,
+    #[output(data_type = Boolean, shape = [input.shape()[0]])] output: &mut Array,
+) {
+    output.store(input.load() < 256);
+}
+
+/// Compares a single-precision vector of two elements with a floating-point literal just above the midpoint of two of
+/// its values, and fills the elements that a slice and scratch storage do not select with that literal.
+#[kernels_alias::kernel(crate = "kernels_alias")]
+fn midpoint_floating_point_literal(
+    #[input(data_type = F32, rank = 1)] input: &Array,
+    #[input(data_type = Boolean, rank = 1)] mask: &Array,
+    #[output(data_type = Boolean, shape = [input.shape()[0]])] below: &mut Array,
+    #[output(data_type = F32, shape = [input.shape()[0]])] filled: &mut Array,
+    #[output(data_type = F32, shape = [input.shape()[0]])] staged: &mut Array,
+) {
+    below.store(input.load() < 1.0000000596046448);
+    let values = input.slice([..]);
+    filled.store(values.load_where(mask.load(), 1.0000000596046448));
+    let storage = scratch::<f32>([2]);
+    storage.store(input.load());
+    staged.store(storage.load_where(mask.load(), 1.0000000596046448));
+}
+
+/// Adds an integer literal that exceeds every Rust integer type (i.e., `2^129`) to a double-precision vector, in its
+/// decimal and in its hexadecimal spelling.
+#[kernels_alias::kernel(crate = "kernels_alias")]
+fn wide_literals(
+    #[input(data_type = F64, rank = 1)] input: &Array,
+    #[output(data_type = F64, shape = [input.shape()[0]])] decimal: &mut Array,
+    #[output(data_type = F64, shape = [input.shape()[0]])] hexadecimal: &mut Array,
+) {
+    decimal.store(input.load() + 680564733841876926926749214863536422912);
+    hexadecimal.store(input.load() + 0x200000000000000000000000000000000);
+}
+
+/// Divides a single-precision vector by the negation of an integer zero and by a negative floating-point zero.
+#[kernels_alias::kernel(crate = "kernels_alias")]
+fn zero_divisors(
+    #[input(data_type = F32, rank = 1)] input: &Array,
+    #[output(data_type = F32, shape = [input.shape()[0]])] integer: &mut Array,
+    #[output(data_type = F32, shape = [input.shape()[0]])] floating_point: &mut Array,
+) {
+    integer.store(input.load() / -0);
+    floating_point.store(input.load() / -0.0);
+}
+
+/// Fills the elements of a 64-bit integer vector that a mask does not select with an integer literal that `f64` cannot
+/// represent and with a floating-point literal, through the parameter itself, a slice of it, and scratch storage.
+#[kernels_alias::kernel(crate = "kernels_alias")]
+fn integer_fills(
+    #[input(data_type = I64, rank = 1)] input: &Array,
+    #[input(data_type = Boolean, rank = 1)] mask: &Array,
+    #[output(data_type = I64, shape = [input.shape()[0]])] parameter_integer: &mut Array,
+    #[output(data_type = I64, shape = [input.shape()[0]])] slice_integer: &mut Array,
+    #[output(data_type = I64, shape = [input.shape()[0]])] scratch_integer: &mut Array,
+    #[output(data_type = I64, shape = [input.shape()[0]])] parameter_float: &mut Array,
+    #[output(data_type = I64, shape = [input.shape()[0]])] slice_float: &mut Array,
+    #[output(data_type = I64, shape = [input.shape()[0]])] scratch_float: &mut Array,
+) {
+    let values = input.slice([..]);
+    let storage = scratch::<i64>([2]);
+    storage.store(input.load());
+    parameter_integer.store(input.load_where(mask.load(), 9007199254740993));
+    slice_integer.store(values.load_where(mask.load(), 9007199254740993));
+    scratch_integer.store(storage.load_where(mask.load(), 9007199254740993));
+    parameter_float.store(input.load_where(mask.load(), 9007199254740993.0));
+    slice_float.store(values.load_where(mask.load(), 9007199254740993.0));
+    scratch_float.store(storage.load_where(mask.load(), 9007199254740993.0));
+}
+
+/// Fills the elements of a single-precision vector that a mask does not select with integer literals and with a
+/// floating-point literal just above the midpoint of two of its values, through the parameter itself, a slice of it,
+/// and scratch storage.
+#[kernels_alias::kernel(crate = "kernels_alias")]
+fn floating_point_fills(
+    #[input(data_type = F32, rank = 1)] input: &Array,
+    #[input(data_type = Boolean, rank = 1)] mask: &Array,
+    #[output(data_type = F32, shape = [input.shape()[0]])] parameter_integer: &mut Array,
+    #[output(data_type = F32, shape = [input.shape()[0]])] slice_integer: &mut Array,
+    #[output(data_type = F32, shape = [input.shape()[0]])] scratch_integer: &mut Array,
+    #[output(data_type = F32, shape = [input.shape()[0]])] parameter_zero: &mut Array,
+    #[output(data_type = F32, shape = [input.shape()[0]])] slice_zero: &mut Array,
+    #[output(data_type = F32, shape = [input.shape()[0]])] scratch_zero: &mut Array,
+    #[output(data_type = F32, shape = [input.shape()[0]])] parameter_float: &mut Array,
+) {
+    let values = input.slice([..]);
+    let storage = scratch::<f32>([2]);
+    storage.store(input.load());
+    parameter_integer.store(input.load_where(mask.load(), 16777217));
+    slice_integer.store(values.load_where(mask.load(), 16777217));
+    scratch_integer.store(storage.load_where(mask.load(), 16777217));
+    parameter_zero.store(input.load_where(mask.load(), -0));
+    slice_zero.store(values.load_where(mask.load(), -0));
+    scratch_zero.store(storage.load_where(mask.load(), -0));
+    parameter_float.store(input.load_where(mask.load(), 1.0000000596046448));
+}
+
+/// Fills a byte vector with an integer literal that its element type cannot represent.
+#[kernels_alias::kernel(crate = "kernels_alias")]
+fn out_of_range_parameter_fill(
+    #[input(data_type = U8, rank = 1)] input: &Array,
+    #[input(data_type = Boolean, rank = 1)] mask: &Array,
+    #[output(data_type = U8, shape = [input.shape()[0]])] output: &mut Array,
+) {
+    output.store(input.load_where(mask.load(), 256));
+}
+
+/// Fills a slice of a byte vector with an integer literal that its element type cannot represent.
+#[kernels_alias::kernel(crate = "kernels_alias")]
+fn out_of_range_slice_fill(
+    #[input(data_type = U8, rank = 1)] input: &Array,
+    #[input(data_type = Boolean, rank = 1)] mask: &Array,
+    #[output(data_type = U8, shape = [input.shape()[0]])] output: &mut Array,
+) {
+    output.store(input.slice([..]).load_where(mask.load(), 256));
+}
+
+/// Fills byte scratch storage with an integer literal that its element type cannot represent.
+#[kernels_alias::kernel(crate = "kernels_alias")]
+fn out_of_range_scratch_fill(
+    #[input(data_type = U8, rank = 1)] input: &Array,
+    #[input(data_type = Boolean, rank = 1)] mask: &Array,
+    #[output(data_type = U8, shape = [input.shape()[0]])] output: &mut Array,
+) {
+    let storage = scratch::<u8>([2]);
+    storage.store(input.load());
+    output.store(storage.load_where(mask.load(), 256));
+}
+
+/// Adds literals under casts to a single-precision vector and to a 64-bit integer vector. The first literal lies just
+/// above the midpoint of two `f32` values, which its nearest `f64` does not, the second exceeds `i32`, and the third
+/// is a floating-point literal under a cast to an integer type.
+#[kernels_alias::kernel(crate = "kernels_alias", requires = single.shape()[0] == wide.shape()[0])]
+fn cast_literals(
+    #[input(data_type = F32, rank = 1)] single: &Array,
+    #[input(data_type = I64, rank = 1)] wide: &Array,
+    #[output(data_type = F32, shape = [single.shape()[0]])] rounded: &mut Array,
+    #[output(data_type = I64, shape = [wide.shape()[0]])] exact: &mut Array,
+    #[output(data_type = I64, shape = [wide.shape()[0]])] truncated: &mut Array,
+) {
+    rounded.store(single.load() + 1.0000000596046448 as f32);
+    exact.store(wide.load() + 3_000_000_000 as i64);
+    truncated.store(wide.load() + -1.5 as i64);
+}
+
+/// Adds an integer literal under a cast to a type that cannot represent it.
+#[kernels_alias::kernel(crate = "kernels_alias")]
+fn out_of_range_cast(
+    #[input(data_type = U8, rank = 1)] input: &Array,
+    #[output(data_type = U8, shape = [input.shape()[0]])] output: &mut Array,
+) {
+    output.store(input.load() + 256 as u8);
+}
+
+/// Selects the elements of a single-precision vector that a mask selects and a literal for every other element.
+#[kernels_alias::kernel(crate = "kernels_alias", requires = input.shape()[0] == mask.shape()[0])]
+fn select_literal(
+    #[input(data_type = F32, rank = 1)] input: &Array,
+    #[input(data_type = Boolean, rank = 1)] mask: &Array,
+    #[output(data_type = F32, shape = [input.shape()[0]])] output: &mut Array,
+) {
+    output.store(select(mask.load(), input.load(), 1.0000000596046448));
+}
+
+/// Kernels that are compiled without any capability trait in scope, which generated code must not rely on.
+mod unimported {
+    use core_alias::Array;
+
+    /// Loads a vector through a slice, with a fill for the elements that a mask does not select.
+    #[kernels_alias::kernel(crate = "kernels_alias", requires = input.shape()[0] == mask.shape()[0])]
+    pub(super) fn slice_fill(
+        #[input(data_type = F32, rank = 1)] input: &Array,
+        #[input(data_type = Boolean, rank = 1)] mask: &Array,
+        #[output(data_type = F32, shape = [input.shape()[0]])] output: &mut Array,
+    ) {
+        output.store(input.slice([..]).load_where(mask.load(), 1.5));
+    }
+}
+
+/// Scales an integer vector by a floating-point literal, which keeps its own element type.
+#[kernels_alias::kernel(crate = "kernels_alias")]
+fn floating_point_literal_scaled_integers(
+    #[input(data_type = I32, rank = 1)] input: &Array,
+    #[output(data_type = I32, shape = [input.shape()[0]])] output: &mut Array,
+) {
+    output.store(input.load() * 2.0);
+}
+
 /// Compares two vectors with each comparison operator, comparing with an integer literal on either side in two cases.
 #[kernels_alias::kernel(crate = "kernels_alias", requires = left.shape()[0] == right.shape()[0])]
 fn comparisons(
@@ -518,6 +761,16 @@ fn select_less(
     #[output(data_type = I32, shape = [left.shape()[0]])] output: &mut Array,
 ) {
     output.store(select(left.load() < right.load(), left.load(), 9));
+}
+
+/// Selects with a predicate that swaps the flags which the selected value input loads afterwards, next to a literal
+/// that takes the type of that value input.
+#[kernels_alias::kernel(crate = "kernels_alias")]
+fn select_after_swap(
+    #[inout(data_type = Boolean, rank = 1)] flags: &mut Array,
+    #[output(data_type = I32, shape = [flags.shape()[0]])] output: &mut Array,
+) {
+    output.store(select(flags.swap(full::<bool>([flags.shape()[0]], false)), flags.load() as i32, 5));
 }
 
 /// Compares the grid coordinate `i` with constants, with the coordinate on either side, and records each comparison
@@ -705,6 +958,26 @@ fn shifted_coordinate_tiles(
     let next = tiles.load([row + 1]);
     let offset = (row as i32).broadcast([COORDINATE_BLOCK], []);
     output.store(concatenate([current + offset, next], 0));
+}
+
+/// Copies every element of a vector except its last one, whose output extent overflows for an empty vector.
+#[kernels_alias::kernel(crate = "kernels_alias")]
+fn drop_last(
+    #[input(data_type = F32, rank = 1)] input: &Array,
+    #[output(data_type = F32, shape = [input.shape()[0] - 1])] output: &mut Array,
+) {
+    output.store(input.slice([0..input.shape()[0] - 1]).load());
+}
+
+/// Copies the first column of a matrix, truncated to its number of rows divided by its number of columns, which
+/// divides by zero for a matrix without columns.
+#[kernels_alias::kernel(crate = "kernels_alias")]
+fn rows_per_column(
+    #[input(data_type = F32, rank = 2)] input: &Array,
+    #[output(data_type = F32, shape = [input.shape()[0] / input.shape()[1]])] output: &mut Array,
+) {
+    let column = input.slice([0..input.shape()[0] / input.shape()[1], 0..1]);
+    output.store(column.load().reshape([input.shape()[0] / input.shape()[1]]));
 }
 
 /// Computes an attention block `softmax(queries · keysᵀ) · values` with optional causal masking through a
@@ -901,7 +1174,7 @@ fn test_kernel_callable_stages() {
 
 #[test]
 fn test_kernel_facade_namespace() {
-    // Facade callers rely on the default `ryft::kernels` namespace at both re-exported attribute paths.
+    // Facade callers rely on the default `::ryft::kernels` namespace at both re-exported attribute paths.
     #[ryft::kernels::kernel(requires = left.shape()[0] == right.shape()[0])]
     fn facade_add(
         #[input(data_type = F32, rank = 1)] left: &Array,
@@ -933,6 +1206,10 @@ fn test_kernel_facade_namespace() {
     let key = add::definition(&r#type, &r#type).unwrap().semantic_key().unwrap();
     assert_eq!(facade_add::definition(&r#type, &r#type).unwrap().semantic_key().unwrap(), key);
     assert_eq!(top_level_add::definition(&r#type, &r#type).unwrap().semantic_key().unwrap(), key);
+
+    // The default namespace is an absolute path, which a local module named `ryft` does not shadow.
+    let input = Array::vector(vec![1i32, 2]).unwrap();
+    assert_eq!(shadowed::copy(&input), Ok(input));
 }
 
 #[test]
@@ -1022,7 +1299,7 @@ fn test_kernel_tiled_matmul() {
                 values[5] = context.bind(operation, vec![], &[values[5].clone(), product])?.remove(0);
                 Ok(values)
             })?;
-            tile_store(context, &references[2], &values[5])
+            references[2].write(&values[5])
         })
         .unwrap();
     assert_eq!(generated.semantic_key().unwrap(), explicit.semantic_key().unwrap());
@@ -1226,8 +1503,8 @@ fn test_kernel_two_outputs() {
         references[1].write(&input.convert_element_type(DataType::I32)?)?;
         let threshold = full::<f32, _>(context, [2], 2.5f32)?;
         let zero = zeros::<f32, _>(context, [2])?;
-        let mask = compare(context, &input, &threshold, ComparisonDirection::GreaterThan)?;
-        references[2].write(&select(context, &mask, &input, &zero)?)
+        let mask = input.compare(&threshold, ComparisonDirection::GreaterThan)?;
+        references[2].write(&mask.select(&input, &zero)?)
     })
     .unwrap();
     assert_eq!(generated.semantic_key().unwrap(), explicit.semantic_key().unwrap());
@@ -1435,6 +1712,16 @@ fn test_kernel_element_starts() {
 }
 
 #[test]
+fn test_kernel_element_starts_constants() {
+    // Named constants in window metadata become constant mapping expressions.
+    let input = Array::vector(vec![0i32, 1, 2, 3, 4, 5]).unwrap();
+    assert_eq!(
+        constant_windows(&input, &input),
+        Ok((Array::vector(vec![4i32, 5]).unwrap(), Array::vector(vec![2i32, 3]).unwrap())),
+    );
+}
+
+#[test]
 fn test_kernel_slices() {
     assert_eq!(
         columns(&Array::matrix(2, 3, vec![1i32, 2, 3, 4, 5, 6]).unwrap()),
@@ -1511,6 +1798,140 @@ fn test_kernel_logic_and_negation() {
 }
 
 #[test]
+fn test_kernel_unsuffixed_literals() {
+    // Unsuffixed literals take the element type of the other input of their operation, on either side of it.
+    let input = Array::vector(vec![-1.5f32, 2.0]).unwrap();
+    assert_eq!(
+        unsuffixed_literals(&input),
+        Ok((
+            Array::vector(vec![-3.0f32, 4.0]).unwrap(),
+            Array::vector(vec![0.0f32, 2.0]).unwrap(),
+            Array::vector(vec![2.5f32, -1.0]).unwrap(),
+            Array::vector(vec![false, true]).unwrap(),
+        )),
+    );
+
+    // An integer literal keeps the value that it spells next to a wider integer input.
+    assert_eq!(
+        wide_integer_literal(&Array::vector(vec![1i64, -3_000_000_000]).unwrap()),
+        Ok(Array::vector(vec![3_000_000_001i64, 0]).unwrap()),
+    );
+
+    // An integer literal that the element type of the other input cannot represent is rejected instead of wrapping.
+    assert_eq!(
+        out_of_range_integer_literal(&Array::vector(vec![1u8, 255]).unwrap()).map_err(|error| error.to_string()),
+        Err("kernel literal `256` is out of range for the element data type `u8`".to_string()),
+    );
+
+    // A floating-point literal is rounded once to the element type that it takes, like a suffixed literal is, and not
+    // through `f64` first, where this literal is the midpoint that rounds down to one. That holds for the fill of a
+    // parameter slice and for the fill of scratch storage, which takes the element type of the storage.
+    let next = 1.0f32 + f32::EPSILON;
+    assert_eq!(
+        midpoint_floating_point_literal(
+            &Array::vector(vec![1.0f32, next]).unwrap(),
+            &Array::vector(vec![true, false]).unwrap(),
+        ),
+        Ok((
+            Array::vector(vec![true, false]).unwrap(),
+            Array::vector(vec![1.0f32, next]).unwrap(),
+            Array::vector(vec![1.0f32, next]).unwrap(),
+        )),
+    );
+
+    // An integer literal that takes a floating-point element type may exceed every Rust integer type, as `2^129`
+    // does, whatever its radix.
+    let sum = Array::vector(vec![2f64.powi(129), 2f64.powi(130)]).unwrap();
+    assert_eq!(wide_literals(&Array::vector(vec![0.0f64, 2f64.powi(129)]).unwrap()), Ok((sum.clone(), sum)));
+
+    // The negation of an integer zero is an integer zero, so only the floating-point literal is a negative zero.
+    assert_eq!(
+        zero_divisors(&Array::vector(vec![1.0f32, -1.0]).unwrap()),
+        Ok((
+            Array::vector(vec![f32::INFINITY, f32::NEG_INFINITY]).unwrap(),
+            Array::vector(vec![f32::NEG_INFINITY, f32::INFINITY]).unwrap(),
+        )),
+    );
+}
+
+#[test]
+fn test_kernel_unsuffixed_fills() {
+    // An unsuffixed fill has the same value whether the masked access reads a parameter, a slice, or scratch storage.
+    // An integer fill of integer storage is exact, as this `2^53 + 1` is, and a floating-point fill of integer storage
+    // is the `f64` nearest to its literal, like the same literal with an `f64` suffix, which is `2^53` here.
+    let mask = Array::vector(vec![true, false]).unwrap();
+    let integer = Array::vector(vec![7i64, 9007199254740993]).unwrap();
+    let float = Array::vector(vec![7i64, 9007199254740992]).unwrap();
+    assert_eq!(
+        integer_fills(&Array::vector(vec![7i64, 8]).unwrap(), &mask),
+        Ok((integer.clone(), integer.clone(), integer, float.clone(), float.clone(), float)),
+    );
+
+    // A fill of floating-point storage is rounded once to its element type. `16777217` is the midpoint of two `f32`
+    // values, an integer zero has no sign, and the floating-point literal is the midpoint that `f64` rounds to one.
+    let integer = Array::vector(vec![7.0f32, 16777216.0]).unwrap();
+    let zero = Array::vector(vec![7.0f32, 0.0]).unwrap();
+    let float = Array::vector(vec![7.0f32, 1.0 + f32::EPSILON]).unwrap();
+    let outputs = floating_point_fills(&Array::vector(vec![7.0f32, 8.0]).unwrap(), &mask).unwrap();
+    assert_eq!(outputs, (integer.clone(), integer.clone(), integer, zero.clone(), zero.clone(), zero.clone(), float));
+    for output in [&outputs.3, &outputs.4, &outputs.5] {
+        assert_eq!(output.logical_bytes(), zero.logical_bytes());
+    }
+
+    // An integer fill that the element type cannot represent is rejected instead of wrapping, for every receiver.
+    let input = Array::vector(vec![1u8, 255]).unwrap();
+    for fill in [out_of_range_parameter_fill, out_of_range_slice_fill, out_of_range_scratch_fill] {
+        assert_eq!(
+            fill(&input, &mask).map_err(|error| error.to_string()),
+            Err("kernel literal `256` is out of range for the element data type `u8`".to_string()),
+        );
+    }
+
+    // A floating-point literal keeps its own element type next to an integer input, so the product is not stored.
+    assert_eq!(
+        floating_point_literal_scaled_integers(&Array::vector(vec![1i32, 2]).unwrap())
+            .map_err(|error| error.to_string()),
+        Err("`reference_write` replacement type `f64[2]` must exactly match reference referent type `i32[2]`"
+            .to_string()),
+    );
+}
+
+#[test]
+fn test_kernel_unsuffixed_literal_casts() {
+    // A literal under a cast is converted once from its spelling to the target type of the cast, as in Rust.
+    let single = Array::vector(vec![0.0f32, 1.0]).unwrap();
+    let wide = Array::vector(vec![0i64, 1]).unwrap();
+    assert_eq!(
+        cast_literals(&single, &wide),
+        Ok((
+            Array::vector(vec![1.0000001f32, 2.0]).unwrap(),
+            Array::vector(vec![3_000_000_000i64, 3_000_000_001]).unwrap(),
+            Array::vector(vec![-1i64, 0]).unwrap(),
+        )),
+    );
+    assert_eq!(
+        out_of_range_cast(&Array::vector(vec![1u8, 2]).unwrap()).map_err(|error| error.to_string()),
+        Err("kernel literal `256` is out of range for the element data type `u8`".to_string()),
+    );
+}
+
+#[test]
+fn test_kernel_unsuffixed_select_literals() {
+    // A literal value input of `select` takes the element type of the other value input.
+    let input = Array::vector(vec![2.0f32, 3.0]).unwrap();
+    let mask = Array::vector(vec![true, false]).unwrap();
+    assert_eq!(select_literal(&input, &mask), Ok(Array::vector(vec![2.0f32, 1.0000001]).unwrap()));
+}
+
+#[test]
+fn test_kernel_unimported_capabilities() {
+    // Generated code names every capability trait by its path, so a kernel compiles where none of them is imported.
+    let input = Array::vector(vec![2.0f32, 3.0]).unwrap();
+    let mask = Array::vector(vec![true, false]).unwrap();
+    assert_eq!(unimported::slice_fill(&input, &mask), Ok(Array::vector(vec![2.0f32, 1.5]).unwrap()));
+}
+
+#[test]
 fn test_kernel_comparisons() {
     // Each comparison operator stages a `compare` with its direction, and a literal input broadcasts as a scalar.
     let left = Array::vector(vec![1i32, 2, 3, 4]).unwrap();
@@ -1533,20 +1954,19 @@ fn test_kernel_comparisons() {
     let explicit: KernelDefinition = KernelDefinition::trace(generated.operation().clone(), |(references, _)| {
         let context = references[0].context();
         let two = || context.lift(ArrayIrValue::Array(Array::scalar(2i32).unwrap()));
-        let equal = compare(context, &references[0].read()?, &references[1].read()?, ComparisonDirection::Equal)?;
+        let equal = references[0].read()?.compare(&references[1].read()?, ComparisonDirection::Equal)?;
         references[2].write(&equal)?;
-        let not_equal =
-            compare(context, &references[0].read()?, &references[1].read()?, ComparisonDirection::NotEqual)?;
+        let not_equal = references[0].read()?.compare(&references[1].read()?, ComparisonDirection::NotEqual)?;
         references[3].write(&not_equal)?;
-        let less = compare(context, &references[0].read()?, &references[1].read()?, ComparisonDirection::LessThan)?;
+        let less = references[0].read()?.compare(&references[1].read()?, ComparisonDirection::LessThan)?;
         references[4].write(&less)?;
-        let less_or_equal = compare(context, &references[0].read()?, &two()?, ComparisonDirection::LessThanOrEqual)?;
+        let less_or_equal = references[0].read()?.compare(&two()?, ComparisonDirection::LessThanOrEqual)?;
         references[5].write(&less_or_equal)?;
-        let greater =
-            compare(context, &references[0].read()?, &references[1].read()?, ComparisonDirection::GreaterThan)?;
+        let greater = references[0].read()?.compare(&references[1].read()?, ComparisonDirection::GreaterThan)?;
         references[6].write(&greater)?;
-        let greater_or_equal =
-            compare(context, &two()?, &references[1].read()?, ComparisonDirection::GreaterThanOrEqual)?;
+        // The other input of an unsuffixed literal is staged before the literal, which takes its element type.
+        let right = references[1].read()?;
+        let greater_or_equal = two()?.compare(&right, ComparisonDirection::GreaterThanOrEqual)?;
         references[7].write(&greater_or_equal)
     })
     .unwrap();
@@ -1564,13 +1984,20 @@ fn test_kernel_select() {
     let generated = select_less::definition(&r#type, &r#type).unwrap();
     let explicit: KernelDefinition = KernelDefinition::trace(generated.operation().clone(), |(references, _)| {
         let context = references[0].context();
-        let mask = compare(context, &references[0].read()?, &references[1].read()?, ComparisonDirection::LessThan)?;
+        let mask = references[0].read()?.compare(&references[1].read()?, ComparisonDirection::LessThan)?;
         let kept = references[0].read()?;
         let other = context.lift(ArrayIrValue::Array(Array::scalar(9i32)?))?;
-        references[2].write(&select(context, &mask, &kept, &other)?)
+        references[2].write(&mask.select(&kept, &other)?)
     })
     .unwrap();
     assert_eq!(generated.semantic_key().unwrap(), explicit.semantic_key().unwrap());
+
+    // The inputs are evaluated in source order, so the predicate swaps the flags before the value input loads them,
+    // although the literal takes the type of that value input.
+    assert_eq!(
+        select_after_swap(&Array::vector(vec![true, false]).unwrap()),
+        Ok((Array::vector(vec![false, false]).unwrap(), Array::vector(vec![0i32, 5]).unwrap())),
+    );
 }
 
 #[test]
@@ -1596,7 +2023,7 @@ fn test_kernel_coordinate_comparisons() {
             let context = references[0].context();
             let flag = |direction, constant| {
                 let mask = compare_dimension(context, &coordinates[0], direction, constant)?;
-                select(context, &mask, &ones::<i32, _>(context, [1])?, &zeros::<i32, _>(context, [1])?)
+                mask.select(&ones::<i32, _>(context, [1])?, &zeros::<i32, _>(context, [1])?)
             };
             references[0].write(&flag(ComparisonDirection::Equal, 1)?)?;
             references[1].write(&flag(ComparisonDirection::NotEqual, 1)?)?;
@@ -1708,6 +2135,35 @@ fn test_kernel_low_precision_tiled_and_masked_matmul() {
 fn test_kernel_coordinate_and_shape_arithmetic() {
     let input = Array::vector(vec![10i32, 20, 30]).unwrap();
     assert_eq!(shifted_coordinate_tiles(&input), Ok(Array::vector(vec![10i32, 20, 30, 0, 31, 1]).unwrap()));
+}
+
+#[test]
+fn test_kernel_checked_shape_arithmetic() {
+    // Shape metadata arithmetic that overflows or divides by zero returns an error instead of panicking.
+    assert_eq!(
+        drop_last(&Array::vector(vec![1.0f32, 2.0, 3.0]).unwrap()),
+        Ok(Array::vector(vec![1.0f32, 2.0]).unwrap()),
+    );
+    assert_eq!(
+        drop_last::definition(&ArrayType::new_static(DataType::F32, [0])).map(|_| ()),
+        Err(KernelError::Type(TypeError::invalid("kernel shape metadata arithmetic `0 - 1` overflows"))),
+    );
+    assert_eq!(
+        drop_last(&Array::vector(Vec::<f32>::new()).unwrap()).map_err(|error| error.to_string()),
+        Err("kernel shape metadata arithmetic `0 - 1` overflows".to_string()),
+    );
+    assert_eq!(
+        rows_per_column(&Array::matrix(4, 2, vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]).unwrap()),
+        Ok(Array::vector(vec![1.0f32, 3.0]).unwrap()),
+    );
+    assert_eq!(
+        rows_per_column::definition(&ArrayType::new_static(DataType::F32, [4, 0])).map(|_| ()),
+        Err(KernelError::Type(TypeError::invalid("kernel shape metadata arithmetic `4 / 0` divides by zero"))),
+    );
+    assert_eq!(
+        rows_per_column(&Array::matrix(4, 0, Vec::<f32>::new()).unwrap()).map_err(|error| error.to_string()),
+        Err("kernel shape metadata arithmetic `4 / 0` divides by zero".to_string()),
+    );
 }
 
 #[test]

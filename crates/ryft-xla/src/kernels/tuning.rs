@@ -460,7 +460,7 @@ pub struct SessionKernelTuningRunner {
     /// Declared outer `ArrayType`s for `ReadOnly` and `ReadWrite` parameters (empty for `WriteOnly`-only kernels).
     input_types: Vec<ArrayType>,
 
-    /// Qualification grid enumeration bound forwarded to [`KernelCompilerBinding::new`].
+    /// Qualification budget forwarded to [`KernelCompilerBinding::new`].
     maximum_programs: usize,
 
     /// Per-candidate [`KernelCompilerBinding`] factory capturing the caller's compiler, target, options, and embedding.
@@ -518,7 +518,7 @@ impl SessionKernelTuningRunner {
         // parameter and has no other effect becomes an embedded call that nothing uses. That is a kernel without
         // results as well as one whose results are all empty arrays, which XLA computes without the call. Lowering or
         // XLA then removes the call, and the trials would measure an empty program.
-        let effects = kernel.definition().effects();
+        let effects = kernel.effects();
         let writes_elements = kernel
             .definition()
             .operation()
@@ -607,7 +607,7 @@ impl SessionKernelTuningRunner {
         })
     }
 
-    /// Overrides the grid enumeration bound forwarded to [`VerifiedKernel::new`] during per-candidate selection.
+    /// Overrides the qualification budget forwarded to [`VerifiedKernel::new`] during per-candidate selection.
     #[inline]
     pub fn with_maximum_programs(mut self, maximum_programs: usize) -> Self {
         self.maximum_programs = maximum_programs;

@@ -930,19 +930,19 @@ mod tests {
                     %5 = stablehlo.multiply %4, %0#0 : tensor<f64>
                     %6 = stablehlo.multiply %0#1, %0#0 : tensor<f64>
                     %7 = stablehlo.add %1, %6 : tensor<f64>
-                    %8 = stablehlo.multiply %0#2, %7 : tensor<f64>
-                    %9 = stablehlo.negate %8 : tensor<f64>
-                    %10 = stablehlo.sine %2 : tensor<f64>
+                    %8 = stablehlo.multiply %4, %0#0 : tensor<f64>
+                    %9 = stablehlo.add %5, %8 : tensor<f64>
+                    %10 = stablehlo.multiply %0#2, %7 : tensor<f64>
+                    %11 = stablehlo.negate %10 : tensor<f64>
+                    %12 = stablehlo.sine %2 : tensor<f64>
                     %cst = stablehlo.constant dense<2.2250738585072014E-308> : tensor<f64>
-                    %11 = stablehlo.abs %2 : tensor<f64>
-                    %12 = stablehlo.compare LT, %11, %cst, FLOAT : (tensor<f64>, tensor<f64>) -> tensor<i1>
-                    %13 = stablehlo.select %12, %2, %10 : tensor<i1>, tensor<f64>
-                    %14 = stablehlo.multiply %13, %9 : tensor<f64>
-                    %15 = stablehlo.multiply %0#1, %14 : tensor<f64>
-                    %16 = stablehlo.add %5, %15 : tensor<f64>
-                    %17 = stablehlo.multiply %0#1, %14 : tensor<f64>
-                    %18 = stablehlo.add %16, %17 : tensor<f64>
-                    %19 = stablehlo.multiply %4, %0#0 : tensor<f64>
+                    %13 = stablehlo.abs %2 : tensor<f64>
+                    %14 = stablehlo.compare LT, %13, %cst, FLOAT : (tensor<f64>, tensor<f64>) -> tensor<i1>
+                    %15 = stablehlo.select %14, %2, %12 : tensor<i1>, tensor<f64>
+                    %16 = stablehlo.multiply %15, %11 : tensor<f64>
+                    %17 = stablehlo.multiply %0#1, %16 : tensor<f64>
+                    %18 = stablehlo.add %9, %17 : tensor<f64>
+                    %19 = stablehlo.multiply %0#1, %16 : tensor<f64>
                     %20 = stablehlo.add %18, %19 : tensor<f64>
                     return %20 : tensor<f64>
                   }
@@ -987,15 +987,15 @@ mod tests {
                     %4 = stablehlo.compare LT, %3, %cst, FLOAT : (tensor<bf16>, tensor<bf16>) -> tensor<i1>
                     %5 = stablehlo.select %4, %arg0, %2 : tensor<i1>, tensor<bf16>
                     %6 = stablehlo.reduce_precision %5, format = e8m7 : tensor<bf16>
-                    %7 = stablehlo.convert %6 : (tensor<bf16>) -> tensor<f32>
-                    %8 = stablehlo.convert %6 : (tensor<bf16>) -> tensor<f32>
-                    %9 = stablehlo.multiply %7, %8 : tensor<f32>
-                    %10 = stablehlo.convert %9 : (tensor<f32>) -> tensor<bf16>
-                    %11 = stablehlo.convert %arg0 : (tensor<bf16>) -> tensor<f32>
-                    %12 = stablehlo.cosine %11 : tensor<f32>
+                    %7 = stablehlo.convert %arg0 : (tensor<bf16>) -> tensor<f32>
+                    %8 = stablehlo.cosine %7 : tensor<f32>
+                    %9 = stablehlo.convert %8 : (tensor<f32>) -> tensor<bf16>
+                    %10 = stablehlo.convert %6 : (tensor<bf16>) -> tensor<f32>
+                    %11 = stablehlo.convert %6 : (tensor<bf16>) -> tensor<f32>
+                    %12 = stablehlo.multiply %10, %11 : tensor<f32>
                     %13 = stablehlo.convert %12 : (tensor<f32>) -> tensor<bf16>
                     %cst_0 = stablehlo.constant dense<1.000000e+00> : tensor<bf16>
-                    %14:3 = stablehlo.optimization_barrier %cst_0, %13, %6 : tensor<bf16>, tensor<bf16>, tensor<bf16>
+                    %14:3 = stablehlo.optimization_barrier %cst_0, %9, %6 : tensor<bf16>, tensor<bf16>, tensor<bf16>
                     %15 = stablehlo.convert %14#2 : (tensor<bf16>) -> tensor<f32>
                     %16 = stablehlo.convert %14#0 : (tensor<bf16>) -> tensor<f32>
                     %17 = stablehlo.multiply %15, %16 : tensor<f32>
@@ -1166,10 +1166,10 @@ mod tests {
                     %1 = stablehlo.abs %arg0 : tensor<f32>
                     %2 = stablehlo.compare LT, %1, %cst, FLOAT : (tensor<f32>, tensor<f32>) -> tensor<i1>
                     %3 = stablehlo.select %2, %arg0, %0 : tensor<i1>, tensor<f32>
-                    %4 = stablehlo.cosine %3 : tensor<f32>
-                    %5 = stablehlo.custom_call @annotate_device_placement(%3) {backend_config = "", has_side_effect = true, mhlo.frontend_attributes = {_xla_buffer_placement = "pinned_host"}} : (tensor<f32>) -> tensor<f32>
+                    %4 = stablehlo.custom_call @annotate_device_placement(%3) {backend_config = "", has_side_effect = true, mhlo.frontend_attributes = {_xla_buffer_placement = "pinned_host"}} : (tensor<f32>) -> tensor<f32>
+                    %5 = stablehlo.cosine %3 : tensor<f32>
                     %cst_0 = stablehlo.constant dense<1.000000e+00> : tensor<f32>
-                    %6:3 = stablehlo.optimization_barrier %cst_0, %arg0, %5 : tensor<f32>, tensor<f32>, tensor<f32>
+                    %6:3 = stablehlo.optimization_barrier %cst_0, %arg0, %4 : tensor<f32>, tensor<f32>, tensor<f32>
                     %7 = stablehlo.negate %6#0 : tensor<f32>
                     %8 = stablehlo.custom_call @annotate_device_placement(%6#2) {backend_config = "", has_side_effect = true, mhlo.frontend_attributes = {_xla_buffer_placement = "device"}} : (tensor<f32>) -> tensor<f32>
                     %9 = stablehlo.sine %8 : tensor<f32>

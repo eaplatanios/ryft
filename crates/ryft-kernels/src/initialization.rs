@@ -54,11 +54,12 @@
 //!     selection to be initialized when it starts, rejects source and destination selections that overlap within one
 //!     root, and reserves both selections until a [`WaitOperation`](crate::memory::WaitOperation) of the same region
 //!     consumes its completion token. While a copy is pending, an access that overlaps its destination or a mutation
-//!     that overlaps its source fails with [`KernelInitializationError::PendingCopyAccess`], and every other access of
-//!     its token fails with [`KernelInitializationError::InvalidCopyTokenAccess`], except for the extension commits
-//!     described below. The coverage of a static destination selection is published only at the wait. An instruction
-//!     with attached regions may run while copies are pending only when none of its transitive accesses touches a
-//!     reserved root or a pending token, and every copy that a region starts must complete in that region.
+//!     that overlaps its source fails with [`KernelInitializationError::PendingCopyAccess`], as does ending (e.g.,
+//!     freezing) a root that the copy reserves, even through an empty selection. Every other access of its token
+//!     fails with [`KernelInitializationError::InvalidCopyTokenAccess`], except for the extension commits described
+//!     below. The coverage of a static destination selection is published only at the wait. An instruction with
+//!     attached regions may run while copies are pending only when none of its transitive accesses touches a reserved
+//!     root or a pending token, and every copy that a region starts must complete in that region.
 //!   - **Scratch allocations.** A [`ScratchOperation`](crate::memory::ScratchOperation) allocation starts empty.
 //!   - **Extensions.** An extension operation declares its timing through [`KernelExtension::memory_semantics`],
 //!     which must agree with its canonical reference effects, and otherwise it fails with
@@ -101,25 +102,30 @@
 //! complete. The coordinate of a grid axis with extent 1 is zero in every case. Every case must leave every
 //! write-only parameter complete, and otherwise it fails with [`KernelInitializationError::IncompleteBody`]. Every
 //! carry axis has an extent of at least 2, so a launch with grid points has at most as many cases as grid points.
+//! Each case is one body analysis, so a launch with more than one case and more cases than `maximum_programs` fails
+//! with [`KernelInitializationError::QualificationLimit`] even when no parameter is enumerated.
 //!
 //! # Launch Qualification
 //!
 //! The launch must have no scalar prefetch, static grid extents, and static full array shapes, and otherwise it fails
-//! with [`KernelInitializationError::UnsupportedLaunch`]. Qualification skips grid enumeration at every budget for a
-//! parameter when [`BlockMapping::tiling_axes`](crate::mappings::BlockMapping::tiling_axes) recognizes its mapping and
-//! each grid coordinate is used by at most one block axis. Interpreting the mapping at the maximal grid point checks
-//! every window's bounds and the coverage of a write-only output, and its mutable windows may repeat only along one
-//! sequential grid axis, which orders the grid points that share a window. When the grid exceeds `maximum_programs`,
-//! qualification also skips enumeration after structural validation and before coverage analysis for a read-only or
-//! read-write parameter whose mapping consists of single-input affine starts (`Constant`, `Add`, and `Mul` without dead
-//! instructions), provided any non-atomic, non-empty mutations have at most one unseparated varying grid axis and that
-//! axis is sequential, where a varying grid axis is separated when some block axis advances along it by at least its
-//! logical block extent. Every other mapping is interpreted at every grid point, which requires the grid to have at
-//! most `maximum_programs` points, and otherwise the launch fails with
+//! with [`KernelInitializationError::UnsupportedLaunch`]. The boundary and the structure of the body are validated
+//! before that, because they depend on neither the prefetched values nor the grid extents. A launch is therefore
+//! deferred only for a body that satisfies them, and what remains undecided belongs to the reference accesses of the
+//! body and to the windows of the call, which simplification keeps. Qualification skips grid enumeration at every
+//! budget for a parameter when [`BlockMapping::tiling_axes`](crate::mappings::BlockMapping::tiling_axes) recognizes its
+//! mapping and each grid coordinate is used by at most one block axis. Interpreting the mapping at the maximal grid
+//! point checks every window's bounds and the coverage of a write-only output, and its mutable windows may repeat only
+//! along one sequential grid axis, which orders the grid points that share a window. When the grid exceeds
+//! `maximum_programs`, qualification also skips enumeration after structural validation and before coverage analysis
+//! for a read-only or read-write parameter whose mapping consists of single-input affine starts (`Constant`, `Add`, and
+//! `Mul` without dead instructions), provided any non-atomic, non-empty mutations have at most one unseparated varying
+//! grid axis and that axis is sequential, where a varying grid axis is separated when some block axis advances along it
+//! by at least its logical block extent. Every other mapping is interpreted at every grid point, which requires the
+//! grid to have at most `maximum_programs` points, and otherwise the launch fails with
 //! [`KernelInitializationError::QualificationLimit`] before coverage is analyzed. The overlapping mutable windows of
-//! such a mapping must belong to grid points that the grid orders, and the union of its windows must cover a
-//! write-only output. Mutable windows that are only accumulated atomically may overlap freely. Overlapping windows
-//! fail with [`KernelInitializationError::OverlappingWindows`] and uncovered outputs with
+//! such a mapping must belong to grid points that the grid orders, and the union of its windows must cover a write-only
+//! output. Mutable windows that are only accumulated atomically may overlap freely. Overlapping windows fail with
+//! [`KernelInitializationError::OverlappingWindows`] and uncovered outputs with
 //! [`KernelInitializationError::IncompleteOutput`]. Finally, every non-empty reading access without a mask that the
 //! body analysis recorded on a masked parameter must stay within the elements that are valid in the window of every
 //! grid point, and otherwise it fails with [`KernelMemoryError::UnmaskedWindowAccess`].
@@ -145,8 +151,8 @@ use ryft_core::{
 };
 use thiserror::Error;
 
-use crate::calls::{KernelCallOperation, KernelError};
-use crate::grids::{GridError, GridExecution};
+use crate::calls::{KernelCallOperation, KernelError, KernelParameter};
+use crate::grids::GridExecution;
 use crate::mappings::{AffineWindowAxis, BlockMappingError, BoundaryPolicy};
 use crate::memory::{KernelMemoryError, WAIT_OPERATION_NAME};
 use crate::operations::{
@@ -256,10 +262,13 @@ pub enum KernelInitializationError {
 ///
 /// # Parameters
 ///
-///   - `region`: Actual attached body being qualified.
+///   - `region`: Actual attached body being qualified. It is qualified as given, and the identifiers in the errors
+///     are those of `region`. A [`KernelDefinition`](crate::calls::KernelDefinition) holds its body in simplified
+///     form, so qualifying the body of a definition never covers dead work.
 ///   - `call`: Canonical grid, full array types, accesses, and mappings for `region`.
 ///   - `maximum_programs`: Maximum grid size to enumerate when a parameter lacks a separable tiling or qualified
-///     affine-window proof. Larger launches that require enumeration are rejected after structural validation and
+///     affine-window proof, and maximum number of first-or-later cases of carried axes to analyze when the launch
+///     has more than one. Larger launches that require enumeration are rejected after structural validation and
 ///     before coverage analysis. This resource limit is excluded from kernel semantic identity. Only the debug
 ///     interpreter entry points (e.g.,
 ///     [`KernelDefinition::interpret_with_limits`](crate::calls::KernelDefinition::interpret_with_limits)) also cap
@@ -271,7 +280,8 @@ pub enum KernelInitializationError {
 /// type, boundary, or reference validation of `call`, reads an element that is not definitely initialized, leaves a
 /// write-only parameter incomplete, misuses a pending asynchronous copy, or has no transfer rule for one of its
 /// operations, or when the launch has scalar prefetch or metadata that is not static, needs more than
-/// `maximum_programs` grid points to be enumerated, leaves a write-only output uncovered, has overlapping mutable
+/// `maximum_programs` grid points to be enumerated or more than `maximum_programs` carry axis cases (and more than one)
+/// to be analyzed, leaves a write-only output uncovered, has overlapping mutable
 /// windows that the grid does not order, or reads the padding of a masked window without a mask.
 #[inline]
 pub fn validate_kernel_initialization<Extension: KernelExtension>(
@@ -290,6 +300,10 @@ pub(crate) fn validated_kernel_references<Extension: KernelExtension>(
     call: &KernelCallOperation,
     maximum_programs: usize,
 ) -> Result<KernelReferenceSummary, KernelInitializationError> {
+    // The body and its structure are validated before a launch is deferred, because they depend on neither the
+    // scalar prefetch values nor the grid extents.
+    let references = call.validate_body(region)?;
+    let extensions = validate_structure(region, &references)?;
     if !call.prefetch_types().is_empty() {
         return Err(KernelInitializationError::UnsupportedLaunch { boundary: "unspecialized scalar prefetch" });
     }
@@ -298,17 +312,7 @@ pub(crate) fn validated_kernel_references<Extension: KernelExtension>(
         .static_extents()
         .ok_or(KernelInitializationError::UnsupportedLaunch { boundary: "grid extents" })?;
     let points = call.grid().points(&extents).map_err(KernelError::from)?;
-    let tiling_axes = call
-        .parameters()
-        .iter()
-        .map(|parameter| {
-            let axes = parameter.mapping().tiling_axes()?;
-            let mut used = BTreeSet::new();
-            axes.iter().flatten().all(|axis| used.insert(*axis)).then_some(axes)
-        })
-        .collect::<Vec<_>>();
-    let references = call.validate_body(region)?;
-    let extensions = validate_structure(region, &references)?;
+    let tiling_axes = separable_tiling_axes(call);
     let mut affine_axes = vec![None; call.parameters().len()];
     if points.len() > maximum_programs {
         for (parameter, declaration) in call.parameters().iter().enumerate() {
@@ -334,34 +338,17 @@ pub(crate) fn validated_kernel_references<Extension: KernelExtension>(
                 mutable && summary.modes().iter().all(|mode| *mode == ReferenceAccessMode::AtomicAccumulate);
             let addressing = ArrayAddressing::new(declaration.r#type().into_owned())?;
             let empty = addressing.element_count() == 0 || mapping.block_shape().contains(&0);
-            if mutable && !atomic_only && !empty {
-                let unseparated = unseparated_axes(&extents, &axes, mapping.block_shape());
-                if unseparated.len() > 1
-                    || unseparated
-                        .first()
-                        .is_some_and(|&axis| call.grid().axes()[axis].execution() == GridExecution::Parallel)
-                {
-                    return Err(KernelInitializationError::QualificationLimit {
-                        programs: points.len(),
-                        maximum: maximum_programs,
-                    });
-                }
+            if mutable && !atomic_only && !empty && has_unordered_windows(call, &extents, &axes, mapping.block_shape())
+            {
+                return Err(KernelInitializationError::QualificationLimit {
+                    programs: points.len(),
+                    maximum: maximum_programs,
+                });
             }
             affine_axes[parameter] = Some(axes);
         }
     }
-    let carry_axes = call
-        .parameters()
-        .iter()
-        .zip(&tiling_axes)
-        .map(|(declaration, axes)| {
-            let axes = axes.as_ref().filter(|_| declaration.access() == KernelParameterAccess::WriteOnly)?;
-            let [axis] = repeated_axes(&extents, axes)[..] else {
-                return None;
-            };
-            (call.grid().axes()[axis].execution() == GridExecution::Sequential).then_some(axis)
-        })
-        .collect::<Vec<_>>();
+    let carry_axes = carry_axes(call, &extents, &tiling_axes);
     let carried_axes = carry_axes.iter().flatten().copied().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
     // A write-only parameter carries its window along its carry axis, the only sequential grid axis with an extent
     // greater than 1 that its separable mapping leaves unused, when it has no other such axis of either execution.
@@ -376,17 +363,21 @@ pub(crate) fn validated_kernel_references<Extension: KernelExtension>(
     // at `k > 0` enters with the window that its predecessor left complete, which is the later case. Masked windows
     // reload the valid elements that their predecessor published and keep zero padding, so their tiles are
     // deterministic too. Every combination of cases occurs at some grid point, and because every carry axis has an
-    // extent of at least 2, a launch with grid points has at most as many cases as grid points. A grid axis with
-    // extent 1 always has coordinate zero, which every case knows. An empty launch runs no body, so no case is
-    // analyzed, even though its carry axes may be too many to count their cases. The structural extension declarations
-    // were already validated above, independently of the cases.
+    // extent of at least 2, a launch with grid points has at most as many cases as grid points. Each case is one body
+    // analysis, so more than one case must fit `maximum_programs` even when no parameter is enumerated, and otherwise
+    // the launch fails with `QualificationLimit`. A grid axis with extent 1 always has coordinate zero, which every
+    // case knows. An empty launch runs no body, so no case is analyzed, even though its carry axes may be too many to
+    // count their cases. The structural extension declarations were already validated above, independently of the
+    // cases.
     let cases = if points.len() == 0 {
         0
     } else {
-        u32::try_from(carried_axes.len())
-            .ok()
-            .and_then(|count| 1usize.checked_shl(count))
-            .ok_or(KernelError::from(GridError::ProgramCountOverflow))?
+        // The limit reports the cases that would be analyzed rather than the grid points.
+        let cases = carry_case_count(carried_axes.len());
+        if cases > maximum_programs.max(1) {
+            return Err(KernelInitializationError::QualificationLimit { programs: cases, maximum: maximum_programs });
+        }
+        cases
     };
     let mut bindings = BTreeMap::new();
     for parameter in 0..call.parameters().len() {
@@ -534,7 +525,7 @@ pub(crate) fn validated_kernel_references<Extension: KernelExtension>(
             continue;
         }
         let mut covered = Vec::new();
-        let mut previous_windows: Vec<(Vec<usize>, Vec<Range<usize>>)> = Vec::new();
+        let mut previous_windows: Vec<(Vec<usize>, Vec<ArraySliceAxis>)> = Vec::new();
         for point in points.clone() {
             let inputs = mapping
                 .program()
@@ -553,23 +544,25 @@ pub(crate) fn validated_kernel_references<Extension: KernelExtension>(
                 *valid = (*valid).min(axis.size());
             }
             if mutable {
-                let ranges = addressing.ranges(axes)?.map(|range| range.elements()).collect::<Vec<_>>();
                 if !atomic_only {
-                    for (previous_point, previous_ranges) in &previous_windows {
+                    // Windows are unit-stride boxes, so two of them share an element exactly when their coordinate
+                    // intervals intersect along every axis.
+                    for (previous_point, previous_axes) in &previous_windows {
                         if !call.grid().points_are_ordered(previous_point, &point)
-                            && previous_ranges.iter().any(|previous| {
-                                ranges.iter().any(|range| previous.start < range.end && range.start < previous.end)
+                            && previous_axes.iter().zip(axes).all(|(previous, axis)| {
+                                previous.start().max(axis.start())
+                                    < (previous.start() + previous.size()).min(axis.start() + axis.size())
                             })
                         {
                             return Err(KernelInitializationError::OverlappingWindows { parameter });
                         }
                     }
                 }
-                for range in &ranges {
-                    insert(&mut covered, range.clone());
+                for range in addressing.ranges(axes)? {
+                    insert(&mut covered, range.elements());
                 }
                 if !atomic_only {
-                    previous_windows.push((point, ranges));
+                    previous_windows.push((point, axes.clone()));
                 }
             }
         }
@@ -869,7 +862,10 @@ impl Initialization<'_> {
                 continue;
             };
             let addressing = ArrayAddressing::new(self.types[&root].clone())?;
-            let state = self.states.get_mut(&root).unwrap();
+            // Consuming a reserved root is rejected while the copy is pending, so the root is still available here.
+            let Some(state) = self.states.get_mut(&root) else {
+                return Err(KernelInitializationError::PendingCopyAccess { instruction: id, token });
+            };
             for range in addressing.ranges(&axes)? {
                 insert(state, range.elements());
             }
@@ -950,13 +946,7 @@ impl Initialization<'_> {
                     if self.pending_copies.contains_key(&root) {
                         return Err(KernelInitializationError::InvalidCopyTokenAccess { instruction: id, token: root });
                     }
-                    if let Some((&token, _)) = self
-                        .pending_copies
-                        .iter()
-                        .find(|(_, pending)| pending.accesses.iter().any(|(reserved, _, _)| *reserved == root))
-                    {
-                        return Err(KernelInitializationError::PendingCopyAccess { instruction: id, token });
-                    }
+                    self.validate_unreserved(root, id)?;
                 }
                 self.states.remove(&root);
             }
@@ -1004,6 +994,7 @@ impl Initialization<'_> {
                 return Err(KernelInitializationError::InvalidCopyTokenAccess { instruction: id, token: root });
             }
             if access.mode().is_consuming() {
+                self.validate_unreserved(root, id)?;
                 consumed_roots.push(root);
             }
             let writes_only = access.mode() == ReferenceAccessMode::Write
@@ -1126,6 +1117,23 @@ impl Initialization<'_> {
                     return Err(KernelInitializationError::OverlappingCopy { instruction });
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Rejects ending `root` while a pending copy reserves any view of it, including an empty one, because the wait of
+    /// that copy publishes its writes into the root.
+    fn validate_unreserved(
+        &self,
+        root: ReferenceRoot,
+        instruction: InstructionId,
+    ) -> Result<(), KernelInitializationError> {
+        if let Some((&token, _)) = self
+            .pending_copies
+            .iter()
+            .find(|(_, pending)| pending.accesses.iter().any(|(reserved, _, _)| *reserved == root))
+        {
+            return Err(KernelInitializationError::PendingCopyAccess { instruction, token });
         }
         Ok(())
     }
@@ -1550,21 +1558,21 @@ fn contains(intervals: &[Range<usize>], selection: &Range<usize>) -> bool {
     selection.is_empty() || intervals.iter().any(|range| range.start <= selection.start && range.end >= selection.end)
 }
 
-/// Adds one interval and coalesces touching selections without storing one bit per element.
+/// Adds one interval to sorted intervals that are separated by gaps and coalesces the intervals that it touches,
+/// without storing one bit per element.
 fn insert(intervals: &mut Vec<Range<usize>>, selection: Range<usize>) {
     if selection.is_empty() {
         return;
     }
-    intervals.push(selection);
-    intervals.sort_by_key(|range| range.start);
-    let mut index = 0;
-    while index + 1 < intervals.len() {
-        if intervals[index + 1].start <= intervals[index].end {
-            let next = intervals.remove(index + 1);
-            intervals[index].end = intervals[index].end.max(next.end);
-        } else {
-            index += 1;
-        }
+    // The intervals are sorted and separated by gaps, so the ones that touch `selection` are contiguous.
+    let first = intervals.partition_point(|range| range.end < selection.start);
+    let last = intervals.partition_point(|range| range.start <= selection.end);
+    if first == last {
+        intervals.insert(first, selection);
+    } else {
+        let start = intervals[first].start.min(selection.start);
+        let end = intervals[last - 1].end.max(selection.end);
+        intervals.splice(first..last, [start..end]);
     }
 }
 
@@ -1601,6 +1609,103 @@ fn intersect_states(
             (root, intersection)
         })
         .collect()
+}
+
+/// Returns whether qualifying a launch of `call` at `maximum_programs` can fail with
+/// [`KernelInitializationError::QualificationLimit`], judging by the call alone. The answer follows the limits of
+/// [`validate_kernel_initialization`] exactly, except that it assumes that the body writes every read-write parameter
+/// non-atomically, which only the body can tell. It is `false` for a call with a dynamic grid or scalar prefetch
+/// values, which is qualified when it runs.
+///
+/// A consumer with a larger budget may find an initialization error that qualification at `maximum_programs` cannot
+/// reach, so [`KernelCallOperation::effects`] declares an assertion for such a call, which keeps that error observable
+/// when the results of the call are unused.
+pub(crate) fn may_exceed_qualification_limit(call: &KernelCallOperation, maximum_programs: usize) -> bool {
+    let Some(extents) = call.grid().static_extents().filter(|_| call.prefetch_types().is_empty()) else {
+        return false;
+    };
+    let Ok(points) = call.grid().points(&extents) else {
+        return false;
+    };
+    if points.len() == 0 {
+        return false;
+    }
+    let tiling_axes = separable_tiling_axes(call);
+    let is_enumerated = |(declaration, tiling_axes): (&KernelParameter, &Option<Vec<Option<usize>>>)| {
+        let mapping = declaration.mapping();
+        let Some(axes) = mapping.affine_axes().filter(|_| tiling_axes.is_none()) else {
+            return tiling_axes.is_none();
+        };
+        match declaration.access() {
+            KernelParameterAccess::ReadOnly => false,
+            KernelParameterAccess::WriteOnly => true,
+            KernelParameterAccess::ReadWrite => {
+                let empty = mapping.block_shape().contains(&0)
+                    || ArrayAddressing::new(declaration.r#type().into_owned())
+                        .is_ok_and(|addressing| addressing.element_count() == 0);
+                !empty && has_unordered_windows(call, &extents, &axes, mapping.block_shape())
+            }
+        }
+    };
+    let carried_axes = carry_axes(call, &extents, &tiling_axes).into_iter().flatten().collect::<BTreeSet<_>>();
+    (points.len() > maximum_programs && call.parameters().iter().zip(&tiling_axes).any(is_enumerated))
+        || carry_case_count(carried_axes.len()) > maximum_programs.max(1)
+}
+
+/// Returns the separable tiling axes of each parameter of `call` whose mapping is a separable tiling that uses every
+/// grid axis at most once, and [`None`] for every other parameter.
+fn separable_tiling_axes(call: &KernelCallOperation) -> Vec<Option<Vec<Option<usize>>>> {
+    call.parameters()
+        .iter()
+        .map(|parameter| {
+            let axes = parameter.mapping().tiling_axes()?;
+            let mut used = BTreeSet::new();
+            axes.iter().flatten().all(|axis| used.insert(*axis)).then_some(axes)
+        })
+        .collect()
+}
+
+/// Returns the carry axis of each parameter of `call` over a grid with the provided `extents`, given the
+/// [`separable_tiling_axes`] of its parameters. A write-only parameter has one when exactly one grid axis with an
+/// extent greater than 1 is unused by its separable tiling and that axis is sequential.
+fn carry_axes(
+    call: &KernelCallOperation,
+    extents: &[usize],
+    tiling_axes: &[Option<Vec<Option<usize>>>],
+) -> Vec<Option<usize>> {
+    call.parameters()
+        .iter()
+        .zip(tiling_axes)
+        .map(|(declaration, axes)| {
+            let axes = axes.as_ref().filter(|_| declaration.access() == KernelParameterAccess::WriteOnly)?;
+            let [axis] = repeated_axes(extents, axes)[..] else {
+                return None;
+            };
+            (call.grid().axes()[axis].execution() == GridExecution::Sequential).then_some(axis)
+        })
+        .collect()
+}
+
+/// Returns the number of first-or-later cases of a launch with `carried_axes` distinct carry axes, saturating when the
+/// carry axes are too many to count their cases.
+fn carry_case_count(carried_axes: usize) -> usize {
+    u32::try_from(carried_axes).ok().and_then(|count| 1usize.checked_shl(count)).unwrap_or(usize::MAX)
+}
+
+/// Returns whether the affine windows of a mapping with the provided `axes` and `block_shape` may overlap across grid
+/// points of `call` that run in no fixed order. That is the case when more than one grid axis is unseparated, or when
+/// the only unseparated grid axis is parallel.
+fn has_unordered_windows(
+    call: &KernelCallOperation,
+    extents: &[usize],
+    axes: &[AffineWindowAxis],
+    block_shape: &[usize],
+) -> bool {
+    let unseparated = unseparated_axes(extents, axes, block_shape);
+    unseparated.len() > 1
+        || unseparated
+            .first()
+            .is_some_and(|&axis| call.grid().axes()[axis].execution() == GridExecution::Parallel)
 }
 
 /// Returns, in increasing order, the grid axes with an extent greater than 1 that the separable tiling `axes` of a
@@ -1641,7 +1746,7 @@ mod tests {
         COMPOSITE_TRANSPOSE_OPERATION_NAME, CONSTRAIN_SHARDING_OPERATION_NAME, CollectiveOptions, CompareOperation,
         CompositeTransposeOperation, ConditionOperation, ConstrainShardingOperation, CustomRuleDefinition,
         CustomRuleRegistration, Dimension, DimensionAddOperation, DimensionBounds, DimensionMulOperation,
-        DimensionType, EagerContext, FlatProgram, LogicalMesh, MeshAxis, MeshAxisType, NotOperation,
+        DimensionType, DimensionVariable, EagerContext, FlatProgram, LogicalMesh, MeshAxis, MeshAxisType, NotOperation,
         PARALLEL_ALL_GATHER_OPERATION_NAME, PARALLEL_REDUCE_OPERATION_NAME, PLACE_OPERATION_NAME,
         ParallelAllGatherOperation, ParallelAllGatherOutputVariance, ParallelReduceOperation, PlaceOperation,
         Placeholder, ProgramBuilder, REFERENCE_FREEZE_OPERATION_NAME, REFERENCE_READ_OPERATION_NAME,
@@ -1652,8 +1757,9 @@ mod tests {
         SCAN_OPERATION_NAME, ScanOperation, Sharding, TypeError, WhileOperation,
     };
 
+    use crate::authoring::{ParameterWindow, mapped_call};
     use crate::calls::{KERNEL_CALL_OPERATION_NAME, KernelDefinition, KernelParameter};
-    use crate::grids::{Grid, GridAxis};
+    use crate::grids::{Grid, GridAxis, GridError};
     use crate::mappings::BlockMapping;
     use crate::memory::{
         AsyncCopyOperation, MaskedLoadOperation, MaskedStoreOperation, MaskedSwapOperation, ScratchOperation,
@@ -2115,6 +2221,90 @@ mod tests {
         let call = call(8, 2, 4);
         let body = body(&call, Some(false));
         assert_eq!(validate_kernel_initialization(body.entry_region_ref(), &call, 64), Ok(()));
+    }
+
+    #[test]
+    fn test_validate_kernel_initialization_deferred_launch() {
+        // A launch with an unspecialized scalar prefetch and a launch with a dynamic grid are both qualified when they
+        // run. The structure of their bodies depends on neither, so it is validated before the launch is deferred.
+        let input_type = ArrayType::new_static(DataType::I32, vec![4]);
+        let parameters = vec![
+            (input_type, KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray),
+            (ArrayType::scalar(DataType::I32), KernelParameterAccess::WriteOnly, ParameterWindow::WholeArray),
+        ];
+        let prefetched =
+            mapped_call(Grid::new(vec![]).unwrap(), parameters.clone(), vec![ArrayType::scalar(DataType::I32)])
+                .unwrap();
+        let tiles = DimensionVariable::new("tiles", DimensionBounds::non_negative(Some(8)).unwrap());
+        let dynamic = mapped_call(
+            Grid::new(vec![GridAxis::new(Dimension::Dynamic(tiles), GridExecution::Parallel)]).unwrap(),
+            parameters,
+            vec![],
+        )
+        .unwrap();
+        for (call, boundary) in [(prefetched, "unspecialized scalar prefetch"), (dynamic, "grid extents")] {
+            // Writes a scalar to the output, either directly or as the result of an unbounded loop that carries it.
+            let body = |unbounded: bool| {
+                let scalar_type: ArrayIrType = ArrayType::scalar(DataType::I32).into();
+                let mut condition = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+                condition.add_input(scalar_type.clone());
+                let predicate = condition.add_constant(ArrayIrValue::Array(Array::scalar(false).unwrap()));
+                let condition = condition
+                    .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
+                        vec![predicate],
+                        vec![Placeholder],
+                        vec![Placeholder],
+                    )
+                    .unwrap();
+                let mut loop_body = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+                let carry = loop_body.add_input(scalar_type);
+                let loop_body = loop_body
+                    .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
+                        vec![carry],
+                        vec![Placeholder],
+                        vec![Placeholder],
+                    )
+                    .unwrap();
+                let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+                let input_types = call.body_input_types();
+                let inputs = input_types.iter().map(|r#type| builder.add_input(r#type.clone())).collect::<Vec<_>>();
+                let mut value = builder.add_constant(ArrayIrValue::Array(Array::scalar(0i32).unwrap()));
+                if unbounded {
+                    let condition = builder.import_program(condition);
+                    let loop_body = builder.import_program(loop_body);
+                    value = builder
+                        .add_instruction(
+                            ArrayIrOperation::While(WhileOperation::new()),
+                            vec![condition, loop_body],
+                            vec![value],
+                            None,
+                        )
+                        .unwrap()[0];
+                }
+                builder
+                    .add_instruction(ReferenceWriteOperation::new(), vec![], vec![inputs[1], value], None)
+                    .unwrap();
+                builder
+                    .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
+                        vec![],
+                        vec![Placeholder; input_types.len()],
+                        vec![],
+                    )
+                    .unwrap()
+            };
+            let looping = body(true);
+            assert_eq!(
+                validate_kernel_initialization(looping.entry_region_ref(), &call, 64),
+                Err(KernelInitializationError::UnboundedLoop {
+                    instruction: InstructionId::new(looping.entry_region_ref().id(), 0),
+                }),
+            );
+            let direct = body(false);
+            assert_eq!(
+                validate_kernel_initialization(direct.entry_region_ref(), &call, 64),
+                Err(KernelInitializationError::UnsupportedLaunch { boundary }),
+            );
+        }
     }
 
     #[test]
@@ -3128,6 +3318,36 @@ mod tests {
             .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], vec![Placeholder; 2], vec![])
             .unwrap();
         assert_eq!(validate_kernel_initialization(body.entry_region_ref(), &call, 64), Ok(()));
+    }
+
+    #[test]
+    fn test_validate_kernel_initialization_async_copy_rejects_consuming_empty_reservations() {
+        let call = call(2, 2, 1);
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+        let output = builder.add_input(call.parameters()[0].body_type());
+        builder.add_input(call.coordinate_types()[0].clone().into());
+        let empty = builder.add_constant(ArrayIrValue::Array(Array::vector(Vec::<f32>::new()).unwrap()));
+        let destination = builder.add_instruction(ReferenceNewOperation::new(), vec![], vec![empty], None).unwrap()[0];
+        let source = builder.add_instruction(ReferenceNewOperation::new(), vec![], vec![empty], None).unwrap()[0];
+        let token =
+            builder.add_instruction(AsyncCopyOperation::new(), vec![], vec![source, destination], None).unwrap()[0];
+        builder.add_instruction(ReferenceFreezeOperation::new(), vec![], vec![destination], None).unwrap();
+        builder.add_instruction(WaitOperation, vec![], vec![token], None).unwrap();
+        let contents = builder.add_constant(contents(&call));
+        builder
+            .add_instruction(ReferenceWriteOperation::new(), vec![], vec![output, contents], None)
+            .unwrap();
+        let body = builder
+            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], vec![Placeholder; 2], vec![])
+            .unwrap();
+        let region = body.entry_region_ref();
+        assert_eq!(
+            validate_kernel_initialization(region, &call, 64),
+            Err(KernelInitializationError::PendingCopyAccess {
+                instruction: InstructionId::new(region.id(), 3),
+                token: ReferenceRoot::Allocation { instruction: InstructionId::new(region.id(), 2), output_index: 0 },
+            }),
+        );
     }
 
     #[test]
@@ -4313,10 +4533,20 @@ mod tests {
         // accumulates into, including when `k` has extent 1 and therefore no later step.
         let call = carried_call(&[(3, GridExecution::Sequential)]);
         let body = carried_body(&call, 0, false);
-        assert_eq!(validate_kernel_initialization(body.entry_region_ref(), &call, 0), Ok(()));
+        assert_eq!(validate_kernel_initialization(body.entry_region_ref(), &call, 2), Ok(()));
         let call = carried_call(&[(1, GridExecution::Sequential)]);
         let body = carried_body(&call, 0, false);
         assert_eq!(validate_kernel_initialization(body.entry_region_ref(), &call, 0), Ok(()));
+
+        // A longer axis is still analyzed in two cases, and a budget below them reports those cases rather than the
+        // grid points.
+        let call = carried_call(&[(100, GridExecution::Sequential)]);
+        let body = carried_body(&call, 0, false);
+        assert_eq!(validate_kernel_initialization(body.entry_region_ref(), &call, 2), Ok(()));
+        assert_eq!(
+            validate_kernel_initialization(body.entry_region_ref(), &call, 1),
+            Err(KernelInitializationError::QualificationLimit { programs: 2, maximum: 1 }),
+        );
     }
 
     #[test]
@@ -4414,11 +4644,16 @@ mod tests {
                 .unwrap()
         };
         let carry_axes = zeroed_body([0, 1]);
-        assert_eq!(validate_kernel_initialization(carry_axes.entry_region_ref(), &call, 0), Ok(()));
+        assert_eq!(validate_kernel_initialization(carry_axes.entry_region_ref(), &call, 4), Ok(()));
+        // The four combinations of cases are four body analyses, which must fit the program budget.
+        assert_eq!(
+            validate_kernel_initialization(carry_axes.entry_region_ref(), &call, 3),
+            Err(KernelInitializationError::QualificationLimit { programs: 4, maximum: 3 }),
+        );
         let swapped_axes = zeroed_body([1, 0]);
         let region = swapped_axes.entry_region_ref().id();
         assert_eq!(
-            validate_kernel_initialization(swapped_axes.entry_region_ref(), &call, 0),
+            validate_kernel_initialization(swapped_axes.entry_region_ref(), &call, 4),
             Err(KernelInitializationError::UninitializedRead {
                 instruction: InstructionId::new(region, 5),
                 root: ReferenceRoot::RegionInput { region, input_index: 1 },
@@ -4436,9 +4671,9 @@ mod tests {
             instruction: InstructionId::new(region, 3),
             root: ReferenceRoot::RegionInput { region, input_index: 0 },
         });
-        assert_eq!(validate_kernel_initialization(late.entry_region_ref(), &call, 0), expected);
+        assert_eq!(validate_kernel_initialization(late.entry_region_ref(), &call, 2), expected);
         let partial = carried_body(&call, 0, true);
-        assert_eq!(validate_kernel_initialization(partial.entry_region_ref(), &call, 0), expected);
+        assert_eq!(validate_kernel_initialization(partial.entry_region_ref(), &call, 2), expected);
     }
 
     #[test]
@@ -4467,11 +4702,11 @@ mod tests {
         // runs no body, so its body accesses are not analyzed, but a non-empty write-only output is still uncovered.
         let non_empty = carried_call(&[(1, GridExecution::Parallel), (3, GridExecution::Sequential)]);
         let early = carried_body(&non_empty, 0, false);
-        assert_eq!(validate_kernel_initialization(early.entry_region_ref(), &non_empty, 0), Ok(()));
+        assert_eq!(validate_kernel_initialization(early.entry_region_ref(), &non_empty, 2), Ok(()));
         let late = carried_body(&non_empty, 1, false);
         let region = late.entry_region_ref().id();
         assert_eq!(
-            validate_kernel_initialization(late.entry_region_ref(), &non_empty, 0),
+            validate_kernel_initialization(late.entry_region_ref(), &non_empty, 2),
             Err(KernelInitializationError::UninitializedRead {
                 instruction: InstructionId::new(region, 3),
                 root: ReferenceRoot::RegionInput { region, input_index: 0 },
@@ -5866,6 +6101,13 @@ mod tests {
         insert(&mut intervals, 1..3);
         insert(&mut intervals, 8..8);
         assert_eq!(intervals, vec![0..6]);
+        insert(&mut intervals, 9..10);
+        insert(&mut intervals, 7..8);
+        assert_eq!(intervals, vec![0..6, 7..8, 9..10]);
+        insert(&mut intervals, 6..7);
+        assert_eq!(intervals, vec![0..8, 9..10]);
+        insert(&mut intervals, 2..12);
+        assert_eq!(intervals, vec![0..12]);
     }
 
     #[test]

@@ -210,16 +210,19 @@
 //!
 //! Verification (i.e., [`VerifiedKernel::new`], [`validate_kernel_initialization`], and the qualification that every
 //! host interpretation performs first) takes a `maximum_programs` argument, which bounds the work of enumerating grid
-//! points and is not part of the identity of a kernel. After prefetch specialization, a parameter is qualified without
-//! enumeration at every budget when [`BlockMapping::tiling_axes`] recognizes its mapping and each grid coordinate
-//! supplies at most one block axis. When the grid exceeds `maximum_programs`, a read-only or read-write parameter also
-//! qualifies without enumeration when its mapping starts are each affine in at most one input (i.e., built from
-//! `Constant`, `Add`, and `Mul` without dead instructions) and its non-atomic mutations leave at most one varying grid
-//! axis unseparated, which must then be sequential. For example, diagonal element starts `(i, i)` with blocks of one
-//! element yield `Some(vec![Some(0), Some(0)])`. That mapping qualifies without enumeration on a read-only input but
-//! still requires enumeration on a write-only output, because both block axes use coordinate `i`. When any parameter
-//! requires enumeration, exceeding `maximum_programs` raises [`KernelInitializationError::QualificationLimit`]. When
-//! every parameter qualifies without enumeration, the grid may exceed `maximum_programs`.
+//! points and of analyzing the cases of carried axes, and is not part of the identity of a kernel. After prefetch
+//! specialization, a parameter is qualified without enumeration at every budget when [`BlockMapping::tiling_axes`]
+//! recognizes its mapping and each grid coordinate supplies at most one block axis. When the grid exceeds
+//! `maximum_programs`, a read-only or read-write parameter also qualifies without enumeration when its mapping starts
+//! are each affine in at most one input (i.e., built from `Constant`, `Add`, and `Mul` without dead instructions) and
+//! its non-atomic mutations leave at most one varying grid axis unseparated, which must then be sequential. For
+//! example, diagonal element starts `(i, i)` with blocks of one element yield `Some(vec![Some(0), Some(0)])`. That
+//! mapping qualifies without enumeration on a read-only input but still requires enumeration on a write-only output,
+//! because both block axes use coordinate `i`. When any parameter requires enumeration, exceeding `maximum_programs`
+//! raises [`KernelInitializationError::QualificationLimit`]. When every parameter qualifies without enumeration, the
+//! grid may exceed `maximum_programs`. The body is also analyzed once for every combination of a first and a later case
+//! of the sequential grid axes that carry a window (refer to [`initialization`]), and a launch with more than one such
+//! case and more cases than `maximum_programs` raises the same error, whatever the size of its grid.
 //!
 //! Execution has separate bounds. [`KernelDefinition::interpret`], which the [`kernel`] callable uses for host arrays
 //! and which ordinary [`Program::interpret`](ryft_core::Program::interpret) of a [`KernelCallOperation`] uses with
@@ -271,10 +274,10 @@ pub mod transforms;
 pub mod validation;
 
 pub use authoring::{
-    KernelCall, KernelCallContext, KernelCallFamily, KernelReferenceTarget, MappingExpression, ParameterWindow,
-    accumulate, async_copy, call_kernel_in, compare, compare_dimension, dot, dynamic_tile_store, for_loop, full, iota,
-    mapped_call, masked_atomic_accumulate, masked_load, masked_load_or, masked_store, masked_swap, ones,
-    reference_slice, scratch, select, tile_load, tile_store, wait, whole_array_parameter, window_mask, zeros,
+    KernelCall, KernelCallContext, KernelCallFamily, KernelFill, KernelReferenceTarget, MappingExpression,
+    ParameterWindow, accumulate, async_copy, call_kernel_in, compare_dimension, dot, dynamic_tile_store, for_loop,
+    full, iota, mapped_call, masked_atomic_accumulate, masked_load, masked_load_or, masked_store, masked_swap, ones,
+    reference_slice, scratch, tile_load, wait, whole_array_parameter, window_mask, zeros,
 };
 pub use calls::{
     KERNEL_CALL_OPERATION_NAME, KERNEL_KEY_VERSION, KernelCallOperation, KernelCallOperationKey, KernelDefinition,
@@ -319,5 +322,8 @@ pub use validation::{
 pub mod __private {
     pub use ryft_core as core;
 
-    pub use crate::authoring::{shape_div_ceil, static_extent, tiled_call};
+    pub use crate::authoring::{
+        ScalarLiteral, scalar_literal_for_data_type, scalar_literal_for_type, shape_arithmetic, shape_div_ceil,
+        static_extent, tiled_call,
+    };
 }

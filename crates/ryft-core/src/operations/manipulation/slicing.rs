@@ -9271,21 +9271,21 @@ mod tests {
                         forward={
                             lambda %0:i32[], %1:dimension<2>, %2:dimension<extent ∈ [2, 6)>, %3:f64[2] .
                             let %4:f64[extent] = zero [type=f64[extent]] %2
-                                %5:i64[2, 1] = iota [type=i64[2, 1], dimension=0]
-                                %6:dimension<0> = constant [value=0]
-                                %7:i64[] = dimension_to_scalar %6
-                                %8:i64[] = transfer_to_memory [destination=Device] %7
-                                %9:i64[] = convert_element_type [data_type=i64] %0
-                                %10:i64[] = transfer_to_memory [destination=Device] %9
-                                %11:dimension<extent ∈ [2, 6)> = dimension_size [axis=0] %4
-                                %12:dimension<1> = constant [value=1]
-                                %13:dimension<1> = saturating_sub %1 %12
-                                %14:dimension<2> = dimension_add %13 %12
-                                %15:dimension<max(0, extent - 2) ∈ [0, 4)> = saturating_sub %11 %14
-                                %16:i64[] = dimension_to_scalar %15
+                                %5:dimension<1> = constant [value=1]
+                                %6:dimension<1> = saturating_sub %1 %5
+                                %7:dimension<2> = dimension_add %6 %5
+                                %8:dimension<extent ∈ [2, 6)> = dimension_size [axis=0] %4
+                                %9:dimension<max(0, extent - 2) ∈ [0, 4)> = saturating_sub %8 %7
+                                %10:i64[2, 1] = iota [type=i64[2, 1], dimension=0]
+                                %11:i64[] = convert_element_type [data_type=i64] %0
+                                %12:i64[] = transfer_to_memory [destination=Device] %11
+                                %13:dimension<0> = constant [value=0]
+                                %14:i64[] = dimension_to_scalar %13
+                                %15:i64[] = transfer_to_memory [destination=Device] %14
+                                %16:i64[] = dimension_to_scalar %9
                                 %17:i64[] = transfer_to_memory [destination=Device] %16
-                                %18:i64[] = clamp %8 %10 %17
-                                %19:i64[2, 1] = add %5 %18
+                                %18:i64[] = clamp %15 %12 %17
+                                %19:i64[2, 1] = add %10 %18
                                 %20:f64[extent] = scatter [
                                     kind=add,
                                     dimensions=(update_window=[], inserted_window=[0], scatter_to_operand=[0], \
@@ -9343,23 +9343,23 @@ mod tests {
                         forward={
                             lambda %0:u64[], %1:dimension<2>, %2:dimension<extent ∈ [2, 6)>, %3:f64[2] .
                             let %4:f64[extent] = zero [type=f64[extent]] %2
-                                %5:i64[2, 1] = iota [type=i64[2, 1], dimension=0]
-                                %6:dimension<0> = constant [value=0]
-                                %7:i64[] = dimension_to_scalar %6
-                                %8:i64[] = transfer_to_memory [destination=Device] %7
-                                %9:u64[] = convert_element_type [data_type=u64] %8
-                                %10:u64[] = transfer_to_memory [destination=Device] %0
-                                %11:dimension<extent ∈ [2, 6)> = dimension_size [axis=0] %4
-                                %12:dimension<1> = constant [value=1]
-                                %13:dimension<1> = saturating_sub %1 %12
-                                %14:dimension<2> = dimension_add %13 %12
-                                %15:dimension<max(0, extent - 2) ∈ [0, 4)> = saturating_sub %11 %14
+                                %5:dimension<1> = constant [value=1]
+                                %6:dimension<1> = saturating_sub %1 %5
+                                %7:dimension<2> = dimension_add %6 %5
+                                %8:dimension<extent ∈ [2, 6)> = dimension_size [axis=0] %4
+                                %9:dimension<max(0, extent - 2) ∈ [0, 4)> = saturating_sub %8 %7
+                                %10:i64[2, 1] = iota [type=i64[2, 1], dimension=0]
+                                %11:i64[] = dimension_to_scalar %9
+                                %12:i64[] = transfer_to_memory [destination=Device] %11
+                                %13:u64[] = convert_element_type [data_type=u64] %12
+                                %14:u64[] = transfer_to_memory [destination=Device] %0
+                                %15:dimension<0> = constant [value=0]
                                 %16:i64[] = dimension_to_scalar %15
                                 %17:i64[] = transfer_to_memory [destination=Device] %16
                                 %18:u64[] = convert_element_type [data_type=u64] %17
-                                %19:u64[] = clamp %9 %10 %18
+                                %19:u64[] = clamp %18 %14 %13
                                 %20:i64[] = convert_element_type [data_type=i64] %19
-                                %21:i64[2, 1] = add %5 %20
+                                %21:i64[2, 1] = add %10 %20
                                 %22:f64[extent] = scatter [
                                     kind=add,
                                     dimensions=(update_window=[], inserted_window=[0], scatter_to_operand=[0], \

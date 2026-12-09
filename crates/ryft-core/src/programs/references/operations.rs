@@ -73,6 +73,112 @@ pub trait ReferenceAccessOperation: Operation {
     ) -> Result<Self, ProgramError>;
 }
 
+/// Witness that a [`ReferenceTransform`] is the transform `R`. The reflexive implementation is the only one, and
+/// so a `Transform: ReferenceTransformIdentity<R>` bound states that `Transform` and `R` are the same type, and
+/// its functions convert between the two spellings at no cost.
+///
+/// `#[derive(Operation)]` bounds the transform of every payload of a family by this trait in order to forward
+/// [`ReferenceAccessOperation`] to that payload. Unlike the equality `P: ReferenceAccessOperation<Transform = R>`,
+/// the bound is well-formed however `R` is written. In particular, `R` may be the transform of `P` itself (e.g.,
+/// `P::Transform` or an alias for it), for which the equality is a cyclic predicate.
+///
+/// The trait is sealed, because that forwarding relies on the equality. Another crate can therefore not implement it
+/// for a pair of different transforms, which would let a derived family describe an access with the transforms of
+/// another type. For example:
+///
+/// ```compile_fail,E0277
+/// # use std::fmt::{Display, Formatter};
+/// # use ryft_core::{
+/// #     ArrayIrType, ArrayReferenceTransform, ArrayType, BoundReferenceTransform, ReferenceAccessDescriptor,
+/// #     ReferenceAccessMode, ReferenceTransform, ReferenceTransformIdentity, ReferenceViewOverlap, TypeError,
+/// # };
+///
+/// #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// struct Whole;
+///
+/// # impl Display for Whole {
+/// #     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+/// #         write!(formatter, "whole")
+/// #     }
+/// # }
+/// #
+/// # impl ReferenceTransform for Whole {
+/// #     type Type = ArrayIrType;
+/// #     type Referent = ArrayType;
+/// #
+/// #     fn binding_count(&self) -> usize {
+/// #         0
+/// #     }
+/// #
+/// #     fn validate_bindings(&self, _input: &ArrayType, _bindings: &[&ArrayIrType]) -> Result<(), TypeError> {
+/// #         Ok(())
+/// #     }
+/// #
+/// #     fn output_type(&self, input: &ArrayType) -> Result<ArrayType, TypeError> {
+/// #         Ok(input.clone())
+/// #     }
+/// #
+/// #     fn access_type(
+/// #         &self,
+/// #         input: &ArrayType,
+/// #         _bindings: &[&ArrayIrType],
+/// #         _mode: ReferenceAccessMode,
+/// #     ) -> Result<ArrayType, TypeError> {
+/// #         Ok(input.clone())
+/// #     }
+/// #
+/// #     fn overlap(
+/// #         _type: &ArrayIrType,
+/// #         _lhs: &[BoundReferenceTransform<Self>],
+/// #         _rhs: &[BoundReferenceTransform<Self>],
+/// #     ) -> ReferenceViewOverlap {
+/// #         ReferenceViewOverlap::Same
+/// #     }
+/// # }
+///
+/// impl ReferenceTransformIdentity<Whole> for ArrayReferenceTransform {
+///     fn into_descriptor(descriptor: ReferenceAccessDescriptor<'_, Self>) -> ReferenceAccessDescriptor<'_, Whole> {
+///         ReferenceAccessDescriptor::new(&[], descriptor.bindings())
+///     }
+///
+///     fn from_transforms(_transforms: Vec<Whole>) -> Vec<Self> {
+///         Vec::new()
+///     }
+/// }
+/// ```
+#[diagnostic::on_unimplemented(
+    message = "the reference transform `{Self}` is not the reference transform `{R}`",
+    label = "this reference access forwards to an operation whose transform is `{Self}` instead of `{R}`"
+)]
+pub trait ReferenceTransformIdentity<R: ReferenceTransform>: ReferenceTransform + sealed::Sealed<R> {
+    /// Returns the provided [`ReferenceAccessDescriptor`] as a descriptor over `R`.
+    fn into_descriptor(descriptor: ReferenceAccessDescriptor<'_, Self>) -> ReferenceAccessDescriptor<'_, R>;
+
+    /// Returns the provided transforms as transforms of this type.
+    fn from_transforms(transforms: Vec<R>) -> Vec<Self>;
+}
+
+impl<R: ReferenceTransform> ReferenceTransformIdentity<R> for R {
+    #[inline]
+    fn into_descriptor(descriptor: ReferenceAccessDescriptor<'_, Self>) -> ReferenceAccessDescriptor<'_, R> {
+        descriptor
+    }
+
+    #[inline]
+    fn from_transforms(transforms: Vec<R>) -> Vec<Self> {
+        transforms
+    }
+}
+
+/// Seals [`ReferenceTransformIdentity`] to its reflexive implementation.
+mod sealed {
+    /// Super-trait of [`ReferenceTransformIdentity`](super::ReferenceTransformIdentity) that only this module can
+    /// implement, and that it implements for pairs of the same type only.
+    pub trait Sealed<R> {}
+
+    impl<R> Sealed<R> for R {}
+}
+
 /// Returns the validated access descriptor of each input of an instruction that applies `operation` to `input_count`
 /// inputs, indexed by input position. Accesses map to their [`ReferenceAccessDescriptor`] while ordinary inputs,
 /// including the trailing transform bindings, map to [`None`].
@@ -393,6 +499,29 @@ pub(crate) mod tests {
     fn test_reference_access_descriptor_bindings() {
         assert_eq!(ReferenceAccessDescriptor::new(&[dynamic()], 2..3).bindings(), 2..3);
         assert_eq!(ReferenceAccessDescriptor::<ArrayReferenceTransform>::new(&[], 1..1).bindings(), 1..1);
+    }
+
+    #[test]
+    fn test_reference_transform_identity_into_descriptor() {
+        let transforms = [index(0, 1), dynamic()];
+        let descriptor = ReferenceAccessDescriptor::new(&transforms, 2..3);
+        assert_eq!(
+            <ArrayReferenceTransform as ReferenceTransformIdentity<ArrayReferenceTransform>>::into_descriptor(
+                descriptor.clone(),
+            ),
+            descriptor,
+        );
+    }
+
+    #[test]
+    fn test_reference_transform_identity_from_transforms() {
+        let transforms = vec![index(0, 1), dynamic()];
+        assert_eq!(
+            <ArrayReferenceTransform as ReferenceTransformIdentity<ArrayReferenceTransform>>::from_transforms(
+                transforms.clone(),
+            ),
+            transforms,
+        );
     }
 
     #[test]

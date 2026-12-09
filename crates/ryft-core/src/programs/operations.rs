@@ -228,23 +228,24 @@ impl<'f, 'a> OperationFormatter<'f, 'a> {
 /// ### Dispatchers
 ///
 /// `#[ryft(dispatch(...))]` selects the optional dispatchers. They are accepted in any order, although by convention
-/// they are listed in the order in which the implementations are generated (i.e., `identity, discharge,
+/// they are listed in the order in which the implementations are generated (i.e., `identity, access(R), discharge,
 /// partial_evaluation, batching, differentiation, transposition`):
 ///
 /// | Token                | Generated Dispatcher                                                        |
 /// | -------------------- | --------------------------------------------------------------------------- |
 /// | `identity`           | Payload-delegating `PartialEq`, `Eq`, and `Hash` (see below)                |
+/// | `access(R)`          | [`ReferenceAccessOperation`](crate::ReferenceAccessOperation) over `R`      |
 /// | `discharge`          | [`ReferenceDischargeableOperation`](crate::ReferenceDischargeableOperation) |
 /// | `partial_evaluation` | [`PartiallyEvaluatableOperation`](crate::PartiallyEvaluatableOperation)     |
 /// | `batching`           | [`BatchableOperation`](crate::BatchableOperation)                           |
 /// | `differentiation`    | [`DifferentiableOperation`](crate::DifferentiableOperation)                 |
 /// | `transposition`      | [`TransposableOperation`](crate::TransposableOperation)                     |
 ///
-/// An empty list, an unknown token, and a repeated token are all compilation errors. The interpretation implementation
-/// is always generated and therefore never appears in `dispatch(...)`. Select a dispatcher only when a program over the
-/// family needs it, because every generated implementation adds code and trait obligations. A family that needs its own
-/// dispatcher leaves it unselected and implements the trait by hand. The selected dispatchers generate the following
-/// per-variant arms:
+/// An empty list, an unknown token, a repeated token, and an `access` token that does not name exactly one type
+/// are all compilation errors. The interpretation implementation is always generated and therefore never appears
+/// in `dispatch(...)`. Select a dispatcher only when a program over the family needs it, because every generated
+/// implementation adds code and trait obligations. A family that needs its own dispatcher leaves it unselected and
+/// implements the trait by hand. The selected dispatchers generate the following per-variant arms:
 ///
 ///   - `identity` generates [`PartialEq`], [`Eq`], and [`Hash`] implementations that delegate to the payload of each
 ///     variant, under which two operations are considered equal when they are the same variant with equal payloads, and
@@ -255,6 +256,31 @@ impl<'f, 'a> OperationFormatter<'f, 'a> {
 ///     through [`LiteralIdentity`](crate::LiteralIdentity)). Operation identity must be _faithful_, meaning that
 ///     payloads must compare every attribute that affects their semantics or lowering, because consumers such as eager
 ///     dispatch caches reuse compiled programs for equal operations.
+///   - `access(R)` generates a [`ReferenceAccessOperation`](crate::ReferenceAccessOperation) implementation whose
+///     transform type is `R` and whose functions forward to the payload of every variant, so the enum declares exactly
+///     the reference accesses of the payload it holds. Every variant must be native, because a member payload accesses
+///     references of its member universe, and member variants are rejected. Every payload must implement
+///     `ReferenceAccessOperation<Type = T>` with `R` as its transform, which the generated code states as
+///     [`ReferenceTransformIdentity<R>`](crate::ReferenceTransformIdentity) on the transform of the payload, so `R` may
+///     be written in any way, including as the transform of a payload (e.g., `access(P::Transform)` or an alias for
+///     it). These requirements are bounds of the implementation only when they can depend on the instantiation of the
+///     enum, which the macro decides from the tokens of the declaration. The payload type, `R`, or `T` depends on the
+///     instantiation when it mentions a type or const parameter of the enum or a lifetime, and also, when the enum has
+///     parameters, when it mentions `Self` or invokes a macro. When `R` or `T` depends on it, so does the requirement
+///     of every payload, and `R` is also bounded by [`ReferenceTransform<Type = T>`](crate::ReferenceTransform), so
+///     the enum need not bound it and stays an ordinary operation for other instantiations. Every other requirement
+///     is checked where the generated code calls the payload. A payload whose type names the enum, by its identifier
+///     without a path or as `Self` (e.g., `Node(Box<NodeOperation<Self>>)`), is taken to contain the enum and is never
+///     bounded, because it accesses references through the implementation that is being generated. Its own
+///     implementation may then require only what the bounds of the other payloads provide. Tokens cannot tell
+///     everything, so a family leaves `access` unselected and implements the trait by hand when its variants need
+///     anything other than forwarding (e.g., a default for payloads without reference accesses) and also in the
+///     following cases:
+///       - A payload contains the enum without naming it (i.e., through an alias or a path of the enum, or through
+///         another enum that holds it, as in mutually recursive families).
+///       - A payload names the enum without containing it and needs a bound (e.g., `Node<<Self as Policy>::Payload>`).
+///       - A payload type contains a projection that an implementation resolves for every instantiation (e.g.,
+///         `Node<<(P,) as Select>::Payload>`), which the transform requirement cannot be stated for.
 ///   - `discharge` delegates native variants and bare generic extension variants to the payload's own
 ///     [`ReferenceDischargeableOperation`](crate::ReferenceDischargeableOperation) implementation, and replays every
 ///     member variant as the complete enum through
@@ -407,6 +433,8 @@ impl<'f, 'a> OperationFormatter<'f, 'a> {
 ///     `PartialEq`, `Eq`, and `Hash` implementations of [`#[ryft(dispatch(identity))]`](#dispatchers) when selected.
 ///   - An [`Operation<Type = T>`](Operation) implementation whose semantic and rendering methods forward to the active
 ///     variant payload.
+///   - A [`ReferenceAccessOperation`](crate::ReferenceAccessOperation) dispatcher, when selected through
+///     [`#[ryft(dispatch(...))]`](#dispatchers).
 ///   - A [`ReferenceDischargeableOperation`](crate::ReferenceDischargeableOperation) dispatcher, when selected through
 ///     [`#[ryft(dispatch(...))]`](#dispatchers).
 ///   - An [`InterpretableOperation<C>`](crate::InterpretableOperation) implementation that forwards native variants

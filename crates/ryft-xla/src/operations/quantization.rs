@@ -1045,39 +1045,39 @@ mod tests {
                 indoc! {r#"
                     module {
                       func.func private @xla.scaled_dot(%arg0: tensor<1x?xf8E4M3FN, #stablehlo.bounds<?, 64>>, %arg1: tensor<1x?xf8E4M3FN, #stablehlo.bounds<?, 64>>, %arg2: tensor<1x1xf8E8M0FNU>, %arg3: tensor<1x1xf8E8M0FNU>) -> tensor<1x1xf32> {
-                        %0 = stablehlo.convert %arg0 : (tensor<1x?xf8E4M3FN, #stablehlo.bounds<?, 64>>) -> tensor<1x?xbf16, #stablehlo.bounds<?, 64>>
-                        %1 = stablehlo.get_dimension_size %arg0, dim = 1 : (tensor<1x?xf8E4M3FN, #stablehlo.bounds<?, 64>>) -> tensor<i32>
-                        %2 = stablehlo.convert %1 : (tensor<i32>) -> tensor<i64>
-                        %3 = stablehlo.broadcast_in_dim %arg2, dims = [0, 1] : (tensor<1x1xf8E8M0FNU>) -> tensor<1x1x64xf8E8M0FNU>
-                        %4 = stablehlo.convert %2 : (tensor<i64>) -> tensor<i32>
-                        %5 = stablehlo.set_dimension_size %3, %4, dim = 2 : (tensor<1x1x64xf8E8M0FNU>, tensor<i32>) -> tensor<1x1x?xf8E8M0FNU, #stablehlo.bounds<?, ?, 64>>
                         %c = stablehlo.constant dense<1> : tensor<i64>
+                        %0 = stablehlo.get_dimension_size %arg0, dim = 1 : (tensor<1x?xf8E4M3FN, #stablehlo.bounds<?, 64>>) -> tensor<i32>
+                        %1 = stablehlo.convert %0 : (tensor<i32>) -> tensor<i64>
+                        %2 = stablehlo.convert %arg0 : (tensor<1x?xf8E4M3FN, #stablehlo.bounds<?, 64>>) -> tensor<1x?xbf16, #stablehlo.bounds<?, 64>>
+                        %3 = stablehlo.broadcast_in_dim %arg2, dims = [0, 1] : (tensor<1x1xf8E8M0FNU>) -> tensor<1x1x64xf8E8M0FNU>
+                        %4 = stablehlo.convert %1 : (tensor<i64>) -> tensor<i32>
+                        %5 = stablehlo.set_dimension_size %3, %4, dim = 2 : (tensor<1x1x64xf8E8M0FNU>, tensor<i32>) -> tensor<1x1x?xf8E8M0FNU, #stablehlo.bounds<?, ?, 64>>
                         %6 = stablehlo.reshape %c : (tensor<i64>) -> tensor<1xi64>
-                        %7 = stablehlo.reshape %2 : (tensor<i64>) -> tensor<1xi64>
+                        %7 = stablehlo.reshape %1 : (tensor<i64>) -> tensor<1xi64>
                         %8 = stablehlo.concatenate %6, %7, dim = 0 : (tensor<1xi64>, tensor<1xi64>) -> tensor<2xi64>
                         %9 = stablehlo.convert %8 : (tensor<2xi64>) -> tensor<2xi32>
                         %10 = stablehlo.dynamic_reshape %5, %9 : (tensor<1x1x?xf8E8M0FNU, #stablehlo.bounds<?, ?, 64>>, tensor<2xi32>) -> tensor<?x?xf8E8M0FNU, #stablehlo.bounds<1, 64>>
                         %cast = tensor.cast %10 : tensor<?x?xf8E8M0FNU, #stablehlo.bounds<1, 64>> to tensor<1x?xf8E8M0FNU, #stablehlo.bounds<?, 64>>
                         %11 = stablehlo.convert %cast : (tensor<1x?xf8E8M0FNU, #stablehlo.bounds<?, 64>>) -> tensor<1x?xbf16, #stablehlo.bounds<?, 64>>
-                        %12 = stablehlo.convert %0 : (tensor<1x?xbf16, #stablehlo.bounds<?, 64>>) -> tensor<1x?xf32, #stablehlo.bounds<?, 64>>
+                        %12 = stablehlo.convert %2 : (tensor<1x?xbf16, #stablehlo.bounds<?, 64>>) -> tensor<1x?xf32, #stablehlo.bounds<?, 64>>
                         %13 = stablehlo.convert %11 : (tensor<1x?xbf16, #stablehlo.bounds<?, 64>>) -> tensor<1x?xf32, #stablehlo.bounds<?, 64>>
                         %14 = stablehlo.multiply %12, %13 : tensor<1x?xf32, #stablehlo.bounds<?, 64>>
                         %15 = stablehlo.convert %14 : (tensor<1x?xf32, #stablehlo.bounds<?, 64>>) -> tensor<1x?xbf16, #stablehlo.bounds<?, 64>>
-                        %16 = stablehlo.convert %arg1 : (tensor<1x?xf8E4M3FN, #stablehlo.bounds<?, 64>>) -> tensor<1x?xbf16, #stablehlo.bounds<?, 64>>
-                        %17 = stablehlo.get_dimension_size %arg1, dim = 1 : (tensor<1x?xf8E4M3FN, #stablehlo.bounds<?, 64>>) -> tensor<i32>
-                        %18 = stablehlo.convert %17 : (tensor<i32>) -> tensor<i64>
-                        %19 = stablehlo.broadcast_in_dim %arg3, dims = [0, 1] : (tensor<1x1xf8E8M0FNU>) -> tensor<1x1x64xf8E8M0FNU>
-                        %20 = stablehlo.convert %18 : (tensor<i64>) -> tensor<i32>
-                        %21 = stablehlo.set_dimension_size %19, %20, dim = 2 : (tensor<1x1x64xf8E8M0FNU>, tensor<i32>) -> tensor<1x1x?xf8E8M0FNU, #stablehlo.bounds<?, ?, 64>>
                         %c_0 = stablehlo.constant dense<1> : tensor<i64>
+                        %16 = stablehlo.get_dimension_size %arg1, dim = 1 : (tensor<1x?xf8E4M3FN, #stablehlo.bounds<?, 64>>) -> tensor<i32>
+                        %17 = stablehlo.convert %16 : (tensor<i32>) -> tensor<i64>
+                        %18 = stablehlo.convert %arg1 : (tensor<1x?xf8E4M3FN, #stablehlo.bounds<?, 64>>) -> tensor<1x?xbf16, #stablehlo.bounds<?, 64>>
+                        %19 = stablehlo.broadcast_in_dim %arg3, dims = [0, 1] : (tensor<1x1xf8E8M0FNU>) -> tensor<1x1x64xf8E8M0FNU>
+                        %20 = stablehlo.convert %17 : (tensor<i64>) -> tensor<i32>
+                        %21 = stablehlo.set_dimension_size %19, %20, dim = 2 : (tensor<1x1x64xf8E8M0FNU>, tensor<i32>) -> tensor<1x1x?xf8E8M0FNU, #stablehlo.bounds<?, ?, 64>>
                         %22 = stablehlo.reshape %c_0 : (tensor<i64>) -> tensor<1xi64>
-                        %23 = stablehlo.reshape %18 : (tensor<i64>) -> tensor<1xi64>
+                        %23 = stablehlo.reshape %17 : (tensor<i64>) -> tensor<1xi64>
                         %24 = stablehlo.concatenate %22, %23, dim = 0 : (tensor<1xi64>, tensor<1xi64>) -> tensor<2xi64>
                         %25 = stablehlo.convert %24 : (tensor<2xi64>) -> tensor<2xi32>
                         %26 = stablehlo.dynamic_reshape %21, %25 : (tensor<1x1x?xf8E8M0FNU, #stablehlo.bounds<?, ?, 64>>, tensor<2xi32>) -> tensor<?x?xf8E8M0FNU, #stablehlo.bounds<1, 64>>
                         %cast_1 = tensor.cast %26 : tensor<?x?xf8E8M0FNU, #stablehlo.bounds<1, 64>> to tensor<1x?xf8E8M0FNU, #stablehlo.bounds<?, 64>>
                         %27 = stablehlo.convert %cast_1 : (tensor<1x?xf8E8M0FNU, #stablehlo.bounds<?, 64>>) -> tensor<1x?xbf16, #stablehlo.bounds<?, 64>>
-                        %28 = stablehlo.convert %16 : (tensor<1x?xbf16, #stablehlo.bounds<?, 64>>) -> tensor<1x?xf32, #stablehlo.bounds<?, 64>>
+                        %28 = stablehlo.convert %18 : (tensor<1x?xbf16, #stablehlo.bounds<?, 64>>) -> tensor<1x?xf32, #stablehlo.bounds<?, 64>>
                         %29 = stablehlo.convert %27 : (tensor<1x?xbf16, #stablehlo.bounds<?, 64>>) -> tensor<1x?xf32, #stablehlo.bounds<?, 64>>
                         %30 = stablehlo.multiply %28, %29 : tensor<1x?xf32, #stablehlo.bounds<?, 64>>
                         %31 = stablehlo.convert %30 : (tensor<1x?xf32, #stablehlo.bounds<?, 64>>) -> tensor<1x?xbf16, #stablehlo.bounds<?, 64>>
@@ -1251,15 +1251,15 @@ mod tests {
             trace_scaled_dot_composition(&operation, &input_types)?.to_string(),
             indoc! {"
                 lambda %0:f8e4m3fn[2, 32], %1:f8e4m3fn[32, 3], %2:f8e8m0fnu[2, 1], %3:f8e8m0fnu[1, 3] .
-                let %4:bf16[2, 32] = convert_element_type [data_type=bf16] %0
-                    %5:dimension<2> = constant [value=2]
-                    %6:dimension<1> = constant [value=1]
-                    %7:dimension<32> = constant [value=32]
-                    %8:f8e8m0fnu[2, 1, 32] = broadcast [output_axes=[0, 1]] %2 %5 %6 %7
-                    %9:dimension<2> = constant [value=2]
-                    %10:f8e8m0fnu[2, 32] = reshape [requires_runtime_assertion=false] %8 %9 %7
+                let %4:dimension<2> = constant [value=2]
+                    %5:dimension<32> = constant [value=32]
+                    %6:bf16[2, 32] = convert_element_type [data_type=bf16] %0
+                    %7:dimension<2> = constant [value=2]
+                    %8:dimension<1> = constant [value=1]
+                    %9:f8e8m0fnu[2, 1, 32] = broadcast [output_axes=[0, 1]] %2 %7 %8 %5
+                    %10:f8e8m0fnu[2, 32] = reshape [requires_runtime_assertion=false] %9 %4 %5
                     %11:bf16[2, 32] = convert_element_type [data_type=bf16] %10
-                    %12:bf16[2, 32] = mul %4 %11
+                    %12:bf16[2, 32] = mul %6 %11
                     %13:bf16[32, 3] = convert_element_type [data_type=bf16] %1
                     %14:f32[2, 3] = dot [
                         dimensions=(lhs_contracting=[1], rhs_contracting=[0], lhs_batching=[], rhs_batching=[]),

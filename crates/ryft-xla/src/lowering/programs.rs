@@ -6476,15 +6476,15 @@ mod tests {
             indoc! {r#"
                 module {
                   func.func @main(%arg0: tensor<f64>) -> tensor<f64> {
-                    %0 = stablehlo.cosine %arg0 : tensor<f64>
+                    %0 = stablehlo.multiply %arg0, %arg0 : tensor<f64>
+                    %1 = stablehlo.multiply %0, %arg0 : tensor<f64>
+                    %2 = stablehlo.cosine %arg0 : tensor<f64>
                     %cst = stablehlo.constant dense<1.000000e+00> : tensor<f64>
-                    %1 = stablehlo.multiply %0, %cst : tensor<f64>
-                    %2 = stablehlo.multiply %arg0, %arg0 : tensor<f64>
-                    %3 = stablehlo.multiply %2, %arg0 : tensor<f64>
-                    %4 = stablehlo.multiply %3, %cst : tensor<f64>
-                    %5 = stablehlo.add %1, %4 : tensor<f64>
+                    %3 = stablehlo.multiply %2, %cst : tensor<f64>
+                    %4 = stablehlo.multiply %1, %cst : tensor<f64>
+                    %5 = stablehlo.add %3, %4 : tensor<f64>
                     %6 = stablehlo.multiply %arg0, %cst : tensor<f64>
-                    %7 = stablehlo.multiply %2, %6 : tensor<f64>
+                    %7 = stablehlo.multiply %0, %6 : tensor<f64>
                     %8 = stablehlo.add %5, %7 : tensor<f64>
                     %9 = stablehlo.multiply %arg0, %6 : tensor<f64>
                     %10 = stablehlo.multiply %arg0, %9 : tensor<f64>
@@ -6518,10 +6518,10 @@ mod tests {
                 module {
                   func.func @main(%arg0: tensor<f64>, %arg1: tensor<f64>, %arg2: tensor<f64>, %arg3: tensor<f64>) -> (tensor<f64>, tensor<f64>) {
                     %0 = stablehlo.multiply %arg3, %arg0 : tensor<f64>
-                    %1 = stablehlo.multiply %arg1, %arg0 : tensor<f64>
-                    %2 = stablehlo.add %0, %1 : tensor<f64>
-                    %3 = stablehlo.multiply %arg2, %arg0 : tensor<f64>
-                    return %2, %3 : tensor<f64>, tensor<f64>
+                    %1 = stablehlo.multiply %arg2, %arg0 : tensor<f64>
+                    %2 = stablehlo.multiply %arg1, %arg0 : tensor<f64>
+                    %3 = stablehlo.add %0, %2 : tensor<f64>
+                    return %3, %1 : tensor<f64>, tensor<f64>
                   }
                 }
             "#},
@@ -6550,10 +6550,10 @@ mod tests {
                     %0 = stablehlo.cosine %arg0 : tensor<f64>
                     %cst = stablehlo.constant dense<1.000000e+00> : tensor<f64>
                     %1 = stablehlo.multiply %0, %cst : tensor<f64>
-                    %2 = stablehlo.multiply %arg1, %cst : tensor<f64>
-                    %3 = stablehlo.add %1, %2 : tensor<f64>
-                    %4 = stablehlo.multiply %arg0, %cst : tensor<f64>
-                    return %3, %4 : tensor<f64>, tensor<f64>
+                    %2 = stablehlo.multiply %arg0, %cst : tensor<f64>
+                    %3 = stablehlo.multiply %arg1, %cst : tensor<f64>
+                    %4 = stablehlo.add %1, %3 : tensor<f64>
+                    return %4, %2 : tensor<f64>, tensor<f64>
                   }
                 }
             "#},

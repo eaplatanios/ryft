@@ -124,9 +124,9 @@ use ryft_core::{
     Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayReferenceTransform,
     ArrayReferenceTransformIndex, ArrayType, Atom, AtomId, ComparisonDirection, DOT_OPERATION_NAME, DataType,
     Dimension, DimensionOperation, DimensionValue, DotAlgorithm, DotAlgorithmPreset, DotDimensionNumbers,
-    DotInputPrecision, DotOperation, DotPrecision, EffectClass, InstructionId, Layout, MAX_DIMENSION_EXTENT, Memory,
+    DotInputPrecision, DotOperation, DotPrecision, EffectClass, InstructionId, Layout, Memory,
     Operation as CoreOperation, ReductionKind, ReferenceAccess, ReferenceAccessMode, ReferenceAccessOperation,
-    ReferenceRoot, RegionRef, Typed, infer_reference_view_type, validated_reference_access_descriptors,
+    ReferenceRoot, RegionRef, Typed, validated_reference_access_descriptors,
 };
 use ryft_kernels::{
     ASYNC_COPY_OPERATION_NAME, BoundaryPolicy, GridExecution, KernelCallOperation, KernelOperation, KernelParameter,
@@ -2019,28 +2019,16 @@ fn validate_dot(operation: &DotOperation, types: &[ArrayType], output: &ArrayTyp
 /// and the window of an in-bounds load must also lie inside the view that its transforms select. An in-bounds load that
 /// satisfies this check reads only valid elements, so it lowers like a masked load.
 fn validate_tile_load(operation: &TileLoadOperation, input_types: &[ArrayIrType]) -> Result<(), Error> {
-    let rank = operation.block_shape().len();
-    let ArrayIrType::Reference(reference) = &input_types[0] else { unreachable!() };
-    let bindings = input_types[rank + 2..].iter().collect::<Vec<_>>();
-    let view =
-        infer_reference_view_type(reference.referent(), operation.transforms(), &bindings, ReferenceAccessMode::Read)?;
-    let shape = view.static_shape().unwrap();
-    let starts = &input_types[1..rank + 1];
-    for ((start, &block), &extent) in starts.iter().zip(operation.block_shape()).zip(shape.dimensions()) {
-        let ArrayIrType::Dimension(start) = start else { unreachable!() };
-        let limit = start.maximum_extent().and_then(|maximum| maximum.checked_add(block));
-        let (bound, reason) = match operation.boundary_policy() {
+    if operation.clone().with_input_types(input_types)?.requires_runtime_assertion() {
+        let reason = match operation.boundary_policy() {
             BoundaryPolicy::InBounds => {
-                (extent, "in-bounds tile loads require start bounds that prove the window lies inside the source view")
+                "in-bounds tile loads require start bounds that prove the window lies inside the source view"
             }
-            BoundaryPolicy::Masked => (
-                MAX_DIMENSION_EXTENT,
-                "tile load start bounds must prove that the window limit fits the canonical dimension width",
-            ),
+            BoundaryPolicy::Masked => {
+                "tile load start bounds must prove that the window limit fits the canonical dimension width"
+            }
         };
-        if limit.is_none_or(|limit| limit > bound) {
-            return Err(unsupported(TILE_LOAD_OPERATION_NAME, reason));
-        }
+        return Err(unsupported(TILE_LOAD_OPERATION_NAME, reason));
     }
     Ok(())
 }
@@ -2092,14 +2080,15 @@ mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
     use ryft_core::{
-        ArraySliceAxis, BroadcastLikeOperation, BroadcastOperation, ConditionOperation, Context as CoreContext,
-        FillLikeOperation, IotaLikeOperation, IotaOperation, Placeholder, ProgramBuilder, ProgramError, ReferenceRead,
-        ReferenceReadOperation, ReferenceWrite, ReferenceWriteOperation, TypeError,
+        ArraySliceAxis, BroadcastLikeOperation, BroadcastOperation, Compare, ConditionOperation,
+        Context as CoreContext, FillLikeOperation, IotaLikeOperation, IotaOperation, MAX_DIMENSION_EXTENT, Placeholder,
+        ProgramBuilder, ProgramError, ReferenceRead, ReferenceReadOperation, ReferenceWrite, ReferenceWriteOperation,
+        TypeError,
     };
     use ryft_kernels::{
         BlockMappingError, Grid, GridAxis, KernelCallOperation, KernelCompiler, KernelDefinition,
-        KernelParameterAccess, MappingExpression, ParameterWindow, compare, kernel, mapped_call, masked_load,
-        masked_load_or, masked_store, masked_swap, whole_array_parameter, window_mask,
+        KernelParameterAccess, MappingExpression, ParameterWindow, kernel, mapped_call, masked_load, masked_load_or,
+        masked_store, masked_swap, whole_array_parameter, window_mask,
     };
     use ryft_mlir::{OpRef, Region, WalkOrder, WalkResult};
 
@@ -2132,7 +2121,7 @@ mod tests {
     /// Lowers `definition` and returns its complete native module.
     fn lowered_module(definition: &KernelDefinition) -> String {
         let context = Context::new();
-        let verified = VerifiedKernel::new(definition, 1).unwrap();
+        let verified = VerifiedKernel::new(definition, 2).unwrap();
         lower(&context, &verified, &Options::default(), &KernelSchedule::default())
             .unwrap()
             .module
@@ -3356,7 +3345,7 @@ mod tests {
         // value is stored once after it.
         let definition = carried_sum::definition(&ArrayType::new_static(DataType::F32, [4])).unwrap();
         assert_eq!(
-            definition.interpret(vec![Array::vector(vec![1f32, 2.0, 3.0, 4.0]).unwrap()], 1),
+            definition.interpret(vec![Array::vector(vec![1f32, 2.0, 3.0, 4.0]).unwrap()], 2),
             Ok(vec![Array::vector(vec![4f32, 6.0]).unwrap()]),
         );
         assert_eq!(
@@ -3490,7 +3479,7 @@ mod tests {
         let definition = row_sums::definition(&ArrayType::new_static(DataType::F32, [3, 3])).unwrap();
         assert_eq!(
             definition
-                .interpret(vec![Array::matrix(3, 3, vec![1f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]).unwrap()], 1,),
+                .interpret(vec![Array::matrix(3, 3, vec![1f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]).unwrap()], 2,),
             Ok(vec![Array::vector(vec![6f32, 15.0, 24.0]).unwrap()]),
         );
         assert_eq!(
@@ -5374,7 +5363,7 @@ mod tests {
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
             let context = references[0].context();
             let threshold = context.lift(ArrayIrValue::Array(Array::scalar(0f32)?))?;
-            let mask = compare(context, &references[1].read()?, &threshold, ComparisonDirection::GreaterThan)?;
+            let mask = references[1].read()?.compare(&threshold, ComparisonDirection::GreaterThan)?;
             references[2].write(&masked_load(context, &references[0], &mask, 0f32)?)
         })
         .unwrap();

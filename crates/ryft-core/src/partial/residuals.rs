@@ -3994,19 +3994,19 @@ mod tests {
                                 forward={
                                     lambda %0:f64[], %1:f64[] .
                                     let %2:f64[] = sin %0
-                                        %3:f64[] = mul %2 %1
-                                        %4:f64[] = cos %0
-                                        %5:f64[] = mul %4 %1
+                                        %3:f64[] = cos %0
+                                        %4:f64[] = mul %2 %1
+                                        %5:f64[] = mul %3 %1
                                         %6:f64[] = tag [key=unused] %5
-                                    in (%3, %6)
+                                    in (%4, %6)
                                 },
                                 transpose={
                                     lambda %0:f64[], %1:f64[], %2:f64[] .
                                     let %3:f64[] = sin %0
-                                        %4:f64[] = mul %3 %1
-                                        %5:f64[] = cos %0
-                                        %6:f64[] = mul %5 %2
-                                        %7:f64[] = add %4 %6
+                                        %4:f64[] = cos %0
+                                        %5:f64[] = mul %3 %1
+                                        %6:f64[] = mul %4 %2
+                                        %7:f64[] = add %5 %6
                                         %8:f64[] = tag [key=rule] %7
                                     in (%8)
                                 },
@@ -4019,19 +4019,19 @@ mod tests {
                                 forward={
                                     lambda %0:f64[], %1:f64[] .
                                     let %2:f64[] = sin %0
-                                        %3:f64[] = mul %2 %1
-                                        %4:f64[] = cos %0
-                                        %5:f64[] = mul %4 %1
+                                        %3:f64[] = cos %0
+                                        %4:f64[] = mul %2 %1
+                                        %5:f64[] = mul %3 %1
                                         %6:f64[] = tag [key=unused] %5
-                                    in (%3, %6)
+                                    in (%4, %6)
                                 },
                                 transpose={
                                     lambda %0:f64[], %1:f64[], %2:f64[] .
                                     let %3:f64[] = sin %0
-                                        %4:f64[] = mul %3 %1
-                                        %5:f64[] = cos %0
-                                        %6:f64[] = mul %5 %2
-                                        %7:f64[] = add %4 %6
+                                        %4:f64[] = cos %0
+                                        %5:f64[] = mul %3 %1
+                                        %6:f64[] = mul %4 %2
+                                        %7:f64[] = add %5 %6
                                         %8:f64[] = tag [key=rule] %7
                                     in (%8)
                                 },
@@ -4682,23 +4682,23 @@ mod tests {
                 }
                 residual={
                     lambda %0:f64[], %1:f64[], %2:bool[], %3:f64[] .
-                    let %4:f64[] = mul %1 %0
-                        %5:f64[] = condition %2 %3 [
-                            true={
-                                lambda %0:f64[] .
-                                let %1:f64[] = cos %0
-                                    %2:f64[] = tag [key=second] %1
-                                in (%2)
-                            },
-                            false={
-                                lambda %0:f64[] .
-                                let %1:f64[] = cos %0
-                                    %2:f64[] = tag [key=second] %1
-                                in (%2)
-                            },
-                        ]
-                        %6:f64[] = mul %5 %0
-                    in (%4, %6)
+                    let %4:f64[] = condition %2 %3 [
+                        true={
+                            lambda %0:f64[] .
+                            let %1:f64[] = cos %0
+                                %2:f64[] = tag [key=second] %1
+                            in (%2)
+                        },
+                        false={
+                            lambda %0:f64[] .
+                            let %1:f64[] = cos %0
+                                %2:f64[] = tag [key=second] %1
+                            in (%2)
+                        },
+                    ]
+                        %5:f64[] = mul %1 %0
+                        %6:f64[] = mul %4 %0
+                    in (%5, %6)
                 }"},
         );
         assert_eq!(run(&placed, &inputs), expected);
@@ -4794,24 +4794,24 @@ mod tests {
                 }
                 residual={
                     lambda %0:f64[], %1:f64[], %2:bool[], %3:f64[] .
-                    let %4:f64[] = neg %1
-                        %5:f64[] = mul %4 %0
-                        %6:f64[] = condition %2 %3 [
-                            true={
-                                lambda %0:f64[] .
-                                let %1:f64[] = cos %0
-                                    %2:f64[] = tag [key=second] %1
-                                in (%2)
-                            },
-                            false={
-                                lambda %0:f64[] .
-                                let %1:f64[] = cos %0
-                                    %2:f64[] = tag [key=second] %1
-                                in (%2)
-                            },
-                        ]
-                        %7:f64[] = mul %6 %0
-                    in (%5, %7)
+                    let %4:f64[] = condition %2 %3 [
+                        true={
+                            lambda %0:f64[] .
+                            let %1:f64[] = cos %0
+                                %2:f64[] = tag [key=second] %1
+                            in (%2)
+                        },
+                        false={
+                            lambda %0:f64[] .
+                            let %1:f64[] = cos %0
+                                %2:f64[] = tag [key=second] %1
+                            in (%2)
+                        },
+                    ]
+                        %5:f64[] = neg %1
+                        %6:f64[] = mul %5 %0
+                        %7:f64[] = mul %4 %0
+                    in (%6, %7)
                 }"},
         );
         assert_eq!(run(&placed, &inputs), expected);
@@ -4855,10 +4855,10 @@ mod tests {
                 }
                 residual={
                     lambda %0:f64[], %1:f64[], %2:f64[] .
-                    let %3:f64[] = mul %1 %0
-                        %4:f64[] = neg %2
-                        %5:f64[] = mul %4 %0
-                    in (%3, %5)
+                    let %3:f64[] = neg %2
+                        %4:f64[] = mul %1 %0
+                        %5:f64[] = mul %3 %0
+                    in (%4, %5)
                 }"},
         );
         assert_eq!(run(&placed, &inputs), expected);
@@ -4943,10 +4943,10 @@ mod tests {
                 residual={
                     lambda %0:f64[], %1:f64[], %2:f64[] .
                     let %3:f64[] = sin %1
-                        %4:f64[] = mul %3 %0
-                        %5:f64[] = sin %2
-                        %6:f64[] = mul %5 %0
-                    in (%4, %6)
+                        %4:f64[] = sin %2
+                        %5:f64[] = mul %3 %0
+                        %6:f64[] = mul %4 %0
+                    in (%5, %6)
                 }"},
         );
     }
@@ -5174,9 +5174,9 @@ mod tests {
                     let %1:f64[] = dot [
                         dimensions=(lhs_contracting=[0], rhs_contracting=[0], lhs_batching=[], rhs_batching=[]),
                     ] %0 %0
-                        %2:f64[] = sin %1
-                        %3:f64[] = neg %1
-                    in (%2, %3)
+                        %2:f64[] = neg %1
+                        %3:f64[] = sin %1
+                    in (%3, %2)
                 }
                 residual={
                     lambda %0:f64[], %1:f64[] .
@@ -5453,10 +5453,9 @@ mod tests {
                 }
                 residual={
                     lambda %0:f64[], %1:f64[], %2:bool[], %3:f64[] .
-                    let %4:f64[] = mul %1 %0
-                        %5:f64[] = cos %3
-                        %6:f64[] = tag [key=v] %5
-                        %7:f64[] = condition %2 %2 %6 [
+                    let %4:f64[] = cos %3
+                        %5:f64[] = tag [key=v] %4
+                        %6:f64[] = condition %2 %2 %5 [
                             true={
                                 lambda %0:bool[], %1:f64[] .
                                 let %2:f64[] = condition %0 %0 %1 [
@@ -5494,8 +5493,9 @@ mod tests {
                                 in (%2)
                             },
                         ]
-                        %8:f64[] = mul %7 %0
-                    in (%4, %8)
+                        %7:f64[] = mul %1 %0
+                        %8:f64[] = mul %6 %0
+                    in (%7, %8)
                 }"},
         );
         let inputs = vec![
@@ -5653,9 +5653,9 @@ mod tests {
                     lambda %0:bf16[], %1:bf16[], %2:bf16[], %3:bf16[] .
                     let %4:bf16[] = mul %1 %0
                         %5:bf16[] = mul %2 %0
-                        %6:bf16[] = add %4 %5
-                        %7:bf16[] = mul %3 %0
-                        %8:bf16[] = add %6 %7
+                        %6:bf16[] = mul %3 %0
+                        %7:bf16[] = add %4 %5
+                        %8:bf16[] = add %7 %6
                     in (%8)
                 }"},
         );
@@ -5680,20 +5680,20 @@ mod tests {
                     let %1:bf16[] = reduce_precision [exponent_bits=8, mantissa_bits=7] %0
                         %2:bf16[] = sin %1
                         %3:bf16[] = reduce_precision [exponent_bits=8, mantissa_bits=7] %2
-                        %4:bf16[] = mul %3 %3
-                        %5:bf16[]@Host[Pinned] = transfer_to_memory [destination=Host[Pinned]] %4
-                        %6:bf16[]@Host[Pinned] = transfer_to_memory [destination=Host[Pinned]] %3
-                    in (%5, %6, %1)
+                        %4:bf16[]@Host[Pinned] = transfer_to_memory [destination=Host[Pinned]] %3
+                        %5:bf16[] = mul %3 %3
+                        %6:bf16[]@Host[Pinned] = transfer_to_memory [destination=Host[Pinned]] %5
+                    in (%6, %4, %1)
                 }
                 residual={
                     lambda %0:bf16[], %1:bf16[]@Host[Pinned], %2:bf16[]@Host[Pinned], %3:bf16[] .
                     let %4:bf16[] = transfer_to_memory [destination=Device] %1
-                        %5:bf16[] = mul %4 %0
-                        %6:bf16[] = transfer_to_memory [destination=Device] %2
-                        %7:bf16[] = mul %6 %0
-                        %8:bf16[] = add %5 %7
-                        %9:bf16[] = mul %3 %0
-                        %10:bf16[] = add %8 %9
+                        %5:bf16[] = transfer_to_memory [destination=Device] %2
+                        %6:bf16[] = mul %4 %0
+                        %7:bf16[] = mul %5 %0
+                        %8:bf16[] = mul %3 %0
+                        %9:bf16[] = add %6 %7
+                        %10:bf16[] = add %9 %8
                     in (%10)
                 }"},
         );
@@ -5725,9 +5725,9 @@ mod tests {
                     lambda %0:bf16[], %1:bf16[], %2:bf16[], %3:bf16[] .
                     let %4:bf16[] = mul %1 %0
                         %5:bf16[] = mul %2 %0
-                        %6:bf16[] = add %4 %5
-                        %7:bf16[] = mul %3 %0
-                        %8:bf16[] = add %6 %7
+                        %6:bf16[] = mul %3 %0
+                        %7:bf16[] = add %4 %5
+                        %8:bf16[] = add %7 %6
                     in (%8)
                 }"},
         );
@@ -5788,18 +5788,18 @@ mod tests {
                     lambda %0:bf16[] .
                     let %1:bf16[] = sin %0
                         %2:bf16[] = reduce_precision [exponent_bits=8, mantissa_bits=7] %1
-                        %3:bf16[] = mul %2 %2
-                        %4:bf16[] = neg %3
-                        %5:bf16[] = neg %2
-                    in (%4, %5)
+                        %3:bf16[] = neg %2
+                        %4:bf16[] = mul %2 %2
+                        %5:bf16[] = neg %4
+                    in (%5, %3)
                 }
                 residual={
                     lambda %0:bf16[], %1:bf16[], %2:bf16[] .
                     let %3:bf16[] = neg %1
-                        %4:bf16[] = mul %3 %0
-                        %5:bf16[] = neg %2
-                        %6:bf16[] = mul %5 %0
-                        %7:bf16[] = add %4 %6
+                        %4:bf16[] = neg %2
+                        %5:bf16[] = mul %3 %0
+                        %6:bf16[] = mul %4 %0
+                        %7:bf16[] = add %5 %6
                     in (%7)
                 }"},
         );

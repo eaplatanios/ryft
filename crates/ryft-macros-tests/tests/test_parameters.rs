@@ -450,6 +450,19 @@ fn test_struct_with_lifetime() {
         Err(ParameterError::UnusedParameters { paths: None })
     );
 
+    // A lifetime whose raw spelling names it like the parameter type is not that type.
+    #[derive(Parameterized, Debug, Clone, PartialEq, Eq)]
+    struct Labeled<'r#P, P: Parameter> {
+        label: &'r#P str,
+        value: P,
+    }
+
+    let value = Labeled { label: "label", value: 4usize };
+    let structure = Labeled { label: "label", value: Placeholder };
+    assert_eq!(value.parameter_structure(), structure);
+    assert_eq!(value.parameters().collect::<Vec<_>>(), vec![&4usize]);
+    assert_eq!(Labeled::from_parameters(structure, vec![2i64]), Ok(Labeled { label: "label", value: 2i64 }));
+
     #[derive(Parameterized, Debug, Clone, PartialEq, Eq)]
     struct Struct2<'p, V: Parameter> {
         x: V,

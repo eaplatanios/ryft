@@ -1990,10 +1990,10 @@ mod tests {
             indoc! {"
                 lambda %0:f32[n], %1:f32[n] .
                 let %2:f32[n] = stop_gradient %1
-                    %3:c64[n] = complex %0 %2
-                    %4:dimension<n ∈ [1, 5)> = dimension_size [axis=0] %2
-                    %5:f32[n] = zero [type=f32[n]] %4
-                in (%3, %5)"}
+                    %3:dimension<n ∈ [1, 5)> = dimension_size [axis=0] %2
+                    %4:f32[n] = zero [type=f32[n]] %3
+                    %5:c64[n] = complex %0 %2
+                in (%5, %4)"}
         );
         assert_eq!(
             linearization.tangent().to_string(),

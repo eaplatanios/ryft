@@ -1505,26 +1505,26 @@ mod tests {
                       %cst = stablehlo.constant dense<1.000000e+00> : tensor<f32> loc(#loc)
                       %1 = sdy.sharding_constraint %cst <@mesh, []> : tensor<f32> loc(#loc)
                       %2 = stablehlo.broadcast_in_dim %1, dims = [] : (tensor<f32>) -> tensor<4xf32> loc(#loc)
-                      %cst_0 = stablehlo.constant dense<0.000000e+00> : tensor<f32> loc(#loc3)
-                      %3 = stablehlo.broadcast_in_dim %cst_0, dims = [] : (tensor<f32>) -> tensor<3xf32> loc(#loc3)
-                      %4 = sdy.sharding_constraint %3 <@mesh, [{}]> : tensor<3xf32> loc(#loc3)
-                      %5 = \"stablehlo.all_to_all\"(%arg8) \
+                      %3 = \"stablehlo.all_to_all\"(%arg8) \
                       <{channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>, \
                       concat_dimension = 0 : i64, \
                       replica_groups = dense<[[0, 2], [3, 1]]> : tensor<2x2xi64>, split_count = 2 : i64, \
                       split_dimension = 0 : i64}> {use_global_device_ids} : \
                       (tensor<4xi32>) -> tensor<4xi32> loc(#loc3)
-                      %6 = \"stablehlo.all_to_all\"(%arg6) \
+                      %4 = \"stablehlo.all_to_all\"(%arg6) \
                       <{channel_handle = #stablehlo.channel_handle<handle = 2, type = 1>, \
                       concat_dimension = 0 : i64, \
                       replica_groups = dense<[[0, 2], [3, 1]]> : tensor<2x2xi64>, split_count = 2 : i64, \
                       split_dimension = 0 : i64}> {use_global_device_ids} : \
                       (tensor<4xi32>) -> tensor<4xi32> loc(#loc3)
+                      %cst_0 = stablehlo.constant dense<0.000000e+00> : tensor<f32> loc(#loc3)
+                      %5 = stablehlo.broadcast_in_dim %cst_0, dims = [] : (tensor<f32>) -> tensor<3xf32> loc(#loc3)
+                      %6 = sdy.sharding_constraint %5 <@mesh, [{}]> : tensor<3xf32> loc(#loc3)
                       %cst_1 = stablehlo.constant dense<0.000000e+00> : tensor<f32> loc(#loc3)
                       %7 = stablehlo.broadcast_in_dim %cst_1, dims = [] : (tensor<f32>) -> tensor<12xf32> loc(#loc3)
-                      %8 = stablehlo.convert %5 : (tensor<4xi32>) -> tensor<4xui64> loc(#loc3)
+                      %8 = stablehlo.convert %3 : (tensor<4xi32>) -> tensor<4xui64> loc(#loc3)
                       %9 = stablehlo.convert %arg9 : (tensor<4xi32>) -> tensor<4xui64> loc(#loc3)
-                      %10 = stablehlo.convert %6 : (tensor<4xi32>) -> tensor<4xui64> loc(#loc3)
+                      %10 = stablehlo.convert %4 : (tensor<4xi32>) -> tensor<4xui64> loc(#loc3)
                       %11 = stablehlo.convert %arg7 : (tensor<4xi32>) -> tensor<4xui64> loc(#loc3)
                       %12 = stablehlo.iota dim = 0 : tensor<4xui64> loc(#loc3)
                       %c = stablehlo.constant dense<2> : tensor<ui64> loc(#loc3)
@@ -1552,7 +1552,7 @@ mod tests {
                       %cst_4 = stablehlo.constant dense<0.000000e+00> : tensor<f32> loc(#loc3)
                       %27 = stablehlo.reduce(%26 init: %cst_4) applies stablehlo.add across dimensions = [0] : \
                       (tensor<4x3xf32>, tensor<f32>) -> tensor<3xf32> loc(#loc3)
-                      %28 = stablehlo.add %4, %27 : tensor<3xf32> loc(#loc3)
+                      %28 = stablehlo.add %6, %27 : tensor<3xf32> loc(#loc3)
                       sdy.return %28 : tensor<3xf32> loc(#loc)
                     } : (tensor<16xi32>, tensor<16xi32>, tensor<16xi32>, tensor<16xi32>) -> tensor<12xf32> loc(#loc)
                     return %0 : tensor<12xf32> loc(#loc)

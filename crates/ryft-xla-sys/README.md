@@ -250,10 +250,10 @@ When upgrading the OpenXLA commit used by this crate, treat it as a cross-crate 
     - GPU jobs build the static archive and the PJRT plugin with the same Bazel configuration. Expect both
       `ryft-xla-sys-<os>-<arch>-<device>.tar.gz` and `pjrt-plugin-<os>-<arch>-<device>.tar.gz` for each GPU row.
     - Make sure your OpenXLA upgrade changes are committed and pushed to a branch before triggering the workflow.
-    - Create and push `ryft-xla-sys-<XLA_COMMIT>` at that exact build commit. The workflow checks this tag before
-      starting native builds and records the build commit and run in the release. Pre-creating the tag also avoids
-      relying on the workflow token to create tags for commits that change workflow files. Do not move an existing
-      published tag without explicit approval.
+    - Create and push `ryft-xla-sys-<XLA_COMMIT>` at that exact build commit. The workflow checks the tag before
+      building and again before publication, and records the build commit and run in the release. Publish using the
+      existing tag. Passing the branch commit as `target_commitish` can require workflow-write permission when that
+      commit changes workflow files. Do not move an existing published tag without explicit approval.
     - Trigger the GitHub workflow that builds `ryft-xla-sys` on the branch that contains your changes:
       ```bash
       gh workflow run build_ryft_xla_sys.yaml --repo eaplatanios/ryft --ref <branch-name>

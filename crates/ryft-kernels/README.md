@@ -55,10 +55,13 @@ documentation contains that example and a description of the supported subset of
 
 Host interpretation (i.e., the generated callable for host `Array`s and `KernelDefinition::interpret`) first verifies
 that the kernel initializes every result, accesses only valid windows, and has no conflicting writes, and it then
-replays the body once per grid point. After prefetch specialization, verification evaluates a parameter mapping at every
-grid point unless `BlockMapping::tiling_axes` recognizes it and each grid coordinate supplies at most one block axis.
-For example, the diagonal element starts `(i, i)` use the same coordinate twice, so verification enumerates the grid.
-The `maximum_programs` argument bounds only that enumeration. `KernelDefinition::interpret_with_limits` and
+replays the body once per grid point. After prefetch specialization, verification proves the windows of a parameter from
+its mapping where it can (e.g., for a tiling in which every block axis follows its own grid axis), and otherwise it
+evaluates the mapping at every grid point (e.g., for the diagonal element starts `(i, i)` of a write-only output).
+`VerifiedKernel::new` documents the exact conditions. The `maximum_programs` argument bounds that enumeration. It also
+bounds the number of cases in which verification analyzes the body when sequential grid axes carry a window, which are
+the combinations of the first step and a later step of every such axis (e.g., a launch that carries a window along one
+sequential axis needs a budget of two, however long that axis is). `KernelDefinition::interpret_with_limits` and
 `KernelDefinition::interpret_with_trace` also cap grid points and replay steps, and
 `KernelDefinition::interpret_interleavings` explores the instruction orders of small kernels within explicit bounds.
 

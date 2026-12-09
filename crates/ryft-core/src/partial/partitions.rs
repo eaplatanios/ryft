@@ -2463,9 +2463,9 @@ mod tests {
                 partition.known_program().to_string(),
                 indoc! {"
                     lambda %0:f64[] .
-                    let %1:f64[] = clone_counting_effect %0
-                        %2:f64[] = clone_counting_identity %0
-                    in (%2)"},
+                    let %1:f64[] = clone_counting_identity %0
+                        %2:f64[] = clone_counting_effect %0
+                    in (%1)"},
             );
             assert_eq!(partition.known_program().effects().classes(), EffectClasses::single(EffectClass::OrderedIo));
             assert_eq!(partition.residual_program().to_string(), residual_rendering);
@@ -2781,10 +2781,10 @@ mod tests {
             partition.residual_program().to_string(),
             indoc! {"
                 lambda %0:f32[] .
-                let %1:f32[] = print [label=deferred] %0
-                    %2:f32[] = const 0.0
-                    %3:ref<f32[]> = reference_new %2
-                    () = reference_write %3 %2
+                let %1:f32[] = const 0.0
+                    %2:ref<f32[]> = reference_new %1
+                    %3:f32[] = print [label=deferred] %0
+                    () = reference_write %2 %1
                 in ()
             "}
             .trim_end(),
@@ -2911,7 +2911,7 @@ mod tests {
                 .iter()
                 .map(|instruction| instruction.operation().name())
                 .collect::<Vec<_>>(),
-            vec!["reference_new", "reference_read", "print", "reference_new", "reference_write", "reference_write"],
+            vec!["reference_new", "reference_new", "reference_read", "print", "reference_write", "reference_write"],
         );
         assert_eq!(
             partition.residual_program().interpret(vec![TestValue::Array(Array::scalar(3.0_f32).unwrap())]),

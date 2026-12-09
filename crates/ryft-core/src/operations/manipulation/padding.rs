@@ -4957,12 +4957,12 @@ mod tests {
                     },
                     transpose={
                         lambda %0:dimension<result ∈ [3, 11)>, %1:dimension<source ∈ [0, 5)>, %2:f64[result] .
-                        let %3:f64[] = zero [type=f64[]]
-                            %4:dimension<1> = constant [value=1]
-                            %5:dimension<max(0, source - 1) ∈ [0, 4)> = saturating_sub %1 %4
-                            %6:dimension<source + max(0, source - 1) ∈ [0, 8)> = dimension_add %1 %5
+                        let %3:dimension<1> = constant [value=1]
+                            %4:dimension<max(0, source - 1) ∈ [0, 4)> = saturating_sub %1 %3
+                            %5:dimension<source + max(0, source - 1) ∈ [0, 8)> = dimension_add %1 %4
+                            %6:f64[] = zero [type=f64[]]
                             %7:f64[source + max(0, source - 1)] = pad [edge_padding_low=[-1], \
-                    edge_padding_high=[-2], interior_padding=[0]] %2 %3 %6
+                    edge_padding_high=[-2], interior_padding=[0]] %2 %6 %5
                             %8:dimension<0> = constant [value=0]
                             %9:f64[source] = dynamic_slice [strides=[2], bounds=checked, \
                     requires_runtime_assertion=true] %7 %8 %1
@@ -5465,12 +5465,12 @@ mod tests {
                 let %3:f32[size], %4:f32[] = linear_call [residual_count=2] %1 %2 %0 [
                     forward={
                         lambda %0:dimension<output_size ∈ [0, 9)>, %1:dimension<size ∈ [0, 5)>, %2:f32[output_size] .
-                        let %3:f32[] = zero [type=f32[]]
-                            %4:dimension<1> = constant [value=1]
-                            %5:dimension<max(0, size - 1) ∈ [0, 4)> = saturating_sub %1 %4
-                            %6:dimension<size + max(0, size - 1) ∈ [0, 8)> = dimension_add %1 %5
+                        let %3:dimension<1> = constant [value=1]
+                            %4:dimension<max(0, size - 1) ∈ [0, 4)> = saturating_sub %1 %3
+                            %5:dimension<size + max(0, size - 1) ∈ [0, 8)> = dimension_add %1 %4
+                            %6:f32[] = zero [type=f32[]]
                             %7:f32[size + max(0, size - 1)] = pad [edge_padding_low=[0], edge_padding_high=[0], \
-                    interior_padding=[0]] %2 %3 %6
+                    interior_padding=[0]] %2 %6 %5
                             %8:dimension<0> = constant [value=0]
                             %9:f32[size] = dynamic_slice [strides=[2], bounds=checked, \
                     requires_runtime_assertion=true] %7 %8 %1
@@ -5617,19 +5617,19 @@ mod tests {
                     %3:f64[2, columns], %4:f64[] = linear_call [residual_count=2] %2 %1 %0 [
                         forward={
                             lambda %0:dimension<4>, %1:dimension<columns ∈ [1, 5)>, %2:f64[4, columns] .
-                            let %3:f64[] = zero [type=f64[]]
-                                %4:dimension<2> = constant [value=2]
+                            let %3:dimension<2> = constant [value=2]
+                                %4:f64[] = zero [type=f64[]]
                                 %5:f64[2, columns] = pad [\
                                     edge_padding_low=[-1, 0], \
                                     edge_padding_high=[-1, 0], \
                                     interior_padding=[0, 0]\
-                                ] %2 %3 %4 %1
+                                ] %2 %4 %3 %1
                                 %6:dimension<0> = constant [value=0]
                                 %7:f64[2, columns] = dynamic_slice [\
                                     strides=[1, 1], \
                                     bounds=checked, \
                                     requires_runtime_assertion=true\
-                                ] %5 %6 %6 %4 %1
+                                ] %5 %6 %6 %3 %1
                                 %8:bool[2, columns] = zero [type=bool[2, columns]] %1
                                 %9:bool[] = one [type=bool[]]
                                 %10:bool[4, columns] = pad [edge_padding_low=[1, 0], edge_padding_high=[1, 0], \

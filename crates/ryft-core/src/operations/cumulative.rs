@@ -2985,13 +2985,13 @@ mod tests {
             evaluation.program().to_string(),
             indoc! {"
                 lambda %0:f64[2], %1:f64[] .
-                let %2:f64[1] = slice [start_indices=[0], limits=[1]] %0
-                    %3:f64[2] = pad [edge_padding_low=[0], edge_padding_high=[1], interior_padding=[1]] %2 %1
-                    %4:f64[1] = slice [start_indices=[0], limits=[1], strides=[2]] %0
-                    %5:f64[1] = slice [start_indices=[1], limits=[2], strides=[2]] %0
-                    %6:f64[1] = add %4 %5
-                    %7:f64[2] = pad [edge_padding_low=[1], edge_padding_high=[0], interior_padding=[1]] %6 %1
-                    %8:f64[2] = add %3 %7
+                let %2:f64[1] = slice [start_indices=[0], limits=[1], strides=[2]] %0
+                    %3:f64[1] = slice [start_indices=[1], limits=[2], strides=[2]] %0
+                    %4:f64[1] = add %2 %3
+                    %5:f64[1] = slice [start_indices=[0], limits=[1]] %0
+                    %6:f64[2] = pad [edge_padding_low=[0], edge_padding_high=[1], interior_padding=[1]] %5 %1
+                    %7:f64[2] = pad [edge_padding_low=[1], edge_padding_high=[0], interior_padding=[1]] %4 %1
+                    %8:f64[2] = add %6 %7
                 in (%8)"
             },
         );

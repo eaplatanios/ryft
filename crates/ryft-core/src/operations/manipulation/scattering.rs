@@ -5311,36 +5311,36 @@ mod tests {
             linearization.primal().to_string(),
             indoc! {"
                 lambda %0:f64[4], %1:f64[2] .
-                let %2:f64[4] = zero [type=f64[4]]
-                    %3:u64[4] = convert_element_type [data_type=u64] %2
-                    %4:i32[2, 1] = const [[1], [1]]
-                    %5:u64[2] = iota [type=u64[2], dimension=0]
-                    %6:u64[2] = one_like %5
-                    %7:u64[2] = add %5 %6
+                let %2:u64[2] = iota [type=u64[2], dimension=0]
+                    %3:u64[2] = one_like %2
+                    %4:u64[2] = add %2 %3
+                    %5:f64[4] = zero [type=f64[4]]
+                    %6:u64[4] = convert_element_type [data_type=u64] %5
+                    %7:i32[2, 1] = const [[1], [1]]
                     %8:u64[4] = scatter [
                         kind=overwrite,
                         dimensions=(update_window=[], inserted_window=[0], scatter_to_operand=[0], \
                     operand_batching=[], scatter_indices_batching=[]),
                         indices_are_sorted=true,
-                    ] %3 %4 %7
-                    %9:bool[4] = compare [direction=Equal] %8 %3
-                    %10:f64[4] = zero [type=f64[4]]
-                    %11:f64[4] = select %9 %0 %10
-                    %12:u64[2] = gather [
+                    ] %6 %7 %4
+                    %9:u64[2] = gather [
                         dimensions=(offset=[], collapsed_slice=[0], start_index_map=[0], batching=[]),
                         slice_sizes=[1],
                         indices_are_sorted=true,
-                    ] %8 %4
-                    %13:bool[2] = compare [direction=Equal] %7 %12
+                    ] %8 %7
+                    %10:bool[4] = compare [direction=Equal] %8 %6
+                    %11:bool[2] = compare [direction=Equal] %4 %9
+                    %12:f64[4] = zero [type=f64[4]]
+                    %13:f64[4] = select %10 %0 %12
                     %14:f64[2] = zero [type=f64[2]]
-                    %15:f64[2] = select %13 %1 %14
+                    %15:f64[2] = select %11 %1 %14
                     %16:f64[4] = scatter [
                         kind=add,
                         dimensions=(update_window=[], inserted_window=[0], scatter_to_operand=[0], \
                     operand_batching=[], scatter_indices_batching=[]),
                         indices_are_sorted=true,
-                    ] %11 %4 %15
-                in (%16, %9, %13)
+                    ] %13 %7 %15
+                in (%16, %10, %11)
             "}
             .trim_end(),
         );
@@ -5349,16 +5349,16 @@ mod tests {
             indoc! {"
                 lambda %0:f64[4], %1:f64[2], %2:bool[4], %3:bool[2] .
                 let %4:f64[4] = zero_like %0
-                    %5:f64[4] = select %2 %0 %4
-                    %6:i32[2, 1] = const [[1], [1]]
-                    %7:f64[2] = zero_like %1
-                    %8:f64[2] = select %3 %1 %7
+                    %5:f64[2] = zero_like %1
+                    %6:f64[4] = select %2 %0 %4
+                    %7:f64[2] = select %3 %1 %5
+                    %8:i32[2, 1] = const [[1], [1]]
                     %9:f64[4] = scatter [
                         kind=add,
                         dimensions=(update_window=[], inserted_window=[0], scatter_to_operand=[0], \
                             operand_batching=[], scatter_indices_batching=[]),
                         indices_are_sorted=true,
-                    ] %5 %6 %8
+                    ] %6 %8 %7
                 in (%9)
             "}
             .trim_end(),
@@ -5504,20 +5504,20 @@ mod tests {
                         indices_are_sorted=true,
                         unique_indices=true,
                     ] %0 %2 %1
-                    %4:f64[4] = zero [type=f64[4]]
-                    %5:f64[2] = one_like %1
-                    %6:f64[4] = scatter [
+                    %4:bool[4] = compare [direction=Equal] %0 %3
+                    %5:f64[4] = zero [type=f64[4]]
+                    %6:f64[2] = one_like %1
+                    %7:f64[4] = scatter [
                         kind=add,
                         dimensions=(update_window=[], inserted_window=[0], scatter_to_operand=[0], \
                             operand_batching=[], scatter_indices_batching=[]),
                         indices_are_sorted=true,
                         unique_indices=true,
-                    ] %4 %2 %5
-                    %7:f64[4] = zero [type=f64[4]]
-                    %8:bool[4] = compare [direction=Equal] %6 %7
-                    %9:bool[4] = compare [direction=Equal] %0 %3
-                    %10:bool[4] = one_like %9
-                    %11:bool[4] = select %8 %10 %9
+                    ] %5 %2 %6
+                    %8:f64[4] = zero [type=f64[4]]
+                    %9:bool[4] = compare [direction=Equal] %7 %8
+                    %10:bool[4] = one_like %4
+                    %11:bool[4] = select %9 %10 %4
                     %12:f64[2] = gather [
                         dimensions=(offset=[], collapsed_slice=[0], start_index_map=[0], batching=[]),
                         slice_sizes=[1],
@@ -5549,17 +5549,17 @@ mod tests {
             indoc! {"
                 lambda %0:f64[4], %1:f64[2], %2:bool[4], %3:bool[2], %4:f64[4] .
                 let %5:f64[4] = zero_like %0
-                    %6:f64[4] = select %2 %0 %5
-                    %7:i32[2, 1] = const [[1], [3]]
-                    %8:f64[2] = zero_like %1
-                    %9:f64[2] = select %3 %1 %8
+                    %6:f64[2] = zero_like %1
+                    %7:f64[4] = select %2 %0 %5
+                    %8:f64[2] = select %3 %1 %6
+                    %9:i32[2, 1] = const [[1], [3]]
                     %10:f64[4] = scatter [
                         kind=add,
                         dimensions=(update_window=[], inserted_window=[0], scatter_to_operand=[0], \
                             operand_batching=[], scatter_indices_batching=[]),
                         indices_are_sorted=true,
                         unique_indices=true,
-                    ] %6 %7 %9
+                    ] %7 %9 %8
                     %11:f64[4] = mul %10 %4
                 in (%11)
             "}
@@ -5614,18 +5614,18 @@ mod tests {
                         dimensions=(update_window=[], inserted_window=[0], scatter_to_operand=[0], \
                             operand_batching=[], scatter_indices_batching=[]),
                     ] %0 %2 %1
-                    %4:f64[4] = zero [type=f64[4]]
-                    %5:f64[2] = one_like %1
-                    %6:f64[4] = scatter [
+                    %4:bool[4] = compare [direction=Equal] %0 %3
+                    %5:f64[4] = zero [type=f64[4]]
+                    %6:f64[2] = one_like %1
+                    %7:f64[4] = scatter [
                         kind=add,
                         dimensions=(update_window=[], inserted_window=[0], scatter_to_operand=[0], \
                             operand_batching=[], scatter_indices_batching=[]),
-                    ] %4 %2 %5
-                    %7:f64[4] = zero [type=f64[4]]
-                    %8:bool[4] = compare [direction=Equal] %6 %7
-                    %9:bool[4] = compare [direction=Equal] %0 %3
-                    %10:bool[4] = one_like %9
-                    %11:bool[4] = select %8 %10 %9
+                    ] %5 %2 %6
+                    %8:f64[4] = zero [type=f64[4]]
+                    %9:bool[4] = compare [direction=Equal] %7 %8
+                    %10:bool[4] = one_like %4
+                    %11:bool[4] = select %9 %10 %4
                     %12:f64[2] = gather [
                         dimensions=(offset=[], collapsed_slice=[0], start_index_map=[0], batching=[]),
                         slice_sizes=[1],
@@ -5653,15 +5653,15 @@ mod tests {
             indoc! {"
                 lambda %0:f64[4], %1:f64[2], %2:bool[4], %3:bool[2], %4:f64[4] .
                 let %5:f64[4] = zero_like %0
-                    %6:f64[4] = select %2 %0 %5
-                    %7:i32[2, 1] = const [[1], [1]]
-                    %8:f64[2] = zero_like %1
-                    %9:f64[2] = select %3 %1 %8
+                    %6:f64[2] = zero_like %1
+                    %7:f64[4] = select %2 %0 %5
+                    %8:f64[2] = select %3 %1 %6
+                    %9:i32[2, 1] = const [[1], [1]]
                     %10:f64[4] = scatter [
                         kind=add,
                         dimensions=(update_window=[], inserted_window=[0], scatter_to_operand=[0], \
                             operand_batching=[], scatter_indices_batching=[]),
-                    ] %6 %7 %9
+                    ] %7 %9 %8
                     %11:f64[4] = mul %10 %4
                 in (%11)
             "}
@@ -5967,18 +5967,18 @@ mod tests {
                     dimensions=(update_window=[], inserted_window=[1], scatter_to_operand=[1], operand_batching=[0], \
                         scatter_indices_batching=[0]),
                 ] %1 %2 %3
-                    %5:f64[items, 3] = zero_like %1
-                    %6:f64[items, 1] = one_like %3
-                    %7:f64[items, 3] = scatter [
+                    %5:bool[items, 3] = compare [direction=Equal] %1 %4
+                    %6:f64[items, 3] = zero_like %1
+                    %7:f64[items, 1] = one_like %3
+                    %8:f64[items, 3] = scatter [
                         kind=add,
                         dimensions=(update_window=[], inserted_window=[1], scatter_to_operand=[1], \
                             operand_batching=[0], scatter_indices_batching=[0]),
-                    ] %5 %2 %6
-                    %8:f64[items, 3] = zero_like %7
-                    %9:bool[items, 3] = compare [direction=Equal] %7 %8
-                    %10:bool[items, 3] = compare [direction=Equal] %1 %4
-                    %11:bool[items, 3] = one_like %10
-                    %12:bool[items, 3] = select %9 %11 %10
+                    ] %6 %2 %7
+                    %9:f64[items, 3] = zero_like %8
+                    %10:bool[items, 3] = compare [direction=Equal] %8 %9
+                    %11:bool[items, 3] = one_like %5
+                    %12:bool[items, 3] = select %10 %11 %5
                     %13:f64[items, 1] = gather [
                         dimensions=(offset=[], collapsed_slice=[1], start_index_map=[1], batching=[(0, 0)]),
                         slice_sizes=[0, 1],

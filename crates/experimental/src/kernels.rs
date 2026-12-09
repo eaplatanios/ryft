@@ -3076,7 +3076,7 @@ mod adapters {
                     cutile_unsupported("scratch", "operation is outside the portable cuTile subset"),
                 ],
             ),
-            ("gather_block", [lowers(), triton_unsupported("constant", "unsupported constant element type"), lowers()]),
+            ("gather_block", [lowers(), lowers(), lowers()]),
             ("reverse_blocks", [lowers(), lowers(), lowers()]),
             (
                 "parallel_sum",

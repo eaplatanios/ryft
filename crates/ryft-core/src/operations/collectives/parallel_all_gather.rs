@@ -3551,13 +3551,13 @@ mod tests {
                     %3:f32[3] = linear_call [residual_count=2] %1 %2 %0 [
                         forward={
                             lambda %0:dimension<2>, %1:dimension<3>, %2:f32[2, 3] .
-                            let %3:u64[] = axis_index [axis_name=\"x\"]
+                            let %3:dimension<3> = constant [value=3]
                                 %4:dimension<0> = constant [value=0]
                                 %5:dimension<1> = constant [value=1]
-                                %6:dimension<3> = constant [value=3]
+                                %6:u64[] = axis_index [axis_name=\"x\"]
                                 %7:f32[1, 3] = dynamic_slice [strides=[1, 1], bounds=checked, \
-                requires_runtime_assertion=true] %2 %3 %4 %5 %6
-                                %8:f32[3] = reshape %7 %6
+                requires_runtime_assertion=true] %2 %6 %4 %5 %3
+                                %8:f32[3] = reshape %7 %3
                             in (%8)
                         },
                         transpose={
@@ -3610,23 +3610,23 @@ mod tests {
                     [residual_count=1] %1 %0 [
                     forward={
                         lambda %0:dimension<4>, %1:f32[4][sharding={mesh<['x'=2:manual]>, [{}]}] .
-                        let %2:f32[4][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = parallel_vary \
+                        let %2:dimension<2> = constant [value=2]
+                            %3:f32[4][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = parallel_vary \
                             [axis_name=\"x\"] %1
-                            %3:u64[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = axis_index \
+                            %4:u64[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = axis_index \
                                 [axis_name=\"x\", mesh=['x'=2:manual]]
-                            %4:i64[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = convert_element_type \
-                                [data_type=i64] %3
-                            %5:dimension<2> = constant [value=2]
-                            %6:i64[] = dimension_to_scalar %5
+                            %5:i64[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = convert_element_type \
+                                [data_type=i64] %4
+                            %6:i64[] = dimension_to_scalar %2
                             %7:i64[][sharding={mesh<['x'=2:manual]>, []}] = broadcast \
                                 [output_type=i64[][sharding={mesh<['x'=2:manual]>, []}], output_axes=[]] %6
                             %8:i64[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = parallel_vary \
                                 [axis_name=\"x\"] %7
-                            %9:i64[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = mul %4 %8
+                            %9:i64[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = mul %5 %8
                             %10:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = dynamic_slice \
-                                [strides=[1], bounds=checked, requires_runtime_assertion=true] %2 %9 %5
+                                [strides=[1], bounds=checked, requires_runtime_assertion=true] %3 %9 %2
                             %11:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = reshape \
-                                [output_sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] %10 %5
+                                [output_sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] %10 %2
                         in (%11)
                     },
                     transpose={
@@ -3678,23 +3678,23 @@ mod tests {
                     linear_call [residual_count=1] %1 %0 [
                     forward={
                         lambda %0:dimension<4>, %1:f32[4][sharding={mesh<['x'=2:manual]>, [{}]}] .
-                        let %2:f32[4][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = parallel_vary \
+                        let %2:dimension<2> = constant [value=2]
+                            %3:f32[4][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = parallel_vary \
                             [axis_name=\"x\"] %1
-                            %3:u64[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = axis_index \
+                            %4:u64[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = axis_index \
                                 [axis_name=\"x\", mesh=['x'=2:manual]]
-                            %4:i64[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = convert_element_type \
-                                [data_type=i64] %3
-                            %5:dimension<2> = constant [value=2]
-                            %6:i64[] = dimension_to_scalar %5
+                            %5:i64[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = convert_element_type \
+                                [data_type=i64] %4
+                            %6:i64[] = dimension_to_scalar %2
                             %7:i64[][sharding={mesh<['x'=2:manual]>, []}] = broadcast \
                                 [output_type=i64[][sharding={mesh<['x'=2:manual]>, []}], output_axes=[]] %6
                             %8:i64[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = parallel_vary \
                                 [axis_name=\"x\"] %7
-                            %9:i64[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = mul %4 %8
+                            %9:i64[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = mul %5 %8
                             %10:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = dynamic_slice \
-                                [strides=[1], bounds=checked, requires_runtime_assertion=true] %2 %9 %5
+                                [strides=[1], bounds=checked, requires_runtime_assertion=true] %3 %9 %2
                             %11:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] = reshape \
-                                [output_sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] %10 %5
+                                [output_sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] %10 %2
                         in (%11)
                     },
                     transpose={
@@ -3895,25 +3895,25 @@ mod tests {
                     [residual_count=1] %1 %0 [
                     forward={
                         lambda %0:dimension<4>, %1:f32[4][sharding={mesh<['x'=2:manual]>, [{}]}]@Host[Pinned] .
-                        let %2:f32[4][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}]@Host[Pinned] = \
+                        let %2:dimension<2> = constant [value=2]
+                            %3:f32[4][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}]@Host[Pinned] = \
                             parallel_vary [axis_name=\"x\"] %1
-                            %3:u64[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = axis_index \
+                            %4:u64[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = axis_index \
                                 [axis_name=\"x\", mesh=['x'=2:manual]]
-                            %4:i64[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = convert_element_type \
-                                [data_type=i64] %3
-                            %5:dimension<2> = constant [value=2]
-                            %6:i64[] = dimension_to_scalar %5
+                            %5:i64[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = convert_element_type \
+                                [data_type=i64] %4
+                            %6:i64[] = dimension_to_scalar %2
                             %7:i64[][sharding={mesh<['x'=2:manual]>, []}] = broadcast \
                                 [output_type=i64[][sharding={mesh<['x'=2:manual]>, []}], output_axes=[]] %6
                             %8:i64[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = parallel_vary \
                                 [axis_name=\"x\"] %7
-                            %9:i64[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = mul %4 %8
+                            %9:i64[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = mul %5 %8
                             %10:i64[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}]@Host[Pinned] = \
                                 transfer_to_memory [destination=Host[Pinned]] %9
                             %11:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}]@Host[Pinned] = \
-                                dynamic_slice [strides=[1], bounds=checked, requires_runtime_assertion=true] %2 %10 %5
+                                dynamic_slice [strides=[1], bounds=checked, requires_runtime_assertion=true] %3 %10 %2
                             %12:f32[2][sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}]@Host[Pinned] = \
-                                reshape [output_sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] %11 %5
+                                reshape [output_sharding={mesh<['x'=2:manual]>, [{}], varying_manual={'x'}}] %11 %2
                         in (%12)
                     },
                     transpose={

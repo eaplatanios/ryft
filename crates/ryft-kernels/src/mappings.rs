@@ -2546,6 +2546,95 @@ mod tests {
     }
 
     #[test]
+    fn test_block_mapping_specialize_preserves_tiling_and_window_totality() {
+        // Specializing a tiling mapping without values rebuilds it unchanged, so its separable tiling is still
+        // recognized.
+        let coordinate_type = DimensionType::new("coordinate", DimensionBounds::non_negative(Some(4)).unwrap());
+        let prefetch_type = DimensionType::new("prefetch", DimensionBounds::non_negative(None).unwrap());
+        let factor = DimensionValue::constant(32).unwrap();
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        let coordinate = builder.add_input(coordinate_type.clone().into());
+        let operation = DimensionMulOperation::new(&coordinate_type, factor.r#type().as_ref()).unwrap();
+        let factor_atom = builder.add_constant(ArrayIrValue::Dimension(factor.clone()));
+        let product = builder.add_instruction(operation, vec![], vec![coordinate, factor_atom], None).unwrap()[0];
+        let tiling = BlockMapping::new(
+            builder.build(vec![product], vec![Placeholder], vec![Placeholder]).unwrap(),
+            vec![32],
+            BoundaryPolicy::InBounds,
+        )
+        .unwrap();
+        let specialized = tiling.specialize(&[]).unwrap();
+        assert_eq!(
+            specialized.program().to_string(),
+            indoc! {"
+                lambda %0:dimension<coordinate ∈ [0, 4)> .
+                let %1:dimension<32> = const 32
+                    %2:dimension<coordinate * 32 ∈ [0, 97)> = dimension_mul %0 %1
+                in (%2)"
+            },
+        );
+        assert_eq!(specialized.program().effects().classes(), EffectClasses::NONE);
+        assert_eq!(specialized.tiling_axes(), Some(vec![Some(0)]));
+        assert!(
+            specialized.has_total_windows_for_grid(&[Dimension::Static(4)], &Shape::new(vec![Dimension::Static(128)]))
+        );
+        assert!(
+            !specialized.has_total_windows_for_grid(&[Dimension::Static(4)], &Shape::new(vec![Dimension::Static(127)]))
+        );
+
+        // An affine mapping offset by a prefetched value has partial windows for every array until the offset is
+        // known. Its specialized windows are total for an array that holds the last window, and a smaller grid
+        // narrows the coordinate bounds so that a smaller array suffices.
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+        let coordinate = builder.add_input(coordinate_type.clone().into());
+        let prefetch = builder.add_input(prefetch_type.clone().into());
+        let operation = DimensionMulOperation::new(&coordinate_type, factor.r#type().as_ref()).unwrap();
+        let factor = builder.add_constant(ArrayIrValue::Dimension(factor));
+        let product = builder.add_instruction(operation, vec![], vec![coordinate, factor], None).unwrap()[0];
+        let ArrayIrType::Dimension(product_type) = builder.atoms()[product.index()].r#type().into_owned() else {
+            unreachable!()
+        };
+        let start = builder
+            .add_instruction(
+                DimensionAddOperation::new(&product_type, &prefetch_type).unwrap(),
+                vec![],
+                vec![product, prefetch],
+                None,
+            )
+            .unwrap()[0];
+        let affine = BlockMapping::new(
+            builder.build(vec![start], vec![Placeholder; 2], vec![Placeholder]).unwrap(),
+            vec![32],
+            BoundaryPolicy::InBounds,
+        )
+        .unwrap();
+        let shape = |extent: usize| Shape::new(vec![Dimension::Static(extent)]);
+        assert!(!affine.has_total_windows_for_grid(&[Dimension::Static(4)], &shape(MAX_DIMENSION_EXTENT)));
+        let specialized = affine.specialize(&[DimensionValue::constant(5).unwrap()]).unwrap();
+        assert_eq!(
+            specialized.program().to_string(),
+            indoc! {"
+                lambda %0:dimension<coordinate ∈ [0, 4)> .
+                let %1:dimension<32> = const 32
+                    %2:dimension<coordinate * 32 ∈ [0, 97)> = dimension_mul %0 %1
+                    %3:dimension<5> = const 5
+                    %4:dimension<coordinate * 32 + 5 ∈ [5, 102)> = dimension_add %2 %3
+                in (%4)"
+            },
+        );
+        assert_eq!(specialized.program().effects().classes(), EffectClasses::NONE);
+        assert_eq!(specialized.tiling_axes(), None);
+        assert_eq!(
+            specialized.affine_axes(),
+            Some(vec![AffineWindowAxis::new(5, Some((0, NonZeroUsize::new(32).unwrap())))])
+        );
+        assert!(specialized.has_total_windows_for_grid(&[Dimension::Static(4)], &shape(133)));
+        assert!(!specialized.has_total_windows_for_grid(&[Dimension::Static(4)], &shape(132)));
+        assert!(specialized.has_total_windows_for_grid(&[Dimension::Static(3)], &shape(101)));
+        assert!(!specialized.has_total_windows_for_grid(&[Dimension::Static(3)], &shape(100)));
+    }
+
+    #[test]
     fn test_block_mapping_specialize_rejects_failing_arithmetic() {
         let coordinate_type = DimensionType::new("coordinate", DimensionBounds::non_negative(Some(4)).unwrap());
         let prefetch_type = DimensionType::new("prefetch", DimensionBounds::non_negative(None).unwrap());

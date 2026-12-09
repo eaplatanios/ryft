@@ -59,6 +59,7 @@
 //! trace of the operation bindings that it attempted and the scheduled grid point order. An execution error stays
 //! attached to its interleaving and does not stop the remaining interleavings from executing.
 
+use std::alloc::Layout;
 use std::rc::Rc;
 
 use ryft_core::{
@@ -364,27 +365,40 @@ where
             }));
         }
         let points = points.collect::<Vec<_>>();
-        let orders = match selection {
-            ScheduledSelection::Exhaustive { maximum_interleavings } => self
+        let interpret = |order: Vec<usize>| {
+            let mut trace = Vec::new();
+            let result =
+                self.interpret_in_order(inputs.clone(), options, Some((&order, references.clone())), &mut trace);
+            KernelInterleaving { result, trace, order }
+        };
+        match selection {
+            ScheduledSelection::Exhaustive { maximum_interleavings } => Ok(self
                 .operation()
                 .grid()
                 .interleavings(&extents, &points, instructions, maximum_interleavings)
-                .map_err(ProgramError::custom)?,
-            ScheduledSelection::Random { sample_count, seed } => self
-                .operation()
-                .grid()
-                .random_interleavings(&extents, &points, instructions, sample_count, seed)
-                .map_err(ProgramError::custom)?,
-        };
-        Ok(orders
-            .into_iter()
-            .map(|order| {
-                let mut trace = Vec::new();
-                let result =
-                    self.interpret_in_order(inputs.clone(), options, Some((&order, references.clone())), &mut trace);
-                KernelInterleaving { result, trace, order }
-            })
-            .collect())
+                .map_err(ProgramError::custom)?
+                .into_iter()
+                .map(interpret)
+                .collect()),
+            ScheduledSelection::Random { sample_count, seed } => {
+                // The returned list grows as samples execute, so only a count that no list could hold is rejected here.
+                if Layout::array::<KernelInterleaving>(sample_count).is_err() {
+                    return Err(ProgramError::custom(KernelSchedulingError::Unsupported {
+                        reason: "sample counts beyond the host address space",
+                    }));
+                }
+                let orders = self
+                    .operation()
+                    .grid()
+                    .random_interleavings(&extents, &points, instructions, sample_count, seed)
+                    .map_err(ProgramError::custom)?;
+                let mut interleavings = Vec::new();
+                for order in orders {
+                    interleavings.push(interpret(order));
+                }
+                Ok(interleavings)
+            }
+        }
     }
 }
 
@@ -442,9 +456,9 @@ impl Grid {
         Ok(orders)
     }
 
-    /// Samples `sample_count` instruction orders deterministically from `seed` with SplitMix64, choosing uniformly
-    /// among ready grid points at each step while enforcing the same sequential predecessor completion dependencies as
-    /// [`Self::interleavings`].
+    /// Samples `sample_count` instruction orders lazily and deterministically from `seed` with SplitMix64, choosing
+    /// uniformly among ready grid points at each step while enforcing the same sequential predecessor completion
+    /// dependencies as [`Self::interleavings`].
     fn random_interleavings(
         &self,
         extents: &[usize],
@@ -452,17 +466,8 @@ impl Grid {
         instructions: usize,
         sample_count: usize,
         seed: u64,
-    ) -> Result<Vec<Vec<usize>>, KernelSchedulingError> {
-        if points.is_empty() {
-            return Ok(vec![Vec::new(); sample_count]);
-        }
+    ) -> Result<impl Iterator<Item = Vec<usize>>, KernelSchedulingError> {
         let steps = points.len().checked_mul(instructions).ok_or(KernelSchedulingError::StepCountOverflow)?;
-        if sample_count == 0 {
-            return Ok(Vec::new());
-        }
-        if steps == 0 {
-            return Ok(vec![Vec::new(); sample_count]);
-        }
         let predecessors = self.predecessors(extents, points);
         let mut dependents = vec![Vec::new(); points.len()];
         let mut initial_remaining_predecessors = Vec::with_capacity(points.len());
@@ -478,15 +483,14 @@ impl Grid {
             }
         }
         let mut state = seed;
-        let mut next_u64 = || {
+        let mut next_u64 = move || {
             state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
             let mut value = state;
             value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
             value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
             value ^ (value >> 31)
         };
-        let mut orders = Vec::with_capacity(sample_count);
-        for _ in 0..sample_count {
+        Ok((0..sample_count).map(move |_| {
             let mut counts = vec![0; points.len()];
             let mut remaining_predecessors = initial_remaining_predecessors.clone();
             let mut ready = initial_ready.clone();
@@ -513,9 +517,8 @@ impl Grid {
                     }
                 }
             }
-            orders.push(order);
-        }
-        Ok(orders)
+            order
+        }))
     }
 
     /// Returns the immediate sequential predecessors of every row-major grid point.
@@ -583,17 +586,19 @@ fn replay_steps(costs: impl IntoIterator<Item = usize>, points: usize) -> Result
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
     use std::collections::{BTreeSet, HashMap};
 
     use pretty_assertions::assert_eq;
     use ryft_core::{
         ArrayIrOperation, ArrayOperation, ArrayReferenceTransform, ArrayReferenceTransformIndex, ArrayType,
         AttachedRegions, CompareOperation, ComparisonDirection, ConditionOperation, Context, DataType, Dimension,
-        DimensionBounds, DimensionType, DimensionValue, InterpretationDriver, LogicalMesh, MeshAxis, MeshAxisType,
-        Placeholder, ProgramBuilder, Provenance, REFERENCE_ATOMIC_ADD_UPDATE_OPERATION_NAME,
-        REFERENCE_READ_OPERATION_NAME, REFERENCE_WRITE_OPERATION_NAME, ReferenceAccessDescriptor,
-        ReferenceAccessOperation, ReferenceAtomicAddUpdate, ReferenceAtomicAddUpdateOperation, ReferenceRead,
-        ReferenceWrite, RegionInterface, SUB_OPERATION_NAME, SelectOperation, Sharding, SubOperation, TypeError,
+        DimensionBounds, DimensionType, DimensionValue, EffectClass, EffectClasses, Effects, InterpretationDriver,
+        LogicalMesh, MeshAxis, MeshAxisType, Placeholder, ProgramBuilder, Provenance,
+        REFERENCE_ATOMIC_ADD_UPDATE_OPERATION_NAME, REFERENCE_READ_OPERATION_NAME, REFERENCE_WRITE_OPERATION_NAME,
+        ReferenceAccessDescriptor, ReferenceAccessOperation, ReferenceAtomicAddUpdate,
+        ReferenceAtomicAddUpdateOperation, ReferenceRead, ReferenceWrite, ReferenceWriteOperation, RegionInterface,
+        SUB_OPERATION_NAME, SelectOperation, Sharding, SubOperation, TypeError,
     };
 
     use crate::authoring::whole_array_parameter;
@@ -920,23 +925,34 @@ mod tests {
 
     #[test]
     fn test_kernel_definition_interpret_interleavings_rejects_attached_regions() {
-        let call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), vec![]).unwrap();
-        let branch = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new()
-            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], vec![], vec![])
+        // The body writes the result of a condition whose branches both return a constant.
+        let call = KernelCallOperation::new(
+            Grid::new(vec![]).unwrap(),
+            vec![whole_array_parameter(ArrayType::scalar(DataType::I32), KernelParameterAccess::WriteOnly).unwrap()],
+        )
+        .unwrap();
+        let mut branch = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+        let value = branch.add_constant(ArrayIrValue::Array(Array::scalar(1i32).unwrap()));
+        let branch = branch
+            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![value], vec![], vec![Placeholder])
             .unwrap();
         let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+        let output = builder.add_input(call.parameters()[0].body_type());
         let first = builder.import_region(branch.entry_region_ref());
         let second = builder.import_region(branch.entry_region_ref());
         let predicate = builder.add_constant(ArrayIrValue::Array(Array::scalar(true).unwrap()));
-        builder
+        let value = builder
             .add_instruction(
                 ArrayIrOperation::Condition(ConditionOperation::new()),
                 vec![first, second],
                 vec![predicate],
                 None,
             )
+            .unwrap()[0];
+        builder.add_instruction(ReferenceWriteOperation::new(), vec![], vec![output, value], None).unwrap();
+        let body = builder
+            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], vec![Placeholder], vec![])
             .unwrap();
-        let body = builder.build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], vec![], vec![]).unwrap();
         let definition = KernelDefinition::new(call, body).unwrap();
         let error = definition.interpret_interleavings(vec![], &KernelDebugOptions::default(), 1).unwrap_err();
         assert_eq!(
@@ -977,7 +993,8 @@ mod tests {
 
     #[test]
     fn test_kernel_definition_interpret_interleavings_extension_replay_costs() {
-        /// Synchronous test extension that violates the positive replay cost contract by returning `Some(0)`.
+        /// Synchronous test extension that violates the positive replay cost contract by returning `Some(0)`. It
+        /// declares unordered I/O, so that simplification keeps it in a body.
         #[derive(Clone, Debug)]
         struct ZeroCostExtension;
 
@@ -995,6 +1012,10 @@ mod tests {
             ) -> Result<Vec<ArrayIrType>, TypeError> {
                 let _ = (input_types, region_interfaces);
                 Ok(vec![])
+            }
+
+            fn effects(&self) -> Cow<'_, Effects> {
+                Cow::Owned(Effects::explicit(EffectClasses::single(EffectClass::UnorderedIo)))
             }
         }
 
@@ -1412,6 +1433,12 @@ mod tests {
         assert_eq!(interleavings[0].result(), &Ok(vec![]));
         assert_eq!(interleavings[0].trace(), &[]);
         assert_eq!(interleavings[0].order(), &[] as &[usize]);
+        // An empty grid plans no replay steps, so only the address space bounds the number of empty samples.
+        let sample_error = definition.interpret_random_interleavings(vec![], &options, usize::MAX, 0).unwrap_err();
+        assert_eq!(
+            sample_error.downcast_custom::<KernelSchedulingError>(),
+            Some(&KernelSchedulingError::Unsupported { reason: "sample counts beyond the host address space" }),
+        );
     }
 
     #[test]
@@ -1613,13 +1640,20 @@ mod tests {
 
         // Zero samples still validate planning bounds before returning an empty sample list.
         assert_eq!(definition.interpret_random_interleavings(vec![input.clone()], &options, 0, 7), Ok(vec![]));
-        let step_error = definition
-            .interpret_random_interleavings(vec![input], &options.with_maximum_steps(19), 0, 7)
-            .unwrap_err();
-        assert_eq!(
-            step_error.downcast_custom::<KernelSchedulingError>(),
-            Some(&KernelSchedulingError::StepLimit { required: 20, maximum: 19 }),
-        );
+        for sample_count in [0, usize::MAX] {
+            let step_error = definition
+                .interpret_random_interleavings(
+                    vec![input.clone()],
+                    &options.clone().with_maximum_steps(19),
+                    sample_count,
+                    7,
+                )
+                .unwrap_err();
+            assert_eq!(
+                step_error.downcast_custom::<KernelSchedulingError>(),
+                Some(&KernelSchedulingError::StepLimit { required: 20, maximum: 19 }),
+            );
+        }
     }
 
     #[test]
@@ -1715,23 +1749,26 @@ mod tests {
         ])
         .unwrap();
         let points = grid.points(&[2, 2]).unwrap().collect::<Vec<_>>();
-        let sampled = grid.random_interleavings(&[2, 2], &points, 1, 16, 0).unwrap();
+        let sampled = grid.random_interleavings(&[2, 2], &points, 1, 16, 0).unwrap().collect::<Vec<_>>();
         assert_eq!(sampled.len(), 16);
-        assert_eq!(sampled, grid.random_interleavings(&[2, 2], &points, 1, 16, 0).unwrap());
+        assert_eq!(sampled, grid.random_interleavings(&[2, 2], &points, 1, 16, 0).unwrap().collect::<Vec<_>>());
         assert_eq!(sampled.into_iter().collect::<BTreeSet<_>>(), BTreeSet::from([vec![0, 1, 2, 3], vec![0, 2, 1, 3]]));
-        assert_eq!(grid.random_interleavings(&[2, 2], &points, 1, 0, 0), Ok(vec![]));
-        assert_eq!(grid.random_interleavings(&[2, 2], &points, 0, 2, 0), Ok(vec![vec![], vec![]]));
+        assert_eq!(grid.random_interleavings(&[2, 2], &points, 1, 0, 0).map(Vec::from_iter), Ok(vec![]));
+        assert_eq!(grid.random_interleavings(&[2, 2], &points, 0, 2, 0).map(Vec::from_iter), Ok(vec![vec![], vec![]]));
         assert_eq!(
-            grid.random_interleavings(&[2, 2], &points, usize::MAX, 1, 0),
+            grid.random_interleavings(&[2, 2], &points, usize::MAX, 1, 0).map(Vec::from_iter),
             Err(KernelSchedulingError::StepCountOverflow),
         );
         assert_eq!(
-            grid.random_interleavings(&[2, 2], &points, usize::MAX, 0, 0),
+            grid.random_interleavings(&[2, 2], &points, usize::MAX, 0, 0).map(Vec::from_iter),
             Err(KernelSchedulingError::StepCountOverflow),
         );
         let empty = Grid::new(vec![GridAxis::new(Dimension::Static(0), GridExecution::Parallel)]).unwrap();
-        assert_eq!(empty.random_interleavings(&[0], &[], usize::MAX, 2, 0), Ok(vec![vec![], vec![]]));
-        assert_eq!(empty.random_interleavings(&[0], &[], usize::MAX, 0, 0), Ok(vec![]));
+        assert_eq!(
+            empty.random_interleavings(&[0], &[], usize::MAX, 2, 0).map(Vec::from_iter),
+            Ok(vec![vec![], vec![]])
+        );
+        assert_eq!(empty.random_interleavings(&[0], &[], usize::MAX, 0, 0).map(Vec::from_iter), Ok(vec![]));
     }
 
     #[test]

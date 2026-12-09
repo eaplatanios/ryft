@@ -162,8 +162,8 @@ where
     ///     placement, and execution order constraints permit it. When `false`, every effectful operation remains
     ///     residual.
     ///   - `allow_copy_folding`: Specifies whether operations whose results must have storage of their own for every
-    ///     execution may fold (refer to [`PartialEvaluationContext::with_allow_copy_folding`]). Specialization passes
-    ///     `false`, and nested partial evaluations pass the setting of their enclosing context.
+    ///     execution may fold. Specialization passes `false`, and nested partial evaluations pass the setting of their
+    ///     enclosing context. Refer to [`PartialEvaluationContext::with_allow_copy_folding`] for more information.
     ///
     /// # Errors
     ///
@@ -1677,12 +1677,12 @@ mod tests {
                 retained_identities=[a, b],
             ] %0 %1 %2 %3
                 %6:f32[a] = reference_read %0
-                %7:f32[b] = reference_read %1
-                %8:f32[a] = zero [type=f32[a]] %4
-                %9:f32[a] = add %6 %8
+                %7:f32[a] = zero [type=f32[a]] %4
+                %8:f32[a] = add %6 %7
+                %9:f32[b] = reference_read %1
                 %10:f32[b] = zero [type=f32[b]] %5
-                %11:f32[b] = add %7 %10
-            in (%9, %11)"#},
+                %11:f32[b] = add %9 %10
+            in (%8, %11)"#},
         );
         let context = EagerContext::<TestValue, TestOperation>::new();
         let first = TestValue::Reference(ArrayReference::new(Array::vector(vec![1f32; 2]).unwrap()));
@@ -1980,9 +1980,8 @@ mod tests {
                 .iter()
                 .map(|instruction| (instruction.operation().name(), instruction.provenance().clone()))
                 .collect::<Vec<_>>(),
-            // The effectful `print` residualizes ahead of the pure chain, which is a placement property of partial
-            // evaluation; what matters here is that each residual instruction carries its own source provenance.
-            vec![("print", scoped("printed")), ("mul", scoped("scaled")), ("add", scoped("shifted"))],
+            // Each residual instruction carries its own source provenance, and the residual keeps program order.
+            vec![("mul", scoped("scaled")), ("add", scoped("shifted")), ("print", scoped("printed"))],
         );
     }
 

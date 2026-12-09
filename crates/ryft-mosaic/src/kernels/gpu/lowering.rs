@@ -23,9 +23,8 @@ use std::num::NonZeroU32;
 use ryft_core::{
     Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayReferenceTransform,
     ArrayReferenceTransformIndex, ArraySliceAxis, ArrayType, Atom, AtomId, ComparisonDirection, ConstantOperation,
-    DataType, Dimension, InstructionId, MAX_DIMENSION_EXTENT, Operation as CoreOperation, ReferenceAccessMode,
-    ReferenceAccessOperation, ReferenceTransform, RegionRef, Typed, ValueId, infer_reference_view_type,
-    validated_reference_access_descriptors,
+    DataType, Dimension, InstructionId, Operation as CoreOperation, ReferenceAccessOperation, ReferenceTransform,
+    RegionRef, Typed, ValueId, validated_reference_access_descriptors,
 };
 use ryft_kernels::{
     BoundaryPolicy, GridExecution, KernelExtension, KernelOperation, KernelSchedule, TILE_LOAD_OPERATION_NAME,
@@ -440,28 +439,16 @@ fn is_whole_reference_transforms(transforms: &[ArrayReferenceTransform], shape: 
 /// clips every window to its view, so an in-bounds load that satisfies this check reads only valid elements and lowers
 /// like a masked load.
 fn validate_tile_load(operation: &TileLoadOperation, input_types: &[ArrayIrType]) -> Result<(), Error> {
-    let rank = operation.block_shape().len();
-    let ArrayIrType::Reference(reference) = &input_types[0] else { unreachable!() };
-    let bindings = input_types[rank + 2..].iter().collect::<Vec<_>>();
-    let view =
-        infer_reference_view_type(reference.referent(), operation.transforms(), &bindings, ReferenceAccessMode::Read)?;
-    let shape = view.static_shape().unwrap();
-    let starts = &input_types[1..rank + 1];
-    for ((start, &block), &extent) in starts.iter().zip(operation.block_shape()).zip(shape.dimensions()) {
-        let ArrayIrType::Dimension(start) = start else { unreachable!() };
-        let limit = start.maximum_extent().and_then(|maximum| maximum.checked_add(block));
-        let (bound, reason) = match operation.boundary_policy() {
+    if operation.clone().with_input_types(input_types)?.requires_runtime_assertion() {
+        let reason = match operation.boundary_policy() {
             BoundaryPolicy::InBounds => {
-                (extent, "in-bounds tile loads require start bounds that prove the window lies inside the source view")
+                "in-bounds tile loads require start bounds that prove the window lies inside the source view"
             }
-            BoundaryPolicy::Masked => (
-                MAX_DIMENSION_EXTENT,
-                "tile load start bounds must prove that the window limit fits the canonical dimension width",
-            ),
+            BoundaryPolicy::Masked => {
+                "tile load start bounds must prove that the window limit fits the canonical dimension width"
+            }
         };
-        if limit.is_none_or(|limit| limit > bound) {
-            return Err(Error::Unsupported { operation: TILE_LOAD_OPERATION_NAME, reason: reason.to_owned() });
-        }
+        return Err(Error::Unsupported { operation: TILE_LOAD_OPERATION_NAME, reason: reason.to_owned() });
     }
     Ok(())
 }
@@ -1727,8 +1714,8 @@ mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::{
         AddOperation, ArrayIrType, Condition, ConditionOperation, Context as CoreContext, DimensionValue,
-        NestedTracingContext, Placeholder, ProgramBuilder, ProgramError, ReferenceRead, ReferenceWrite,
-        ReferenceWriteOperation, WhileOperation,
+        MAX_DIMENSION_EXTENT, NestedTracingContext, Placeholder, ProgramBuilder, ProgramError, ReferenceRead,
+        ReferenceWrite, ReferenceWriteOperation, Reshape, WhileOperation,
     };
     use ryft_kernels::{
         AsyncCopyOperation, BlockMappingError, Grid, GridAxis, KernelCallOperation, KernelDefinition,
@@ -2507,16 +2494,17 @@ mod tests {
     fn test_validate_rejects_unsupported_array_operation() {
         let operation = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
-            vec![whole_array_parameter(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadOnly).unwrap()],
+            vec![whole_array_parameter(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadWrite).unwrap()],
         )
         .unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
             let value = references[0].read()?;
-            value.context().bind(
+            let outputs = value.context().bind(
                 ArrayIrOperation::from(ArrayOperation::Sqrt(ryft_core::SqrtOperation::new())),
                 vec![],
                 std::slice::from_ref(&value),
             )?;
+            references[0].write(&outputs[0])?;
             Ok(())
         })
         .unwrap();
@@ -2561,7 +2549,9 @@ mod tests {
         {
             let operation = KernelCallOperation::new(
                 Grid::new(vec![]).unwrap(),
-                vec![whole_array_parameter(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadOnly).unwrap()],
+                vec![
+                    whole_array_parameter(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadWrite).unwrap(),
+                ],
             )
             .unwrap();
             let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
@@ -2587,7 +2577,8 @@ mod tests {
                 } else {
                     ArrayIrOperation::from(GuardOperation::new("kernel", vec![r#type.clone(); 2]))
                 };
-                value.context().bind(operation, vec![], &[value.clone(), value.clone()])?;
+                let outputs = value.context().bind(operation, vec![], &[value.clone(), value.clone()])?;
+                references[0].write(&outputs[0])?;
                 Ok(())
             })
             .unwrap();
@@ -3125,30 +3116,46 @@ mod tests {
     fn test_module_while_preserves_dimension_captures() {
         for replace_coordinate in [false, true] {
             let grid = Grid::new(vec![GridAxis::new(Dimension::Static(2), GridExecution::Parallel)]).unwrap();
-            let definition: KernelDefinition =
-                KernelDefinition::trace(KernelCallOperation::new(grid, vec![]).unwrap(), |(_, coordinates)| {
-                    let context = coordinates[0].context().clone();
-                    let types = vec![coordinates[0].r#type().into_owned(); 2];
-                    let (_, condition) = NestedTracingContext::trace(
-                        context.clone(),
-                        |inputs: Vec<_>| Ok(vec![inputs[0].context().lift(ArrayIrValue::Array(Array::scalar(true)?))?]),
-                        types.clone(),
-                    )?;
-                    let (_, body) = NestedTracingContext::trace(
-                        context.clone(),
-                        |inputs: Vec<_>| {
-                            if replace_coordinate { Ok(vec![inputs[1].clone(), inputs[0].clone()]) } else { Ok(inputs) }
-                        },
-                        types,
-                    )?;
-                    context.bind(
-                        ArrayIrOperation::While(WhileOperation::new().with_iteration_bound(1)?),
-                        vec![condition, body],
-                        &[coordinates[0].clone(), coordinates[0].clone()],
-                    )?;
-                    Ok(())
-                })
-                .unwrap();
+            let operation = mapped_call(
+                grid,
+                vec![(
+                    ArrayType::new_static(DataType::Boolean, [2]),
+                    KernelParameterAccess::WriteOnly,
+                    ParameterWindow::BlockIndices {
+                        block_shape: vec![1],
+                        boundary: BoundaryPolicy::InBounds,
+                        indices: vec![MappingExpression::GridCoordinate(0)],
+                    },
+                )],
+                vec![],
+            )
+            .unwrap();
+            let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, coordinates)| {
+                let context = coordinates[0].context().clone();
+                let types = vec![coordinates[0].r#type().into_owned(); 2];
+                let (_, condition) = NestedTracingContext::trace(
+                    context.clone(),
+                    |inputs: Vec<_>| Ok(vec![inputs[0].context().lift(ArrayIrValue::Array(Array::scalar(true)?))?]),
+                    types.clone(),
+                )?;
+                let (_, body) = NestedTracingContext::trace(
+                    context.clone(),
+                    |inputs: Vec<_>| {
+                        if replace_coordinate { Ok(vec![inputs[1].clone(), inputs[0].clone()]) } else { Ok(inputs) }
+                    },
+                    types,
+                )?;
+                let outputs = context.bind(
+                    ArrayIrOperation::While(WhileOperation::new().with_iteration_bound(1)?),
+                    vec![condition, body],
+                    &[coordinates[0].clone(), coordinates[0].clone()],
+                )?;
+                // Writing a comparison of the loop result keeps the loop live.
+                let equal = compare_dimension(&context, &outputs[0], ComparisonDirection::Equal, 0)?;
+                references[0].write(&equal.reshape([1])?)?;
+                Ok(())
+            })
+            .unwrap();
             let verified = VerifiedKernel::new(&definition, 2).unwrap();
             let context = Context::new();
             if replace_coordinate {

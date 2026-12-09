@@ -621,7 +621,7 @@ mod tests {
     }
 
     /// Builds explicit allocations so adapter ownership and live column limits are tested independently of MMA.
-    fn tmem_definition(columns: &[u16], release: bool) -> KernelDefinition<GpuOperation> {
+    fn tmem_definition(columns: &[u16]) -> KernelDefinition<GpuOperation> {
         let operation = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
             vec![whole_array_parameter(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadOnly).unwrap()],
@@ -644,22 +644,21 @@ mod tests {
                         .remove(0),
                 );
             }
-            if release {
-                for allocation in allocations {
-                    context.bind(
-                        KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Release)),
-                        vec![],
-                        &[allocation],
-                    )?;
-                }
+            for allocation in allocations {
+                context.bind(
+                    KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Release)),
+                    vec![],
+                    &[allocation],
+                )?;
             }
             Ok(())
         })
         .unwrap()
     }
 
-    /// Builds one asynchronous scale transfer to exercise physical packing and the native completion contract.
-    fn scale_definition(data_type: DataType, commit: bool) -> KernelDefinition<GpuOperation> {
+    /// Builds one asynchronous scale transfer to exercise physical packing and the native completion contract. The
+    /// scales are released at the end only with `release`.
+    fn scale_definition(data_type: DataType, commit: bool, release: bool) -> KernelDefinition<GpuOperation> {
         let operation = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
             vec![
@@ -697,11 +696,13 @@ mod tests {
                 )?;
             }
             context.bind(KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Wait)), vec![], &[token])?;
-            context.bind(
-                KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Release)),
-                vec![],
-                &[destination],
-            )?;
+            if release {
+                context.bind(
+                    KernelOperation::Extension(GpuOperation::Tmem(TmemOperation::Release)),
+                    vec![],
+                    &[destination],
+                )?;
+            }
             Ok(())
         })
         .unwrap()
@@ -770,7 +771,7 @@ mod tests {
 
     #[test]
     fn test_plan_new_tmem_resources() {
-        let definition = tmem_definition(&[256, 256], true);
+        let definition = tmem_definition(&[256, 256]);
         let kernel = VerifiedKernel::new(&definition, 1).unwrap();
         let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
         let plan = Plan::new(&kernel, &target, &Options::default(), &KernelSchedule::default()).unwrap();
@@ -784,7 +785,7 @@ mod tests {
             Plan::new(&kernel, &target, &Options::default(), &KernelSchedule::default().with_maximum_scratch_bytes(31)),
             Err(Error::SharedMemory { required: 32, maximum: 31 }),
         ));
-        let definition = tmem_definition(&[512, 32], true);
+        let definition = tmem_definition(&[512, 32]);
         let kernel = VerifiedKernel::new(&definition, 1).unwrap();
         assert!(matches!(
             Plan::new(&kernel, &target, &Options::default(), &KernelSchedule::default()),
@@ -795,7 +796,7 @@ mod tests {
 
     #[test]
     fn test_plan_new_tmem_cluster_membership() {
-        let definition = tmem_definition(&[32], true);
+        let definition = tmem_definition(&[32]);
         let kernel = VerifiedKernel::new(&definition, 1).unwrap();
         let target =
             Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap().with_blocks_per_cluster(2).unwrap();
@@ -808,7 +809,7 @@ mod tests {
 
     #[test]
     fn test_plan_new_tmem_scale_copy() {
-        let definition = scale_definition(DataType::F8E8M0FNU, true);
+        let definition = scale_definition(DataType::F8E8M0FNU, true, true);
         let kernel = VerifiedKernel::new(&definition, 1).unwrap();
         let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
         let plan = Plan::new(&kernel, &target, &Options::default(), &KernelSchedule::default()).unwrap();
@@ -821,7 +822,7 @@ mod tests {
         // The tensor memory completion protocol requires exactly one commit before the wait, so verification rejects
         // the wait of an uncommitted copy. The planner keeps its own commit checks as a defense, but they cannot be
         // reached through a verified kernel, and `Plan::new` accepts only a verified kernel.
-        let definition = scale_definition(DataType::F8E8M0FNU, false);
+        let definition = scale_definition(DataType::F8E8M0FNU, false, true);
         let region = RegionId::new(0);
         assert_eq!(
             VerifiedKernel::new(&definition, 1).map(|_| ()),
@@ -834,7 +835,7 @@ mod tests {
 
     #[test]
     fn test_plan_new_tmem_signed_scale_storage() {
-        let definition = scale_definition(DataType::F8E4M3FN, true);
+        let definition = scale_definition(DataType::F8E4M3FN, true, true);
         let kernel = VerifiedKernel::new(&definition, 1).unwrap();
         let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
         let plan = Plan::new(&kernel, &target, &Options::default(), &KernelSchedule::default()).unwrap();
@@ -856,7 +857,9 @@ mod tests {
 
     #[test]
     fn test_plan_new_tmem_requires_release() {
-        let definition = tmem_definition(&[32], false);
+        // The scales are written and never released. An allocation that nothing accesses is dead work, which a
+        // definition does not hold.
+        let definition = scale_definition(DataType::F8E8M0FNU, true, false);
         let kernel = VerifiedKernel::new(&definition, 1).unwrap();
         let target = Target::new(10, 0).unwrap().with_threads_per_block(128).unwrap();
         assert!(matches!(

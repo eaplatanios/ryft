@@ -5665,10 +5665,10 @@ mod tests {
                 lambda %0:f32[] .
                 let %1:ref<f32[]> = reference_new %0
                     %2:f32[] = reference_freeze %1
-                    %3:ref<f32[]> = reference_new %0
-                    () = reference_add_update %3 %0
-                    %4:f32[] = mul %2 %0
-                in (%4)
+                    %3:f32[] = mul %2 %0
+                    %4:ref<f32[]> = reference_new %0
+                    () = reference_add_update %4 %0
+                in (%3)
             "}
             .trim_end(),
         );

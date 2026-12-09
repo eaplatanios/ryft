@@ -121,6 +121,15 @@ impl<A: Value<Type = ArrayType>> ArrayReference<A> {
         &self.path
     }
 
+    /// Returns the part of the shared root allocation that this handle views, as one [`ArraySliceAxis`] per root axis
+    /// in root coordinates, like [`ArrayReferenceTransformPath::root_slice_axes`] for this handle's path and the root
+    /// type. Eager paths carry only static transforms that were validated against the root type when the view was
+    /// derived, so this function returns [`None`] only if the root type does not have a static shape.
+    #[inline]
+    pub fn root_slice_axes(&self) -> Option<Vec<ArraySliceAxis>> {
+        RootIndexSelection::slice_axes(self.root.r#type().referent(), self.path.bound_transforms())
+    }
+
     /// Returns whether this handle is a _storage root_ (i.e., a root handle that also uses the allocation's stored type
     /// identities, so that its value is exactly the stored value). Backend storage transactions require a storage root,
     /// because they access the stored value directly, without applying a transform path or converting between the type
@@ -324,22 +333,45 @@ impl<A: Value<Type = ArrayType>> ArrayReference<A> {
     /// Forwards the [`ReferenceError`] of an allocation that cannot be updated and the error of an addition whose
     /// inputs are incompatible, and returns [`ReferenceError::ReferentTypeMismatch`] if the sum does not have this
     /// handle's referent type (e.g., because `update` promotes or broadcasts the viewed elements).
+    #[inline]
     pub fn add_update(&self, update: &A) -> Result<(), ProgramError>
     where
         A: Add + Reshape + Slice + UpdateSlice,
     {
-        if self.path.is_root() {
-            return self.root.update(|current| current.add(update).map(|updated| (updated, ())));
-        }
+        self.update(|current| current.add(update).map(|updated| (updated, ())))
+    }
 
+    /// Atomically replaces the elements that this handle views with a value computed from their current snapshot, and
+    /// returns a result derived from that snapshot. `update` receives the current view and returns both its replacement
+    /// and the result. The read, the call to `update`, and the write of the reconstructed root happen in one
+    /// transaction of the shared allocation, so no other access to the allocation through any handle (e.g., a
+    /// concurrent [`Self::write`] or [`Self::add_update`] on another thread) can interleave with them.
+    /// Values outside the view are preserved, and every error leaves the allocation unchanged.
+    ///
+    /// `update` runs while the allocation's non-reentrant mutex is locked, so it must not access this handle or any
+    /// other handle that shares its allocation.
+    ///
+    /// # Errors
+    ///
+    /// Forwards the [`ReferenceError`] of an allocation that cannot be updated (e.g., because it is frozen or
+    /// poisoned) and the error returned by `update`, and returns [`ReferenceError::ReferentTypeMismatch`] if the
+    /// replacement does not have this handle's referent type. Allocation errors take precedence over the errors of
+    /// `update`, which take precedence over the type mismatch.
+    pub fn update<R, F: FnOnce(&A) -> Result<(A, R), ProgramError>>(&self, update: F) -> Result<R, ProgramError>
+    where
+        A: Reshape + Slice + UpdateSlice,
+    {
+        if self.path.is_root() {
+            return self.root.update(update);
+        }
         self.root.update(|current| {
             let carrier = EagerTransformCarrier(PhantomData);
             let intermediates = self.path.intermediates_in(&carrier, current.clone())?;
-            let updated_view = intermediates.last().unwrap().add(update)?;
+            let (updated_view, result) = update(intermediates.last().unwrap())?;
             self.validate_view_referent_type(&updated_view)?;
             self.path
                 .reconstruct_in(&carrier, &intermediates[..self.path.bound_transforms().len()], updated_view)
-                .map(|updated| (updated, ()))
+                .map(|updated| (updated, result))
         })
     }
 
@@ -446,6 +478,13 @@ impl<A: Value<Type = ArrayType>> Typed for ArrayReference<A> {
     }
 }
 
+/// Array specialization of [`ReferenceViewAnalysis`], associating each reference access with its ordered
+/// [`ArrayReferenceTransformPath`]. Allocation roots and lifetimes come from the shared structural analysis.
+/// Dynamic bindings name ordinary values in the access instruction's own region. The generic
+/// [`references`](crate::programs::references) module owns allocation identity, lifetime and alias validation,
+/// transform path storage, and analysis while this specialization supplies array shapes and indexing semantics.
+pub type ArrayReferenceAnalysis = ReferenceViewAnalysis<ArrayReferenceTransform>;
+
 /// Immutable index mapping between a shared array-reference root and one view of it. This is the array specialization
 /// of the generic [`ReferenceTransformPath`], whose transforms are [`ArrayReferenceTransform`]s.
 ///
@@ -473,13 +512,6 @@ impl<A: Value<Type = ArrayType>> Typed for ArrayReference<A> {
 /// own path. For example, each access in a scan body selects one item of a stacked reference through a dynamic index
 /// bound to the body's explicit index input.
 pub type ArrayReferenceTransformPath<Binding = ValueId> = ReferenceTransformPath<ArrayReferenceTransform, Binding>;
-
-/// Array specialization of [`ReferenceViewAnalysis`], associating each reference access with its ordered
-/// [`ArrayReferenceTransformPath`]. Allocation roots and lifetimes come from the shared structural analysis.
-/// Dynamic bindings name ordinary values in the access instruction's own region. The generic
-/// [`references`](crate::programs::references) module owns allocation identity, lifetime and alias validation,
-/// transform path storage, and analysis while this specialization supplies array shapes and indexing semantics.
-pub type ArrayReferenceAnalysis = ReferenceViewAnalysis<ArrayReferenceTransform>;
 
 impl ArrayReferenceTransformPath {
     /// Returns the part of a root of type `root_type` that this path selects, as one [`ArraySliceAxis`] per root axis.
@@ -513,14 +545,9 @@ impl ArrayReferenceTransformPath {
     ///     Some(vec![ArraySliceAxis::new(2, 1, 1), ArraySliceAxis::new(2, 3, 1)]),
     /// );
     /// ```
+    #[inline]
     pub fn root_slice_axes(&self, root_type: &ArrayType) -> Option<Vec<ArraySliceAxis>> {
-        RootIndexSelection::fold(&root_type.static_shape()?, self.bound_transforms())?
-            .into_iter()
-            .map(|selection| match selection {
-                RootIndexSelection::Static { start, limit } => Some(ArraySliceAxis::new(start, limit - start, 1)),
-                RootIndexSelection::Dynamic { .. } => None,
-            })
-            .collect()
+        RootIndexSelection::slice_axes(root_type, self.bound_transforms())
     }
 }
 
@@ -1459,7 +1486,7 @@ impl TransformSelection {
 /// Indices that a folded [`ArrayReferenceTransformPath`] selects on one axis of its root,
 /// used by [`ReferenceTransform::overlap`] to compare two paths of one root.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum RootIndexSelection {
+enum RootIndexSelection<Binding = ValueId> {
     /// A static unit-stride range `[start, limit)` of the root axis. Before any transform touches the axis this is the
     /// complete axis, a slice narrows it, and a static index collapses it to one index.
     Static {
@@ -1476,7 +1503,7 @@ enum RootIndexSelection {
     /// extent, not just the binding.
     Dynamic {
         /// Binding that supplies the dynamic index.
-        binding: ValueId,
+        binding: Binding,
 
         /// Start of the narrowed range that the dynamic index is relative to.
         offset: usize,
@@ -1486,7 +1513,7 @@ enum RootIndexSelection {
     },
 }
 
-impl RootIndexSelection {
+impl<Binding: Clone> RootIndexSelection<Binding> {
     /// Translates the transforms of a path into what they select on each axis of a root of static shape `shape`,
     /// in root coordinates. [`ReferenceTransform::overlap`] compares two paths through this translation, and
     /// [`ArrayReferenceTransformPath::root_slice_axes`] exposes it for static paths.
@@ -1524,11 +1551,11 @@ impl RootIndexSelection {
     /// # Parameters
     ///
     ///   - `shape`: Static shape of the root.
-    ///   - `bound_transforms`: Transforms of the path, in order from the root, with the program values that bind
-    ///     their dynamic indices.
+    ///   - `bound_transforms`: Transforms of the path, in order from the root, with the bindings of their dynamic
+    ///     indices (e.g., the program values that supply them).
     fn fold(
         shape: &StaticShape,
-        bound_transforms: &[BoundReferenceTransform<ArrayReferenceTransform>],
+        bound_transforms: &[BoundReferenceTransform<ArrayReferenceTransform, Binding>],
     ) -> Option<Vec<Self>> {
         let mut selections =
             shape.dimensions().iter().map(|size| Self::Static { start: 0, limit: *size }).collect::<Vec<_>>();
@@ -1559,7 +1586,7 @@ impl RootIndexSelection {
                             Self::Static { start: index, limit: index + 1 }
                         }
                         ArrayReferenceTransformIndex::Dynamic => {
-                            let binding = *bound_transform.bindings().first()?;
+                            let binding = bound_transform.bindings().first()?.clone();
                             Self::Dynamic { binding, offset: start, extent: limit - start }
                         }
                     };
@@ -1587,6 +1614,25 @@ impl RootIndexSelection {
         Some(selections)
     }
 
+    /// Returns the axis-aligned box that the transforms of a path select from a root of type `root_type`, as one
+    /// [`ArraySliceAxis`] per root axis, or [`None`] when the root type is not statically shaped, the transforms do
+    /// not fold against it, or a dynamic index remains. Both [`ArrayReferenceTransformPath::root_slice_axes`] and
+    /// [`ArrayReference::root_slice_axes`] return this result.
+    fn slice_axes(
+        root_type: &ArrayType,
+        bound_transforms: &[BoundReferenceTransform<ArrayReferenceTransform, Binding>],
+    ) -> Option<Vec<ArraySliceAxis>> {
+        Self::fold(&root_type.static_shape()?, bound_transforms)?
+            .into_iter()
+            .map(|selection| match selection {
+                Self::Static { start, limit } => Some(ArraySliceAxis::new(start, limit - start, 1)),
+                Self::Dynamic { .. } => None,
+            })
+            .collect()
+    }
+}
+
+impl RootIndexSelection {
     /// Returns the [`ReferenceViewOverlap`] between the indices that this [`RootIndexSelection`] and `other`
     /// select on one root axis.
     fn overlap(&self, other: &Self) -> ReferenceViewOverlap {
@@ -2045,6 +2091,22 @@ mod tests {
     }
 
     #[test]
+    fn test_array_reference_root_slice_axes() {
+        let root = ArrayReference::new(Array::matrix(4, 5, vec![0i32; 20]).unwrap());
+        assert_eq!(root.root_slice_axes(), Some(vec![ArraySliceAxis::new(0, 4, 1), ArraySliceAxis::new(0, 5, 1)]));
+
+        // The composed view `root[1:4, 2:5][1]` selects row `2` and columns `2..5` of the root.
+        let view = root
+            .with_transform(ArrayReferenceTransform::Slice {
+                axes: vec![ArraySliceAxis::new(1, 3, 1), ArraySliceAxis::new(2, 3, 1)],
+            })
+            .unwrap()
+            .with_transform(ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Static(1) })
+            .unwrap();
+        assert_eq!(view.root_slice_axes(), Some(vec![ArraySliceAxis::new(2, 1, 1), ArraySliceAxis::new(2, 3, 1)]));
+    }
+
+    #[test]
     fn test_array_reference_is_storage_root() {
         let root = ArrayReference::new(Array::vector(vec![1.0f32, 2.0]).unwrap());
         let view = root
@@ -2411,6 +2473,54 @@ mod tests {
         assert_eq!(root.freeze(), Ok(Array::vector(vec![1.0f32, 2.0, 3.0, 4.0]).unwrap()));
         let error = view.add_update(&Array::vector(vec![1.0f32, 2.0]).unwrap()).unwrap_err();
         assert_eq!(error.downcast_custom::<ReferenceError>(), Some(&ReferenceError::Frozen));
+    }
+
+    #[test]
+    fn test_array_reference_update() {
+        // A root handle replaces the complete allocation and returns the result derived from its previous value.
+        let root = ArrayReference::new(Array::vector(vec![1i32, 2, 3]).unwrap());
+        assert_eq!(
+            root.update(|current| Ok((Array::vector(vec![4i32, 5, 6]).unwrap(), current.clone()))),
+            Ok(Array::vector(vec![1i32, 2, 3]).unwrap()),
+        );
+        assert_eq!(root.read(), Ok(Array::vector(vec![4i32, 5, 6]).unwrap()));
+
+        // A view receives only the elements that it selects and preserves the rest of the allocation.
+        let view = root
+            .with_transform(ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(1, 2, 1)] })
+            .unwrap();
+        assert_eq!(
+            view.update(|current| Ok((Array::vector(vec![50i32, 60]).unwrap(), current.elements::<i32>().unwrap()))),
+            Ok(vec![5i32, 6]),
+        );
+        assert_eq!(root.read(), Ok(Array::vector(vec![4i32, 50, 60]).unwrap()));
+    }
+
+    #[test]
+    fn test_array_reference_update_rejects_wrong_referent_type() {
+        let root = ArrayReference::new(Array::vector(vec![1i32, 2, 3]).unwrap());
+        let view = root
+            .with_transform(ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(0, 2, 1)] })
+            .unwrap();
+
+        // A replacement that would fit inside the view without filling it is rejected, and the allocation keeps its
+        // previous value.
+        let error = view.update(|_| Ok((Array::vector(vec![7i32]).unwrap(), ()))).unwrap_err();
+        assert_eq!(
+            error.downcast_custom::<ReferenceError>(),
+            Some(&ReferenceError::ReferentTypeMismatch {
+                expected: "i32[2]".to_string(),
+                actual: "i32[1]".to_string(),
+            }),
+        );
+        assert_eq!(root.read(), Ok(Array::vector(vec![1i32, 2, 3]).unwrap()));
+
+        // The error returned by the closure is forwarded without changing the allocation.
+        assert_eq!(
+            view.update(|_| Err::<(Array, ()), _>(ProgramError::MalformedProgram("closure failed".to_string()))),
+            Err(ProgramError::MalformedProgram("closure failed".to_string())),
+        );
+        assert_eq!(root.read(), Ok(Array::vector(vec![1i32, 2, 3]).unwrap()));
     }
 
     #[test]

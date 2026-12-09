@@ -6012,10 +6012,10 @@ mod tests {
                     },
                     body={
                         lambda %0:i64[], %1:f32[] .
-                        let %2:i64[] = const 1
-                            %3:i64[] = add %0 %2
-                            %4:f32[] = place [may_alias=false] %1
-                        in (%3, %4)
+                        let %2:f32[] = place [may_alias=false] %1
+                            %3:i64[] = const 1
+                            %4:i64[] = add %0 %3
+                        in (%4, %2)
                     },
                 ]
                 in (%3)"

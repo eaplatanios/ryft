@@ -11,7 +11,9 @@ use crate::helpers::hygiene::const_block;
 use crate::helpers::idents::IdentHelpers;
 use crate::helpers::receivers::replace_self_type;
 use crate::helpers::symbols::Symbol;
-use crate::helpers::tokens::TokensHelpers;
+use crate::helpers::tokens::{
+    TokensHelpers, any_leaf_token, contains_identifier_or_lifetime, contains_unqualified_identifier,
+};
 
 const RYFT_ATTRIBUTE: Symbol = Symbol::new("ryft");
 const CRATE_ATTRIBUTE: Symbol = Symbol::new("crate");
@@ -29,6 +31,7 @@ const SKIP_FROM_ATTRIBUTE: Symbol = Symbol::new("skip_from");
 const STRUCTURAL_ROLE: Symbol = Symbol::new("structural");
 
 const IDENTITY_DISPATCHER: Symbol = Symbol::new("identity");
+const ACCESS_DISPATCHER: Symbol = Symbol::new("access");
 const DISCHARGE_DISPATCHER: Symbol = Symbol::new("discharge");
 const PARTIAL_EVALUATION_DISPATCHER: Symbol = Symbol::new("partial_evaluation");
 const BATCHING_DISPATCHER: Symbol = Symbol::new("batching");
@@ -204,17 +207,18 @@ impl OperationCodeGenerator {
     /// Generates all implementations for this [`OperationCodeGenerator`], including the dispatchers that are selected
     /// through `#[ryft(dispatch(...))]`, wrapped in a single `const` block. The implementations are generated in the
     /// order in which `ryft` places the implementations of an operation: the formatting and identity implementations,
-    /// followed by `Operation`, `ReferenceDischargeableOperation`, `InterpretableOperation`,
-    /// `PartiallyEvaluatableOperation`, `BatchableOperation`, `DifferentiableOperation`, `TransposableOperation`,
-    /// `OperationProjection`, `OperationPayloadProjection`, `CollectiveOperation`, `OperationProvider`, and finally
-    /// the payload conversions. Refer to [`OperationCodeGenerator::generate_operation_impl`] for an example of the
-    /// generated code.
+    /// followed by `Operation`, `ReferenceAccessOperation`, `ReferenceDischargeableOperation`,
+    /// `InterpretableOperation`, `PartiallyEvaluatableOperation`, `BatchableOperation`, `DifferentiableOperation`,
+    /// `TransposableOperation`, `OperationProjection`, `OperationPayloadProjection`, `CollectiveOperation`,
+    /// `OperationProvider`, and finally the payload conversions. Refer to
+    /// [`OperationCodeGenerator::generate_operation_impl`] for an example of the generated code.
     fn generate(&self) -> TokenStream {
         let ryft = &self.ryft_crate;
         let self_type = &self.self_type;
         let (impl_generics, _, where_clause) = self.operation_generics.split_for_impl();
         let identity = self.dispatchers.identity.then(|| self.generate_identity_impls());
         let operation = self.generate_operation_dispatcher();
+        let access = self.generate_access_dispatcher();
         let discharge = self.dispatchers.discharge.then(|| self.generate_reference_discharge_dispatcher());
         let interpretation = self.generate_interpretation_dispatcher();
         let partial_evaluation =
@@ -245,6 +249,8 @@ impl OperationCodeGenerator {
             #identity
 
             #operation
+
+            #access
 
             #discharge
 
@@ -594,6 +600,142 @@ impl OperationCodeGenerator {
                 }
             }
         }
+    }
+
+    /// Generates the `ReferenceAccessOperation` dispatcher selected through `access(R)`, whose functions forward to the
+    /// payload of every variant and whose transform type is `R`, or returns [`None`] when the enum does not select it.
+    /// Every variant must be family-native (which [`OperationParser::extract_code_generator`] checks), because a member
+    /// payload accesses references of its member universe rather than of the enum.
+    ///
+    /// Forwarding requires every payload to implement the trait over the operation type `T` of the enum with `R` as
+    /// its transform. The transform requirement is stated as `ReferenceTransformIdentity<R>` on the transform of the
+    /// payload, through which the generated code also converts descriptors and paths, and not as the equality
+    /// `Transform = R`. That equality is a cyclic predicate when `R` is the transform of that same payload, and tokens
+    /// cannot tell whether it is (e.g., `R` may be an alias for it, or the `Transform` of an unrelated trait).
+    ///
+    /// These requirements become bounds when they can depend on the instantiation of the enum. Otherwise they are
+    /// checked where the generated code calls the payload, and bounding them would only add trait obligations. The
+    /// documentation of the `Operation` derive states which types depend on the instantiation and which declarations
+    /// this token-level rule does not cover. When `R` or `T` depends on the instantiation, `R` is also bounded by
+    /// `ReferenceTransform<Type = T>`, which the trait requires of it and which the parameters of the enum need not
+    /// declare, so that the enum stays an ordinary operation for the instantiations that do not satisfy it.
+    ///
+    /// A payload that names the enum (e.g., `Node(Box<NodeOperation<Self>>)`, where `Self` has already been replaced
+    /// by the enum) is the exception and is never bounded. Such a payload accesses references through the
+    /// implementation that is being generated, so a bound on it would require that implementation in order to select
+    /// it, which is a cyclic obligation (i.e., E0275). The generated code calls such a payload under the other bounds
+    /// instead, so its implementation may only require what they provide.
+    fn generate_access_dispatcher(&self) -> Option<TokenStream> {
+        let ryft = &self.ryft_crate;
+        let operation_type = &self.operation_type;
+        let self_type = &self.self_type;
+        let transform = self.dispatchers.access.as_ref()?;
+        let parameters = self
+            .generics
+            .params
+            .iter()
+            .filter_map(|parameter| match parameter {
+                syn::GenericParam::Type(parameter) => Some(&parameter.ident),
+                syn::GenericParam::Const(parameter) => Some(&parameter.ident),
+                syn::GenericParam::Lifetime(_) => None,
+            })
+            .collect::<Vec<_>>();
+        // `Self` is kept as written in the attributes of the enum, where it stands for the enum with its parameters,
+        // and a macro invocation may expand to any of them.
+        let has_parameters = !self.generics.params.is_empty();
+        let is_generic = |r#type: &syn::Type| {
+            contains_identifier_or_lifetime(r#type.to_token_stream(), &parameters)
+                || has_parameters
+                    && any_leaf_token(r#type.to_token_stream(), &|token| match token {
+                        proc_macro2::TokenTree::Ident(ident) => ident == "Self",
+                        proc_macro2::TokenTree::Punct(punct) => punct.as_char() == '!',
+                        _ => false,
+                    })
+        };
+        let is_recursive = |r#type: &syn::Type| contains_unqualified_identifier(r#type.to_token_stream(), &self.ident);
+        let has_generic_signature = is_generic(transform) || is_generic(operation_type);
+        let identity = |variant: &OperationVariant| {
+            let payload_type = &variant.payload_type;
+            quote! {
+                <<#payload_type as #ryft::ReferenceAccessOperation>::Transform
+                    as #ryft::ReferenceTransformIdentity<#transform>>
+            }
+        };
+        let mut generics = self.generics.clone();
+        if has_generic_signature {
+            generics.make_where_clause().predicates.push(syn::parse_quote! {
+                #transform: #ryft::ReferenceTransform<Type = #operation_type>
+            });
+        }
+        let mut payload_type_names = HashSet::new();
+        for variant in &self.variants {
+            let payload_type = &variant.payload_type;
+            if (has_generic_signature || is_generic(payload_type))
+                && !is_recursive(payload_type)
+                && payload_type_names.insert(payload_type.to_compact_string())
+            {
+                let predicates = &mut generics.make_where_clause().predicates;
+                predicates.push(syn::parse_quote_spanned! { variant.span =>
+                    #payload_type: #ryft::ReferenceAccessOperation<Type = #operation_type>
+                });
+                predicates.push(syn::parse_quote_spanned! { variant.span =>
+                    <#payload_type as #ryft::ReferenceAccessOperation>::Transform:
+                        #ryft::ReferenceTransformIdentity<#transform>
+                });
+            }
+        }
+        let call = |variant: &OperationVariant, function: &str, arguments: TokenStream| {
+            let payload_type = &variant.payload_type;
+            let receiver = variant.receiver();
+            let function = format_ident!("{function}");
+            quote!(<#payload_type as #ryft::ReferenceAccessOperation>::#function(#receiver #arguments))
+        };
+        let base_input_count_arms =
+            self.variants.iter().map(|variant| variant.arm(call(variant, "base_input_count", quote!())));
+        let descriptor_arms = self.variants.iter().map(|variant| {
+            let descriptor = call(variant, "reference_access_descriptor", quote!(, input_index));
+            let identity = identity(variant);
+            variant.arm(quote!(#descriptor.map(#identity::into_descriptor)))
+        });
+        let transform_replacement_arms = self.variants.iter().map(|variant| {
+            let identity = identity(variant);
+            let replacement = call(
+                variant,
+                "with_reference_access_transforms",
+                quote!(, input_index, #identity::from_transforms(transforms)),
+            );
+            let operation = variant.construct(quote!(#replacement?));
+            variant.arm(quote!(::std::result::Result::Ok(#operation)))
+        });
+        let (impl_generics, _, where_clause) = generics.split_for_impl();
+        Some(quote! {
+            #[automatically_derived]
+            impl #impl_generics #ryft::ReferenceAccessOperation for #self_type #where_clause {
+                type Transform = #transform;
+
+                #[inline]
+                fn base_input_count(&self) -> usize {
+                    match self { #(#base_input_count_arms)* }
+                }
+
+                #[inline]
+                fn reference_access_descriptor(
+                    &self,
+                    input_index: usize,
+                ) -> ::std::option::Option<#ryft::ReferenceAccessDescriptor<'_, #transform>> {
+                    match self { #(#descriptor_arms)* }
+                }
+
+                #[inline]
+                fn with_reference_access_transforms(
+                    &self,
+                    input_index: usize,
+                    transforms: ::std::vec::Vec<#transform>,
+                ) -> ::std::result::Result<Self, #ryft::ProgramError> {
+                    match self { #(#transform_replacement_arms)* }
+                }
+            }
+        })
     }
 
     /// Generates the `ReferenceDischargeableOperation` dispatcher. The reference discharge policy stays generic for
@@ -1373,9 +1515,9 @@ impl OperationCodeGenerator {
 
     /// Generates the `OperationPayloadProjection` implementation. Projected member and family variants delegate
     /// to their payload families in both directions, lifting constructed operations through the `From<Payload>`
-    /// conversion of the enum. Every other variant projects into its payload when the payload type is `'static`
-    /// for every instantiation of the generic parameters of the enum (refer to [`is_unconditionally_static`]), and
-    /// such family-native variants are also constructed from their payloads, before any delegating variant is tried.
+    /// conversion of the enum. Every other variant projects into its payload when [`is_static_payload_candidate`]
+    /// accepts its type. Such family-native variants are also constructed from their payloads before any delegating
+    /// variant is tried.
     /// Delegating variants are tried in declaration order. Mixed member variants are never constructed, and generic
     /// extension variants are neither projected nor constructed.
     fn generate_payload_projection_impl(&self) -> TokenStream {
@@ -1409,7 +1551,7 @@ impl OperationCodeGenerator {
                         ::std::result::Result::Err(payload) => payload,
                     };
                 });
-            } else if is_unconditionally_static(payload_type, &self.generics) {
+            } else if is_static_payload_candidate(payload_type, &self.generics) {
                 projection_arms.push(quote! {
                     Self::#variant_ident(operation) if payload == ::std::any::TypeId::of::<#payload_type>() => {
                         ::std::option::Option::Some(#receiver as &dyn ::std::any::Any)
@@ -1996,9 +2138,10 @@ impl OperationParser {
     }
 
     /// Extracts the [`Dispatchers`] selected by a `#[ryft(dispatch(...))]` attribute into
-    /// [`OperationParser::dispatchers`]. Dispatchers may be listed in any order, but by convention they are listed in
-    /// the order in which `ryft` places their implementations (i.e., `identity`, `discharge`, `partial_evaluation`,
-    /// `batching`, `differentiation`, and `transposition`).
+    /// [`OperationParser::dispatchers`]. Dispatchers may be listed in any order, but by convention they are listed
+    /// in the order in which `ryft` places their implementations (i.e., `identity`, `access(R)`, `discharge`,
+    /// `partial_evaluation`, `batching`, `differentiation`, and `transposition`). The `access(R)` dispatcher
+    /// is the only one that takes an argument, which is its reference transform type.
     fn extract_dispatch_attribute(&mut self, meta: &syn::meta::ParseNestedMeta) -> syn::Result<()> {
         if self.dispatchers.is_some() {
             return Err(meta.error("duplicate ryft attribute `dispatch(...)`"));
@@ -2012,6 +2155,24 @@ impl OperationParser {
         let mut dispatchers = Dispatchers::default();
         meta.parse_nested_meta(|meta| {
             let selected = match &meta.path {
+                path if path == &ACCESS_DISPATCHER => {
+                    if dispatchers.access.is_some() {
+                        return Err(meta.error("duplicate ryft dispatcher `access`"));
+                    }
+                    let error = || meta.error("the `access(...)` dispatcher must declare exactly one transform type");
+                    if !meta.input.peek(syn::token::Paren) {
+                        return Err(error());
+                    }
+                    let content;
+                    syn::parenthesized!(content in meta.input);
+                    return match content.parse::<syn::Type>() {
+                        Ok(transform) if content.is_empty() => {
+                            dispatchers.access = Some(transform);
+                            Ok(())
+                        }
+                        _ => Err(error()),
+                    };
+                }
                 path if path == &IDENTITY_DISPATCHER => &mut dispatchers.identity,
                 path if path == &DISCHARGE_DISPATCHER => &mut dispatchers.discharge,
                 path if path == &PARTIAL_EVALUATION_DISPATCHER => &mut dispatchers.partial_evaluation,
@@ -2020,8 +2181,9 @@ impl OperationParser {
                 path if path == &TRANSPOSITION_DISPATCHER => &mut dispatchers.transposition,
                 _ => {
                     return Err(meta.error(format_args!(
-                        "invalid `#[ryft(dispatch(...))]` dispatcher `{}`; only `identity`, `discharge`, \
-                         `partial_evaluation`, `batching`, `differentiation`, and `transposition` are supported here",
+                        "invalid `#[ryft(dispatch(...))]` dispatcher `{}`; only `identity`, `access(...)`, \
+                         `discharge`, `partial_evaluation`, `batching`, `differentiation`, and `transposition` are \
+                         supported here",
                         meta.path.to_compact_string(),
                     )));
                 }
@@ -2299,6 +2461,21 @@ impl OperationParser {
         if self.errors.is_empty() {
             self.check_for_conflicting_variants(&variants);
         }
+        if self.dispatchers.as_ref().is_some_and(|dispatchers| dispatchers.access.is_some()) {
+            let member_variants =
+                variants.iter().filter(|variant| !matches!(variant.class, OperationVariantClass::FamilyNative));
+            for variant in member_variants {
+                self.add_error(
+                    &variant.ident,
+                    format_args!(
+                        "the `access(...)` dispatcher requires family-native variants, but variant `{}` declares \
+                         the `{}` class",
+                        variant.ident,
+                        variant.class.name(),
+                    ),
+                );
+            }
+        }
 
         let ryft = &self.ryft_crate;
         let operation_type = self.operation_type.clone().unwrap();
@@ -2414,7 +2591,7 @@ impl OperationParser {
             ryft_crate: self.ryft_crate.clone(),
             operation_type,
             members,
-            dispatchers: self.dispatchers.unwrap_or_default(),
+            dispatchers: self.dispatchers.clone().unwrap_or_default(),
             ident,
             generics,
             operation_generics,
@@ -2468,11 +2645,15 @@ impl syn::parse::Parse for OperationMember {
 
 /// Optional implementations that `#[derive(Operation)]` generates when they are selected through
 /// `#[ryft(dispatch(...))]`.
-#[derive(Copy, Clone, Default)]
+#[derive(Clone, Default)]
 struct Dispatchers {
     /// Boolean flag indicating whether to generate payload-delegating [`PartialEq`], [`Eq`], and [`Hash`]
     /// implementations.
     identity: bool,
+
+    /// Reference transform type `R` of the `ReferenceAccessOperation` dispatcher selected through `access(R)`, or
+    /// [`None`] when the enum implements `ReferenceAccessOperation` by hand (or not at all).
+    access: Option<syn::Type>,
 
     /// Boolean flag indicating whether to generate the `ReferenceDischargeableOperation` dispatcher.
     discharge: bool,
@@ -2789,26 +2970,18 @@ fn value_parameters(generics: &syn::Generics) -> Vec<(&syn::Ident, syn::Type)> {
         .collect()
 }
 
-/// Returns `true` if the provided [`syn::Type`] is `'static` for every instantiation of the provided [`syn::Generics`],
-/// which holds when it mentions none of their type parameters and no lifetime. Such types can be named in `'static`
-/// contexts, like `TypeId::of` and `downcast`, without any bounds on the generic parameters. This check is syntactic
-/// and therefore conservative. That is, every identifier that matches a type parameter counts as a mention, and so
-/// does every lifetime (including `'static`). Const parameters do not count, because they cannot make a type
-/// non-`'static`, even though types that mention them may differ across instantiations.
-fn is_unconditionally_static(ty: &syn::Type, generics: &syn::Generics) -> bool {
-    /// Returns `true` if the provided tokens, including the tokens nested inside delimited groups, contain any of the
-    /// provided parameter identifiers or any lifetime (which is recognized by its leading `'` punctuation).
-    fn mentions(tokens: TokenStream, parameters: &[&syn::Ident]) -> bool {
-        tokens.into_iter().any(|token| match token {
-            proc_macro2::TokenTree::Group(group) => mentions(group.stream(), parameters),
-            proc_macro2::TokenTree::Ident(ident) => parameters.contains(&&ident),
-            proc_macro2::TokenTree::Punct(punct) => punct.as_char() == '\'',
-            proc_macro2::TokenTree::Literal(_) => false,
-        })
-    }
-
+/// Returns whether `payload_type` is a candidate for direct projection using `TypeId::of` and `downcast` without
+/// adding bounds to `generics`. This syntactic check excludes any identifier that is spelled like a type parameter
+/// and every lifetime (including `'static`). Const parameters can change the type across instantiations without
+/// affecting its lifetime and are allowed by this check. Spellings are compared as written, so neither the last
+/// segment of `backend::Op` nor a constant `Op` is taken for a parameter that is declared as `r#Op`.
+fn is_static_payload_candidate(payload_type: &syn::Type, generics: &syn::Generics) -> bool {
     let parameters = generics.type_params().map(|parameter| &parameter.ident).collect::<Vec<_>>();
-    !mentions(ty.to_token_stream(), &parameters)
+    !any_leaf_token(payload_type.to_token_stream(), &|token| match token {
+        proc_macro2::TokenTree::Ident(ident) => parameters.contains(&ident),
+        proc_macro2::TokenTree::Punct(punct) => punct.as_char() == '\'',
+        _ => false,
+    })
 }
 
 #[cfg(test)]
@@ -3017,11 +3190,20 @@ mod tests {
     #[test]
     fn test_operation_parser_extract_dispatch_attribute() {
         let parser = extract_attributes(quote! {
-            #[ryft(dispatch(identity, discharge, partial_evaluation, batching, differentiation, transposition))]
+            #[ryft(dispatch(
+                identity,
+                access(ArrayReferenceTransform),
+                discharge,
+                partial_evaluation,
+                batching,
+                differentiation,
+                transposition,
+            ))]
             enum Operation<V: Value<Type = DataType>> {}
         });
         let dispatchers = parser.dispatchers.unwrap();
         assert!(dispatchers.identity);
+        assert_eq!(dispatchers.access.unwrap().to_compact_string(), "ArrayReferenceTransform");
         assert!(dispatchers.discharge);
         assert!(dispatchers.partial_evaluation);
         assert!(dispatchers.batching);
@@ -3034,6 +3216,7 @@ mod tests {
         });
         let dispatchers = parser.dispatchers.unwrap();
         assert!(dispatchers.identity);
+        assert!(dispatchers.access.is_none());
         assert!(!dispatchers.discharge);
         assert!(!dispatchers.partial_evaluation);
         assert!(!dispatchers.batching);
@@ -3045,8 +3228,22 @@ mod tests {
             (quote!(#[ryft(dispatch())]), "`#[ryft(dispatch(...))]` must select at least one dispatcher"),
             (
                 quote!(#[ryft(dispatch(lowering))]),
-                "invalid `#[ryft(dispatch(...))]` dispatcher `lowering`; only `identity`, `discharge`, \
-                 `partial_evaluation`, `batching`, `differentiation`, and `transposition` are supported here",
+                "invalid `#[ryft(dispatch(...))]` dispatcher `lowering`; only `identity`, `access(...)`, \
+                 `discharge`, `partial_evaluation`, `batching`, `differentiation`, and `transposition` are supported \
+                 here",
+            ),
+            (quote!(#[ryft(dispatch(access))]), "the `access(...)` dispatcher must declare exactly one transform type"),
+            (
+                quote!(#[ryft(dispatch(access()))]),
+                "the `access(...)` dispatcher must declare exactly one transform type",
+            ),
+            (
+                quote!(#[ryft(dispatch(access(ArrayReferenceTransform, DataType)))]),
+                "the `access(...)` dispatcher must declare exactly one transform type",
+            ),
+            (
+                quote!(#[ryft(dispatch(access(ArrayReferenceTransform), access(ArrayReferenceTransform)))]),
+                "duplicate ryft dispatcher `access`",
             ),
             (quote!(#[ryft(dispatch(batching, batching))]), "duplicate ryft dispatcher `batching`"),
             (
@@ -3377,6 +3574,31 @@ mod tests {
                         ::std::convert::TryFrom<&'__member_type ArrayIrType, Error = ryft::TypeError>,
             }),
         );
+
+        // Test rejecting member variants in an enum that selects the `access(...)` dispatcher.
+        let input = syn::parse2(quote! {
+            #[ryft(type(ArrayIrType), constant(ArrayIrValue<A>), dispatch(access(ArrayReferenceTransform)))]
+            enum Operation<A: Value<Type = ArrayType>> {
+                Add(AddOperation<ArrayIrType>),
+                #[ryft(projected(ArrayType))]
+                Array(ArrayOperation<A>),
+                #[ryft(mixed(ArrayType))]
+                Gather(GatherOperation),
+            }
+        })
+        .unwrap();
+        let mut parser = OperationParser::new();
+        parser.extract_attributes(&input);
+        parser.extract_code_generator(&input);
+        assert_eq!(
+            errors(&parser),
+            vec![
+                "the `access(...)` dispatcher requires family-native variants, but variant `Array` declares the \
+                 `projected` class",
+                "the `access(...)` dispatcher requires family-native variants, but variant `Gather` declares the \
+                 `mixed` class",
+            ],
+        );
     }
 
     #[test]
@@ -3439,6 +3661,27 @@ mod tests {
                 "DifferentiableOperation",
                 "TransposableOperation",
                 "OperationProjection",
+                "OperationPayloadProjection",
+                "NamedCompositeOperation",
+                "OperationProvider",
+                "From",
+                "TryFrom",
+            ],
+        );
+
+        let operation = code_generator(quote! {
+            #[ryft(type(ArrayIrType), constant(ArrayIrValue<A>), dispatch(access(ArrayReferenceTransform)))]
+            enum Operation<A: Value<Type = ArrayType>> {
+                Add(AddOperation<ArrayIrType>),
+            }
+        });
+        assert_eq!(
+            implemented_traits(operation.generate()),
+            vec![
+                "Display",
+                "Operation",
+                "ReferenceAccessOperation",
+                "InterpretableOperation",
                 "OperationPayloadProjection",
                 "NamedCompositeOperation",
                 "OperationProvider",
@@ -3726,6 +3969,307 @@ mod tests {
                 }
             }),
         );
+    }
+
+    #[test]
+    fn test_operation_code_generator_generate_access_dispatcher() {
+        // Every variant forwards to its payload, and only the payloads that mention a generic parameter are bounded,
+        // once each.
+        let operation = code_generator(quote! {
+            #[ryft(type(ArrayIrType), constant(ArrayIrValue<A>), dispatch(access(ArrayReferenceTransform)))]
+            enum Operation<A: Value<Type = ArrayType>, Extension: ryft::Operation<Type = ArrayIrType>> {
+                #[ryft(family)]
+                Portable(ArrayIrOperation<A>),
+                Read(Box<ReferenceReadOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>>),
+                First(Extension),
+                Second(Extension),
+            }
+        });
+        assert_eq!(
+            rendering(&operation.generate_access_dispatcher().unwrap()),
+            rendering(&quote! {
+                #[automatically_derived]
+                impl<A: Value<Type = ArrayType>, Extension: ryft::Operation<Type = ArrayIrType>>
+                    ryft::ReferenceAccessOperation for Operation<A, Extension>
+                where
+                    ArrayIrOperation<A>: ryft::ReferenceAccessOperation<Type = ArrayIrType>,
+                    <ArrayIrOperation<A> as ryft::ReferenceAccessOperation>::Transform:
+                        ryft::ReferenceTransformIdentity<ArrayReferenceTransform>,
+                    Extension: ryft::ReferenceAccessOperation<Type = ArrayIrType>,
+                    <Extension as ryft::ReferenceAccessOperation>::Transform:
+                        ryft::ReferenceTransformIdentity<ArrayReferenceTransform>,
+                {
+                    type Transform = ArrayReferenceTransform;
+
+                    #[inline]
+                    fn base_input_count(&self) -> usize {
+                        match self {
+                            Self::Portable(operation) => {
+                                <ArrayIrOperation<A> as ryft::ReferenceAccessOperation>::base_input_count(operation)
+                            },
+                            Self::Read(operation) => {
+                                <ReferenceReadOperation<ArrayType, ArrayIrType, ArrayReferenceTransform> as
+                                    ryft::ReferenceAccessOperation>::base_input_count(&**operation)
+                            },
+                            Self::First(operation) => {
+                                <Extension as ryft::ReferenceAccessOperation>::base_input_count(operation)
+                            },
+                            Self::Second(operation) => {
+                                <Extension as ryft::ReferenceAccessOperation>::base_input_count(operation)
+                            },
+                        }
+                    }
+
+                    #[inline]
+                    fn reference_access_descriptor(
+                        &self,
+                        input_index: usize,
+                    ) -> ::std::option::Option<ryft::ReferenceAccessDescriptor<'_, ArrayReferenceTransform>> {
+                        match self {
+                            Self::Portable(operation) => {
+                                <ArrayIrOperation<A> as ryft::ReferenceAccessOperation>::reference_access_descriptor(
+                                    operation,
+                                    input_index,
+                                )
+                                .map(
+                                    <<ArrayIrOperation<A> as ryft::ReferenceAccessOperation>::Transform as
+                                        ryft::ReferenceTransformIdentity<ArrayReferenceTransform>>::into_descriptor
+                                )
+                            },
+                            Self::Read(operation) => {
+                                <ReferenceReadOperation<ArrayType, ArrayIrType, ArrayReferenceTransform> as
+                                    ryft::ReferenceAccessOperation>::reference_access_descriptor(
+                                    &**operation,
+                                    input_index,
+                                )
+                                .map(
+                                    <<ReferenceReadOperation<ArrayType, ArrayIrType, ArrayReferenceTransform> as
+                                        ryft::ReferenceAccessOperation>::Transform as
+                                        ryft::ReferenceTransformIdentity<ArrayReferenceTransform>>::into_descriptor
+                                )
+                            },
+                            Self::First(operation) => {
+                                <Extension as ryft::ReferenceAccessOperation>::reference_access_descriptor(
+                                    operation,
+                                    input_index,
+                                )
+                                .map(
+                                    <<Extension as ryft::ReferenceAccessOperation>::Transform as
+                                        ryft::ReferenceTransformIdentity<ArrayReferenceTransform>>::into_descriptor
+                                )
+                            },
+                            Self::Second(operation) => {
+                                <Extension as ryft::ReferenceAccessOperation>::reference_access_descriptor(
+                                    operation,
+                                    input_index,
+                                )
+                                .map(
+                                    <<Extension as ryft::ReferenceAccessOperation>::Transform as
+                                        ryft::ReferenceTransformIdentity<ArrayReferenceTransform>>::into_descriptor
+                                )
+                            },
+                        }
+                    }
+
+                    #[inline]
+                    fn with_reference_access_transforms(
+                        &self,
+                        input_index: usize,
+                        transforms: ::std::vec::Vec<ArrayReferenceTransform>,
+                    ) -> ::std::result::Result<Self, ryft::ProgramError> {
+                        match self {
+                            Self::Portable(operation) => {
+                                ::std::result::Result::Ok(Self::Portable(
+                                    <ArrayIrOperation<A> as ryft::ReferenceAccessOperation>::
+                                        with_reference_access_transforms(
+                                        operation,
+                                        input_index,
+                                        <<ArrayIrOperation<A> as ryft::ReferenceAccessOperation>::Transform as
+                                            ryft::ReferenceTransformIdentity<ArrayReferenceTransform>>::
+                                            from_transforms(transforms),
+                                    )?,
+                                ))
+                            },
+                            Self::Read(operation) => {
+                                ::std::result::Result::Ok(Self::Read(::std::boxed::Box::new(
+                                    <ReferenceReadOperation<ArrayType, ArrayIrType, ArrayReferenceTransform> as
+                                        ryft::ReferenceAccessOperation>::with_reference_access_transforms(
+                                        &**operation,
+                                        input_index,
+                                        <<ReferenceReadOperation<ArrayType, ArrayIrType, ArrayReferenceTransform> as
+                                            ryft::ReferenceAccessOperation>::Transform as
+                                            ryft::ReferenceTransformIdentity<ArrayReferenceTransform>>::
+                                            from_transforms(transforms),
+                                    )?,
+                                )))
+                            },
+                            Self::First(operation) => {
+                                ::std::result::Result::Ok(Self::First(
+                                    <Extension as ryft::ReferenceAccessOperation>::with_reference_access_transforms(
+                                        operation,
+                                        input_index,
+                                        <<Extension as ryft::ReferenceAccessOperation>::Transform as
+                                            ryft::ReferenceTransformIdentity<ArrayReferenceTransform>>::
+                                            from_transforms(transforms),
+                                    )?,
+                                ))
+                            },
+                            Self::Second(operation) => {
+                                ::std::result::Result::Ok(Self::Second(
+                                    <Extension as ryft::ReferenceAccessOperation>::with_reference_access_transforms(
+                                        operation,
+                                        input_index,
+                                        <<Extension as ryft::ReferenceAccessOperation>::Transform as
+                                            ryft::ReferenceTransformIdentity<ArrayReferenceTransform>>::
+                                            from_transforms(transforms),
+                                    )?,
+                                ))
+                            },
+                        }
+                    }
+                }
+            }),
+        );
+
+        // A payload that mentions a const parameter is bounded, because its implementation may cover only some
+        // instantiations of the enum.
+        let where_clause = |input: TokenStream| {
+            let dispatcher = code_generator(input).generate_access_dispatcher().unwrap();
+            rendering(&syn::parse2::<syn::ItemImpl>(dispatcher).unwrap().generics.where_clause)
+        };
+        assert_eq!(
+            where_clause(quote! {
+                #[ryft(type(ArrayIrType), constant(ArrayIrValue), dispatch(access(ArrayReferenceTransform)))]
+                enum Operation<const N: usize> {
+                    Layout(LayoutOperation<N>),
+                    Fixed(FixedOperation),
+                }
+            }),
+            rendering(&quote! {
+                where
+                    LayoutOperation<N>: ryft::ReferenceAccessOperation<Type = ArrayIrType>,
+                    <LayoutOperation<N> as ryft::ReferenceAccessOperation>::Transform:
+                        ryft::ReferenceTransformIdentity<ArrayReferenceTransform>,
+            }),
+        );
+
+        // Every payload is bounded when the transform mentions a generic parameter, because the transform of a payload
+        // that mentions none must still agree with it, and so is the transform itself, which the enum need not bound.
+        // The bounds are the same however the transform is written, including when it is the transform of a payload
+        // or mentions the parameters only through `Self`.
+        for transform in [
+            quote!(R),
+            quote!(P::Transform),
+            quote!(<P as Access>::Transform),
+            quote!(<P as Policy>::Transform),
+            quote!(TransformOf<P>),
+            quote!(<Self as Policy>::Selected),
+            quote!(family_transform!()),
+        ] {
+            assert_eq!(
+                where_clause(quote! {
+                    #[ryft(type(ArrayIrType), constant(ArrayIrValue), dispatch(access(#transform)))]
+                    enum Operation<R: Clone, P: ryft::Operation<Type = ArrayIrType>> {
+                        Fixed(FixedOperation),
+                        Payload(P),
+                        Read(ReadOperation<R>),
+                    }
+                }),
+                rendering(&quote! {
+                    where
+                        #transform: ryft::ReferenceTransform<Type = ArrayIrType>,
+                        FixedOperation: ryft::ReferenceAccessOperation<Type = ArrayIrType>,
+                        <FixedOperation as ryft::ReferenceAccessOperation>::Transform:
+                            ryft::ReferenceTransformIdentity<#transform>,
+                        P: ryft::ReferenceAccessOperation<Type = ArrayIrType>,
+                        <P as ryft::ReferenceAccessOperation>::Transform: ryft::ReferenceTransformIdentity<#transform>,
+                        ReadOperation<R>: ryft::ReferenceAccessOperation<Type = ArrayIrType>,
+                        <ReadOperation<R> as ryft::ReferenceAccessOperation>::Transform:
+                            ryft::ReferenceTransformIdentity<#transform>,
+                }),
+            );
+        }
+
+        // Every payload and the transform are also bounded when the operation type mentions a generic parameter,
+        // because a transform and payloads that mention none need not use that type for every instantiation.
+        assert_eq!(
+            where_clause(quote! {
+                #[ryft(type(T), constant(ArrayIrValue), dispatch(access(ArrayReferenceTransform)))]
+                enum Operation<T: ryft::Type> {
+                    Fixed(FixedOperation),
+                }
+            }),
+            rendering(&quote! {
+                where
+                    ArrayReferenceTransform: ryft::ReferenceTransform<Type = T>,
+                    FixedOperation: ryft::ReferenceAccessOperation<Type = T>,
+                    <FixedOperation as ryft::ReferenceAccessOperation>::Transform:
+                        ryft::ReferenceTransformIdentity<ArrayReferenceTransform>,
+            }),
+        );
+
+        // `Self` and a macro invocation depend on no instantiation when the enum has no parameters, so nothing is
+        // bounded.
+        for transform in [quote!(<Self as Policy>::Selected), quote!(family_transform!())] {
+            assert_eq!(
+                where_clause(quote! {
+                    #[ryft(type(ArrayIrType), constant(ArrayIrValue), dispatch(access(#transform)))]
+                    enum Operation {
+                        Fixed(FixedOperation),
+                    }
+                }),
+                "",
+            );
+        }
+
+        // A payload that contains the enum is never bounded, whether it names the enum or `Self`, because it accesses
+        // references through the implementation that is being generated.
+        for node in [quote!(Box<NodeOperation<Self>>), quote!(NodeOperation<Operation<P>, P>)] {
+            assert_eq!(
+                where_clause(quote! {
+                    #[ryft(type(ArrayIrType), constant(ArrayIrValue), dispatch(access(P::Transform)))]
+                    enum Operation<P: ryft::Operation<Type = ArrayIrType>> {
+                        Node(#node),
+                        Fixed(FixedOperation),
+                        Payload(P),
+                    }
+                }),
+                rendering(&quote! {
+                    where
+                        P::Transform: ryft::ReferenceTransform<Type = ArrayIrType>,
+                        FixedOperation: ryft::ReferenceAccessOperation<Type = ArrayIrType>,
+                        <FixedOperation as ryft::ReferenceAccessOperation>::Transform:
+                            ryft::ReferenceTransformIdentity<P::Transform>,
+                        P: ryft::ReferenceAccessOperation<Type = ArrayIrType>,
+                        <P as ryft::ReferenceAccessOperation>::Transform:
+                            ryft::ReferenceTransformIdentity<P::Transform>,
+                }),
+            );
+        }
+
+        // A payload of another type that shares the identifier of the enum is bounded like every other payload.
+        assert_eq!(
+            where_clause(quote! {
+                #[ryft(type(ArrayIrType), constant(ArrayIrValue), dispatch(access(ArrayReferenceTransform)))]
+                enum Operation<P: ryft::Operation<Type = ArrayIrType>> {
+                    Wrapped(other::Operation<P>),
+                }
+            }),
+            rendering(&quote! {
+                where
+                    other::Operation<P>: ryft::ReferenceAccessOperation<Type = ArrayIrType>,
+                    <other::Operation<P> as ryft::ReferenceAccessOperation>::Transform:
+                        ryft::ReferenceTransformIdentity<ArrayReferenceTransform>,
+            }),
+        );
+
+        // Enums that do not select the `access(...)` dispatcher generate no implementation.
+        let operation = code_generator(quote! {
+            enum Operation<V: Value<Type = DataType>> {
+                Constant(ConstantOperation<V>),
+            }
+        });
+        assert!(operation.generate_access_dispatcher().is_none());
     }
 
     #[test]
@@ -5292,14 +5836,21 @@ mod tests {
     }
 
     #[test]
-    fn test_is_unconditionally_static() {
+    fn test_is_static_payload_candidate() {
         let generics: syn::Generics = syn::parse_quote!(<'a, V: Value, const N: usize>);
-        assert!(is_unconditionally_static(&syn::parse_quote!(DotOperation), &generics));
-        assert!(is_unconditionally_static(&syn::parse_quote!(TagOperation<ArrayType>), &generics));
-        assert!(is_unconditionally_static(&syn::parse_quote!(FixedOperation<N>), &generics));
-        assert!(!is_unconditionally_static(&syn::parse_quote!(ScanOperation<V>), &generics));
-        assert!(!is_unconditionally_static(&syn::parse_quote!(Box<[(u8, fn(V))]>), &generics));
-        assert!(!is_unconditionally_static(&syn::parse_quote!(BorrowedOperation<'a>), &generics));
-        assert!(!is_unconditionally_static(&syn::parse_quote!(&'static str), &generics));
+        assert!(is_static_payload_candidate(&syn::parse_quote!(DotOperation), &generics));
+        assert!(is_static_payload_candidate(&syn::parse_quote!(TagOperation<ArrayType>), &generics));
+        assert!(is_static_payload_candidate(&syn::parse_quote!(FixedOperation<N>), &generics));
+        assert!(!is_static_payload_candidate(&syn::parse_quote!(ScanOperation<V>), &generics));
+        assert!(!is_static_payload_candidate(&syn::parse_quote!(Box<[(u8, fn(V))]>), &generics));
+        assert!(!is_static_payload_candidate(&syn::parse_quote!(BorrowedOperation<'a>), &generics));
+        assert!(!is_static_payload_candidate(&syn::parse_quote!(&'static str), &generics));
+
+        // Spellings are compared as written, so only the raw spelling mentions a parameter that is declared raw.
+        let generics: syn::Generics = syn::parse_quote!(<r#V: Value>);
+        assert!(!is_static_payload_candidate(&syn::parse_quote!(ScanOperation<r#V>), &generics));
+        assert!(is_static_payload_candidate(&syn::parse_quote!(backend::V), &generics));
+        assert!(is_static_payload_candidate(&syn::parse_quote!(LayoutOperation<{ V }>), &generics));
+        assert!(is_static_payload_candidate(&syn::parse_quote!([u8; V]), &generics));
     }
 }

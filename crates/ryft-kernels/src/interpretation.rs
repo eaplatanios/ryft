@@ -78,13 +78,17 @@
 //! # Entry Points
 //!
 //!   - [`KernelDefinition::interpret`] interprets a definition with no step limit, because kernel bodies admit only
-//!     bounded loops. Its `maximum_programs` argument bounds only grid enumeration during qualification. After scalar
-//!     prefetch specialization, qualification evaluates a parameter's mapping at every grid point when
+//!     bounded loops. Its `maximum_programs` argument bounds the work of qualification, which is grid enumeration and
+//!     the first-or-later cases of carried axes. After scalar prefetch specialization, qualification evaluates a
+//!     parameter's mapping at every grid point when
 //!     [`BlockMapping::tiling_axes`](crate::mappings::BlockMapping::tiling_axes) cannot recognize it or when multiple
 //!     block axes use the same grid coordinate (e.g., the diagonal element starts `(i, i)`). A grid larger than
 //!     `maximum_programs` is not enumerated for a parameter that is not write-only and whose starts are single-input
 //!     affine, as the diagonal ones are, under the conditions of [launch qualification](crate::initialization).
-//!     Ordinary [`Program::interpret`](ryft_core::Program::interpret) of a `kernel_call` takes the same path with
+//!     Qualification also analyzes the body once for every combination of a first and a later case of the sequential
+//!     grid axes that carry a window, and a launch with more than one such case and more cases than
+//!     `maximum_programs` is rejected even when no parameter is enumerated. Ordinary
+//!     [`Program::interpret`](ryft_core::Program::interpret) of a `kernel_call` takes the same path with
 //!     [`DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS`].
 //!   - [`KernelDefinition::interpret_with_limits`] caps both the number of grid points, whether or not qualification
 //!     enumerates them, and the number of replay steps (i.e., operation bindings and region entries) across the whole
@@ -225,12 +229,13 @@ pub enum KernelInterpretationError {
 /// semantic identity.
 pub const DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_STEPS: usize = 1_000_000;
 
-/// Default grid size bound for host interpretation. Ordinary [`Program::interpret`](ryft_core::Program::interpret) of
-/// a `kernel_call` and [`KernelCall`](crate::authoring::KernelCall) for host arrays use it as the maximum grid size
-/// that qualification enumerates. Qualification enumerates the grid for a parameter only when
-/// [`BlockMapping::tiling_axes`](crate::mappings::BlockMapping::tiling_axes) cannot recognize its mapping or when
-/// multiple block axes use the same grid coordinate. [`KernelDebugOptions`] uses the bound as a hard cap on grid
-/// points for [`KernelDefinition::interpret_with_options`] and [`KernelDefinition::interpret_with_trace`].
+/// Default qualification budget (refer to [`VerifiedKernel::new`](crate::compilation::VerifiedKernel::new)). Ordinary
+/// [`Program::interpret`](ryft_core::Program::interpret) of a `kernel_call` and
+/// [`KernelCall`](crate::authoring::KernelCall) for host arrays qualify with it. So does everything that decides a call
+/// before it runs (i.e., [`verify_kernel_call`](crate::authoring::verify_kernel_call) when a call is staged or batched
+/// and the partial evaluation of a call), and a call whose qualification may exceed it declares an assertion (refer to
+/// [`KernelCallOperation`]). [`KernelDebugOptions`] also uses the bound as a hard cap on grid points for
+/// [`KernelDefinition::interpret_with_options`] and [`KernelDefinition::interpret_with_trace`].
 /// [`KernelDefinition::interpret`] and [`KernelDefinition::interpret_with_limits`] accept an explicit bound instead.
 /// This host resource limit has no effect on a kernel's semantic identity or its device launch limits.
 pub const DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS: usize = 10_000;
@@ -527,15 +532,18 @@ where
     /// # Parameters
     ///
     ///   - `inputs`: Arrays in the definition's ordinary input order, followed by any scalar prefetch values.
-    ///   - `maximum_programs`: Maximum grid size that qualification enumerates. Qualification rejects a larger grid
-    ///     that it must enumerate before allocating reference storage or replaying a body, and it accepts a grid of any
-    ///     size that it need not enumerate.
+    ///   - `maximum_programs`: Maximum grid size that qualification enumerates, and maximum number of first-or-later
+    ///     cases that it analyzes the body in when sequential grid axes carry a window. Qualification rejects a larger
+    ///     grid that it must enumerate, and a launch with more than one such case and more cases than this, before
+    ///     allocating reference storage or replaying a body. It accepts a grid of any size that it need not enumerate
+    ///     and whose cases fit.
     ///
     /// # Errors
     ///
     /// Returns a [`ProgramError`] when the inputs do not match the functional signature, when scalar prefetch
     /// specialization or qualification fails (e.g., with a [`KernelInitializationError`] for an uninitialized read, a
-    /// dynamic grid extent, or a grid larger than `maximum_programs` that must be enumerated), or when replay fails.
+    /// dynamic grid extent, a grid larger than `maximum_programs` that must be enumerated, or more first-or-later cases
+    /// than `maximum_programs`), or when replay fails.
     /// Replay fails when a canonical operation fails, when an access reads the padding of a masked window (i.e.,
     /// [`KernelMemoryError::UnmaskedWindowAccess`]), or when the asynchronous copy protocol is violated (e.g.,
     /// [`KernelInterpretationError::UnknownCopyToken`], [`KernelInterpretationError::PendingCopyAccess`], or
@@ -553,7 +561,7 @@ where
     ///
     ///   - `inputs`: Arrays in the definition's ordinary input order, followed by any scalar prefetch values.
     ///   - `maximum_programs`: Maximum number of grid points allowed before qualification begins, even when
-    ///     qualification would not enumerate them, and also the enumeration bound of that qualification.
+    ///     qualification would not enumerate them, and also the budget of that qualification.
     ///   - `maximum_steps`: Maximum operation bindings and region entries across the invocation. Zero permits an
     ///     empty grid but rejects the first body entry of a non-empty launch.
     ///
@@ -693,9 +701,10 @@ where
 
 impl KernelCallOperation {
     /// Qualifies and executes an attached body without relying on a previously constructed definition's summary.
-    /// `maximum_programs` bounds grid enumeration in [`validated_kernel_references`]. The debug entry points supply
-    /// `maximum_steps`, which also caps the number of grid points before qualification, while ordinary interpretation
-    /// passes [`None`] and replays without either limit.
+    /// `maximum_programs` is the qualification budget of [`validated_kernel_references`], which bounds grid enumeration
+    /// and the first-or-later cases of carried axes. The debug entry points supply `maximum_steps`, which also caps the
+    /// number of grid points before qualification, while ordinary interpretation passes [`None`] and replays without
+    /// either limit.
     #[allow(clippy::too_many_arguments)]
     fn interpret_with_budget<Extension, D>(
         &self,
@@ -992,9 +1001,13 @@ where
         driver: &D,
         inputs: &[ArrayIrValue<Array>],
     ) -> Result<Vec<ArrayIrValue<Array>>, ProgramError> {
+        // The body of a staged call is replayed in the simplified form that a definition of it holds, so the
+        // interpretation of a program does not depend on whether that program was simplified first.
+        let regions = AttachedRegions::from(vec![driver.region(0)?.to_program().into_simplified()?]);
+        let driver = EagerInterpretationDriver::new(&regions);
         self.interpret_with_budget(
             context,
-            driver,
+            &driver,
             inputs,
             DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS,
             None,
@@ -1201,7 +1214,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                     token: reference.id(),
                 }));
             }
-            let access_axes = reference_root_slice_axes(reference);
+            let access_axes = reference.root_slice_axes().unwrap();
             for (&token, pending) in pending_copies.iter() {
                 for (reserved_id, reserved_axes, reserved_mode) in &pending.reservations {
                     if *reserved_id != reference.id() {
@@ -1514,8 +1527,8 @@ where
                     let source = selected_references.get(&0).unwrap();
                     let destination = selected_references.get(&1).unwrap();
                     let reservations = vec![
-                        (source.id(), reference_root_slice_axes(source), ReferenceAccessMode::Read),
-                        (destination.id(), reference_root_slice_axes(destination), ReferenceAccessMode::Write),
+                        (source.id(), source.root_slice_axes().unwrap(), ReferenceAccessMode::Read),
+                        (destination.id(), destination.root_slice_axes().unwrap(), ReferenceAccessMode::Write),
                     ];
                     validate_disjoint_reservations(operation.name(), &reservations)?;
                     let source = source.read()?;
@@ -1571,7 +1584,7 @@ where
                                 .reference_accesses()
                                 .map(|(input_index, mode)| {
                                     let reference = selected_references.get(&input_index).unwrap();
-                                    (reference.id(), reference_root_slice_axes(reference), mode)
+                                    (reference.id(), reference.root_slice_axes().unwrap(), mode)
                                 })
                                 .collect::<Vec<_>>();
                             validate_disjoint_reservations(operation.name(), &reservations)?;
@@ -1834,29 +1847,6 @@ fn copy_window(source: &ArrayReference<Array>, destination: &ArrayReference<Arra
     destination.write(Array::from_logical_bytes(destination_type, &value.logical_bytes())?)
 }
 
-/// Reconstructs the axis-aligned box in root coordinates selected by a static `reference` handle.
-fn reference_root_slice_axes(reference: &ArrayReference<Array>) -> Vec<ArraySliceAxis> {
-    let referent = reference.r#type();
-    let leaf_shape = referent.referent().static_shape().unwrap();
-    let mut axes = leaf_shape.dimensions().iter().map(|&size| ArraySliceAxis::new(0, size, 1)).collect::<Vec<_>>();
-    for transform in reference.path().transforms().rev() {
-        match transform {
-            ArrayReferenceTransform::Index { axis, index: ArrayReferenceTransformIndex::Static(index) } => {
-                axes.insert(*axis, ArraySliceAxis::new(*index, 1, 1));
-            }
-            ArrayReferenceTransform::Index { index: ArrayReferenceTransformIndex::Dynamic, .. } => {
-                unreachable!("eager reference handles carry only static transforms");
-            }
-            ArrayReferenceTransform::Slice { axes: parent_axes } => {
-                for (child, parent) in axes.iter_mut().zip(parent_axes) {
-                    *child = ArraySliceAxis::new(parent.start() + child.start(), child.size(), 1);
-                }
-            }
-        }
-    }
-    axes
-}
-
 /// Returns whether two root coordinate slice boxes of the same root select at least one common element.
 fn slice_axes_overlap(first: &[ArraySliceAxis], second: &[ArraySliceAxis]) -> bool {
     first.len() == second.len()
@@ -1946,8 +1936,8 @@ mod tests {
         ADD_OPERATION_NAME, AddOperation, ArrayOperation, ArrayReferenceTransformIndex, CONDITION_OPERATION_NAME,
         CompareOperation, ComparisonDirection, ConditionOperation, DIMENSION_FROM_SCALAR_OPERATION_NAME, Dimension,
         DimensionAddOperation, DimensionBounds, DimensionError, DimensionMulOperation, DimensionToScalarOperation,
-        DimensionType, DotOperation, EffectClasses, Effects, Layout, LogicalMesh, MAX_DIMENSION_EXTENT, Memory,
-        MeshAxis, MeshAxisType, NotOperation, Placeholder, ProgramBuilder, REFERENCE_ADD_UPDATE_OPERATION_NAME,
+        DimensionType, DotOperation, EffectClass, EffectClasses, Effects, Layout, LogicalMesh, MAX_DIMENSION_EXTENT,
+        Memory, MeshAxis, MeshAxisType, NotOperation, Placeholder, ProgramBuilder, REFERENCE_ADD_UPDATE_OPERATION_NAME,
         REFERENCE_ATOMIC_ADD_UPDATE_OPERATION_NAME, REFERENCE_FREEZE_OPERATION_NAME, REFERENCE_READ_OPERATION_NAME,
         REFERENCE_SWAP_OPERATION_NAME, REFERENCE_WRITE_OPERATION_NAME, ReduceOperation, ReductionKind,
         ReferenceAccessDescriptor, ReferenceAccessOperation, ReferenceAddUpdateOperation,
@@ -2693,7 +2683,6 @@ mod tests {
             &[input.r#type().into_owned()],
         );
         assert_eq!(definition.interpret(vec![input], 1), Ok(vec![Array::vector(vec![6i32, 15]).unwrap()]));
-        assert_eq!(definition.simplified().unwrap().operation().output_types(), definition.operation().output_types());
     }
 
     #[test]
@@ -2714,8 +2703,7 @@ mod tests {
             &inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>(),
         );
         let expected = vec![Array::matrix(1, 1, vec![62f32]).unwrap()];
-        assert_eq!(definition.interpret(inputs.clone(), 1), Ok(expected.clone()));
-        assert_eq!(definition.simplified().unwrap().interpret(inputs, 1), Ok(expected));
+        assert_eq!(definition.interpret(inputs, 1), Ok(expected));
     }
 
     #[test]
@@ -3753,29 +3741,47 @@ mod tests {
 
     #[test]
     fn test_kernel_definition_interpret_with_limits_counts_empty_loop_regions() {
+        // The loop carries one scalar that the body writes after it, and neither of its regions has instructions.
+        let scalar_type: ArrayIrType = ArrayType::scalar(DataType::I32).into();
         let mut condition = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+        condition.add_input(scalar_type.clone());
         let predicate = condition.add_constant(ArrayIrValue::Array(Array::scalar(true).unwrap()));
         let condition = condition
-            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![predicate], vec![], vec![Placeholder])
+            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
+                vec![predicate],
+                vec![Placeholder],
+                vec![Placeholder],
+            )
             .unwrap();
-        let loop_body = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new()
-            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], vec![], vec![])
+        let mut loop_body = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+        let carry = loop_body.add_input(scalar_type);
+        let loop_body = loop_body
+            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
+                vec![carry],
+                vec![Placeholder],
+                vec![Placeholder],
+            )
             .unwrap();
+        let call = KernelCallOperation::new(
+            Grid::new(vec![]).unwrap(),
+            vec![whole_array_parameter(ArrayType::scalar(DataType::I32), KernelParameterAccess::WriteOnly).unwrap()],
+        )
+        .unwrap();
         let mut body = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+        let output = body.add_input(call.parameters()[0].body_type());
         let condition = body.import_region(condition.entry_region_ref());
         let loop_body = body.import_region(loop_body.entry_region_ref());
-        body.add_instruction(
-            ArrayIrOperation::While(WhileOperation::new().with_iteration_bound(100).unwrap()),
-            vec![condition, loop_body],
-            vec![],
-            None,
-        )
-        .unwrap();
-        let definition = KernelDefinition::new(
-            KernelCallOperation::new(Grid::new(vec![]).unwrap(), vec![]).unwrap(),
-            body.build(vec![], vec![], vec![]).unwrap(),
-        )
-        .unwrap();
+        let initial = body.add_constant(ArrayIrValue::Array(Array::scalar(0i32).unwrap()));
+        let result = body
+            .add_instruction(
+                ArrayIrOperation::While(WhileOperation::new().with_iteration_bound(100).unwrap()),
+                vec![condition, loop_body],
+                vec![initial],
+                None,
+            )
+            .unwrap()[0];
+        body.add_instruction(ReferenceWriteOperation::new(), vec![], vec![output, result], None).unwrap();
+        let definition = KernelDefinition::new(call, body.build(vec![], vec![Placeholder], vec![]).unwrap()).unwrap();
         let error = definition.interpret_with_limits(vec![], 1, 4).unwrap_err();
         assert_eq!(
             error.downcast_custom::<KernelInterpretationError>(),
@@ -4398,7 +4404,8 @@ mod tests {
     #[test]
     fn test_kernel_definition_interpret_with_trace_malformed_rule_binding() {
         /// Binds a `reference_read` without its reference input through its interpretation driver, which fails the
-        /// validation of its reference access layout.
+        /// validation of its reference access layout. It declares unordered I/O, so that simplification keeps it in a
+        /// body.
         #[derive(Clone, Debug)]
         struct MalformedExtension;
 
@@ -4416,6 +4423,10 @@ mod tests {
             ) -> Result<Vec<ArrayIrType>, TypeError> {
                 let _ = (input_types, region_interfaces);
                 Ok(vec![])
+            }
+
+            fn effects(&self) -> Cow<'_, Effects> {
+                Cow::Owned(Effects::explicit(EffectClasses::single(EffectClass::UnorderedIo)))
             }
         }
 
@@ -4631,7 +4642,8 @@ mod tests {
     #[test]
     fn test_kernel_definition_interpret_in_order_sequential_pending_copies() {
         /// Synchronous extension that dynamically starts an unwaited `async_copy` at grid coordinate `0` and fails
-        /// with a distinct error if grid coordinate `1` is ever entered.
+        /// with a distinct error if grid coordinate `1` is ever entered. It declares unordered I/O, so that
+        /// simplification keeps it in a body.
         #[derive(Clone, Debug)]
         struct LeakingCopyExtension;
 
@@ -4649,6 +4661,10 @@ mod tests {
             ) -> Result<Vec<ArrayIrType>, TypeError> {
                 let _ = (input_types, region_interfaces);
                 Ok(vec![])
+            }
+
+            fn effects(&self) -> Cow<'_, Effects> {
+                Cow::Owned(Effects::explicit(EffectClasses::single(EffectClass::UnorderedIo)))
             }
         }
 

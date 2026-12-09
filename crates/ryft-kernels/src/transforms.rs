@@ -32,7 +32,9 @@
 //!     output is rejected.
 //!   - Mapped parameters must not have explicit layouts, and scalar prefetched inputs must be specialized first.
 //!   - [`KernelDefinition::batched_inputs`], which derives the batch axes from packed batched inputs, rejects dynamic
-//!     batch extents, because the new grid axis requires a static extent.
+//!     batch extents, because the new grid axis requires a static extent. It also rejects a replicated input of a
+//!     read-write parameter that the body mutates in any way, because every batch item must update its own copy of
+//!     that input, which only an explicit sharing request through [`KernelDefinition::batched`] may waive.
 //!
 //! The batched call and body are rebuilt through their canonical constructors, and the result is requalified by a new
 //! executable proof (i.e., [`VerifiedKernel`]) that checks all transformed accesses.
@@ -42,29 +44,32 @@
 //! [`KernelOperation`] implements [`BatchableOperation`], so a kernel call staged in an ordinary program batches
 //! under the program transforms of `ryft-core`. The implementation rebuilds the complete definition from the call and
 //! its attached body, batches empty launches and zero-input calls at the context's static batch extent so an empty
-//! batch never executes the body, binds the batched call in the parent context, and propagates batch-axis sharding
-//! onto write-only outputs over the mesh of placed inputs. Other kernel operations are only batched as part of their
-//! complete kernel call.
+//! batch never executes the body, broadcasts every replicated input of a mutated read-write parameter to a leading
+//! batch axis whenever a batch is formed (refer to [`KernelDefinition::mutated_inputs`]) so that each batch item
+//! updates its own copy, binds the batched call in the parent context, and propagates batch-axis sharding
+//! onto write-only outputs over the mesh of placed inputs. When every input is replicated and the batch extent is
+//! positive, it binds the unbatched call once instead, and that extent may be symbolic. Other kernel operations are
+//! only batched as part of their complete kernel call.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use ryft_core::{
     Array, ArrayIrBatch, ArrayIrBatchingPolicy, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation,
-    ArrayReferenceTransform, ArrayReferenceTransformIndex, Atom, BatchAxis, BatchableOperation, BatchingContext,
-    BatchingDriver, BatchingError, BroadcastOperation, Context, Dimension, DimensionBounds, DimensionType,
-    EagerContext, FlatProgram, InputRegionProvenance, LogicalMesh, MeshAxisType, Operation, Placeholder,
+    ArrayReferenceTransform, ArrayReferenceTransformIndex, ArrayType, Atom, BatchAxis, BatchableOperation,
+    BatchingContext, BatchingDriver, BatchingError, BroadcastOperation, Context, Dimension, DimensionBounds,
+    DimensionType, EagerContext, FlatProgram, InputRegionProvenance, LogicalMesh, MeshAxisType, Operation, Placeholder,
     ProgramBuilder, ProgramError, ReferenceAccessMode, ReferenceType, RegionId, RegionRef, ReshardOperation, Sharding,
-    ShardingDimension, TypeError, Typed, TypedProgram, Value, rewrite_reference_access_transforms,
+    ShardingDimension, TypeError, Typed, TypedProgram, Value, ValueProjection, rewrite_reference_access_transforms,
     validated_reference_access_descriptors,
 };
 use thiserror::Error;
 
+use crate::authoring::verify_kernel_call;
 use crate::calls::{KernelCallOperation, KernelDefinition, KernelError, KernelParameter};
 use crate::compilation::VerifiedKernel;
 use crate::grids::{Grid, GridAxis};
 use crate::initialization::KernelInitializationError;
-use crate::interpretation::DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS;
 use crate::mappings::{BlockMapping, BoundaryPolicy};
 use crate::operations::{KernelExtension, KernelOperation};
 use crate::validation::KernelParameterAccess;
@@ -115,7 +120,9 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
     ///
     ///   - `batch_size`: Static number of independent items. Zero produces an empty launch.
     ///   - `axes`: Position of the new batch axis in each mapped array, or `None` for a shared parameter.
-    ///   - `maximum_programs`: Enumeration budget for executable qualification when affine proofs do not apply.
+    ///   - `maximum_programs`: Qualification budget of the batched definition, which bounds the grid points that
+    ///     qualification enumerates and the first-or-later cases of carried axes that it analyzes (refer to
+    ///     [`VerifiedKernel::new`]).
     ///
     /// # Errors
     ///
@@ -131,6 +138,20 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
         axes: &[Option<usize>],
         maximum_programs: usize,
     ) -> Result<Self, KernelTransformError> {
+        let definition = self.batched_unverified(batch_size, axes)?;
+        VerifiedKernel::new(&definition, maximum_programs)?;
+        Ok(definition)
+    }
+
+    /// Batches this definition like [`KernelDefinition::batched`] without verifying the batched definition. Callers
+    /// that stage the batched call use this function, because staging verifies that call with
+    /// [`verify_kernel_call`]. That verification leaves a qualification that may exceed the staging budget to the
+    /// consumer of the call, so a batch is accepted whenever its call is accepted when it is staged directly.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`KernelDefinition::batched`] other than [`KernelTransformError::Initialization`].
+    pub fn batched_unverified(&self, batch_size: usize, axes: &[Option<usize>]) -> Result<Self, KernelTransformError> {
         let call = self.operation();
         if axes.len() != call.parameters().len() {
             return Err(unsupported("batch axes must match every kernel parameter"));
@@ -195,19 +216,19 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
             &[ArrayIrType::Dimension(coordinate)],
             &mut rewritten_regions,
         )?;
-        let definition = Self::new(operation, body)?;
-        VerifiedKernel::new(&definition, maximum_programs)?;
-        Ok(definition)
+        Ok(Self::new(operation, body)?)
     }
 
     /// Derives parameter batch axes from canonical packed input carriers and batches the definition with
     /// [`KernelDefinition::batched`], returning the batched definition together with the batch axis of every output.
     ///
-    /// Write-only results acquire a leading batch axis, and read-write results retain the axis of their input. With
-    /// entirely replicated inputs, the definition is qualified with [`VerifiedKernel`] and returned unchanged together
-    /// with replicated result axes. Kernel batching adds a grid axis whose extent is the batch size. This axis requires
-    /// a static extent because the launch has no sealed program boundary to transport a dynamic one. Every batch item
-    /// uses the same statically shaped block windows.
+    /// Write-only results acquire a leading batch axis, and read-write results retain the axis of their input. Unlike
+    /// the explicit axes of [`KernelDefinition::batched`], the derived axes never share a read-write input that the
+    /// body mutates (refer to [`KernelDefinition::mutated_inputs`]), so such an input must already carry a batch axis
+    /// whenever a batch is formed. With entirely replicated inputs, the definition is qualified with [`VerifiedKernel`]
+    /// and returned unchanged together with replicated result axes. Kernel batching adds a grid axis whose extent is
+    /// the batch size. This axis requires a static extent because the launch has no sealed program boundary to
+    /// transport a dynamic one. Every batch item uses the same statically shaped block windows.
     ///
     /// The packed inputs may be placed. Their unbatched types must match the declared input types up to their
     /// shardings, and the batched call accepts the packed inputs as they are, because the parameter types of a kernel
@@ -218,30 +239,42 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
     /// # Parameters
     ///
     ///   - `inputs`: Packed input carriers in outer kernel call input order.
-    ///   - `maximum_programs`: Enumeration budget for executable qualification when affine proofs do not apply.
+    ///   - `maximum_programs`: Qualification budget of the batched definition, which bounds the grid points that
+    ///     qualification enumerates and the first-or-later cases of carried axes that it analyzes (refer to
+    ///     [`VerifiedKernel::new`]).
     ///
     /// # Errors
     ///
     /// Returns [`KernelTransformError::Kernel`] when [`KernelCallOperation::output_types_for`] rejects the unbatched or
     /// packed input types (e.g., because of a signature mismatch, distinct meshes, or an explicit packed layout),
     /// [`KernelTransformError::Unsupported`] when a mapped input is not an ordinary array, has a dynamic batch extent,
-    /// or has a batch extent that differs from that of another input, and otherwise the errors of
+    /// or has a batch extent that differs from that of another input, or when a batch is formed and a read-write
+    /// parameter that the body mutates receives a replicated input, and otherwise the errors of
     /// [`KernelDefinition::batched`] and [`VerifiedKernel::new`].
     pub fn batched_inputs<V: Value<Type = ArrayIrType>>(
         &self,
         inputs: &[ArrayIrBatch<V>],
         maximum_programs: usize,
     ) -> Result<(Self, Vec<Option<usize>>), KernelTransformError> {
-        self.batched_inputs_with_extent(inputs, None, maximum_programs)
+        let (definition, axes) = self.batched_inputs_unverified(inputs, None)?;
+        VerifiedKernel::new(&definition, maximum_programs)?;
+        Ok((definition, axes))
     }
 
-    /// Batches this definition from `inputs`, optionally pinning the batch extent with `explicit_batch_size` when no
-    /// input carries a mapped axis (e.g., for empty launches or zero-input kernel calls).
-    fn batched_inputs_with_extent<V: Value<Type = ArrayIrType>>(
+    /// Batches this definition from `inputs` like [`KernelDefinition::batched_inputs`] without verifying the result
+    /// (refer to [`KernelDefinition::batched_unverified`]), optionally pinning the batch extent with
+    /// `explicit_batch_size` when no input carries a mapped axis (e.g., for empty launches or zero-input kernel
+    /// calls). Batching rules pass the extent that [`prepare_batched_inputs`] returns and stage the result.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`KernelDefinition::batched_inputs`] other than
+    /// [`KernelTransformError::Initialization`], and [`KernelTransformError::Unsupported`] when a mapped input has a
+    /// batch extent other than `explicit_batch_size`.
+    pub fn batched_inputs_unverified<V: Value<Type = ArrayIrType>>(
         &self,
         inputs: &[ArrayIrBatch<V>],
         explicit_batch_size: Option<usize>,
-        maximum_programs: usize,
     ) -> Result<(Self, Vec<Option<usize>>), KernelTransformError> {
         let unbatched_types = inputs.iter().map(ArrayIrBatch::unbatched_type).collect::<Vec<_>>();
         self.operation().output_types_for(&unbatched_types).map_err(KernelError::from)?;
@@ -265,23 +298,27 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
             }
         }
         let Some(batch_size) = batch_size else {
-            VerifiedKernel::new(self, maximum_programs)?;
             return Ok((self.clone(), vec![None; self.operation().output_types().len()]));
         };
         let input_types = inputs.iter().map(|input| input.value().r#type().into_owned()).collect::<Vec<_>>();
-        let mut inputs = inputs.iter();
+        let mut inputs = inputs.iter().zip(self.mutated_inputs());
         let axes = self
             .operation()
             .parameters()
             .iter()
-            .map(|parameter| {
+            .enumerate()
+            .map(|(index, parameter)| {
                 if parameter.access() == KernelParameterAccess::WriteOnly {
-                    Some(0)
-                } else {
-                    inputs.next().unwrap().batch_axis_position()
+                    return Ok(Some(0));
                 }
+                let (input, is_mutated) = inputs.next().unwrap();
+                let axis = input.batch_axis_position();
+                if is_mutated && axis.is_none() {
+                    return Err(unsupported(format!("writable parameter {index} requires a mapped batch axis")));
+                }
+                Ok(axis)
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, _>>()?;
         let output_axes = self
             .operation()
             .parameters()
@@ -289,9 +326,30 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
             .zip(&axes)
             .filter_map(|(parameter, axis)| (parameter.access() != KernelParameterAccess::ReadOnly).then_some(*axis))
             .collect();
-        let batched = self.batched(batch_size, &axes, maximum_programs)?;
+        let batched = self.batched_unverified(batch_size, &axes)?;
         batched.operation().output_types_for(&input_types).map_err(KernelError::from)?;
         Ok((batched, output_axes))
+    }
+
+    /// Returns whether the body mutates the read-write parameter that receives each kernel call input, in call input
+    /// order, including `false` for every trailing scalar prefetched input.
+    ///
+    /// Under batching semantics every batch item updates its own copy of such an input, so batching rules give each
+    /// replicated input marked here a leading batch axis (e.g., with a broadcast) whenever a batch is formed, before
+    /// calling [`KernelDefinition::batched_inputs`], which rejects such inputs when they remain replicated. Read-only
+    /// inputs and unmutated read-write inputs remain shared across batch items.
+    pub fn mutated_inputs(&self) -> Vec<bool> {
+        let call = self.operation();
+        call.parameters()
+            .iter()
+            .enumerate()
+            .filter(|(_, parameter)| parameter.access() != KernelParameterAccess::WriteOnly)
+            .map(|(index, parameter)| {
+                parameter.access() == KernelParameterAccess::ReadWrite
+                    && self.references().parameter(index).unwrap().is_mutated()
+            })
+            .chain(std::iter::repeat_n(false, call.prefetch_types().len()))
+            .collect()
     }
 
     /// Returns whether the parameter at `index` may remain unmapped across parallel batch items without racing.
@@ -539,99 +597,19 @@ where
                 message: format!("kernel operation `{}` must be batched through its complete kernel call", self.name()),
             });
         };
-        let extent_type = context.axis_extent().r#type();
-        let ArrayIrType::Dimension(extent_type) = extent_type.as_ref() else {
-            return Err(TypeError::invalid("batch extent must be a dimension").into());
-        };
-        let Some(batch_size) = extent_type.extent() else {
-            return Err(BatchingError::UnsupportedOperation {
-                message: "kernel batching requires a static extent for the batch grid axis".to_owned(),
-            });
-        };
         let definition =
             KernelDefinition::new(call.clone(), driver.region(0)?.to_program()).map_err(ProgramError::custom)?;
         let unbatched_types = inputs.iter().map(ArrayIrBatch::unbatched_type).collect::<Vec<_>>();
         definition.operation().output_types_for(&unbatched_types)?;
-
-        // Reconcile the context's batch-axis sharding with any sharding carried by the mapped array inputs on their
-        // shared logical mesh.
-        let mut mesh = None::<LogicalMesh>;
-        let mut inferred_axis_sharding = ShardingDimension::Replicated;
-        for input in inputs {
-            let value_type = input.value().r#type();
-            let ArrayIrType::Array(array_type) = value_type.as_ref() else { continue };
-            let Some(sharding) = array_type.sharding() else { continue };
-            if mesh.is_none() {
-                mesh = Some(sharding.mesh().clone());
-            }
-            let Some(position) = input.batch_axis_position() else { continue };
-            let current = &sharding.dimensions()[position];
-            inferred_axis_sharding = match (&inferred_axis_sharding, current) {
-                (folded, current) if folded == current => folded.clone(),
-                (ShardingDimension::Replicated | ShardingDimension::Unconstrained, current) => current.clone(),
-                (folded, ShardingDimension::Replicated | ShardingDimension::Unconstrained) => folded.clone(),
-                (folded, current) => {
-                    return Err(BatchingError::MisalignedBatchAxes {
-                        message: format!("mismatched batch axis sharding: {folded} vs {current}"),
-                    });
-                }
-            };
-        }
-        let axis_sharding = match (context.axis_sharding(), &inferred_axis_sharding) {
-            (ShardingDimension::Replicated, inferred) => inferred.clone(),
-            (explicit, ShardingDimension::Replicated | ShardingDimension::Unconstrained) => explicit.clone(),
-            (explicit, inferred) if explicit == inferred => explicit.clone(),
-            (explicit, inferred) => {
-                return Err(BatchingError::MisalignedBatchAxes {
-                    message: format!(
-                        "the explicit batch axis sharding {explicit} conflicts with the batch axis sharding {inferred} \
-                         of the mapped inputs",
-                    ),
-                });
-            }
-        };
-
-        // On an empty batch, any replicated non-atomic read-write input is broadcast to a leading zero-extent axis so
-        // the batched kernel appends an empty parallel grid axis and never executes its body.
-        let mut prepared_inputs = inputs.to_vec();
-        if batch_size == 0 && call.prefetch_types().is_empty() {
-            let mut input_position = 0;
-            for (parameter_index, parameter) in call.parameters().iter().enumerate() {
-                if parameter.access() == KernelParameterAccess::WriteOnly {
-                    continue;
-                }
-                if parameter.access() == KernelParameterAccess::ReadWrite
-                    && !definition.allows_unmapped_parameter(parameter_index)
-                    && prepared_inputs[input_position].batch_axis().is_replicated()
-                {
-                    let input_type = prepared_inputs[input_position].value().r#type().into_owned();
-                    let ArrayIrType::Array(array_type) = input_type else { unreachable!() };
-                    let batched_type = array_type.batched(0, Dimension::Static(0), axis_sharding.clone())?;
-                    let output_axes = (1..=array_type.rank()).collect::<Vec<_>>();
-                    let broadcasted = context
-                        .parent()
-                        .bind(
-                            ArrayOperation::Broadcast(BroadcastOperation::new(batched_type, output_axes)),
-                            vec![],
-                            std::slice::from_ref(prepared_inputs[input_position].value()),
-                        )?
-                        .remove(0);
-                    prepared_inputs[input_position] = ArrayIrBatch::new(broadcasted, BatchAxis::from_position(0))?;
-                }
-                input_position += 1;
-            }
-        }
-
-        let explicit_batch_size = (batch_size == 0
-            || prepared_inputs.is_empty()
-            || prepared_inputs.iter().any(|input| !input.batch_axis().is_replicated()))
-        .then_some(batch_size);
+        let (prepared_inputs, explicit_batch_size, mesh, axis_sharding) =
+            prepare_batched_inputs(context, &definition, inputs)?;
+        // The batched call is bound directly, so it is verified here like every other staged call.
         let (definition, axes) = definition
-            .batched_inputs_with_extent(
-                &prepared_inputs,
-                explicit_batch_size,
-                DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS,
-            )
+            .batched_inputs_unverified(&prepared_inputs, explicit_batch_size)
+            .and_then(|(definition, axes)| {
+                verify_kernel_call(&definition)?;
+                Ok((definition, axes))
+            })
             .map_err(|error| match error {
                 KernelTransformError::Batching(error) => error,
                 KernelTransformError::Kernel(KernelError::Type(error)) => error.into(),
@@ -700,6 +678,124 @@ where
     }
 }
 
+/// Prepares the packed `inputs` of a call of `definition` for batching it over the batch extent of `context` (refer to
+/// [`BatchingContext::axis_extent`]), for the batching rule of [`KernelOperation`] and for those of the operation
+/// families that embed kernel calls.
+///
+/// The batch-axis sharding is the sharding of [`BatchingContext::axis_sharding`] reconciled with the sharding that the
+/// mapped array inputs carry along their batch axes. A batch is formed when an input is mapped, when the batch may be
+/// empty, or when the call has no inputs, and its grid axis requires a static batch extent. Every batch item then
+/// updates its own copy of each read-write input that the body mutates (refer to
+/// [`KernelDefinition::mutated_inputs`]), so each replicated input of such a parameter is broadcast in the parent
+/// context to a leading batch axis, which the batch-axis sharding places when the input is placed. Calls with scalar
+/// prefetched inputs keep their inputs, because batching rejects them. Otherwise, every input is replicated and the
+/// batch extent is positive, so one unbatched call serves every batch item and the extent may be symbolic.
+///
+/// Returns the prepared inputs, the batch extent that [`KernelDefinition::batched_inputs_unverified`] must use when a
+/// batch is formed (so that an empty batch appends an empty parallel grid axis and never executes the body), the
+/// logical mesh of the first placed array input, and the batch-axis sharding.
+///
+/// # Errors
+///
+/// Returns [`BatchingError::UnsupportedOperation`] when a batch is formed over an extent that is not static,
+/// [`BatchingError::MisalignedBatchAxes`] when the mapped inputs place their batch axes differently from each other or
+/// from the explicit sharding of `context`, and the errors of binding the broadcasts otherwise.
+pub fn prepare_batched_inputs<C, Extension>(
+    context: &BatchingContext<C, ArrayIrBatchingPolicy>,
+    definition: &KernelDefinition<Extension>,
+    inputs: &[ArrayIrBatch<C::Value>],
+) -> Result<(Vec<ArrayIrBatch<C::Value>>, Option<usize>, Option<LogicalMesh>, ShardingDimension), BatchingError>
+where
+    C: Context<Type = ArrayIrType>,
+    C::Constant: ValueProjection<ArrayType, Projected: Value<Type = ArrayType>>,
+    ArrayOperation<<C::Constant as ValueProjection<ArrayType>>::Projected>: Into<C::Operation>,
+    Extension: KernelExtension,
+{
+    let extent_type = context.axis_extent().r#type();
+    let ArrayIrType::Dimension(extent_type) = extent_type.as_ref() else {
+        return Err(TypeError::invalid("batch extent must be a dimension").into());
+    };
+
+    // Reconcile the context's batch-axis sharding with any sharding carried by the mapped array inputs on their
+    // shared logical mesh.
+    let mut mesh = None::<LogicalMesh>;
+    let mut inferred_axis_sharding = ShardingDimension::Replicated;
+    for input in inputs {
+        let value_type = input.value().r#type();
+        let ArrayIrType::Array(array_type) = value_type.as_ref() else { continue };
+        let Some(sharding) = array_type.sharding() else { continue };
+        if mesh.is_none() {
+            mesh = Some(sharding.mesh().clone());
+        }
+        let Some(position) = input.batch_axis_position() else { continue };
+        let current = &sharding.dimensions()[position];
+        inferred_axis_sharding = match (&inferred_axis_sharding, current) {
+            (folded, current) if folded == current => folded.clone(),
+            (ShardingDimension::Replicated | ShardingDimension::Unconstrained, current) => current.clone(),
+            (folded, ShardingDimension::Replicated | ShardingDimension::Unconstrained) => folded.clone(),
+            (folded, current) => {
+                return Err(BatchingError::MisalignedBatchAxes {
+                    message: format!("mismatched batch axis sharding: {folded} vs {current}"),
+                });
+            }
+        };
+    }
+    let axis_sharding = match (context.axis_sharding(), &inferred_axis_sharding) {
+        (ShardingDimension::Replicated, inferred) => inferred.clone(),
+        (explicit, ShardingDimension::Replicated | ShardingDimension::Unconstrained) => explicit.clone(),
+        (explicit, inferred) if explicit == inferred => explicit.clone(),
+        (explicit, inferred) => {
+            return Err(BatchingError::MisalignedBatchAxes {
+                message: format!(
+                    "the explicit batch axis sharding {explicit} conflicts with the batch axis sharding {inferred} of \
+                     the mapped inputs",
+                ),
+            });
+        }
+    };
+
+    // A batch is formed when an input is mapped, when the batch may be empty, or when the call has no inputs, and its
+    // grid axis requires a static extent. Every batch item then updates its own copy of each read-write input that the
+    // body mutates, so replicated inputs of such parameters are broadcast to a leading batch axis. On an empty batch,
+    // the batched kernel thus appends an empty parallel grid axis and never executes its body.
+    let is_batch_formed = extent_type.bounds().lower() == 0
+        || inputs.is_empty()
+        || inputs.iter().any(|input| !input.batch_axis().is_replicated());
+    let batch_size = match extent_type.extent() {
+        Some(batch_size) => is_batch_formed.then_some(batch_size),
+        None if is_batch_formed => {
+            return Err(BatchingError::UnsupportedOperation {
+                message: "kernel batching requires a static extent for the batch grid axis".to_owned(),
+            });
+        }
+        None => None,
+    };
+    let mut prepared_inputs = inputs.to_vec();
+    if let Some(batch_size) = batch_size
+        && definition.operation().prefetch_types().is_empty()
+    {
+        for (input, is_mutated) in prepared_inputs.iter_mut().zip(definition.mutated_inputs()) {
+            if is_mutated && input.batch_axis().is_replicated() {
+                let ArrayIrType::Array(array_type) = input.value().r#type().into_owned() else {
+                    return Err(TypeError::invalid("kernel batching accepts only ordinary array inputs").into());
+                };
+                let batched_type = array_type.batched(0, Dimension::Static(batch_size), axis_sharding.clone())?;
+                let output_axes = (1..=array_type.rank()).collect::<Vec<_>>();
+                let broadcasted = context
+                    .parent()
+                    .bind(
+                        ArrayOperation::Broadcast(BroadcastOperation::new(batched_type, output_axes)),
+                        vec![],
+                        std::slice::from_ref(input.value()),
+                    )?
+                    .remove(0);
+                *input = ArrayIrBatch::new(broadcasted, BatchAxis::from_position(0))?;
+            }
+        }
+    }
+    Ok((prepared_inputs, batch_size, mesh, axis_sharding))
+}
+
 /// Creates a diagnostic for an unsupported transform input contract.
 fn unsupported(message: impl Into<String>) -> KernelTransformError {
     KernelTransformError::Unsupported { message: message.into() }
@@ -715,12 +811,12 @@ mod tests {
         ADD_OPERATION_NAME, AddOperation, ArraySliceAxis, ArrayType, AssertOperation, AssertionError, AttachedRegions,
         Batch, BatchAxisSpecification, BatchedProgram, BatchingTracer, CALL_OPERATION_NAME, COMPARE_OPERATION_NAME,
         CONDITION_OPERATION_NAME, CallOperation, ComparisonDirection, Condition, ConditionOperation,
-        DOT_OPERATION_NAME, DataType, DimensionValue, DimensionVariable, Layout, MeshAxis, NegOperation,
+        DOT_OPERATION_NAME, DataType, DimensionValue, DimensionVariable, EffectClass, Layout, MeshAxis, NegOperation,
         NestedTracingContext, ProgramBatchingOutputAxesPolicy, ProjectedValue, REFERENCE_ADD_UPDATE_OPERATION_NAME,
         REFERENCE_ATOMIC_ADD_UPDATE_OPERATION_NAME, REFERENCE_READ_OPERATION_NAME, REFERENCE_WRITE_OPERATION_NAME,
-        RESHARD_OPERATION_NAME, RecursiveBatchingDriver, ReferenceAtomicAddUpdate, ReferenceRead, ReferenceWrite,
-        ReferenceWriteOperation, SCAN_OPERATION_NAME, ScanOperation, Shape, TiledLayout, Tracer, TracingContext,
-        WHILE_OPERATION_NAME, ZERO_OPERATION_NAME,
+        RESHARD_OPERATION_NAME, RecursiveBatchingDriver, ReferenceAddUpdate, ReferenceAtomicAddUpdate, ReferenceRead,
+        ReferenceWrite, ReferenceWriteOperation, SCAN_OPERATION_NAME, ScanOperation, Shape, TiledLayout, Tracer,
+        TracingContext, WHILE_OPERATION_NAME, ZERO_OPERATION_NAME,
     };
 
     use crate::authoring::{
@@ -728,6 +824,7 @@ mod tests {
         whole_array_parameter, zeros,
     };
     use crate::calls::KERNEL_CALL_OPERATION_NAME;
+    use crate::interpretation::DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS;
     use crate::memory::{
         ASYNC_COPY_OPERATION_NAME, AsyncCopyOperation, MASKED_STORE_OPERATION_NAME, MaskedLoadOperation,
         MaskedStoreOperation, WAIT_OPERATION_NAME, WINDOW_MASK_OPERATION_NAME, WaitOperation, WindowMaskOperation,
@@ -735,6 +832,26 @@ mod tests {
     use crate::operations::NoKernelExtension;
 
     use super::*;
+
+    /// Returns a kernel of `programs` grid points that copies an `f32` vector in place, one element per grid point in
+    /// reverse order. This order has no affine proof, so qualification enumerates the grid.
+    fn reversed_copy_definition(programs: usize) -> KernelDefinition {
+        let call = mapped_call(
+            Grid::new(vec![GridAxis::parallel(programs)]).unwrap(),
+            vec![(
+                ArrayType::new_static(DataType::F32, [programs]),
+                KernelParameterAccess::ReadWrite,
+                ParameterWindow::ElementStarts {
+                    block_shape: vec![1],
+                    boundary: BoundaryPolicy::InBounds,
+                    starts: vec![MappingExpression::Constant(programs - 1) - MappingExpression::GridCoordinate(0)],
+                },
+            )],
+            vec![],
+        )
+        .unwrap();
+        KernelDefinition::trace(call, |(references, _)| references[0].write(&references[0].read()?)).unwrap()
+    }
 
     /// Returns an `f32` array type of the provided static `shape` placed on `dimensions` of a mesh with the explicit
     /// axes `x` and `y` and the manual axis `m`, each of extent 2.
@@ -923,9 +1040,9 @@ mod tests {
             batched.body().to_string(),
             formatdoc! {"
                 lambda %0:ref<i32[1, 2]>, %1:dimension<batch ∈ [0, 2)> .
-                let %2:i32[2] = const [5, 7]
-                    %3:bool[2] = {WINDOW_MASK_OPERATION_NAME} [transforms=[index(axis=0, index=0)]] %0
-                    () = {MASKED_STORE_OPERATION_NAME} [transforms=[index(axis=0, index=0)]] %0 %2 %3
+                let %2:bool[2] = {WINDOW_MASK_OPERATION_NAME} [transforms=[index(axis=0, index=0)]] %0
+                    %3:i32[2] = const [5, 7]
+                    () = {MASKED_STORE_OPERATION_NAME} [transforms=[index(axis=0, index=0)]] %0 %3 %2
                 in ()"},
         );
         assert_eq!(
@@ -1149,9 +1266,9 @@ mod tests {
             batched.body().to_string(),
             formatdoc! {"
                 lambda %0:ref<i32[1, 3]>, %1:ref<i32[1]>, %2:dimension<batch ∈ [0, 2)> .
-                let %3:i32[] = const 0
-                    %4:i64[] = const 0
-                    %5:i64[], %6:ref<i32[1, 3]>, %7:i32[] = {WHILE_OPERATION_NAME} [iteration_bound=3] %4 %0 %3 [
+                let %3:i64[] = const 0
+                    %4:i32[] = const 0
+                    %5:i64[], %6:ref<i32[1, 3]>, %7:i32[] = {WHILE_OPERATION_NAME} [iteration_bound=3] %3 %0 %4 [
                         condition={{
                             lambda %0:i64[], %1:ref<i32[1, 3]>, %2:i32[] .
                             let %3:i64[] = const 3
@@ -1160,12 +1277,12 @@ mod tests {
                         }},
                         body={{
                             lambda %0:i64[], %1:ref<i32[1, 3]>, %2:i32[] .
-                            let %3:i64[] = const 1
-                                %4:i32[] = {REFERENCE_READ_OPERATION_NAME} \
+                            let %3:i32[] = {REFERENCE_READ_OPERATION_NAME} \
                                     [transforms=[index(axis=0, index=0), index(axis=0, index=dynamic)]] %1 %0
-                                %5:i32[] = {ADD_OPERATION_NAME} %2 %4
-                                %6:i64[] = {ADD_OPERATION_NAME} %0 %3
-                            in (%6, %1, %5)
+                                %4:i32[] = {ADD_OPERATION_NAME} %2 %3
+                                %5:i64[] = const 1
+                                %6:i64[] = {ADD_OPERATION_NAME} %0 %5
+                            in (%6, %1, %4)
                         }},
                     ]
                     () = {REFERENCE_WRITE_OPERATION_NAME} [transforms=[index(axis=0, index=0)]] %1 %7
@@ -1204,18 +1321,25 @@ mod tests {
         let input = Array::from_elements(ArrayType::new_static(DataType::I32, [3, 2]), &[1i32, 2, 3, 4, 5, 6]).unwrap();
         let initial = Array::from_elements(vector.clone(), &[10i32, 20]).unwrap();
         let expected = Array::from_elements(vector.clone(), &[19i32, 32]).unwrap();
-        assert_eq!(batched.interpret(vec![input.clone(), initial.clone()], 10), Ok(vec![expected.clone()]));
-        let (from_inputs, output_axes) = definition
-            .batched_inputs(
-                &[
-                    ArrayIrBatch::new(ArrayIrValue::Array(input.clone()), Some(0)).unwrap(),
-                    ArrayIrBatch::replicated(ArrayIrValue::Array(initial.clone())),
-                ],
-                10,
-            )
-            .unwrap();
-        assert_eq!(output_axes, vec![None]);
-        assert_eq!(from_inputs.interpret(vec![input, initial], 10), Ok(vec![expected]));
+        assert_eq!(batched.interpret(vec![input.clone(), initial.clone()], 10), Ok(vec![expected]));
+
+        // Deriving the axes from batched inputs never shares a mutated read-write input, because every batch item
+        // must update its own copy of it.
+        assert_eq!(definition.mutated_inputs(), vec![false, true]);
+        assert_eq!(
+            definition
+                .batched_inputs(
+                    &[
+                        ArrayIrBatch::new(ArrayIrValue::Array(input), Some(0)).unwrap(),
+                        ArrayIrBatch::replicated(ArrayIrValue::Array(initial)),
+                    ],
+                    10,
+                )
+                .unwrap_err(),
+            KernelTransformError::Unsupported {
+                message: "writable parameter 1 requires a mapped batch axis".to_owned()
+            },
+        );
 
         // An unmutated read-write parameter never writes, so sharing it across batch items is also race-free.
         let unmutated: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
@@ -1224,6 +1348,7 @@ mod tests {
         })
         .unwrap();
         assert!(unmutated.batched(2, &[Some(0), None], 10).is_ok());
+        assert_eq!(unmutated.mutated_inputs(), vec![false, false]);
 
         // Mixing reads with atomic accumulations on an unmapped read-write parameter would race across batch items.
         let mixed: KernelDefinition = KernelDefinition::trace(
@@ -1370,6 +1495,28 @@ mod tests {
                     "operation `{SCAN_OPERATION_NAME}` forwards a mapped reference input through an aliased output",
                 ),
         ));
+    }
+
+    #[test]
+    fn test_kernel_definition_batched_unverified() {
+        // Two batch items of 5,001 enumerated programs exceed the staging budget, so the proof of `batched` runs out
+        // of it. The unverified batch declares an assertion for that overrun, like every such call, so it is accepted
+        // where it is staged, and a consumer with a larger budget completes its qualification.
+        let programs = DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS / 2 + 1;
+        let definition = reversed_copy_definition(programs);
+        assert!(!definition.operation().effects().classes().contains(EffectClass::OrderedAssertion));
+        assert_eq!(
+            definition.batched(2, &[Some(0)], DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS).map(|_| ()),
+            Err(KernelTransformError::Initialization(KernelInitializationError::QualificationLimit {
+                programs: 2 * programs,
+                maximum: DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS,
+            })),
+        );
+        let batched = definition.batched_unverified(2, &[Some(0)]).unwrap();
+        assert!(batched.operation().effects().classes().contains(EffectClass::OrderedAssertion));
+        assert_eq!(verify_kernel_call(&batched), Ok(()));
+        assert_eq!(VerifiedKernel::new(&batched, 2 * programs).map(|_| ()), Ok(()));
+        assert_eq!(definition.batched(2, &[Some(0)], 2 * programs).map(|_| ()), Ok(()));
     }
 
     #[test]
@@ -1630,22 +1777,124 @@ mod tests {
                 ),
         ));
 
-        // A dynamic batch extent in `BatchingContext` is rejected before reconstructing the kernel.
-        let dynamic_extent = DimensionVariable::new("items", DimensionBounds::new(0, Some(5)).unwrap());
+        // A symbolic batch extent in `BatchingContext` that may be empty forms a batch even when every input is
+        // replicated, and the batch grid axis requires a static extent.
+        let symbolic_input_types = |lower: usize| {
+            let extent = DimensionVariable::new("items", DimensionBounds::new(lower, Some(5)).unwrap());
+            vec![ArrayIrType::Dimension(DimensionType::from(Dimension::Dynamic(extent))), scalar.clone().into()]
+        };
         TracingContext::<ArrayIrValue<Array>, KernelOperation>::trace(
             |inputs: Vec<_>| {
                 let dynamic_context =
                     BatchingContext::<_, ArrayIrBatchingPolicy>::new(inputs[0].context().clone(), inputs[0].clone());
+                let replicated = ArrayIrBatch::new(inputs[1].clone(), None).unwrap();
+                let batched = KernelOperation::Call(definition.operation().clone()).batch(
+                    &dynamic_context,
+                    &driver,
+                    &[replicated],
+                );
                 assert!(matches!(
-                    KernelOperation::Call(definition.operation().clone()).batch(&dynamic_context, &driver, &[]),
+                    batched,
                     Err(BatchingError::UnsupportedOperation { message })
                         if message == "kernel batching requires a static extent for the batch grid axis",
                 ));
                 Ok(Vec::<Tracer<TracingContext<ArrayIrValue<Array>, KernelOperation>>>::new())
             },
-            vec![ArrayIrType::Dimension(DimensionType::from(Dimension::Dynamic(dynamic_extent)))],
+            symbolic_input_types(0),
         )
         .unwrap();
+
+        // A positive symbolic batch extent needs no batch grid axis when every input is replicated, so the unbatched
+        // call is bound once and its result is replicated.
+        TracingContext::<ArrayIrValue<Array>, KernelOperation>::trace(
+            |inputs: Vec<_>| {
+                let dynamic_context =
+                    BatchingContext::<_, ArrayIrBatchingPolicy>::new(inputs[0].context().clone(), inputs[0].clone());
+                let replicated = ArrayIrBatch::new(inputs[1].clone(), None).unwrap();
+                let outputs = KernelOperation::Call(definition.operation().clone())
+                    .batch(&dynamic_context, &driver, &[replicated])
+                    .unwrap();
+                assert_eq!(outputs.len(), 1);
+                assert_eq!(outputs[0].batch_axis_position(), None);
+                assert_eq!(outputs[0].value().r#type().as_ref(), &ArrayIrType::from(scalar.clone()));
+                Ok(vec![outputs[0].value().clone()])
+            },
+            symbolic_input_types(1),
+        )
+        .unwrap();
+    }
+
+    /// Batches a call of `definition`, whose parameters are a read-only `i32[2]` input and a read-write `i32[2]`
+    /// accumulator, over the mapped input `[[1, 2], [3, 4], [5, 6]]` and the replicated accumulator `[10, 20]`.
+    fn batch_replicated_accumulator(
+        definition: &KernelDefinition,
+    ) -> Result<Vec<ArrayIrBatch<ArrayIrValue<Array>>>, BatchingError> {
+        let parent = EagerContext::<ArrayIrValue<Array>, KernelOperation>::new();
+        let context = BatchingContext::<_, ArrayIrBatchingPolicy>::new(
+            parent,
+            ArrayIrValue::Dimension(DimensionValue::constant(3).unwrap()),
+        );
+        let callees = [Arc::new(definition.body().clone())];
+        let regions = AttachedRegions::Callees(&callees);
+        let driver = RecursiveBatchingDriver::new(&regions);
+        let input = Array::from_elements(ArrayType::new_static(DataType::I32, [3, 2]), &[1i32, 2, 3, 4, 5, 6]).unwrap();
+        let accumulator = Array::vector(vec![10i32, 20]).unwrap();
+        KernelOperation::Call(definition.operation().clone()).batch(
+            &context,
+            &driver,
+            &[
+                ArrayIrBatch::new(ArrayIrValue::Array(input), Some(0)).unwrap(),
+                ArrayIrBatch::replicated(ArrayIrValue::Array(accumulator)),
+            ],
+        )
+    }
+
+    #[test]
+    fn test_kernel_operation_batch_replicated_atomic_read_write() {
+        // Every batch item accumulates atomically into its own copy of the replicated accumulator.
+        let vector = ArrayType::new_static(DataType::I32, [2]);
+        let definition: KernelDefinition = KernelDefinition::trace(
+            KernelCallOperation::new(
+                Grid::new(vec![]).unwrap(),
+                vec![
+                    whole_array_parameter(vector.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+                    whole_array_parameter(vector, KernelParameterAccess::ReadWrite).unwrap(),
+                ],
+            )
+            .unwrap(),
+            |(references, _)| references[1].atomic_add_update(&references[0].read()?),
+        )
+        .unwrap();
+        let expected =
+            Array::from_elements(ArrayType::new_static(DataType::I32, [3, 2]), &[11i32, 22, 13, 24, 15, 26]).unwrap();
+        assert_eq!(
+            batch_replicated_accumulator(&definition),
+            Ok(vec![ArrayIrBatch::new(ArrayIrValue::Array(expected), Some(0)).unwrap()]),
+        );
+    }
+
+    #[test]
+    fn test_kernel_operation_batch_replicated_read_write() {
+        // Every batch item updates its own copy of the replicated accumulator non-atomically.
+        let vector = ArrayType::new_static(DataType::I32, [2]);
+        let definition: KernelDefinition = KernelDefinition::trace(
+            KernelCallOperation::new(
+                Grid::new(vec![]).unwrap(),
+                vec![
+                    whole_array_parameter(vector.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+                    whole_array_parameter(vector, KernelParameterAccess::ReadWrite).unwrap(),
+                ],
+            )
+            .unwrap(),
+            |(references, _)| references[1].add_update(&references[0].read()?),
+        )
+        .unwrap();
+        let expected =
+            Array::from_elements(ArrayType::new_static(DataType::I32, [3, 2]), &[11i32, 22, 13, 24, 15, 26]).unwrap();
+        assert_eq!(
+            batch_replicated_accumulator(&definition),
+            Ok(vec![ArrayIrBatch::new(ArrayIrValue::Array(expected), Some(0)).unwrap()]),
+        );
     }
 
     #[test]
@@ -1757,6 +2006,40 @@ mod tests {
             )
             .unwrap();
         assert_eq!(eager_output, ArrayIrValue::Array(Array::from_elements(packed_type, &[11i32, 11]).unwrap()));
+    }
+
+    #[test]
+    fn test_kernel_operation_batch_beyond_staging_budget() {
+        // Batching a call stages its batched call, so it accepts every batch whose call staging accepts. A batched
+        // call whose qualification may exceed the staging budget declares an assertion and is left to its consumer,
+        // whether the batch adds the grid points (two items of 5,001 programs) or leaves the call as it is (a
+        // replicated input of 10,001 programs).
+        let batch = |programs: usize, axis: BatchAxis| {
+            let definition = reversed_copy_definition(programs);
+            let vector = ArrayType::new_static(DataType::F32, [programs]);
+            let packed =
+                if axis.is_replicated() { vector.clone() } else { ArrayType::new_static(DataType::F32, [2, programs]) };
+            TracingContext::<ArrayIrValue<Array>, KernelOperation>::trace(
+                |inputs: Vec<_>| {
+                    let parent = inputs[0].context().clone();
+                    let extent = parent.lift(ArrayIrValue::Dimension(DimensionValue::constant(2)?))?;
+                    let context = BatchingContext::<_, ArrayIrBatchingPolicy>::new(parent, extent);
+                    let tracer = BatchingTracer::new(context, ArrayIrBatch::new(inputs[0].clone(), axis)?);
+                    let outputs = KernelCall::call_kernel(&definition, &[ProjectedValue::new(tracer, vector.clone())])?;
+                    Ok(vec![outputs[0].clone().into_value().into_batch().into_value()])
+                },
+                vec![ArrayIrType::Array(packed.clone())],
+            )
+            .map(|(output_types, program)| {
+                let has_assertion = program.effects().classes().contains(EffectClass::OrderedAssertion);
+                (output_types == vec![ArrayIrType::Array(packed)], has_assertion)
+            })
+        };
+        let maximum = DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS;
+        assert_eq!(batch(maximum / 2, BatchAxis::from_position(0)), Ok((true, false)));
+        assert_eq!(batch(maximum / 2 + 1, BatchAxis::from_position(0)), Ok((true, true)));
+        assert_eq!(batch(maximum, BatchAxis::replicated()), Ok((true, false)));
+        assert_eq!(batch(maximum + 1, BatchAxis::replicated()), Ok((true, true)));
     }
 
     #[test]

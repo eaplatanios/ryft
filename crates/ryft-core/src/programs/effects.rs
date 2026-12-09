@@ -641,8 +641,8 @@ impl EffectsSummary {
     };
 
     /// [`EffectsSummary`] of an application that carries [deferred work](Effects#deferred-work) and nothing else (e.g.,
-    /// the obligation that an effectful [`RegionRole::DeferredRule`](crate::RegionRole::DeferredRule) region places on
-    /// its owning [`Operation`](crate::Operation)).
+    /// the obligation that a [`RegionRole::DeferredRule`](crate::RegionRole::DeferredRule) region with observable
+    /// effects places on its owning [`Operation`](crate::Operation)).
     pub const DEFERRED_WORK: EffectsSummary = EffectsSummary {
         classes: EffectClasses::NONE,
         has_observable_effects_when_unused: false,

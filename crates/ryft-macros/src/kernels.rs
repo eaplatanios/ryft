@@ -6,6 +6,7 @@ use syn::spanned::Spanned;
 use syn::visit::Visit;
 
 use crate::helpers::attributes::Attribute;
+use crate::helpers::idents::same_name;
 use crate::helpers::symbols::Symbol;
 
 // TODO(eaplatanios): Review from here onwards.
@@ -134,8 +135,8 @@ const KEEP_DIMS_REDUCTION_FUNCTIONS: [(&str, &str); 9] = [
 /// the kernel is traced. Refer to the documentation of the `kernel` attribute in the crate root for information on
 /// how to use it.
 pub(crate) struct KernelCodeGenerator {
-    /// [`syn::Path`] of the kernel namespace (i.e., `ryft::kernels` unless overridden by the `crate = "..."` argument),
-    /// through which generated code names the kernel API.
+    /// [`syn::Path`] of the kernel namespace (i.e., `::ryft::kernels` unless overridden by the `crate = "..."`
+    /// argument), through which generated code names the kernel API.
     kernels: syn::Path,
 
     /// Path of `ryft-core`, which generated code reaches through the hidden `__private::core` re-export of the kernel
@@ -170,12 +171,12 @@ impl KernelCodeGenerator {
     /// }
     /// ```
     ///
-    /// expands to the following items, where `core` stands for `ryft::kernels::__private::core`, the type checks of
+    /// expands to the following items, where `core` stands for `::ryft::kernels::__private::core`, the type checks of
     /// the arguments are elided, and `scope(...)` stands for the provenance scope of the source location of each
     /// lowered expression.
     ///
     /// ```ignore
-    /// pub fn copy<__KernelValue: ryft::kernels::KernelCall>(
+    /// pub fn copy<__KernelValue: ::ryft::kernels::KernelCall>(
     ///     input: &__KernelValue,
     /// ) -> ::core::result::Result<__KernelValue, core::programs::ProgramError> {
     ///     let __kernel_input_type = core::programs::Typed::r#type(input)
@@ -184,7 +185,7 @@ impl KernelCodeGenerator {
     ///         .map_err(core::programs::TypeError::from)?;
     ///     let __kernel_definition = copy::definition(&__kernel_input_type)
     ///         .map_err(core::programs::ProgramError::custom)?;
-    ///     let mut __kernel_outputs = <__KernelValue as ryft::kernels::KernelCall>::call_kernel(
+    ///     let mut __kernel_outputs = <__KernelValue as ::ryft::kernels::KernelCall>::call_kernel(
     ///         &__kernel_definition,
     ///         &[input.clone()],
     ///     )?;
@@ -197,16 +198,16 @@ impl KernelCodeGenerator {
     ///
     ///     pub fn definition(
     ///         input: &core::arrays::ArrayType,
-    ///     ) -> ::core::result::Result<ryft::kernels::KernelDefinition, ryft::kernels::KernelError> {
+    ///     ) -> ::core::result::Result<::ryft::kernels::KernelDefinition, ::ryft::kernels::KernelError> {
     ///         // ...
     ///         let __kernel_output_type = core::arrays::ArrayType::new_static(
     ///             core::arrays::DataType::F32,
-    ///             [ryft::kernels::__private::static_extent(input, 0usize)?],
+    ///             [::ryft::kernels::__private::static_extent(input, 0usize)?],
     ///         )
     ///         .with_memory(input.memory());
     ///         let __kernel_operation = { /* Whole-array parameters on a rank-0 grid. */ };
     ///         let __kernel_input_metadata = input;
-    ///         ryft::kernels::KernelDefinition::trace_with_prefetch(
+    ///         ::ryft::kernels::KernelDefinition::trace_with_prefetch(
     ///             __kernel_operation,
     ///             |(__kernel_references, __kernel_coordinates, __kernel_prefetched)| {
     ///                 use core::contexts::Context as _;
@@ -257,7 +258,7 @@ impl KernelCodeGenerator {
         Self { kernels, core, requirement, grid, parameters }
     }
 
-    /// Extracts the kernel namespace path from the `crate = "..."` argument, which defaults to `ryft::kernels`, the
+    /// Extracts the kernel namespace path from the `crate = "..."` argument, which defaults to `::ryft::kernels`, the
     /// shape requirement from the `requires = ...` argument, and the grid axes from the `grid(...)` argument.
     /// Each [`GridAxis`] is written as `name = extent`, `name = parallel(extent)`, or
     /// `name = sequential(extent)`, where `extent` is shape metadata, and grid axis names must be unique.
@@ -307,7 +308,7 @@ impl KernelCodeGenerator {
                 .error("unsupported `kernel` argument (expected `crate = \"...\"`, `requires = ...`, or `grid(...)`)")),
         });
         parser.parse2(attributes)?;
-        Ok((kernels.get().unwrap_or_else(|| syn::parse_quote!(ryft::kernels)), requirement.get(), grid))
+        Ok((kernels.get().unwrap_or_else(|| syn::parse_quote!(::ryft::kernels)), requirement.get(), grid))
     }
 
     /// Validates that the signature of the kernel function is safe, synchronous, and non-generic, and that the function
@@ -1024,29 +1025,29 @@ impl KernelCodeGenerator {
     }
 
     /// Generates the `MappingExpression` of one block index or element start of a parameter window, which consists of
-    /// grid axis names, `prefetch` parameter names, integer literals, and shape metadata, combined with `+`, `-`, `*`,
-    /// `/`, `%`, `min`, `max`, and `saturating_sub`. Integer literals and shape metadata become constants.
+    /// grid axis names, `prefetch` parameter names, integer literals, and shape metadata (e.g., named constants),
+    /// combined with `+`, `-`, `*`, `/`, `%`, `min`, `max`, and `saturating_sub`. Integer literals and shape metadata
+    /// become constants.
     fn generate_mapping(&self, expression: &syn::Expr) -> syn::Result<TokenStream> {
         let kernels = &self.kernels;
+        let name = identifier(expression);
         match expression {
             syn::Expr::Paren(syn::ExprParen { expr, .. }) | syn::Expr::Group(syn::ExprGroup { expr, .. }) => {
                 let expression = self.generate_mapping(expr)?;
                 Ok(quote!((#expression)))
             }
-            syn::Expr::Path(_) => {
-                let Some(name) = identifier(expression) else {
-                    return Err(syn::Error::new_spanned(expression, "unsupported kernel mapping expression"));
-                };
-                if let Some(axis) = self.axes().iter().position(|axis| same_name(&axis.name, &name)) {
-                    return Ok(quote!(#kernels::MappingExpression::GridCoordinate(#axis)));
-                }
-                if let Some(prefetch) = self.prefetches().position(|parameter| same_name(&parameter.name, &name)) {
-                    return Ok(quote!(#kernels::MappingExpression::Prefetch(#prefetch)));
-                }
-                Err(syn::Error::new_spanned(
-                    expression,
-                    format!("unknown grid axis or `prefetch` parameter `{name}` in kernel mapping expression"),
-                ))
+            syn::Expr::Path(_)
+                if let Some(axis) =
+                    name.as_ref().and_then(|name| self.axes().iter().position(|axis| same_name(&axis.name, name))) =>
+            {
+                Ok(quote!(#kernels::MappingExpression::GridCoordinate(#axis)))
+            }
+            syn::Expr::Path(_)
+                if let Some(prefetch) = name
+                    .as_ref()
+                    .and_then(|name| self.prefetches().position(|parameter| same_name(&parameter.name, name))) =>
+            {
+                Ok(quote!(#kernels::MappingExpression::Prefetch(#prefetch)))
             }
             syn::Expr::Binary(binary) => {
                 if !matches!(
@@ -1085,7 +1086,8 @@ impl KernelCodeGenerator {
     /// arrays, argument extents written as `argument.shape()[axis]`, integer arithmetic (`+`, `-`, `*`, `/`, `%`,
     /// `div_ceil`, `min`, `max`, and `saturating_sub`), comparisons, and logical conjunctions and disjunctions, so
     /// that it cannot run host callbacks. Argument extents are read from the argument types, and every axis must be
-    /// an integer literal below the declared rank of its argument.
+    /// an integer literal below the declared rank of its argument. Arithmetic that overflows or divides by zero returns
+    /// an error instead of panicking.
     ///
     /// # Parameters
     ///
@@ -1137,25 +1139,24 @@ impl KernelCodeGenerator {
                 let left = self.generate_shape(&binary.left, traced)?;
                 let right = self.generate_shape(&binary.right, traced)?;
                 let operator = &binary.op;
-                if !matches!(
-                    operator,
-                    syn::BinOp::Add(_)
-                        | syn::BinOp::Sub(_)
-                        | syn::BinOp::Mul(_)
-                        | syn::BinOp::Div(_)
-                        | syn::BinOp::Rem(_)
-                        | syn::BinOp::Eq(_)
-                        | syn::BinOp::Ne(_)
-                        | syn::BinOp::Lt(_)
-                        | syn::BinOp::Le(_)
-                        | syn::BinOp::Gt(_)
-                        | syn::BinOp::Ge(_)
-                        | syn::BinOp::And(_)
-                        | syn::BinOp::Or(_)
-                ) {
-                    return Err(syn::Error::new_spanned(operator, "unsupported shape metadata operator"));
-                }
-                Ok(quote!(#left #operator #right))
+                let arithmetic = match operator {
+                    syn::BinOp::Add(_) => '+',
+                    syn::BinOp::Sub(_) => '-',
+                    syn::BinOp::Mul(_) => '*',
+                    syn::BinOp::Div(_) => '/',
+                    syn::BinOp::Rem(_) => '%',
+                    syn::BinOp::Eq(_)
+                    | syn::BinOp::Ne(_)
+                    | syn::BinOp::Lt(_)
+                    | syn::BinOp::Le(_)
+                    | syn::BinOp::Gt(_)
+                    | syn::BinOp::Ge(_)
+                    | syn::BinOp::And(_)
+                    | syn::BinOp::Or(_) => return Ok(quote!(#left #operator #right)),
+                    _ => return Err(syn::Error::new_spanned(operator, "unsupported shape metadata operator")),
+                };
+                let call = quote!(#kernels::__private::shape_arithmetic(#left, #arithmetic, #right));
+                Ok(self.generate_shape_result(call, traced))
             }
             syn::Expr::Index(index) => self.generate_shape_extent(index, traced),
             syn::Expr::MethodCall(call)
@@ -1710,10 +1711,7 @@ impl KernelCodeGenerator {
                     return Err(syn::Error::new_spanned(name, "tile views can only be loaded"));
                 }
                 if scope.slice(name).is_some() {
-                    return Err(syn::Error::new_spanned(
-                        name,
-                        "kernel slices only support `load`, `store`, `accumulate`, and `atomic_accumulate`",
-                    ));
+                    return Err(syn::Error::new_spanned(name, SLICE_ACCESSES));
                 }
                 Ok(quote!(#name.clone()))
             }
@@ -1756,8 +1754,8 @@ impl KernelCodeGenerator {
     /// `left.dot_into::<T>(right)`, the shape manipulations `reshape`, `transpose`, `broadcast`, and `reverse`, the
     /// reductions with literal axes, and the elementwise math capabilities). Calls on a [`TileView`] or a
     /// [`SliceView`] are lowered as accesses of the view. Stores into a tiled output write the tile of the current
-    /// program, `load()` is rejected on a parameter with a masked window, and the fill literals of masked accesses of
-    /// a parameter take the element type of that parameter.
+    /// program, `load()` is rejected on a parameter with a masked window, and the fill literals of masked accesses
+    /// take the element type of the accessed reference.
     fn generate_method_call(&self, call: &syn::ExprMethodCall, scope: &Scope) -> syn::Result<TokenStream> {
         let Self { kernels, core, .. } = self;
         if call.method == "dot_into" {
@@ -1821,10 +1819,7 @@ impl KernelCodeGenerator {
             return self.generate_slice_access(call, &view, scope);
         }
         if method == "slice" {
-            return Err(syn::Error::new_spanned(
-                call,
-                "kernel slices only support `load`, `store`, `accumulate`, and `atomic_accumulate`",
-            ));
+            return Err(syn::Error::new_spanned(call, SLICE_ACCESSES));
         }
         if matches!(method.as_str(), "min" | "max" | "saturating_sub")
             && self.is_dimension_expression(&call.receiver, scope)
@@ -1846,22 +1841,6 @@ impl KernelCodeGenerator {
                 ),
             ));
         }
-        // Fill literals take the element type of the parameter that they fill, and otherwise their own type.
-        let fill = |argument: &syn::Expr| -> syn::Result<(Option<TokenStream>, TokenStream)> {
-            if !is_scalar_literal(argument) {
-                return Err(syn::Error::new_spanned(argument, "kernel fill values require a scalar literal"));
-            }
-            let Some(parameter) = parameter else {
-                return Ok((None, quote!(#argument)));
-            };
-            let element = parameter.element_type(core)?;
-            let value = if parameter.is_primitive_element() {
-                quote!(#argument)
-            } else {
-                self.generate_converted_scalar(&element, argument)
-            };
-            Ok((Some(quote!(::<#element, _>)), value))
-        };
         let receiver = self.generate_value(&call.receiver, scope)?;
         let values = |indices: &[usize]| {
             indices
@@ -1869,24 +1848,35 @@ impl KernelCodeGenerator {
                 .map(|&index| self.generate_value(&call.args[index], scope))
                 .collect::<syn::Result<Vec<_>>>()
         };
+        // Generates the call of the masked access `function` on the receiver with `arguments` and the fill literal
+        // `fill`. The access converts the fill to the element type of its referent where it is staged, whatever the
+        // receiver is. An unsuffixed fill is passed as a `ScalarLiteral`, which that conversion reads by its spelling,
+        // and every other fill has its own type.
+        let masked = |function: &str, arguments: &[TokenStream], fill: &syn::Expr| -> syn::Result<TokenStream> {
+            if !is_scalar_literal(fill) {
+                return Err(syn::Error::new_spanned(fill, "kernel fill values require a scalar literal"));
+            }
+            let function = format_ident!("{function}");
+            if let Some(parameter) = parameter {
+                // Reports a parameter whose data type has no scalar elements where the fill is written.
+                parameter.element_type(core)?;
+            }
+            let fill = match unsuffixed_literal(fill) {
+                Some((kind, spelling)) => {
+                    let kind = format_ident!("{kind}");
+                    quote!(#kernels::__private::ScalarLiteral::#kind(#spelling))
+                }
+                None => quote!(#fill),
+            };
+            Ok(quote!(#kernels::#function(&__kernel_context, &(#receiver), #(&(#arguments),)* #fill)?))
+        };
         match method.as_str() {
             "load" => Ok(quote!(#core::operations::ReferenceRead::read(&(#receiver))?)),
-            "load_or" => {
-                let (element, fill) = fill(&call.args[0])?;
-                Ok(quote!(#kernels::masked_load_or #element(&__kernel_context, &(#receiver), #fill)?))
-            }
-            "load_where" => {
-                let [mask] = values(&[0])?.try_into().unwrap();
-                let (element, fill) = fill(&call.args[1])?;
-                Ok(quote!(#kernels::masked_load #element(&__kernel_context, &(#receiver), &(#mask), #fill)?))
-            }
+            "load_or" => masked("masked_load_or", &[], &call.args[0]),
+            "load_where" => masked("masked_load", &values(&[0])?, &call.args[1]),
             "store" => {
                 let [value] = values(&[0])?.try_into().unwrap();
-                if parameter.is_some_and(|parameter| matches!(parameter.window, Window::Tiled(_))) {
-                    Ok(quote!(#kernels::tile_store(&__kernel_context, &(#receiver), &(#value))?))
-                } else {
-                    Ok(quote!(#core::operations::ReferenceWrite::write(&(#receiver), &(#value))?))
-                }
+                Ok(quote!(#core::operations::ReferenceWrite::write(&(#receiver), &(#value))?))
             }
             "store_where" => {
                 let [value, mask] = values(&[0, 1])?.try_into().unwrap();
@@ -1896,13 +1886,7 @@ impl KernelCodeGenerator {
                 let [value] = values(&[0])?.try_into().unwrap();
                 Ok(quote!(#core::operations::ReferenceSwap::swap(&(#receiver), &(#value))?))
             }
-            "swap_where" => {
-                let [value, mask] = values(&[0, 1])?.try_into().unwrap();
-                let (element, fill) = fill(&call.args[2])?;
-                Ok(quote! {
-                    #kernels::masked_swap #element(&__kernel_context, &(#receiver), &(#value), &(#mask), #fill)?
-                })
-            }
+            "swap_where" => masked("masked_swap", &values(&[0, 1])?, &call.args[2]),
             "window_mask" => Ok(quote!(#kernels::window_mask(&__kernel_context, &(#receiver))?)),
             "accumulate" => {
                 let [value] = values(&[0])?.try_into().unwrap();
@@ -2015,10 +1999,9 @@ impl KernelCodeGenerator {
                     )?.remove(0)
                 })
             }
-            "clamp" => {
-                let [minimum, maximum] = values(&[0, 1])?.try_into().unwrap();
-                Ok(self.generate_elementwise("Clamp", vec![receiver, minimum, maximum]))
-            }
+            "clamp" => self.generate_operands(&[&call.receiver, &call.args[0], &call.args[1]], scope, |inputs| {
+                self.generate_elementwise("Clamp", inputs)
+            }),
             "round_with_method" => {
                 let argument = ungroup(&call.args[0]);
                 let syn::Expr::Path(syn::ExprPath { qself: None, path, .. }) = argument else {
@@ -2109,14 +2092,13 @@ impl KernelCodeGenerator {
                         )?.remove(0)
                     }));
                 }
-                let (variant, arguments) = match UNARY_FUNCTIONS.iter().find(|(name, _)| *name == method) {
-                    Some((_, variant)) => (variant, Vec::new()),
-                    None => {
-                        let (_, variant) = BINARY_FUNCTIONS.iter().find(|(name, _)| *name == method).unwrap();
-                        (variant, values(&[0])?)
-                    }
-                };
-                Ok(self.generate_elementwise(variant, std::iter::once(receiver).chain(arguments).collect()))
+                if let Some((_, variant)) = UNARY_FUNCTIONS.iter().find(|(name, _)| *name == method) {
+                    return Ok(self.generate_elementwise(variant, vec![receiver]));
+                }
+                let (_, variant) = BINARY_FUNCTIONS.iter().find(|(name, _)| *name == method).unwrap();
+                self.generate_operands(&[&call.receiver, &call.args[0]], scope, |inputs| {
+                    self.generate_elementwise(variant, inputs)
+                })
             }
         }
     }
@@ -2139,11 +2121,10 @@ impl KernelCodeGenerator {
             if !is_scalar_literal(argument) {
                 return Err(syn::Error::new_spanned(argument, "kernel fill values require a scalar literal"));
             }
+            let scalar = self.generate_scalar(argument, &quote!(__kernel_referent.data_type()));
             Ok(quote!({
-                let __kernel_scalar = #core::arrays::Array::scalar(#argument)?
-                    .converted_to(__kernel_referent.data_type())?;
-                let __kernel_scalar_type = __kernel_scalar
-                    .r#type()
+                let __kernel_scalar = #scalar.converted_to(__kernel_referent.data_type())?;
+                let __kernel_scalar_type = #core::programs::Typed::r#type(&__kernel_scalar)
                     .into_owned()
                     .with_memory(__kernel_referent.memory());
                 let __kernel_scalar = __kernel_context.lift(#core::arrays::ArrayIrValue::Array(
@@ -2309,10 +2290,7 @@ impl KernelCodeGenerator {
             "accumulate" => quote!(ReferenceAddUpdate::add_update),
             "atomic_accumulate" => quote!(ReferenceAtomicAddUpdate::atomic_add_update),
             _ => {
-                return Err(syn::Error::new_spanned(
-                    call,
-                    "kernel slices only support `load`, `store`, `accumulate`, and `atomic_accumulate`",
-                ));
+                return Err(syn::Error::new_spanned(call, SLICE_ACCESSES));
             }
         };
         let value = self.generate_value(&call.args[0], scope)?;
@@ -2484,14 +2462,17 @@ impl KernelCodeGenerator {
                 }))
             }
             _ => {
-                let [mask, on_true, on_false] = call
-                    .args
-                    .iter()
-                    .map(|argument| self.generate_value(argument, scope))
-                    .collect::<syn::Result<Vec<_>>>()?
-                    .try_into()
-                    .unwrap();
-                Ok(quote!(#kernels::select(&__kernel_context, &(#mask), &(#on_true), &(#on_false))?))
+                // The predicate is bound before the value inputs, because a value input that is not a literal is
+                // lowered before the literals that take its type, and the predicate must still be evaluated first.
+                let mask = self.generate_value(&call.args[0], scope)?;
+                let selection = self.generate_operands(&[&call.args[1], &call.args[2]], scope, |inputs| {
+                    let (on_true, on_false) = (&inputs[0], &inputs[1]);
+                    quote!(<_ as #core::operations::Select>::select(&__kernel_predicate, &(#on_true), &(#on_false))?)
+                })?;
+                Ok(quote!({
+                    let __kernel_predicate = #mask;
+                    #selection
+                }))
             }
         }
     }
@@ -2534,9 +2515,9 @@ impl KernelCodeGenerator {
                 scope,
             );
         }
-        let left = self.generate_value(&binary.left, scope)?;
-        let right = self.generate_value(&binary.right, scope)?;
-        Ok(self.generate_elementwise(variant, vec![left, right]))
+        self.generate_operands(&[&binary.left, &binary.right], scope, |inputs| {
+            self.generate_elementwise(variant, inputs)
+        })
     }
 
     /// Generates the lowering of `min`, `max`, or `saturating_sub` on a first-class `Dimension` receiver.
@@ -2623,9 +2604,9 @@ impl KernelCodeGenerator {
     }
 
     /// Generates the lowering of `left op right`, where `op` is one of `==`, `!=`, `<`, `<=`, `>`, and `>=`, into a
-    /// comparison through `compare`. A dimension expression compared with an integer literal on either side is
-    /// compared as a dimension with a constant through `compare_dimension` (e.g., `k == 0`), which is the form of the
-    /// first step predicates that kernel initialization recognizes.
+    /// comparison through the `Compare` capability. A dimension expression compared with an integer literal on either
+    /// side is compared as a dimension with a constant through `compare_dimension` (e.g., `k == 0`), which is the form
+    /// of the first step predicates that kernel initialization recognizes.
     fn generate_comparison(&self, binary: &syn::ExprBinary, scope: &Scope) -> syn::Result<TokenStream> {
         let Self { kernels, core, .. } = self;
         let (direction, mirrored) = match binary.op {
@@ -2659,16 +2640,16 @@ impl KernelCodeGenerator {
                 )?
             });
         }
-        let left = self.generate_value(&binary.left, scope)?;
-        let right = self.generate_value(&binary.right, scope)?;
         let direction = format_ident!("{}", direction);
-        Ok(quote! {
-            #kernels::compare(
-                &__kernel_context,
-                &(#left),
-                &(#right),
-                #core::operations::ComparisonDirection::#direction,
-            )?
+        self.generate_operands(&[&binary.left, &binary.right], scope, |inputs| {
+            let [left, right] = inputs.try_into().unwrap();
+            quote! {
+                <_ as #core::operations::Compare>::compare(
+                    &(#left),
+                    &(#right),
+                    #core::operations::ComparisonDirection::#direction,
+                )?
+            }
         })
     }
 
@@ -2685,7 +2666,8 @@ impl KernelCodeGenerator {
 
     /// Generates the lowering of `value as T`, where `T` is a scalar element type, into an element type conversion
     /// through the `ConvertElementType` capability. When `value` is a first-class `Dimension`, it is first converted
-    /// into a signed 64-bit scalar array through `DimensionToScalarOperation`, and `usize` is also accepted.
+    /// into a signed 64-bit scalar array through `DimensionToScalarOperation`, and `usize` is also accepted. When
+    /// `value` is an unsuffixed literal, it is lowered as a constant of `T` through `scalar_literal_for_data_type`.
     fn generate_cast(&self, cast: &syn::ExprCast, scope: &Scope) -> syn::Result<TokenStream> {
         let core = &self.core;
         let is_dimension = self.is_dimension_expression(&cast.expr, scope);
@@ -2712,6 +2694,12 @@ impl KernelCodeGenerator {
             return Err(syn::Error::new_spanned(&cast.ty, "kernel casts require a Rust scalar element type"));
         };
         let data_type_ident = format_ident!("{}", data_type);
+        if unsuffixed_literal(&cast.expr).is_some() {
+            // The operand of a Rust cast takes the target type when it is a literal that this type admits, so the
+            // literal is converted once from its spelling and not through its default type.
+            let scalar = self.generate_scalar(&cast.expr, &quote!(#core::arrays::DataType::#data_type_ident));
+            return Ok(quote!(__kernel_context.lift(#core::arrays::ArrayIrValue::Array(#scalar))?));
+        }
         let value = self.generate_value(&cast.expr, scope)?;
         if is_dimension {
             let scalar = quote! {
@@ -2743,12 +2731,88 @@ impl KernelCodeGenerator {
     /// `Array::scalar` and `Array::converted_to`, for non-primitive element types such as `bf16`, `f16`, and `f8*`.
     fn generate_converted_scalar(&self, element: &TokenStream, literal: &syn::Expr) -> TokenStream {
         let core = &self.core;
-        quote! {
-            #core::arrays::Array::scalar(#literal)?
-                .converted_to(<#element as #core::arrays::ArrayElement>::data_type())?
-                .elements::<#element>()?
-                .remove(0)
+        let data_type = quote!(<#element as #core::arrays::ArrayElement>::data_type());
+        let scalar = self.generate_scalar(literal, &data_type);
+        quote!(#scalar.converted_to(#data_type)?.elements::<#element>()?.remove(0))
+    }
+
+    /// Generates the rank-0 host array of the scalar literal `literal`, which the generated code then converts to the
+    /// element data type that the `data_type` expression evaluates to. An unsuffixed literal is passed by its spelling
+    /// through `scalar_literal_for_data_type`, which already returns it with that element data type, so that it has
+    /// the value that the same literal has as an operand or as the fill of a masked access. Every other literal has
+    /// its own type.
+    fn generate_scalar(&self, literal: &syn::Expr, data_type: &TokenStream) -> TokenStream {
+        let Self { kernels, core, .. } = self;
+        match unsuffixed_literal(literal) {
+            Some((kind, spelling)) => {
+                let kind = format_ident!("{kind}");
+                quote! {
+                    #kernels::__private::scalar_literal_for_data_type(
+                        #kernels::__private::ScalarLiteral::#kind(#spelling),
+                        #data_type,
+                    )?
+                }
+            }
+            None => quote!(#core::arrays::Array::scalar(#literal)?),
         }
+    }
+
+    /// Generates the lowering of the `operands` of an elementwise operation or comparison, and passes the lowered
+    /// inputs to `generate`, in order, to generate the operation. When some operands are unsuffixed integer or
+    /// floating-point literals (e.g., `2.0` in `value * 2.0`) and some are not literals, the first operand that is not
+    /// a literal is lowered first, and each unsuffixed literal takes its element data type and memory placement
+    /// through `scalar_literal_for_type`. Such a literal is passed as a `ScalarLiteral`, which holds the value that
+    /// the source spells, so that an integer literal is neither limited to `i32` nor wrapped into a narrower element
+    /// type, and a floating-point literal is rounded once to the element type that it takes. Otherwise, the operands
+    /// are lowered through [`KernelCodeGenerator::generate_value`] in order, so that literals keep their own types.
+    fn generate_operands(
+        &self,
+        operands: &[&syn::Expr],
+        scope: &Scope,
+        generate: impl FnOnce(Vec<TokenStream>) -> TokenStream,
+    ) -> syn::Result<TokenStream> {
+        let Self { kernels, core, .. } = self;
+        let typed = operands.iter().position(|operand| !is_scalar_literal(operand));
+        let Some(typed) = typed.filter(|_| operands.iter().any(|operand| unsuffixed_literal(operand).is_some())) else {
+            let inputs =
+                operands.iter().map(|operand| self.generate_value(operand, scope)).collect::<syn::Result<_>>()?;
+            return Ok(generate(inputs));
+        };
+        let value = self.generate_value(operands[typed], scope)?;
+        let inputs = operands
+            .iter()
+            .enumerate()
+            .map(|(index, operand)| {
+                if index == typed {
+                    return Ok(quote!(__kernel_operand));
+                }
+                let Some((kind, spelling)) = unsuffixed_literal(operand) else {
+                    return self.generate_value(operand, scope);
+                };
+                let kind = format_ident!("{kind}");
+                let provenance = self.generate_provenance_scope(operand.span());
+                let value = quote! {
+                    __kernel_context.lift(#core::arrays::ArrayIrValue::Array(
+                        #kernels::__private::scalar_literal_for_type(
+                            #kernels::__private::ScalarLiteral::#kind(#spelling),
+                            &__kernel_operand_type,
+                        )?
+                    ))?
+                };
+                Ok(quote! {
+                    __kernel_context.invoke_with_provenance_scope(
+                        #provenance,
+                        || ::core::result::Result::Ok::<_, #core::programs::ProgramError>(#value),
+                    )?
+                })
+            })
+            .collect::<syn::Result<Vec<_>>>()?;
+        let operation = generate(inputs);
+        Ok(quote!({
+            let __kernel_operand = #value;
+            let __kernel_operand_type = #core::programs::Typed::r#type(&__kernel_operand).into_owned();
+            #operation
+        }))
     }
 
     /// Generates the binding of the elementwise `ArrayOperation` with the provided `variant` (e.g., `Add`) to `inputs`.
@@ -3214,6 +3278,10 @@ fn is_integer_literal(expression: &syn::Expr) -> bool {
     matches!(unparen(expression), syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(_), .. }))
 }
 
+/// Diagnostic for every use of a kernel slice other than one of its reference accesses.
+const SLICE_ACCESSES: &str = "kernel slices only support the accesses `load`, `load_or`, `load_where`, `store`, \
+    `store_where`, `swap`, `swap_where`, `accumulate`, `atomic_accumulate`, and `atomic_accumulate_where`";
+
 /// Returns `count` followed by "argument" or "arguments", for diagnostics.
 fn arguments(count: usize) -> String {
     if count == 1 { "1 argument".to_string() } else { format!("{count} arguments") }
@@ -3227,6 +3295,27 @@ fn is_scalar_literal(expression: &syn::Expr) -> bool {
             matches!(unparen(expr), syn::Expr::Lit(_))
         }
         _ => false,
+    }
+}
+
+/// Returns the `ScalarLiteral` variant name (i.e., `Integer` or `FloatingPoint`) and the decimal spelling of
+/// `expression` if it is an integer or floating-point literal without a type suffix, which may be negated. The
+/// spelling has no digit separators and starts with `-` when the literal is negated. An integer literal is spelled in
+/// base 10 whatever its radix, and it may exceed every Rust integer type, because the element type that it takes is
+/// only known where the kernel is staged.
+fn unsuffixed_literal(expression: &syn::Expr) -> Option<(&'static str, String)> {
+    let (sign, literal) = match unparen(expression) {
+        syn::Expr::Unary(syn::ExprUnary { op: syn::UnOp::Neg(_), expr, .. }) => ("-", unparen(expr)),
+        expression => ("", expression),
+    };
+    match literal {
+        syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(literal), .. }) if literal.suffix().is_empty() => {
+            Some(("Integer", format!("{sign}{}", literal.base10_digits())))
+        }
+        syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Float(literal), .. }) if literal.suffix().is_empty() => {
+            Some(("FloatingPoint", format!("{sign}{}", literal.base10_digits())))
+        }
+        _ => None,
     }
 }
 
@@ -3255,13 +3344,6 @@ fn identifier(expression: &syn::Expr) -> Option<syn::Ident> {
         syn::Expr::Path(syn::ExprPath { qself: None, path, .. }) => path.get_ident().cloned(),
         _ => None,
     }
-}
-
-/// Returns `true` if `left` and `right` are the same name. Rust treats the raw spelling of an identifier (e.g.,
-/// `r#source`) as the same name as its ordinary spelling, so every comparison of binding, parameter, and grid axis
-/// names goes through this function rather than comparing spellings.
-fn same_name(left: &syn::Ident, right: &syn::Ident) -> bool {
-    left.unraw() == right.unraw()
 }
 
 /// Returns `true` if `name` uses the reserved prefix of generated identifiers, in either spelling. Refer to
@@ -3389,6 +3471,32 @@ mod tests {
             __kernel_context.lift(kernels::__private::core::arrays::ArrayIrValue::Array(
                 kernels::__private::core::arrays::Array::scalar(#literal)?
             ))?
+        })
+    }
+
+    /// Returns the lowering of the unsuffixed literal with spelling `literal` of the provided `kind` (i.e., `Integer`
+    /// or `FloatingPoint`), which takes the type of the other operand of its operation, under the provenance scope of
+    /// its expression.
+    fn scoped_operand_literal(kind: &str, literal: TokenStream) -> TokenStream {
+        let kind = format_ident!("{kind}");
+        scoped(quote! {
+            __kernel_context.lift(kernels::__private::core::arrays::ArrayIrValue::Array(
+                kernels::__private::scalar_literal_for_type(
+                    kernels::__private::ScalarLiteral::#kind(#literal),
+                    &__kernel_operand_type,
+                )?
+            ))?
+        })
+    }
+
+    /// Returns `operation` evaluated after the operand `operand`, whose type the unsuffixed literals of `operation`
+    /// take.
+    fn with_operand(operand: TokenStream, operation: TokenStream) -> TokenStream {
+        quote!({
+            let __kernel_operand = #operand;
+            let __kernel_operand_type =
+                kernels::__private::core::programs::Typed::r#type(&__kernel_operand).into_owned();
+            #operation
         })
     }
 
@@ -3536,7 +3644,7 @@ mod tests {
     #[test]
     fn test_kernel_code_generator_extract_arguments() {
         let (kernels, requirement, grid) = KernelCodeGenerator::extract_arguments(quote!()).unwrap();
-        assert_eq!(kernels.to_compact_string(), "ryft::kernels");
+        assert_eq!(kernels.to_compact_string(), "::ryft::kernels");
         assert!(requirement.is_none());
         assert!(grid.is_none());
 
@@ -4294,16 +4402,21 @@ mod tests {
             .to_string()),
         );
 
+        // Names other than grid axes and prefetched values are shape metadata, such as named constants.
+        assert_eq!(
+            mapping(parse_quote!(i * BLOCK + self::OFFSET)),
+            Ok(quote! {
+                kernels::MappingExpression::GridCoordinate(0usize) * kernels::MappingExpression::Constant(BLOCK)
+                    + kernels::MappingExpression::Constant(self::OFFSET)
+            }
+            .to_string()),
+        );
+
         let error = |expression| mapping(expression).unwrap_err();
         assert_eq!(
-            error(parse_quote!(j)),
-            "unknown grid axis or `prefetch` parameter `j` in kernel mapping expression",
-        );
-        assert_eq!(
             error(parse_quote!(state + 1)),
-            "unknown grid axis or `prefetch` parameter `state` in kernel mapping expression",
+            "kernel parameter cannot be used directly as shape metadata, so use `input.shape()[axis]`",
         );
-        assert_eq!(error(parse_quote!(self::i)), "unsupported kernel mapping expression");
         assert_eq!(error(parse_quote!(i << 1)), "unsupported kernel mapping operator");
         assert_eq!(error(parse_quote!(i.pow(2))), "unsupported shape metadata expression");
     }
@@ -4346,13 +4459,36 @@ mod tests {
                 ::core::primitive::usize::saturating_sub(
                     <usize as ::core::cmp::Ord>::max(
                         <usize as ::core::cmp::Ord>::min(
-                            (kernels::__private::static_extent(left, 0usize)? * 2 + BLOCK),
+                            (kernels::__private::shape_arithmetic(
+                                kernels::__private::shape_arithmetic(
+                                    kernels::__private::static_extent(left, 0usize)?,
+                                    '*',
+                                    2
+                                )?,
+                                '+',
+                                BLOCK
+                            )?),
                             64
                         ),
                         1
                     ),
                     0
                 )
+            }
+            .to_string()),
+        );
+
+        // Arithmetic is checked, and its errors inside the traced body are converted into `ProgramError`s.
+        assert_eq!(
+            shape(parse_quote!(left.shape()[0] - 1), true),
+            Ok(quote! {
+                kernels::__private::shape_arithmetic(
+                    kernels::__private::static_extent(__kernel_left_metadata, 0usize)
+                        .map_err(kernels::__private::core::programs::ProgramError::custom)?,
+                    '-',
+                    1
+                )
+                .map_err(kernels::__private::core::programs::ProgramError::custom)?
             }
             .to_string()),
         );
@@ -4395,7 +4531,9 @@ mod tests {
         // Expression statements, assignments, and compound assignments.
         let output = scoped(quote!(output.clone()));
         let accumulator = scoped(quote!(accumulator.clone()));
-        let store = scoped(quote!(kernels::tile_store(&__kernel_context, &(#output), &(#accumulator))?));
+        let store = scoped(quote!(
+            kernels::__private::core::operations::ReferenceWrite::write(&(#output), &(#accumulator))?
+        ));
         assert_eq!(statement(parse_quote!(output.store(accumulator);)), Ok(quote!(#store;).to_string()));
         let left = scoped(quote!(left.clone()));
         let load = scoped(quote!(kernels::__private::core::operations::ReferenceRead::read(&(#left))?));
@@ -4927,10 +5065,7 @@ mod tests {
         let error = |expression| value(expression).unwrap_err().to_string();
         assert_eq!(error(parse_quote!(__kernel_context)), "kernel bodies cannot use reserved `__kernel_` names");
         assert_eq!(error(parse_quote!(tiles)), "tile views can only be loaded");
-        assert_eq!(
-            error(parse_quote!(head)),
-            "kernel slices only support `load`, `store`, `accumulate`, and `atomic_accumulate`",
-        );
+        assert_eq!(error(parse_quote!(head)), SLICE_ACCESSES,);
         assert_eq!(
             error(parse_quote!(loop {})),
             "unsupported kernel expression; control flow requires staged lowering and cannot execute as host Rust",
@@ -4956,19 +5091,35 @@ mod tests {
         let output = scoped(quote!(output.clone()));
         let offset = scoped(quote!(offset.clone()));
 
-        // Reference accesses, where masked accesses of a parameter take its element type and accumulation takes the
-        // boundary policy of its window.
+        // Reference accesses, where accumulation takes the boundary policy of its window. The fill of a masked access
+        // is generated alike for a parameter (i.e., `left`) and for every other receiver (i.e., `offset`). An
+        // unsuffixed fill is passed by its spelling, and every other fill has its own type.
         assert_eq!(
             call(parse_quote!(state.load())),
             Ok(quote!(kernels::__private::core::operations::ReferenceRead::read(&(#state))?).to_string()),
         );
+        let literal = |kind: &str, spelling: &str| {
+            let kind = format_ident!("{kind}");
+            quote!(kernels::__private::ScalarLiteral::#kind(#spelling))
+        };
+        let fill = literal("FloatingPoint", "-1.0");
         assert_eq!(
             call(parse_quote!(left.load_or(-1.0))),
-            Ok(quote!(kernels::masked_load_or::<f32, _>(&__kernel_context, &(#left), -1.0)?).to_string()),
+            Ok(quote!(kernels::masked_load_or(&__kernel_context, &(#left), #fill)?).to_string()),
+        );
+        let fill = literal("Integer", "0");
+        assert_eq!(
+            call(parse_quote!(left.load_where(offset, 0))),
+            Ok(quote!(kernels::masked_load(&__kernel_context, &(#left), &(#offset), #fill)?).to_string()),
+        );
+        let fill = literal("FloatingPoint", "-0.5");
+        assert_eq!(
+            call(parse_quote!(offset.load_where(state, -0.5))),
+            Ok(quote!(kernels::masked_load(&__kernel_context, &(#offset), &(#state), #fill)?).to_string()),
         );
         assert_eq!(
-            call(parse_quote!(left.load_where(offset, 0.0))),
-            Ok(quote!(kernels::masked_load::<f32, _>(&__kernel_context, &(#left), &(#offset), 0.0)?).to_string()),
+            call(parse_quote!(left.load_or(0i32))),
+            Ok(quote!(kernels::masked_load_or(&__kernel_context, &(#left), 0i32)?).to_string()),
         );
         assert_eq!(
             call(parse_quote!(offset.load_or(0i32))),
@@ -4982,12 +5133,10 @@ mod tests {
             call(parse_quote!(output.store_where(state, offset))),
             Ok(quote!(kernels::masked_store(&__kernel_context, &(#output), &(#state), &(#offset))?).to_string()),
         );
+        let fill = literal("FloatingPoint", "1.5");
         assert_eq!(
             call(parse_quote!(state.swap_where(output, offset, 1.5))),
-            Ok(quote! {
-                kernels::masked_swap::<f32, _>(&__kernel_context, &(#state), &(#output), &(#offset), 1.5)?
-            }
-            .to_string()),
+            Ok(quote!(kernels::masked_swap(&__kernel_context, &(#state), &(#output), &(#offset), #fill)?).to_string()),
         );
         assert_eq!(
             call(parse_quote!(left.window_mask())),
@@ -5111,6 +5260,16 @@ mod tests {
         assert!(call(parse_quote!(left.saturating_sub(state))).is_ok());
         assert!(call(parse_quote!(left.reduce_max_keep_dims([1]))).is_ok());
 
+        // Unsuffixed literal arguments of elementwise capabilities take the type of the receiver.
+        let maximum = generator.generate_elementwise(
+            "Max",
+            vec![quote!(__kernel_operand), scoped_operand_literal("FloatingPoint", quote!("0.0"))],
+        );
+        assert_eq!(
+            call(parse_quote!(state.max(0.0))),
+            Ok(with_operand(scoped(quote!(state.clone())), maximum).to_string()),
+        );
+
         let error = |expression| call(expression).unwrap_err().to_string();
         assert_eq!(
             error(parse_quote!(left.load::<f32>())),
@@ -5141,17 +5300,15 @@ mod tests {
             half.generate_unscoped_value(&parse_quote!(state.load_or(0.0)), &scope).unwrap_err().to_string(),
             "kernel fill literals require a data type with a Rust scalar element type",
         );
-        assert_eq!(
-            error(parse_quote!(left.slice([.., 0..8]))),
-            "kernel slices only support `load`, `store`, `accumulate`, and `atomic_accumulate`",
-        );
+        assert_eq!(error(parse_quote!(left.slice([.., 0..8]))), SLICE_ACCESSES,);
         assert_eq!(error(parse_quote!(left.sum(axes))), "kernel reduction axes require an array of integer literals");
         assert_eq!(error(parse_quote!(left.reduce_max([axis]))), "kernel reduction axes require integer literals");
     }
 
     #[test]
     fn test_kernel_code_generator_generate_method_call_tiled_store() {
-        // Stores into a tiled output write the tile of the current program, and stores elsewhere write references.
+        // Stores into a tiled output write the complete window of the current program through the same reference
+        // write as stores elsewhere.
         let generator = generator();
         let scope = scope();
         let output = scoped(quote!(output.clone()));
@@ -5162,7 +5319,8 @@ mod tests {
                 .generate_unscoped_value(&parse_quote!(output.store(accumulator)), &scope)
                 .unwrap()
                 .to_string(),
-            quote!(kernels::tile_store(&__kernel_context, &(#output), &(#accumulator))?).to_string(),
+            quote!(kernels::__private::core::operations::ReferenceWrite::write(&(#output), &(#accumulator))?)
+                .to_string(),
         );
         assert_eq!(
             generator
@@ -5219,10 +5377,7 @@ mod tests {
             }
             .to_string()),
         );
-        assert_eq!(
-            access(parse_quote!(head.window_mask())).unwrap_err(),
-            "kernel slices only support `load`, `store`, `accumulate`, and `atomic_accumulate`",
-        );
+        assert_eq!(access(parse_quote!(head.window_mask())).unwrap_err(), SLICE_ACCESSES,);
     }
 
     #[test]
@@ -5313,7 +5468,35 @@ mod tests {
         let accumulator = scoped(quote!(accumulator.clone()));
         assert_eq!(
             call(parse_quote!(select(indices, left, accumulator))),
-            Ok(quote!(kernels::select(&__kernel_context, &(#indices), &(#left), &(#accumulator))?).to_string()),
+            Ok(quote!({
+                let __kernel_predicate = #indices;
+                <_ as kernels::__private::core::operations::Select>::select(
+                    &__kernel_predicate,
+                    &(#left),
+                    &(#accumulator)
+                )?
+            })
+            .to_string()),
+        );
+
+        // An unsuffixed literal value input of `select` takes the type of the other value input, which is lowered
+        // before the literal and after the predicate.
+        let zero = scoped_operand_literal("FloatingPoint", quote!("0.0"));
+        let selection = with_operand(
+            left.clone(),
+            quote!(<_ as kernels::__private::core::operations::Select>::select(
+                &__kernel_predicate,
+                &(#zero),
+                &(__kernel_operand)
+            )?),
+        );
+        assert_eq!(
+            call(parse_quote!(select(indices, 0.0, left))),
+            Ok(quote!({
+                let __kernel_predicate = #indices;
+                #selection
+            })
+            .to_string()),
         );
 
         let error = |expression| call(expression).unwrap_err().to_string();
@@ -5374,6 +5557,34 @@ mod tests {
             );
         }
 
+        // Unsuffixed literals take the type of the other operand, which is evaluated first, and other literals keep
+        // their own types.
+        let operand = quote!(__kernel_operand);
+        let two = scoped_operand_literal("FloatingPoint", quote!("2.0"));
+        let negative_one = scoped_operand_literal("Integer", quote!("-1"));
+        assert_eq!(
+            arithmetic(parse_quote!(left * 2.0)),
+            Ok(with_operand(left.clone(), generator.generate_elementwise("Mul", vec![operand.clone(), two]))
+                .to_string()),
+        );
+        assert_eq!(
+            arithmetic(parse_quote!((-1) - left)),
+            Ok(with_operand(left.clone(), generator.generate_elementwise("Sub", vec![negative_one, operand]))
+                .to_string()),
+        );
+        assert_eq!(
+            arithmetic(parse_quote!(left * 2.0f64)),
+            Ok(generator
+                .generate_elementwise("Mul", vec![left.clone(), scoped_literal(quote!(2.0f64))])
+                .to_string()),
+        );
+        assert_eq!(
+            arithmetic(parse_quote!(2 * 2.0)),
+            Ok(generator
+                .generate_elementwise("Mul", vec![scoped_literal(quote!(2)), scoped_literal(quote!(2.0))])
+                .to_string()),
+        );
+
         // Grid coordinate expressions lower to checked dimension arithmetic rather than array elementwise arithmetic.
         assert!(
             mapped_generator()
@@ -5410,17 +5621,19 @@ mod tests {
         };
         let state = scoped(quote!(state.clone()));
         let k = scoped(quote!(k.clone()));
-        let zero = scoped_literal(quote!(0));
+        let zero = scoped_operand_literal("Integer", quote!("0"));
         assert_eq!(
             comparison(parse_quote!(state >= 0)),
-            Ok(quote! {
-                kernels::compare(
-                    &__kernel_context,
-                    &(#state),
-                    &(#zero),
-                    kernels::__private::core::operations::ComparisonDirection::GreaterThanOrEqual,
-                )?
-            }
+            Ok(with_operand(
+                state.clone(),
+                quote! {
+                    <_ as kernels::__private::core::operations::Compare>::compare(
+                        &(__kernel_operand),
+                        &(#zero),
+                        kernels::__private::core::operations::ComparisonDirection::GreaterThanOrEqual,
+                    )?
+                },
+            )
             .to_string()),
         );
 
@@ -5448,8 +5661,7 @@ mod tests {
         assert_eq!(
             comparison(parse_quote!(k == i)),
             Ok(quote! {
-                kernels::compare(
-                    &__kernel_context,
+                <_ as kernels::__private::core::operations::Compare>::compare(
                     &(#k),
                     &(#i),
                     kernels::__private::core::operations::ComparisonDirection::Equal,
@@ -5502,6 +5714,23 @@ mod tests {
         );
         assert!(cast(parse_quote!(left as bf16)).unwrap().contains("BF16"));
         assert!(cast(parse_quote!(left as Complex<f32>)).unwrap().contains("C64"));
+
+        // An unsuffixed literal is converted once from its spelling to the target type of its cast, whereas a literal
+        // with a suffix has its own type and is converted like every other value.
+        assert_eq!(
+            cast(parse_quote!(-0.1 as f32)),
+            Ok(quote! {
+                __kernel_context.lift(kernels::__private::core::arrays::ArrayIrValue::Array(
+                    kernels::__private::scalar_literal_for_data_type(
+                        kernels::__private::ScalarLiteral::FloatingPoint("-0.1"),
+                        kernels::__private::core::arrays::DataType::F32,
+                    )?
+                ))?
+            }
+            .to_string()),
+        );
+        assert!(cast(parse_quote!(0x1_0000_0000 as i64)).unwrap().contains("Integer (\"4294967296\")"));
+        assert!(cast(parse_quote!(0.1f64 as f32)).unwrap().contains("ConvertElementType"));
         let dimension_cast = |expression| {
             let syn::Expr::Cast(cast) = expression else { panic!("expected a cast") };
             mapped_generator().generate_cast(&cast, &mapped_scope()).unwrap().to_string()
@@ -5727,6 +5956,28 @@ mod tests {
     }
 
     #[test]
+    fn test_unsuffixed_literal() {
+        let float = |spelling: &str| Some(("FloatingPoint", spelling.to_string()));
+        assert_eq!(unsuffixed_literal(&parse_quote!(1.5)), float("1.5"));
+        assert_eq!(unsuffixed_literal(&parse_quote!(-(1_000.25e-3))), float("-1000.25e-3"));
+        assert_eq!(unsuffixed_literal(&invisible_group(quote!(2.))), float("2."));
+        assert_eq!(unsuffixed_literal(&parse_quote!(1.5f32)), None);
+
+        // An integer literal is spelled in base 10 and is not limited to any Rust integer type.
+        let integer = |spelling: &str| Some(("Integer", spelling.to_string()));
+        assert_eq!(unsuffixed_literal(&parse_quote!(-1)), integer("-1"));
+        assert_eq!(unsuffixed_literal(&parse_quote!((3_000_000_000))), integer("3000000000"));
+        assert_eq!(unsuffixed_literal(&parse_quote!(0x10)), integer("16"));
+        assert_eq!(
+            unsuffixed_literal(&parse_quote!(340282366920938463463374607431768211456)),
+            integer("340282366920938463463374607431768211456"),
+        );
+        assert_eq!(unsuffixed_literal(&parse_quote!(1u8)), None);
+        assert_eq!(unsuffixed_literal(&parse_quote!(true)), None);
+        assert_eq!(unsuffixed_literal(&parse_quote!(-left)), None);
+    }
+
+    #[test]
     fn test_ungroup() {
         assert_eq!(ungroup(&invisible_group(quote!(left))).to_compact_string(), "left");
         assert_eq!(ungroup(&parse_quote!((left))).to_compact_string(), "(left)");
@@ -5738,14 +5989,6 @@ mod tests {
         assert_eq!(identifier(&parse_quote!((left))).unwrap(), "left");
         assert_eq!(identifier(&parse_quote!(self::left)), None);
         assert_eq!(identifier(&parse_quote!(left.load())), None);
-    }
-
-    #[test]
-    fn test_same_name() {
-        assert!(same_name(&format_ident!("source"), &format_ident!("source")));
-        assert!(same_name(&format_ident!("source"), &format_ident!("r#source")));
-        assert!(same_name(&format_ident!("r#source"), &format_ident!("source")));
-        assert!(!same_name(&format_ident!("source"), &format_ident!("r#target")));
     }
 
     #[test]

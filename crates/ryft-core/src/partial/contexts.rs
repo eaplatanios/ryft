@@ -3895,13 +3895,13 @@ mod tests {
             evaluation.program.to_string(),
             indoc! {"
                 lambda %0:dimension<left ∈ [0, 9)>, %1:dimension<0>, %2:ref<f32[]>, %3:f32[] .
-                let () = reference_write %2 %3
-                    %4:dimension<left ∈ [0, 9)> = rematerialize [policy=\"save_nothing\"] %0 %1 [
-                        body={
-                            lambda %0:dimension<left ∈ [0, 9)>, %1:dimension<0> .
-                            in (%0)
-                        },
-                    ]
+                let %4:dimension<left ∈ [0, 9)> = rematerialize [policy=\"save_nothing\"] %0 %1 [
+                    body={
+                        lambda %0:dimension<left ∈ [0, 9)>, %1:dimension<0> .
+                        in (%0)
+                    },
+                ]
+                    () = reference_write %2 %3
                 in (%4)
             "}
             .trim_end(),

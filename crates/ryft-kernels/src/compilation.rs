@@ -36,7 +36,7 @@
 
 use std::num::NonZeroUsize;
 
-use ryft_core::{ArrayIrType, Operation};
+use ryft_core::{ArrayIrType, Effects, EffectsSummary, Operation};
 use thiserror::Error;
 
 use crate::calls::KernelDefinition;
@@ -179,9 +179,13 @@ impl<'o, Extension: KernelExtension> VerifiedKernel<'o, Extension> {
     /// enumeration for non-write-only parameters with single-input affine starts (`Constant`, `Add`, and `Mul` without
     /// dead instructions) whose non-atomic mutations leave at most one varying grid axis unseparated and require any
     /// such unseparated axis to be sequential. Every other parameter is evaluated at every grid point (e.g., diagonal
-    /// element starts `(i, i)` on a write-only output). The `maximum_programs` bound applies only to this enumeration.
-    /// Verification returns [`KernelInitializationError::QualificationLimit`] when enumeration would exceed the bound.
-    /// The bound is excluded from semantic and compiler identity.
+    /// element starts `(i, i)` on a write-only output). The `maximum_programs` bound applies to this enumeration and to
+    /// the first-or-later cases that the body is analyzed in when sequential grid axes carry a window, which are the
+    /// combinations of a first and a later case of every such axis (refer to
+    /// [launch qualification](crate::initialization)). Verification returns
+    /// [`KernelInitializationError::QualificationLimit`] when enumeration would exceed the bound, and also when a
+    /// launch has more than one such case and more cases than the bound, even when no parameter is enumerated. The
+    /// bound is excluded from semantic and compiler identity.
     ///
     /// # Errors
     ///
@@ -201,6 +205,19 @@ impl<'o, Extension: Operation<Type = ArrayIrType>> VerifiedKernel<'o, Extension>
     #[inline]
     pub const fn definition(&self) -> &'o KernelDefinition<Extension> {
         self.definition
+    }
+
+    /// Returns the observable effects of one application of the verified definition, which is the summary for every
+    /// consumer that replaces the call after verifying it (e.g., a compiler embedding). They are the
+    /// [`KernelDefinition::effects`] without the assertion that the call declares only because static qualification
+    /// may run out of the staging budget (refer to [`KernelCallOperation`](crate::calls::KernelCallOperation)). This
+    /// verification completed that qualification, so no failure remains behind that assertion. The assertions of the
+    /// mappings, the scalar prefetch conversions, the launch-time grid and window checks, and the body are observable
+    /// at every launch and remain.
+    pub fn effects(&self) -> EffectsSummary {
+        Effects::explicit(self.definition.operation().effect_classes(true))
+            .summary()
+            .union(self.definition.body().effects())
     }
 
     /// Admits and compiles this verified kernel for the requested target, options, and schedule by delegating to
@@ -328,11 +345,14 @@ mod tests {
 
     use pretty_assertions::assert_eq;
     use ryft_core::{
-        Array, ArrayIrOperation, ArrayIrValue, ArrayType, DataType, ProgramBuilder, ReferenceRead, ReferenceWrite,
+        Array, ArrayIrOperation, ArrayIrValue, ArrayType, DataType, EffectClass, EffectClasses, ProgramBuilder,
+        ReferenceRead, ReferenceWrite,
     };
 
+    use crate::authoring::{MappingExpression, ParameterWindow, mapped_call};
     use crate::calls::{KERNEL_CALL_OPERATION_NAME, KernelCallOperation, KernelParameter};
-    use crate::grids::Grid;
+    use crate::grids::{Grid, GridAxis};
+    use crate::interpretation::DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS;
     use crate::mappings::{BlockMapping, BoundaryPolicy};
     use crate::validation::KernelParameterAccess;
 
@@ -599,6 +619,53 @@ mod tests {
         let definition = definition(true);
         let borrowed = VerifiedKernel::new(&definition, 1).unwrap().definition();
         assert!(std::ptr::eq(borrowed, &definition));
+    }
+
+    #[test]
+    fn test_verified_kernel_effects() {
+        // The reference state of the body is the only effect of a call that staging qualifies.
+        let state = EffectClasses::single(EffectClass::OrderedState);
+        let scalar = definition(true);
+        assert_eq!(scalar.effects().classes(), state);
+        assert_eq!(VerifiedKernel::new(&scalar, 1).unwrap().effects(), scalar.effects());
+
+        // An in-place copy whose windows visit the elements in reverse order has no affine proof, so qualification
+        // enumerates its grid. Beyond the staging budget its call declares an assertion, which a verification with a
+        // sufficient budget discharges.
+        let reversed = |programs: usize| -> KernelDefinition {
+            let call = mapped_call(
+                Grid::new(vec![GridAxis::parallel(programs)]).unwrap(),
+                vec![(
+                    ArrayType::new_static(DataType::U8, vec![programs]),
+                    KernelParameterAccess::ReadWrite,
+                    ParameterWindow::ElementStarts {
+                        block_shape: vec![1],
+                        boundary: BoundaryPolicy::InBounds,
+                        starts: vec![MappingExpression::Constant(programs - 1) - MappingExpression::GridCoordinate(0)],
+                    },
+                )],
+                vec![],
+            )
+            .unwrap();
+            KernelDefinition::trace(call, |(references, _)| {
+                references[0].write(&references[0].read()?)?;
+                Ok(())
+            })
+            .unwrap()
+        };
+        let maximum = DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS;
+        let within = reversed(maximum);
+        assert_eq!(within.effects().classes(), state);
+        assert_eq!(VerifiedKernel::new(&within, maximum).unwrap().effects(), within.effects());
+        let beyond = reversed(maximum + 1);
+        assert_eq!(beyond.effects().classes(), state.union(EffectClasses::single(EffectClass::OrderedAssertion)));
+        assert_eq!(
+            VerifiedKernel::new(&beyond, maximum).map(|verified| verified.effects()),
+            Err(KernelInitializationError::QualificationLimit { programs: maximum + 1, maximum }),
+        );
+        let verified = VerifiedKernel::new(&beyond, maximum + 1).unwrap();
+        assert_eq!(verified.effects().classes(), state);
+        assert!(!verified.effects().has_explicit_ordered_state());
     }
 
     #[test]

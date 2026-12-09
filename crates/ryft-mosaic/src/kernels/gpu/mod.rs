@@ -499,16 +499,17 @@ mod tests {
     fn sqrt_definition() -> KernelDefinition {
         let operation = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
-            vec![whole_array_parameter(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadOnly).unwrap()],
+            vec![whole_array_parameter(ArrayType::scalar(DataType::F32), KernelParameterAccess::ReadWrite).unwrap()],
         )
         .unwrap();
         KernelDefinition::trace(operation, |(references, _)| {
             let value = references[0].read()?;
-            value.context().bind(
+            let outputs = value.context().bind(
                 ArrayIrOperation::from(ArrayOperation::Sqrt(SqrtOperation::new())),
                 vec![],
                 std::slice::from_ref(&value),
             )?;
+            references[0].write(&outputs[0])?;
             Ok(())
         })
         .unwrap()

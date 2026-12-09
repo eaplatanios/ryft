@@ -1501,9 +1501,9 @@ mod tests {
                                 shape=[2, 1],
                                 output_sharding={matrix},
                             ] %3
-                            %5:u64[][sharding={scalar}] = axis_index [axis_name=\"x\", mesh=['x'=2:manual]]
-                            %6:u64[][sharding={scalar}] = zero [type=u64[][sharding={scalar}]]
-                            %7:f32[1, 1][sharding={matrix}] = dynamic_slice [sizes=[1, 1]] %4 %5 %6
+                            %5:u64[][sharding={scalar}] = zero [type=u64[][sharding={scalar}]]
+                            %6:u64[][sharding={scalar}] = axis_index [axis_name=\"x\", mesh=['x'=2:manual]]
+                            %7:f32[1, 1][sharding={matrix}] = dynamic_slice [sizes=[1, 1]] %4 %6 %5
                             %8:f32[1][sharding={varying}] = reshape [shape=[1], output_sharding={varying}] %7
                         in (%8)
                     }},
@@ -1533,66 +1533,66 @@ mod tests {
                   sdy.mesh @mesh = <["x"=2]>
                   func.func @main(%arg0: tensor<i64>, %arg1: tensor<2xf32>, %arg2: tensor<2xf32>) -> (tensor<i64>, tensor<2xf32>, tensor<2xf32>) {
                     %0:2 = sdy.manual_computation(%arg1, %arg2) in_shardings=[<@mesh, [{}], replicated={"x"}>, <@mesh, [{}], replicated={"x"}>] out_shardings=[<@mesh, [{"x"}]>, <@mesh, [{"x"}]>] manual_axes={"x"} (%arg3: tensor<2xf32>, %arg4: tensor<2xf32>) {
-                      %1 = stablehlo.reshape %arg3 : (tensor<2xf32>) -> tensor<2x1xf32>
-                      %2 = sdy.sharding_constraint %1 <@mesh, [{}, {}]> : tensor<2x1xf32>
-                      %3 = stablehlo.partition_id : tensor<ui32>
-                      %4 = stablehlo.convert %3 : (tensor<ui32>) -> tensor<ui64>
-                      %c = stablehlo.constant dense<0> : tensor<ui64>
-                      %5 = sdy.sharding_constraint %c <@mesh, []> : tensor<ui64>
-                      %6 = stablehlo.convert %4 : tensor<ui64>
-                      %7 = stablehlo.get_dimension_size %2, dim = 0 : (tensor<2x1xf32>) -> tensor<i32>
-                      %8 = stablehlo.convert %7 : (tensor<i32>) -> tensor<i64>
-                      %c_0 = stablehlo.constant dense<0> : tensor<ui64>
-                      %c_1 = stablehlo.constant dense<1> : tensor<i64>
-                      %9 = stablehlo.subtract %8, %c_1 : tensor<i64>
-                      %10 = stablehlo.convert %9 : (tensor<i64>) -> tensor<ui64>
-                      %11 = stablehlo.maximum %6, %c_0 : tensor<ui64>
-                      %12 = stablehlo.minimum %11, %10 : tensor<ui64>
-                      %13 = stablehlo.convert %12 : (tensor<ui64>) -> tensor<i64>
-                      %14 = stablehlo.convert %5 : tensor<ui64>
-                      %15 = stablehlo.get_dimension_size %2, dim = 1 : (tensor<2x1xf32>) -> tensor<i32>
-                      %16 = stablehlo.convert %15 : (tensor<i32>) -> tensor<i64>
-                      %c_2 = stablehlo.constant dense<0> : tensor<ui64>
-                      %c_3 = stablehlo.constant dense<1> : tensor<i64>
-                      %17 = stablehlo.subtract %16, %c_3 : tensor<i64>
-                      %18 = stablehlo.convert %17 : (tensor<i64>) -> tensor<ui64>
-                      %19 = stablehlo.maximum %14, %c_2 : tensor<ui64>
-                      %20 = stablehlo.minimum %19, %18 : tensor<ui64>
-                      %21 = stablehlo.convert %20 : (tensor<ui64>) -> tensor<i64>
-                      %22 = stablehlo.dynamic_slice %2, %13, %21, sizes = [1, 1] : (tensor<2x1xf32>, tensor<i64>, tensor<i64>) -> tensor<1x1xf32>
-                      %23 = stablehlo.reshape %22 : (tensor<1x1xf32>) -> tensor<1xf32>
-                      %24 = sdy.sharding_constraint %23 <@mesh, [{}]> : tensor<1xf32>
-                      %25 = "stablehlo.all_reduce"(%arg4) <{channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>, replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>, use_global_device_ids}> ({
+                      %1 = "stablehlo.all_reduce"(%arg4) <{channel_handle = #stablehlo.channel_handle<handle = 1, type = 1>, replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>, use_global_device_ids}> ({
                       ^bb0(%arg5: tensor<f32>, %arg6: tensor<f32>):
                         %47 = stablehlo.add %arg5, %arg6 : tensor<f32>
                         stablehlo.return %47 : tensor<f32>
                       }) : (tensor<2xf32>) -> tensor<2xf32>
-                      %26 = stablehlo.reshape %25 : (tensor<2xf32>) -> tensor<2x1xf32>
-                      %27 = sdy.sharding_constraint %26 <@mesh, [{}, {}]> : tensor<2x1xf32>
-                      %28 = stablehlo.convert %4 : tensor<ui64>
-                      %29 = stablehlo.get_dimension_size %27, dim = 0 : (tensor<2x1xf32>) -> tensor<i32>
-                      %30 = stablehlo.convert %29 : (tensor<i32>) -> tensor<i64>
+                      %2 = stablehlo.reshape %arg3 : (tensor<2xf32>) -> tensor<2x1xf32>
+                      %3 = sdy.sharding_constraint %2 <@mesh, [{}, {}]> : tensor<2x1xf32>
+                      %4 = stablehlo.reshape %1 : (tensor<2xf32>) -> tensor<2x1xf32>
+                      %5 = sdy.sharding_constraint %4 <@mesh, [{}, {}]> : tensor<2x1xf32>
+                      %c = stablehlo.constant dense<0> : tensor<ui64>
+                      %6 = sdy.sharding_constraint %c <@mesh, []> : tensor<ui64>
+                      %7 = stablehlo.partition_id : tensor<ui32>
+                      %8 = stablehlo.convert %7 : (tensor<ui32>) -> tensor<ui64>
+                      %9 = stablehlo.convert %8 : tensor<ui64>
+                      %10 = stablehlo.get_dimension_size %3, dim = 0 : (tensor<2x1xf32>) -> tensor<i32>
+                      %11 = stablehlo.convert %10 : (tensor<i32>) -> tensor<i64>
+                      %c_0 = stablehlo.constant dense<0> : tensor<ui64>
+                      %c_1 = stablehlo.constant dense<1> : tensor<i64>
+                      %12 = stablehlo.subtract %11, %c_1 : tensor<i64>
+                      %13 = stablehlo.convert %12 : (tensor<i64>) -> tensor<ui64>
+                      %14 = stablehlo.maximum %9, %c_0 : tensor<ui64>
+                      %15 = stablehlo.minimum %14, %13 : tensor<ui64>
+                      %16 = stablehlo.convert %15 : (tensor<ui64>) -> tensor<i64>
+                      %17 = stablehlo.convert %6 : tensor<ui64>
+                      %18 = stablehlo.get_dimension_size %3, dim = 1 : (tensor<2x1xf32>) -> tensor<i32>
+                      %19 = stablehlo.convert %18 : (tensor<i32>) -> tensor<i64>
+                      %c_2 = stablehlo.constant dense<0> : tensor<ui64>
+                      %c_3 = stablehlo.constant dense<1> : tensor<i64>
+                      %20 = stablehlo.subtract %19, %c_3 : tensor<i64>
+                      %21 = stablehlo.convert %20 : (tensor<i64>) -> tensor<ui64>
+                      %22 = stablehlo.maximum %17, %c_2 : tensor<ui64>
+                      %23 = stablehlo.minimum %22, %21 : tensor<ui64>
+                      %24 = stablehlo.convert %23 : (tensor<ui64>) -> tensor<i64>
+                      %25 = stablehlo.dynamic_slice %3, %16, %24, sizes = [1, 1] : (tensor<2x1xf32>, tensor<i64>, tensor<i64>) -> tensor<1x1xf32>
+                      %26 = stablehlo.convert %8 : tensor<ui64>
+                      %27 = stablehlo.get_dimension_size %5, dim = 0 : (tensor<2x1xf32>) -> tensor<i32>
+                      %28 = stablehlo.convert %27 : (tensor<i32>) -> tensor<i64>
                       %c_4 = stablehlo.constant dense<0> : tensor<ui64>
                       %c_5 = stablehlo.constant dense<1> : tensor<i64>
-                      %31 = stablehlo.subtract %30, %c_5 : tensor<i64>
-                      %32 = stablehlo.convert %31 : (tensor<i64>) -> tensor<ui64>
-                      %33 = stablehlo.maximum %28, %c_4 : tensor<ui64>
-                      %34 = stablehlo.minimum %33, %32 : tensor<ui64>
-                      %35 = stablehlo.convert %34 : (tensor<ui64>) -> tensor<i64>
-                      %36 = stablehlo.convert %5 : tensor<ui64>
-                      %37 = stablehlo.get_dimension_size %27, dim = 1 : (tensor<2x1xf32>) -> tensor<i32>
-                      %38 = stablehlo.convert %37 : (tensor<i32>) -> tensor<i64>
+                      %29 = stablehlo.subtract %28, %c_5 : tensor<i64>
+                      %30 = stablehlo.convert %29 : (tensor<i64>) -> tensor<ui64>
+                      %31 = stablehlo.maximum %26, %c_4 : tensor<ui64>
+                      %32 = stablehlo.minimum %31, %30 : tensor<ui64>
+                      %33 = stablehlo.convert %32 : (tensor<ui64>) -> tensor<i64>
+                      %34 = stablehlo.convert %6 : tensor<ui64>
+                      %35 = stablehlo.get_dimension_size %5, dim = 1 : (tensor<2x1xf32>) -> tensor<i32>
+                      %36 = stablehlo.convert %35 : (tensor<i32>) -> tensor<i64>
                       %c_6 = stablehlo.constant dense<0> : tensor<ui64>
                       %c_7 = stablehlo.constant dense<1> : tensor<i64>
-                      %39 = stablehlo.subtract %38, %c_7 : tensor<i64>
-                      %40 = stablehlo.convert %39 : (tensor<i64>) -> tensor<ui64>
-                      %41 = stablehlo.maximum %36, %c_6 : tensor<ui64>
-                      %42 = stablehlo.minimum %41, %40 : tensor<ui64>
-                      %43 = stablehlo.convert %42 : (tensor<ui64>) -> tensor<i64>
-                      %44 = stablehlo.dynamic_slice %27, %35, %43, sizes = [1, 1] : (tensor<2x1xf32>, tensor<i64>, tensor<i64>) -> tensor<1x1xf32>
-                      %45 = stablehlo.reshape %44 : (tensor<1x1xf32>) -> tensor<1xf32>
+                      %37 = stablehlo.subtract %36, %c_7 : tensor<i64>
+                      %38 = stablehlo.convert %37 : (tensor<i64>) -> tensor<ui64>
+                      %39 = stablehlo.maximum %34, %c_6 : tensor<ui64>
+                      %40 = stablehlo.minimum %39, %38 : tensor<ui64>
+                      %41 = stablehlo.convert %40 : (tensor<ui64>) -> tensor<i64>
+                      %42 = stablehlo.dynamic_slice %5, %33, %41, sizes = [1, 1] : (tensor<2x1xf32>, tensor<i64>, tensor<i64>) -> tensor<1x1xf32>
+                      %43 = stablehlo.reshape %25 : (tensor<1x1xf32>) -> tensor<1xf32>
+                      %44 = sdy.sharding_constraint %43 <@mesh, [{}]> : tensor<1xf32>
+                      %45 = stablehlo.reshape %42 : (tensor<1x1xf32>) -> tensor<1xf32>
                       %46 = sdy.sharding_constraint %45 <@mesh, [{}]> : tensor<1xf32>
-                      sdy.return %24, %46 : tensor<1xf32>, tensor<1xf32>
+                      sdy.return %44, %46 : tensor<1xf32>, tensor<1xf32>
                     } : (tensor<2xf32>, tensor<2xf32>) -> (tensor<2xf32>, tensor<2xf32>)
                     return %arg0, %0#0, %0#1 : tensor<i64>, tensor<2xf32>, tensor<2xf32>
                   }
@@ -2359,9 +2359,7 @@ mod tests {
                   sdy.mesh @mesh = <[\"x\"=2]>
                   func.func @main(%arg0: tensor<f32> {sdy.sharding = #sdy.sharding<@mesh, [], replicated={\"x\"}>}) -> \
                       (tensor<f32> {sdy.sharding = #sdy.sharding<@mesh, [], replicated={\"x\"}>}) {
-                    %cst = stablehlo.constant dense<1.000000e+00> : tensor<f32>
-                    %0 = sdy.sharding_constraint %cst <@mesh, [], replicated={\"x\"}> : tensor<f32>
-                    %1 = sdy.manual_computation(%arg0) in_shardings=[<@mesh, [], replicated={\"x\"}>] \
+                    %0 = sdy.manual_computation(%arg0) in_shardings=[<@mesh, [], replicated={\"x\"}>] \
                         out_shardings=[<@mesh, [{\"x\"}]>] manual_axes={\"x\"} (%arg1: tensor<f32>) {
                       %cst_0 = stablehlo.constant dense<-87.3365478> : tensor<f32>
                       %cst_1 = stablehlo.constant dense<0x4AFFFFCC> : tensor<f32>
@@ -2380,7 +2378,9 @@ mod tests {
                       %14 = sdy.sharding_constraint %13 <@mesh, [{}]> : tensor<1xf32>
                       sdy.return %14 : tensor<1xf32>
                     } : (tensor<f32>) -> tensor<2xf32>
-                    %2 = sdy.manual_computation(%0, %1) in_shardings=[<@mesh, [], replicated={\"x\"}>, <@mesh, [{\"x\"}]>] \
+                    %cst = stablehlo.constant dense<1.000000e+00> : tensor<f32>
+                    %1 = sdy.sharding_constraint %cst <@mesh, [], replicated={\"x\"}> : tensor<f32>
+                    %2 = sdy.manual_computation(%1, %0) in_shardings=[<@mesh, [], replicated={\"x\"}>, <@mesh, [{\"x\"}]>] \
                         out_shardings=[<@mesh, [], replicated={\"x\"}>] manual_axes={\"x\"} \
                         (%arg1: tensor<f32>, %arg2: tensor<1xf32>) {
                       %3 = stablehlo.reshape %arg2 : (tensor<1xf32>) -> tensor<f32>

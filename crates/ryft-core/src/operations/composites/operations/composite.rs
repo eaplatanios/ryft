@@ -4875,9 +4875,9 @@ mod tests {
                     jvp={
                         lambda %0:f64[], %1:f64[] .
                         let %2:f64[] = sin %0
-                            %3:f64[] = const 2.0
-                            %4:f64[] = cos %0
-                            %5:f64[] = mul %3 %4
+                            %3:f64[] = cos %0
+                            %4:f64[] = const 2.0
+                            %5:f64[] = mul %4 %3
                             %6:f64[] = mul %5 %1
                         in (%2, %6)
                     },
@@ -5245,18 +5245,18 @@ mod tests {
                 let %1:f64[3, 2], %2:f64[3], %3:f64[3, 2] = composite %0 [
                     primal={
                         lambda %0:f64[3, 2] .
-                        let %1:f64[3] = const [4.0, 5.0, 6.0]
-                            %2:f64[3] = const [7.0, 8.0, 9.0]
-                            %3:f64[3, 2] = broadcast [output_type=f64[3, 2], output_axes=[0]] %2
-                        in (%0, %1, %3)
+                        let %1:f64[3] = const [7.0, 8.0, 9.0]
+                            %2:f64[3, 2] = broadcast [output_type=f64[3, 2], output_axes=[0]] %1
+                            %3:f64[3] = const [4.0, 5.0, 6.0]
+                        in (%0, %3, %2)
                     },
                     jvp={
                         lambda %0:f64[3, 2], %1:f64[3, 2] .
-                        let %2:f64[3] = const [4.0, 5.0, 6.0]
-                            %3:f64[3] = const [7.0, 8.0, 9.0]
-                            %4:f64[3, 2] = broadcast [output_type=f64[3, 2], output_axes=[0]] %3
+                        let %2:f64[3] = const [7.0, 8.0, 9.0]
+                            %3:f64[3, 2] = broadcast [output_type=f64[3, 2], output_axes=[0]] %2
+                            %4:f64[3] = const [4.0, 5.0, 6.0]
                             %5:f64[3] = const [0.0, 0.0, 0.0]
-                        in (%0, %2, %4, %1, %5, %1)
+                        in (%0, %4, %3, %1, %5, %1)
                     },
                 ]
                 in (%1, %2, %3)
@@ -5327,10 +5327,10 @@ mod tests {
                     },
                     jvp={
                         lambda %0:f64[3], %1:f64[], %2:f64[3], %3:f64[] .
-                        let %4:f64[3] = broadcast [output_type=f64[3], output_axes=[]] %1
-                            %5:f64[3] = broadcast [output_type=f64[3], output_axes=[]] %3
-                            %6:f64[3] = mul %0 %5
-                        in (%4, %6)
+                        let %4:f64[3] = broadcast [output_type=f64[3], output_axes=[]] %3
+                            %5:f64[3] = mul %0 %4
+                            %6:f64[3] = broadcast [output_type=f64[3], output_axes=[]] %1
+                        in (%6, %5)
                     },
                 ]
                 in (%2)
@@ -6490,9 +6490,9 @@ mod tests {
             indoc! {"
                 lambda %0:f64[] .
                 let %1:f64[] = sin %0
-                    %2:f64[] = const 2.0
-                    %3:f64[] = cos %0
-                    %4:f64[] = mul %2 %3
+                    %2:f64[] = cos %0
+                    %3:f64[] = const 2.0
+                    %4:f64[] = mul %3 %2
                 in (%1, %4)
             "}
             .trim_end(),
@@ -6827,9 +6827,9 @@ mod tests {
                 linearization.primal().to_string(),
                 indoc! {"
                     lambda %0:f32[] .
-                    let %1:f32[] = mul %0 %0
-                        %2:f32[] = add %0 %0
-                    in (%1, %2)
+                    let %1:f32[] = add %0 %0
+                        %2:f32[] = mul %0 %0
+                    in (%2, %1)
                 "}
                 .trim_end(),
             );
@@ -6917,9 +6917,9 @@ mod tests {
                 let %1:f32[3], %2:f32[3] = scan [carry_count=0, iteration_count=3, reverse=false] %0 [
                     body={
                         lambda %0:i64[], %1:f32[] .
-                        let %2:f32[] = mul %1 %1
-                            %3:f32[] = add %1 %1
-                        in (%2, %3)
+                        let %2:f32[] = add %1 %1
+                            %3:f32[] = mul %1 %1
+                        in (%3, %2)
                     },
                 ]
                 in (%1, %2)
@@ -7295,9 +7295,9 @@ mod tests {
             indoc! {"
                 lambda %0:f64[], %1:f64[] .
                 let %2:f64[] = sin %0
-                    %3:f64[] = sin %1
-                    %4:f64[] = cos %0
-                in (%2, %3, %4)
+                    %3:f64[] = cos %0
+                    %4:f64[] = sin %1
+                in (%2, %4, %3)
             "}
             .trim_end(),
         );

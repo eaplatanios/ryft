@@ -4112,11 +4112,11 @@ mod tests {
             indoc! {"
                 lambda %0:f64[3, n], %1:f64[3, 2] .
                 let %2:f64[3, 2] = cast [type=f64[3, 2], inputs=[f64[3, n]], checked=true] %0
-                    %3:f64[3, 2] = cos %2
-                    %4:f64[3, 2] = mul %3 %1
-                    %5:f64[3, n] = cast [type=f64[3, n], inputs=[f64[3, 2], f64[3, n]], checked=true] %4 %0
-                    %6:f64[3, 2] = sin %2
-                in (%6, %5)
+                    %3:f64[3, 2] = sin %2
+                    %4:f64[3, 2] = cos %2
+                    %5:f64[3, 2] = mul %4 %1
+                    %6:f64[3, n] = cast [type=f64[3, n], inputs=[f64[3, 2], f64[3, n]], checked=true] %5 %0
+                in (%3, %6)
             "}
             .trim_end(),
         );
@@ -5011,12 +5011,12 @@ mod tests {
                     primal={
                         lambda %0:f64[3, n], %1:f64[3, n] .
                         let %2:f64[3, n] = sin %0
-                            %3:f64[3, 2] = cast [type=f64[3, 2], inputs=[f64[3, n]], checked=true] %2
-                            %4:f64[3, n] = cos %0
-                            %5:f64[3, n] = mul %4 %1
-                            %6:f64[3, n] = cast [type=f64[3, n], inputs=[f64[3, n], f64[3, 2]]] %2 %3
-                            %7:f64[3, 2] = cast [type=f64[3, 2], inputs=[f64[3, n], f64[3, n]]] %5 %6
-                        in (%3, %7)
+                            %3:f64[3, n] = cos %0
+                            %4:f64[3, n] = mul %3 %1
+                            %5:f64[3, 2] = cast [type=f64[3, 2], inputs=[f64[3, n]], checked=true] %2
+                            %6:f64[3, n] = cast [type=f64[3, n], inputs=[f64[3, n], f64[3, 2]]] %2 %5
+                            %7:f64[3, 2] = cast [type=f64[3, 2], inputs=[f64[3, n], f64[3, n]]] %4 %6
+                        in (%5, %7)
                     },
                 ]
                 in (%2, %3)
@@ -5138,14 +5138,14 @@ mod tests {
                     primal={
                         lambda %0:f64[3], %1:f64[3] .
                         let %2:f64[3] = sin %0
-                            %3:f64[3] = sin %0
-                            %4:f64[3] = add %2 %3
-                            %5:f64[3] = cos %0
-                            %6:f64[3] = mul %5 %1
-                            %7:f64[3] = cos %0
-                            %8:f64[3] = mul %7 %1
-                            %9:f64[3] = add %6 %8
-                        in (%4, %9)
+                            %3:f64[3] = cos %0
+                            %4:f64[3] = mul %3 %1
+                            %5:f64[3] = sin %0
+                            %6:f64[3] = cos %0
+                            %7:f64[3] = mul %6 %1
+                            %8:f64[3] = add %2 %5
+                            %9:f64[3] = add %4 %7
+                        in (%8, %9)
                     },
                 ]
                 in (%2, %3)
@@ -5995,21 +5995,21 @@ mod tests {
                         let %6:f64[3] = mul %0 %1
                             %7:f64[] = mul %1 %2
                             %8:f64[3] = mul %1 %3
-                            %9:f64[3, 3] = broadcast [output_type=f64[3, 3], output_axes=[1]] %0
-                            %10:f64[3, 3] = broadcast [output_type=f64[3, 3], output_axes=[0]] %4
-                            %11:f64[3, 3] = mul %9 %10
-                            %12:i64[3, 1] = iota [type=i64[3, 1], dimension=0]
-                            %13:f64[3] = gather [
+                            %9:f64[] = mul %1 %5
+                            %10:f64[3] = broadcast [output_type=f64[3], output_axes=[]] %9
+                            %11:f64[3, 3] = broadcast [output_type=f64[3, 3], output_axes=[1]] %0
+                            %12:f64[3, 3] = broadcast [output_type=f64[3, 3], output_axes=[0]] %4
+                            %13:f64[3, 3] = mul %11 %12
+                            %14:f64[3] = broadcast [output_type=f64[3], output_axes=[]] %2
+                            %15:f64[3] = mul %14 %4
+                            %16:i64[3, 1] = iota [type=i64[3, 1], dimension=0]
+                            %17:f64[3] = gather [
                                 dimensions=(offset=[], collapsed_slice=[0], start_index_map=[0], batching=[(1, 0)]),
                                 slice_sizes=[1, 1],
-                            ] %11 %12
-                            %14:f64[3] = add %8 %13
-                            %15:f64[] = mul %1 %5
-                            %16:f64[3] = broadcast [output_type=f64[3], output_axes=[]] %15
-                            %17:f64[3] = broadcast [output_type=f64[3], output_axes=[]] %2
-                            %18:f64[3] = mul %17 %4
-                            %19:f64[3] = add %16 %18
-                        in (%6, %7, %14, %19)
+                            ] %13 %16
+                            %18:f64[3] = add %8 %17
+                            %19:f64[3] = add %10 %15
+                        in (%6, %7, %18, %19)
                     },
                 ]
                 in (%6, %7, %8, %9)
@@ -6283,16 +6283,16 @@ mod tests {
                         lambda %0:f64[3], %1:f64[], %2:f64[3] .
                         let %3:f64[3] = mul %0 %0
                             %4:f64[3] = mul %0 %1
-                            %5:f64[3] = zero [type=f64[3]]
-                            %6:f64[3, 3] = broadcast [output_type=f64[3, 3], output_axes=[1]] %0
-                            %7:f64[3, 3] = broadcast [output_type=f64[3, 3], output_axes=[0]] %2
-                            %8:f64[3, 3] = mul %6 %7
+                            %5:f64[3, 3] = broadcast [output_type=f64[3, 3], output_axes=[1]] %0
+                            %6:f64[3, 3] = broadcast [output_type=f64[3, 3], output_axes=[0]] %2
+                            %7:f64[3, 3] = mul %5 %6
+                            %8:f64[3] = zero [type=f64[3]]
                             %9:i64[3, 1] = iota [type=i64[3, 1], dimension=0]
                             %10:f64[3] = gather [
                                 dimensions=(offset=[], collapsed_slice=[0], start_index_map=[0], batching=[(1, 0)]),
                                 slice_sizes=[1, 1],
-                            ] %8 %9
-                        in (%3, %4, %5, %10)
+                            ] %7 %9
+                        in (%3, %4, %8, %10)
                     },
                 ]
                     %7:f64[] = zero [type=f64[]]
@@ -6562,11 +6562,11 @@ mod tests {
                             primal={
                                 lambda %0:f64[], %1:f64[], %2:f64[] .
                                 let %3:f64[] = sin %0
-                                    %4:f64[] = mul %3 %1
-                                    %5:f64[] = cos %0
-                                    %6:f64[] = mul %5 %2
-                                    %7:f64[] = mul %1 %6
-                                in (%4, %7)
+                                    %4:f64[] = cos %0
+                                    %5:f64[] = mul %4 %2
+                                    %6:f64[] = mul %3 %1
+                                    %7:f64[] = mul %1 %5
+                                in (%6, %7)
                             },
                         ]
                         in (%1, %4, %5)
@@ -7341,12 +7341,12 @@ mod tests {
             indoc! {"
                 lambda %0:f64[3, n], %1:f64[3, n] .
                 let %2:f64[3, 2] = cast [type=f64[3, 2], inputs=[f64[3, n]], checked=true] %0
-                    %3:f64[3, 2] = sin %2
-                    %4:f64[3, 2] = cos %2
-                    %5:f64[3, n] = cast [type=f64[3, n], inputs=[f64[3, n], f64[3, 2]]] %0 %2
-                    %6:f64[3, 2] = cast [type=f64[3, 2], inputs=[f64[3, n], f64[3, n]]] %1 %5
-                    %7:f64[3, 2] = mul %4 %6
-                in (%3, %7)
+                    %3:f64[3, n] = cast [type=f64[3, n], inputs=[f64[3, n], f64[3, 2]]] %0 %2
+                    %4:f64[3, 2] = cast [type=f64[3, 2], inputs=[f64[3, n], f64[3, n]]] %1 %3
+                    %5:f64[3, 2] = sin %2
+                    %6:f64[3, 2] = cos %2
+                    %7:f64[3, 2] = mul %6 %4
+                in (%5, %7)
             "}
             .trim_end(),
         );

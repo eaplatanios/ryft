@@ -8685,9 +8685,9 @@ mod tests {
                 let %2:f64[], %3:f64[] = while %0 %1 [
                     condition={
                         lambda %0:f64[], %1:f64[] .
-                        let %2:f64[] = const 4.0
-                            %3:f64[] = sin %1
-                            %4:f64[] = add %2 %3
+                        let %2:f64[] = sin %1
+                            %3:f64[] = const 4.0
+                            %4:f64[] = add %3 %2
                             %5:bool[] = compare [direction=LessThan] %0 %4
                         in (%5)
                     },
@@ -9394,10 +9394,10 @@ mod tests {
                         lambda %0:f64[], %1:f64[], %2:f64[] .
                         let %3:f64[] = const 1.0
                             %4:f64[] = add %0 %3
-                            %5:f64[] = const 5.0
-                            %6:f64[] = const 2.0
-                            %7:f64[] = mul %6 %2
-                        in (%4, %5, %7)
+                            %5:f64[] = const 2.0
+                            %6:f64[] = mul %5 %2
+                            %7:f64[] = const 5.0
+                        in (%4, %7, %6)
                     },
                 ]
                 in (%5)"},
@@ -10103,10 +10103,10 @@ mod tests {
                     },
                     body={
                         lambda %0:dimension<2>, %1:f32[], %2:f32[2] .
-                        let %3:f32[] = const -1.0
-                            %4:f32[] = add %1 %3
-                            %5:f32[2] = add %2 %2
-                        in (%0, %4, %5)
+                        let %3:f32[2] = add %2 %2
+                            %4:f32[] = const -1.0
+                            %5:f32[] = add %1 %4
+                        in (%0, %5, %3)
                     },
                 ]
                 in (%0, %5)"},
@@ -11212,14 +11212,14 @@ mod tests {
                         body={
                             lambda %0:f64[], %1:f64[], %2:i64[], %3:f64[3], %4:bool[3] .
                             let %5:f64[] = mul %0 %0
-                                %6:i64[] = one [type=i64[]]
-                                %7:i64[] = add %2 %6
-                                %8:f64[1] = broadcast [output_type=f64[1], output_axes=[]] %0
-                                %9:f64[3] = dynamic_update_slice %3 %8 %2
-                                %10:bool[] = one [type=bool[]]
-                                %11:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %10
-                                %12:bool[3] = dynamic_update_slice %4 %11 %2
-                            in (%5, %1, %7, %9, %12)
+                                %6:f64[1] = broadcast [output_type=f64[1], output_axes=[]] %0
+                                %7:f64[3] = dynamic_update_slice %3 %6 %2
+                                %8:bool[] = one [type=bool[]]
+                                %9:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %8
+                                %10:bool[3] = dynamic_update_slice %4 %9 %2
+                                %11:i64[] = one [type=i64[]]
+                                %12:i64[] = add %2 %11
+                            in (%5, %1, %12, %7, %10)
                         },
                     ]
                 in (%5, %6, %9, %8)"},
@@ -11420,12 +11420,12 @@ mod tests {
                             lambda %0:f64[], %1:f64[], %2:f64[], %3:f64[], %4:i64[], %5:bool[4] .
                             let %6:f64[] = const 1.0
                                 %7:f64[] = sub %0 %6
-                                %8:i64[] = one [type=i64[]]
-                                %9:i64[] = add %4 %8
-                                %10:bool[] = one [type=bool[]]
-                                %11:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %10
-                                %12:bool[4] = dynamic_update_slice %5 %11 %4
-                            in (%7, %2, %3, %3, %9, %12)
+                                %8:bool[] = one [type=bool[]]
+                                %9:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %8
+                                %10:bool[4] = dynamic_update_slice %5 %9 %4
+                                %11:i64[] = one [type=i64[]]
+                                %12:i64[] = add %4 %11
+                            in (%7, %2, %3, %3, %12, %10)
                         },
                     ]
                 in (%6, %7, %8, %9, %11)"},
@@ -11436,8 +11436,7 @@ mod tests {
                 lambda %0:f64[], %1:bool[4] .
                 let %2:f64[] = zero [type=f64[]]
                     %3:f64[] = zero [type=f64[]]
-                    %4:f64[] = zero [type=f64[]]
-                    %5:f64[], %6:f64[], %7:f64[] = scan [carry_count=3, iteration_count=4, reverse=false] %3 %4 %0 %1 [
+                    %4:f64[], %5:f64[], %6:f64[] = scan [carry_count=3, iteration_count=4, reverse=false] %2 %3 %0 %1 [
                         body={
                             lambda %0:i64[], %1:f64[], %2:f64[], %3:f64[], %4:bool[] .
                             let %5:f64[], %6:f64[], %7:f64[] = condition %4 %1 %2 %3 [
@@ -11453,7 +11452,8 @@ mod tests {
                             in (%5, %6, %7)
                         },
                     ]
-                in (%2, %5, %6, %7)"},
+                    %7:f64[] = zero [type=f64[]]
+                in (%7, %4, %5, %6)"},
         );
         let mut primal_outputs = linearization
             .primal()
@@ -11550,9 +11550,8 @@ mod tests {
                 lambda %0:f64[], %1:f64[], %2:f64[], %3:f64[], %4:f64[] .
                 let %5:f64[] = zero [type=f64[]]
                     %6:f64[] = zero [type=f64[]]
-                    %7:f64[] = zero [type=f64[]]
-                    %8:f64[], %9:f64[], %10:f64[], %11:f64[], %12:f64[], %13:f64[], %14:f64[] = while %1 %2 %3 %4 %6 \
-                    %7 %0 [
+                    %7:f64[], %8:f64[], %9:f64[], %10:f64[], %11:f64[], %12:f64[], %13:f64[] = while %1 %2 %3 %4 %5 \
+                    %6 %0 [
                         condition={
                             lambda %0:f64[], %1:f64[], %2:f64[], %3:f64[], %4:f64[], %5:f64[], %6:f64[] .
                             let %7:f64[] = const 0.0
@@ -11566,7 +11565,8 @@ mod tests {
                             in (%8, %2, %3, %3, %5, %6, %6)
                         },
                     ]
-                in (%5, %12, %13, %14)"},
+                    %14:f64[] = zero [type=f64[]]
+                in (%14, %11, %12, %13)"},
         );
         let mut primal_outputs = linearization
             .primal()
@@ -12154,14 +12154,14 @@ mod tests {
                         body={
                             lambda %0:f64[], %1:i64[], %2:f64[4], %3:bool[4] .
                             let %4:f64[] = mul %0 %0
-                                %5:i64[] = one [type=i64[]]
-                                %6:i64[] = add %1 %5
-                                %7:f64[1] = broadcast [output_type=f64[1], output_axes=[]] %0
-                                %8:f64[4] = dynamic_update_slice %2 %7 %1
-                                %9:bool[] = one [type=bool[]]
-                                %10:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %9
-                                %11:bool[4] = dynamic_update_slice %3 %10 %1
-                            in (%4, %6, %8, %11)
+                                %5:f64[1] = broadcast [output_type=f64[1], output_axes=[]] %0
+                                %6:f64[4] = dynamic_update_slice %2 %5 %1
+                                %7:bool[] = one [type=bool[]]
+                                %8:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %7
+                                %9:bool[4] = dynamic_update_slice %3 %8 %1
+                                %10:i64[] = one [type=i64[]]
+                                %11:i64[] = add %1 %10
+                            in (%4, %11, %6, %9)
                         },
                     ]
                 in (%4, %7, %6)"},
@@ -12409,17 +12409,17 @@ mod tests {
                                 %6:bool[2] = compare [direction=LessThan] %0 %5
                                 %7:f64[2] = mul %0 %0
                                 %8:f64[2] = select %6 %7 %0
-                                %9:i64[] = one [type=i64[]]
-                                %10:i64[] = add %1 %9
-                                %11:f64[1, 2] = broadcast [output_type=f64[1, 2], output_axes=[1]] %0
-                                %12:i64[] = zero [type=i64[]]
-                                %13:f64[2, 2] = dynamic_update_slice %2 %11 %1 %12
-                                %14:bool[1, 2] = broadcast [output_type=bool[1, 2], output_axes=[1]] %6
-                                %15:bool[2, 2] = dynamic_update_slice %3 %14 %1 %12
-                                %16:bool[] = one [type=bool[]]
-                                %17:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %16
-                                %18:bool[2] = dynamic_update_slice %4 %17 %1
-                            in (%8, %10, %13, %15, %18)
+                                %9:i64[] = zero [type=i64[]]
+                                %10:f64[1, 2] = broadcast [output_type=f64[1, 2], output_axes=[1]] %0
+                                %11:f64[2, 2] = dynamic_update_slice %2 %10 %1 %9
+                                %12:bool[1, 2] = broadcast [output_type=bool[1, 2], output_axes=[1]] %6
+                                %13:bool[2, 2] = dynamic_update_slice %3 %12 %1 %9
+                                %14:bool[] = one [type=bool[]]
+                                %15:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %14
+                                %16:bool[2] = dynamic_update_slice %4 %15 %1
+                                %17:i64[] = one [type=i64[]]
+                                %18:i64[] = add %1 %17
+                            in (%8, %18, %11, %13, %16)
                         },
                     ]
                 in (%5, %9, %7, %8)"},
@@ -12786,12 +12786,12 @@ mod tests {
                                 %6:f64[2] = const [3.0, 3.0]
                                 %7:f64[2] = const [1.5, 1.5]
                                 %8:f64[2] = const [1.0, 1.0]
-                                %9:bool[2] = compare [direction=LessThan] %0 %4
-                                %10:f64[2] = reverse [axes=[0]] %0
-                                %11:bool[2] = compare [direction=GreaterThanOrEqual] %10 %5
-                                %12:bool[2] = compare [direction=LessThan] %10 %6
+                                %9:f64[2] = reverse [axes=[0]] %0
+                                %10:bool[2] = compare [direction=LessThan] %0 %4
+                                %11:bool[2] = compare [direction=GreaterThanOrEqual] %9 %5
+                                %12:bool[2] = compare [direction=LessThan] %9 %6
                                 %13:bool[2] = and %11 %12
-                                %14:bool[2] = or %9 %13
+                                %14:bool[2] = or %10 %13
                                 %15:f64[2] = mul %0 %7
                                 %16:f64[2] = add %15 %8
                                 %17:f64[2] = select %14 %16 %0
@@ -12844,43 +12844,43 @@ mod tests {
                     %4:f64[2], %5:i64[], %6:bool[5, 2], %7:bool[5] = while [iteration_bound=5] %0 %1 %2 %3 [
                         condition={
                             lambda %0:f64[2], %1:i64[], %2:bool[5, 2], %3:bool[5] .
-                            let %4:f64[2] = const [1.0, 3.0]
-                                %5:bool[2] = compare [direction=LessThan] %0 %4
-                                %6:f64[2] = reverse [axes=[0]] %0
+                            let %4:f64[2] = reverse [axes=[0]] %0
+                                %5:f64[2] = const [1.0, 3.0]
+                                %6:bool[2] = compare [direction=LessThan] %0 %5
                                 %7:f64[2] = const [2.0, 10.0]
-                                %8:bool[2] = compare [direction=GreaterThanOrEqual] %6 %7
+                                %8:bool[2] = compare [direction=GreaterThanOrEqual] %4 %7
                                 %9:f64[2] = const [3.0, 3.0]
-                                %10:bool[2] = compare [direction=LessThan] %6 %9
+                                %10:bool[2] = compare [direction=LessThan] %4 %9
                                 %11:bool[2] = and %8 %10
-                                %12:bool[2] = or %5 %11
+                                %12:bool[2] = or %6 %11
                                 %13:bool[] = reduce [kind=any, axes=[0]] %12
                             in (%13)
                         },
                         body={
                             lambda %0:f64[2], %1:i64[], %2:bool[5, 2], %3:bool[5] .
-                            let %4:f64[2] = const [1.0, 3.0]
-                                %5:bool[2] = compare [direction=LessThan] %0 %4
-                                %6:f64[2] = reverse [axes=[0]] %0
+                            let %4:f64[2] = reverse [axes=[0]] %0
+                                %5:f64[2] = const [1.0, 3.0]
+                                %6:bool[2] = compare [direction=LessThan] %0 %5
                                 %7:f64[2] = const [2.0, 10.0]
-                                %8:bool[2] = compare [direction=GreaterThanOrEqual] %6 %7
+                                %8:bool[2] = compare [direction=GreaterThanOrEqual] %4 %7
                                 %9:f64[2] = const [3.0, 3.0]
-                                %10:bool[2] = compare [direction=LessThan] %6 %9
+                                %10:bool[2] = compare [direction=LessThan] %4 %9
                                 %11:bool[2] = and %8 %10
-                                %12:bool[2] = or %5 %11
+                                %12:bool[2] = or %6 %11
                                 %13:f64[2] = const [1.5, 1.5]
                                 %14:f64[2] = mul %0 %13
                                 %15:f64[2] = const [1.0, 1.0]
                                 %16:f64[2] = add %14 %15
                                 %17:f64[2] = select %12 %16 %0
-                                %18:i64[] = one [type=i64[]]
-                                %19:i64[] = add %1 %18
-                                %20:bool[1, 2] = broadcast [output_type=bool[1, 2], output_axes=[1]] %12
-                                %21:i64[] = zero [type=i64[]]
-                                %22:bool[5, 2] = dynamic_update_slice %2 %20 %1 %21
-                                %23:bool[] = one [type=bool[]]
-                                %24:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %23
-                                %25:bool[5] = dynamic_update_slice %3 %24 %1
-                            in (%17, %19, %22, %25)
+                                %18:i64[] = zero [type=i64[]]
+                                %19:bool[1, 2] = broadcast [output_type=bool[1, 2], output_axes=[1]] %12
+                                %20:bool[5, 2] = dynamic_update_slice %2 %19 %1 %18
+                                %21:bool[] = one [type=bool[]]
+                                %22:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %21
+                                %23:bool[5] = dynamic_update_slice %3 %22 %1
+                                %24:i64[] = one [type=i64[]]
+                                %25:i64[] = add %1 %24
+                            in (%17, %25, %20, %23)
                         },
                     ]
                 in (%4, %7, %6)"},
@@ -13069,15 +13069,15 @@ mod tests {
                                 %6:bool[3] = compare [direction=LessThan] %1 %5
                                 %7:f64[3] = add %1 %1
                                 %8:f64[3] = select %6 %7 %1
-                                %9:i64[] = one [type=i64[]]
-                                %10:i64[] = add %2 %9
-                                %11:bool[1, 3] = broadcast [output_type=bool[1, 3], output_axes=[1]] %6
-                                %12:i64[] = zero [type=i64[]]
-                                %13:bool[4, 3] = dynamic_update_slice %3 %11 %2 %12
-                                %14:bool[] = one [type=bool[]]
-                                %15:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %14
-                                %16:bool[4] = dynamic_update_slice %4 %15 %2
-                            in (%0, %8, %10, %13, %16)
+                                %9:i64[] = zero [type=i64[]]
+                                %10:bool[1, 3] = broadcast [output_type=bool[1, 3], output_axes=[1]] %6
+                                %11:bool[4, 3] = dynamic_update_slice %3 %10 %2 %9
+                                %12:bool[] = one [type=bool[]]
+                                %13:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %12
+                                %14:bool[4] = dynamic_update_slice %4 %13 %2
+                                %15:i64[] = one [type=i64[]]
+                                %16:i64[] = add %2 %15
+                            in (%0, %8, %16, %11, %14)
                         },
                     ]
                 in (%5, %6, %9, %8)"},
@@ -13211,21 +13211,21 @@ mod tests {
                                 %7:i64[2] = const [1, 1]
                                 %8:bool[2] = compare [direction=LessThan] %0 %6
                                 %9:i64[2] = add %0 %7
-                                %10:i64[2] = select %8 %9 %0
-                                %11:{invariant_predicate} = broadcast [output_type={invariant_predicate}, \
+                                %10:{varying_state} = sin %1
+                                %11:{varying_state} = cos %1
+                                %12:i64[2] = select %8 %9 %0
+                                %13:{invariant_predicate} = broadcast [output_type={invariant_predicate}, \
                                 output_axes=[0]] %8
-                                %12:{varying_predicate} = parallel_vary [axis_name=\"x\"] %11
-                                %13:{varying_mask} = broadcast [
+                                %14:{varying_predicate} = parallel_vary [axis_name=\"x\"] %13
+                                %15:{varying_mask} = broadcast [
                                     output_type={varying_mask},
                                     output_axes=[0],
-                                ] %12
-                                %14:{varying_state} = sin %1
-                                %15:{varying_state} = select %13 %14 %1
-                                %16:{varying_state} = cos %1
+                                ] %14
+                                %16:{varying_state} = select %15 %10 %1
                                 %17:{varying_slice} = broadcast [
                                     output_type={varying_slice},
                                     output_axes=[1, 2],
-                                ] %16
+                                ] %11
                                 %18:{invariant_index} = broadcast [output_type={invariant_index}, output_axes=[]] %2
                                 %19:{varying_index} = parallel_vary [axis_name=\"x\"] %18
                                 %20:{varying_index} = zero [type={varying_index}]
@@ -13233,14 +13233,14 @@ mod tests {
                                 %22:{varying_mask_slice} = broadcast [
                                     output_type={varying_mask_slice},
                                     output_axes=[1, 2],
-                                ] %13
+                                ] %15
                                 %23:{varying_mask_stack} = dynamic_update_slice %4 %22 %19 %20 %20
                                 %24:bool[] = one [type=bool[]]
                                 %25:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %24
                                 %26:bool[3] = dynamic_update_slice %5 %25 %2
                                 %27:i64[] = one [type=i64[]]
                                 %28:i64[] = add %2 %27
-                            in (%10, %15, %28, %21, %23, %26)
+                            in (%12, %16, %28, %21, %23, %26)
                         }},
                     ]
                     %13:{varying_state} = scan [carry_count=1, iteration_count=3, reverse=false] %2 %10 %11 %12 [
@@ -13378,12 +13378,12 @@ mod tests {
                         body={
                             lambda %0:dimension<extent ∈ [1, 8)>, %1:f64[], %2:i64[], %3:bool[4] .
                             let %4:f64[] = add %1 %1
-                                %5:i64[] = one [type=i64[]]
-                                %6:i64[] = add %2 %5
-                                %7:bool[] = one [type=bool[]]
-                                %8:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %7
-                                %9:bool[4] = dynamic_update_slice %3 %8 %2
-                            in (%0, %4, %6, %9)
+                                %5:bool[] = one [type=bool[]]
+                                %6:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %5
+                                %7:bool[4] = dynamic_update_slice %3 %6 %2
+                                %8:i64[] = one [type=i64[]]
+                                %9:i64[] = add %2 %8
+                            in (%0, %4, %9, %7)
                         },
                     ]
                 in (%4, %5, %7)"},
@@ -13487,12 +13487,12 @@ mod tests {
                             let %5:f64[extent] = reshape [requires_runtime_assertion=false] %1 %0
                                 %6:i64[] = const 1
                                 %7:i64[] = add %2 %6
-                                %8:i64[] = one [type=i64[]]
-                                %9:i64[] = add %3 %8
-                                %10:bool[] = one [type=bool[]]
-                                %11:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %10
-                                %12:bool[4] = dynamic_update_slice %4 %11 %3
-                            in (%0, %5, %7, %9, %12)
+                                %8:bool[] = one [type=bool[]]
+                                %9:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %8
+                                %10:bool[4] = dynamic_update_slice %4 %9 %3
+                                %11:i64[] = one [type=i64[]]
+                                %12:i64[] = add %3 %11
+                            in (%0, %5, %7, %12, %10)
                         },
                     ]
                 in (%5, %6, %7, %0, %9)"},
@@ -13689,15 +13689,15 @@ mod tests {
                                 %7:f64[] = reduce [kind=sum, axes=[0]] %6
                                 %8:u64[] = const 1
                                 %9:u64[] = add %1 %8
-                                %10:i64[] = one [type=i64[]]
-                                %11:i64[] = add %2 %10
-                                %12:i64[] = dimension_to_scalar %5
-                                %13:i64[1] = broadcast [output_type=i64[1], output_axes=[]] %12
-                                %14:i64[4] = dynamic_update_slice %3 %13 %2
-                                %15:bool[] = one [type=bool[]]
-                                %16:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %15
-                                %17:bool[4] = dynamic_update_slice %4 %16 %2
-                            in (%7, %9, %11, %14, %17)
+                                %10:i64[] = dimension_to_scalar %5
+                                %11:i64[1] = broadcast [output_type=i64[1], output_axes=[]] %10
+                                %12:i64[4] = dynamic_update_slice %3 %11 %2
+                                %13:bool[] = one [type=bool[]]
+                                %14:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %13
+                                %15:bool[4] = dynamic_update_slice %4 %14 %2
+                                %16:i64[] = one [type=i64[]]
+                                %17:i64[] = add %2 %16
+                            in (%7, %9, %17, %12, %15)
                         },
                     ]
                 in (%5, %6, %9, %8)"},
@@ -14068,20 +14068,20 @@ mod tests {
                         body={{
                             lambda %0:{varying_scalar}, %1:{varying_counter}, %2:{varying_stack}, %3:{varying_mask} .
                             let %4:{varying_scalar} = mul %0 %0
-                                %5:{varying_counter} = one [type={varying_counter}]
-                                %6:{varying_counter} = add %1 %5
-                                %7:{varying_slice} = broadcast [
+                                %5:{varying_slice} = broadcast [
                                     output_type={varying_slice},
                                     output_axes=[],
                                 ] %0
-                                %8:{varying_stack} = dynamic_update_slice %2 %7 %1
-                                %9:{varying_predicate} = one [type={varying_predicate}]
-                                %10:{varying_mask_slice} = broadcast [
+                                %6:{varying_stack} = dynamic_update_slice %2 %5 %1
+                                %7:{varying_predicate} = one [type={varying_predicate}]
+                                %8:{varying_mask_slice} = broadcast [
                                     output_type={varying_mask_slice},
                                     output_axes=[],
-                                ] %9
-                                %11:{varying_mask} = dynamic_update_slice %3 %10 %1
-                            in (%4, %6, %8, %11)
+                                ] %7
+                                %9:{varying_mask} = dynamic_update_slice %3 %8 %1
+                                %10:{varying_counter} = one [type={varying_counter}]
+                                %11:{varying_counter} = add %1 %10
+                            in (%4, %11, %6, %9)
                         }},
                     ]
                 in (%4, %7, %6)"},
@@ -15227,12 +15227,12 @@ mod tests {
                             lambda %0:f32[], %1:i64[], %2:bool[2] .
                             let %3:f32[] = const 1.0
                                 %4:f32[] = add %0 %3
-                                %5:i64[] = one [type=i64[]]
-                                %6:i64[] = add %1 %5
-                                %7:bool[] = one [type=bool[]]
-                                %8:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %7
-                                %9:bool[2] = dynamic_update_slice %2 %8 %1
-                            in (%4, %6, %9)
+                                %5:bool[] = one [type=bool[]]
+                                %6:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %5
+                                %7:bool[2] = dynamic_update_slice %2 %6 %1
+                                %8:i64[] = one [type=i64[]]
+                                %9:i64[] = add %1 %8
+                            in (%4, %9, %7)
                         },
                     ]
                 in (%3, %5)"},
@@ -15425,12 +15425,12 @@ mod tests {
                             let %4:f64[] = const 1.0
                                 %5:f64[] = sub %0 %4
                                 %6:f64[3] = add %1 %1
-                                %7:i64[] = one [type=i64[]]
-                                %8:i64[] = add %2 %7
-                                %9:bool[] = one [type=bool[]]
-                                %10:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %9
-                                %11:bool[4] = dynamic_update_slice %3 %10 %2
-                            in (%5, %6, %8, %11)
+                                %7:bool[] = one [type=bool[]]
+                                %8:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %7
+                                %9:bool[4] = dynamic_update_slice %3 %8 %2
+                                %10:i64[] = one [type=i64[]]
+                                %11:i64[] = add %2 %10
+                            in (%5, %6, %11, %9)
                         },
                     ]
                 in (%4, %5, %7)"},
@@ -15722,12 +15722,12 @@ mod tests {
             indoc! {"
                 lambda %0:f64[3], %1:f64[3] .
                 let %2:i64[] = zero [type=i64[]]
-                    %3:i64[3] = broadcast [output_type=i64[3], output_axes=[]] %2
-                    %4:f64[4] = zero [type=f64[4]]
-                    %5:f64[3, 4] = broadcast [output_type=f64[3, 4], output_axes=[1]] %4
-                    %6:bool[4] = zero [type=bool[4]]
-                    %7:bool[3, 4] = broadcast [output_type=bool[3, 4], output_axes=[1]] %6
-                    %8:f64[3], %9:i64[3], %10:f64[3, 4], %11:bool[3, 4] = while [iteration_bound=4] %0 %3 %5 %7 [
+                    %3:f64[4] = zero [type=f64[4]]
+                    %4:bool[4] = zero [type=bool[4]]
+                    %5:i64[3] = broadcast [output_type=i64[3], output_axes=[]] %2
+                    %6:f64[3, 4] = broadcast [output_type=f64[3, 4], output_axes=[1]] %3
+                    %7:bool[3, 4] = broadcast [output_type=bool[3, 4], output_axes=[1]] %4
+                    %8:f64[3], %9:i64[3], %10:f64[3, 4], %11:bool[3, 4] = while [iteration_bound=4] %0 %5 %6 %7 [
                         condition={
                             lambda %0:f64[3], %1:i64[3], %2:f64[3, 4], %3:bool[3, 4] .
                             let %4:f64[] = const 10.0
@@ -15738,57 +15738,57 @@ mod tests {
                         body={
                             lambda %0:f64[3], %1:i64[3], %2:f64[3, 4], %3:bool[3, 4] .
                             let %4:f64[3] = mul %0 %0
-                                %5:i64[] = one [type=i64[]]
-                                %6:i64[3] = broadcast [output_type=i64[3], output_axes=[]] %5
-                                %7:i64[3] = add %1 %6
-                                %8:f64[1, 4] = slice [start_indices=[0, 0], limits=[1, 4]] %2
-                                %9:f64[4] = reshape [shape=[4]] %8
-                                %10:f64[3, 1] = broadcast [output_type=f64[3, 1], output_axes=[0]] %0
-                                %11:f64[1, 1] = slice [start_indices=[0, 0], limits=[1, 1]] %10
-                                %12:f64[1] = reshape [shape=[1]] %11
-                                %13:i64[1] = slice [start_indices=[0], limits=[1]] %1
-                                %14:i64[] = reshape [shape=[]] %13
-                                %15:f64[4] = dynamic_update_slice %9 %12 %14
-                                %16:f64[1, 4] = reshape [shape=[1, 4]] %15
-                                %17:f64[1, 4] = slice [start_indices=[1, 0], limits=[2, 4]] %2
-                                %18:f64[4] = reshape [shape=[4]] %17
-                                %19:f64[1, 1] = slice [start_indices=[1, 0], limits=[2, 1]] %10
-                                %20:f64[1] = reshape [shape=[1]] %19
-                                %21:i64[1] = slice [start_indices=[1], limits=[2]] %1
-                                %22:i64[] = reshape [shape=[]] %21
-                                %23:f64[4] = dynamic_update_slice %18 %20 %22
-                                %24:f64[1, 4] = reshape [shape=[1, 4]] %23
-                                %25:f64[1, 4] = slice [start_indices=[2, 0], limits=[3, 4]] %2
-                                %26:f64[4] = reshape [shape=[4]] %25
-                                %27:f64[1, 1] = slice [start_indices=[2, 0], limits=[3, 1]] %10
-                                %28:f64[1] = reshape [shape=[1]] %27
-                                %29:i64[1] = slice [start_indices=[2], limits=[3]] %1
-                                %30:i64[] = reshape [shape=[]] %29
-                                %31:f64[4] = dynamic_update_slice %26 %28 %30
-                                %32:f64[1, 4] = reshape [shape=[1, 4]] %31
-                                %33:f64[3, 4] = concatenate [axis=0] %16 %24 %32
-                                %34:bool[1, 4] = slice [start_indices=[0, 0], limits=[1, 4]] %3
-                                %35:bool[4] = reshape [shape=[4]] %34
-                                %36:bool[] = one [type=bool[]]
-                                %37:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %36
-                                %38:i64[1] = slice [start_indices=[0], limits=[1]] %1
-                                %39:i64[] = reshape [shape=[]] %38
-                                %40:bool[4] = dynamic_update_slice %35 %37 %39
-                                %41:bool[1, 4] = reshape [shape=[1, 4]] %40
-                                %42:bool[1, 4] = slice [start_indices=[1, 0], limits=[2, 4]] %3
-                                %43:bool[4] = reshape [shape=[4]] %42
-                                %44:i64[1] = slice [start_indices=[1], limits=[2]] %1
-                                %45:i64[] = reshape [shape=[]] %44
-                                %46:bool[4] = dynamic_update_slice %43 %37 %45
-                                %47:bool[1, 4] = reshape [shape=[1, 4]] %46
-                                %48:bool[1, 4] = slice [start_indices=[2, 0], limits=[3, 4]] %3
-                                %49:bool[4] = reshape [shape=[4]] %48
-                                %50:i64[1] = slice [start_indices=[2], limits=[3]] %1
-                                %51:i64[] = reshape [shape=[]] %50
-                                %52:bool[4] = dynamic_update_slice %49 %37 %51
-                                %53:bool[1, 4] = reshape [shape=[1, 4]] %52
-                                %54:bool[3, 4] = concatenate [axis=0] %41 %47 %53
-                            in (%4, %7, %33, %54)
+                                %5:f64[3, 1] = broadcast [output_type=f64[3, 1], output_axes=[0]] %0
+                                %6:f64[1, 4] = slice [start_indices=[0, 0], limits=[1, 4]] %2
+                                %7:f64[4] = reshape [shape=[4]] %6
+                                %8:f64[1, 1] = slice [start_indices=[0, 0], limits=[1, 1]] %5
+                                %9:f64[1] = reshape [shape=[1]] %8
+                                %10:i64[1] = slice [start_indices=[0], limits=[1]] %1
+                                %11:i64[] = reshape [shape=[]] %10
+                                %12:f64[4] = dynamic_update_slice %7 %9 %11
+                                %13:f64[1, 4] = reshape [shape=[1, 4]] %12
+                                %14:f64[1, 4] = slice [start_indices=[1, 0], limits=[2, 4]] %2
+                                %15:f64[4] = reshape [shape=[4]] %14
+                                %16:f64[1, 1] = slice [start_indices=[1, 0], limits=[2, 1]] %5
+                                %17:f64[1] = reshape [shape=[1]] %16
+                                %18:i64[1] = slice [start_indices=[1], limits=[2]] %1
+                                %19:i64[] = reshape [shape=[]] %18
+                                %20:f64[4] = dynamic_update_slice %15 %17 %19
+                                %21:f64[1, 4] = reshape [shape=[1, 4]] %20
+                                %22:f64[1, 4] = slice [start_indices=[2, 0], limits=[3, 4]] %2
+                                %23:f64[4] = reshape [shape=[4]] %22
+                                %24:f64[1, 1] = slice [start_indices=[2, 0], limits=[3, 1]] %5
+                                %25:f64[1] = reshape [shape=[1]] %24
+                                %26:i64[1] = slice [start_indices=[2], limits=[3]] %1
+                                %27:i64[] = reshape [shape=[]] %26
+                                %28:f64[4] = dynamic_update_slice %23 %25 %27
+                                %29:f64[1, 4] = reshape [shape=[1, 4]] %28
+                                %30:f64[3, 4] = concatenate [axis=0] %13 %21 %29
+                                %31:bool[] = one [type=bool[]]
+                                %32:bool[1] = broadcast [output_type=bool[1], output_axes=[]] %31
+                                %33:bool[1, 4] = slice [start_indices=[0, 0], limits=[1, 4]] %3
+                                %34:bool[4] = reshape [shape=[4]] %33
+                                %35:i64[1] = slice [start_indices=[0], limits=[1]] %1
+                                %36:i64[] = reshape [shape=[]] %35
+                                %37:bool[4] = dynamic_update_slice %34 %32 %36
+                                %38:bool[1, 4] = reshape [shape=[1, 4]] %37
+                                %39:bool[1, 4] = slice [start_indices=[1, 0], limits=[2, 4]] %3
+                                %40:bool[4] = reshape [shape=[4]] %39
+                                %41:i64[1] = slice [start_indices=[1], limits=[2]] %1
+                                %42:i64[] = reshape [shape=[]] %41
+                                %43:bool[4] = dynamic_update_slice %40 %32 %42
+                                %44:bool[1, 4] = reshape [shape=[1, 4]] %43
+                                %45:bool[1, 4] = slice [start_indices=[2, 0], limits=[3, 4]] %3
+                                %46:bool[4] = reshape [shape=[4]] %45
+                                %47:i64[1] = slice [start_indices=[2], limits=[3]] %1
+                                %48:i64[] = reshape [shape=[]] %47
+                                %49:bool[4] = dynamic_update_slice %46 %32 %48
+                                %50:bool[1, 4] = reshape [shape=[1, 4]] %49
+                                %51:bool[3, 4] = concatenate [axis=0] %38 %44 %50
+                                %52:i64[] = one [type=i64[]]
+                                %53:i64[3] = broadcast [output_type=i64[3], output_axes=[]] %52
+                                %54:i64[3] = add %1 %53
+                            in (%4, %54, %30, %51)
                         },
                     ]
                     %12:f64[4, 3] = transpose [permutation=[1, 0]] %10
@@ -15796,14 +15796,14 @@ mod tests {
                     %14:f64[3] = scan [carry_count=1, iteration_count=4, reverse=false] %1 %12 %13 [
                         body={
                             lambda %0:i64[], %1:f64[3], %2:f64[3], %3:bool[3] .
-                            let %4:f64[3] = stop_gradient %2
-                                %5:f64[3] = select %3 %2 %4
-                                %6:f64[3] = stop_gradient %1
-                                %7:f64[3] = select %3 %1 %6
-                                %8:f64[3] = mul %5 %7
-                                %9:f64[3] = mul %5 %7
+                            let %4:f64[3] = stop_gradient %1
+                                %5:f64[3] = stop_gradient %2
+                                %6:f64[3] = select %3 %1 %4
+                                %7:f64[3] = select %3 %2 %5
+                                %8:f64[3] = mul %7 %6
+                                %9:f64[3] = mul %7 %6
                                 %10:f64[3] = add %8 %9
-                                %11:f64[3] = select %3 %6 %1
+                                %11:f64[3] = select %3 %4 %1
                                 %12:f64[3] = select %3 %10 %11
                             in (%12)
                         },

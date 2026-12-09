@@ -44,8 +44,7 @@ use ryft_core::{
     Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayReferenceTransform,
     ArrayReferenceTransformIndex, ArrayType, Atom, ComparisonDirection, DataType, Dimension, DimensionOperation,
     DimensionValue, DotDimensionNumbers, MAX_DIMENSION_EXTENT, Operation, ProgramError, ReductionKind,
-    ReferenceAccessMode, ReferenceAccessOperation, RegionRef, Typed, infer_reference_view_type,
-    validated_reference_access_descriptors,
+    ReferenceAccessOperation, RegionRef, Typed, validated_reference_access_descriptors,
 };
 use ryft_kernels::{
     BoundaryPolicy, GridExecution, KernelOperation, KernelSchedule, NoKernelExtension, TILE_LOAD_OPERATION_NAME,
@@ -362,7 +361,7 @@ impl Lowering {
                     let bounds = operation.output_type().bounds();
                     let value = expression(0)?;
                     let upper = bounds.upper().map_or_else(
-                        || format!("({value} <= {})", ryft_core::MAX_DIMENSION_EXTENT),
+                        || format!("({value} <= {MAX_DIMENSION_EXTENT})"),
                         |upper| format!("({value} < {upper})"),
                     );
                     self.line(format!("ct.assert_(({value} >= {}) & {upper}, 'dimension bounds')", bounds.lower()));
@@ -996,28 +995,16 @@ fn dimension(operation: &DimensionOperation<DimensionValue>, inputs: &[String]) 
 /// must also lie inside the view that its transforms select. An in-bounds load that satisfies this check reads only
 /// valid elements, so it lowers like a masked load.
 fn validate_tile_load(operation: &TileLoadOperation, input_types: &[ArrayIrType]) -> Result<(), Error> {
-    let rank = operation.block_shape().len();
-    let ArrayIrType::Reference(reference) = &input_types[0] else { unreachable!() };
-    let bindings = input_types[rank + 2..].iter().collect::<Vec<_>>();
-    let view =
-        infer_reference_view_type(reference.referent(), operation.transforms(), &bindings, ReferenceAccessMode::Read)?;
-    let shape = view.static_shape().unwrap();
-    let starts = &input_types[1..rank + 1];
-    for ((start, &block), &extent) in starts.iter().zip(operation.block_shape()).zip(shape.dimensions()) {
-        let ArrayIrType::Dimension(start) = start else { unreachable!() };
-        let limit = start.maximum_extent().and_then(|maximum| maximum.checked_add(block));
-        let (bound, reason) = match operation.boundary_policy() {
+    if operation.clone().with_input_types(input_types)?.requires_runtime_assertion() {
+        let reason = match operation.boundary_policy() {
             BoundaryPolicy::InBounds => {
-                (extent, "in-bounds tile loads require start bounds that prove the window lies inside the source view")
+                "in-bounds tile loads require start bounds that prove the window lies inside the source view"
             }
-            BoundaryPolicy::Masked => (
-                MAX_DIMENSION_EXTENT,
-                "tile load start bounds must prove that the window limit fits the canonical dimension width",
-            ),
+            BoundaryPolicy::Masked => {
+                "tile load start bounds must prove that the window limit fits the canonical dimension width"
+            }
         };
-        if limit.is_none_or(|limit| limit > bound) {
-            return Err(unsupported(TILE_LOAD_OPERATION_NAME, reason));
-        }
+        return Err(unsupported(TILE_LOAD_OPERATION_NAME, reason));
     }
     Ok(())
 }
@@ -1636,16 +1623,16 @@ mod tests {
                 v1 = (ct.astype(ct.bid(0), ct.int64) // 2)
                 v2 = (v0 * 3)
                 v3 = (v0 * 3)
-                v4 = ct.broadcast_to(ct.full((), True, ct.bool_), (4,))
-                v5 = ct.broadcast_to(ct.bitcast(ct.full((), 1091567616, ct.uint32), ct.float32), (4,))
+                v4 = ct.broadcast_to(ct.bitcast(ct.full((), 1091567616, ct.uint32), ct.float32), (4,))
+                v5 = ct.broadcast_to(ct.full((), True, ct.bool_), (4,))
                 v6 = ct.broadcast_to(ct.bitcast(ct.full((), 3212836864, ct.uint32), ct.float32), ())
                 v7 = ct.broadcast_to(ct.reshape(v6, (1,)), (4,))
                 v8 = ct.reshape(ct.arange(4, dtype=ct.int64), (4,))
                 v9 = (v2 + v8)
-                v10 = (((v8 < 3) & (v9 < ct.minimum((v2 + 3), 5)))) & (v4)
+                v10 = (((v8 < 3) & (v9 < ct.minimum((v2 + 3), 5)))) & (v5)
                 v11 = ct.gather(p0, (v9,), mask=v10, padding_value=0, check_bounds=True)
                 v12 = ct.where(v10, v11, v7)
-                ct.scatter(p0, (v9,), v5, mask=v10, check_bounds=True)
+                ct.scatter(p0, (v9,), v4, mask=v10, check_bounds=True)
                 v13 = ct.reshape(ct.arange(4, dtype=ct.int64), (4,))
                 v14 = (v3 + v13)
                 ct.scatter(p1, (v14,), v12, mask=((v13 < 3) & (v14 < (v3 + 3))), check_bounds=True)

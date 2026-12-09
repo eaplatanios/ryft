@@ -36,9 +36,9 @@ pub fn derive_parameterized(input: TokenStream) -> TokenStream {
 /// `OperationProvider` implementation that rejects guard requests, and when a variant declares `#[ryft(collective)]` or
 /// `#[ryft(lockstep)]`, it generates a `CollectiveOperation` or `LockstepOperation` implementation that delegates to
 /// the payloads of the variants that declare it and reports no rule for every other variant. The payload-delegating
-/// `PartialEq`, `Eq`, and `Hash` implementations, as well as the reference discharge, partial evaluation, batching,
-/// differentiation, and transposition dispatchers, are generated only when they are selected through
-/// `#[ryft(dispatch(...))]`.
+/// `PartialEq`, `Eq`, and `Hash` implementations, as well as the reference access, reference discharge, partial
+/// evaluation, batching, differentiation, and transposition dispatchers, are generated only when they are selected
+/// through `#[ryft(dispatch(...))]`.
 ///
 /// The macro supports the following optional `#[ryft(...)]` attributes:
 ///
@@ -47,7 +47,7 @@ pub fn derive_parameterized(input: TokenStream) -> TokenStream {
 /// #[ryft(crate = "...")]                    // Path through which generated code names `ryft` (by default, `ryft`).
 /// #[ryft(type(T), constant(C))]             // Operation type and stored constant type, which are otherwise inferred.
 /// #[ryft(members(U [, structural(S)]...))]  // Member universes of the operation family.
-/// #[ryft(dispatch(identity, discharge, partial_evaluation, batching, differentiation, transposition))]
+/// #[ryft(dispatch(identity, access(R), discharge, partial_evaluation, batching, differentiation, transposition))]
 ///
 /// // Variant-level attributes:
 /// #[ryft(projected(U [, structural]))]      // Every input and output of the instruction belongs to `U`.
@@ -184,8 +184,8 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///     `start = [...]`, whose entries are element offsets. Both have one entry per block axis, and each entry is
 ///     dimension arithmetic over grid axis names, prefetch parameter names, integer literals, and shape metadata, with
 ///     `+`, `-`, `*`, `/`, `%`, `min`, `max`, and `saturating_sub`. Each grid axis name evaluates to the current
-///     program's coordinate along that axis. When each block index uses a distinct grid coordinate, the kernel
-///     verifier can check window coverage without enumerating the grid.
+///     program's coordinate along that axis. When every block index is the name of a distinct grid axis, the kernel
+///     verifier checks window coverage without enumerating the grid.
 ///   - `boundary = masked` lets blocks extend past their array, in which case only their in-bounds elements are valid,
 ///     and `boundary = in_bounds`, the default, requires every block to lie within its array.
 ///
@@ -199,7 +199,7 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// loop bounds, slice ranges, and the shapes of constructed values) consists of integer literals, arrays, argument
 /// extents written as `argument.shape()[axis]` with a literal axis below the rank of the argument,
 /// `extent.div_ceil(divisor)`, comparisons, and `&&` and `||`. It is evaluated from the argument types when the
-/// definition is built.
+/// definition is built, and arithmetic that overflows or divides by zero returns an error instead of panicking.
 ///
 /// # Bodies
 ///
@@ -216,7 +216,7 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 ///     where the indices count tiles and the out-of-bounds elements of the loaded tiles take the value of the literal.
 ///
 /// Expressions are lowered as follows, where the function names are the names of the corresponding `ryft-core`
-/// capability functions and fill values are scalar literals that take the element type of the accessed parameter:
+/// capability functions and fill values are scalar literals that take the element type of the accessed reference:
 ///
 ///   | Syntax                                       | Lowering                                              |
 ///   |----------------------------------------------|-------------------------------------------------------|
@@ -254,23 +254,58 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// `reduce_sum` (also written `sum`), `reduce_product`, `reduce_mean`, `reduce_log_sum_exp`, `reduce_max`,
 /// `reduce_min`, `reduce_any`, and `reduce_all`. Parameters, scratch storage, and slices are references, and every
 /// other value is staged. A slice, written inline or declared as `let tail = param.slice([1..4, ..]);`, selects one
-/// static range per axis, where `..` selects a whole axis, and supports only `load`, `store`, `accumulate`, and
-/// `atomic_accumulate`. Slices cannot be sliced again. A declared slice and a tile view stay attached to the reference
-/// that their source names at the declaration, so assigning another reference to a mutable local afterwards leaves a
-/// slice of that local unchanged, while writes to the original reference remain visible through the slice.
+/// static range per axis, where `..` selects a whole axis, and supports only the accesses `load`, `load_or`,
+/// `load_where`, `store`, `store_where`, `swap`, `swap_where`, `accumulate`, `atomic_accumulate`, and
+/// `atomic_accumulate_where`. Slices cannot be sliced again. A declared slice and a tile view stay attached to the
+/// reference that their source names at the declaration, so assigning another reference to a mutable local afterwards
+/// leaves a slice of that local unchanged, while writes to the original reference remain visible through the slice.
 ///
-/// Unsuffixed literals take the default Rust types (i.e., `i32` and `f64`) outside of fill values, so arithmetic with
-/// arrays of other data types requires suffixed literals (e.g., `2.0f32`). Every method and function name is matched
-/// against the closed set above together with its number of arguments, and anything else, including attributes,
-/// macros, closures, and unbounded loops, is rejected with a diagnostic at the offending tokens. A kernel with errors
-/// expands to its first error only.
+/// An unsuffixed literal takes its element type from its context in the following three places, and it has its default
+/// Rust type (i.e., `i32` or `f64`) everywhere else (e.g., as the value of `store` or when it is bound with `let`):
+///
+///   - As an input of an arithmetic operator, a comparison, a binary math function, or `clamp`, or as one of the two
+///     value inputs of `select`, when another of these inputs is not a literal (e.g., `2.0` in `value * 2.0` and `0.0`
+///     in `value.max(0.0)`). An integer literal next to a numeric array and a floating-point literal next to a
+///     floating-point or complex array take the element type and memory placement of that array. Every other
+///     combination leaves the literal with its default type, so a floating-point literal combined with an integer
+///     array requires a cast.
+///   - As the fill value of a masked access (i.e., `load_or`, `load_where`, and `swap_where`), where it always takes
+///     the element type of the reference that it fills, whether that reference is a parameter, a slice, or scratch
+///     storage.
+///   - As the operand of a cast (e.g., `0.1 as f32`), where it takes the target type of the cast.
+///
+/// One rule converts the literal from its spelling in all three places, so that a literal has the same value wherever
+/// it is written:
+///
+///   - An integer literal that takes an integer element type keeps the value that it spells, so it may exceed `i32`
+///     (e.g., `3_000_000_000` next to an `i64` array), and a value that the element type cannot represent (e.g., `256`
+///     next to a `u8` array) is an error when the kernel definition is built instead of wrapping.
+///   - A literal that takes a floating-point or complex element type is rounded once to the nearest value of that
+///     type, and not through `f64` first. A magnitude becomes an infinity from the overflow threshold of that
+///     rounding on, which lies halfway between the largest finite value and the power of two above it (e.g.,
+///     `f32::MAX + 1` is `f32::MAX`, and `1e400` is infinite). An integer literal may exceed every Rust integer type
+///     (e.g., the spelling of `2^129` next to an `f64` array), and an integer zero has no sign (i.e., `-0` is `0`,
+///     unlike `-0.0`). A format narrower than `f64` is reached through `Array::converted_to`, which defines the result
+///     for a value that the format cannot hold (e.g., for the 8-bit formats without infinities or without a zero).
+///   - Every other literal (e.g., `1.5` filling `i64` storage, or `1.5 as i64`) is the `f64` nearest to it converted
+///     to the element type with `Array::converted_to`, like the same literal with an `f64` suffix.
+///
+/// A fill value with a type suffix has its own type and is converted to the element type of the reference. The value
+/// of `full::<T>` and the padding of a tile view are Rust literals of their element type when that type is a Rust
+/// primitive (e.g., `pad(0.0)` and not `pad(0)` for an `f32` parameter), and are converted by this rule otherwise
+/// (e.g., for `bf16`).
+///
+/// Every method and function name is matched against the closed set above together with its number of arguments, and
+/// anything else, including attributes, macros, closures, and unbounded loops, is rejected with a diagnostic at the
+/// offending tokens. A kernel with errors expands to its first error only.
 ///
 /// # Kernel namespace
 ///
 /// The generated code names the kernel API through a single namespace path and reaches `ryft-core` items through that
 /// namespace's hidden `__private::core` macro-support re-export. Like the derive macros' `ryft` default, the namespace
-/// defaults to the `ryft` facade path `ryft::kernels`, so callers that depend on the facade pass nothing. Callers that
-/// reach `ryft-kernels` through another path pass that path as `crate = "path"`:
+/// defaults to the absolute `ryft` facade path `::ryft::kernels`, which a local item named `ryft` cannot shadow, so
+/// callers that depend on the facade pass nothing. Callers that reach `ryft-kernels` through another path pass that
+/// path as `crate = "path"`:
 ///
 /// ```rust,ignore
 /// #[ryft::kernels::kernel]                                           // `ryft` facade (default namespace).

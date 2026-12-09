@@ -52,8 +52,8 @@ error: kernel `index` metadata requires one expression per `block` extent
 53 |     #[input(data_type = F32, rank = 2, block = [2, 2], index = [i])] input: &Array,
    |                                                                ^^^
 
-error: unknown grid axis or `prefetch` parameter `j` in kernel mapping expression
+error[E0425]: cannot find value `j` in this scope
   --> tests/kernels/error_metadata.rs:60:62
    |
 60 |     #[input(data_type = F32, rank = 1, block = [2], start = [j * 2])] input: &Array,
-   |                                                              ^
+   |                                                              ^ not found in this scope

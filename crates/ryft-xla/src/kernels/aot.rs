@@ -1,4 +1,4 @@
-//! Complete kernel deployments over the existing XLA executable persistence contract.
+//! Complete kernel deployments with ahead-of-time (AOT) compilation and XLA's existing executable persistence contract.
 //!
 //! Bundles carry checked portable source, lowering diagnostics, compatibility metadata, and the complete serialized
 //! PJRT executable, including backend artifacts. Import never recompiles. Source eligibility is the core codec's

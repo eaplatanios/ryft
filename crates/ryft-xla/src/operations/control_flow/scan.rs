@@ -4149,9 +4149,9 @@ mod tests {
             batched.to_string(),
             indoc! {"
                 lambda %0:dimension<2>, %1:f64[], %2:f64[2, 3] .
-                let %3:f64[2] = broadcast [output_axes=[]] %1 %0
-                    %4:f64[3, 2] = transpose [permutation=[1, 0]] %2
-                    %5:dimension<2>, %6:f64[2], %7:f64[3, 2] = scan [carry_count=2, iteration_count=3, reverse=false] %0 %3 %4 [
+                let %3:f64[3, 2] = transpose [permutation=[1, 0]] %2
+                    %4:f64[2] = broadcast [output_axes=[]] %1 %0
+                    %5:dimension<2>, %6:f64[2], %7:f64[3, 2] = scan [carry_count=2, iteration_count=3, reverse=false] %0 %4 %3 [
                         body={
                             lambda %0:i64[], %1:dimension<2>, %2:f64[2], %3:f64[2] .
                             let %4:f64[2] = add %2 %3
@@ -4343,9 +4343,9 @@ mod tests {
                     %6:f64[], %7:f64[3] = scan [carry_count=1, iteration_count=3, reverse=true] %2 %1 %4 [
                         body={
                             lambda %0:i64[], %1:f64[], %2:f64[], %3:f64[] .
-                            let %4:f64[] = mul %2 %1
-                                %5:f64[] = mul %3 %1
-                            in (%4, %5)
+                            let %4:f64[] = mul %3 %1
+                                %5:f64[] = mul %2 %1
+                            in (%5, %4)
                         },
                     ]
                 in (%3, %7)"},
@@ -4375,9 +4375,9 @@ mod tests {
                     %6:f64[], %7:f64[3] = scan [carry_count=1, iteration_count=3, reverse=false] %2 %1 %4 [
                         body={
                             lambda %0:i64[], %1:f64[], %2:f64[], %3:f64[] .
-                            let %4:f64[] = mul %2 %1
-                                %5:f64[] = mul %3 %1
-                            in (%4, %5)
+                            let %4:f64[] = mul %3 %1
+                                %5:f64[] = mul %2 %1
+                            in (%5, %4)
                         },
                     ]
                 in (%3, %7)"},
@@ -4408,9 +4408,9 @@ mod tests {
                     %7:f64[], %8:f64[length] = scan [carry_count=1, iteration_count=length, reverse=true] %3 %1 %5 %2 [
                         body={
                             lambda %0:i64[], %1:f64[], %2:f64[], %3:f64[] .
-                            let %4:f64[] = mul %2 %1
-                                %5:f64[] = mul %3 %1
-                            in (%4, %5)
+                            let %4:f64[] = mul %3 %1
+                                %5:f64[] = mul %2 %1
+                            in (%5, %4)
                         },
                     ]
                 in (%4, %8)"},

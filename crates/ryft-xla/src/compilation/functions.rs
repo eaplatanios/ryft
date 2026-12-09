@@ -10781,25 +10781,25 @@ mod tests {
             gradient.source_program().program().to_string(),
             indoc! {"
                 lambda %0:f32[3][sharding={mesh<['x'=1:auto]>, [{}]}], %1:f32[3][sharding={mesh<['x'=1:auto]>, [{}]}] .
-                let %2:f32[][sharding={mesh<['x'=1:auto]>, []}] = one [type=f32[][sharding={mesh<['x'=1:auto]>, []}]]
-                    %3:f32[][sharding={mesh<['x'=1:auto]>, []}], %4:f32[3][sharding={mesh<['x'=1:auto]>, [{}]}], \
-                    %5:f32[3][sharding={mesh<['x'=1:auto]>, [{}]}] = call [derived_input_shardings=[_, _]] %0 %1 [
-                        callee={
-                            lambda %0:f32[3][sharding={mesh<['x'=1:auto]>, [{}]}], %1:f32[3][sharding={mesh<['x'=1:auto]>, [{}]}] .
-                            let %2:f32[3][sharding={mesh<['x'=1:auto]>, [{}]}] = mul %0 %1
-                                %3:f32[][sharding={mesh<['x'=1:auto]>, []}] = reduce [kind=sum, axes=[0]] %2
-                            in (%3, %1, %0)
-                        },
-                    ]
+                let %2:f32[][sharding={mesh<['x'=1:auto]>, []}], %3:f32[3][sharding={mesh<['x'=1:auto]>, [{}]}], \
+                    %4:f32[3][sharding={mesh<['x'=1:auto]>, [{}]}] = call [derived_input_shardings=[_, _]] %0 %1 [
+                    callee={
+                        lambda %0:f32[3][sharding={mesh<['x'=1:auto]>, [{}]}], %1:f32[3][sharding={mesh<['x'=1:auto]>, [{}]}] .
+                        let %2:f32[3][sharding={mesh<['x'=1:auto]>, [{}]}] = mul %0 %1
+                            %3:f32[][sharding={mesh<['x'=1:auto]>, []}] = reduce [kind=sum, axes=[0]] %2
+                        in (%3, %1, %0)
+                    },
+                ]
+                    %5:f32[][sharding={mesh<['x'=1:auto]>, []}] = one [type=f32[][sharding={mesh<['x'=1:auto]>, []}]]
                     %6:f32[3][sharding={mesh<['x'=1:auto]>, [{}]}], %7:f32[3][sharding={mesh<['x'=1:auto]>, [{}]}] = \
-                        call [derived_input_shardings=[_, _, _]] %2 %4 %5 [
+                        call [derived_input_shardings=[_, _, _]] %5 %3 %4 [
                         callee={
                             lambda %0:f32[][sharding={mesh<['x'=1:auto]>, []}], %1:f32[3][sharding={mesh<['x'=1:auto]>, [{}]}], %2:f32[3][sharding={mesh<['x'=1:auto]>, [{}]}] .
                             let %3:f32[3][sharding={mesh<['x'=1:auto]>, [{}]}] = \
                                     broadcast [output_type=f32[3][sharding={mesh<['x'=1:auto]>, [{}]}], output_axes=[]] %0
-                                %4:f32[3][sharding={mesh<['x'=1:auto]>, [{}]}] = mul %1 %3
-                                %5:f32[3][sharding={mesh<['x'=1:auto]>, [{}]}] = mul %2 %3
-                            in (%4, %5)
+                                %4:f32[3][sharding={mesh<['x'=1:auto]>, [{}]}] = mul %2 %3
+                                %5:f32[3][sharding={mesh<['x'=1:auto]>, [{}]}] = mul %1 %3
+                            in (%5, %4)
                         },
                     ]
                 in (%6, %7)"},
@@ -10840,17 +10840,17 @@ mod tests {
             gradient.source_program().program().to_string(),
             formatdoc! {"
                 lambda %0:{dynamic}, %1:{scalar} .
-                let %2:dimension<extent ∈ [1, 5)> = dimension_size [axis=0] %0
-                    %3:{dynamic} = \
-                        zero [type={dynamic}] %2
-                    %4:{scalar} = one [type={scalar}]
-                    %5:{scalar} = call [derived_input_shardings=[_]] %4 [
+                let %2:{scalar} = one [type={scalar}]
+                    %3:{scalar} = call [derived_input_shardings=[_]] %2 [
                         callee={{
                             lambda %0:{scalar} .
                             in (%0)
                         }},
                     ]
-                in (%3, %5)"},
+                    %4:dimension<extent ∈ [1, 5)> = dimension_size [axis=0] %0
+                    %5:{dynamic} = \
+                        zero [type={dynamic}] %4
+                in (%5, %3)"},
         );
         let concrete_type = ArrayType::new(DataType::F32, Shape::new(vec![3.into()]))
             .with_sharding(Sharding::replicated(mesh.logical_mesh().clone(), 1))
@@ -10904,34 +10904,31 @@ mod tests {
             gradient.source_program().program().to_string(),
             formatdoc! {"
                 lambda %0:{dynamic}, %1:{scalar} .
-                let %2:dimension<extent ∈ [1, 5)> = dimension_size [axis=0] %0
-                    %3:{dynamic} = \
-                        zero [type={dynamic}] %2
-                    %4:{scalar} = one [type={scalar}]
-                    %5:{scalar}, %6:{predicate}, %7:{scalar} = \
+                let %2:{scalar}, %3:{predicate}, %4:{scalar} = \
                         call [derived_input_shardings=[_, _]] %0 %1 [
-                        callee={{
-                            lambda %0:{dynamic}, %1:{scalar} .
-                            let %2:{scalar} = neg %1
-                                %3:{predicate} = compare [direction=GreaterThan] %1 %2
-                                %4:{scalar}, %5:{scalar} = \
-                                    condition %3 %0 %1 [
-                                    true={{
-                                        lambda %0:{dynamic}, %1:{scalar} .
-                                        let %2:{scalar} = mul %1 %1
-                                        in (%2, %1)
-                                    }},
-                                    false={{
-                                        lambda %0:{dynamic}, %1:{scalar} .
-                                        let %2:{scalar} = \
-                                                zero [type={scalar}]
-                                        in (%1, %2)
-                                    }},
-                                ]
-                            in (%4, %3, %5)
-                        }},
-                    ]
-                    %8:{scalar} = call [derived_input_shardings=[_, _, _]] %4 %6 %7 [
+                    callee={{
+                        lambda %0:{dynamic}, %1:{scalar} .
+                        let %2:{scalar} = neg %1
+                            %3:{predicate} = compare [direction=GreaterThan] %1 %2
+                            %4:{scalar}, %5:{scalar} = \
+                                condition %3 %0 %1 [
+                                true={{
+                                    lambda %0:{dynamic}, %1:{scalar} .
+                                    let %2:{scalar} = mul %1 %1
+                                    in (%2, %1)
+                                }},
+                                false={{
+                                    lambda %0:{dynamic}, %1:{scalar} .
+                                    let %2:{scalar} = \
+                                            zero [type={scalar}]
+                                    in (%1, %2)
+                                }},
+                            ]
+                        in (%4, %3, %5)
+                    }},
+                ]
+                    %5:{scalar} = one [type={scalar}]
+                    %6:{scalar} = call [derived_input_shardings=[_, _, _]] %5 %3 %4 [
                         callee={{
                             lambda %0:{scalar}, %1:{predicate}, %2:{scalar} .
                             let %3:{scalar} = condition %1 %0 %2 [
@@ -10950,7 +10947,10 @@ mod tests {
                             in (%3)
                         }},
                     ]
-                in (%3, %8)"},
+                    %7:dimension<extent ∈ [1, 5)> = dimension_size [axis=0] %0
+                    %8:{dynamic} = \
+                        zero [type={dynamic}] %7
+                in (%8, %6)"},
         );
         let concrete_type = replicated_vector_type(&mesh, 3);
         let dead = Array::from_host_buffer(
@@ -11032,27 +11032,24 @@ mod tests {
             gradient.source_program().program().to_string(),
             formatdoc! {"
                 lambda %0:{dynamic}, %1:{scalar} .
-                let %2:dimension<extent ∈ [1, 5)> = dimension_size [axis=0] %0
-                    %3:{dynamic} = \
-                        zero [type={dynamic}] %2
-                    %4:{scalar} = one [type={scalar}]
-                    %5:{scalar}, %6:dimension<extent ∈ [1, 5)> = \
+                let %2:{scalar}, %3:dimension<extent ∈ [1, 5)> = \
                         call [derived_input_shardings=[_, _]] %0 %1 [
-                        callee={{
-                            lambda %0:{dynamic}, %1:{scalar} .
-                            let %2:dimension<extent ∈ [1, 5)> = dimension_size [axis=0] %0
-                                %3:{scalar} = \
-                                    scan [carry_count=1, iteration_count=extent, reverse=false] %1 %0 %2 [
-                                    body={{
-                                        lambda %0:i64[], %1:{scalar}, %2:{scalar} .
-                                        let %3:{scalar} = add %1 %1
-                                        in (%3)
-                                    }},
-                                ]
-                            in (%3, %2)
-                        }},
-                    ]
-                    %7:{scalar} = call [derived_input_shardings=[_, _]] %4 %6 [
+                    callee={{
+                        lambda %0:{dynamic}, %1:{scalar} .
+                        let %2:dimension<extent ∈ [1, 5)> = dimension_size [axis=0] %0
+                            %3:{scalar} = \
+                                scan [carry_count=1, iteration_count=extent, reverse=false] %1 %0 %2 [
+                                body={{
+                                    lambda %0:i64[], %1:{scalar}, %2:{scalar} .
+                                    let %3:{scalar} = add %1 %1
+                                    in (%3)
+                                }},
+                            ]
+                        in (%3, %2)
+                    }},
+                ]
+                    %4:{scalar} = one [type={scalar}]
+                    %5:{scalar} = call [derived_input_shardings=[_, _]] %4 %3 [
                         callee={{
                             lambda %0:{scalar}, %1:dimension<extent ∈ [1, 5)> .
                             let %2:{scalar} = \
@@ -11066,7 +11063,10 @@ mod tests {
                             in (%2)
                         }},
                     ]
-                in (%3, %7)"},
+                    %6:dimension<extent ∈ [1, 5)> = dimension_size [axis=0] %0
+                    %7:{dynamic} = \
+                        zero [type={dynamic}] %6
+                in (%7, %5)"},
         );
         let concrete_type = replicated_vector_type(&mesh, 3);
         let elements = Array::from_host_buffer(
@@ -11123,27 +11123,24 @@ mod tests {
             gradient.source_program().program().to_string(),
             formatdoc! {"
                 lambda %0:{dynamic}, %1:{scalar} .
-                let %2:dimension<extent ∈ [1, 5)> = dimension_size [axis=0] %0
-                    %3:{dynamic} = \
-                        zero [type={dynamic}] %2
-                    %4:{scalar} = one [type={scalar}]
-                    %5:{scalar}, %6:{dynamic}, %7:{scalar} = \
+                let %2:{scalar}, %3:{dynamic}, %4:{scalar} = \
                         call [derived_input_shardings=[_, _]] %0 %1 [
-                        callee={{
-                            lambda %0:{dynamic}, %1:{scalar} .
-                            let %2:{dynamic}, %3:{scalar}, %4:{dynamic}, %5:{scalar} = \
-                                    call [derived_input_shardings=[_, _]] %0 %1 [
-                                callee={{
-                                    lambda %0:{dynamic}, %1:{scalar} .
-                                    let %2:{dynamic} = mul %0 %0
-                                        %3:{scalar} = mul %1 %1
-                                    in (%2, %3, %0, %1)
-                                }},
-                            ]
-                            in (%3, %4, %5)
-                        }},
-                    ]
-                    %8:{scalar} = call [derived_input_shardings=[_, _, _]] %4 %6 %7 [
+                    callee={{
+                        lambda %0:{dynamic}, %1:{scalar} .
+                        let %2:{dynamic}, %3:{scalar}, %4:{dynamic}, %5:{scalar} = \
+                                call [derived_input_shardings=[_, _]] %0 %1 [
+                            callee={{
+                                lambda %0:{dynamic}, %1:{scalar} .
+                                let %2:{dynamic} = mul %0 %0
+                                    %3:{scalar} = mul %1 %1
+                                in (%2, %3, %0, %1)
+                            }},
+                        ]
+                        in (%3, %4, %5)
+                    }},
+                ]
+                    %5:{scalar} = one [type={scalar}]
+                    %6:{scalar} = call [derived_input_shardings=[_, _, _]] %5 %3 %4 [
                         callee={{
                             lambda %0:{scalar}, %1:{dynamic}, %2:{scalar} .
                             let %3:{scalar} = \
@@ -11159,7 +11156,10 @@ mod tests {
                             in (%3)
                         }},
                     ]
-                in (%3, %8)"},
+                    %7:dimension<extent ∈ [1, 5)> = dimension_size [axis=0] %0
+                    %8:{dynamic} = \
+                        zero [type={dynamic}] %7
+                in (%8, %6)"},
         );
 
         let concrete_type = replicated_vector_type(&mesh, 3);
@@ -11404,13 +11404,13 @@ mod tests {
             module {
               sdy.mesh @mesh = <["x"=2]>
               func.func @main(%arg0: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}) -> (tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{?}]>}) {
+                %0 = sdy.sharding_constraint %arg0 <@mesh, [{}]> : tensor<4xf32>
+                %1 = sdy.sharding_constraint %0 <@mesh, [{"x"}]> : tensor<4xf32>
+                %2 = stablehlo.cosine %1 : tensor<4xf32>
                 %cst = stablehlo.constant dense<1.000000e+00> : tensor<f32>
-                %0 = sdy.sharding_constraint %cst <@mesh, []> : tensor<f32>
-                %1 = sdy.sharding_constraint %arg0 <@mesh, [{}]> : tensor<4xf32>
-                %2 = sdy.sharding_constraint %1 <@mesh, [{"x"}]> : tensor<4xf32>
-                %3 = stablehlo.cosine %2 : tensor<4xf32>
-                %4 = stablehlo.broadcast_in_dim %0, dims = [] : (tensor<f32>) -> tensor<4xf32>
-                %5 = stablehlo.multiply %3, %4 : tensor<4xf32>
+                %3 = sdy.sharding_constraint %cst <@mesh, []> : tensor<f32>
+                %4 = stablehlo.broadcast_in_dim %3, dims = [] : (tensor<f32>) -> tensor<4xf32>
+                %5 = stablehlo.multiply %2, %4 : tensor<4xf32>
                 %6 = sdy.sharding_constraint %5 <@mesh, [{"x"}]> : tensor<4xf32>
                 %7 = stablehlo.broadcast_in_dim %6, dims = [0] : (tensor<4xf32>) -> tensor<4xf32>
                 return %7 : tensor<4xf32>
@@ -11421,14 +11421,14 @@ mod tests {
             module {
               sdy.mesh @mesh = <["x"=2]>
               func.func @main(%arg0: tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>}) -> (tensor<4xf32> {sdy.sharding = #sdy.sharding<@mesh, [{?}]>}) {
+                %0 = sdy.sharding_constraint %arg0 <@mesh, [{}]> : tensor<4xf32>
+                %1 = sdy.sharding_constraint %0 <@mesh, [{}]> : tensor<4xf32>
+                %2 = sdy.sharding_constraint %1 <@mesh, [{"x"}]> : tensor<4xf32>
+                %3 = stablehlo.cosine %2 : tensor<4xf32>
                 %cst = stablehlo.constant dense<1.000000e+00> : tensor<f32>
-                %0 = sdy.sharding_constraint %cst <@mesh, []> : tensor<f32>
-                %1 = sdy.sharding_constraint %arg0 <@mesh, [{}]> : tensor<4xf32>
-                %2 = sdy.sharding_constraint %1 <@mesh, [{}]> : tensor<4xf32>
-                %3 = sdy.sharding_constraint %2 <@mesh, [{"x"}]> : tensor<4xf32>
-                %4 = stablehlo.cosine %3 : tensor<4xf32>
-                %5 = stablehlo.broadcast_in_dim %0, dims = [] : (tensor<f32>) -> tensor<4xf32>
-                %6 = stablehlo.multiply %4, %5 : tensor<4xf32>
+                %4 = sdy.sharding_constraint %cst <@mesh, []> : tensor<f32>
+                %5 = stablehlo.broadcast_in_dim %4, dims = [] : (tensor<f32>) -> tensor<4xf32>
+                %6 = stablehlo.multiply %3, %5 : tensor<4xf32>
                 %7 = sdy.sharding_constraint %6 <@mesh, [{"x"}]> : tensor<4xf32>
                 %8 = stablehlo.broadcast_in_dim %7, dims = [0] : (tensor<4xf32>) -> tensor<4xf32>
                 return %8 : tensor<4xf32>
@@ -11589,10 +11589,10 @@ mod tests {
                                 %4:f32[3, 2][sharding={matrix_sharding}] = \
                                     broadcast [output_axes=[1], output_sharding={matrix_sharding}] %2 %0 %3
                                 %5:f32[3, 2][sharding={matrix_sharding}] = mul %1 %4
-                                %6:f32[2] = const session:f32[2]
-                                %7:dimension<2> = constant [value=2]
+                                %6:dimension<2> = constant [value=2]
+                                %7:f32[2] = const session:f32[2]
                                 %8:f32[3, 2][sharding={matrix_sharding}] = \
-                                    broadcast [output_axes=[1], output_sharding={matrix_sharding}] %6 %0 %7
+                                    broadcast [output_axes=[1], output_sharding={matrix_sharding}] %7 %0 %6
                                 %9:f32[3, 2][sharding={matrix_sharding}] = add %5 %8
                             in (%9)
                         }},
@@ -12335,24 +12335,24 @@ mod tests {
             forward.source_program().program().to_string(),
             indoc! {"
                 lambda %0:f32[][sharding={mesh<['x'=1:auto]>, []}] .
-                let %1:f32[1][sharding={mesh<['x'=1:auto]>, [{}]}] = \
-                        broadcast [output_type=f32[1][sharding={mesh<['x'=1:auto]>, [{}]}], output_axes=[]] %0
-                    %2:u64[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = \
+                let %1:u64[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = \
                         iota [type=u64[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}], dimension=0]
-                    %3:u64[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = \
+                    %2:u64[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = \
                         iota [type=u64[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}], dimension=1]
-                    %4:bool[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = compare [direction=Equal] %2 %3
+                    %3:bool[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = compare [direction=Equal] %1 %2
+                    %4:f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = \
+                        zero [type=f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}]]
                     %5:f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = \
                         one [type=f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}]]
-                    %6:f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = \
-                        zero [type=f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}]]
-                    %7:f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = select %4 %5 %6
+                    %6:f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = select %3 %5 %4
+                    %7:f32[1][sharding={mesh<['x'=1:auto]>, [{}]}] = \
+                        reshape [shape=[1], output_sharding={mesh<['x'=1:auto]>, [{}]}] %6
                     %8:f32[1][sharding={mesh<['x'=1:auto]>, [{}]}] = \
-                        reshape [shape=[1], output_sharding={mesh<['x'=1:auto]>, [{}]}] %7
-                    %9:f32[1][sharding={mesh<['x'=1:auto]>, [{}]}] = mul %1 %8
+                        broadcast [output_type=f32[1][sharding={mesh<['x'=1:auto]>, [{}]}], output_axes=[]] %0
+                    %9:f32[1][sharding={mesh<['x'=1:auto]>, [{}]}] = mul %8 %7
                     %10:f32[1][sharding={mesh<['x'=1:auto]>, [{}]}] = \
                         broadcast [output_type=f32[1][sharding={mesh<['x'=1:auto]>, [{}]}], output_axes=[]] %0
-                    %11:f32[1][sharding={mesh<['x'=1:auto]>, [{}]}] = mul %10 %8
+                    %11:f32[1][sharding={mesh<['x'=1:auto]>, [{}]}] = mul %10 %7
                     %12:f32[1][sharding={mesh<['x'=1:auto]>, [{}]}] = add %9 %11
                     %13:f32[][sharding={mesh<['x'=1:auto]>, []}] = reshape [shape=[]] %12
                 in (%13)"},
@@ -12361,24 +12361,24 @@ mod tests {
             reverse.source_program().program().to_string(),
             indoc! {"
                 lambda %0:f32[][sharding={mesh<['x'=1:auto]>, []}] .
-                let %1:f32[1][sharding={mesh<['x'=1:auto]>, [{}]}] = \
-                        broadcast [output_type=f32[1][sharding={mesh<['x'=1:auto]>, [{}]}], output_axes=[]] %0
-                    %2:u64[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = \
+                let %1:u64[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = \
                         iota [type=u64[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}], dimension=0]
-                    %3:u64[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = \
+                    %2:u64[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = \
                         iota [type=u64[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}], dimension=1]
-                    %4:bool[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = compare [direction=Equal] %2 %3
+                    %3:bool[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = compare [direction=Equal] %1 %2
+                    %4:f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = \
+                        zero [type=f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}]]
                     %5:f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = \
                         one [type=f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}]]
-                    %6:f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = \
-                        zero [type=f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}]]
-                    %7:f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = select %4 %5 %6
+                    %6:f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = select %3 %5 %4
+                    %7:f32[1][sharding={mesh<['x'=1:auto]>, [{}]}] = \
+                        reshape [shape=[1], output_sharding={mesh<['x'=1:auto]>, [{}]}] %6
                     %8:f32[1][sharding={mesh<['x'=1:auto]>, [{}]}] = \
-                        reshape [shape=[1], output_sharding={mesh<['x'=1:auto]>, [{}]}] %7
-                    %9:f32[1][sharding={mesh<['x'=1:auto]>, [{}]}] = mul %1 %8
+                        broadcast [output_type=f32[1][sharding={mesh<['x'=1:auto]>, [{}]}], output_axes=[]] %0
+                    %9:f32[1][sharding={mesh<['x'=1:auto]>, [{}]}] = mul %8 %7
                     %10:f32[1][sharding={mesh<['x'=1:auto]>, [{}]}] = \
                         broadcast [output_type=f32[1][sharding={mesh<['x'=1:auto]>, [{}]}], output_axes=[]] %0
-                    %11:f32[1][sharding={mesh<['x'=1:auto]>, [{}]}] = mul %10 %8
+                    %11:f32[1][sharding={mesh<['x'=1:auto]>, [{}]}] = mul %10 %7
                     %12:f32[1][sharding={mesh<['x'=1:auto]>, [{}]}] = add %9 %11
                     %13:f32[][sharding={mesh<['x'=1:auto]>, []}] = reshape [shape=[]] %12
                 in (%13)"},
@@ -12393,34 +12393,34 @@ mod tests {
                         iota [type=u64[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}], dimension=1]
                     %3:bool[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = compare [direction=Equal] %1 %2
                     %4:f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = \
-                        one [type=f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}]]
-                    %5:f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = \
                         zero [type=f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}]]
-                    %6:f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = select %3 %4 %5
+                    %5:f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = \
+                        one [type=f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}]]
+                    %6:f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = select %3 %5 %4
                     %7:f32[1][sharding={mesh<['x'=1:auto]>, [{}]}] = \
                         reshape [shape=[1], output_sharding={mesh<['x'=1:auto]>, [{}]}] %6
-                    %8:f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = \
-                        broadcast [output_type=f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}], output_axes=[1]] %7
-                    %9:u64[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = \
+                    %8:u64[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = \
                         iota [type=u64[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}], dimension=0]
-                    %10:u64[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = \
+                    %9:u64[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = \
                         iota [type=u64[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}], dimension=1]
-                    %11:bool[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = compare [direction=Equal] %9 %10
+                    %10:bool[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = compare [direction=Equal] %8 %9
+                    %11:f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = \
+                        zero [type=f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}]]
                     %12:f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = \
                         one [type=f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}]]
-                    %13:f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = \
-                        zero [type=f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}]]
-                    %14:f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = select %11 %12 %13
-                    %15:f32[1][sharding={mesh<['x'=1:auto]>, [{}]}] = \
-                        reshape [shape=[1], output_sharding={mesh<['x'=1:auto]>, [{}]}] %14
+                    %13:f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = select %10 %12 %11
+                    %14:f32[1][sharding={mesh<['x'=1:auto]>, [{}]}] = \
+                        reshape [shape=[1], output_sharding={mesh<['x'=1:auto]>, [{}]}] %13
+                    %15:f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = \
+                        broadcast [output_type=f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}], output_axes=[0]] %14
                     %16:f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = \
-                        broadcast [output_type=f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}], output_axes=[0]] %15
-                    %17:f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = mul %8 %16
-                    %18:f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = \
                         broadcast [output_type=f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}], output_axes=[1]] %7
+                    %17:f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = mul %16 %15
+                    %18:f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = \
+                        broadcast [output_type=f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}], output_axes=[0]] %14
                     %19:f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = \
-                        broadcast [output_type=f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}], output_axes=[0]] %15
-                    %20:f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = mul %18 %19
+                        broadcast [output_type=f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}], output_axes=[1]] %7
+                    %20:f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = mul %19 %18
                     %21:f32[1, 1][sharding={mesh<['x'=1:auto]>, [{}, {}]}] = add %17 %20
                     %22:f32[1][sharding={mesh<['x'=1:auto]>, [{}]}] = reshape [shape=[1]] %21
                     %23:f32[][sharding={mesh<['x'=1:auto]>, []}] = reshape [shape=[]] %22

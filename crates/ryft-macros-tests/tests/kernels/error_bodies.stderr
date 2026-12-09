@@ -60,7 +60,7 @@ error: kernel capability `load_or` takes 1 argument but received 0
 73 |     output.store(input.load_or());
    |                  ^^^^^^^^^^^^^^^
 
-error: kernel slices only support `load`, `store`, `accumulate`, and `atomic_accumulate`
+error: kernel slices only support the accesses `load`, `load_or`, `load_where`, `store`, `store_where`, `swap`, `swap_where`, `accumulate`, `atomic_accumulate`, and `atomic_accumulate_where`
   --> tests/kernels/error_bodies.rs:81:18
    |
 81 |     output.store(input.slice([0..1]).window_mask());

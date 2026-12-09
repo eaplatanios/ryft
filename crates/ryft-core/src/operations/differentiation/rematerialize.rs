@@ -2395,19 +2395,19 @@ mod tests {
                         let %4:f64[] = dot [
                             dimensions=(lhs_contracting=[0], rhs_contracting=[0], lhs_batching=[], rhs_batching=[]),
                         ] %2 %2
-                            %5:f64[] = cos %4
-                            %6:f64[] = dot [
-                                dimensions=(lhs_contracting=[0], rhs_contracting=[0], lhs_batching=[], rhs_batching=[]),
-                            ] %0 %2
+                            %5:f64[] = sin %4
+                            %6:f64[] = cos %4
                             %7:f64[] = dot [
                                 dimensions=(lhs_contracting=[0], rhs_contracting=[0], lhs_batching=[], rhs_batching=[]),
+                            ] %0 %2
+                            %8:f64[] = dot [
+                                dimensions=(lhs_contracting=[0], rhs_contracting=[0], lhs_batching=[], rhs_batching=[]),
                             ] %2 %0
-                            %8:f64[] = add %6 %7
-                            %9:f64[] = mul %5 %8
-                            %10:f64[] = mul %3 %9
-                            %11:f64[] = sin %4
-                            %12:f64[] = mul %11 %1
-                            %13:f64[] = add %10 %12
+                            %9:f64[] = add %7 %8
+                            %10:f64[] = mul %6 %9
+                            %11:f64[] = mul %3 %10
+                            %12:f64[] = mul %5 %1
+                            %13:f64[] = add %11 %12
                         in (%13)
                     },
                 ]
@@ -2434,19 +2434,19 @@ mod tests {
                         let %4:f64[] = dot [
                             dimensions=(lhs_contracting=[0], rhs_contracting=[0], lhs_batching=[], rhs_batching=[]),
                         ] %2 %2
-                            %5:f64[] = cos %4
-                            %6:f64[] = dot [
-                                dimensions=(lhs_contracting=[0], rhs_contracting=[0], lhs_batching=[], rhs_batching=[]),
-                            ] %0 %2
+                            %5:f64[] = sin %4
+                            %6:f64[] = cos %4
                             %7:f64[] = dot [
                                 dimensions=(lhs_contracting=[0], rhs_contracting=[0], lhs_batching=[], rhs_batching=[]),
+                            ] %0 %2
+                            %8:f64[] = dot [
+                                dimensions=(lhs_contracting=[0], rhs_contracting=[0], lhs_batching=[], rhs_batching=[]),
                             ] %2 %0
-                            %8:f64[] = add %6 %7
-                            %9:f64[] = mul %5 %8
-                            %10:f64[] = mul %3 %9
-                            %11:f64[] = sin %4
-                            %12:f64[] = mul %11 %1
-                            %13:f64[] = add %10 %12
+                            %9:f64[] = add %7 %8
+                            %10:f64[] = mul %6 %9
+                            %11:f64[] = mul %3 %10
+                            %12:f64[] = mul %5 %1
+                            %13:f64[] = add %11 %12
                         in (%13)
                     },
                 ]
@@ -2468,19 +2468,19 @@ mod tests {
                 let %5:f64[] = rematerialize [policy=\"dots_savable\", differentiated=true] %0 %1 %2 %3 %4 [
                     body={
                         lambda %0:f64[3], %1:f64[], %2:f64[3], %3:f64[], %4:f64[] .
-                        let %5:f64[] = cos %4
-                            %6:f64[] = dot [
-                                dimensions=(lhs_contracting=[0], rhs_contracting=[0], lhs_batching=[], rhs_batching=[]),
-                            ] %0 %2
+                        let %5:f64[] = sin %4
+                            %6:f64[] = cos %4
                             %7:f64[] = dot [
                                 dimensions=(lhs_contracting=[0], rhs_contracting=[0], lhs_batching=[], rhs_batching=[]),
+                            ] %0 %2
+                            %8:f64[] = dot [
+                                dimensions=(lhs_contracting=[0], rhs_contracting=[0], lhs_batching=[], rhs_batching=[]),
                             ] %2 %0
-                            %8:f64[] = add %6 %7
-                            %9:f64[] = mul %5 %8
-                            %10:f64[] = mul %3 %9
-                            %11:f64[] = sin %4
-                            %12:f64[] = mul %11 %1
-                            %13:f64[] = add %10 %12
+                            %9:f64[] = add %7 %8
+                            %10:f64[] = mul %6 %9
+                            %11:f64[] = mul %3 %10
+                            %12:f64[] = mul %5 %1
+                            %13:f64[] = add %11 %12
                         in (%13)
                     },
                 ]
@@ -2496,9 +2496,9 @@ mod tests {
                     dimensions=(lhs_contracting=[0], rhs_contracting=[0], lhs_batching=[], rhs_batching=[]),
                 ] %0 %0
                     %3:f64[] = sin %2
-                    %4:f64[] = mul %3 %1
-                    %5:f64[] = cos %2
-                in (%4, %0, %5, %1, %3)
+                    %4:f64[] = cos %2
+                    %5:f64[] = mul %3 %1
+                in (%5, %0, %4, %1, %3)
                 lambda %0:f64[3], %1:f64[], %2:f64[3], %3:f64[], %4:f64[], %5:f64[] .
                 let %6:f64[] = rematerialize [policy=\"everything_savable\", differentiated=true] %0 %1 %2 %3 %4 %5 [
                     body={
@@ -2724,9 +2724,9 @@ mod tests {
                     },
                 ]
                     %3:f64[] = tag [key=scale] %2
-                    %4:f64[] = mul %0 %3
-                    %5:f64[]@Host[Pinned] = transfer_to_memory [destination=Host[Pinned]] %3
-                in (%4, %5)
+                    %4:f64[]@Host[Pinned] = transfer_to_memory [destination=Host[Pinned]] %3
+                    %5:f64[] = mul %0 %3
+                in (%5, %4)
                 lambda %0:f64[], %1:f64[]@Host[Pinned] .
                 let %2:f64[] = rematerialize [policy=\"save_and_offload_only_these_names\", differentiated=true] %0 %1 [
                     body={
@@ -2873,9 +2873,9 @@ mod tests {
                         lambda %0:f64[], %1:f64[] .
                         let %2:f64[] = mul %1 %1
                             %3:f64[] = sin %2
-                            %4:f64[] = cos %3
-                            %5:f64[] = cos %2
-                            %6:f64[] = rematerialize [policy=\"everything_savable\", differentiated=true] %0 %1 %5 [
+                            %4:f64[] = cos %2
+                            %5:f64[] = cos %3
+                            %6:f64[] = rematerialize [policy=\"everything_savable\", differentiated=true] %0 %1 %4 [
                                 body={
                                     lambda %0:f64[], %1:f64[], %2:f64[] .
                                     let %3:f64[] = mul %1 %0
@@ -2885,7 +2885,7 @@ mod tests {
                                     in (%6)
                                 },
                             ]
-                            %7:f64[] = mul %4 %6
+                            %7:f64[] = mul %5 %6
                         in (%7)
                     },
                 ]
@@ -2907,9 +2907,9 @@ mod tests {
                         lambda %0:f64[], %1:f64[] .
                         let %2:f64[] = mul %1 %1
                             %3:f64[] = sin %2
-                            %4:f64[] = cos %3
-                            %5:f64[] = cos %2
-                            %6:f64[] = rematerialize [policy=\"everything_savable\", differentiated=true] %0 %1 %5 [
+                            %4:f64[] = cos %2
+                            %5:f64[] = cos %3
+                            %6:f64[] = rematerialize [policy=\"everything_savable\", differentiated=true] %0 %1 %4 [
                                 body={
                                     lambda %0:f64[], %1:f64[], %2:f64[] .
                                     let %3:f64[] = mul %1 %0
@@ -2919,7 +2919,7 @@ mod tests {
                                     in (%6)
                                 },
                             ]
-                            %7:f64[] = mul %4 %6
+                            %7:f64[] = mul %5 %6
                         in (%7)
                     },
                 ]
@@ -3077,15 +3077,15 @@ mod tests {
                             %7:f64[] = mul %6 %0
                             %8:f64[] = mul %1 %0
                             %9:f64[] = add %3 %8
-                            %10:f64[] = mul %2 %9
-                            %11:f64[] = neg %10
-                            %12:f64[] = sin %4
-                            %13:f64[] = mul %12 %11
-                            %14:f64[] = mul %1 %13
-                            %15:f64[] = add %7 %14
-                            %16:f64[] = mul %1 %13
-                            %17:f64[] = add %15 %16
-                            %18:f64[] = mul %6 %0
+                            %10:f64[] = mul %6 %0
+                            %11:f64[] = add %7 %10
+                            %12:f64[] = mul %2 %9
+                            %13:f64[] = neg %12
+                            %14:f64[] = sin %4
+                            %15:f64[] = mul %14 %13
+                            %16:f64[] = mul %1 %15
+                            %17:f64[] = add %11 %16
+                            %18:f64[] = mul %1 %15
                             %19:f64[] = add %17 %18
                         in (%19)
                     },
@@ -3110,27 +3110,27 @@ mod tests {
                         let %4:f64[] = mul %2 %2
                             %5:f64[] = cos %4
                             %6:f64[] = mul %5 %1
-                            %7:f64[] = mul %2 %6
-                            %8:f64[] = mul %3 %6
-                            %9:f64[] = mul %2 %6
-                            %10:f64[] = add %7 %9
-                            %11:f64[] = mul %3 %6
-                            %12:f64[] = add %8 %11
-                            %13:f64[] = mul %2 %3
-                            %14:f64[] = mul %2 %3
-                            %15:f64[] = add %13 %14
-                            %16:f64[] = mul %15 %1
-                            %17:f64[] = neg %16
-                            %18:f64[] = sin %4
-                            %19:f64[] = mul %18 %17
-                            %20:f64[] = cos %4
-                            %21:f64[] = mul %20 %0
-                            %22:f64[] = add %19 %21
-                            %23:f64[] = mul %2 %22
-                            %24:f64[] = add %12 %23
-                            %25:f64[] = mul %2 %22
+                            %7:f64[] = mul %2 %3
+                            %8:f64[] = mul %2 %3
+                            %9:f64[] = add %7 %8
+                            %10:f64[] = mul %9 %1
+                            %11:f64[] = neg %10
+                            %12:f64[] = sin %4
+                            %13:f64[] = mul %12 %11
+                            %14:f64[] = cos %4
+                            %15:f64[] = mul %14 %0
+                            %16:f64[] = add %13 %15
+                            %17:f64[] = mul %2 %6
+                            %18:f64[] = mul %3 %6
+                            %19:f64[] = mul %2 %6
+                            %20:f64[] = add %17 %19
+                            %21:f64[] = mul %3 %6
+                            %22:f64[] = add %18 %21
+                            %23:f64[] = mul %2 %16
+                            %24:f64[] = add %22 %23
+                            %25:f64[] = mul %2 %16
                             %26:f64[] = add %24 %25
-                        in (%26, %10)
+                        in (%26, %20)
                     },
                 ]
                 in (%4, %5)"},
@@ -3232,19 +3232,19 @@ mod tests {
                         let %3:f64[2] = dot [
                             dimensions=(lhs_contracting=[1], rhs_contracting=[1], lhs_batching=[0], rhs_batching=[0]),
                         ] %1 %1
-                            %4:f64[2] = cos %3
-                            %5:f64[2] = mul %2 %0
-                            %6:f64[2] = mul %4 %5
-                            %7:f64[2, 3] = dot [
+                            %4:f64[2] = sin %3
+                            %5:f64[2] = mul %4 %0
+                            %6:f64[2] = mul %2 %0
+                            %7:f64[2] = cos %3
+                            %8:f64[2] = mul %7 %6
+                            %9:f64[2, 3] = dot [
                                 dimensions=(lhs_contracting=[], rhs_contracting=[], lhs_batching=[0], rhs_batching=[0]),
-                            ] %1 %6
-                            %8:f64[2, 3] = dot [
+                            ] %1 %8
+                            %10:f64[2, 3] = dot [
                                 dimensions=(lhs_contracting=[], rhs_contracting=[], lhs_batching=[0], rhs_batching=[0]),
-                            ] %6 %1
-                            %9:f64[2, 3] = add %7 %8
-                            %10:f64[2] = sin %3
-                            %11:f64[2] = mul %10 %0
-                        in (%9, %11)
+                            ] %8 %1
+                            %11:f64[2, 3] = add %9 %10
+                        in (%11, %5)
                     },
                 ]
                 in (%3, %4)"},
@@ -3342,13 +3342,13 @@ mod tests {
                 let %6:f64[batch] = rematerialize [policy=\"save_from_both_policies\", differentiated=true] %0 %1 %2 %3 %4 %5 [
                     body={
                         lambda %0:f64[batch], %1:f64[], %2:dimension<batch ∈ [1, 4)>, %3:f64[batch], %4:f64[], %5:f64[] .
-                        let %6:f64[batch] = broadcast [output_axes=[]] %5 %2
-                            %7:f64[batch] = mul %6 %0
-                            %8:f64[] = cos %4
-                            %9:f64[] = mul %8 %1
-                            %10:f64[batch] = broadcast [output_axes=[]] %9 %2
-                            %11:f64[batch] = mul %3 %10
-                            %12:f64[batch] = add %7 %11
+                        let %6:f64[] = cos %4
+                            %7:f64[batch] = broadcast [output_axes=[]] %5 %2
+                            %8:f64[] = mul %6 %1
+                            %9:f64[batch] = broadcast [output_axes=[]] %8 %2
+                            %10:f64[batch] = mul %7 %0
+                            %11:f64[batch] = mul %3 %9
+                            %12:f64[batch] = add %10 %11
                         in (%12)
                     },
                 ]
@@ -3490,19 +3490,19 @@ mod tests {
                                 body={
                                     lambda %0:i64[], %1:f64[], %2:f64[3], %3:f64[3], %4:f64[], %5:f64[] .
                                     let %6:f64[] = cos %5
-                                        %7:f64[] = mul %6 %1
-                                        %8:f64[] = sin %5
-                                        %9:f64[] = dot [
+                                        %7:f64[] = sin %5
+                                        %8:f64[] = dot [
                                             dimensions=(lhs_contracting=[0], rhs_contracting=[0], lhs_batching=[], rhs_batching=[]),
                                         ] %2 %3
-                                        %10:f64[] = dot [
+                                        %9:f64[] = dot [
                                             dimensions=(lhs_contracting=[0], rhs_contracting=[0], lhs_batching=[], rhs_batching=[]),
                                         ] %3 %2
-                                        %11:f64[] = add %9 %10
-                                        %12:f64[] = mul %8 %11
-                                        %13:f64[] = neg %12
-                                        %14:f64[] = mul %4 %13
-                                        %15:f64[] = add %7 %14
+                                        %10:f64[] = add %8 %9
+                                        %11:f64[] = mul %7 %10
+                                        %12:f64[] = neg %11
+                                        %13:f64[] = mul %6 %1
+                                        %14:f64[] = mul %4 %12
+                                        %15:f64[] = add %13 %14
                                     in (%15)
                                 },
                             ]
@@ -3703,13 +3703,13 @@ mod tests {
                 let %2:f64[], %3:f64[3], %4:f64[3] = scan [carry_count=1, iteration_count=3, reverse=false] %0 %1 [
                     body={
                         lambda %0:i64[], %1:f64[], %2:f64[] .
-                        let %3:f64[] = print [label=h] %1
-                            %4:f64[] = dot [
-                                dimensions=(lhs_contracting=[], rhs_contracting=[], lhs_batching=[], rhs_batching=[]),
-                            ] %1 %2
-                            %5:f64[] = sin %4
-                            %6:f64[] = add %5 %3
-                        in (%6, %1, %4)
+                        let %3:f64[] = dot [
+                            dimensions=(lhs_contracting=[], rhs_contracting=[], lhs_batching=[], rhs_batching=[]),
+                        ] %1 %2
+                            %4:f64[] = sin %3
+                            %5:f64[] = print [label=h] %1
+                            %6:f64[] = add %4 %5
+                        in (%6, %1, %3)
                     },
                 ]
                 in (%2, %1, %3, %4)"},
@@ -3856,9 +3856,9 @@ mod tests {
                 lambda %0:bf16[] .
                 let %1:bf16[] = sin %0
                     %2:bf16[] = reduce_precision [exponent_bits=8, mantissa_bits=7] %1
-                    %3:bf16[] = mul %2 %2
-                    %4:bf16[] = cos %0
-                in (%3, %4, %2)
+                    %3:bf16[] = cos %0
+                    %4:bf16[] = mul %2 %2
+                in (%4, %3, %2)
                 lambda %0:bf16[], %1:bf16[], %2:bf16[] .
                 let %3:bf16[] = rematerialize [policy=\"everything_savable\", differentiated=true] %0 %1 %2 [
                     body={
@@ -4144,26 +4144,26 @@ mod tests {
                 let %5:f32[2] = rematerialize [policy=\"save_only_these_names\", differentiated=true] %0 %1 %2 %3 %4 [
                     body={
                         lambda %0:bf16[2], %1:f32[2], %2:bf16[2], %3:f32[2], %4:bf16[2] .
-                        let %5:f32[2] = scan [carry_count=0, iteration_count=2, reverse=false] %0 %2 [
+                        let %5:f32[2] = scan [carry_count=0, iteration_count=2, reverse=false] %4 [
                             body={
-                                lambda %0:i64[], %1:bf16[], %2:bf16[] .
-                                let %3:bf16[] = mul %2 %1
-                                    %4:bf16[] = mul %2 %1
-                                    %5:bf16[] = add %3 %4
-                                    %6:f32[] = convert_element_type [data_type=f32] %5
-                                in (%6)
+                                lambda %0:i64[], %1:bf16[] .
+                                let %2:f32[] = convert_element_type [data_type=f32] %1
+                                in (%2)
                             },
                         ]
-                            %6:f32[2] = mul %3 %5
-                            %7:f32[2] = scan [carry_count=0, iteration_count=2, reverse=false] %4 [
+                            %6:f32[2] = scan [carry_count=0, iteration_count=2, reverse=false] %0 %2 [
                                 body={
-                                    lambda %0:i64[], %1:bf16[] .
-                                    let %2:f32[] = convert_element_type [data_type=f32] %1
-                                    in (%2)
+                                    lambda %0:i64[], %1:bf16[], %2:bf16[] .
+                                    let %3:bf16[] = mul %2 %1
+                                        %4:bf16[] = mul %2 %1
+                                        %5:bf16[] = add %3 %4
+                                        %6:f32[] = convert_element_type [data_type=f32] %5
+                                    in (%6)
                                 },
                             ]
-                            %8:f32[2] = mul %7 %1
-                            %9:f32[2] = add %6 %8
+                            %7:f32[2] = mul %3 %6
+                            %8:f32[2] = mul %5 %1
+                            %9:f32[2] = add %7 %8
                         in (%9)
                     },
                 ]
@@ -4211,13 +4211,13 @@ mod tests {
                     %3:f32[], %4:bf16[2] = scan [carry_count=1, iteration_count=2, reverse=false] %0 %2 [
                         body={
                             lambda %0:i64[], %1:f32[], %2:bf16[] .
-                            let %3:f32[] = sin %1
-                                %4:bf16[] = mul %2 %2
-                                %5:bf16[] = tag [key=t] %4
-                                %6:bf16[] = reduce_precision [exponent_bits=8, mantissa_bits=7] %5
-                                %7:f32[] = convert_element_type [data_type=f32] %6
-                                %8:f32[] = add %3 %7
-                            in (%8, %6)
+                            let %3:bf16[] = mul %2 %2
+                                %4:bf16[] = tag [key=t] %3
+                                %5:bf16[] = reduce_precision [exponent_bits=8, mantissa_bits=7] %4
+                                %6:f32[] = convert_element_type [data_type=f32] %5
+                                %7:f32[] = sin %1
+                                %8:f32[] = add %7 %6
+                            in (%8, %5)
                         },
                     ]
                 in (%3, %2, %0, %4)
@@ -4228,9 +4228,9 @@ mod tests {
                         let %5:f32[], %6:f32[2] = scan [carry_count=1, iteration_count=2, reverse=false] %3 %4 [
                             body={
                                 lambda %0:i64[], %1:f32[], %2:bf16[] .
-                                let %3:f32[] = sin %1
-                                    %4:f32[] = convert_element_type [data_type=f32] %2
-                                    %5:f32[] = add %3 %4
+                                let %3:f32[] = convert_element_type [data_type=f32] %2
+                                    %4:f32[] = sin %1
+                                    %5:f32[] = add %4 %3
                                 in (%5, %1)
                             },
                         ]
@@ -4238,12 +4238,12 @@ mod tests {
                                 body={
                                     lambda %0:i64[], %1:f32[], %2:bf16[], %3:bf16[], %4:f32[] .
                                     let %5:f32[] = cos %4
-                                        %6:f32[] = mul %5 %1
+                                        %6:bf16[] = mul %3 %2
                                         %7:bf16[] = mul %3 %2
-                                        %8:bf16[] = mul %3 %2
-                                        %9:bf16[] = add %7 %8
-                                        %10:f32[] = convert_element_type [data_type=f32] %9
-                                        %11:f32[] = add %6 %10
+                                        %8:bf16[] = add %6 %7
+                                        %9:f32[] = convert_element_type [data_type=f32] %8
+                                        %10:f32[] = mul %5 %1
+                                        %11:f32[] = add %10 %9
                                     in (%11)
                                 },
                             ]

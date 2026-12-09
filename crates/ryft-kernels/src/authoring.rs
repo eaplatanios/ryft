@@ -15,57 +15,61 @@
 //!     window is its whole array, for a call with no grid axes and no scalar prefetch values.
 //!   - [`KernelReferenceTarget`] unifies whole kernel reference values with [`ReferenceView`] selections across memory
 //!     and tile operations.
-//!   - [`tile_load`], [`dynamic_tile_store`], and [`tile_store`] load a masked tile with a [`TileLoadOperation`],
-//!     store a dynamically positioned masked tile with a [`TileStoreOperation`], and store a complete mapped window
-//!     with a [`ReferenceWriteOperation`].
+//!   - [`tile_load`] and [`dynamic_tile_store`] load a masked tile with a [`TileLoadOperation`] and store a
+//!     dynamically positioned masked tile with a [`TileStoreOperation`].
 //!   - [`masked_load`], [`masked_load_or`], [`masked_store`], [`masked_swap`], [`masked_atomic_accumulate`], and
 //!     [`window_mask`] stage the masked accesses of [`memory`](crate::memory) and the validity mask of a window.
 //!     [`accumulate`] adds a value into a window with a [`ReferenceAddUpdateOperation`], or with a masked load, an
 //!     addition, and a masked store when the window is masked. [`scratch`], [`async_copy`], and [`wait`] allocate
 //!     scratch storage and copy between references asynchronously, and [`reference_slice`] selects a static subwindow
 //!     of a reference as a [`ReferenceView`].
-//!   - [`compare`], [`select`], and [`dot`] delegate to [`Compare`], [`Select`], and [`Dot`] with
-//!     [`DotDimensionNumbers::matmul`], and [`compare_dimension`] compares a dimension (e.g., a grid coordinate) with
-//!     a constant in the form that the first step initialization rule of
+//!   - [`dot`] delegates to [`Dot`] with [`DotDimensionNumbers::matmul`], and [`compare_dimension`] compares a
+//!     dimension (e.g., a grid coordinate) with a constant in the form that the first step initialization rule of
 //!     [`validate_kernel_initialization`](crate::initialization::validate_kernel_initialization) recognizes.
 //!   - [`for_loop`] stages a bounded range loop as a [`WhileOperation`].
 //!   - [`zeros`], [`ones`], [`full`], and [`iota`] stage constant tiles.
 //!
 //! Operations that `ryft-core` already offers as capabilities of kernel body values are not repeated here. Bodies read
 //! and write references with [`ReferenceRead`](ryft_core::ReferenceRead) and
-//! [`ReferenceWrite`](ryft_core::ReferenceWrite), accumulate atomically with
+//! [`ReferenceWrite`](ryft_core::ReferenceWrite), compare and select with [`Compare`](ryft_core::Compare) and
+//! [`Select`](ryft_core::Select), accumulate atomically with
 //! [`ReferenceAtomicAddUpdate`](ryft_core::ReferenceAtomicAddUpdate), convert element types with
 //! [`ConvertElementType`](ryft_core::ConvertElementType), and branch with [`Condition`](ryft_core::Condition).
+//! Inside a kernel call, writing a complete tile to a mapped output window publishes only its intersection with the
+//! full output shape.
 //!
 //! The generated `definition` functions also use three hidden functions that exist only for macro expansion. They
 //! check static shape metadata and construct the call of a tiled kernel.
 
+use std::cmp::Ordering;
 use std::ops::Range;
 
 use ryft_core::macros::check_count;
 use ryft_core::{
     AddOperation, Array, ArrayElement, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation,
-    ArrayReferenceTransform, ArraySliceAxis, ArrayType, AtomId, AttachedRegions, BroadcastOperation, Compare,
-    CompareOperation, ComparisonDirection, ConstantOperation, Context, DataType, Dimension, DimensionAddOperation,
-    DimensionBounds, DimensionDivOperation, DimensionFromScalarOperation, DimensionMaxOperation, DimensionMinOperation,
+    ArrayReferenceTransform, ArraySliceAxis, ArrayType, AtomId, AttachedRegions, BroadcastOperation, CompareOperation,
+    ComparisonDirection, ConstantOperation, Context, DataType, Dimension, DimensionAddOperation, DimensionBounds,
+    DimensionDivOperation, DimensionFromScalarOperation, DimensionMaxOperation, DimensionMinOperation,
     DimensionMulOperation, DimensionRemOperation, DimensionSubOperation, DimensionType, DimensionValue,
-    DimensionVariable, Dot, DotDimensionNumbers, IotaOperation, MAX_DIMENSION_EXTENT, NestedTracingContext,
-    OneOperation, Operation, Placeholder, Program, ProgramBuilder, ProgramError, ProjectedValue, ReferenceAccessMode,
-    ReferenceAddUpdateOperation, ReferenceView, ReferenceWriteOperation, SaturatingSubOperation, Select,
-    SelectOperation, Sharding, ShardingDimension, StagingContext, Tracer, TypeError, Typed, Value, ValueDomainDispatch,
-    WhileOperation, ZeroOperation, infer_reference_view_type,
+    DimensionVariable, Dot, DotDimensionNumbers, EffectClass, IotaOperation, MAX_DIMENSION_EXTENT,
+    NestedTracingContext, OneOperation, Operation, Placeholder, Program, ProgramBuilder, ProgramError, ProjectedValue,
+    ReferenceAccessMode, ReferenceAddUpdateOperation, ReferenceView, SaturatingSubOperation, SelectOperation, Sharding,
+    ShardingDimension, StagingContext, Tracer, TypeError, Typed, Value, ValueDomainDispatch, WhileOperation,
+    ZeroOperation, infer_reference_view_type,
 };
 
 use crate::calls::{KernelCallOperation, KernelDefinition, KernelError, KernelParameter};
+use crate::compilation::VerifiedKernel;
 use crate::grids::{Grid, GridAxis, GridExecution};
 use crate::indexing::{TileLoadOperation, TileStoreOperation};
+use crate::initialization::KernelInitializationError;
 use crate::interpretation::DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS;
 use crate::mappings::{BlockMapping, BlockMappingError, BoundaryPolicy};
 use crate::memory::{
     AsyncCopyOperation, KernelMemoryError, MaskedAtomicAddUpdateOperation, MaskedLoadOperation, MaskedStoreOperation,
     MaskedSwapOperation, ScratchOperation, WaitOperation, WindowMaskOperation,
 };
-use crate::operations::KernelOperation;
+use crate::operations::{KernelExtension, KernelOperation};
 use crate::validation::KernelParameterAccess;
 
 // TODO(eaplatanios): Review this module.
@@ -73,7 +77,14 @@ use crate::validation::KernelParameterAccess;
 /// Operation family over [`ArrayIrType`] that can stage or interpret portable [`KernelDefinition`] calls over
 /// `Constant` literals.
 pub trait KernelCallFamily<Constant: Value<Type = ArrayIrType>>: Sized + Operation<Type = ArrayIrType> {
-    /// Converts `definition` into this operation family's kernel call operation and attached body program.
+    /// Converts `definition` into this operation family's kernel call operation and attached body program, after
+    /// verifying it with [`verify_kernel_call`]. A staged call relies on that verification, because its effects
+    /// describe a qualified definition (refer to [`KernelCallOperation`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns the [`KernelInitializationError`] of [`verify_kernel_call`] as [`ProgramError::Custom`], or the
+    /// [`ProgramError`] of converting the body into this operation family.
     fn stage_kernel_call(
         definition: &KernelDefinition,
     ) -> Result<(Self, Program<Constant, Self, Vec<Constant>, Vec<Constant>>), ProgramError>;
@@ -86,10 +97,68 @@ impl<Extension: Operation<Type = ArrayIrType>> KernelCallFamily<ArrayIrValue<Arr
         (Self, Program<ArrayIrValue<Array>, Self, Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>),
         ProgramError,
     > {
+        verify_kernel_call(definition).map_err(ProgramError::custom)?;
         let body = definition
             .body()
             .map_operations(|operation| operation.clone().map_extension(|extension| match extension {}))?;
         Ok((Self::Call(definition.operation().clone()), body))
+    }
+}
+
+/// Verifies `definition` with [`VerifiedKernel::new`] and [`DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS`] before a
+/// call of it is staged into a program. [`KernelCallOperation::effects`] describes a qualified definition and declares
+/// an assertion only for the launches that cannot be decided before they run, so a definition that fails static
+/// qualification (e.g., a write-only output that its body never writes) must be rejected here. Otherwise
+/// simplification could delete an unused call together with its failure. Every [`KernelCallFamily`] implementation
+/// calls this function before staging.
+///
+/// A launch that is not decidable yet passes, because its call keeps an assertion in its effects, which simplification
+/// preserves. A [`KernelInitializationError::UnsupportedLaunch`] (i.e., a dynamic grid or unspecialized scalar prefetch
+/// values) is qualified when it runs. The boundary and the structure of its body are validated before the launch is
+/// deferred (e.g., an unbounded loop is rejected here). A [`KernelInitializationError::QualificationLimit`] depends on
+/// the qualification budget of the consumer, which qualifies the definition again with its own budget when it
+/// interprets or compiles the call, and which reports either the overrun or the error that a larger budget reaches even
+/// when the results of the call are unused.
+///
+/// # Errors
+///
+/// Returns every other [`KernelInitializationError`] of [`VerifiedKernel::new`], and a
+/// [`KernelInitializationError::QualificationLimit`] of a call whose effects declare no assertion.
+pub fn verify_kernel_call<Extension: KernelExtension>(
+    definition: &KernelDefinition<Extension>,
+) -> Result<(), KernelInitializationError> {
+    match VerifiedKernel::new(definition, DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS) {
+        Ok(_) | Err(KernelInitializationError::UnsupportedLaunch { .. }) => Ok(()),
+        // The effects of the call predict this overrun from the call alone. Should the two ever disagree, the call is
+        // rejected instead of becoming one that simplification may delete together with an undiscovered failure.
+        Err(KernelInitializationError::QualificationLimit { .. })
+            if definition.operation().effects().classes().contains(EffectClass::OrderedAssertion) =>
+        {
+            Ok(())
+        }
+        Err(
+            error @ (KernelInitializationError::QualificationLimit { .. }
+            | KernelInitializationError::Memory(_)
+            | KernelInitializationError::Call(_)
+            | KernelInitializationError::Program(_)
+            | KernelInitializationError::Mapping(_)
+            | KernelInitializationError::InvalidCopyToken { .. }
+            | KernelInitializationError::InvalidCopyTokenAccess { .. }
+            | KernelInitializationError::IncompatibleCompletion { .. }
+            | KernelInitializationError::PendingCopyAccess { .. }
+            | KernelInitializationError::OverlappingCopy { .. }
+            | KernelInitializationError::CrossRegionCopy { .. }
+            | KernelInitializationError::UnwaitedCopy { .. }
+            | KernelInitializationError::UnboundedLoop { .. }
+            | KernelInitializationError::UnsupportedOperation { .. }
+            | KernelInitializationError::InvalidExtension { .. }
+            | KernelInitializationError::UnavailableReference { .. }
+            | KernelInitializationError::UnknownSelection { .. }
+            | KernelInitializationError::UninitializedRead { .. }
+            | KernelInitializationError::IncompleteBody { .. }
+            | KernelInitializationError::OverlappingWindows { .. }
+            | KernelInitializationError::IncompleteOutput { .. }),
+        ) => Err(error),
     }
 }
 
@@ -99,7 +168,8 @@ impl<Extension: Operation<Type = ArrayIrType>> KernelCallFamily<ArrayIrValue<Arr
 /// family implements this trait automatically, covering eager kernel interpretation, kernel tracing, `ryft-core`
 /// program transforms (i.e., nested tracing, partial evaluation, batching, and differentiation), and backend domains.
 pub trait KernelCallContext: Context<Type = ArrayIrType> {
-    /// Binds or executes `definition` on `inputs` in this context.
+    /// Binds or executes `definition` on `inputs` in this context, staging it through
+    /// [`KernelCallFamily::stage_kernel_call`], which verifies it first.
     fn call_kernel(
         &self,
         definition: &KernelDefinition,
@@ -161,10 +231,8 @@ pub fn call_kernel_in<C: KernelCallContext>(
 /// [`KernelDefinition`].
 ///
 /// Host arrays are interpreted through [`KernelDefinition::interpret`] with
-/// [`DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS`] as the maximum grid size to enumerate during qualification.
-/// Qualification enumerates the grid when [`BlockMapping::tiling_axes`] cannot recognize a parameter's mapping or
-/// when several block axes use the same grid coordinate (e.g., the diagonal element starts `(i, i)`). Grid points
-/// are otherwise not capped, and replay has no step limit because kernel bodies admit only bounded loops.
+/// [`DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS`] as the qualification budget (refer to [`VerifiedKernel::new`]).
+/// Grid points are otherwise not capped, and replay has no step limit because kernel bodies admit only bounded loops.
 pub trait KernelCall: Clone + Typed<Type = ArrayType> {
     /// Invokes or stages one portable definition with its ordinary array inputs and results.
     fn call_kernel(definition: &KernelDefinition, inputs: &[Self]) -> Result<Vec<Self>, ProgramError>;
@@ -637,39 +705,17 @@ where
     bind_none(context, operation, vec![], &inputs)
 }
 
-/// Stores a complete tile into a private mapped output window through a [`ReferenceWriteOperation`]. Every private
-/// tile element is valid storage, and the qualified invocation publishes only the intersection with the full output
-/// shape. This boundary clips publication without requiring an allocated mask or weakening initialization checks.
-///
-/// # Errors
-///
-/// Returns the [`ProgramError`] produced when binding the [`ReferenceWriteOperation`].
-pub fn tile_store<C: Context<Type = ArrayIrType>>(
-    context: &C,
-    output: &impl KernelReferenceTarget<C::Value>,
-    value: &C::Value,
-) -> Result<(), ProgramError>
-where
-    C::Operation: From<ArrayIrOperation<Array>>,
-{
-    let operation =
-        ArrayIrOperation::ReferenceWrite(ReferenceWriteOperation::new().with_transforms(output.transforms()));
-    let mut inputs = vec![output.root().clone(), value.clone()];
-    inputs.extend(output.bindings());
-    bind_none(context, operation, vec![], &inputs)
-}
-
 /// Stages a [`MaskedLoadOperation`] that loads the elements of `reference` that `mask` selects and returns `other` for
 /// every other element. `mask` is a Boolean array with the shape of the referent, and `other` is converted to the
 /// referent element type and staged as a rank-0 constant that a [`BroadcastOperation`] expands to the referent type, so
-/// no host tile is allocated while tracing. Under kernel qualification, the mask is also intersected with the validity
-/// of the window, so padding elements of a masked window take the value `other` as well.
+/// no host tile is allocated while tracing. Inside a kernel call, the interpreter intersects the mask with the window
+/// validity, so padding elements of a masked window take the value `other` as well.
 ///
 /// # Errors
 ///
 /// Returns [`ProgramError::Type`] when `reference` is not a statically shaped reference or carries unreduced axes, when
 /// `other` cannot convert to the referent element type, or when binding fails.
-pub fn masked_load<T: ArrayElement, C: Context<Type = ArrayIrType>>(
+pub fn masked_load<T: KernelFill, C: Context<Type = ArrayIrType>>(
     context: &C,
     reference: &impl KernelReferenceTarget<C::Value>,
     mask: &C::Value,
@@ -679,7 +725,7 @@ where
     C::Operation: From<ArrayIrOperation<Array>> + From<MaskedLoadOperation>,
 {
     let referent = static_referent(reference, ReferenceAccessMode::Read)?;
-    let other = broadcast_scalar(context, Array::scalar(other)?, referent)?;
+    let other = broadcast_scalar(context, other.into_scalar(referent.data_type())?, referent)?;
     let operation = MaskedLoadOperation::new().with_transforms(reference.transforms());
     let mut inputs = vec![reference.root().clone(), mask.clone(), other];
     inputs.extend(reference.bindings());
@@ -688,14 +734,14 @@ where
 
 /// Stages a [`MaskedLoadOperation`] that loads the whole `reference` under a broadcast constant mask that selects every
 /// element, which is the load of a window whose padding elements take the value `other` converted to the referent
-/// element type. Under kernel qualification, that mask is intersected with the validity of the window, so exactly the
-/// valid elements are read.
+/// element type. Inside a kernel call, the interpreter intersects the mask with the window validity, so it reads
+/// exactly the valid elements.
 ///
 /// # Errors
 ///
 /// Returns [`ProgramError::Type`] when `reference` is not a statically shaped reference or carries unreduced axes, when
 /// `other` cannot convert to the referent element type, or when binding fails.
-pub fn masked_load_or<T: ArrayElement, C: Context<Type = ArrayIrType>>(
+pub fn masked_load_or<T: KernelFill, C: Context<Type = ArrayIrType>>(
     context: &C,
     reference: &impl KernelReferenceTarget<C::Value>,
     other: T,
@@ -710,7 +756,7 @@ where
         ))
         .into());
     }
-    let other_scalar = Array::scalar(other)?.converted_to(referent.data_type())?;
+    let other_scalar = other.into_scalar(referent.data_type())?.converted_to(referent.data_type())?;
     let mask = full_mask(context, &referent)?;
     let other = broadcast_scalar(context, other_scalar, referent)?;
     let operation = MaskedLoadOperation::new().with_transforms(reference.transforms());
@@ -750,7 +796,7 @@ where
 ///
 /// Returns [`ProgramError::Type`] when `reference` is not a statically shaped reference or carries unreduced axes, when
 /// `other` cannot convert to the referent element type, or when binding fails.
-pub fn masked_swap<T: ArrayElement, C: Context<Type = ArrayIrType>>(
+pub fn masked_swap<T: KernelFill, C: Context<Type = ArrayIrType>>(
     context: &C,
     reference: &impl KernelReferenceTarget<C::Value>,
     value: &C::Value,
@@ -761,7 +807,7 @@ where
     C::Operation: From<ArrayIrOperation<Array>> + From<MaskedSwapOperation>,
 {
     let referent = static_referent(reference, ReferenceAccessMode::ReadWrite)?;
-    let other = broadcast_scalar(context, Array::scalar(other)?, referent)?;
+    let other = broadcast_scalar(context, other.into_scalar(referent.data_type())?, referent)?;
     let operation = MaskedSwapOperation::new().with_transforms(reference.transforms());
     let mut inputs = vec![reference.root().clone(), value.clone(), mask.clone(), other];
     inputs.extend(reference.bindings());
@@ -813,11 +859,11 @@ where
 /// [`ReferenceAddUpdateOperation`]. A window with [`BoundaryPolicy::Masked`] may contain padding that an unmasked read
 /// rejects, so it is instead loaded through a [`MaskedLoadOperation`] whose padding elements are zero, added to
 /// `value`, and stored back through a [`MaskedStoreOperation`]. Both use one broadcast constant mask that selects every
-/// element, and kernel qualification restricts it to the valid elements of the window. Under either policy, `value`
-/// broadcasts and promotes as in an [`AddOperation`] of the window and `value`, so a rank-0 value, a value with unit
-/// extents, or a value with a narrower element type is added to every element of the window. The sum must have the
-/// exact referent type, and any other sum fails when it is staged, with the type error of
-/// [`ReferenceAddUpdateOperation`] for an in-bounds window and of [`MaskedStoreOperation`] for a masked window.
+/// element. Inside a kernel call, the interpreter restricts that mask to the valid elements of the window.
+/// Under either policy, `value` broadcasts and promotes as in an [`AddOperation`] of the window and `value`, so a
+/// rank-0 value, a value with unit extents, or a value with a narrower element type is added to every element of the
+/// window. The sum must have the exact referent type. A sum with any other type fails during staging with the type
+/// error of [`ReferenceAddUpdateOperation`] for an in-bounds window or [`MaskedStoreOperation`] for a masked window.
 ///
 /// # Errors
 ///
@@ -916,46 +962,6 @@ where
     C::Operation: From<WaitOperation>,
 {
     bind_none(context, WaitOperation, vec![], std::slice::from_ref(token))
-}
-
-/// Compares `left` with `right` according to `direction` through [`Compare::compare`], returning Boolean data. Two
-/// arrays broadcast to a common shape, promote their element types, and align their manual variation, while two
-/// dimensions compare through the array IR [`CompareOperation`] to produce a rank-0 Boolean array.
-///
-/// # Errors
-///
-/// Returns the [`ProgramError`] of [`Compare::compare`].
-pub fn compare<C: Context<Type = ArrayIrType>>(
-    context: &C,
-    left: &C::Value,
-    right: &C::Value,
-    direction: ComparisonDirection,
-) -> Result<C::Value, ProgramError>
-where
-    C::Value: Compare,
-{
-    let _ = context;
-    left.compare(right, direction)
-}
-
-/// Selects the elements of `on_true` where the Boolean `mask` is true and the elements of `on_false` elsewhere through
-/// [`Select::select`]. The inputs broadcast to a common shape, align their manual variation, and promote the element
-/// types of the two branches.
-///
-/// # Errors
-///
-/// Returns the [`ProgramError`] of [`Select::select`].
-pub fn select<C: Context<Type = ArrayIrType>>(
-    context: &C,
-    mask: &C::Value,
-    on_true: &C::Value,
-    on_false: &C::Value,
-) -> Result<C::Value, ProgramError>
-where
-    C::Value: Select,
-{
-    let _ = context;
-    mask.select(on_true, on_false)
 }
 
 /// Compares the dimension `dimension` with the constant `constant` through a [`CompareOperation`] and returns a rank-0
@@ -1254,6 +1260,216 @@ pub fn shape_div_ceil(extent: usize, divisor: usize) -> Result<usize, KernelErro
         return Err(KernelError::Type(TypeError::invalid("kernel shape ceiling division requires a positive divisor")));
     }
     Ok(extent.div_ceil(divisor))
+}
+
+/// Returns `left operator right` for static kernel shape metadata, where `operator` is one of `+`, `-`, `*`, `/`, and
+/// `%`, rejecting arithmetic that overflows or divides by zero.
+#[doc(hidden)]
+pub fn shape_arithmetic(left: usize, operator: char, right: usize) -> Result<usize, KernelError> {
+    let result = match operator {
+        '+' => left.checked_add(right),
+        '-' => left.checked_sub(right),
+        '*' => left.checked_mul(right),
+        '/' => left.checked_div(right),
+        '%' => left.checked_rem(right),
+        _ => {
+            return Err(KernelError::Type(TypeError::invalid(format!(
+                "unsupported kernel shape metadata operator `{operator}`",
+            ))));
+        }
+    };
+    result.ok_or_else(|| {
+        let failure = if right == 0 && matches!(operator, '/' | '%') { "divides by zero" } else { "overflows" };
+        KernelError::Type(TypeError::invalid(format!(
+            "kernel shape metadata arithmetic `{left} {operator} {right}` {failure}",
+        )))
+    })
+}
+
+/// Fill value of a masked kernel memory access (i.e., [`masked_load`], [`masked_load_or`], and [`masked_swap`]), which
+/// the access converts to the element data type of its referent. Every [`ArrayElement`] is a fill value.
+pub trait KernelFill {
+    /// Returns this fill value as a rank-0 host array for a referent with the element data type `data_type`, to which
+    /// the access converts the result.
+    fn into_scalar(self, data_type: DataType) -> Result<Array, ProgramError>;
+}
+
+impl<T: ArrayElement> KernelFill for T {
+    #[inline]
+    fn into_scalar(self, _data_type: DataType) -> Result<Array, ProgramError> {
+        Ok(Array::scalar(self)?)
+    }
+}
+
+impl KernelFill for ScalarLiteral {
+    #[inline]
+    fn into_scalar(self, data_type: DataType) -> Result<Array, ProgramError> {
+        scalar_literal_for_data_type(self, data_type)
+    }
+}
+
+/// Unsuffixed scalar literal of an annotated kernel body. It holds the value that the source spells, because the
+/// element data type that represents it is only known where the kernel is staged (e.g., once
+/// [`scalar_literal_for_type`] sees the other input of its operation). [`scalar_literal_for_data_type`] is the only
+/// conversion of such a literal to an element data type.
+#[doc(hidden)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ScalarLiteral {
+    /// Integer literal as its decimal spelling without digit separators, which may be negated. The spelling is kept
+    /// because a floating-point element type represents integers that no Rust integer type holds.
+    Integer(&'static str),
+
+    /// Floating-point literal as its decimal spelling without digit separators, which may be negated. The spelling is
+    /// kept because rounding it to `f64` first would round a literal that takes a narrower format twice.
+    FloatingPoint(&'static str),
+}
+
+/// Converts the unsuffixed scalar `literal` of an annotated kernel body to the element data type, memory placement,
+/// and rank-0 sharding metadata of `type`, the type of the other input of its operation, as [`broadcast_scalar`] does
+/// for fill values. An integer literal takes any numeric element data type and a floating-point literal takes any
+/// floating-point or complex element data type. Every other `literal`, including one whose other input is not an
+/// array (e.g., a dimension), takes its default Rust type (i.e., `i32` or `f64`). The literal is converted to the
+/// element data type that it takes by [`scalar_literal_for_data_type`].
+///
+/// # Errors
+///
+/// Returns the errors of [`scalar_literal_for_data_type`] for the element data type that `literal` takes.
+#[doc(hidden)]
+pub fn scalar_literal_for_type(literal: ScalarLiteral, r#type: &ArrayIrType) -> Result<Array, ProgramError> {
+    let (default, array_type) = match (literal, r#type) {
+        (ScalarLiteral::Integer(_), ArrayIrType::Array(r#type)) if r#type.data_type().is_numeric() => {
+            (DataType::I32, Some(r#type))
+        }
+        (ScalarLiteral::FloatingPoint(_), ArrayIrType::Array(r#type))
+            if r#type.data_type().is_floating_point() || r#type.data_type().is_complex() =>
+        {
+            (DataType::F64, Some(r#type))
+        }
+        (ScalarLiteral::Integer(_), _) => (DataType::I32, None),
+        (ScalarLiteral::FloatingPoint(_), _) => (DataType::F64, None),
+    };
+    let scalar = scalar_literal_for_data_type(literal, array_type.map_or(default, ArrayType::data_type))?;
+    match array_type {
+        Some(r#type) => scalar_for_type(scalar, r#type),
+        None => Ok(scalar),
+    }
+}
+
+/// Converts the unsuffixed scalar `literal` of an annotated kernel body to a rank-0 host array with the element data
+/// type `data_type`. This is the conversion of every such literal that takes its element data type from its context
+/// (i.e., an operand next to an array, a fill value of a masked access, and the operand of a cast), so that a literal
+/// has the same value wherever it is written.
+///
+///   - An integer literal that takes an integer element data type keeps its exact value.
+///   - A literal that takes a floating-point or complex element data type is rounded once, to the nearest value of
+///     that format, as [`float_literal_for_data_type`] describes. An integer literal is not limited by any Rust
+///     integer type there, and an integer zero has no sign (i.e., `-0` is `0`, unlike `-0.0`).
+///   - Every other conversion (e.g., a floating-point literal that fills integer storage) converts the `f64` nearest to
+///     the literal, like the same literal with an `f64` suffix.
+///
+/// # Errors
+///
+/// Returns [`ProgramError::Type`] when an integer `literal` is out of the range of the integer `data_type`, which would
+/// otherwise wrap (e.g., `256` for `u8`), and when `literal` is not a decimal literal of its kind.
+#[doc(hidden)]
+pub fn scalar_literal_for_data_type(literal: ScalarLiteral, data_type: DataType) -> Result<Array, ProgramError> {
+    let spelling = match literal {
+        ScalarLiteral::Integer(spelling) => {
+            let magnitude = spelling.strip_prefix('-').unwrap_or(spelling);
+            if magnitude.is_empty() || !magnitude.bytes().all(|digit| digit.is_ascii_digit()) {
+                return Err(TypeError::invalid(format!("invalid kernel integer literal `{spelling}`")).into());
+            }
+            if data_type.is_integer() {
+                let bit_width = data_type.bit_width() as u32;
+                let range = if data_type.is_signed() {
+                    -(1i128 << (bit_width - 1))..=(1i128 << (bit_width - 1)) - 1
+                } else {
+                    0..=(1i128 << bit_width) - 1
+                };
+                // Every integer element type fits in an `i128`, so a literal that does not is out of range as well.
+                let value = spelling.parse::<i128>().ok().filter(|value| range.contains(value)).ok_or_else(|| {
+                    TypeError::invalid(format!(
+                        "kernel literal `{spelling}` is out of range for the element data type `{data_type}`",
+                    ))
+                })?;
+                let scalar = if value < 0 { Array::scalar(value as i64)? } else { Array::scalar(value as u64)? };
+                return scalar.converted_to(data_type);
+            }
+            // An integer zero has no sign, so its negation is not the negative zero of a floating-point format.
+            if magnitude.bytes().all(|digit| digit == b'0') { magnitude } else { spelling }
+        }
+        ScalarLiteral::FloatingPoint(spelling) => spelling,
+    };
+    Array::scalar(float_literal_for_data_type(spelling, data_type)?)?.converted_to(data_type)
+}
+
+/// Returns the `f64` that stands for the decimal literal `spelling`, which may be negated, where it is converted to the
+/// element data type `data_type`, so that a literal that takes a floating-point format is rounded once to the nearest
+/// value of that format.
+///
+/// For `f64` and `c128` that is the `f64` nearest to the literal. Rounding to that value first would round a literal
+/// that takes a narrower floating-point or complex format twice, which changes its value when the first rounding lands
+/// on a midpoint between two values of that format (e.g., `1.0000000596046448` next to an `f32` array would become
+/// `1.0` instead of the next larger `f32`). For such a format the result is therefore rounded to odd. That is, an
+/// inexact result has an odd significand, which is never a midpoint or a value of a format with at least two fewer
+/// significand bits and which lies on the same side of each of them as the literal. Every other element data type
+/// (e.g., an integer one) converts the result as it converts any `f64`, so it takes the nearest `f64` as well, which
+/// is the value of the same literal with an `f64` suffix.
+///
+/// # Errors
+///
+/// Returns [`ProgramError::Type`] when `spelling` is not a decimal literal, which may have a fraction and an exponent.
+fn float_literal_for_data_type(spelling: &str, data_type: DataType) -> Result<f64, ProgramError> {
+    let (is_negative, magnitude) = match spelling.strip_prefix('-') {
+        Some(magnitude) => (true, magnitude),
+        None => (false, spelling),
+    };
+    // Compares decimal literals by the power of ten of their first significant digit and then by their significant
+    // digits, which order like the values that they spell once leading and trailing zeros are removed.
+    let decimal = |literal: &str| {
+        let (mantissa, exponent) = literal.split_once(['e', 'E']).unwrap_or((literal, "0"));
+        let (is_exponent_negative, exponent) = match exponent.strip_prefix('-') {
+            Some(exponent) => (true, exponent),
+            None => (false, exponent.strip_prefix('+').unwrap_or(exponent)),
+        };
+        let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        let digits = format!("{integer}{fraction}");
+        let is_number = |digits: &str| !digits.is_empty() && digits.bytes().all(|digit| digit.is_ascii_digit());
+        if !is_number(&digits) || !is_number(exponent) {
+            return None;
+        }
+        let significant = digits.trim_start_matches('0');
+        let leading_zeros = digits.len() - significant.len();
+        let significant = significant.trim_end_matches('0');
+        if significant.is_empty() {
+            // Zero has no significant digit and precedes every other magnitude, whatever its exponent.
+            return Some((i128::MIN, String::new()));
+        }
+        // An exponent beyond the `i64` range saturates, which keeps its order relative to every finite `f64`, and
+        // the sum below cannot overflow an `i128`.
+        let exponent = i128::from(exponent.parse::<i64>().unwrap_or(i64::MAX));
+        let exponent = if is_exponent_negative { -exponent } else { exponent };
+        Some((exponent + integer.len() as i128 - leading_zeros as i128, significant.to_string()))
+    };
+    let is_narrower_format = (data_type.is_floating_point() || data_type.is_complex())
+        && !matches!(data_type, DataType::F64 | DataType::C128);
+    let value = decimal(magnitude)
+        .and_then(|exact| {
+            let nearest = magnitude.parse::<f64>().ok()?;
+            let bits = nearest.to_bits();
+            if !is_narrower_format || !nearest.is_finite() || bits & 1 == 1 {
+                return Some(nearest);
+            }
+            // An `f64` has at most 767 significant decimal digits, so this spells `nearest` exactly. An even `nearest`
+            // that is inexact is replaced by its neighbor on the side of the literal, whose significand is odd.
+            Some(match exact.cmp(&decimal(&format!("{nearest:.800e}"))?) {
+                Ordering::Greater => f64::from_bits(bits + 1),
+                Ordering::Less => f64::from_bits(bits - 1),
+                Ordering::Equal => nearest,
+            })
+        })
+        .ok_or_else(|| TypeError::invalid(format!("invalid kernel floating-point literal `{spelling}`")))?;
+    Ok(if is_negative { -value } else { value })
 }
 
 /// Validates the block rank, output count, and extents before lowering any index or start expressions.
@@ -1561,10 +1777,10 @@ mod tests {
     use indoc::{formatdoc, indoc};
     use pretty_assertions::assert_eq;
     use ryft_core::{
-        ArrayIrBatchingPolicy, ArrayReference, BatchAxis, BatchingContext, BatchingTracer, Condition,
-        ConvertElementType, DimensionError, DotOperation, EagerContext, EffectClasses, Layout, LogicalMesh, Memory,
-        MeshAxis, MeshAxisType, ReferenceAtomicAddUpdate, ReferenceRead, ReferenceType, ReferenceWrite, Shape,
-        TiledLayout, TracingContext, TypedProgram, ValueProjection, bf16,
+        ArrayIrBatchingPolicy, ArrayReference, BatchAxis, BatchingContext, BatchingTracer, Compare, Condition,
+        ConvertElementType, DimensionError, DotOperation, EagerContext, EffectClass, EffectClasses, Effects, Layout,
+        LogicalMesh, Memory, MeshAxis, MeshAxisType, ReferenceAtomicAddUpdate, ReferenceRead, ReferenceType,
+        ReferenceWrite, Select, Shape, TiledLayout, TracingContext, TypedProgram, ValueProjection, bf16,
     };
 
     use crate::initialization::KernelInitializationError;
@@ -1621,6 +1837,84 @@ mod tests {
             accumulate(context, &references[2], &dot(&tiles[0], &tiles[1])?, boundary)
         })
         .unwrap()
+    }
+
+    #[test]
+    fn test_kernel_call_family_stage_kernel_call() {
+        // A write-only output that the body never writes fails qualification. Its call declares no effect, so staging
+        // reports the failure instead of staging a call that simplification could delete.
+        let output_type = ArrayType::new_static(DataType::I32, [4]);
+        let unwritten = KernelCallOperation::new(
+            Grid::new(vec![]).unwrap(),
+            vec![whole_array_parameter(output_type.clone(), KernelParameterAccess::WriteOnly).unwrap()],
+        )
+        .unwrap();
+        let unwritten: KernelDefinition = KernelDefinition::trace(unwritten, |_| Ok(())).unwrap();
+        assert_eq!(unwritten.operation().effects().as_ref(), Effects::empty());
+        let incomplete = ProgramError::custom(KernelInitializationError::IncompleteBody { parameter: 0 });
+        assert_eq!(KernelOperation::<NoKernelExtension>::stage_kernel_call(&unwritten).err(), Some(incomplete.clone()));
+        let eager = EagerContext::<ArrayIrValue<Array>, KernelOperation>::new();
+        assert_eq!(eager.call_kernel(&unwritten, &[]), Err(incomplete.clone()));
+        assert_eq!(call_kernel_in(&eager, &unwritten, &[]), Err(incomplete));
+
+        // A dynamic grid is not decidable before specialization, so its call stages and keeps its assertion.
+        let tiles = DimensionVariable::new("tiles", DimensionBounds::non_negative(Some(8)).unwrap());
+        let dynamic = mapped_call(
+            Grid::new(vec![GridAxis::new(Dimension::Dynamic(tiles), GridExecution::Parallel)]).unwrap(),
+            vec![(
+                output_type,
+                KernelParameterAccess::WriteOnly,
+                ParameterWindow::BlockIndices {
+                    block_shape: vec![2],
+                    boundary: BoundaryPolicy::InBounds,
+                    indices: vec![MappingExpression::GridCoordinate(0)],
+                },
+            )],
+            vec![],
+        )
+        .unwrap();
+        let dynamic: KernelDefinition = KernelDefinition::trace(dynamic, |(references, _)| {
+            references[0].write(&ones::<i32, _>(references[0].context(), [2])?)
+        })
+        .unwrap();
+        let (operation, _) = KernelOperation::<NoKernelExtension>::stage_kernel_call(&dynamic).unwrap();
+        assert_eq!(operation, KernelOperation::Call(dynamic.operation().clone()));
+        assert_eq!(
+            operation.effects().as_ref(),
+            &Effects::explicit(EffectClasses::single(EffectClass::OrderedAssertion))
+        );
+
+        // Qualification that runs out of the staging budget is not decided either. A consumer with a larger budget
+        // would find that this body never writes its output, so the call stages and keeps its assertion as well.
+        let programs = DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS + 1;
+        let enumerated = mapped_call(
+            Grid::new(vec![GridAxis::parallel(programs)]).unwrap(),
+            vec![(
+                ArrayType::new_static(DataType::I32, [programs]),
+                KernelParameterAccess::WriteOnly,
+                ParameterWindow::ElementStarts {
+                    block_shape: vec![1],
+                    boundary: BoundaryPolicy::InBounds,
+                    starts: vec![MappingExpression::Constant(programs - 1) - MappingExpression::GridCoordinate(0)],
+                },
+            )],
+            vec![],
+        )
+        .unwrap();
+        let enumerated: KernelDefinition = KernelDefinition::trace(enumerated, |_| Ok(())).unwrap();
+        assert_eq!(verify_kernel_call(&enumerated), Ok(()));
+        let (operation, _) = KernelOperation::<NoKernelExtension>::stage_kernel_call(&enumerated).unwrap();
+        assert_eq!(
+            operation.effects().as_ref(),
+            &Effects::explicit(EffectClasses::single(EffectClass::OrderedAssertion))
+        );
+        assert_eq!(
+            eager.call_kernel(&enumerated, &[]),
+            Err(ProgramError::custom(KernelInitializationError::QualificationLimit {
+                programs,
+                maximum: DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS,
+            })),
+        );
     }
 
     #[test]
@@ -2006,8 +2300,8 @@ mod tests {
             references[1].write(&input.convert_element_type(DataType::I32)?)?;
             let threshold = full::<f32, _>(context, [2], 2.5f32)?;
             let zero = zeros::<f32, _>(context, [2])?;
-            let mask = compare(context, &input, &threshold, ComparisonDirection::GreaterThan)?;
-            references[2].write(&select(context, &mask, &input, &zero)?)
+            let mask = input.compare(&threshold, ComparisonDirection::GreaterThan)?;
+            references[2].write(&mask.select(&input, &zero)?)
         })
         .unwrap();
         assert_eq!(
@@ -2624,29 +2918,6 @@ mod tests {
     }
 
     #[test]
-    fn test_tile_store() {
-        // Each program stores the tile of the input that its coordinate selects plus 10, where the element of the last
-        // tile that lies past the end of the input is `-1`. The private tile of the last program holds `[19, 9]`, and
-        // publication clips it to the output, so only its first element survives.
-        let vector = ArrayType::new_static(DataType::I32, [3]);
-        let operation =
-            tiled_call(std::slice::from_ref(&vector), vector.clone(), 1, vec![2], BoundaryPolicy::Masked).unwrap();
-        let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, coordinates)| {
-            let context = references[0].context();
-            let tile = tile_load(context, &references[0], vec![2], std::slice::from_ref(&coordinates[0]), -1i32)?;
-            let offset = full::<i32, _>(context, [2], 10)?;
-            let operation = ArrayIrOperation::from(ArrayOperation::Add(AddOperation::new()));
-            let value = context.bind(operation, vec![], &[tile, offset])?.remove(0);
-            tile_store(context, &references[1], &value)
-        })
-        .unwrap();
-        assert_eq!(
-            definition.interpret(vec![Array::vector(vec![7i32, 8, 9]).unwrap()], 2),
-            Ok(vec![Array::vector(vec![17i32, 18, 19]).unwrap()]),
-        );
-    }
-
-    #[test]
     fn test_masked_load() {
         // The input window extends past its array, so its padding elements take the fill value as well.
         let operation = mapped_call(
@@ -2679,6 +2950,26 @@ mod tests {
         assert_eq!(
             definition.interpret(vec![Array::vector(vec![1i32, 2]).unwrap()], 1),
             Ok(vec![Array::vector(vec![1i32, 7, 7, 7]).unwrap()]),
+        );
+
+        // An unsuffixed literal fill is converted from its spelling, which gives the value of the element above, and
+        // a literal that the element type cannot represent is rejected instead of wrapping.
+        let literal = |fill: ScalarLiteral| {
+            KernelDefinition::<NoKernelExtension>::trace(definition.operation().clone(), |(references, _)| {
+                let context = references[0].context();
+                let mask = context.lift(ArrayIrValue::Array(Array::vector(vec![true, false, true, true])?))?;
+                references[1].write(&masked_load(context, &references[0], &mask, fill)?)
+            })
+        };
+        assert_eq!(
+            literal(ScalarLiteral::Integer("7"))
+                .unwrap()
+                .interpret(vec![Array::vector(vec![1i32, 2]).unwrap()], 1),
+            Ok(vec![Array::vector(vec![1i32, 7, 7, 7]).unwrap()]),
+        );
+        assert_eq!(
+            literal(ScalarLiteral::Integer("3000000000")).map(|_| ()).map_err(|error| error.to_string()),
+            Err("kernel literal `3000000000` is out of range for the element data type `i32`".to_string()),
         );
     }
 
@@ -3245,79 +3536,6 @@ mod tests {
     }
 
     #[test]
-    fn test_compare() {
-        // Arrays broadcast through the array comparison, and dimensions compare their extents.
-        let (_, program) = TracingContext::<ArrayIrValue<Array>, KernelOperation>::trace(
-            |inputs: Vec<_>| {
-                let context = inputs[0].context();
-                Ok(vec![
-                    compare(context, &inputs[0], &inputs[1], ComparisonDirection::LessThan)?,
-                    compare(context, &inputs[2], &inputs[3], ComparisonDirection::GreaterThan)?,
-                ])
-            },
-            vec![
-                ArrayIrType::Array(ArrayType::new_static(DataType::F32, [3])),
-                ArrayIrType::Array(ArrayType::scalar(DataType::F32)),
-                ArrayIrType::Dimension(DimensionType::new("left", DimensionBounds::unbounded())),
-                ArrayIrType::Dimension(DimensionType::new("right", DimensionBounds::unbounded())),
-            ],
-        )
-        .unwrap();
-        assert_eq!(
-            program.interpret(vec![
-                ArrayIrValue::Array(Array::vector(vec![1f32, 2.0, 3.0]).unwrap()),
-                ArrayIrValue::Array(Array::scalar(2.5f32).unwrap()),
-                ArrayIrValue::Dimension(DimensionValue::constant(3).unwrap()),
-                ArrayIrValue::Dimension(DimensionValue::constant(2).unwrap()),
-            ]),
-            Ok(vec![
-                ArrayIrValue::Array(Array::vector(vec![true, true, false]).unwrap()),
-                ArrayIrValue::Array(Array::scalar(true).unwrap()),
-            ]),
-        );
-
-        // An array and a dimension do not compare.
-        let input_types = vec![
-            ArrayIrType::Array(ArrayType::scalar(DataType::I64)),
-            ArrayIrType::Dimension(DimensionType::new("extent", DimensionBounds::unbounded())),
-        ];
-        let result = TracingContext::<ArrayIrValue<Array>, KernelOperation>::trace(
-            |inputs: Vec<_>| {
-                Ok(vec![compare(inputs[0].context(), &inputs[0], &inputs[1], ComparisonDirection::Equal)?])
-            },
-            input_types,
-        );
-        assert_eq!(
-            result.map(|_| ()),
-            Err(ProgramError::Type(TypeError::invalid(
-                "`compare` inputs must both be arrays or both be first-class dimensions, but got `i64[]` and \
-                 `dimension<extent ∈ [0, ∞)>`",
-            ))),
-        );
-    }
-
-    #[test]
-    fn test_select() {
-        let (_, program) = TracingContext::<ArrayIrValue<Array>, KernelOperation>::trace(
-            |inputs: Vec<_>| Ok(vec![select(inputs[0].context(), &inputs[0], &inputs[1], &inputs[2])?]),
-            vec![
-                ArrayIrType::Array(ArrayType::new_static(DataType::Boolean, [3])),
-                ArrayIrType::Array(ArrayType::new_static(DataType::I32, [3])),
-                ArrayIrType::Array(ArrayType::scalar(DataType::I32)),
-            ],
-        )
-        .unwrap();
-        assert_eq!(
-            program.interpret(vec![
-                ArrayIrValue::Array(Array::vector(vec![true, false, true]).unwrap()),
-                ArrayIrValue::Array(Array::vector(vec![1i32, 2, 3]).unwrap()),
-                ArrayIrValue::Array(Array::scalar(-1i32).unwrap()),
-            ]),
-            Ok(vec![ArrayIrValue::Array(Array::vector(vec![1i32, -1, 3]).unwrap())]),
-        );
-    }
-
-    #[test]
     fn test_compare_dimension() {
         // Each direction compares the dimension value 1 with the constant 1.
         for (direction, expected) in [
@@ -3342,24 +3560,31 @@ mod tests {
             );
         }
 
-        // The comparison of a grid coordinate with a constant stays a staged instruction over a constant atom.
+        // The comparison of a grid coordinate with a constant stays a staged instruction over a constant atom, whose
+        // result the body writes.
+        let output = ArrayType::scalar(DataType::Boolean);
         let operation = mapped_call(
             Grid::new(vec![GridAxis::new(2usize, GridExecution::Sequential)]).unwrap(),
-            vec![(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray)],
+            vec![(output, KernelParameterAccess::WriteOnly, ParameterWindow::WholeArray)],
             vec![],
         )
         .unwrap();
         let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, coordinates)| {
-            compare_dimension(references[0].context(), &coordinates[0], ComparisonDirection::Equal, 0)?;
-            Ok(())
+            references[0].write(&compare_dimension(
+                references[0].context(),
+                &coordinates[0],
+                ComparisonDirection::Equal,
+                0,
+            )?)
         })
         .unwrap();
         assert_eq!(
             definition.body().to_string(),
             indoc! {"
-                lambda %0:ref<i32[]>, %1:dimension<program_0 ∈ [0, 2)> .
+                lambda %0:ref<bool[]>, %1:dimension<program_0 ∈ [0, 2)> .
                 let %2:dimension<0> = const 0
                     %3:bool[] = compare [direction=Equal] %1 %2
+                    () = reference_write %0 %3
                 in ()"
             },
         );
@@ -3766,7 +3991,7 @@ mod tests {
                 let scratch_buffer = scratch::<i32, _>(&context, [2], 4)?;
                 let token = async_copy(&context, &sliced, &scratch_buffer)?;
                 wait(&context, &token)?;
-                tile_store(&context, &sliced, &loaded)?;
+                sliced.write(&loaded)?;
                 let carried = for_loop(&context, 0..1, vec![loaded], |_, values| Ok(values))?;
                 Ok(carried)
             },
@@ -3847,6 +4072,26 @@ mod tests {
             tiled_call(&input_types, output_type, 3, vec![2, 4], BoundaryPolicy::Masked).unwrap_err(),
             KernelError::Type(TypeError::invalid("kernel output index exceeds its parameter count")),
         );
+
+        // Each program writes the tile of the input that its coordinate selects plus 10 into its complete output
+        // window, where the element of the last tile that lies past the end of the input is `-1`. The private tile of
+        // the last program holds `[19, 9]`, and publication clips it to the output, so only its first element survives.
+        let vector = ArrayType::new_static(DataType::I32, [3]);
+        let operation =
+            tiled_call(std::slice::from_ref(&vector), vector.clone(), 1, vec![2], BoundaryPolicy::Masked).unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, coordinates)| {
+            let context = references[0].context();
+            let tile = tile_load(context, &references[0], vec![2], std::slice::from_ref(&coordinates[0]), -1i32)?;
+            let offset = full::<i32, _>(context, [2], 10)?;
+            let operation = ArrayIrOperation::from(ArrayOperation::Add(AddOperation::new()));
+            let value = context.bind(operation, vec![], &[tile, offset])?.remove(0);
+            references[1].write(&value)
+        })
+        .unwrap();
+        assert_eq!(
+            definition.interpret(vec![Array::vector(vec![7i32, 8, 9]).unwrap()], 2),
+            Ok(vec![Array::vector(vec![17i32, 18, 19]).unwrap()]),
+        );
     }
 
     #[test]
@@ -3856,6 +4101,278 @@ mod tests {
         assert_eq!(
             shape_div_ceil(1, 0),
             Err(KernelError::Type(TypeError::invalid("kernel shape ceiling division requires a positive divisor"))),
+        );
+    }
+
+    #[test]
+    fn test_shape_arithmetic() {
+        assert_eq!(shape_arithmetic(3, '+', 2), Ok(5));
+        assert_eq!(shape_arithmetic(3, '-', 2), Ok(1));
+        assert_eq!(shape_arithmetic(3, '*', 2), Ok(6));
+        assert_eq!(shape_arithmetic(7, '/', 2), Ok(3));
+        assert_eq!(shape_arithmetic(7, '%', 2), Ok(1));
+        assert_eq!(
+            shape_arithmetic(0, '-', 1),
+            Err(KernelError::Type(TypeError::invalid("kernel shape metadata arithmetic `0 - 1` overflows"))),
+        );
+        assert_eq!(
+            shape_arithmetic(usize::MAX, '*', 2),
+            Err(KernelError::Type(TypeError::invalid(format!(
+                "kernel shape metadata arithmetic `{} * 2` overflows",
+                usize::MAX,
+            )))),
+        );
+        assert_eq!(
+            shape_arithmetic(4, '/', 0),
+            Err(KernelError::Type(TypeError::invalid("kernel shape metadata arithmetic `4 / 0` divides by zero"))),
+        );
+        assert_eq!(
+            shape_arithmetic(4, '%', 0),
+            Err(KernelError::Type(TypeError::invalid("kernel shape metadata arithmetic `4 % 0` divides by zero"))),
+        );
+        assert_eq!(
+            shape_arithmetic(4, '<', 2),
+            Err(KernelError::Type(TypeError::invalid("unsupported kernel shape metadata operator `<`"))),
+        );
+    }
+
+    #[test]
+    fn test_kernel_fill_into_scalar() {
+        // An array element keeps its own type, which the access converts, and a literal takes the element data type.
+        assert_eq!(7i32.into_scalar(DataType::F32), Ok(Array::scalar(7i32).unwrap()));
+        assert_eq!(ScalarLiteral::Integer("7").into_scalar(DataType::F32), Ok(Array::scalar(7f32).unwrap()));
+        assert_eq!(ScalarLiteral::FloatingPoint("0.5").into_scalar(DataType::F64), Ok(Array::scalar(0.5f64).unwrap()));
+    }
+
+    #[test]
+    fn test_scalar_literal_for_type() {
+        let host = Memory::Host { pinned: true };
+        let array_type =
+            |data_type: DataType| ArrayIrType::Array(ArrayType::new_static(data_type, [2]).with_memory(host));
+        let scalar = |data_type: DataType, logical_bytes: &[u8]| {
+            Array::from_logical_bytes(ArrayType::scalar(data_type).with_memory(host), logical_bytes).unwrap()
+        };
+
+        // Integer literals take numeric element types and floating-point literals take floating-point and complex
+        // element types, together with the memory placement of the other input.
+        let integer = ScalarLiteral::Integer("2");
+        let float = ScalarLiteral::FloatingPoint("2.0");
+        assert_eq!(scalar_literal_for_type(integer, &array_type(DataType::U8)), Ok(scalar(DataType::U8, &[2])));
+        assert_eq!(
+            scalar_literal_for_type(integer, &array_type(DataType::F32)),
+            Ok(scalar(DataType::F32, &2.0f32.to_ne_bytes())),
+        );
+        assert_eq!(
+            scalar_literal_for_type(float, &array_type(DataType::F32)),
+            Ok(scalar(DataType::F32, &2.0f32.to_ne_bytes())),
+        );
+        assert_eq!(
+            scalar_literal_for_type(float, &array_type(DataType::C64)),
+            Ok(scalar(DataType::C64, &[2.0f32.to_ne_bytes(), 0.0f32.to_ne_bytes()].concat())),
+        );
+
+        // The negation of an integer zero is an integer zero, so it is not the negative zero that `-0.0` spells.
+        assert_eq!(
+            scalar_literal_for_type(ScalarLiteral::Integer("-0"), &array_type(DataType::F32)),
+            Ok(scalar(DataType::F32, &0f32.to_ne_bytes())),
+        );
+        assert_eq!(
+            scalar_literal_for_type(ScalarLiteral::FloatingPoint("-0.0"), &array_type(DataType::F32)),
+            Ok(scalar(DataType::F32, &(-0f32).to_ne_bytes())),
+        );
+
+        // An integer literal keeps its magnitude up to the limits of the element type that it takes.
+        assert_eq!(
+            scalar_literal_for_type(ScalarLiteral::Integer("3000000000"), &array_type(DataType::I64)),
+            Ok(scalar(DataType::I64, &3_000_000_000i64.to_ne_bytes())),
+        );
+        assert_eq!(
+            scalar_literal_for_type(ScalarLiteral::Integer("18446744073709551615"), &array_type(DataType::U64)),
+            Ok(scalar(DataType::U64, &u64::MAX.to_ne_bytes())),
+        );
+        assert_eq!(
+            scalar_literal_for_type(ScalarLiteral::Integer("-128"), &array_type(DataType::I8)),
+            Ok(scalar(DataType::I8, &(-128i8).to_ne_bytes())),
+        );
+        assert_eq!(
+            scalar_literal_for_type(ScalarLiteral::Integer("255"), &array_type(DataType::U8)),
+            Ok(scalar(DataType::U8, &[255])),
+        );
+        assert_eq!(
+            scalar_literal_for_type(ScalarLiteral::Integer("3000000000"), &array_type(DataType::F64)),
+            Ok(scalar(DataType::F64, &3e9f64.to_ne_bytes())),
+        );
+
+        // An integer literal that takes a floating-point element type is not limited by any integer type. These spell
+        // `2^127` and `2^128`, and the next one spells `2^53 + 1`, which `f64` rounds to nearest.
+        for (literal, data_type, logical_bytes) in [
+            ("170141183460469231731687303715884105728", DataType::F64, 2f64.powi(127).to_ne_bytes().to_vec()),
+            ("-340282366920938463463374607431768211456", DataType::F64, (-2f64.powi(128)).to_ne_bytes().to_vec()),
+            ("170141183460469231731687303715884105728", DataType::F32, 2f32.powi(127).to_ne_bytes().to_vec()),
+            ("9007199254740993", DataType::F64, 9007199254740992f64.to_ne_bytes().to_vec()),
+        ] {
+            assert_eq!(
+                scalar_literal_for_type(ScalarLiteral::Integer(literal), &array_type(data_type)),
+                Ok(scalar(data_type, &logical_bytes)),
+            );
+        }
+
+        // A literal that takes a floating-point element type is rounded once, to the nearest value of that type. Each
+        // of these literals is next to the midpoint of two values of its element type, where `f64` cannot tell them
+        // apart.
+        let above_one = (1.0f32 + f32::EPSILON).to_ne_bytes();
+        for (literal, data_type, logical_bytes) in [
+            ("1.0000000596046448", DataType::F32, above_one.to_vec()),
+            ("10000000596046448e-16", DataType::F32, above_one.to_vec()),
+            ("-1.0000000596046448", DataType::F32, (-1.0f32 - f32::EPSILON).to_ne_bytes().to_vec()),
+            ("1.000000059604644775390625", DataType::F32, 1.0f32.to_ne_bytes().to_vec()),
+            ("1.00000005960464477", DataType::F32, 1.0f32.to_ne_bytes().to_vec()),
+            ("1.0000000596046448", DataType::C64, [above_one, 0.0f32.to_ne_bytes()].concat()),
+            ("1.0000000596046448", DataType::F64, 1.0000000596046448f64.to_ne_bytes().to_vec()),
+            ("1.00048828125000001", DataType::F16, 0x3C01u16.to_ne_bytes().to_vec()),
+            ("1.00048828125", DataType::F16, 0x3C00u16.to_ne_bytes().to_vec()),
+            ("2.5E+2", DataType::F32, 250.0f32.to_ne_bytes().to_vec()),
+            ("0.0", DataType::F32, 0.0f32.to_ne_bytes().to_vec()),
+            // Zero has every exponent, and an exponent beyond the `i64` range still orders a literal.
+            ("0.0e9223372036854775807", DataType::F32, 0.0f32.to_ne_bytes().to_vec()),
+            ("0.0e9223372036854775807", DataType::F64, 0.0f64.to_ne_bytes().to_vec()),
+            ("0e-99999999999999999999", DataType::F32, 0.0f32.to_ne_bytes().to_vec()),
+            ("1e-9223372036854775808", DataType::F32, 0.0f32.to_ne_bytes().to_vec()),
+            ("1e-99999999999999999999", DataType::F64, 0.0f64.to_ne_bytes().to_vec()),
+        ] {
+            assert_eq!(
+                scalar_literal_for_type(ScalarLiteral::FloatingPoint(literal), &array_type(data_type)),
+                Ok(scalar(data_type, &logical_bytes)),
+            );
+        }
+        assert_eq!(
+            scalar_literal_for_type(ScalarLiteral::Integer("1152921573326323713"), &array_type(DataType::F32)),
+            Ok(scalar(DataType::F32, &(((1u64 << 60) + (1u64 << 37)) as f32).to_ne_bytes())),
+        );
+        for literal in ["nan", "inf", "1.5f32", "0x10", "", "1e", "1e+-2", "0e1.5"] {
+            assert_eq!(
+                scalar_literal_for_type(ScalarLiteral::FloatingPoint(literal), &array_type(DataType::F32)),
+                Err(ProgramError::Type(TypeError::invalid(format!(
+                    "invalid kernel floating-point literal `{literal}`",
+                )))),
+            );
+        }
+        for literal in ["", "-", "1.5", "0x10", "+1", "1e3"] {
+            for data_type in [DataType::I32, DataType::F32] {
+                assert_eq!(
+                    scalar_literal_for_type(ScalarLiteral::Integer(literal), &array_type(data_type)),
+                    Err(ProgramError::Type(TypeError::invalid(format!("invalid kernel integer literal `{literal}`")))),
+                );
+            }
+        }
+
+        // An integer literal outside of those limits is rejected instead of wrapping.
+        for (value, data_type, name) in [
+            ("256", DataType::U8, "u8"),
+            ("-1", DataType::U8, "u8"),
+            ("-129", DataType::I8, "i8"),
+            ("18446744073709551616", DataType::U64, "u64"),
+            ("9223372036854775808", DataType::I64, "i64"),
+            ("340282366920938463463374607431768211456", DataType::U64, "u64"),
+        ] {
+            assert_eq!(
+                scalar_literal_for_type(ScalarLiteral::Integer(value), &array_type(data_type)),
+                Err(ProgramError::Type(TypeError::invalid(format!(
+                    "kernel literal `{value}` is out of range for the element data type `{name}`",
+                )))),
+            );
+        }
+
+        // Every other literal takes its default type, whose limits apply to it as well.
+        let default_integer = Array::scalar(2i32).unwrap();
+        let default_float = Array::scalar(2.0f64).unwrap();
+        assert_eq!(scalar_literal_for_type(float, &array_type(DataType::I32)), Ok(default_float.clone()));
+        assert_eq!(scalar_literal_for_type(integer, &array_type(DataType::Boolean)), Ok(default_integer.clone()));
+        let dimension = ArrayIrType::Dimension(DimensionType::new("i", DimensionBounds::unbounded()));
+        assert_eq!(scalar_literal_for_type(integer, &dimension), Ok(default_integer));
+        assert_eq!(scalar_literal_for_type(float, &dimension), Ok(default_float));
+        assert_eq!(
+            scalar_literal_for_type(ScalarLiteral::Integer("3000000000"), &dimension),
+            Err(ProgramError::Type(TypeError::invalid(
+                "kernel literal `3000000000` is out of range for the element data type `i32`",
+            ))),
+        );
+    }
+
+    #[test]
+    fn test_scalar_literal_for_data_type() {
+        let integer = |spelling: &'static str, data_type: DataType| {
+            scalar_literal_for_data_type(ScalarLiteral::Integer(spelling), data_type)
+        };
+        let float = |spelling: &'static str, data_type: DataType| {
+            scalar_literal_for_data_type(ScalarLiteral::FloatingPoint(spelling), data_type)
+        };
+
+        // An integer literal keeps its exact value in an integer element type, beyond the integers that `f64` holds.
+        assert_eq!(integer("9007199254740993", DataType::I64), Ok(Array::scalar(9007199254740993i64).unwrap()));
+        assert_eq!(integer("18446744073709551615", DataType::U64), Ok(Array::scalar(u64::MAX).unwrap()));
+        assert_eq!(integer("-128", DataType::I8), Ok(Array::scalar(-128i8).unwrap()));
+        assert_eq!(
+            integer("300", DataType::U8),
+            Err(ProgramError::Type(TypeError::invalid(
+                "kernel literal `300` is out of range for the element data type `u8`",
+            ))),
+        );
+
+        // An integer zero has no sign in a floating-point format, however it is spelled, unlike a floating-point zero.
+        for spelling in ["0", "-0", "-000"] {
+            let zero = integer(spelling, DataType::F32).unwrap();
+            assert_eq!(zero.logical_bytes(), 0f32.to_ne_bytes());
+            let zero = integer(spelling, DataType::F64).unwrap();
+            assert_eq!(zero.logical_bytes(), 0f64.to_ne_bytes());
+        }
+        assert_eq!(float("-0.0", DataType::F32).unwrap().logical_bytes(), (-0f32).to_ne_bytes());
+        assert_eq!(float("-0e5", DataType::F64).unwrap().logical_bytes(), (-0f64).to_ne_bytes());
+
+        // A literal that takes a floating-point format is rounded once, whatever its kind. `16777217` is the midpoint
+        // of two `f32` values, and `2^129` exceeds every Rust integer type.
+        assert_eq!(integer("16777217", DataType::F32), Ok(Array::scalar(16777216f32).unwrap()));
+        assert_eq!(integer("-3", DataType::F16), Array::scalar(-3f32).unwrap().converted_to(DataType::F16));
+        assert_eq!(
+            integer("680564733841876926926749214863536422912", DataType::F64),
+            Ok(Array::scalar(2f64.powi(129)).unwrap()),
+        );
+        assert_eq!(float("1.0000000596046448", DataType::F32), Ok(Array::scalar(1.0f32 + f32::EPSILON).unwrap()));
+
+        // Every other conversion converts the nearest `f64`, like the same literal with an `f64` suffix.
+        for (spelling, data_type) in [
+            ("9007199254740993.0", DataType::I64),
+            ("1.5", DataType::I64),
+            ("-1.5", DataType::I32),
+            ("0.5", DataType::Boolean),
+            ("300.0", DataType::U8),
+        ] {
+            let suffixed = Array::scalar(spelling.parse::<f64>().unwrap()).unwrap().converted_to(data_type);
+            assert_eq!(float(spelling, data_type), suffixed);
+        }
+        assert_eq!(integer("2", DataType::Boolean), Array::scalar(2f64).unwrap().converted_to(DataType::Boolean));
+        assert_eq!(float("9007199254740993.0", DataType::I64), Ok(Array::scalar(9007199254740992i64).unwrap()));
+        assert_eq!(float("1.5", DataType::I64), Ok(Array::scalar(1i64).unwrap()));
+    }
+
+    #[test]
+    fn test_float_literal_for_data_type() {
+        // A narrower floating-point or complex format rounds the result again, so an inexact result is rounded to odd.
+        // This literal is `2^53 + 1`, the midpoint of two `f64` values, of which the one above has an odd significand.
+        let literal = "9007199254740993.0";
+        for data_type in [DataType::F32, DataType::C64, DataType::F16, DataType::BF16] {
+            assert_eq!(float_literal_for_data_type(literal, data_type), Ok(9007199254740994.0));
+        }
+
+        // Every other element data type converts the nearest `f64`, like the same literal with an `f64` suffix.
+        for data_type in [DataType::F64, DataType::C128, DataType::I64, DataType::U64, DataType::Boolean] {
+            assert_eq!(float_literal_for_data_type(literal, data_type), Ok(9007199254740992.0));
+            assert_eq!(float_literal_for_data_type("-9007199254740993.0", data_type), Ok(-9007199254740992.0));
+        }
+        assert_eq!(float_literal_for_data_type("0.5", DataType::I64), Ok(0.5));
+        assert_eq!(
+            float_literal_for_data_type("half", DataType::I64),
+            Err(ProgramError::Type(TypeError::invalid("invalid kernel floating-point literal `half`"))),
         );
     }
 }
