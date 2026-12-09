@@ -428,7 +428,8 @@ impl<V: Value, O: Operation<Type = V::Type>, Input: Parameterized<V>, Output: Pa
     ///   - `inputs`: Flat input values aligned with [`Self::input_ids`].
     ///   - `lift_fn`: Closure that lifts an [`Atom::Constant`]'s carried `V` into the runtime leaf type `Value`. This
     ///     closure receives the constant's [`AtomId`] for callers that surface diagnostics or maintain parallel atom
-    ///     tables and is invoked at most once per live constant atom, in atom-index order.
+    ///     tables and is invoked at most once per live constant atom, in atom-index order. A constant is live when an
+    ///     instruction or output reads it, or when the type of a live constant depends on it.
     ///   - `interpret_fn`: Closure that interprets one [`Instruction`]'s [`Operation`] to its already-lifted inputs and
     ///     returns the instruction's outputs. The full [`Instruction`] is provided so that the closure can inspect the
     ///     operation's expected output [`Atom`] IDs when needed (e.g., to look up output [`Type`]s).
@@ -1414,27 +1415,23 @@ impl<'r, V: Value, O: Operation<Type = V::Type>, RuntimeValue: Clone> RegionInte
             *slot = Some(input);
         }
 
-        // Materialize literal constants that are live. Dead constants can remain unset because no instruction
-        // or region output will read them.
+        // Materialize literal constants that are live, in atom order. Dead constants can remain unset because no
+        // instruction or region output will read them. A constant that nothing reads is live too when the type of a
+        // live constant depends on it (e.g., a captured dimension that is the extent of a captured array), so that
+        // a replay that stages what it lifts also stages the definition that this type needs.
+        let dependencies = region.constant_type_dependencies();
+        let mut live_for_types = Vec::new();
+        if !dependencies.is_empty() {
+            live_for_types = remaining_uses.iter().map(|remaining_uses| *remaining_uses > 0).collect();
+            mark_constant_type_dependencies(dependencies, live_for_types.as_mut_slice());
+        }
+
         for (atom_index, atom) in atoms.iter().enumerate() {
-            if remaining_uses[atom_index] == 0 {
+            if remaining_uses[atom_index] == 0 && !live_for_types.get(atom_index).is_some_and(|live| *live) {
                 continue;
             }
             if let Atom::Constant(value) = atom {
                 values[atom_index] = Some(lift_fn(AtomId::new(atom_index), value)?);
-            }
-        }
-
-        // A constant that nothing reads is lifted too when the type of a live constant depends on it (e.g., a
-        // captured dimension that is the extent of a captured array), so that a replay that stages what it lifts
-        // also stages the definition that this type needs.
-        let dependencies = region.constant_type_dependencies();
-        if !dependencies.is_empty() {
-            let mut live = remaining_uses.iter().map(|remaining_uses| *remaining_uses > 0).collect::<Vec<_>>();
-            for dependency in mark_constant_type_dependencies(dependencies, live.as_mut_slice()) {
-                if let Atom::Constant(value) = &atoms[dependency.index()] {
-                    values[dependency.index()] = Some(lift_fn(dependency, value)?);
-                }
             }
         }
 
@@ -1878,7 +1875,7 @@ mod tests {
             ),
             Ok(vec![reference]),
         );
-        assert_eq!(lifted_constants, vec![reference, definition]);
+        assert_eq!(lifted_constants, vec![definition, reference]);
     }
 
     #[test]

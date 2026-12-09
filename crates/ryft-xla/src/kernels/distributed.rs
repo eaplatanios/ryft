@@ -1,5 +1,6 @@
 // TODO(eaplatanios): Review this module.
 
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
@@ -19,14 +20,10 @@ use crate::{Array, DistributedRuntime, Error, FromPjrt};
 /// Coordination protocol of [`DistributedKernel`], which starts the key of every record that a coordinator stores.
 const COORDINATION_PROTOCOL: &str = "ryft/kernel-host/v1/";
 
-// TODO(eaplatanios): Promote distributed kernel errors to dedicated `ryft_xla::Error` variants after
-// this support leaves experimental status.
-/// Represents errors produced while configuring or executing a [`DistributedKernel`]. The host drains submitted
-/// device work before returning an execution error.
-///
-/// Converting to [`Error`] unwraps [`Self::Xla`] and wraps every other variant in [`Error::Custom`]. Converting an
-/// [`Error`] into this type uses [`Self::Xla`], so round trips preserve canonical errors and shared custom payloads.
-#[derive(Debug, thiserror::Error)]
+/// Represents errors produced while configuring or executing a [`DistributedKernel`]. The host drains submitted device
+/// work before returning an execution error. Converting to [`Error`] unwraps [`Self::Xla`] and boxes the other variants
+/// in [`Error::DistributedKernel`]. JSON errors compare by identity and are shared by clones of the error.
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum DistributedKernelError {
     /// The call or its peer manifest violates a bounded coordination contract.
     #[error("invalid distributed kernel call: {message}")]
@@ -84,18 +81,74 @@ pub enum DistributedKernelError {
 
     /// Bounded coordination metadata was malformed.
     #[error(transparent)]
-    Serialization(#[from] serde_json::Error),
+    Serialization(Arc<serde_json::Error>),
 
     /// Live local participant admission failed.
     #[error(transparent)]
     CustomCall(#[from] KernelCustomCallError),
 }
 
+impl From<serde_json::Error> for DistributedKernelError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Serialization(Arc::new(error))
+    }
+}
+
 impl From<DistributedKernelError> for crate::Error {
     fn from(error: DistributedKernelError) -> Self {
         match error {
             DistributedKernelError::Xla(error) => error,
-            error => Self::custom(error),
+            error => Self::DistributedKernel(Box::new(error)),
+        }
+    }
+}
+
+impl PartialEq for DistributedKernelError {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Invalid { message: left }, Self::Invalid { message: right }) => left == right,
+            (Self::Cancelled, Self::Cancelled) | (Self::Deadline, Self::Deadline) => true,
+            (
+                Self::Participant { process: left_process, message: left_message },
+                Self::Participant { process: right_process, message: right_message },
+            ) => left_process == right_process && left_message == right_message,
+            (
+                Self::Reporting { failure: left_failure, reporting: left_reporting },
+                Self::Reporting { failure: right_failure, reporting: right_reporting },
+            ) => left_failure == right_failure && left_reporting == right_reporting,
+            (Self::Completion { message: left }, Self::Completion { message: right }) => left == right,
+            (Self::Pjrt(left), Self::Pjrt(right)) => left == right,
+            (Self::Aot(left), Self::Aot(right)) => left == right,
+            (Self::Xla(left), Self::Xla(right)) => left == right,
+            (Self::Serialization(left), Self::Serialization(right)) => Arc::ptr_eq(left, right),
+            (Self::CustomCall(left), Self::CustomCall(right)) => left == right,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for DistributedKernelError {}
+
+impl Hash for DistributedKernelError {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Self::Invalid { message } => message.hash(state),
+            Self::Cancelled | Self::Deadline => {}
+            Self::Participant { process, message } => {
+                process.hash(state);
+                message.hash(state);
+            }
+            Self::Reporting { failure, reporting } => {
+                failure.hash(state);
+                reporting.hash(state);
+            }
+            Self::Completion { message } => message.hash(state),
+            Self::Pjrt(error) => error.hash(state),
+            Self::Aot(error) => error.hash(state),
+            Self::Xla(error) => error.hash(state),
+            Self::Serialization(error) => Arc::as_ptr(error).hash(state),
+            Self::CustomCall(error) => error.hash(state),
         }
     }
 }
@@ -830,17 +883,14 @@ mod tests {
         assert!(matches!(pjrt, Error::Pjrt(ryft_pjrt::Error::InvalidArgument { ref message, .. })
             if message == "invalid distributed runtime input"));
 
-        let custom = Error::from(DistributedKernelError::Cancelled);
-        assert_eq!(custom.to_string(), "distributed kernel call cancelled");
-        let roundtrip = Error::from(DistributedKernelError::from(custom.clone()));
+        let distributed = Error::from(DistributedKernelError::Cancelled);
+        assert_eq!(distributed.to_string(), "distributed kernel call cancelled");
+        let roundtrip = Error::from(DistributedKernelError::from(distributed.clone()));
         let roundtrip = Error::from(DistributedKernelError::from(roundtrip));
+        assert_eq!(roundtrip, distributed);
         assert!(matches!(
-            roundtrip.downcast_custom::<DistributedKernelError>(),
-            Some(DistributedKernelError::Cancelled)
-        ));
-        assert!(std::ptr::eq(
-            custom.downcast_custom::<DistributedKernelError>().unwrap(),
-            roundtrip.downcast_custom::<DistributedKernelError>().unwrap(),
+            roundtrip,
+            Error::DistributedKernel(error) if matches!(error.as_ref(), DistributedKernelError::Cancelled),
         ));
     }
 

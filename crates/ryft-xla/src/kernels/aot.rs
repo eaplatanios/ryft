@@ -1,3 +1,4 @@
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,14 +17,10 @@ use crate::{Array, CompilationAnalysis, CompilationOptions, CompiledProgram, Err
 
 // TODO(eaplatanios): Review this module.
 
-// TODO(eaplatanios): Promote kernel AOT errors to dedicated `ryft_xla::Error` variants after
-// this support leaves experimental status.
-/// Represents errors produced while creating, serializing, or loading a [`KernelAotBundle`] or invoking a
-/// [`LoadedKernel`].
-///
-/// Converting to [`Error`] unwraps [`Self::Xla`] and wraps every other variant in [`Error::Custom`]. Converting an
-/// [`Error`] into this type uses [`Self::Xla`], so round trips preserve canonical errors and shared custom payloads.
-#[derive(Debug, thiserror::Error)]
+/// Represents errors produced while creating, serializing, or loading a [`KernelAotBundle`] or invoking
+/// a [`LoadedKernel`]. Converting to [`Error`] unwraps [`Self::Xla`] and boxes the other variants in
+/// [`Error::KernelAot`]. JSON errors compare by identity and are shared by clones of the error.
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum KernelAotError {
     /// A bounded envelope or compatibility check failed before native loading.
     #[error("invalid kernel AOT bundle: {message}")]
@@ -34,7 +31,7 @@ pub enum KernelAotError {
 
     /// Source serialization or metadata decoding failed.
     #[error(transparent)]
-    Serialization(#[from] serde_json::Error),
+    Serialization(Arc<serde_json::Error>),
 
     /// Source verification or custom call construction failed.
     #[error(transparent)]
@@ -45,11 +42,43 @@ pub enum KernelAotError {
     Xla(#[from] Error),
 }
 
-impl From<KernelAotError> for crate::Error {
+impl From<serde_json::Error> for KernelAotError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Serialization(Arc::new(error))
+    }
+}
+
+impl From<KernelAotError> for Error {
     fn from(error: KernelAotError) -> Self {
         match error {
             KernelAotError::Xla(error) => error,
-            error => Self::custom(error),
+            error => Self::KernelAot(Box::new(error)),
+        }
+    }
+}
+
+impl PartialEq for KernelAotError {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Invalid { message: left }, Self::Invalid { message: right }) => left == right,
+            (Self::Serialization(left), Self::Serialization(right)) => Arc::ptr_eq(left, right),
+            (Self::CustomCall(left), Self::CustomCall(right)) => left == right,
+            (Self::Xla(left), Self::Xla(right)) => left == right,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for KernelAotError {}
+
+impl Hash for KernelAotError {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Self::Invalid { message } => message.hash(state),
+            Self::Serialization(error) => Arc::as_ptr(error).hash(state),
+            Self::CustomCall(error) => error.hash(state),
+            Self::Xla(error) => error.hash(state),
         }
     }
 }
@@ -546,15 +575,15 @@ pub(crate) mod tests {
         assert!(matches!(pjrt, Error::Pjrt(ryft_pjrt::Error::InvalidArgument { ref message, .. })
             if message == "invalid AOT runtime input"));
 
-        let custom = Error::from(KernelAotError::Invalid { message: "invalid AOT bundle".into() });
-        assert_eq!(custom.to_string(), "invalid kernel AOT bundle: invalid AOT bundle");
-        let roundtrip = Error::from(KernelAotError::from(custom.clone()));
+        let aot = Error::from(KernelAotError::Invalid { message: "invalid AOT bundle".into() });
+        assert_eq!(aot.to_string(), "invalid kernel AOT bundle: invalid AOT bundle");
+        let roundtrip = Error::from(KernelAotError::from(aot.clone()));
         let roundtrip = Error::from(KernelAotError::from(roundtrip));
-        assert!(matches!(roundtrip.downcast_custom::<KernelAotError>(),
-            Some(KernelAotError::Invalid { message }) if message == "invalid AOT bundle"));
-        assert!(std::ptr::eq(
-            custom.downcast_custom::<KernelAotError>().unwrap(),
-            roundtrip.downcast_custom::<KernelAotError>().unwrap(),
+        assert_eq!(roundtrip, aot);
+        assert!(matches!(
+            roundtrip,
+            Error::KernelAot(error) if matches!(error.as_ref(),
+                KernelAotError::Invalid { message } if message == "invalid AOT bundle"),
         ));
     }
 
