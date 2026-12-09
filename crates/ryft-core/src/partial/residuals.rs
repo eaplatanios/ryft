@@ -62,7 +62,7 @@ use crate::partial::values::{PartialEvaluationOutput, ResidualInputSource};
 use crate::programs::{
     Atom, AtomId, AttachedRegionLiveness, ErasedOperation, Instruction, Operation, OperationPayloadProjection, Program,
     ProgramBuilder, ProgramError, RegionDataFlow, RegionDataFlowBoundary, RegionDataFlowSource, RegionDataFlowSources,
-    RegionId, RegionPruningAnalysis, RegionRef, RegionRole, Type, Typed, Value, ValueId,
+    RegionId, RegionPruningAnalysis, RegionRef, RegionRole, Type, TypeIdentityPosition, Typed, Value, ValueId,
 };
 
 /// Error returned when classifying residuals with a [`ResidualPolicy`], staging their [`ResidualStorage`],
@@ -3299,10 +3299,11 @@ fn copy_atom<V: Value, O: Operation<Type = V::Type>>(
 
 /// Copies into `builder` the constants of `program` that the constants copied so far need for their types, and records
 /// them in `atoms`. The type of a copied constant can refer to an identity that a constant which nothing reads defines.
-/// That constant is copied too, unless an input of `builder` establishes the identity, which then has its one
-/// definition already (e.g., a saved value whose type has the same extent). This function runs once for each program
-/// that is copied into `builder`, after everything else is copied and right before `builder` is built, so that all the
-/// inputs of `builder` are known and their types are visited once.
+/// That constant is copied too, unless `builder` establishes the identity already, which then has its one definition.
+/// That is the case when the type of an input of `builder` mentions it (e.g., a saved value whose type has the same
+/// extent), and when a constant of `builder` defines it (e.g., one that was copied for another program that shares the
+/// identity). This function runs once for each program that is copied into `builder`, after everything else is copied
+/// and right before `builder` is built, so that all the atoms of `builder` are known and their types are visited once.
 fn copy_constant_type_dependencies<V: Value, O: Operation<Type = V::Type>>(
     program: &Program<V, O, Vec<V>, Vec<V>>,
     atoms: &mut [Option<AtomId>],
@@ -3314,23 +3315,37 @@ fn copy_constant_type_dependencies<V: Value, O: Operation<Type = V::Type>>(
     }
 
     let mut copied = atoms.iter().map(Option::is_some).collect::<Vec<_>>();
-    let mut input_identities = None;
+    let mut established_identities = None;
     let constants = dependencies.mark_live(copied.as_mut_slice(), |identity, providers| {
         // Only a constant is copied. An identity that inputs of `program` establish is left to the inputs of `builder`.
         program.atoms()[providers[0].index()].as_constant()?;
-        let input_identities = input_identities.get_or_insert_with(|| {
+
+        // The identities are listed as they occur, because removing every repetition would compare each of them
+        // with all the others before the first of these questions is answered.
+        let established_identities = established_identities.get_or_insert_with(|| {
             let mut identities = Vec::new();
+            let mut is_input = vec![false; builder.atoms().len()];
             for input in builder.input_ids() {
-                let r#type = builder.atoms()[input.index()].r#type();
-                for (_, identity) in r#type.identities() {
-                    if !identities.contains(identity) {
+                is_input[input.index()] = true;
+            }
+
+            for (index, atom) in builder.atoms().iter().enumerate() {
+                if !is_input[index] && atom.as_constant().is_none() {
+                    continue;
+                }
+
+                let r#type = atom.r#type();
+                for (position, identity) in r#type.identities() {
+                    if (is_input[index] || position == TypeIdentityPosition::Definition)
+                        && identities.last() != Some(identity)
+                    {
                         identities.push(identity.clone());
                     }
                 }
             }
             identities
         });
-        (!input_identities.contains(identity)).then_some(providers[0])
+        (!established_identities.contains(identity)).then_some(providers[0])
     });
 
     for constant in constants {
@@ -4162,12 +4177,39 @@ mod tests {
             builder.atoms(),
             &[
                 Atom::Constant(StructuralType::reference(identity.clone())),
-                Atom::Variable(StructuralType::reference(identity)),
+                Atom::Variable(StructuralType::reference(identity.clone())),
             ],
         );
         assert!(
             builder
                 .build::<Vec<StructuralType>, Vec<StructuralType>>(vec![copy], vec![Placeholder], vec![Placeholder])
+                .is_ok()
+        );
+
+        // Two programs that are copied into one destination each have a constant that defines the same identity.
+        // The destination gets that definition once, with the first program.
+        let mut builder = ProgramBuilder::<StructuralType, StructuralOperation>::new();
+        builder.add_constant(StructuralType::definition(identity.clone()));
+        let other_reference = builder.add_constant(StructuralType::reference(identity.clone()));
+        let other_program = builder
+            .build::<Vec<StructuralType>, Vec<StructuralType>>(vec![other_reference], Vec::new(), vec![Placeholder])
+            .unwrap();
+        let mut builder = ProgramBuilder::<StructuralType, StructuralOperation>::new();
+        let mut atoms = vec![None; program.atoms().len()];
+        let mut other_atoms = vec![None; other_program.atoms().len()];
+        let copy = copy_atom(&program, reference, &mut atoms, &mut builder).unwrap();
+        let other_copy = copy_atom(&other_program, other_reference, &mut other_atoms, &mut builder).unwrap();
+        copy_constant_type_dependencies(&program, &mut atoms, &mut builder);
+        copy_constant_type_dependencies(&other_program, &mut other_atoms, &mut builder);
+        assert_eq!(atoms, vec![None, Some(AtomId::new(2)), Some(AtomId::new(0))]);
+        assert_eq!(other_atoms, vec![None, Some(AtomId::new(1))]);
+        assert!(
+            builder
+                .build::<Vec<StructuralType>, Vec<StructuralType>>(
+                    vec![copy, other_copy],
+                    Vec::new(),
+                    vec![Placeholder; 2],
+                )
                 .is_ok()
         );
     }

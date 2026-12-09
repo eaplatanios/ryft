@@ -1092,31 +1092,34 @@ fn compute_session_tuning_environment(
     Ok(encoded)
 }
 
+/// Returns the [`KernelCustomCallError`] that `error` carries, which is either the payload of [`Error::KernelCall`] or
+/// a payload that a callback wrapped with [`Error::custom`].
+fn kernel_call_error(error: &Error) -> Option<&KernelCustomCallError> {
+    match error {
+        Error::KernelCall(error) => Some(error),
+        error => error.downcast_custom(),
+    }
+}
+
 /// Maps an XLA [`Error`] from lowering or candidate compilation into [`KernelTuningError`].
 fn map_xla_error(error: Error) -> KernelTuningError {
-    match error {
-        Error::KernelCall(error) => match error {
-            KernelCustomCallError::Compiler(inner) => KernelTuningError::Compiler { message: inner.to_string() },
-            error @ (KernelCustomCallError::Invalid { .. } | KernelCustomCallError::UnsupportedEffect { .. }) => {
-                KernelTuningError::CustomCall(error)
-            }
-            other => KernelTuningError::Compiler { message: other.to_string() },
-        },
-        other => KernelTuningError::Compiler { message: other.to_string() },
+    match kernel_call_error(&error) {
+        Some(KernelCustomCallError::Compiler(inner)) => KernelTuningError::Compiler { message: inner.to_string() },
+        Some(error @ (KernelCustomCallError::Invalid { .. } | KernelCustomCallError::UnsupportedEffect { .. })) => {
+            KernelTuningError::CustomCall(error.clone())
+        }
+        _ => KernelTuningError::Compiler { message: error.to_string() },
     }
 }
 
 /// Maps an XLA [`Error`] from seed preparation or trial execution into [`KernelTuningError`], classifying runtime
 /// failures as [`KernelTuningError::Execution`] rather than as compiler failures or invalid requests.
 fn map_execution_error(error: Error) -> KernelTuningError {
-    match error {
-        Error::KernelCall(error) => match error {
-            error @ (KernelCustomCallError::Invalid { .. } | KernelCustomCallError::UnsupportedEffect { .. }) => {
-                KernelTuningError::CustomCall(error)
-            }
-            other => KernelTuningError::Execution { message: other.to_string() },
-        },
-        other => KernelTuningError::Execution { message: other.to_string() },
+    match kernel_call_error(&error) {
+        Some(error @ (KernelCustomCallError::Invalid { .. } | KernelCustomCallError::UnsupportedEffect { .. })) => {
+            KernelTuningError::CustomCall(error.clone())
+        }
+        _ => KernelTuningError::Execution { message: error.to_string() },
     }
 }
 
@@ -1495,6 +1498,56 @@ mod tests {
         let crate::Error::KernelTuning(tuning) = &error else { unreachable!() };
         assert!(matches!(tuning, KernelTuningError::Busy));
         assert_eq!(std::error::Error::source(&error).unwrap().to_string(), "kernel tuner is busy");
+    }
+
+    #[test]
+    fn test_map_xla_error() {
+        // A kernel custom call error is classified the same way whether it arrives in its own variant or as the
+        // payload of a custom error.
+        let invalid = KernelCustomCallError::Invalid { message: "invalid launch payload".into() };
+        let unsupported = KernelCustomCallError::UnsupportedEffect { effect: EffectClass::OrderedIo };
+        let compiler = KernelCustomCallError::Compiler(Arc::new(std::io::Error::other("compiler failure")));
+        let payload = KernelCustomCallError::from(serde_json::from_str::<u8>("x").unwrap_err());
+        for wrap in [Error::from as fn(KernelCustomCallError) -> Error, Error::custom] {
+            assert_eq!(map_xla_error(wrap(invalid.clone())), KernelTuningError::CustomCall(invalid.clone()));
+            assert_eq!(map_xla_error(wrap(unsupported.clone())), KernelTuningError::CustomCall(unsupported.clone()));
+            assert_eq!(
+                map_xla_error(wrap(compiler.clone())),
+                KernelTuningError::Compiler { message: "compiler failure".into() },
+            );
+            assert_eq!(
+                map_xla_error(wrap(payload.clone())),
+                KernelTuningError::Compiler { message: payload.to_string() },
+            );
+        }
+
+        assert_eq!(
+            map_xla_error(Error::custom(std::io::Error::other("extension failure"))),
+            KernelTuningError::Compiler { message: "extension failure".into() },
+        );
+    }
+
+    #[test]
+    fn test_map_execution_error() {
+        let invalid = KernelCustomCallError::Invalid { message: "invalid launch payload".into() };
+        let unsupported = KernelCustomCallError::UnsupportedEffect { effect: EffectClass::OrderedIo };
+        let compiler = KernelCustomCallError::Compiler(Arc::new(std::io::Error::other("compiler failure")));
+        for wrap in [Error::from as fn(KernelCustomCallError) -> Error, Error::custom] {
+            assert_eq!(map_execution_error(wrap(invalid.clone())), KernelTuningError::CustomCall(invalid.clone()));
+            assert_eq!(
+                map_execution_error(wrap(unsupported.clone())),
+                KernelTuningError::CustomCall(unsupported.clone()),
+            );
+            assert_eq!(
+                map_execution_error(wrap(compiler.clone())),
+                KernelTuningError::Execution { message: "kernel compilation failed: compiler failure".into() },
+            );
+        }
+
+        assert_eq!(
+            map_execution_error(Error::custom(std::io::Error::other("extension failure"))),
+            KernelTuningError::Execution { message: "extension failure".into() },
+        );
     }
 
     #[test]

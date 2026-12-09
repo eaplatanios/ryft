@@ -1581,23 +1581,26 @@ impl<V: Value, O: Operation<Type = V::Type>, Input: Parameterized<V>, Output: Pa
         // step depends on the order of the constants. An instruction result is never kept for its type alone,
         // because keeping it can change which constants and instructions remain.
         let mut alternatives = Vec::new();
-        let mut missing = None;
+        let mut missing = Vec::new();
         for (identity, providers) in unestablished {
             let mut positions = providers.iter().filter_map(|provider| input_position[provider.index()]);
             match positions.clone().min() {
                 Some(first) if positions.nth(1).is_none() => input_liveness[first] = true,
                 Some(first) => alternatives.push((first, providers)),
-                None if missing.is_none_or(|(provider, _): (AtomId, _)| providers[0].index() < provider.index()) => {
-                    missing = Some((providers[0], identity));
-                }
-                None => {}
+                None => missing.push((providers[0], identity)),
             }
         }
 
-        if let Some((_, identity)) = missing {
+        // The identity that is reported is the first one that the type of the earliest such input mentions, so that
+        // the error does not depend on the order of the constants either.
+        if let Some(input) = missing.iter().map(|(input, _)| *input).min_by_key(|input| input.index()) {
+            let r#type = self.atoms()[input.index()].r#type();
+            let is_missing = |identity| missing.contains(&(input, identity));
+            let identity = r#type.identities().map(|(_, identity)| identity).find(|identity| is_missing(*identity));
             return Err(ProgramError::MalformedProgram(format!(
-                "a retained constant refers to type identity {identity}, which neither a used input nor a selected \
-                 input of this program establishes",
+                "a retained constant refers to type identity {}, which neither a used input nor a selected input of \
+                 this program establishes",
+                identity.unwrap(),
             )));
         }
 
@@ -2781,17 +2784,23 @@ mod tests {
         builder.build(outputs, vec![Placeholder; input_count], vec![Placeholder; output_count]).ok()
     }
 
-    /// Returns a copy of `program`, which must have no nested regions, that declares its constants in the opposite
-    /// order, together with the atom of that copy for each atom of `program`.
-    fn with_reversed_constants(program: &TestCaptureProgram) -> (TestCaptureProgram, Vec<AtomId>) {
+    /// Returns a copy of `program`, which must have no nested regions, that declares all its constants before its
+    /// instructions, in the opposite order if `reversed` is set, together with the atom of that copy for each atom of
+    /// `program`. The copies for both values of `reversed` number their other atoms in the same way.
+    fn with_constants_first(program: &TestCaptureProgram, reversed: bool) -> (TestCaptureProgram, Vec<AtomId>) {
         let mut builder = ProgramBuilder::<TestCapture, TestIrOperation>::new();
         let mut atoms = vec![None; program.atoms().len()];
         for input in program.input_ids() {
             atoms[input.index()] = Some(builder.add_input(program.atoms()[input.index()].r#type().into_owned()));
         }
 
-        for (index, atom) in program.atoms().iter().enumerate().rev() {
-            if let Atom::Constant(value) = atom {
+        let mut constants = (0..program.atoms().len()).collect::<Vec<_>>();
+        if reversed {
+            constants.reverse();
+        }
+
+        for index in constants {
+            if let Atom::Constant(value) = &program.atoms()[index] {
                 atoms[index] = Some(builder.add_constant(value.clone()));
             }
         }
@@ -2808,7 +2817,7 @@ mod tests {
         let outputs = program.output_ids().iter().map(|output| atoms[output.index()].unwrap()).collect::<Vec<_>>();
         let input_count = program.input_ids().len();
         let output_count = outputs.len();
-        let reversed = builder
+        let copy = builder
             .build::<Vec<TestCapture>, Vec<TestCapture>>(
                 outputs,
                 vec![Placeholder; input_count],
@@ -2816,7 +2825,7 @@ mod tests {
             )
             .unwrap();
 
-        (reversed, atoms.into_iter().map(Option::unwrap).collect())
+        (copy, atoms.into_iter().map(Option::unwrap).collect())
     }
 
     /// Replays `program` into a new program over inputs of the same types, which fails when `program` lost something
@@ -6231,6 +6240,42 @@ mod tests {
                         .to_string()
                 )),
             );
+
+            // When no input is selected, the first input that establishes either identity is `x` for `first` and
+            // `y` for `second`, and the one that is reported is the one whose input comes first.
+            assert_eq!(
+                filter(&[result], &outputs),
+                Err(ProgramError::MalformedProgram(
+                    "a retained constant refers to type identity first, which neither a used input nor a selected \
+                     input of this program establishes"
+                        .to_string()
+                )),
+            );
+
+            // When that is the same input for both, the one that its type mentions first is reported.
+            let mut builder = ProgramBuilder::<StructuralType, StructuralOperation>::new();
+            builder.add_input(references(&[&second, &first]));
+            let mut constants = vec![references(&[&first]), references(&[&second])];
+            if reversed {
+                constants.reverse();
+            }
+
+            let outputs = constants.into_iter().map(|constant| builder.add_constant(constant)).collect::<Vec<_>>();
+            let program = builder
+                .build::<Vec<StructuralType>, Vec<StructuralType>>(
+                    outputs.clone(),
+                    vec![Placeholder],
+                    vec![Placeholder; 2],
+                )
+                .unwrap();
+            assert_eq!(
+                program.into_filtered(&[], &outputs, &[]).map(|(_, live)| live),
+                Err(ProgramError::MalformedProgram(
+                    "a retained constant refers to type identity second, which neither a used input nor a selected \
+                     input of this program establishes"
+                        .to_string()
+                )),
+            );
         }
     }
 
@@ -6317,22 +6362,24 @@ mod tests {
             inputs.extend(instruction_outputs.into_iter().filter(|_| random.below(3) == 0));
             let filtered = program.clone().into_filtered(&inputs, &outputs, &keep_alive);
 
-            // Declaring the constants in the opposite order changes neither whether the filter succeeds nor which
-            // inputs and instructions it keeps.
-            let (reversed, reversed_atoms) = with_reversed_constants(&program);
-            let reversed_atoms =
-                |atoms: &[AtomId]| atoms.iter().map(|atom| reversed_atoms[atom.index()]).collect::<Vec<_>>();
-            let reversed_filtered = reversed.into_filtered(
-                &reversed_atoms(&inputs),
-                &reversed_atoms(&outputs),
-                &reversed_atoms(&keep_alive),
-            );
+            // Declaring the constants in the opposite order changes neither which inputs and instructions the filter
+            // keeps nor the reason for which it rejects the selection. Sealing reports the first constant that
+            // defines an identity again, which follows the order of the constants, so its message is not compared.
+            let [ordered, reversed] = [false, true].map(|reversed| {
+                let (copy, copy_atoms) = with_constants_first(&program, reversed);
+                let copy_atoms =
+                    |atoms: &[AtomId]| atoms.iter().map(|atom| copy_atoms[atom.index()]).collect::<Vec<_>>();
+                copy.into_filtered(&copy_atoms(&inputs), &copy_atoms(&outputs), &copy_atoms(&keep_alive))
+                    .map(|(filtered, live)| (live, filtered.instructions().len()))
+                    .map_err(|error| match error {
+                        ProgramError::MalformedProgram(message) => message,
+                        _ => String::new(),
+                    })
+            });
+            assert_eq!(reversed, ordered, "case {case}:\n{program}");
             assert_eq!(
-                reversed_filtered.map(|(filtered, live)| (live, filtered.instructions().len())).map_err(|_| ()),
-                filtered
-                    .as_ref()
-                    .map(|(filtered, live)| (live.clone(), filtered.instructions().len()))
-                    .map_err(|_| ()),
+                ordered.as_ref().map(|(live, _)| live).ok(),
+                filtered.as_ref().map(|(_, live)| live).ok(),
                 "case {case}:\n{program}",
             );
 

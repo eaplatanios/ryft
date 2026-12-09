@@ -241,12 +241,17 @@ impl<V: Typed + Parameter, O> Region<V, O> {
         let mut identities = Vec::new();
         let mut input_mentions = Vec::new();
         for input in &self.input_ids {
+            let first_mention = input_mentions.len();
             for (_, identity) in self.atoms[input.index()].r#type().identities() {
                 let position = identities.iter().position(|candidate| candidate == identity).unwrap_or_else(|| {
                     identities.push(identity.clone());
                     identities.len() - 1
                 });
-                input_mentions.push((position, *input));
+
+                // An input whose type mentions an identity several times is recorded once for it.
+                if !input_mentions[first_mention..].contains(&(position, *input)) {
+                    input_mentions.push((position, *input));
+                }
             }
         }
 
@@ -323,13 +328,8 @@ impl<V: Typed + Parameter, O> Region<V, O> {
                         }
 
                         let first = input_mentions.partition_point(|(candidate, _)| *candidate < position);
-                        let mut providers = input_mentions[first..]
-                            .iter()
-                            .take_while(|(candidate, _)| *candidate == position)
-                            .map(|(_, input)| *input)
-                            .collect::<Vec<_>>();
-                        providers.dedup();
-                        providers
+                        let count = input_mentions[first..].partition_point(|(candidate, _)| *candidate == position);
+                        input_mentions[first..first + count].iter().map(|(_, input)| *input).collect()
                     };
                     dependencies.identities.push((identity.clone(), providers));
                     dependencies.identities.len() - 1
@@ -342,6 +342,10 @@ impl<V: Typed + Parameter, O> Region<V, O> {
                 Ok(())
             })
         })?;
+
+        // The record lives as long as the sealed region, so it keeps no spare capacity.
+        dependencies.references.shrink_to_fit();
+        dependencies.identities.shrink_to_fit();
 
         // Instructions are already in evaluation order, so processing them sequentially turns availability into a
         // simple dominance check: inputs may use only identities established by the boundary or an earlier result.
@@ -4326,6 +4330,14 @@ pub(crate) mod tests {
         assert_eq!(
             dependencies.providers().collect::<Vec<_>>(),
             vec![AtomId::new(0), AtomId::new(1), AtomId::new(5), AtomId::new(0)],
+        );
+
+        // The record is kept with the sealed region, so it holds no spare capacity.
+        assert_eq!(dependencies.references.capacity(), 3);
+        assert_eq!(dependencies.identities.capacity(), 3);
+        assert_eq!(
+            dependencies.identities.iter().map(|(_, providers)| providers.capacity()).collect::<Vec<_>>(),
+            vec![2, 1, 1],
         );
         assert!(arena.constant_type_dependencies(RegionId::new(1)).is_none());
     }

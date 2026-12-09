@@ -88,10 +88,11 @@
 //! asynchronous failures across all participating local devices.
 //!
 //! The [`DistributedRuntime`](crate::DistributedRuntime) owns compilation agreement. Its
-//! [`artifact exchange`](crate::DistributedRuntime::new_compilation_artifact_exchange) compares ordered rounds,
-//! process counts, launch identity, and exact persistent compilation keys before exchanging checksummed artifacts.
-//! The keys include kernel compiler, target, plugin, and topology identities. Native launch still requires a
-//! fully addressable local mesh even when processes agree on the artifact.
+//! [`artifact exchange`](crate::DistributedRuntime::new_compilation_artifact_exchange) addresses every checksummed
+//! artifact by its exact persistent compilation key within one launch, so processes may compile programs in different
+//! orders. A follower accepts an artifact only after its leader announced that key with the same process count. The
+//! keys include kernel compiler, target, plugin, and topology identities. Native launch still requires a fully
+//! addressable local mesh even when processes agree on the artifact.
 //!
 //! [`DistributedKernel`] provides experimental coordination of local invocations across processes through explicit
 //! host transfers. Each participant uses one local device and calls the same kernel with the same compiler
