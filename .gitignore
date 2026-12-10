@@ -12,6 +12,7 @@
 .history
 .idea
 .tasks
+.claude
 
 # Python
 **/.venv

@@ -37,7 +37,6 @@
 use std::num::NonZeroUsize;
 
 use ryft_core::{ArrayIrType, EffectClasses, Effects, EffectsSummary, Operation};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::calls::KernelDefinition;
@@ -110,28 +109,6 @@ impl KernelAdmissionError {
             Self::Incompatible { message } => KernelCompilationError::Incompatible { message },
         }
     }
-}
-
-/// Hexadecimal SHA-256 digest of the normalized non-test sources of `ryft-kernels` that define and validate portable
-/// kernel calls, grids, indexing, mappings, initialization, memory, serialization, transforms, and compilation.
-pub const KERNEL_ADMISSION_SHA256: &str = env!("RYFT_KERNELS_ADMISSION_SHA256");
-
-/// Fingerprints [`KERNEL_ADMISSION_SHA256`] together with the ordered source digests or components of a compiler
-/// adapter.
-///
-/// Each component is preceded by its byte length. Editing any covered production source file invalidates the compiler
-/// configuration even when the definition of a particular kernel is unchanged, without retaining raw source text in
-/// binary `.rodata` or invalidating persisted records on unit-test edits. Dependencies outside `ryft-kernels` (e.g.,
-/// type rules in `ryft-core`) and separately identified native tools have their own contracts.
-pub fn kernel_lowering_sha256(components: &[&str]) -> String {
-    let mut hash = Sha256::new();
-    hash.update((KERNEL_ADMISSION_SHA256.len() as u64).to_le_bytes());
-    hash.update(KERNEL_ADMISSION_SHA256.as_bytes());
-    for component in components {
-        hash.update((component.len() as u64).to_le_bytes());
-        hash.update(component.as_bytes());
-    }
-    hex::encode(hash.finalize())
 }
 
 /// Optional compilation hints that preserve kernel results. Absence leaves the choice to the adapter.
@@ -400,6 +377,218 @@ pub trait KernelCompiler<Extension: Operation<Type = ArrayIrType> = NoKernelExte
     }
 }
 
+/// Computes the 64-byte lowercase hexadecimal SHA-256 digest of a compiler adapter's ordered Rust `sources` at compile
+/// time.
+///
+/// Each entry is normalized to LF line endings, truncated immediately before its first inline `#[cfg(test)]` or
+/// `#[cfg(all(test, unix))]` module attribute, and preceded by its normalized 64-bit little-endian byte length.
+/// Evaluating this function in a `const` initializer over `include_str!(...)` inputs tracks file dependencies in
+/// `rustc` without a build script, embeds only the 64-byte digest in `.rodata`, and avoids invalidating persisted
+/// ahead-of-time bundles or tuning records on unit-test or line-ending changes.
+pub const fn lowering_sources_sha256(sources: &[&str]) -> [u8; 64] {
+    /// Streaming compile-time SHA-256 state.
+    struct Sha256State {
+        state: [u32; 8],
+        buffer: [u8; 64],
+        buffer_len: usize,
+        total_bytes: u64,
+    }
+
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
+        0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+        0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8,
+        0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+        0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819,
+        0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+        0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    const fn compress(mut state: [u32; 8], block: &[u8], offset: usize) -> [u32; 8] {
+        let mut words = [0u32; 64];
+        let mut index = 0;
+        while index < 16 {
+            let base = offset + index * 4;
+            words[index] = u32::from_be_bytes([block[base], block[base + 1], block[base + 2], block[base + 3]]);
+            index += 1;
+        }
+        while index < 64 {
+            let s0 = words[index - 15].rotate_right(7) ^ words[index - 15].rotate_right(18) ^ (words[index - 15] >> 3);
+            let s1 = words[index - 2].rotate_right(17) ^ words[index - 2].rotate_right(19) ^ (words[index - 2] >> 10);
+            words[index] = words[index - 16].wrapping_add(s0).wrapping_add(words[index - 7]).wrapping_add(s1);
+            index += 1;
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
+        index = 0;
+        while index < 64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[index]).wrapping_add(words[index]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+            index += 1;
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+        state
+    }
+
+    const fn starts_with(bytes: &[u8], offset: usize, pattern: &[u8]) -> bool {
+        if bytes.len() < offset + pattern.len() {
+            return false;
+        }
+        let mut index = 0;
+        while index < pattern.len() {
+            if bytes[offset + index] != pattern[index] {
+                return false;
+            }
+            index += 1;
+        }
+        true
+    }
+
+    const fn push_byte(mut hasher: Sha256State, byte: u8) -> Sha256State {
+        hasher.buffer[hasher.buffer_len] = byte;
+        hasher.buffer_len += 1;
+        hasher.total_bytes += 1;
+        if hasher.buffer_len == 64 {
+            hasher.state = compress(hasher.state, &hasher.buffer, 0);
+            hasher.buffer_len = 0;
+        }
+        hasher
+    }
+
+    const fn push_slice(mut hasher: Sha256State, bytes: &[u8], limit: usize) -> Sha256State {
+        let mut offset = 0;
+        if hasher.buffer_len > 0 {
+            while offset < limit && hasher.buffer_len < 64 {
+                hasher.buffer[hasher.buffer_len] = bytes[offset];
+                hasher.buffer_len += 1;
+                offset += 1;
+            }
+            if hasher.buffer_len == 64 {
+                hasher.state = compress(hasher.state, &hasher.buffer, 0);
+                hasher.buffer_len = 0;
+            }
+        }
+        while offset + 64 <= limit {
+            hasher.state = compress(hasher.state, bytes, offset);
+            offset += 64;
+        }
+        while offset < limit {
+            hasher.buffer[hasher.buffer_len] = bytes[offset];
+            hasher.buffer_len += 1;
+            offset += 1;
+        }
+        hasher.total_bytes += limit as u64;
+        hasher
+    }
+
+    let mut hasher = Sha256State {
+        state: [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19],
+        buffer: [0u8; 64],
+        buffer_len: 0,
+        total_bytes: 0,
+    };
+
+    let mut source_index = 0;
+    while source_index < sources.len() {
+        let bytes = sources[source_index].as_bytes();
+        let mut end = bytes.len();
+        let mut crlf_count = 0usize;
+        let mut index = 0;
+        while index < bytes.len() {
+            if bytes[index] == b'\r' && index + 1 < bytes.len() && bytes[index + 1] == b'\n' {
+                crlf_count += 1;
+            }
+            if bytes[index] == b'\n'
+                && (starts_with(bytes, index + 1, b"#[cfg(test)]\n")
+                    || starts_with(bytes, index + 1, b"#[cfg(test)]\r\n")
+                    || starts_with(bytes, index + 1, b"#[cfg(all(test, unix))]\n")
+                    || starts_with(bytes, index + 1, b"#[cfg(all(test, unix))]\r\n"))
+            {
+                end = index + 1;
+                break;
+            }
+            index += 1;
+        }
+
+        let normalized_len = (end - crlf_count) as u64;
+        let length_bytes = normalized_len.to_le_bytes();
+        hasher = push_slice(hasher, &length_bytes, 8);
+        if crlf_count == 0 {
+            hasher = push_slice(hasher, bytes, end);
+        } else {
+            let mut pos = 0;
+            while pos < end {
+                if bytes[pos] == b'\r' && pos + 1 < end && bytes[pos + 1] == b'\n' {
+                    pos += 1;
+                    continue;
+                }
+                hasher = push_byte(hasher, bytes[pos]);
+                pos += 1;
+            }
+        }
+        source_index += 1;
+    }
+
+    let bit_length = hasher.total_bytes * 8;
+    hasher.buffer[hasher.buffer_len] = 0x80;
+    hasher.buffer_len += 1;
+    if hasher.buffer_len > 56 {
+        while hasher.buffer_len < 64 {
+            hasher.buffer[hasher.buffer_len] = 0;
+            hasher.buffer_len += 1;
+        }
+        hasher.state = compress(hasher.state, &hasher.buffer, 0);
+        hasher.buffer_len = 0;
+    }
+    while hasher.buffer_len < 56 {
+        hasher.buffer[hasher.buffer_len] = 0;
+        hasher.buffer_len += 1;
+    }
+    let bit_bytes = bit_length.to_be_bytes();
+    let mut index = 0;
+    while index < 8 {
+        hasher.buffer[56 + index] = bit_bytes[index];
+        index += 1;
+    }
+    hasher.state = compress(hasher.state, &hasher.buffer, 0);
+
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut output = [0u8; 64];
+    let mut word_index = 0;
+    while word_index < 8 {
+        let word_bytes = hasher.state[word_index].to_be_bytes();
+        let mut byte_index = 0;
+        while byte_index < 4 {
+            let byte = word_bytes[byte_index];
+            let slot = (word_index * 4 + byte_index) * 2;
+            output[slot] = HEX[(byte >> 4) as usize];
+            output[slot + 1] = HEX[(byte & 0x0f) as usize];
+            byte_index += 1;
+        }
+        word_index += 1;
+    }
+    output
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -579,25 +768,6 @@ mod tests {
             incompatible.into_compilation_error::<Infallible>("TestCompiler", "array support"),
             KernelCompilationError::Incompatible { message: "schema 2".to_owned() },
         );
-    }
-
-    #[test]
-    fn test_kernel_lowering_sha256() {
-        assert_eq!(KERNEL_ADMISSION_SHA256.len(), 64);
-        assert_eq!(hex::decode(KERNEL_ADMISSION_SHA256).unwrap().len(), 32);
-        let fingerprint = kernel_lowering_sha256(&["load", "store"]);
-        assert_eq!(fingerprint.len(), 64);
-        assert_eq!(hex::decode(&fingerprint).unwrap().len(), 32);
-        assert_eq!(fingerprint, kernel_lowering_sha256(&["load", "store"]));
-        assert_ne!(fingerprint, kernel_lowering_sha256(&["store", "load"]));
-        assert_ne!(fingerprint, kernel_lowering_sha256(&["loadstore"]));
-        // A producer predating the shared window proof used only its own length-prefixed components.
-        let mut historical = Sha256::new();
-        for component in ["load", "store"] {
-            historical.update((component.len() as u64).to_le_bytes());
-            historical.update(component);
-        }
-        assert_ne!(fingerprint, hex::encode(historical.finalize()));
     }
 
     #[test]

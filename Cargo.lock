@@ -379,6 +379,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "cutile-ir"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9aae8e31dd05ef9800ae01089d7f3c88942a705b8582b04fc24819d381be4a6b"
+dependencies = [
+ "half",
+ "indexmap",
+ "thiserror 1.0.65",
+ "uuid",
+]
+
+[[package]]
 name = "deflate64"
 version = "0.1.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1894,8 +1906,10 @@ dependencies = [
 name = "ryft-cuda"
 version = "0.0.1"
 dependencies = [
+ "cutile-ir",
  "hex",
  "indoc",
+ "libc",
  "libloading 0.9.0",
  "pretty_assertions",
  "ryft-core",
@@ -1923,6 +1937,7 @@ dependencies = [
  "ryft-mlir",
  "ryft-mosaic",
  "ryft-pjrt",
+ "ryft-rocm",
  "ryft-triton",
  "ryft-xla",
  "ryft-xla-sys",
@@ -1983,6 +1998,7 @@ dependencies = [
  "ryft",
  "ryft-core",
  "ryft-kernels",
+ "ryft-macros",
  "trybuild",
 ]
 
@@ -2066,6 +2082,7 @@ dependencies = [
  "pretty_assertions",
  "ryft-core",
  "ryft-kernels",
+ "ryft-macros",
  "ryft-pjrt",
  "ryft-xla",
  "serde",
@@ -2084,6 +2101,7 @@ dependencies = [
  "ryft-core",
  "ryft-cuda",
  "ryft-kernels",
+ "ryft-macros",
  "ryft-mlir",
  "ryft-pjrt",
  "ryft-rocm",
@@ -2722,6 +2740,17 @@ name = "utf8_iter"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6c140620e7ffbb22c2dee59cafe6084a59b5ffc27a8859a5f0d494b5d52b6be"
+
+[[package]]
+name = "uuid"
+version = "1.29.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
+dependencies = [
+ "getrandom 0.4.1",
+ "js-sys",
+ "wasm-bindgen",
+]
 
 [[package]]
 name = "version_check"

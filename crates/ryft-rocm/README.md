@@ -3,8 +3,6 @@
 `ryft-rocm` owns concrete HSACO artifacts and the HIP launcher used by Ryft's direct Triton adapter. It does not
 compile kernels, allocate outer program buffers, or create streams. The embedding runtime supplies a primary-context
 stream and pointer arguments and retains them through its existing asynchronous completion fence.
-`RocmDeviceReader` copies device bytes to the host through a borrowed stream and waits for the copy, for host
-callbacks (e.g., Ryft's XLA `print` handler) that receive device pointers. It has never been run on an AMD GPU.
 
 The driver contract is HIP **7.13 or 7.17** on 64-bit Linux. Runtime major/minor are checked before versioned device properties
 or module APIs are used. Missing libraries, incompatible versions, graph capture, unsupported targets, and invalid
@@ -25,7 +23,9 @@ obligations form the safety contract of the borrowed-handle constructors and lau
 By default, this crate does not depend on PJRT or XLA. The optional `xla` feature adds `ryft_rocm::xla`.
 `RocmKernelCustomCallAdapter` builds XLA custom calls from HSACO artifacts, and the ROCm kernel runtime executes
 calls to `ROCM_KERNEL_CUSTOM_CALL_TARGET` (i.e., `ryft.kernel.rocm`). Add `ryft_rocm::xla::runtime_provider()` to the
-session's `RuntimeExtensions` with `RuntimeExtensions::with_provider`. The `rocm-10` feature includes `xla` and selects
+session's `RuntimeExtensions` with `RuntimeExtensions::with_provider`. Creating this provider is unsafe. The caller
+vouches for each native image and its ABI in every submitting session, including restored executables, and coordinates
+graph capture across shared contexts until teardown. The `rocm-10` feature includes `xla` and selects
 the ROCm PJRT plugin. Custom call construction and validation run on hosts without HIP, and the runtime has never been
 run on an AMD GPU.
 

@@ -35,7 +35,10 @@
 //! [`synchronization`] before accepting a module.
 
 use ryft_core::{ArrayType, ProgramError, TypeError};
-use ryft_kernels::{KernelCompilationError, KernelCompiler, KernelExtension, KernelSchedule, VerifiedKernel};
+use ryft_kernels::{
+    KernelAdmissionError, KernelCompilationError, KernelCompiler, KernelExtension, KernelSchedule, VerifiedKernel,
+    kernel_lowering_sha256,
+};
 use ryft_mlir::{Context, Module};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -316,8 +319,8 @@ impl CompiledKernel {
 /// Stateless compiler for admitted portable kernels and exact Mosaic GPU extensions.
 ///
 /// The configuration key identifies the pinned native sources, the target, the options, the effective schedule
-/// parameters (i.e., pipeline stages and scratch budget), and a SHA-256 digest of every Rust source file of this
-/// adapter. Any edit to those files, including a formatting, documentation, or test edit, therefore changes the key
+/// parameters (i.e., pipeline stages and scratch budget), and a SHA-256 digest of the non-test Rust sources of this
+/// adapter. Any non-test edit to those files, including a formatting or documentation edit, therefore changes the key
 /// and conservatively invalidates ahead-of-time bundles and tuning records.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct Compiler;
@@ -418,46 +421,16 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
 /// checks no installed version, so it never reports an unavailable or incompatible compiler.
 fn classify(error: Error) -> KernelCompilationError<Error> {
     match error {
-        Error::Unsupported { operation, reason } => KernelCompilationError::Unsupported {
-            owner: "ryft_mosaic::kernels::gpu".into(),
-            operation,
-            requested: reason,
-            capability: "Mosaic GPU lowering".into(),
-        },
+        Error::Unsupported { operation, reason } => KernelAdmissionError::Unsupported { operation, reason }
+            .into_compilation_error("ryft_mosaic::kernels::gpu", "Mosaic GPU lowering"),
         error => KernelCompilationError::Compiler(error),
     }
 }
 
-/// Returns the hexadecimal SHA-256 digest of every Rust source file of this adapter, in a fixed order and each
-/// preceded by its byte length. These files (i.e., `gpu/mod.rs`, `gpu/lowering.rs`, every file of `gpu/lowering/`,
-/// `gpu/operations.rs`, `gpu/synchronization.rs`, and `gpu/tmem.rs`) determine the emitted module and its admission.
-///
-/// The compiler configuration key includes it, so that runtime-only records of a different lowering or admission
-/// policy (e.g., XLA ahead-of-time bundles and persisted tuning measurements) never match the current compiler,
-/// without a revision constant that must be changed by hand. The digest covers whole files, so formatting,
-/// documentation, and test edits also change it, which is the conservative direction. It does not cover dependencies
-/// such as `ryft-core`, `ryft-kernels`, and `ryft-mlir`.
+/// Returns the fingerprint of the shared kernel admission policy and the sources of this Mosaic GPU adapter.
+/// Native tool versions are recorded separately. See [`kernel_lowering_sha256`].
 fn lowering_sha256() -> String {
-    let mut hash = Sha256::new();
-    for source in [
-        include_str!("mod.rs"),
-        include_str!("lowering.rs"),
-        include_str!("lowering/arrays.rs"),
-        include_str!("lowering/dimensions.rs"),
-        include_str!("lowering/memory.rs"),
-        include_str!("lowering/mma.rs"),
-        include_str!("lowering/module.rs"),
-        include_str!("lowering/nvfp4.rs"),
-        include_str!("lowering/tmem.rs"),
-        include_str!("lowering/validation.rs"),
-        include_str!("operations.rs"),
-        include_str!("synchronization.rs"),
-        include_str!("tmem.rs"),
-    ] {
-        hash.update((source.len() as u64).to_le_bytes());
-        hash.update(source);
-    }
-    hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+    kernel_lowering_sha256(&[env!("RYFT_MOSAIC_GPU_ADAPTER_SHA256")])
 }
 
 #[cfg(test)]
@@ -472,6 +445,7 @@ mod tests {
     };
     use ryft_kernels::{Grid, KernelCallOperation, KernelDefinition, KernelParameterAccess, whole_array_parameter};
     use ryft_mlir::dialects::mosaic::gpu::mosaic_gpu_serde_version;
+    use ryft_mlir::{Operation, WalkOrder, WalkResult};
     use ryft_xla_sys::mlir::dialects::mosaic::gpu::MOSAIC_GPU_SERDE_VERSION;
 
     use super::*;
@@ -615,8 +589,6 @@ mod tests {
 
     #[test]
     fn test_compiler_module() {
-        use ryft_mlir::{Operation, WalkOrder, WalkResult};
-
         let definition = scalar_definition();
         let verified = VerifiedKernel::new(&definition, 1).unwrap();
         let context = Context::new();
@@ -780,27 +752,9 @@ mod tests {
 
     #[test]
     fn test_compiler_configuration_key_lowering() {
-        // The key identifies every Rust source file of this adapter, in this order, so that an executable or tuning
-        // record of a different lowering or admission policy never matches it.
-        let mut hash = Sha256::new();
-        for source in [
-            include_str!("mod.rs"),
-            include_str!("lowering.rs"),
-            include_str!("lowering/arrays.rs"),
-            include_str!("lowering/dimensions.rs"),
-            include_str!("lowering/memory.rs"),
-            include_str!("lowering/mma.rs"),
-            include_str!("lowering/module.rs"),
-            include_str!("lowering/nvfp4.rs"),
-            include_str!("lowering/tmem.rs"),
-            include_str!("lowering/validation.rs"),
-            include_str!("operations.rs"),
-            include_str!("synchronization.rs"),
-            include_str!("tmem.rs"),
-        ] {
-            hash.update((source.len() as u64).to_le_bytes());
-            hash.update(source);
-        }
+        // The key identifies the non-test Rust sources of this adapter so that an executable or tuning record of a
+        // different lowering or admission policy never matches it.
+        let fingerprint = kernel_lowering_sha256(&[env!("RYFT_MOSAIC_GPU_ADAPTER_SHA256")]);
         let (target, options, schedule) = (Target::new(9, 0).unwrap(), Options::default(), KernelSchedule::default());
         let key = <Compiler as KernelCompiler>::configuration_key(&Compiler, &target, &options, &schedule).unwrap();
         assert_eq!(
@@ -808,7 +762,7 @@ mod tests {
             format!(
                 "mosaic gpu 2; lowering {}; xla {}; jax {}; serde {}; resource {}; {target:?}; {options:?}; \
                  pipeline_stages={:?}; maximum_scratch_bytes={:?}",
-                hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+                fingerprint,
                 ryft_xla_sys::XLA_COMMIT,
                 ryft_xla_sys::JAX_COMMIT,
                 MOSAIC_GPU_SERDE_VERSION,

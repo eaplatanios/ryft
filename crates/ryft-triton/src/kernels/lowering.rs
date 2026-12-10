@@ -131,7 +131,7 @@ use ryft_core::{
 use ryft_kernels::{
     ASYNC_COPY_OPERATION_NAME, GridError, GridExecution, KernelCallOperation, KernelOperation, KernelParameter,
     KernelParameterAccess, KernelReferenceSummary, KernelSchedule, KernelSwapLowering, TILE_LOAD_OPERATION_NAME,
-    VerifiedKernel,
+    TileLoadWindowError, VerifiedKernel,
 };
 use ryft_mlir::dialects::triton::{tt, ttg};
 use ryft_mlir::dialects::{arith, scf};
@@ -1249,9 +1249,10 @@ impl<'c, 't> Lowering<'c, 't> {
                     vec![]
                 }
                 KernelOperation::TileLoad(operation) => {
-                    if let Some(reason) = operation.unproven_window_reason(&input_types)? {
-                        return Err(unsupported(TILE_LOAD_OPERATION_NAME, reason));
-                    }
+                    operation.validate_total_windows(&input_types).map_err(|error| match error {
+                        TileLoadWindowError::Type(error) => Error::Type(error),
+                        TileLoadWindowError::Unproven { reason } => unsupported(TILE_LOAD_OPERATION_NAME, reason),
+                    })?;
                     let mut reference = inputs[0].reference()?.clone();
                     reference.shape = operation.block_shape().to_vec();
                     for (axis, start) in reference.starts.iter_mut().enumerate() {

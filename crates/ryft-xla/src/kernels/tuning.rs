@@ -69,9 +69,9 @@ pub enum KernelTuningError {
     #[error("kernel tuning execution failed: {message}")]
     Execution { message: String },
 
-    /// Kernel custom call construction or validation failed.
+    /// Kernel call construction or validation failed.
     #[error(transparent)]
-    CustomCall(#[from] KernelCallError),
+    KernelCall(#[from] KernelCallError),
 
     /// Persistent storage failed checksum, envelope, or filesystem validation.
     #[error(transparent)]
@@ -101,7 +101,7 @@ impl PartialEq for KernelTuningError {
             | (Self::Compiler { message: left }, Self::Compiler { message: right })
             | (Self::Execution { message: left }, Self::Execution { message: right }) => left == right,
             (Self::Busy, Self::Busy) | (Self::Cancelled, Self::Cancelled) | (Self::Timeout, Self::Timeout) => true,
-            (Self::CustomCall(left), Self::CustomCall(right)) => left == right,
+            (Self::KernelCall(left), Self::KernelCall(right)) => left == right,
             (Self::Storage(left), Self::Storage(right)) => Arc::ptr_eq(left, right),
             (Self::Payload(left), Self::Payload(right)) => Arc::ptr_eq(left, right),
             _ => false,
@@ -117,7 +117,7 @@ impl Hash for KernelTuningError {
         match self {
             Self::Invalid { message } | Self::Compiler { message } | Self::Execution { message } => message.hash(state),
             Self::Busy | Self::Cancelled | Self::Timeout => {}
-            Self::CustomCall(error) => error.hash(state),
+            Self::KernelCall(error) => error.hash(state),
             Self::Storage(error) => Arc::as_ptr(error).hash(state),
             Self::Payload(error) => Arc::as_ptr(error).hash(state),
         }
@@ -1107,7 +1107,7 @@ fn map_xla_error(error: Error) -> KernelTuningError {
             | KernelCallError::Verification(_)
             | KernelCallError::Invalid { .. }
             | KernelCallError::UnsupportedEffect { .. }),
-        ) => KernelTuningError::CustomCall(error.clone()),
+        ) => KernelTuningError::KernelCall(error.clone()),
         _ => KernelTuningError::Compiler { message: error.to_string() },
     }
 }
@@ -1121,7 +1121,7 @@ fn map_execution_error(error: Error) -> KernelTuningError {
             | KernelCallError::Verification(_)
             | KernelCallError::Invalid { .. }
             | KernelCallError::UnsupportedEffect { .. }),
-        ) => KernelTuningError::CustomCall(error.clone()),
+        ) => KernelTuningError::KernelCall(error.clone()),
         _ => KernelTuningError::Execution { message: error.to_string() },
     }
 }
@@ -1505,15 +1505,15 @@ mod tests {
 
     #[test]
     fn test_map_xla_error() {
-        // A kernel custom call error is classified the same way whether it arrives in its own variant or as the
+        // A kernel call error is classified the same way whether it arrives in its own variant or as the
         // payload of a custom error.
         let invalid = KernelCallError::Invalid { message: "invalid launch payload".into() };
         let unsupported = KernelCallError::UnsupportedEffect { effect: EffectClass::OrderedIo };
         let compiler = KernelCallError::Compiler(Arc::new(std::io::Error::other("compiler failure")));
         let payload = KernelCallError::from(serde_json::from_str::<u8>("x").unwrap_err());
         for wrap in [Error::from as fn(KernelCallError) -> Error, Error::custom] {
-            assert_eq!(map_xla_error(wrap(invalid.clone())), KernelTuningError::CustomCall(invalid.clone()));
-            assert_eq!(map_xla_error(wrap(unsupported.clone())), KernelTuningError::CustomCall(unsupported.clone()));
+            assert_eq!(map_xla_error(wrap(invalid.clone())), KernelTuningError::KernelCall(invalid.clone()));
+            assert_eq!(map_xla_error(wrap(unsupported.clone())), KernelTuningError::KernelCall(unsupported.clone()));
             assert_eq!(
                 map_xla_error(wrap(compiler.clone())),
                 KernelTuningError::Compiler { message: "compiler failure".into() },
@@ -1536,10 +1536,10 @@ mod tests {
         let unsupported = KernelCallError::UnsupportedEffect { effect: EffectClass::OrderedIo };
         let compiler = KernelCallError::Compiler(Arc::new(std::io::Error::other("compiler failure")));
         for wrap in [Error::from as fn(KernelCallError) -> Error, Error::custom] {
-            assert_eq!(map_execution_error(wrap(invalid.clone())), KernelTuningError::CustomCall(invalid.clone()));
+            assert_eq!(map_execution_error(wrap(invalid.clone())), KernelTuningError::KernelCall(invalid.clone()));
             assert_eq!(
                 map_execution_error(wrap(unsupported.clone())),
-                KernelTuningError::CustomCall(unsupported.clone()),
+                KernelTuningError::KernelCall(unsupported.clone()),
             );
             assert_eq!(
                 map_execution_error(wrap(compiler.clone())),
@@ -1988,7 +1988,7 @@ mod tests {
                     &vector_kernel,
                     b"partitioned-input",
                 ),
-                Err(KernelTuningError::CustomCall(KernelCallError::Invalid { message }))
+                Err(KernelTuningError::KernelCall(KernelCallError::Invalid { message }))
                     if message == unbound_kernel_axis_message(0, "x"),
             ));
             let replicated = Sharding::replicated(two_device_mesh.logical_mesh().clone(), 1);
@@ -2468,7 +2468,7 @@ mod tests {
             adapter_drift.store(adapter_tag, Ordering::SeqCst);
             assert!(matches!(
                 runner.tune(&tuner, &AtomicBool::new(false)),
-                Err(KernelTuningError::CustomCall(KernelCallError::Invalid { message }))
+                Err(KernelTuningError::KernelCall(KernelCallError::Invalid { message }))
                     if message
                         == "selected kernel compiler or custom call adapter configuration changed after request construction",
             ));

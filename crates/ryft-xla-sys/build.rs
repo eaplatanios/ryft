@@ -959,19 +959,19 @@ impl BuildConfiguration {
                 Some("4d865a7c7c4c15b32ccf84c7cd932f03164aafb77e6b942450b05904118f1fe9")
             }
             (Artifact::PjrtPlugin, OperatingSystem::Linux, Architecture::X86_64, Device::Cuda12) => {
-                Some("6adf22b6ba7233b42b18ef8ba6b7da2772a41ed2ea204648342800cc6f643642")
+                Some("1c10fdbf7adbf6acaa10aebc3bde3071601dbf44fa44be130f60fad5db6e676f")
             }
             (Artifact::PjrtPlugin, OperatingSystem::Linux, Architecture::AArch64, Device::Cuda12) => {
-                Some("5f1ea8e05c704eed5c2dea1191fa5c13fad154f3c46f47839fc790d816ff8648")
+                Some("dd0052fa50d49c9cd5c4fc76a7a56afa5c01d2297d0fa8070dd102cbb61c9786")
             }
             (Artifact::PjrtPlugin, OperatingSystem::Linux, Architecture::X86_64, Device::Cuda13) => {
-                Some("c929adb4c1a56249f5b6d331a79374d01a3f5707cdfaf908302bac490964b892")
+                Some("c5dd572c3b7f5fe094f40dbcb0a1ec95c2eb291f6c9c5765133a348d75faad9a")
             }
             (Artifact::PjrtPlugin, OperatingSystem::Linux, Architecture::AArch64, Device::Cuda13) => {
-                Some("9999016ca7ed1a5ab333ae0663e6f4c870280657fdf814a0de05ecde1aefbe95")
+                Some("08a92f6094ae70dd1275d4adc5b787739aca382faef907b7dccfb12843040b3f")
             }
             (Artifact::PjrtPlugin, OperatingSystem::Linux, Architecture::X86_64, Device::Rocm10) => {
-                Some("82540b880822e043e92b33490679af1457649aee39193c9f060c6cb5d44cc349")
+                Some("4ad9129b9547e6f77009aba7b4162d35b4c3b9d7ee9976b3470a26374c5f247f")
             }
             (Artifact::PjrtPlugin, OperatingSystem::Linux, Architecture::X86_64, Device::Tpu) => {
                 Some("e300a3ccd01933894103303c9886c6c0dc88fcd3166928cecfd1e36b54ae95d3")

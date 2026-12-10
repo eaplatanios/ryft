@@ -23,12 +23,12 @@ use std::num::NonZeroU32;
 use ryft_core::{
     Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayReferenceTransform,
     ArrayReferenceTransformIndex, ArraySliceAxis, ArrayType, Atom, AtomId, ComparisonDirection, ConstantOperation,
-    DataType, Dimension, InstructionId, Operation as CoreOperation, ReferenceAccessOperation, ReferenceTransform,
-    RegionRef, Typed, ValueId, validated_reference_access_descriptors,
+    DataType, Dimension, EffectClass, InstructionId, Operation as CoreOperation, ReferenceAccessOperation,
+    ReferenceTransform, RegionRef, Typed, ValueId, validated_reference_access_descriptors,
 };
 use ryft_kernels::{
-    BoundaryPolicy, GridExecution, KernelExtension, KernelOperation, KernelSchedule, TILE_LOAD_OPERATION_NAME,
-    TileLoadOperation, VerifiedKernel,
+    GridExecution, KernelExtension, KernelOperation, KernelSchedule, TILE_LOAD_OPERATION_NAME, TileLoadWindowError,
+    VerifiedKernel,
 };
 use ryft_mlir::dialects::{arith, gpu, llvm, memref, nvvm, scf};
 use ryft_mlir::{
@@ -433,26 +433,6 @@ fn is_whole_reference_transforms(transforms: &[ArrayReferenceTransform], shape: 
     true
 }
 
-/// Validates that the start bounds of a tile load with the input types `input_types` prove that the host never rejects
-/// its window, which the native module cannot report at run time. Every window limit must fit the canonical dimension
-/// width, and the window of an in-bounds load must also lie inside the view that its transforms select. The lowering
-/// clips every window to its view, so an in-bounds load that satisfies this check reads only valid elements and lowers
-/// like a masked load.
-fn validate_tile_load(operation: &TileLoadOperation, input_types: &[ArrayIrType]) -> Result<(), Error> {
-    if operation.clone().with_input_types(input_types)?.requires_runtime_assertion() {
-        let reason = match operation.boundary_policy() {
-            BoundaryPolicy::InBounds => {
-                "in-bounds tile loads require start bounds that prove the window lies inside the source view"
-            }
-            BoundaryPolicy::Masked => {
-                "tile load start bounds must prove that the window limit fits the canonical dimension width"
-            }
-        };
-        return Err(Error::Unsupported { operation: TILE_LOAD_OPERATION_NAME, reason: reason.to_owned() });
-    }
-    Ok(())
-}
-
 /// Checks source support before any native module is constructed or an artifact cache is consulted.
 pub(super) fn validate<Extension: KernelExtension + Into<GpuOperation>>(
     kernel: &VerifiedKernel<'_, Extension>,
@@ -477,6 +457,12 @@ pub(super) fn validate<Extension: KernelExtension + Into<GpuOperation>>(
             };
             dimensions::validate_dimension(operation)?;
         }
+    }
+    if kernel.boundary_effects().contains(EffectClass::OrderedAssertion) {
+        return Err(Error::Unsupported {
+            operation: "kernel_call",
+            reason: "runtime checks in grid or block mappings require native failure propagation".to_owned(),
+        });
     }
     let mut async_copy_destinations = HashMap::<AtomId, Vec<usize>>::new();
     for (instruction_id, instruction) in kernel.definition().body().entry_region_ref().instructions_in_closure() {
@@ -535,9 +521,20 @@ pub(super) fn validate<Extension: KernelExtension + Into<GpuOperation>>(
                 )?;
                 true
             }
+            KernelOperation::Portable(ArrayIrOperation::DimensionFromScalar(operation)) => {
+                let atoms = kernel.definition().body().region(instruction_id.region())?.atoms();
+                let input = atoms[instruction.inputs()[0].index()].r#type();
+                let ArrayIrType::Array(input) = input.as_ref() else { unreachable!() };
+                if operation.input_extent_range(input.data_type()).is_none() {
+                    return Err(Error::Unsupported {
+                        operation: operation.name(),
+                        reason: "no input scalar satisfies the declared dimension bounds".to_owned(),
+                    });
+                }
+                true
+            }
             KernelOperation::Portable(
                 ArrayIrOperation::Compare(_)
-                | ArrayIrOperation::DimensionFromScalar(_)
                 | ArrayIrOperation::DimensionToScalar(_)
                 | ArrayIrOperation::ReferenceRead(_)
                 | ArrayIrOperation::ReferenceFreeze(_)
@@ -580,7 +577,12 @@ pub(super) fn validate<Extension: KernelExtension + Into<GpuOperation>>(
                     .iter()
                     .map(|input| atoms[input.index()].r#type().into_owned())
                     .collect::<Vec<_>>();
-                validate_tile_load(operation, &input_types)?;
+                operation.validate_total_windows(&input_types).map_err(|error| match error {
+                    TileLoadWindowError::Type(error) => Error::Type(error),
+                    TileLoadWindowError::Unproven { reason } => {
+                        Error::Unsupported { operation: TILE_LOAD_OPERATION_NAME, reason: reason.to_owned() }
+                    }
+                })?;
                 true
             }
             KernelOperation::Scratch(_)
@@ -693,15 +695,7 @@ pub(super) fn module<'c, 't, Extension: KernelExtension + Into<GpuOperation>>(
 ) -> Result<(Module<'c, 't>, Vec<ArrayType>, Vec<usize>, usize), Error> {
     let plan = validate(kernel, target, options, schedule)?;
     let call = kernel.definition().operation();
-    let parallel_count = call
-        .grid()
-        .axes()
-        .iter()
-        .zip(&plan.grid_extents)
-        .filter(|(axis, _)| axis.execution() == GridExecution::Parallel)
-        .map(|(_, extent)| *extent)
-        .product::<usize>();
-    let empty = plan.grid_extents.contains(&0);
+    let parallel_count = plan.parallel_count();
     let shared_types = plan
         .storage
         .iter()
@@ -733,7 +727,7 @@ pub(super) fn module<'c, 't, Extension: KernelExtension + Into<GpuOperation>>(
         &plan.tma_copies.iter().map(|copy| plan.parameter_slots[copy.source_parameter]).collect::<Vec<_>>(),
         [parallel_count.max(1) * target.blocks_per_cluster() as usize, 1, 1],
         |block, globals, shared, descriptors| {
-            if empty {
+            if parallel_count == 0 {
                 return Ok(());
             }
             let location = context.unknown_location();
@@ -1347,44 +1341,45 @@ impl<'c, 't> Lowering<'c, 't> {
                         value =
                             append(block, arith::extui(value, self.context.signless_integer_type(64), self.location)?)?;
                     }
-                    let bounds = operation.output_type().bounds();
-                    let lower = self.literal(block, DataType::I64, bounds.lower() as u64)?;
-                    let upper = self.literal(
-                        block,
-                        DataType::I64,
-                        bounds.upper().map_or(i64::MAX as usize, |upper| upper - 1).min(i64::MAX as usize) as u64,
-                    )?;
-                    let below = append(
-                        block,
-                        arith::cmpi(
-                            value,
-                            lower,
-                            if signed {
-                                arith::IntegerComparisonPredicate::SignedLessThan
-                            } else {
-                                arith::IntegerComparisonPredicate::UnsignedLessThan
-                            },
-                            self.location,
-                        )?,
-                    )?;
-                    let above = append(
-                        block,
-                        arith::cmpi(
-                            value,
-                            upper,
-                            if signed {
-                                arith::IntegerComparisonPredicate::SignedGreaterThan
-                            } else {
-                                arith::IntegerComparisonPredicate::UnsignedGreaterThan
-                            },
-                            self.location,
-                        )?,
-                    )?;
-                    let invalid = append(block, arith::ori(below, above, self.location)?)?;
-                    let mut failure = self.context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
-                    failure.append_operation(llvm::intr_trap(self.location)?)?;
-                    failure.append_operation(scf::r#yield(&[], self.location)?)?;
-                    block.append_operation(scf::r#if(invalid, &[], failure.try_into()?, None, self.location)?)?;
+                    let range = operation.input_extent_range(data_type).ok_or_else(|| Error::Unsupported {
+                        operation: operation.name(),
+                        reason: "no input scalar satisfies the declared dimension bounds".into(),
+                    })?;
+                    if !operation.is_infallible_for(data_type) {
+                        let lower = self.literal(block, DataType::I64, *range.start() as u64)?;
+                        let upper = self.literal(block, DataType::I64, *range.end() as u64)?;
+                        let below = append(
+                            block,
+                            arith::cmpi(
+                                value,
+                                lower,
+                                if signed {
+                                    arith::IntegerComparisonPredicate::SignedLessThan
+                                } else {
+                                    arith::IntegerComparisonPredicate::UnsignedLessThan
+                                },
+                                self.location,
+                            )?,
+                        )?;
+                        let above = append(
+                            block,
+                            arith::cmpi(
+                                value,
+                                upper,
+                                if signed {
+                                    arith::IntegerComparisonPredicate::SignedGreaterThan
+                                } else {
+                                    arith::IntegerComparisonPredicate::UnsignedGreaterThan
+                                },
+                                self.location,
+                            )?,
+                        )?;
+                        let invalid = append(block, arith::ori(below, above, self.location)?)?;
+                        let mut failure = self.context.block::<TypeRef<'c, 't>, UnknownLocationRef<'c, 't>>(&[]);
+                        failure.append_operation(llvm::intr_trap(self.location)?)?;
+                        failure.append_operation(scf::r#yield(&[], self.location)?)?;
+                        block.append_operation(scf::r#if(invalid, &[], failure.try_into()?, None, self.location)?)?;
+                    }
                     vec![Lowered::Dimension(append(
                         block,
                         arith::index_cast(value, self.context.index_type(), self.location)?,
@@ -1713,17 +1708,20 @@ impl<'c, 't> Lowering<'c, 't> {
 mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::{
-        AddOperation, ArrayIrType, Condition, ConditionOperation, Context as CoreContext, DimensionValue,
-        MAX_DIMENSION_EXTENT, NestedTracingContext, Placeholder, ProgramBuilder, ProgramError, ReferenceRead,
-        ReferenceWrite, ReferenceWriteOperation, Reshape, WhileOperation,
+        AddOperation, ArrayIrType, CastOperation, Condition, ConditionOperation, Context as CoreContext,
+        DimensionBounds, DimensionFromScalarOperation, DimensionToScalarOperation, DimensionType, DimensionValue,
+        DimensionVariable, EffectClasses, GuardOperation, MAX_DIMENSION_EXTENT, NestedTracingContext, Placeholder,
+        ProgramBuilder, ProgramError, ReferenceRead, ReferenceWrite, ReferenceWriteOperation, RegionId, Reshape,
+        WhileOperation,
     };
     use ryft_kernels::{
-        AsyncCopyOperation, BlockMappingError, Grid, GridAxis, KernelCallOperation, KernelDefinition,
+        AsyncCopyOperation, BlockMappingError, BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelDefinition,
         KernelParameterAccess, MappingExpression, MaskedLoadOperation, ParameterWindow, ScratchOperation,
-        WaitOperation, accumulate, compare_dimension, mapped_call, masked_store, whole_array_parameter, window_mask,
+        TileLoadOperation, WaitOperation, accumulate, compare_dimension, mapped_call, masked_store,
+        whole_array_parameter, window_mask,
     };
     use ryft_mlir::dialects::mosaic::gpu::mosaic_gpu_serde_version;
-    use ryft_mlir::{WalkOrder, WalkResult};
+    use ryft_mlir::{BlockArgumentRef, OperationResultRef, Region, WalkOrder, WalkResult};
     use ryft_xla_sys::mlir::dialects::mosaic::gpu::MOSAIC_GPU_SERDE_VERSION;
 
     use super::*;
@@ -2060,7 +2058,6 @@ mod tests {
 
     #[test]
     fn test_module_cluster_coordinates() {
-        use ryft_mlir::{BlockArgumentRef, OperationResultRef};
         let grid = Grid::new(vec![GridAxis::new(Dimension::Static(4), GridExecution::Parallel)]).unwrap();
         let definition: KernelDefinition =
             KernelDefinition::trace(KernelCallOperation::new(grid, vec![]).unwrap(), |_| Ok(())).unwrap();
@@ -2542,8 +2539,6 @@ mod tests {
 
     #[test]
     fn test_validate_rejects_casts_and_guard_checks() {
-        use ryft_core::{CastOperation, GuardOperation};
-
         for (checked, native) in
             [(Some(true), false), (Some(false), false), (Some(true), true), (Some(false), true), (None, false)]
         {
@@ -2729,6 +2724,53 @@ mod tests {
     }
 
     #[test]
+    fn test_validate_rejects_boundary_assertions() {
+        // Coordinate product `c * (1 - c)` on `{0, 1}` is total over its dimension bounds and always evaluates to zero
+        // when enumerated, yet its non-affine window start carries a boundary assertion that must be rejected both on
+        // its own and when combined with a body assertion.
+        for body_assertion in [false, true] {
+            let coordinate = MappingExpression::GridCoordinate(0);
+            let call = mapped_call(
+                Grid::new(vec![GridAxis::sequential(2usize)]).unwrap(),
+                vec![(
+                    ArrayType::new_static(DataType::I32, [2]),
+                    KernelParameterAccess::ReadWrite,
+                    ParameterWindow::ElementStarts {
+                        block_shape: vec![2],
+                        boundary: BoundaryPolicy::InBounds,
+                        starts: vec![coordinate.clone() * (MappingExpression::Constant(1) - coordinate)],
+                    },
+                )],
+                vec![],
+            )
+            .unwrap();
+            let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+                let context = references[0].context();
+                if body_assertion {
+                    let scalar = context.lift(ArrayIrValue::Array(Array::scalar(1i32)?))?;
+                    context.bind(
+                        ArrayIrOperation::DimensionFromScalar(DimensionFromScalarOperation::new(
+                            DimensionVariable::new("extent", DimensionBounds::new(0, Some(4))?).into(),
+                        )),
+                        vec![],
+                        &[scalar],
+                    )?;
+                }
+                references[0].write(&references[0].read()?)
+            })
+            .unwrap();
+            let verified = VerifiedKernel::new(&definition, 2).unwrap();
+            assert_eq!(verified.boundary_effects(), EffectClasses::single(EffectClass::OrderedAssertion));
+            assert_eq!(definition.body().effects().classes().contains(EffectClass::OrderedAssertion), body_assertion,);
+            assert!(matches!(
+                validate(&verified, &Target::new(9, 0).unwrap(), &Options::default(), &KernelSchedule::default()),
+                Err(Error::Unsupported { operation: "kernel_call", reason })
+                    if reason == "runtime checks in grid or block mappings require native failure propagation",
+            ));
+        }
+    }
+
+    #[test]
     fn test_validate_rejects_promoted_reference_add_updates() {
         // Canonical inference promotes a U8 update to the F32 referent, but updates add in their own element type.
         let operation = KernelCallOperation::new(
@@ -2780,7 +2822,6 @@ mod tests {
     }
     #[test]
     fn test_lowering_apply_transform_dynamic_indices() {
-        use ryft_core::{ArrayReferenceTransformIndex, RegionId};
         for (data_type, cast, signed) in [
             (DataType::I32, "arith.index_cast", true),
             (DataType::I64, "arith.index_cast", true),
@@ -2874,7 +2915,6 @@ mod tests {
 
     #[test]
     fn test_lowering_apply_transform_masked_scalar_preserves_predicate() {
-        use ryft_core::{ArrayReferenceTransformIndex, RegionId};
         let context = Context::new();
         let source_type = ArrayType::new_static(DataType::F32, [3]);
         let module = module::build(
@@ -2935,7 +2975,6 @@ mod tests {
 
     #[test]
     fn test_module_condition_preserves_branches() {
-        use ryft_mlir::Region;
         let operation = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
             vec![
@@ -3006,7 +3045,6 @@ mod tests {
 
     #[test]
     fn test_module_dimension_from_scalar_bounds() {
-        use ryft_core::{DimensionBounds, DimensionFromScalarOperation, DimensionToScalarOperation, DimensionVariable};
         for (data_type, extension, lower_predicate, upper_predicate) in [
             (
                 DataType::I32,
@@ -3112,6 +3150,29 @@ mod tests {
             assert_serializes(&module);
         }
     }
+
+    #[test]
+    fn test_validate_scalar_extent_range() {
+        let definition = |bounds| {
+            let call = KernelCallOperation::new(Grid::empty(), vec![]).unwrap();
+            let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+            let input = builder.add_constant(ArrayIrValue::Array(Array::scalar(3u8).unwrap()));
+            let operation = DimensionFromScalarOperation::new(DimensionType::new("extent", bounds));
+            builder.add_instruction(operation, vec![], vec![input], None).unwrap();
+            KernelDefinition::new(call, builder.build(vec![], vec![], vec![]).unwrap()).unwrap()
+        };
+        let impossible = definition(DimensionBounds::new(256, Some(300)).unwrap());
+        assert_eq!(
+            rejection(&impossible),
+            ("dimension_from_scalar", "no input scalar satisfies the declared dimension bounds".to_owned())
+        );
+
+        let total = definition(DimensionBounds::non_negative(Some(256)).unwrap());
+        let source = lowered_module(&total);
+        assert!(source.contains("arith.extui"));
+        assert!(!source.contains("llvm.intr.trap"));
+    }
+
     #[test]
     fn test_module_while_preserves_dimension_captures() {
         for replace_coordinate in [false, true] {

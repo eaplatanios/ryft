@@ -38,9 +38,9 @@ pub enum KernelAotError {
     #[error("invalid kernel AOT bundle: {0}")]
     Verification(#[source] Box<KernelInitializationError>),
 
-    /// Custom call construction failed.
+    /// Kernel call construction failed.
     #[error(transparent)]
-    CustomCall(#[from] KernelCallError),
+    KernelCall(#[from] KernelCallError),
 
     /// Existing XLA compilation, persistence, or runtime checks failed.
     #[error(transparent)]
@@ -74,7 +74,7 @@ impl PartialEq for KernelAotError {
             (Self::Invalid { message: left }, Self::Invalid { message: right }) => left == right,
             (Self::Serialization(left), Self::Serialization(right)) => Arc::ptr_eq(left, right),
             (Self::Verification(left), Self::Verification(right)) => left == right,
-            (Self::CustomCall(left), Self::CustomCall(right)) => left == right,
+            (Self::KernelCall(left), Self::KernelCall(right)) => left == right,
             (Self::Xla(left), Self::Xla(right)) => left == right,
             _ => false,
         }
@@ -90,7 +90,7 @@ impl Hash for KernelAotError {
             Self::Invalid { message } => message.hash(state),
             Self::Serialization(error) => Arc::as_ptr(error).hash(state),
             Self::Verification(error) => error.hash(state),
-            Self::CustomCall(error) => error.hash(state),
+            Self::KernelCall(error) => error.hash(state),
             Self::Xla(error) => error.hash(state),
         }
     }
@@ -863,7 +863,7 @@ pub(crate) mod tests {
             loaded.effects = Effects::new(EffectClasses::single(effect), vec![]).unwrap().summary();
             assert!(matches!(
                 loaded.validate_distributed_effects(),
-                Err(KernelAotError::CustomCall(KernelCallError::UnsupportedEffect { effect: actual }))
+                Err(KernelAotError::KernelCall(KernelCallError::UnsupportedEffect { effect: actual }))
                     if actual == effect,
             ));
         }

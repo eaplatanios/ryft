@@ -77,6 +77,7 @@ use std::fmt::Display;
 use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 use ryft_core::macros::check_count;
 use ryft_core::programs::serialization::deserialize_bounded_records;
@@ -89,6 +90,16 @@ use ryft_core::{
 };
 
 use crate::mappings::BoundaryPolicy;
+
+/// Failure to prove that a [`TileLoadOperation`] can run without a runtime window check.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum TileLoadWindowError {
+    #[error(transparent)]
+    Type(#[from] TypeError),
+
+    #[error("{reason}")]
+    Unproven { reason: &'static str },
+}
 
 /// Canonical operation name for [`TileLoadOperation`].
 pub const TILE_LOAD_OPERATION_NAME: &str = "tile_load";
@@ -206,6 +217,30 @@ impl TileLoadOperation {
     #[inline]
     pub fn requires_runtime_assertion(&self) -> bool {
         self.requires_runtime_assertion
+    }
+
+    /// Validates that the input types at this instruction prove every window valid under the boundary policy.
+    /// Backends that cannot signal runtime window errors use this function before lowering a tile load.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TileLoadWindowError::Type`] when the input signature is invalid and
+    /// [`TileLoadWindowError::Unproven`] when a valid signature still requires a runtime window check.
+    pub fn validate_total_windows(&self, input_types: &[ArrayIrType]) -> Result<(), TileLoadWindowError> {
+        if !self.clone().with_input_types(input_types)?.requires_runtime_assertion() {
+            return Ok(());
+        }
+
+        let reason = match self.boundary_policy {
+            BoundaryPolicy::InBounds => {
+                "in-bounds tile loads require start bounds that prove the window lies inside the source view"
+            }
+            BoundaryPolicy::Masked => {
+                "tile load start bounds must prove that the window limit fits the canonical dimension width"
+            }
+        };
+
+        Err(TileLoadWindowError::Unproven { reason })
     }
 
     /// Returns the type of the source view that the transforms select, for a validated input signature.
@@ -1224,6 +1259,43 @@ mod tests {
                 .with_input_types(&[source, start(None), padding])
                 .map(|operation| operation.requires_runtime_assertion()),
             Ok(true),
+        );
+    }
+
+    #[test]
+    fn test_tile_load_operation_validate_total_windows() {
+        let source = ArrayIrType::Reference(ReferenceType::new(ArrayType::new_static(DataType::F32, [4])));
+        let padding = ArrayIrType::Array(ArrayType::scalar(DataType::F32));
+        let inputs = |upper| {
+            [
+                source.clone(),
+                ArrayIrType::Dimension(DimensionType::new("start", DimensionBounds::non_negative(upper).unwrap())),
+                padding.clone(),
+            ]
+        };
+        let in_bounds = TileLoadOperation::new(vec![2], BoundaryPolicy::InBounds).unwrap();
+        let masked = TileLoadOperation::new(vec![2], BoundaryPolicy::Masked).unwrap();
+        assert_eq!(in_bounds.validate_total_windows(&inputs(Some(3))), Ok(()));
+        assert_eq!(masked.validate_total_windows(&inputs(Some(4))), Ok(()));
+
+        // A proof from an earlier signature does not carry over to wider start bounds.
+        let in_bounds = in_bounds.with_input_types(&inputs(Some(3))).unwrap();
+        assert_eq!(
+            in_bounds.validate_total_windows(&inputs(Some(4))),
+            Err(TileLoadWindowError::Unproven {
+                reason: "in-bounds tile loads require start bounds that prove the window lies inside the source view",
+            }),
+        );
+        assert_eq!(
+            masked.validate_total_windows(&inputs(None)),
+            Err(TileLoadWindowError::Unproven {
+                reason: "tile load start bounds must prove that the window limit fits the canonical dimension width",
+            }),
+        );
+
+        assert_eq!(
+            masked.validate_total_windows(&inputs(None)[..2]),
+            Err(TileLoadWindowError::Type(TypeError::invalid("expected 3 inputs but got 2"))),
         );
     }
 

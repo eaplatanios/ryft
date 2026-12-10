@@ -30,10 +30,6 @@ pretty_assertions.workspace = true
 ryft-macros.workspace = true
 tempfile.workspace = true
 
-[build-dependencies]
-hex.workspace = true
-sha2.workspace = true
-
 [features]
 default = []
 xla = ["dep:hex", "dep:ryft-pjrt", "dep:ryft-xla", "ryft-cuda/xla", "ryft-rocm/xla"]

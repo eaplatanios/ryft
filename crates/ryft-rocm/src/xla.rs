@@ -8,11 +8,16 @@
 //! runtime, registers the shared native handler with the PJRT plugin, and launches artifacts on the invocation's
 //! stream. Sessions do not install it by default. Add [`runtime_provider`] to the session's runtime extensions:
 //!
-//! ```ignore
-//! use ryft_xla::{RuntimeExtensions, Session};
-//!
-//! let extensions = RuntimeExtensions::new().with_provider(ryft_rocm::xla::runtime_provider())?;
-//! let session = Session::builder().client(client).runtime_extensions(extensions).build()?;
+//! ```no_run
+//! # use ryft_pjrt::Client;
+//! # use ryft_xla::{Error, RuntimeExtensions, Session};
+//! # unsafe fn trusted_session(client: &'static Client<'static>) -> Result<Session, Error> {
+//! // SAFETY: The caller controls every submitted native image and its buffer ABI, and excludes graph capture
+//! // in the shared device contexts through session teardown.
+//! let provider = unsafe { ryft_rocm::xla::runtime_provider() };
+//! let extensions = RuntimeExtensions::new().with_provider(provider)?;
+//! Session::builder().client(client).runtime_extensions(extensions).build()
+//! # }
 //! ```
 //!
 //! AMD hardware execution of this runtime remains unqualified.
@@ -20,19 +25,21 @@
 use std::sync::Arc;
 
 use ryft_core::{
-    CustomCallAttribute, CustomCallOperation, DataType, DeviceMesh, Dimension, EffectClass, Memory, Operation, Typed,
+    ArrayType, CustomCallAttribute, CustomCallOperation, DataType, DeviceMesh, EffectClass, Memory, Operation, Typed,
 };
-use ryft_kernels::{GridExecution, KernelParameterAccess, VerifiedKernel};
+use ryft_kernels::{GridError, GridExecution, KernelExtension, KernelParameterAccess, VerifiedKernel};
 use ryft_pjrt::Client;
 use ryft_pjrt::extensions::ffi::{
-    FfiAttribute, FfiCallFrame, FfiError, FfiExecutionStage, FfiHandler, FfiHandlerTraits, FfiInput, FfiOutput,
+    FfiBufferType, FfiCallFrame, FfiError, FfiExecutionStage, FfiHandler, FfiHandlerTraits, FfiInput, FfiOutput,
     FfiTypeId, FfiTypeInformation, FfiUserData, XLA_FFI_CallFrame, XLA_FFI_Error, XLA_FFI_Handler,
 };
-use ryft_xla::kernels::dense_memory_layouts;
 use ryft_xla::kernels::distributed::validate_kernel_participants;
+use ryft_xla::kernels::{
+    dense_memory_layouts, handle_ffi_call, kernel_runtime_data, validate_custom_call_identity, validate_kernel_buffer,
+};
 use ryft_xla::{
-    CustomCallOperationExtension, Error as XlaError, ExecutionResources, KernelCustomCallAdapter,
-    KernelCustomCallError, RuntimeExtension, RuntimeProvider, RuntimeRequirement, ToPjrt, Type,
+    CustomCallOperationExtension, Error as XlaError, ExecutionResources, KernelCallError, KernelCustomCallAdapter,
+    RuntimeExtension, RuntimeProvider, RuntimeRequirement, ToPjrt, Type, encode_bounded_metadata,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -54,7 +61,7 @@ const ROCM_RUNTIME_TYPE_NAME: &str = "ryft.kernel.rocm.runtime";
 const ROCM_RUNTIME_TYPE_ID: FfiTypeId = FfiTypeId::from_name(ROCM_RUNTIME_TYPE_NAME);
 
 // Preserve concrete ROCm errors as platform errors.
-impl From<Error> for KernelCustomCallError {
+impl From<Error> for KernelCallError {
     fn from(error: Error) -> Self {
         Self::Platform(Arc::new(error))
     }
@@ -90,40 +97,51 @@ impl RocmKernelCustomCallAdapter {
 
     /// Reconstructs an artifact and validates its redundant payload and logical signature before loading native code.
     /// The digest detects corruption, but it does not authenticate executable code from an untrusted producer.
-    pub fn from_custom_call<Extension: Operation<Type = Type>>(
+    pub fn from_custom_call<Extension: KernelExtension>(
         kernel: &VerifiedKernel<'_, Extension>,
         operation: &CustomCallOperation,
-    ) -> Result<(Self, RocmKernelArtifact), KernelCustomCallError> {
+    ) -> Result<(Self, RocmKernelArtifact), KernelCallError> {
         let attribute = |name: &str| {
             let values = operation.attributes().iter().filter(|(key, _)| key == name).collect::<Vec<_>>();
             match values.as_slice() {
                 [(_, CustomCallAttribute::String(value))] => Ok(value.as_str()),
-                _ => Err(KernelCustomCallError::Invalid {
-                    message: format!("expected exactly one string attribute `{name}`"),
-                }),
+                _ => {
+                    Err(KernelCallError::Invalid { message: format!("expected exactly one string attribute `{name}`") })
+                }
             }
         };
         let payload = attribute("ryft.rocm.payload")?;
         if payload.len() > RocmEnvelope::MAXIMUM_PAYLOAD_BYTES
             || hex::encode(Sha256::digest(payload.as_bytes())) != attribute("ryft.rocm.sha256")?
         {
-            return Err(KernelCustomCallError::Invalid {
+            return Err(KernelCallError::Invalid {
                 message: "rocm payload exceeds its size limit or has an invalid digest".into(),
             });
         }
+        validate_custom_call_identity(operation, kernel, None)?;
         let envelope: RocmEnvelope = serde_json::from_str(payload)?;
         let artifact = envelope.artifact()?;
         let adapter = Self::new(operation.target_name().to_owned());
         let expected = adapter.custom_call(kernel, &artifact)?;
+        let inputs = kernel
+            .definition()
+            .operation()
+            .input_types()
+            .iter()
+            .map(|input| <&ArrayType>::try_from(input).cloned())
+            .collect::<Result<Vec<_>, _>>()?;
         if operation.effect_class() != expected.effect_class()
             || operation.output_types() != expected.output_types()
+            || operation.input_layouts() != expected.input_layouts()
             || operation.input_output_aliases() != expected.input_output_aliases()
+            || operation.batching() != expected.batching()
             || expected.attributes().iter().any(|attribute| !operation.attributes().contains(attribute))
         {
-            return Err(KernelCustomCallError::Invalid {
+            return Err(KernelCallError::Invalid {
                 message: "rocm custom-call signature differs from its verified kernel".into(),
             });
         }
+        operation.infer_output_types(&inputs, &[])?;
         Ok((adapter, artifact))
     }
 }
@@ -131,7 +149,7 @@ impl RocmKernelCustomCallAdapter {
 impl<Extension: Operation<Type = Type>> KernelCustomCallAdapter<RocmKernelArtifact, Extension>
     for RocmKernelCustomCallAdapter
 {
-    fn configuration_key(&self) -> Result<Vec<u8>, KernelCustomCallError> {
+    fn configuration_key(&self) -> Result<Vec<u8>, KernelCallError> {
         Ok(serde_json::to_vec(&(1u32, &self.target_name))?)
     }
 
@@ -139,46 +157,41 @@ impl<Extension: Operation<Type = Type>> KernelCustomCallAdapter<RocmKernelArtifa
         &self,
         kernel: &VerifiedKernel<'_, Extension>,
         artifact: &RocmKernelArtifact,
-    ) -> Result<CustomCallOperation, KernelCustomCallError> {
+    ) -> Result<CustomCallOperation, KernelCallError> {
         let logical = kernel.definition().operation();
-        let effects = kernel.definition().body().effects();
+        let effects = kernel.effects();
         if effects.has_explicit_ordered_state() {
-            return Err(KernelCustomCallError::UnsupportedEffect { effect: EffectClass::OrderedState });
+            return Err(KernelCallError::UnsupportedEffect { effect: EffectClass::OrderedState });
         }
         for effect in effects.classes() {
             if effect != EffectClass::OrderedState {
-                return Err(KernelCustomCallError::UnsupportedEffect { effect });
+                return Err(KernelCallError::UnsupportedEffect { effect });
             }
         }
-        let mut parallel = 1usize;
-        for axis in logical.grid().axes() {
-            let Dimension::Static(extent) = axis.extent() else {
-                return Err(KernelCustomCallError::Invalid {
-                    message: "rocm custom call adapter requires a static parallel grid".into(),
-                });
-            };
-            if axis.execution() != GridExecution::Parallel {
-                return Err(KernelCustomCallError::Invalid {
-                    message: "rocm custom call adapter requires a static parallel grid".into(),
-                });
-            }
-            parallel = parallel.checked_mul(*extent).filter(|count| *count <= i32::MAX as usize).ok_or_else(|| {
-                KernelCustomCallError::Invalid { message: "rocm grid exceeds the signed native launch range".into() }
-            })?;
+        if logical.grid().axes().iter().any(|axis| axis.execution() != GridExecution::Parallel) {
+            return Err(KernelCallError::Invalid {
+                message: "rocm custom call adapter requires a static parallel grid".into(),
+            });
         }
+        let parallel = logical.grid().flattened_parallel_count(i32::MAX as usize).map_err(|error| match error {
+            GridError::DynamicExtent { .. } => {
+                KernelCallError::Invalid { message: "rocm custom call adapter requires a static parallel grid".into() }
+            }
+            _ => KernelCallError::Invalid { message: "rocm grid exceeds the signed native launch range".into() },
+        })?;
         if artifact.launch_dimensions().grid() != [parallel.max(1) as u32, 1, 1] {
-            return Err(KernelCustomCallError::Invalid {
+            return Err(KernelCallError::Invalid {
                 message: "rocm artifact grid differs from the verified parallel grid".into(),
             });
         }
 
         if !logical.prefetch_types().is_empty() || !logical.aliases().is_empty() {
-            return Err(KernelCustomCallError::Invalid {
+            return Err(KernelCallError::Invalid {
                 message: "rocm custom call adapter requires specialized prefetch and no read-write aliases".into(),
             });
         }
         if artifact.parameter_count() != logical.parameters().len() {
-            return Err(KernelCustomCallError::Invalid {
+            return Err(KernelCallError::Invalid {
                 message: "rocm artifact argument count differs from the logical signature".into(),
             });
         }
@@ -188,16 +201,22 @@ impl<Extension: Operation<Type = Type>> KernelCustomCallAdapter<RocmKernelArtifa
         let mut parameter_types = Vec::new();
         for parameter in logical.parameters() {
             let r#type = parameter.r#type();
-            if r#type.memory() != Memory::Device
-                || r#type.data_type() != DataType::F32
-                || r#type.static_shape().is_none()
-            {
-                return Err(KernelCustomCallError::Invalid {
+            let Some(shape) = r#type.static_shape() else {
+                return Err(KernelCallError::Invalid {
+                    message: "rocm pointer arguments require static F32 device arrays".into(),
+                });
+            };
+            if r#type.memory() != Memory::Device || r#type.data_type() != DataType::F32 {
+                return Err(KernelCallError::Invalid {
                     message: "rocm pointer arguments require static F32 device arrays".into(),
                 });
             }
-            parameter_types
-                .push((r#type.data_type().to_pjrt().to_string(), r#type.static_shape().unwrap().dimensions().to_vec()));
+            if shape.dimensions().contains(&0) {
+                return Err(KernelCallError::Invalid {
+                    message: "rocm pointer arguments require non-empty arrays".into(),
+                });
+            }
+            parameter_types.push((r#type.data_type().to_pjrt().to_string(), shape.dimensions().to_vec()));
             match parameter.access() {
                 KernelParameterAccess::ReadOnly => {
                     bindings.push(RocmKernelBufferBinding::Input(inputs.len()));
@@ -225,17 +244,15 @@ impl<Extension: Operation<Type = Type>> KernelCustomCallAdapter<RocmKernelArtifa
             input_count: inputs.len(),
             output_count: outputs.len(),
         };
-        let payload = serde_json::to_string(&envelope)?;
-        if payload.len() > RocmEnvelope::MAXIMUM_PAYLOAD_BYTES {
-            return Err(KernelCustomCallError::Invalid { message: "rocm payload exceeds its size limit".into() });
-        }
+        let payload = encode_bounded_metadata(&envelope, RocmEnvelope::MAXIMUM_PAYLOAD_BYTES)?
+            .ok_or_else(|| KernelCallError::Invalid { message: "rocm payload exceeds its size limit".into() })?;
         let operation = CustomCallOperation::new(self.target_name.clone(), outputs)
             .with_attribute("ryft.rocm.sha256", hex::encode(Sha256::digest(payload.as_bytes())))
             .with_attribute("ryft.rocm.payload", payload);
         if self.target_name == ROCM_KERNEL_CUSTOM_CALL_TARGET {
             return operation
                 .with_runtime_requirements([RuntimeRequirement::builtin(ROCM_KERNEL_CUSTOM_CALL_TARGET)])
-                .map_err(|error| KernelCustomCallError::Invalid { message: error.to_string() });
+                .map_err(|error| KernelCallError::Invalid { message: error.to_string() });
         }
         Ok(operation)
     }
@@ -250,7 +267,22 @@ impl<Extension: Operation<Type = Type>> KernelCustomCallAdapter<RocmKernelArtifa
 /// [`SessionBuilder::runtime_extensions`](ryft_xla::SessionBuilder::runtime_extensions). A session initializes the
 /// runtime only when a program requires it, at which point the provider rejects a client whose platform is not ROCm,
 /// loads the HIP runtime, and registers the shared native handler with the PJRT plugin.
-pub fn runtime_provider() -> Arc<dyn RuntimeProvider> {
+///
+/// # Safety
+///
+/// The caller must control every program submitted by every session and session clone using this provider, including
+/// restored executables and handwritten custom calls. Sharing this provider or an initialized extension returned by
+/// [`RuntimeProvider::initialize`] grants its recipient the same capability and safety obligations.
+/// Each native image must implement its declared ABI and satisfy
+/// the allocation bounds, alignment, access, aliasing, and ordering requirements of [`RocmKernelLauncher::launch`].
+/// Keep externally owned buffers and other native resources that the kernel references live through device completion.
+/// Coordinate all users of shared device contexts to exclude graph capture during launch and module cleanup,
+/// including final session teardown. Each context must outlive its cached modules and no graph may retain them.
+///
+/// ```compile_fail,E0133
+/// let provider = ryft_rocm::xla::runtime_provider();
+/// ```
+pub unsafe fn runtime_provider() -> Arc<dyn RuntimeProvider> {
     Arc::new(RocmRuntimeProvider)
 }
 
@@ -307,12 +339,12 @@ impl RocmEnvelope {
     const MAXIMUM_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 
     /// Validates canonical argument ordering and reconstructs native metadata before loading.
-    fn artifact(&self) -> Result<RocmKernelArtifact, KernelCustomCallError> {
+    fn artifact(&self) -> Result<RocmKernelArtifact, KernelCallError> {
         if self.version != 1
             || self.argument_bindings.len() != self.parameter_types.len()
             || self.input_count.checked_add(self.output_count) != Some(self.parameter_types.len())
         {
-            return Err(KernelCustomCallError::Invalid {
+            return Err(KernelCallError::Invalid {
                 message: "invalid rocm custom call schema or parameter count".into(),
             });
         }
@@ -332,15 +364,18 @@ impl RocmEnvelope {
                 }
             };
             if !valid {
-                return Err(KernelCustomCallError::Invalid {
+                return Err(KernelCallError::Invalid {
                     message: "rocm buffer bindings do not follow canonical declaration order".into(),
                 });
             }
         }
         if inputs != self.input_count || outputs != self.output_count {
-            return Err(KernelCustomCallError::Invalid {
+            return Err(KernelCallError::Invalid {
                 message: "rocm buffer counts differ from the declared signature".into(),
             });
+        }
+        if self.parameter_types.iter().any(|(_, dimensions)| dimensions.contains(&0)) {
+            return Err(KernelCallError::Invalid { message: "rocm pointer arguments require non-empty arrays".into() });
         }
         Ok(RocmKernelArtifact::new(
             Arc::from(self.image.clone()),
@@ -383,6 +418,13 @@ impl RuntimeExtension for RocmKernelRuntime {
     }
 
     fn prepare(&self, resources: &mut ExecutionResources) -> Result<(), XlaError> {
+        if !std::ptr::eq(self.client, resources.client()) {
+            return Err(ryft_xla::RuntimeError::InvalidConfiguration {
+                identifier: ROCM_KERNEL_CUSTOM_CALL_TARGET.into(),
+                reason: "runtime was initialized for another PJRT client".into(),
+            }
+            .into());
+        }
         // SAFETY: The session owns this stable instance and retains its invocation lease until the whole launch
         // completes, and the handler reads the data only as a `RocmKernelRuntime` under `ROCM_RUNTIME_TYPE_ID`.
         let data = (self as *const Self).cast_mut().cast();
@@ -404,9 +446,11 @@ impl RuntimeProvider for RocmRuntimeProvider {
         requirement: &RuntimeRequirement,
     ) -> Result<Arc<dyn RuntimeExtension>, XlaError> {
         requirement.validate_builtin(self.identifier())?;
-        if !client.platform_name()?.eq_ignore_ascii_case("rocm") {
-            return Err(KernelCustomCallError::Invalid {
-                message: "rocm artifact calls require a rocm platform".to_owned(),
+        let platform = client.platform_name()?;
+        if !platform.eq_ignore_ascii_case("rocm") {
+            return Err(ryft_xla::RuntimeError::UnsupportedPlatform {
+                identifier: self.identifier().to_owned(),
+                platform: platform.into_owned(),
             }
             .into());
         }
@@ -421,7 +465,7 @@ fn launch_rocm_kernel(frame: &FfiCallFrame<'_>) -> Result<(), FfiError> {
     for attribute in frame.attributes() {
         let (name, attribute) = attribute?;
         if name == "ryft.rocm.payload" || name == "ryft.rocm.sha256" {
-            let FfiAttribute::String { string } = attribute else {
+            let Some(string) = attribute.string() else {
                 return Err(FfiError::invalid_argument("rocm payload attributes must be strings"));
             };
             let slot = if name == "ryft.rocm.payload" { &mut payload } else { &mut digest };
@@ -442,11 +486,7 @@ fn launch_rocm_kernel(frame: &FfiCallFrame<'_>) -> Result<(), FfiError> {
     if frame.input_count() != envelope.input_count || frame.output_count() != envelope.output_count {
         return Err(FfiError::invalid_argument("rocm frame buffer counts differ from the declared signature"));
     }
-    let context = frame.context()?;
-    let data = context.user_data(ROCM_RUNTIME_TYPE_ID)?.data;
-    if data.is_null() {
-        return Err(FfiError::invalid_argument("missing session rocm runtime"));
-    }
+    let (context, data) = kernel_runtime_data(frame, ROCM_RUNTIME_TYPE_ID, "ROCm")?;
     // SAFETY: The runtime preparation hook inserts this pointer. Its session retains the stable instance through
     // completion.
     let runtime = unsafe { &*data.cast::<RocmKernelRuntime>() };
@@ -464,18 +504,12 @@ fn launch_rocm_kernel(frame: &FfiCallFrame<'_>) -> Result<(), FfiError> {
                 buffer
             }
         };
-        if buffer.element_type().to_string() != *element_type
-            || buffer
-                .dimensions()
-                .iter()
-                .map(|&value| usize::try_from(value))
-                .collect::<Result<Vec<_>, _>>()
-                .ok()
-                .as_ref()
-                != Some(dimensions)
-        {
-            return Err(FfiError::invalid_argument("rocm buffer differs from its declared element type or shape"));
+        // The ROCm wire format records the canonical element type spelling.
+        let expected_type = FfiBufferType::from_str(element_type)?;
+        if expected_type.to_string() != *element_type {
+            return Err(FfiError::invalid_argument("ROCm buffer element type is not canonical"));
         }
+        validate_kernel_buffer(&buffer, expected_type, dimensions, "ROCm")?;
         arguments.push(
             // SAFETY: XLA owns this device buffer for the duration of the invocation, as explained above.
             unsafe { RocmDevicePointer::from_raw(buffer.data()) }
@@ -494,21 +528,12 @@ fn launch_rocm_kernel(frame: &FfiCallFrame<'_>) -> Result<(), FfiError> {
 
 /// Concrete XLA FFI entry point for the HIP artifact owner.
 unsafe extern "C" fn rocm_kernel_handler(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
-    // SAFETY: XLA passes a valid call frame that outlives this invocation.
-    let frame = match unsafe { FfiCallFrame::from_c_api(frame) } {
-        Ok(frame) => frame,
-        Err(_) => return std::ptr::null_mut(),
-    };
-    if frame.register_metadata(FfiTypeId::UNKNOWN) || frame.stage() != FfiExecutionStage::Execution {
-        return std::ptr::null_mut();
-    }
-    match launch_rocm_kernel(&frame) {
-        Ok(()) => std::ptr::null_mut(),
-        Err(error) => match frame.api() {
-            // SAFETY: The API belongs to the invocation, which takes ownership of the returned error.
-            Ok(api) => unsafe { error.to_c_api(api) },
-            Err(_) => std::ptr::null_mut(),
-        },
+    // SAFETY: XLA supplies a call frame that outlives this invocation.
+    unsafe {
+        handle_ffi_call(frame, FfiTypeId::UNKNOWN, |frame| match frame.stage() {
+            FfiExecutionStage::Execution => launch_rocm_kernel(frame),
+            _ => Ok(()),
+        })
     }
 }
 
@@ -516,10 +541,15 @@ unsafe extern "C" fn rocm_kernel_handler(frame: *mut XLA_FFI_CallFrame) -> *mut 
 mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::{
-        Array, ArrayIrValue, ArrayOperation, ArrayType, Placeholder, ProgramBuilder, ReferenceRead, ReferenceWrite,
+        Array, ArrayIrValue, ArrayOperation, CustomCallBatching, EffectClasses, Placeholder, ProgramBuilder,
+        ReferenceRead, ReferenceWrite,
     };
-    use ryft_kernels::{Grid, KernelCallOperation, KernelDefinition, KernelOperation, kernel, whole_array_parameter};
-    use ryft_xla::{Platform, RuntimeError, RuntimeExtensions};
+    use ryft_kernels::{
+        BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelDefinition, KernelOperation, MappingExpression,
+        ParameterWindow, mapped_call, whole_array_parameter,
+    };
+    use ryft_macros::kernel;
+    use ryft_xla::{CompiledKernel, Platform, RuntimeError, RuntimeExtensions};
 
     use super::*;
 
@@ -560,12 +590,12 @@ mod tests {
     }
 
     #[test]
-    fn test_kernel_custom_call_error_from_error() {
-        let error = KernelCustomCallError::from(Error::Unavailable { message: "missing HIP runtime".into() });
+    fn test_kernel_call_error_from_error() {
+        let error = KernelCallError::from(Error::Unavailable { message: "missing HIP runtime".into() });
         assert_eq!(error.to_string(), "missing HIP runtime");
         assert!(matches!(
             error,
-            KernelCustomCallError::Platform(error) if matches!(
+            KernelCallError::Platform(error) if matches!(
                 error.downcast_ref::<Error>(),
                 Some(Error::Unavailable { message }) if message == "missing HIP runtime",
             ),
@@ -591,8 +621,8 @@ mod tests {
     #[test]
     fn test_rocm_kernel_custom_call_adapter_from_custom_call() {
         let r#type = ArrayType::new_static(DataType::F32, [256]);
-        let definition = vector::definition(&r#type, &r#type).unwrap();
-        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let vector_definition = vector::definition(&r#type, &r#type).unwrap();
+        let verified = VerifiedKernel::new(&vector_definition, 1).unwrap();
         let adapter = RocmKernelCustomCallAdapter::new(ROCM_KERNEL_CUSTOM_CALL_TARGET.to_owned());
         let artifact = artifact();
         let operation = adapter.custom_call(&verified, &artifact).unwrap();
@@ -601,6 +631,41 @@ mod tests {
         assert_eq!(restored.image(), artifact.image());
         assert_eq!(restored.launch_dimensions(), artifact.launch_dimensions());
         assert_eq!(decoded.custom_call(&verified, &restored).unwrap().to_string(), operation.to_string());
+
+        // Compiler-annotated calls pass when their identity matches `verified` and fail when mismatched or incomplete.
+        let compiled = CompiledKernel::from_output(&verified, b"configuration", &artifact, &adapter).unwrap();
+        assert_eq!(
+            RocmKernelCustomCallAdapter::from_custom_call(&verified, compiled.custom_call()).unwrap().0,
+            adapter
+        );
+        let incomplete = operation.clone().with_attribute("ryft.kernel.schema", 1i64);
+        assert!(matches!(
+            RocmKernelCustomCallAdapter::from_custom_call(&verified, &incomplete),
+            Err(KernelCallError::Invalid { message })
+                if message == "incomplete or mistyped kernel identity annotations",
+        ));
+        let other = definition();
+        let other_verified = VerifiedKernel::new(&other, 1).unwrap();
+        assert!(matches!(
+            RocmKernelCustomCallAdapter::from_custom_call(&other_verified, compiled.custom_call()),
+            Err(KernelCallError::Invalid { message })
+                if message == "kernel semantic digest differs from the verified definition",
+        ));
+
+        // Signature checks reject modified input layouts and batching policies.
+        let changed_layouts = operation.clone().with_input_layouts([None, None]);
+        assert!(matches!(
+            RocmKernelCustomCallAdapter::from_custom_call(&verified, &changed_layouts),
+            Err(KernelCallError::Invalid { message })
+                if message == "rocm custom-call signature differs from its verified kernel",
+        ));
+        let changed_batching = operation.clone().with_batching(CustomCallBatching::BroadcastAll);
+        assert!(matches!(
+            RocmKernelCustomCallAdapter::from_custom_call(&verified, &changed_batching),
+            Err(KernelCallError::Invalid { message })
+                if message == "rocm custom-call signature differs from its verified kernel",
+        ));
+
         let mut corrupted = CustomCallOperation::new(operation.target_name(), operation.output_types().to_vec());
         for (name, value) in operation.attributes() {
             if name != "ryft.rocm.sha256" {
@@ -609,7 +674,7 @@ mod tests {
         }
         let corrupted = corrupted.with_attribute("ryft.rocm.sha256", "corrupted");
         assert!(matches!(RocmKernelCustomCallAdapter::from_custom_call(&verified, &corrupted),
-            Err(KernelCustomCallError::Invalid { message })
+            Err(KernelCallError::Invalid { message })
                 if message == "rocm payload exceeds its size limit or has an invalid digest"));
     }
 
@@ -641,6 +706,56 @@ mod tests {
     }
 
     #[test]
+    fn test_rocm_kernel_custom_call_adapter_custom_call_empty_grid() {
+        // An empty parallel axis after large extents flattens to zero programs (`[1, 1, 1]`) without overflowing.
+        let r#type = ArrayType::new_static(DataType::F32, [256]);
+        let call = mapped_call(
+            Grid::new(vec![
+                GridAxis::parallel(32_768usize),
+                GridAxis::parallel(65_536usize),
+                GridAxis::parallel(0usize),
+            ])
+            .unwrap(),
+            vec![
+                (r#type.clone(), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray),
+                (r#type.clone(), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray),
+                (r#type, KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray),
+            ],
+            vec![],
+        )
+        .unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(call, |_| Ok(())).unwrap();
+        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let operation = RocmKernelCustomCallAdapter::new(ROCM_KERNEL_CUSTOM_CALL_TARGET.to_owned())
+            .custom_call(&verified, &artifact())
+            .unwrap();
+        assert!(operation.output_types().is_empty());
+    }
+
+    #[test]
+    fn test_rocm_kernel_custom_call_adapter_custom_call_rejects_empty_arrays() {
+        let empty = ArrayType::new_static(DataType::F32, [0]);
+        let r#type = ArrayType::new_static(DataType::F32, [256]);
+        let call = KernelCallOperation::new(
+            Grid::new(vec![]).unwrap(),
+            vec![
+                whole_array_parameter(empty, KernelParameterAccess::ReadOnly).unwrap(),
+                whole_array_parameter(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+                whole_array_parameter(r#type, KernelParameterAccess::ReadOnly).unwrap(),
+            ],
+        )
+        .unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(call, |_| Ok(())).unwrap();
+        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        assert!(matches!(
+            RocmKernelCustomCallAdapter::new(ROCM_KERNEL_CUSTOM_CALL_TARGET.to_owned())
+                .custom_call(&verified, &artifact()),
+            Err(KernelCallError::Invalid { message })
+                if message == "rocm pointer arguments require non-empty arrays",
+        ));
+    }
+
+    #[test]
     fn test_rocm_kernel_custom_call_adapter_custom_call_rejects_changed_grid() {
         let r#type = ArrayType::new_static(DataType::F32, [256]);
         let definition = vector::definition(&r#type, &r#type).unwrap();
@@ -649,7 +764,7 @@ mod tests {
             .unwrap();
         assert!(matches!(RocmKernelCustomCallAdapter::new(ROCM_KERNEL_CUSTOM_CALL_TARGET.to_owned())
             .custom_call(&VerifiedKernel::new(&definition, 1).unwrap(), &artifact),
-            Err(KernelCustomCallError::Invalid { message })
+            Err(KernelCallError::Invalid { message })
                 if message == "rocm artifact grid differs from the verified parallel grid"));
     }
 
@@ -675,8 +790,34 @@ mod tests {
             let result = RocmKernelCustomCallAdapter::new(ROCM_KERNEL_CUSTOM_CALL_TARGET.to_owned())
                 .custom_call(&verified, &artifact());
             assert!(matches!(result,
-                Err(KernelCustomCallError::UnsupportedEffect { effect: actual }) if actual == effect));
+                Err(KernelCallError::UnsupportedEffect { effect: actual }) if actual == effect));
         }
+
+        // Boundary assertions are also rejected even when the body itself has no assertion effect.
+        let coordinate = MappingExpression::GridCoordinate(0);
+        let call = mapped_call(
+            Grid::new(vec![GridAxis::parallel(2usize)]).unwrap(),
+            vec![(
+                ArrayType::new_static(DataType::F32, [2]),
+                KernelParameterAccess::ReadOnly,
+                ParameterWindow::ElementStarts {
+                    block_shape: vec![2],
+                    boundary: BoundaryPolicy::InBounds,
+                    starts: vec![coordinate.clone() * (MappingExpression::Constant(1) - coordinate)],
+                },
+            )],
+            vec![],
+        )
+        .unwrap();
+        let boundary_assertion: KernelDefinition = KernelDefinition::trace(call, |_| Ok(())).unwrap();
+        assert_eq!(boundary_assertion.body().effects().classes(), EffectClasses::NONE);
+        let verified = VerifiedKernel::new(&boundary_assertion, 2).unwrap();
+        assert_eq!(verified.boundary_effects(), EffectClasses::single(EffectClass::OrderedAssertion));
+        assert!(matches!(
+            RocmKernelCustomCallAdapter::new(ROCM_KERNEL_CUSTOM_CALL_TARGET.to_owned())
+                .custom_call(&verified, &artifact()),
+            Err(KernelCallError::UnsupportedEffect { effect: EffectClass::OrderedAssertion }),
+        ));
     }
 
     #[test]
@@ -684,13 +825,14 @@ mod tests {
         let definition = definition();
         let verified = VerifiedKernel::new(&definition, 1).unwrap();
         let adapter = RocmKernelCustomCallAdapter::new(ROCM_KERNEL_CUSTOM_CALL_TARGET.to_owned());
-        assert!(matches!(adapter.custom_call(&verified, &artifact()), Err(KernelCustomCallError::Invalid { message })
+        assert!(matches!(adapter.custom_call(&verified, &artifact()), Err(KernelCallError::Invalid { message })
             if message == "rocm custom call adapter requires specialized prefetch and no read-write aliases"));
     }
 
     #[test]
     fn test_runtime_provider() {
-        let provider = runtime_provider();
+        // SAFETY: This test only inspects the provider or requests initialization on the CPU.
+        let provider = unsafe { runtime_provider() };
         assert_eq!(provider.identifier(), ROCM_KERNEL_CUSTOM_CALL_TARGET);
         let extensions = RuntimeExtensions::new().with_provider(provider).unwrap();
         assert!(extensions.identifiers().any(|identifier| identifier == ROCM_KERNEL_CUSTOM_CALL_TARGET));
@@ -699,11 +841,12 @@ mod tests {
     #[test]
     fn test_runtime_provider_initialize() {
         let client = Platform::Cpu.client(None).unwrap();
-        let provider = runtime_provider();
+        // SAFETY: This test only inspects the provider or requests initialization on the CPU.
+        let provider = unsafe { runtime_provider() };
         assert!(matches!(
             provider.initialize(client, &RuntimeRequirement::builtin(ROCM_KERNEL_CUSTOM_CALL_TARGET)),
-            Err(XlaError::KernelCall(KernelCustomCallError::Invalid { message }))
-                if message == "rocm artifact calls require a rocm platform",
+            Err(XlaError::Runtime(RuntimeError::UnsupportedPlatform { identifier, platform }))
+                if identifier == ROCM_KERNEL_CUSTOM_CALL_TARGET && platform == "cpu",
         ));
         let requirement = RuntimeRequirement::new(ROCM_KERNEL_CUSTOM_CALL_TARGET, 2).unwrap();
         assert!(matches!(provider.initialize(client, &requirement),
@@ -726,10 +869,15 @@ mod tests {
             input_count: 1,
             output_count: 0,
         };
-        assert!(matches!(envelope.artifact(), Err(KernelCustomCallError::Invalid { message })
+        assert!(matches!(envelope.artifact(), Err(KernelCallError::Invalid { message })
             if message == "rocm buffer bindings do not follow canonical declaration order"));
+        envelope.argument_bindings = vec![RocmKernelBufferBinding::Input(0)];
+        envelope.parameter_types = vec![("F32".into(), vec![0])];
+        assert!(matches!(envelope.artifact(), Err(KernelCallError::Invalid { message })
+            if message == "rocm pointer arguments require non-empty arrays"));
+        envelope.parameter_types = vec![("F32".into(), vec![256])];
         envelope.version = 2;
-        assert!(matches!(envelope.artifact(), Err(KernelCustomCallError::Invalid { message })
+        assert!(matches!(envelope.artifact(), Err(KernelCallError::Invalid { message })
             if message == "invalid rocm custom call schema or parameter count"));
     }
 }

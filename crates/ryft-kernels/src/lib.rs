@@ -288,11 +288,13 @@ pub use calls::{
     SerializedKernelCallOperation, SerializedKernelParameter,
 };
 pub use compilation::{
-    KERNEL_ADMISSION_SHA256, KernelAdmissionError, KernelCompilationError, KernelCompiler, KernelSchedule,
-    VerifiedKernel, kernel_lowering_sha256,
+    KernelAdmissionError, KernelCompilationError, KernelCompiler, KernelSchedule, VerifiedKernel,
+    lowering_sources_sha256,
 };
 pub use grids::{Grid, GridAxis, GridError, GridExecution, GridPoints, SerializedGridAxis};
-pub use indexing::{TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, TileLoadOperation, TileStoreOperation};
+pub use indexing::{
+    TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, TileLoadOperation, TileLoadWindowError, TileStoreOperation,
+};
 pub use initialization::{KernelInitializationError, validate_kernel_initialization};
 pub use interpretation::{
     DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS, DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_STEPS, KernelDebugOptions,

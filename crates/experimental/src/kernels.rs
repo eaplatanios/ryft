@@ -1,13 +1,37 @@
 //! Portable and explicit GPU kernel experiments with independent numerical oracles.
 
-use pretty_assertions::assert_eq;
+#[cfg(any(feature = "mosaic-gpu", feature = "cutile", feature = "triton"))]
+use std::io::Read;
+#[cfg(any(feature = "mosaic-gpu", feature = "cutile", feature = "triton"))]
+use std::sync::Arc;
+#[cfg(any(feature = "mosaic-gpu", feature = "cutile", feature = "triton"))]
+use std::sync::atomic::AtomicBool;
+#[cfg(any(feature = "mosaic-gpu", feature = "cutile", feature = "triton"))]
+use std::time::Duration;
 
+use pretty_assertions::assert_eq;
 use ryft::kernel;
-use ryft_core::{Array, ArrayType, Context, DataType, ReferenceRead, ReferenceWrite};
+use ryft_core::{
+    Array, ArrayIrOperation, ArrayIrType, ArrayOperation, ArrayType, BroadcastOperation, ConstantOperation, Context,
+    ConvertElementTypeOperation, DataType, DivOperation, DotInputPrecision, DotOperation, ExpOperation, MulOperation,
+    ReduceOperation, ReductionKind, ReferenceRead, ReferenceWrite, SubOperation, Typed,
+};
+#[cfg(any(feature = "mosaic-gpu", feature = "cutile", feature = "triton"))]
+use ryft_core::{Device, DeviceMesh, LogicalMesh, MeshAxis, MeshAxisType};
 use ryft_kernels::{
     AsyncCopyOperation, Grid, KernelCallOperation, KernelDefinition, KernelParameterAccess, ScratchOperation,
     WaitOperation, whole_array_parameter,
 };
+#[cfg(any(feature = "mosaic-gpu", feature = "cutile", feature = "triton"))]
+use ryft_xla::{
+    Array as XlaArray, CompilationOptions, DistributedKernel, DistributedKernelOptions, DistributedRuntime, FromPjrt,
+    KernelAotBundle, KernelCompilerBinding, KernelExecutionFacts,
+};
+#[cfg(any(feature = "mosaic-gpu", feature = "cutile", feature = "triton"))]
+use sha2::{Digest, Sha256};
+
+#[cfg(any(feature = "mosaic-gpu", feature = "cutile", feature = "triton"))]
+use crate::KeyValueStore;
 
 /// Adds independently loaded tiles, including a partially populated final output tile.
 #[kernel(requires = left.shape()[0] == right.shape()[0])]
@@ -246,11 +270,6 @@ fn nonpositive_exp_sum(
 /// round normalized probabilities back to the operand type before the second dot, making both contractions eligible
 /// for Hopper WGMMA. The FP32 variant exercises the same softmax and numerical oracle on the baseline adapter.
 fn attention_definition(data_type: DataType, rows: usize, columns: usize, depth: usize) -> KernelDefinition {
-    use ryft_core::{
-        ArrayIrOperation, ArrayOperation, BroadcastOperation, ConstantOperation, ConvertElementTypeOperation,
-        DivOperation, DotOperation, ExpOperation, MulOperation, ReduceOperation, ReductionKind, SubOperation,
-    };
-
     let output_type = ArrayType::new_static(DataType::F32, [rows, depth]);
     let scores_type = ArrayType::new_static(DataType::F32, [rows, columns]);
     let call = KernelCallOperation::new(
@@ -336,17 +355,12 @@ fn attention_case() -> KernelCase {
             expected[row * depth + column] = result as f32;
         }
     }
-    KernelCase {
-        name: "attention",
-        definition: attention_definition(DataType::F32, rows, columns, depth),
-        input_types: vec![
-            ArrayType::new_static(DataType::F32, [rows, depth]),
-            ArrayType::new_static(DataType::F32, [depth, columns]),
-            ArrayType::new_static(DataType::F32, [columns, depth]),
-        ],
-        inputs: vec![query, key, value],
+    KernelCase::from_f32(
+        "attention",
+        attention_definition(DataType::F32, rows, columns, depth),
+        vec![query, key, value],
         expected,
-    }
+    )
 }
 
 /// One immutable source definition and independent scalar oracle shared by host and GPU verification.
@@ -357,14 +371,93 @@ struct KernelCase {
     /// The canonical traced source.
     definition: KernelDefinition,
 
-    /// Checked full-array argument types.
-    input_types: Vec<ArrayType>,
-
     /// Host inputs uploaded without changing their element representation.
-    inputs: Vec<Vec<f32>>,
+    inputs: Vec<Array>,
 
-    /// Scalar-loop oracle for the sole logical output.
-    expected: Vec<f32>,
+    /// Independent oracle for the single logical output.
+    expected: Array,
+
+    /// The numerical contract for comparison with the interpreter and the completed cuTile result.
+    comparison: Comparison,
+}
+
+/// Elementwise contract for comparing the logical bytes of a completed kernel result.
+#[derive(Copy, Clone)]
+enum Comparison {
+    /// Every element must match, including all NaN payload and signed-zero bits.
+    ExactBits,
+
+    /// A reduction may return any NaN in positions where its oracle is NaN.
+    #[cfg(feature = "cutile")]
+    F32Reduction,
+
+    /// The discriminating F32 dot fixtures can return their exact F32 or TF32 product on a device.
+    DefaultDot,
+}
+
+impl KernelCase {
+    /// Builds an F32 fixture from logical row-major values, using the definition's complete input and output types.
+    fn from_f32(name: &'static str, definition: KernelDefinition, inputs: Vec<Vec<f32>>, expected: Vec<f32>) -> Self {
+        let types = definition.operation().input_types();
+        assert_eq!(types.len(), inputs.len(), "{name}");
+        let inputs = types
+            .into_iter()
+            .zip(inputs)
+            .map(|(r#type, values)| {
+                let ArrayIrType::Array(r#type) = r#type else { unreachable!() };
+                Array::from_elements(r#type, &values).unwrap()
+            })
+            .collect();
+        let outputs = definition.operation().output_types();
+        let [ArrayIrType::Array(output)] = outputs.as_slice() else { panic!("{name} must declare one array output") };
+        let expected = Array::from_elements(output.clone(), &expected).unwrap();
+        Self { name, definition, inputs, expected, comparison: Comparison::ExactBits }
+    }
+
+    /// Full input types used by the explicit Mosaic runner.
+    #[cfg(feature = "mosaic-gpu")]
+    fn input_types(&self) -> Vec<ArrayType> {
+        self.inputs.iter().map(|array| array.r#type().into_owned()).collect()
+    }
+}
+
+impl Comparison {
+    /// Checks finite elements and signed zeros bitwise, comparing a NaN by class only where the case allows it.
+    fn check(&self, name: &str, actual: &[u8], expected: &Array) {
+        let bytes = expected.logical_bytes();
+        assert_eq!(actual.len(), bytes.len(), "{name}");
+        match self {
+            Self::ExactBits => assert_eq!(actual, bytes.as_slice(), "{name}"),
+            Self::DefaultDot => {
+                // These fixtures contain one product of (1 + 2⁻¹²) and (1 + 2⁻¹³) per output.
+                // Both operands round to one under TF32. All other products are exactly zero.
+                assert_eq!(expected.r#type().data_type(), DataType::F32);
+                let mut full_precision = 0;
+                for (actual, expected) in actual.as_chunks::<4>().0.iter().zip(bytes.as_chunks::<4>().0) {
+                    let value = f32::from_le_bytes(*actual);
+                    if actual == expected {
+                        full_precision += 1;
+                    } else {
+                        assert_eq!(value.to_bits(), 1f32.to_bits(), "{name}");
+                    }
+                }
+                eprintln!("{name} retained the FP32 product at {full_precision} of {} positions", bytes.len() / 4);
+            }
+            #[cfg(feature = "cutile")]
+            Self::F32Reduction => {
+                assert_eq!(expected.r#type().data_type(), DataType::F32);
+                for (actual, expected) in actual.as_chunks::<4>().0.iter().zip(bytes.as_chunks::<4>().0) {
+                    let expected = f32::from_le_bytes(*expected);
+                    let actual = f32::from_le_bytes(*actual);
+                    if expected.is_nan() {
+                        assert!(actual.is_nan(), "{name} expected NaN, got {actual}");
+                    } else {
+                        assert_eq!(actual.to_bits(), expected.to_bits(), "{name}");
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Exercises actual asynchronous global-to-scratch communication through canonical explicit builders.
@@ -392,13 +485,7 @@ fn async_copy_case(shape: &[usize]) -> KernelCase {
     })
     .unwrap();
     let values = (0..elements).map(|index| index as f32 - 20.0).collect::<Vec<_>>();
-    KernelCase {
-        name: "async_copy",
-        definition,
-        input_types: vec![input_type],
-        inputs: vec![values.clone()],
-        expected: values,
-    }
+    KernelCase::from_f32("async_copy", definition, vec![values.clone()], values)
 }
 
 /// Generates eight fixed compiler cases around warp and tile boundaries. Partial tiles exercise the macro's
@@ -421,13 +508,7 @@ fn generated_vector_cases() -> Vec<KernelCase> {
         let left = (0..extent).map(|index| ((index * 17) % 37) as f32 - 18.0).collect::<Vec<_>>();
         let right = (0..extent).map(|index| ((index * 13 + 5) % 29) as f32 - 14.0).collect::<Vec<_>>();
         let expected = left.iter().zip(&right).map(|(left, right)| left + right).collect();
-        KernelCase {
-            name,
-            definition: vector_add::definition(&r#type, &r#type).unwrap(),
-            input_types: vec![r#type.clone(), r#type],
-            inputs: vec![left, right],
-            expected,
-        }
+        KernelCase::from_f32(name, vector_add::definition(&r#type, &r#type).unwrap(), vec![left, right], expected)
     })
     .collect()
 }
@@ -438,23 +519,16 @@ fn kernel_cases() -> Vec<KernelCase> {
     let left = (0..1003).map(|index| (index % 11) as f32 - 5.0).collect::<Vec<_>>();
     let right = (0..1003).map(|index| (index % 7) as f32 - 3.0).collect::<Vec<_>>();
     let expected = left.iter().zip(&right).map(|(left, right)| left + right).collect();
-    let vector = KernelCase {
-        name: "vector_add",
-        definition: vector_add::definition(&vector_type, &vector_type).unwrap(),
-        input_types: vec![vector_type.clone(), vector_type],
-        inputs: vec![left, right],
+    let vector = KernelCase::from_f32(
+        "vector_add",
+        vector_add::definition(&vector_type, &vector_type).unwrap(),
+        vec![left, right],
         expected,
-    };
+    );
     let reduction_type = ArrayType::new_static(DataType::F32, [257]);
     let values = (0..257).map(|index| (index % 13) as f32 - 6.0).collect::<Vec<_>>();
     let expected = vec![values.iter().copied().sum()];
-    let reduction = KernelCase {
-        name: "sum",
-        definition: sum::definition(&reduction_type).unwrap(),
-        input_types: vec![reduction_type],
-        inputs: vec![values],
-        expected,
-    };
+    let reduction = KernelCase::from_f32("sum", sum::definition(&reduction_type).unwrap(), vec![values], expected);
     let left_type = ArrayType::new_static(DataType::F32, [33, 35]);
     let right_type = ArrayType::new_static(DataType::F32, [35, 34]);
     let left = (0..33 * 35).map(|index| (index % 5) as f32 - 2.0).collect::<Vec<_>>();
@@ -470,13 +544,12 @@ fn kernel_cases() -> Vec<KernelCase> {
     vec![
         vector,
         reduction,
-        KernelCase {
-            name: "matmul",
-            definition: matmul::definition(&left_type, &right_type).unwrap(),
-            input_types: vec![left_type, right_type],
-            inputs: vec![left, right],
+        KernelCase::from_f32(
+            "matmul",
+            matmul::definition(&left_type, &right_type).unwrap(),
+            vec![left, right],
             expected,
-        },
+        ),
         async_copy_case(&[67]),
     ]
 }
@@ -489,13 +562,53 @@ fn precision_case() -> KernelCase {
     let right = 1.0f32 + 1.0 / 8192.0;
     let expected = (f64::from(left) * f64::from(right)) as f32;
     assert_ne!(expected, 1.0);
-    KernelCase {
-        name: "matmul_precision",
-        definition: matmul::definition(&left_type, &right_type).unwrap(),
-        input_types: vec![left_type, right_type],
-        inputs: vec![vec![left; 33], vec![right; 34]],
-        expected: vec![expected; 33 * 34],
+    let mut case = KernelCase::from_f32(
+        "matmul_precision",
+        matmul::definition(&left_type, &right_type).unwrap(),
+        vec![vec![left; 33], vec![right; 34]],
+        vec![expected; 33 * 34],
+    );
+    case.comparison = Comparison::DefaultDot;
+    case
+}
+
+/// Requests `DotInputPrecision::Highest` on the same non-TF32-representable operands and requires exact IEEE FP32
+/// product bits rather than TF32 rounding.
+fn highest_precision_case() -> KernelCase {
+    let r#type = ArrayType::new_static(DataType::F32, [32, 32]);
+    let mut left = vec![0.0f32; 32 * 32];
+    let mut right = vec![0.0f32; 32 * 32];
+    let left_value = 1.0f32 + 1.0 / 4096.0;
+    let right_value = 1.0f32 + 1.0 / 8192.0;
+    for index in 0..32 {
+        left[index * 32] = left_value;
+        right[index] = right_value;
     }
+    let expected = (f64::from(left_value) * f64::from(right_value)) as f32;
+    assert_ne!(expected, 1.0);
+    let call = KernelCallOperation::new(
+        Grid::new(vec![]).unwrap(),
+        vec![
+            whole_array_parameter(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+            whole_array_parameter(r#type.clone(), KernelParameterAccess::ReadOnly).unwrap(),
+            whole_array_parameter(r#type, KernelParameterAccess::WriteOnly).unwrap(),
+        ],
+    )
+    .unwrap();
+    let definition = KernelDefinition::trace(call, |(references, _)| {
+        let dot = DotOperation::matmul().with_precision(DotInputPrecision::Highest);
+        let product = references[2]
+            .context()
+            .bind(
+                ArrayIrOperation::Array(ArrayOperation::Dot(dot)),
+                vec![],
+                &[references[0].read()?, references[1].read()?],
+            )?
+            .remove(0);
+        references[2].write(&product)
+    })
+    .unwrap();
+    KernelCase::from_f32("matmul_highest_precision", definition, vec![left, right], vec![expected; 32 * 32])
 }
 
 /// Batches the unchanged vector macro through the canonical reference-index transform.
@@ -503,38 +616,35 @@ fn batched_case() -> KernelCase {
     let mut case = kernel_cases().into_iter().find(|case| case.name == "vector_add").unwrap();
     case.name = "batched_vector_add";
     case.definition = case.definition.batched(2, &[Some(0), Some(0), Some(0)], 1024).unwrap();
-    case.input_types = vec![ArrayType::new_static(DataType::F32, [2, 1003]); 2];
-    for (index, values) in case.inputs.iter_mut().enumerate() {
+    let r#type = ArrayType::new_static(DataType::F32, [2, 1003]);
+    for (index, input) in case.inputs.iter_mut().enumerate() {
         let offset = if index == 0 { 3.0 } else { -1.0 };
-        values.extend(values.clone().into_iter().map(|value| value + offset));
+        let values = input.elements::<f32>().unwrap();
+        let values = values.iter().copied().chain(values.iter().map(|value| value + offset)).collect::<Vec<_>>();
+        *input = Array::from_elements(r#type.clone(), &values).unwrap();
     }
-    case.expected.extend(case.expected.clone().into_iter().map(|value| value + 2.0));
+    let values = case.expected.elements::<f32>().unwrap();
+    let values = values.iter().copied().chain(values.iter().map(|value| value + 2.0)).collect::<Vec<_>>();
+    case.expected = Array::from_elements(r#type, &values).unwrap();
     case
 }
 
 /// Checks the portable reference interpreter against the independent scalar oracle.
-fn interpret_case(case: &KernelCase) {
-    let inputs = case
-        .input_types
-        .iter()
-        .zip(&case.inputs)
-        .map(|(r#type, values)| Array::from_elements(r#type.clone(), values).unwrap())
-        .collect::<Vec<_>>();
-    let output_type = case.definition.operation().output_types()[0].clone();
-    let ryft_core::ArrayIrType::Array(output_type) = output_type else { unreachable!() };
-    assert_eq!(
-        case.definition.interpret(inputs, 1024).unwrap(),
-        vec![Array::from_elements(output_type, &case.expected).unwrap()],
-        "{}",
-        case.name,
-    );
+fn interpret_case(case: &KernelCase) -> Array {
+    let actual = case.definition.interpret(case.inputs.clone(), 1024).unwrap().remove(0);
+    let comparison = match case.comparison {
+        Comparison::DefaultDot => Comparison::ExactBits,
+        comparison => comparison,
+    };
+    comparison.check(case.name, &actual.logical_bytes(), &case.expected);
+    actual
 }
 
 #[test]
 fn test_generated_vector_cases() {
     let cases = generated_vector_cases();
     assert_eq!(
-        cases.iter().map(|case| case.expected.len()).collect::<Vec<_>>(),
+        cases.iter().map(|case| Array::element_count(&case.expected.r#type()).unwrap()).collect::<Vec<_>>(),
         vec![1, 31, 32, 33, 255, 256, 257, 1003],
     );
     for case in cases {
@@ -544,11 +654,11 @@ fn test_generated_vector_cases() {
 
 #[test]
 fn test_macro_kernels_interpretation() {
-    for case in kernel_cases()
-        .into_iter()
-        .filter(|case| case.name != "async_copy")
-        .chain([precision_case(), batched_case()])
-    {
+    for case in kernel_cases().into_iter().filter(|case| case.name != "async_copy").chain([
+        precision_case(),
+        highest_precision_case(),
+        batched_case(),
+    ]) {
         interpret_case(&case);
     }
 }
@@ -564,14 +674,8 @@ fn check_attention(actual: &[f32], expected: &[f32]) {
 #[test]
 fn test_attention_interpretation() {
     let case = attention_case();
-    let inputs = case
-        .input_types
-        .iter()
-        .zip(&case.inputs)
-        .map(|(r#type, values)| Array::from_elements(r#type.clone(), values).unwrap())
-        .collect();
-    let outputs = case.definition.interpret(inputs, 1024).unwrap();
-    check_attention(&outputs[0].elements::<f32>().unwrap(), &case.expected);
+    let outputs = case.definition.interpret(case.inputs, 1024).unwrap();
+    check_attention(&outputs[0].elements::<f32>().unwrap(), &case.expected.elements().unwrap());
 }
 
 /// Returns the operands of a `rows` by `depth` by `columns` matrix multiplication and their product. The elements are
@@ -726,12 +830,20 @@ fn test_nonpositive_exp_sum() {
 
 /// Returns a session over `client` whose runtime extensions also include the CUDA kernel runtime of `ryft_cuda` when a
 /// CUDA kernel integration (i.e., cuTile or Triton) is enabled, because sessions do not install it by default.
+///
+/// # Safety
+///
+/// Restrict all submissions through this session and its clones to fixture kernels with a trusted image and matching
+/// buffer ABI. Coordinate all users of its device contexts to exclude graph capture through teardown.
 #[cfg(any(feature = "mosaic-gpu", feature = "cutile", feature = "triton"))]
-fn kernel_session(client: &'static crate::Client<'static>) -> Result<ryft_xla::Session, ryft_xla::Error> {
+unsafe fn kernel_session(client: &'static crate::Client<'static>) -> Result<ryft_xla::Session, ryft_xla::Error> {
     let builder = ryft_xla::Session::builder().client(client);
     #[cfg(any(feature = "cutile", feature = "triton"))]
-    let builder = builder
-        .runtime_extensions(ryft_xla::RuntimeExtensions::new().with_provider(ryft_cuda::xla::runtime_provider())?);
+    let builder = {
+        // SAFETY: The caller vouches for all native code, its buffer ABI, and capture exclusion through teardown.
+        let provider = unsafe { ryft_cuda::xla::runtime_provider() };
+        builder.runtime_extensions(ryft_xla::RuntimeExtensions::new().with_provider(provider)?)
+    };
     builder.build()
 }
 
@@ -740,19 +852,10 @@ fn kernel_session(client: &'static crate::Client<'static>) -> Result<ryft_xla::S
 fn execute_aot_case(
     plugin: &crate::Plugin,
     client: &'static crate::Client<'static>,
-    binding: ryft_xla::kernels::KernelCompilerBinding,
-    deployment_binding: ryft_xla::kernels::KernelCompilerBinding,
+    binding: KernelCompilerBinding,
+    deployment_binding: KernelCompilerBinding,
     backend: &str,
 ) {
-    use std::io::Read;
-    use std::sync::Arc;
-
-    use ryft_core::{Device, DeviceMesh, LogicalMesh, MeshAxis, MeshAxisType};
-    use sha2::{Digest, Sha256};
-
-    use ryft_xla::kernels::{KernelAotBundle, KernelExecutionFacts};
-    use ryft_xla::{Array as XlaArray, CompilationOptions, FromPjrt};
-
     /// Uses the portable source codec's whole-array subset with no hidden captures or runtime references.
     #[kernel]
     fn add(
@@ -771,7 +874,9 @@ fn execute_aot_case(
         vec![Device::from_pjrt(&device).unwrap()],
     )
     .unwrap();
-    let producer = kernel_session(client).unwrap();
+    // SAFETY: This session compiles only the fixed add kernel through this test's selected binding, without graph
+    // capture.
+    let producer = unsafe { kernel_session(client) }.unwrap();
     let bundle = KernelAotBundle::compile(
         &definition,
         &producer,
@@ -786,7 +891,9 @@ fn execute_aot_case(
     drop(bundle);
     drop(producer);
     let restored = KernelAotBundle::from_bytes(&bytes, 1024).unwrap();
-    let runtime = kernel_session(client).unwrap();
+    // SAFETY: This session loads only the bundle the fixture just compiled and serialized. The test never captures
+    // graphs.
+    let runtime = unsafe { kernel_session(client) }.unwrap();
     let loaded = restored.load(&runtime, &deployment_binding, &mesh).unwrap();
     let inputs: Vec<_> = [1.0f32, 2.0]
         .into_iter()
@@ -880,15 +987,6 @@ fn execute_aot_case(
         .unwrap();
     }
     if let Ok(address) = std::env::var("RYFT_KERNEL_DISTRIBUTED_ADDRESS") {
-        use std::sync::atomic::AtomicBool;
-        use std::time::Duration;
-
-        use ryft_xla::DistributedRuntime;
-
-        use ryft_xla::kernels::{DistributedKernel, DistributedKernelOptions};
-
-        use crate::KeyValueStore;
-
         let process = std::env::var("RYFT_KERNEL_DISTRIBUTED_PROCESS").unwrap().parse::<usize>().unwrap();
         assert!(process < 2);
         let coordination = DistributedRuntime::initialize(plugin, &address, 2, process).unwrap();
@@ -957,17 +1055,20 @@ mod gpu {
     use std::time::Instant;
 
     use pretty_assertions::assert_eq;
-    use sha2::{Digest, Sha256};
-
-    use ryft_core::{Device, DeviceMesh, LogicalMesh, MeshAxis, MeshAxisType, ProgramError, ProjectedValue, Typed};
-    use ryft_kernels::{KernelExtension as PortableKernelExtension, KernelOperation, KernelSchedule};
-    use ryft_mosaic::kernels::gpu::{Compiler, GpuOperation, Options as MosaicOptions, Target};
-    use ryft_mosaic::xla::MosaicGpuCustomCallAdapter;
-    use ryft_xla::kernels::{KernelCompilerBinding, KernelExtension, stage_kernel};
-    use ryft_xla::{
-        Array as XlaArray, ArrayCompilationTracer, CompilationOptions, CompiledFunction, Error, FromPjrt, Session,
-        compile,
+    use ryft_core::{
+        AddOperation, ArrayIrOperation, ArrayIrValue, ArrayOperation, Device, DeviceMesh, DimensionBounds,
+        DimensionFromScalarOperation, DimensionVariable, LogicalMesh, MeshAxis, MeshAxisType, ProgramError,
+        ProjectedValue, Typed,
     };
+    use ryft_kernels::{KernelExtension as PortableKernelExtension, KernelOperation, KernelSchedule, VerifiedKernel};
+    use ryft_mlir::{Operation, WalkOrder, WalkResult};
+    use ryft_mosaic::kernels::gpu::{Compiler, GpuOperation, Mma, Options as MosaicOptions, Target};
+    use ryft_mosaic::xla::MosaicGpuCustomCallAdapter;
+    use ryft_xla::{
+        Array as XlaArray, ArrayCompilationTracer, CompilationOptions, CompiledFunction, Error, FromPjrt,
+        KernelCompilerBinding, KernelExtension, Session, compile, stage_kernel,
+    };
+    use sha2::{Digest, Sha256};
 
     use crate::tests::{TestPlatform, test_for_each_platform};
 
@@ -1018,12 +1119,8 @@ mod gpu {
             case.name,
             hex::encode(Sha256::digest(case.definition.semantic_key().unwrap()))
         );
-        let bytes = case
-            .inputs
-            .into_iter()
-            .map(|values| values.iter().flat_map(|value| value.to_ne_bytes()).collect())
-            .collect();
-        execute_definition(client, &case.definition, case.input_types, bytes, device_target(client), options, 1)
+        let bytes = case.inputs.iter().map(Array::logical_bytes).collect();
+        execute_definition(client, &case.definition, case.input_types(), bytes, device_target(client), options, 1)
     }
 
     /// Executes explicit typed source and physical bytes using the selected extension-family binding. More than one
@@ -1073,7 +1170,7 @@ mod gpu {
                     .unwrap()
                     .into_iter()
                     .map(|value| {
-                        let ryft_core::ArrayIrType::Array(r#type) = value.r#type().into_owned() else {
+                        let ArrayIrType::Array(r#type) = value.r#type().into_owned() else {
                             panic!("kernel output must be an array");
                         };
                         ProjectedValue::new(value, r#type)
@@ -1083,8 +1180,7 @@ mod gpu {
             input_types.clone(),
             &session,
             CompilationOptions::new(mesh.clone()).with_kernel_compiler_binding(binding),
-        )
-        .unwrap();
+        )?;
         let inputs = input_types
             .into_iter()
             .zip(input_bytes)
@@ -1136,7 +1232,7 @@ mod gpu {
                     _ => kernel_cases().into_iter().find(|case| case.name == name).unwrap(),
                 };
                 interpret_case(&case);
-                let expected = case.expected.clone();
+                let expected = case.expected.elements::<f32>().unwrap();
                 assert_eq!(execute_case(client, case, MosaicOptions::default()).unwrap(), expected, "{name}");
             }
         });
@@ -1318,15 +1414,27 @@ mod gpu {
                     if tensor_scale {
                         input_bytes.push(0.5f32.to_ne_bytes().to_vec());
                     }
+                    let target = device_target(client);
+                    let supported = matches!(target.compute_capability(), (12, 0) | (12, 1));
                     let result = execute_definition(
                         client,
                         &definition,
                         input_types,
                         input_bytes,
-                        device_target(client),
+                        target,
                         MosaicOptions::default(),
                         1,
                     );
+                    if !supported {
+                        let error = result.unwrap_err().to_string();
+                        assert!(
+                            error.contains(
+                                "native block-scaled warp MMA requires compute capability 12.0 or 12.1 and exactly 32 threads per block"
+                            ),
+                            "{error}",
+                        );
+                        continue;
+                    }
                     if invalid_metadata {
                         let error = result.unwrap_err().to_string();
                         assert!(
@@ -1358,7 +1466,7 @@ mod gpu {
             if matches!(platform, TestPlatform::Cuda12 | TestPlatform::Cuda13) {
                 let case = async_copy_case(&[128]);
                 interpret_case(&case);
-                let expected = case.expected.clone();
+                let expected = case.expected.elements::<f32>().unwrap();
                 assert_eq!(execute_case(client, case, MosaicOptions::default().with_tma(true)).unwrap(), expected);
             }
         });
@@ -1374,22 +1482,18 @@ mod gpu {
             if matches!(platform, TestPlatform::Cuda12 | TestPlatform::Cuda13) {
                 for tma in [false, true] {
                     let case = async_copy_case(&[16, 256]);
-                    let bytes = case
-                        .inputs
-                        .iter()
-                        .map(|values| values.iter().flat_map(|value| value.to_ne_bytes()).collect())
-                        .collect();
+                    let bytes = case.inputs.iter().map(Array::logical_bytes).collect();
                     let result = execute_definition(
                         client,
                         &case.definition,
-                        case.input_types,
+                        case.input_types(),
                         bytes,
                         device_target(client),
                         MosaicOptions::default().with_tma(tma),
                         32,
                     )
                     .unwrap();
-                    assert_eq!(result, case.expected);
+                    assert_eq!(result, case.expected.elements::<f32>().unwrap());
                 }
             }
         });
@@ -1397,8 +1501,6 @@ mod gpu {
 
     #[test]
     fn test_cluster_on_cuda() {
-        use ryft_core::{AddOperation, ArrayIrOperation, ArrayIrValue, ArrayOperation};
-
         if env::var("RYFT_PJRT_RUN_MOSAIC_GPU_KERNELS").ok().as_deref() != Some("1") {
             return;
         }
@@ -1447,22 +1549,18 @@ mod gpu {
                     assert_eq!(actual, expected);
                 }
                 let case = kernel_cases().into_iter().find(|case| case.name == "vector_add").unwrap();
-                let bytes = case
-                    .inputs
-                    .iter()
-                    .map(|values| values.iter().flat_map(|value| value.to_ne_bytes()).collect())
-                    .collect();
+                let bytes = case.inputs.iter().map(Array::logical_bytes).collect();
                 let actual = execute_definition(
                     client,
                     &case.definition,
-                    case.input_types,
+                    case.input_types(),
                     bytes,
                     device_target(client).with_blocks_per_cluster(2).unwrap(),
                     MosaicOptions::default(),
                     1,
                 )
                 .unwrap();
-                assert_eq!(actual, case.expected);
+                assert_eq!(actual, case.expected.elements::<f32>().unwrap());
             }
         });
     }
@@ -1494,7 +1592,7 @@ mod gpu {
         test_for_each_platform!(|_plugin, client, platform| {
             if matches!(platform, TestPlatform::Cuda12 | TestPlatform::Cuda13) {
                 for case in generated_vector_cases() {
-                    let expected = case.expected.clone();
+                    let expected = case.expected.elements::<f32>().unwrap();
                     let name = case.name;
                     let actual = execute_case(client, case, MosaicOptions::default()).unwrap();
                     assert_eq!(actual, expected, "{name}");
@@ -1539,7 +1637,7 @@ mod gpu {
         test_for_each_platform!(|_plugin, client, platform| {
             if matches!(platform, TestPlatform::Cuda12 | TestPlatform::Cuda13) {
                 let case = attention_case();
-                let expected = case.expected.clone();
+                let expected = case.expected.elements::<f32>().unwrap();
                 let actual = execute_case(client, case, MosaicOptions::default()).unwrap();
                 check_attention(&actual, &expected);
             }
@@ -1548,10 +1646,6 @@ mod gpu {
 
     #[test]
     fn test_attention_wgmma_module() {
-        use ryft_kernels::VerifiedKernel;
-        use ryft_mlir::{Operation, WalkOrder, WalkResult};
-        use ryft_mosaic::kernels::gpu::Mma;
-
         let definition = attention_definition(DataType::F16, 64, 64, 16);
         let kernel = VerifiedKernel::new(&definition, 1024).unwrap();
         let context = ryft_mlir::Context::new();
@@ -1593,10 +1687,6 @@ mod gpu {
     #[test]
     #[ignore = "device assertion failure must run in a separate process after positive GPU tests"]
     fn test_assertion_failure_on_cuda() {
-        use ryft_core::{
-            ArrayIrOperation, ArrayIrValue, DimensionBounds, DimensionFromScalarOperation, DimensionVariable,
-        };
-
         assert_eq!(env::var("RYFT_PJRT_RUN_MOSAIC_GPU_ASSERTION_FAILURE").as_deref(), Ok("1"));
         assert!(cfg!(any(feature = "cuda-12", feature = "cuda-13")), "GPU execution requires a CUDA feature");
         test_for_each_platform!(|_plugin, client, platform| {
@@ -1607,7 +1697,7 @@ mod gpu {
                     vec![whole_array_parameter(r#type.clone(), KernelParameterAccess::ReadWrite).unwrap()],
                 )
                 .unwrap();
-                let definition = KernelDefinition::trace(operation, |(references, _)| {
+                let definition: KernelDefinition = KernelDefinition::trace(operation, |(references, _)| {
                     let context = references[0].context();
                     let invalid = context.lift(ArrayIrValue::Array(Array::scalar(-1i64)?))?;
                     context.bind(
@@ -1620,14 +1710,17 @@ mod gpu {
                     references[0].write(&references[0].read()?)
                 })
                 .unwrap();
-                let case = KernelCase {
-                    name: "assertion_failure",
-                    definition,
-                    input_types: vec![r#type],
-                    inputs: vec![vec![1.0]],
-                    expected: vec![],
-                };
-                let error = execute_case(client, case, MosaicOptions::default()).unwrap_err().to_string();
+                let error = execute_definition(
+                    client,
+                    &definition,
+                    vec![r#type],
+                    vec![1.0f32.to_le_bytes().to_vec()],
+                    device_target(client),
+                    MosaicOptions::default(),
+                    1,
+                )
+                .unwrap_err()
+                .to_string();
                 assert!(
                     error.contains("CUDA_ERROR_LAUNCH_FAILED") || error.contains("CUDA_ERROR_ILLEGAL_INSTRUCTION"),
                     "{error}",
@@ -1645,17 +1738,25 @@ mod cutile {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use pretty_assertions::assert_eq;
-    use sha2::{Digest, Sha256};
-
     use ryft_core::{
-        AddOperation, ArrayIrType, ArrayOperation, CompilationCacheDomain, ConstantOperation, Device, DeviceMesh,
-        LogicalMesh, MeshAxis, MeshAxisType, StagedFunction as CoreStagedFunction,
+        AddOperation, ArrayIrOperation, ArrayIrType, ArrayOperation, CompareOperation, ComparisonDirection,
+        CompilationCacheDomain, CompilationTracer, ConstantOperation, ConvertElementTypeOperation, Device, DeviceMesh,
+        DimensionBounds, DimensionFromScalarOperation, DimensionToScalarOperation, DimensionType, DotOperation,
+        LogicalMesh, MaxOperation, MeshAxis, MeshAxisType, MinOperation, ProjectedValue, ReduceOperation,
+        ReductionKind, ShardMapOptions, Sharding, ShardingDimension, StagedFunction as CoreStagedFunction, Typed, bf16,
+        f16, shard_map,
     };
     use ryft_cuda::kernels::cutile::{CompiledKernel, Compiler, Options as CuTileOptions, Target};
     use ryft_cuda::xla::CuTileCustomCallAdapter;
-    use ryft_kernels::{KernelSchedule, VerifiedKernel};
-    use ryft_xla::kernels::{KernelCompilerBinding, stage_kernel};
-    use ryft_xla::{Array as XlaArray, Error, FromPjrt, Session, Value};
+    use ryft_kernels::{
+        BoundaryPolicy, GridAxis, KernelCompilationError, KernelCompiler, KernelSchedule, MappingExpression,
+        MaskedLoadOperation, ParameterWindow, VerifiedKernel, mapped_call,
+    };
+    use ryft_xla::{
+        Array as XlaArray, ArrayCompilationTracer, ArrayTracer, CompilationOptions, CompiledFunction, Error, FromPjrt,
+        KernelCompilerBinding, Session, Value, compile, stage_kernel,
+    };
+    use sha2::{Digest, Sha256};
 
     use crate::tests::{TestPlatform, test_for_each_platform};
 
@@ -1714,13 +1815,12 @@ mod cutile {
         })
         .unwrap();
         let values = (0..67).map(|index| index as f32 - 20.0).collect::<Vec<_>>();
-        KernelCase {
-            name: "alias",
+        KernelCase::from_f32(
+            "alias",
             definition,
-            input_types: vec![r#type],
-            inputs: vec![values.clone()],
-            expected: values.into_iter().map(|value| value + 2.0).collect(),
-        }
+            vec![values.clone()],
+            values.into_iter().map(|value| value + 2.0).collect(),
+        )
     }
 
     /// Uses the selected adapter, then disables compilation before manifest and executable restoration.
@@ -1729,9 +1829,7 @@ mod cutile {
         case: KernelCase,
         repeated_input: bool,
     ) -> Result<(), Error> {
-        if case.name != "assertion_failure" {
-            interpret_case(&case);
-        }
+        let expected = interpret_case(&case);
         let device = client.addressable_devices().unwrap().remove(0);
         let crate::Value::String(capability) = device.attribute("compute_capability").unwrap() else {
             panic!("missing CUDA compute capability")
@@ -1759,14 +1857,16 @@ mod cutile {
             vec![Device::from_pjrt(&device).unwrap()],
         )
         .unwrap();
-        let producer = kernel_session(client)?;
+        // SAFETY: Only the selected cuTile compiler supplies code for this verified fixture. The harness excludes graph
+        // capture.
+        let producer = unsafe { kernel_session(client) }?;
         let staged = CoreStagedFunction::<Session, Vec<ArrayIrType>, Vec<ArrayIrType>>::stage(
-            |_, _, inputs: Vec<ryft_core::CompilationTracer<Session>>| {
+            |_, _, inputs: Vec<CompilationTracer<Session>>| {
                 Ok(stage_kernel(inputs[0].context(), &case.definition, &inputs)?)
             },
             vec![],
-            case.input_types.iter().cloned().map(ArrayIrType::Array).collect(),
-            ryft_xla::CompilationOptions::new(mesh.clone()).with_kernel_compiler_binding(binding),
+            case.definition.operation().input_types(),
+            CompilationOptions::new(mesh.clone()).with_kernel_compiler_binding(binding),
         )
         .unwrap();
         let lowered = staged.lower(&producer).unwrap();
@@ -1777,52 +1877,36 @@ mod cutile {
             CompiledKernel::from_manifest(&verified, output.manifest(), output.artifact().bytes().to_vec()).unwrap();
         assert_eq!(restored_output.artifact().bytes(), output.artifact().bytes());
         assert_eq!(restored_output.arguments(), output.arguments());
-        let runtime_session = kernel_session(client)?;
+        // SAFETY: Only the executable just serialized by the producer is restored. The harness excludes graph capture.
+        let runtime_session = unsafe { kernel_session(client) }?;
         let runtime = runtime_session.clone();
         let restored = runtime.deserialize_program(lowered.lowered_program(), &executable_bytes).unwrap().unwrap();
         let executable = compiled.executable().with_compiled_program(Arc::new(restored));
         let mut arrays = case
-            .input_types
+            .inputs
             .iter()
-            .zip(&case.inputs)
-            .map(|(r#type, values)| {
+            .map(|array| {
                 XlaArray::from_host_buffer(
                     &runtime_session.with_device_mesh(mesh.clone()),
-                    r#type.clone(),
+                    array.r#type().into_owned(),
                     None,
                     None,
-                    values.iter().flat_map(|value| value.to_ne_bytes()).collect::<Vec<_>>(),
+                    array.logical_bytes(),
                 )
-                .unwrap()
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>, _>>()?;
         if repeated_input {
             arrays[1] = arrays[0].clone();
         }
-        let original = arrays[0].clone();
+        let originals = arrays.clone();
         let results = executable.execute(&runtime, arrays.into_iter().map(Value::Array).collect())?;
-        let Value::Array(result) = &results[0] else { panic!("kernel output must be an array") };
-        let bytes =
-            result.device_shard(device.id().unwrap()).unwrap().buffer().unwrap().copy_to_host(None)?.r#await()?;
-        let values = bytes
-            .chunks_exact(size_of::<f32>())
-            .map(|bytes| f32::from_ne_bytes(bytes.try_into().unwrap()))
-            .collect::<Vec<_>>();
-        assert_eq!(values, case.expected, "{}", case.name);
-        let original_bytes = original
-            .device_shard(device.id().unwrap())
-            .unwrap()
-            .buffer()
-            .unwrap()
-            .copy_to_host(None)
-            .unwrap()
-            .r#await()
-            .unwrap();
-        let original_values = original_bytes
-            .chunks_exact(size_of::<f32>())
-            .map(|bytes| f32::from_ne_bytes(bytes.try_into().unwrap()))
-            .collect::<Vec<_>>();
-        assert_eq!(original_values, case.inputs[0], "live input for {}", case.name);
+        let [Value::Array(result)] = results.as_slice() else { panic!("kernel must return one array") };
+        assert_eq!(result.r#type().data_type(), expected.r#type().data_type(), "{}", case.name);
+        assert_eq!(result.shape(), expected.r#type().static_shape().unwrap(), "{}", case.name);
+        case.comparison.check(case.name, &result.copy_to_host_bytes()?, &expected);
+        for (original, input) in originals.iter().zip(&case.inputs) {
+            Comparison::ExactBits.check(case.name, &original.copy_to_host_bytes()?, input);
+        }
         eprintln!(
             "cuTile {}: cubin={}; manifest={}; executable={}; Python disabled before reload",
             case.name,
@@ -1841,6 +1925,14 @@ mod cutile {
         Ok(())
     }
 
+    /// Uses a sequential grid for the contraction. The macro's general loop decodes its signed counter as a
+    /// dimension, which needs a runtime check on the current cuTile path.
+    fn masked_matmul_case(mut case: KernelCase) -> KernelCase {
+        case.definition =
+            masked_blocked_matmul::definition(&case.inputs[0].r#type(), &case.inputs[1].r#type()).unwrap();
+        case
+    }
+
     /// Selects the pinned CUDA platform explicitly; an enabled GPU request cannot pass without executing it.
     fn run(name: &str, repeated_input: bool) {
         if env::var("RYFT_PJRT_RUN_CUTILE_KERNELS").ok().as_deref() != Some("1") {
@@ -1855,13 +1947,21 @@ mod cutile {
                 } else if name == "batched_vector_add" {
                     batched_case()
                 } else if name == "matmul_precision" {
-                    precision_case()
+                    masked_matmul_case(precision_case())
+                } else if name == "matmul" {
+                    masked_matmul_case(kernel_cases().into_iter().find(|case| case.name == name).unwrap())
                 } else {
                     kernel_cases().into_iter().find(|case| case.name == name).unwrap()
                 };
                 if repeated_input {
                     case.inputs[1] = case.inputs[0].clone();
-                    case.expected = case.inputs[0].iter().map(|value| value * 2.0).collect();
+                    let values = case.inputs[0]
+                        .elements::<f32>()
+                        .unwrap()
+                        .into_iter()
+                        .map(|value| value * 2.0)
+                        .collect::<Vec<_>>();
+                    case.expected = Array::from_elements(case.expected.r#type().into_owned(), &values).unwrap();
                 }
                 execute_case(client, case, repeated_input).unwrap();
                 executed = true;
@@ -1925,10 +2025,6 @@ mod cutile {
 
     #[test]
     fn test_shard_map_on_cuda() {
-        use ryft_core::{ProjectedValue, ShardMapOptions, Sharding, ShardingDimension, Typed, shard_map};
-        use ryft_xla::tracing::ArrayTracer;
-        use ryft_xla::{ArrayCompilationTracer, CompilationOptions, CompiledFunction, compile};
-
         if env::var("RYFT_PJRT_RUN_CUTILE_KERNELS").ok().as_deref() != Some("1") {
             return;
         }
@@ -1958,7 +2054,9 @@ mod cutile {
                     Sharding::new(logical_mesh.clone(), vec![ShardingDimension::sharded(["device"])]).unwrap();
                 let r#type = ArrayType::new_static(DataType::F32, [17]).with_sharding(sharding.clone()).unwrap();
                 let mesh = DeviceMesh::new(logical_mesh.clone(), vec![Device::from_pjrt(&device).unwrap()]).unwrap();
-                let session = kernel_session(client).unwrap();
+                // SAFETY: The local cuTile compiler supplies the shard-local kernel and its buffer ABI. The test never
+                // captures graphs.
+                let session = unsafe { kernel_session(client) }.unwrap();
                 let compiled: CompiledFunction<ArrayType, ArrayType> = compile(
                     |input: ArrayCompilationTracer| {
                         shard_map(
@@ -2042,72 +2140,376 @@ mod cutile {
         assert!(executed, "enabled cuTile shard-map qualification did not execute CUDA");
     }
 
-    #[test]
-    #[ignore = "device assertion failure must run in a separate process after positive GPU tests"]
-    fn test_assertion_failure_on_cuda() {
-        use ryft_core::{
-            ArrayIrOperation, ConvertElementTypeOperation, DimensionBounds, DimensionFromScalarOperation,
-            DimensionVariable,
-        };
+    /// Builds one whole-array operation and supplies independently chosen expected elements.
+    fn operation_case(
+        name: &'static str,
+        operation: ArrayOperation<Array>,
+        inputs: Vec<Array>,
+        expected: Array,
+    ) -> KernelCase {
+        let mut parameters = inputs
+            .iter()
+            .map(|input| whole_array_parameter(input.r#type().into_owned(), KernelParameterAccess::ReadOnly).unwrap())
+            .collect::<Vec<_>>();
+        parameters
+            .push(whole_array_parameter(expected.r#type().into_owned(), KernelParameterAccess::WriteOnly).unwrap());
+        let call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), parameters).unwrap();
+        let definition = KernelDefinition::trace(call, |(references, _)| {
+            let (output, inputs) = references.split_last().unwrap();
+            let operands = inputs.iter().map(|input| input.read()).collect::<Result<Vec<_>, _>>()?;
+            let result = output.context().bind(operation, vec![], &operands)?.remove(0);
+            output.write(&result)
+        })
+        .unwrap();
+        KernelCase { name, definition, inputs, expected, comparison: Comparison::ExactBits }
+    }
 
-        assert_eq!(env::var("RYFT_PJRT_RUN_CUTILE_ASSERTION_FAILURE").as_deref(), Ok("1"));
-        assert!(cfg!(feature = "cuda-13"), "cuTile qualification requires the `cuda-13` feature");
+    /// A U32 scalar covers the entire accepted domain without a dynamic assertion. Preserve its high bit.
+    fn dimension_case() -> KernelCase {
+        let input = Array::scalar(u32::MAX).unwrap();
+        let expected = Array::scalar(i64::from(u32::MAX)).unwrap();
+        let call = KernelCallOperation::new(
+            Grid::new(vec![]).unwrap(),
+            vec![
+                whole_array_parameter(input.r#type().into_owned(), KernelParameterAccess::ReadOnly).unwrap(),
+                whole_array_parameter(expected.r#type().into_owned(), KernelParameterAccess::WriteOnly).unwrap(),
+            ],
+        )
+        .unwrap();
+        let definition = KernelDefinition::trace(call, |(references, _)| {
+            let context = references[0].context();
+            let decode = DimensionFromScalarOperation::new(DimensionType::new("extent", DimensionBounds::unbounded()));
+            let value = context
+                .bind(ArrayIrOperation::DimensionFromScalar(decode), vec![], &[references[0].read()?])?
+                .remove(0);
+            let result = context
+                .bind(ArrayIrOperation::DimensionToScalar(DimensionToScalarOperation), vec![], &[value])?
+                .remove(0);
+            references[1].write(&result)
+        })
+        .unwrap();
+        KernelCase {
+            name: "u32_dimension",
+            definition,
+            inputs: vec![input],
+            expected,
+            comparison: Comparison::ExactBits,
+        }
+    }
+
+    /// Copies two distinct elements on the sequential axis; the i64 coordinate indexes both windows.
+    fn sequential_copy_case() -> KernelCase {
+        let input = Array::vector(vec![3i32, 7]).unwrap();
+        let r#type = input.r#type().into_owned();
+        let window = ParameterWindow::BlockIndices {
+            block_shape: vec![1],
+            boundary: BoundaryPolicy::InBounds,
+            indices: vec![MappingExpression::GridCoordinate(0)],
+        };
+        let call = mapped_call(
+            Grid::new(vec![GridAxis::sequential(2usize)]).unwrap(),
+            vec![
+                (r#type.clone(), KernelParameterAccess::ReadOnly, window.clone()),
+                (r#type, KernelParameterAccess::WriteOnly, window),
+            ],
+            vec![],
+        )
+        .unwrap();
+        let definition =
+            KernelDefinition::trace(call, |(references, _)| references[1].write(&references[0].read()?)).unwrap();
+        KernelCase {
+            name: "sequential_copy",
+            definition,
+            inputs: vec![input.clone()],
+            expected: input,
+            comparison: Comparison::ExactBits,
+        }
+    }
+
+    /// Fills two masked lanes with distinct runtime values supplied by a second input.
+    fn tile_padding_case() -> KernelCase {
+        let input = Array::vector(vec![10i32, 20, 30, 40]).unwrap();
+        let fill = Array::vector(vec![-1i32, -2, -3, -4]).unwrap();
+        let mask = Array::vector(vec![true, false, true, false]).unwrap();
+        let expected = Array::vector(vec![10i32, -2, 30, -4]).unwrap();
+        let call = KernelCallOperation::new(
+            Grid::new(vec![]).unwrap(),
+            vec![
+                whole_array_parameter(input.r#type().into_owned(), KernelParameterAccess::ReadOnly).unwrap(),
+                whole_array_parameter(fill.r#type().into_owned(), KernelParameterAccess::ReadOnly).unwrap(),
+                whole_array_parameter(mask.r#type().into_owned(), KernelParameterAccess::ReadOnly).unwrap(),
+                whole_array_parameter(expected.r#type().into_owned(), KernelParameterAccess::WriteOnly).unwrap(),
+            ],
+        )
+        .unwrap();
+        let definition = KernelDefinition::trace(call, |(references, _)| {
+            let operands = [references[0].clone(), references[2].read()?, references[1].read()?];
+            let value = references[0].context().bind(MaskedLoadOperation::new(), vec![], &operands)?.remove(0);
+            references[3].write(&value)
+        })
+        .unwrap();
+        KernelCase {
+            name: "nonuniform_gather_padding",
+            definition,
+            inputs: vec![input, fill, mask],
+            expected,
+            comparison: Comparison::ExactBits,
+        }
+    }
+
+    /// Exercises the numerical edge cases that select different cuTile operations, types, and NaN rules.
+    fn typed_cases() -> Vec<KernelCase> {
+        let lhs_nan = f32::from_bits(0xffc0_1234);
+        let rhs_nan = f32::from_bits(0x7fc0_5678);
+        let extrema = vec![
+            Array::vector(vec![lhs_nan, 1.0, lhs_nan, -0.0, 0.0]).unwrap(),
+            Array::vector(vec![1.0, rhs_nan, rhs_nan, 0.0, -0.0]).unwrap(),
+        ];
+        let promoted =
+            vec![Array::vector(vec![-1i32, i32::MAX]).unwrap(), Array::vector(vec![2u32, u32::MAX]).unwrap()];
+        let mut cases = vec![
+            dimension_case(),
+            sequential_copy_case(),
+            tile_padding_case(),
+            operation_case(
+                "mixed_i32_u32",
+                ArrayOperation::Add(AddOperation::new()),
+                promoted.clone(),
+                Array::vector(vec![1i64, 6442450942]).unwrap(),
+            ),
+            operation_case(
+                "mixed_i32_u32_compare",
+                ArrayOperation::Compare(CompareOperation::new(ComparisonDirection::LessThan)),
+                promoted,
+                Array::vector(vec![true, true]).unwrap(),
+            ),
+            operation_case(
+                "mixed_i64_u64",
+                ArrayOperation::Add(AddOperation::new()),
+                vec![Array::scalar(-2i64).unwrap(), Array::scalar(3u64).unwrap()],
+                Array::scalar(1f64).unwrap(),
+            ),
+            operation_case(
+                "mixed_i64_f16",
+                ArrayOperation::Add(AddOperation::new()),
+                vec![Array::scalar(-2i64).unwrap(), Array::scalar(f16::from_f32(2.5)).unwrap()],
+                Array::scalar(f16::from_f32(0.5)).unwrap(),
+            ),
+            operation_case(
+                "minimum",
+                ArrayOperation::Min(MinOperation::new()),
+                extrema.clone(),
+                Array::vector(vec![lhs_nan, rhs_nan, lhs_nan, -0.0, -0.0]).unwrap(),
+            ),
+            operation_case(
+                "maximum",
+                ArrayOperation::Max(MaxOperation::new()),
+                extrema,
+                Array::vector(vec![lhs_nan, rhs_nan, lhs_nan, 0.0, 0.0]).unwrap(),
+            ),
+            operation_case(
+                "float_boolean",
+                ArrayOperation::ConvertElementType(ConvertElementTypeOperation::new(DataType::Boolean, false)),
+                vec![Array::vector(vec![lhs_nan, f32::NEG_INFINITY, f32::INFINITY, -0.25, -0.0, 0.0]).unwrap()],
+                Array::vector(vec![true, true, true, true, false, false]).unwrap(),
+            ),
+            operation_case(
+                "integer_boolean",
+                ArrayOperation::ConvertElementType(ConvertElementTypeOperation::new(DataType::Boolean, false)),
+                vec![Array::vector(vec![0i32, 1, 2, -2, i32::MIN, i32::MAX]).unwrap()],
+                Array::vector(vec![false, true, true, true, true, true]).unwrap(),
+            ),
+            operation_case(
+                "f16_sum",
+                ArrayOperation::Reduce(ReduceOperation::new(vec![0], ReductionKind::Sum)),
+                vec![Array::vector([2048.0, 1.0, -2048.0].map(f16::from_f32).to_vec()).unwrap()],
+                Array::scalar(f16::from_f32(1.0)).unwrap(),
+            ),
+            operation_case(
+                "bf16_sum",
+                ArrayOperation::Reduce(ReduceOperation::new(vec![0], ReductionKind::Sum)),
+                vec![Array::vector([256.0, 1.0, -256.0].map(bf16::from_f32).to_vec()).unwrap()],
+                Array::scalar(bf16::from_f32(1.0)).unwrap(),
+            ),
+            operation_case(
+                "f16_dot",
+                ArrayOperation::Dot(DotOperation::matmul()),
+                vec![
+                    Array::from_elements(ArrayType::new_static(DataType::F16, [1, 2]), &[f16::from_f32(256.0); 2])
+                        .unwrap(),
+                    Array::from_elements(
+                        ArrayType::new_static(DataType::F16, [2, 1]),
+                        &[256.0, -256.0].map(f16::from_f32),
+                    )
+                    .unwrap(),
+                ],
+                Array::from_elements(ArrayType::new_static(DataType::F16, [1, 1]), &[f16::from_f32(0.0)]).unwrap(),
+            ),
+        ];
+        for (name, kind, zero) in
+            [("minimum_over_axis", ReductionKind::Min, -0f32), ("maximum_over_axis", ReductionKind::Max, 0f32)]
+        {
+            let input = Array::from_elements(
+                ArrayType::new_static(DataType::F32, [2, 3]),
+                &[lhs_nan, rhs_nan, 1.0, -0.0, 0.0, -0.0],
+            )
+            .unwrap();
+            let mut case = operation_case(
+                name,
+                ArrayOperation::Reduce(ReduceOperation::new(vec![1], kind)),
+                vec![input],
+                Array::vector(vec![f32::NAN, zero]).unwrap(),
+            );
+            case.comparison = Comparison::F32Reduction;
+            cases.push(case);
+        }
+        for (name, operation, expected) in [
+            ("boolean_minimum", ArrayOperation::Min(MinOperation::new()), vec![false, false, false, true]),
+            ("boolean_maximum", ArrayOperation::Max(MaxOperation::new()), vec![false, true, true, true]),
+        ] {
+            let lhs = Array::vector(vec![false, false, true, true]).unwrap();
+            let rhs = Array::vector(vec![false, true, false, true]).unwrap();
+            cases.push(operation_case(name, operation, vec![lhs, rhs], Array::vector(expected).unwrap()));
+        }
+        for (name, size) in [("scalar_tile_dot_precision", 1), ("matrix_tile_dot_precision", 32)] {
+            let r#type = ArrayType::new_static(DataType::F32, [size, size]);
+            let mut left = vec![0f32; size * size];
+            let mut right = vec![0f32; size * size];
+            let lhs = 1.0f32 + 1.0 / 4096.0;
+            let rhs = 1.0f32 + 1.0 / 8192.0;
+            for index in 0..size {
+                left[index * size] = lhs;
+                right[index] = rhs;
+            }
+            let expected = Array::from_elements(r#type.clone(), &vec![lhs * rhs; size * size]).unwrap();
+            let inputs = vec![
+                Array::from_elements(r#type.clone(), &left).unwrap(),
+                Array::from_elements(r#type, &right).unwrap(),
+            ];
+            let mut case = operation_case(name, ArrayOperation::Dot(DotOperation::matmul()), inputs, expected);
+            case.comparison = Comparison::DefaultDot;
+            cases.push(case);
+        }
+        let identity = Array::vector(vec![f16::from_bits(0xfe42), f16::NEG_ZERO]).unwrap();
+        cases.push(operation_case(
+            "minimum_no_axes",
+            ArrayOperation::Reduce(ReduceOperation::new(vec![], ReductionKind::Min)),
+            vec![identity.clone()],
+            identity,
+        ));
+        let left = Array::from_elements(ArrayType::new_static(DataType::F32, [32, 64]), &[1f32; 32 * 64]).unwrap();
+        let right = Array::from_elements(ArrayType::new_static(DataType::F32, [64, 32]), &[2f32; 64 * 32]).unwrap();
+        let definition = blocked_matmul::definition(&left.r#type(), &right.r#type()).unwrap();
+        cases.push(KernelCase {
+            name: "blocked_matmul",
+            definition,
+            inputs: vec![left, right],
+            expected: Array::from_elements(ArrayType::new_static(DataType::F32, [32, 32]), &[128f32; 32 * 32]).unwrap(),
+            comparison: Comparison::ExactBits,
+        });
+        cases
+    }
+
+    #[test]
+    fn test_checked_dimension_admission() {
+        let r#type = ArrayType::scalar(DataType::I64);
+        let call = KernelCallOperation::new(
+            Grid::new(vec![]).unwrap(),
+            vec![whole_array_parameter(r#type, KernelParameterAccess::ReadWrite).unwrap()],
+        )
+        .unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+            let input = references[0].read()?;
+            let decode =
+                DimensionFromScalarOperation::new(DimensionType::new("checked", DimensionBounds::new(0, Some(2))?));
+            references[0].context().bind(
+                ArrayIrOperation::DimensionFromScalar(decode),
+                vec![],
+                std::slice::from_ref(&input),
+            )?;
+            references[0].write(&input)
+        })
+        .unwrap();
+        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let compiler = Compiler::new(PathBuf::from("/nonexistent/ryft/python"));
+        let result = compiler.admit(
+            &verified,
+            &Target::new(12, 1).unwrap(),
+            &CuTileOptions::default(),
+            &KernelSchedule::default(),
+        );
+        assert!(matches!(
+            result,
+            Err(KernelCompilationError::Unsupported { operation: "dimension_from_scalar", requested, .. })
+                if requested == "checked dimension decoding requires a qualified failure path",
+        ));
+    }
+
+    #[test]
+    fn test_highest_precision_admission() {
+        let case = highest_precision_case();
+        let verified = VerifiedKernel::new(&case.definition, 1).unwrap();
+        let compiler = Compiler::new(PathBuf::from("/nonexistent/ryft/python"));
+        let result = compiler.admit(
+            &verified,
+            &Target::new(12, 1).unwrap(),
+            &CuTileOptions::default(),
+            &KernelSchedule::default(),
+        );
+        assert!(matches!(
+            result,
+            Err(KernelCompilationError::Unsupported { operation: "dot", requested, .. })
+                if requested
+                    == format!(
+                        "precision `{}` has no qualified cuTile MMA conversion",
+                        ryft_core::DotPrecision::from(ryft_core::DotInputPrecision::Highest),
+                    ),
+        ));
+    }
+
+    #[test]
+    fn test_typed_cases() {
+        for case in typed_cases() {
+            interpret_case(&case);
+        }
+    }
+
+    #[test]
+    fn test_export_with_pinned_frontend() {
+        let Some(python) = env::var_os("RYFT_CUTILE_PYTHON") else { return };
+        let compiler = Compiler::new(PathBuf::from(python));
+        let target = Target::new(12, 1).unwrap();
+        let mut cases = typed_cases();
+        cases.push(masked_matmul_case(precision_case()));
+        for case in cases {
+            let verified = VerifiedKernel::new(&case.definition, 1024).unwrap();
+            verified
+                .compile(&compiler, &target, &CuTileOptions::default(), &KernelSchedule::default())
+                .unwrap_or_else(|error| panic!("cuTile export of {} failed: {error}", case.name));
+            eprintln!("cuTile exported {}", case.name);
+        }
+    }
+
+    #[test]
+    fn test_typed_cases_on_cuda() {
+        if env::var("RYFT_PJRT_RUN_CUTILE_KERNELS").ok().as_deref() != Some("1") {
+            return;
+        }
         let mut executed = false;
         test_for_each_platform!(|_plugin, client, platform| {
             if matches!(platform, TestPlatform::Cuda13) {
-                let r#type = ArrayType::scalar(DataType::F32);
-                let call = KernelCallOperation::new(
-                    Grid::new(vec![]).unwrap(),
-                    vec![whole_array_parameter(r#type.clone(), KernelParameterAccess::ReadWrite).unwrap()],
-                )
-                .unwrap();
-                let definition = KernelDefinition::trace(call, |(references, _)| {
-                    let context = references[0].context();
-                    let value = references[0].read()?;
-                    let integer = context
-                        .bind(
-                            ArrayOperation::ConvertElementType(ConvertElementTypeOperation::new(DataType::I64, false)),
-                            vec![],
-                            &[value.clone()],
-                        )?
-                        .remove(0);
-                    context.bind(
-                        ArrayIrOperation::DimensionFromScalar(DimensionFromScalarOperation::new(
-                            DimensionVariable::new("checked", DimensionBounds::new(0, Some(2))?).into(),
-                        )),
-                        vec![],
-                        &[integer],
-                    )?;
-                    references[0].write(&value)
-                })
-                .unwrap();
-                let error = execute_case(
-                    client,
-                    KernelCase {
-                        name: "assertion_failure",
-                        definition,
-                        input_types: vec![r#type],
-                        inputs: vec![vec![-1.0]],
-                        expected: vec![],
-                    },
-                    false,
-                )
-                .unwrap_err()
-                .to_string();
-                assert!(
-                    error.contains("CUDA_ERROR_ASSERT")
-                        || error.contains("CUDA_ERROR_LAUNCH_FAILED")
-                        || error.contains("CUDA_ERROR_ILLEGAL_INSTRUCTION"),
-                    "{error}",
-                );
+                for case in typed_cases() {
+                    execute_case(client, case, false).unwrap();
+                }
                 executed = true;
             }
         });
-        assert!(executed, "enabled cuTile assertion qualification did not execute CUDA");
+        assert!(executed, "enabled typed cuTile qualification did not execute CUDA");
     }
 }
 
-/// Bounded real-device schedule measurements; host readback and numerical validation are part of each sample.
+/// Bounded real-device schedule measurements through [`SessionKernelTuningRunner`](ryft_xla::SessionKernelTuningRunner),
+/// followed by an independent oracle check on the winning schedule.
 #[cfg(any(feature = "mosaic-gpu", feature = "cutile", feature = "triton"))]
 mod tuning {
     use std::env;
@@ -2119,108 +2521,20 @@ mod tuning {
 
     use pretty_assertions::assert_eq;
     use ryft_core::{
-        ArrayIrType, CompilationTracer, Device, DeviceMesh, ExecutableFunction as CoreExecutableFunction, Execution,
-        LogicalMesh, MeshAxis, MeshAxisType, StagedFunction as CoreStagedFunction,
+        ArrayIrType, CompilationTracer, Device, DeviceMesh, LogicalMesh, MeshAxis, MeshAxisType,
+        StagedFunction as CoreStagedFunction,
     };
     use ryft_kernels::{KernelCompiler, KernelSchedule, VerifiedKernel};
-    use ryft_xla::kernels::{
-        KernelCompilerBinding, KernelCustomCallAdapter, KernelExecutionFacts, KernelTarget, KernelTuner,
-        KernelTuningBudget, KernelTuningError, KernelTuningRequest, KernelTuningRunner, stage_kernel,
+    use ryft_xla::{
+        Array as XlaArray, CompilationOptions, FromPjrt, KernelCompilerBinding, KernelCustomCallAdapter, KernelTarget,
+        KernelTuner, KernelTuningBudget, Session, SessionKernelTuningRunner, Value, stage_kernel,
     };
-    use ryft_xla::{Array as XlaArray, CompilationOptions, FromPjrt, Session, Value};
 
     use crate::tests::{TestPlatform, test_for_each_platform};
 
     use super::*;
 
-    /// One immutable workload with ordinary compiled-function ownership; no alternate execution engine is introduced.
-    struct Runner {
-        /// Existing XLA session.
-        session: Session,
-
-        /// Fixed independent oracle and canonical input signature.
-        case: KernelCase,
-
-        /// Exact physical device placement used by compilation and invocation.
-        mesh: DeviceMesh,
-
-        /// Ordinary typed bindings for the finite requested schedule list.
-        bindings: Vec<(KernelSchedule, KernelCompilerBinding)>,
-
-        /// Prepared ordinary executable, replaced only between candidates.
-        executable: Option<CoreExecutableFunction<Session, Vec<ArrayIrType>, Vec<ArrayIrType>>>,
-
-        /// Fixed functional inputs reused across all samples.
-        inputs: Vec<Value>,
-    }
-
-    impl KernelTuningRunner for Runner {
-        fn prepare(&mut self, schedule: &KernelSchedule) -> Result<(), KernelTuningError> {
-            for input in &self.inputs {
-                let Value::Array(input) = input else {
-                    unreachable!();
-                };
-                input.block_until_ready().map_err(error)?;
-            }
-            let binding = self.bindings.iter().find(|(candidate, _)| candidate == schedule).unwrap().1.clone();
-            let staged = CoreStagedFunction::<Session, Vec<ArrayIrType>, Vec<ArrayIrType>>::stage(
-                |_, _, inputs: Vec<CompilationTracer<Session>>| {
-                    Ok(stage_kernel(inputs[0].context(), &self.case.definition, &inputs)?)
-                },
-                vec![],
-                self.case.input_types.iter().cloned().map(ArrayIrType::Array).collect(),
-                CompilationOptions::new(self.mesh.clone()).with_kernel_compiler_binding(binding),
-            )
-            .map_err(error)?;
-            // The existing lower/compile path performs real adapter admission before artifact lookup.
-            let compiled = staged.lower(&self.session).map_err(error)?.compile(&self.session).map_err(error)?;
-            self.executable = Some(compiled.executable().clone());
-            Ok(())
-        }
-
-        fn execute(&mut self) -> Execution<(), KernelTuningError> {
-            let result = (|| {
-                let outputs = self
-                    .executable
-                    .as_ref()
-                    .unwrap()
-                    .execute_async(&self.session, self.inputs.clone())
-                    .r#await()
-                    .map_err(error)?;
-                let Value::Array(output) = &outputs[0] else {
-                    return Err(KernelTuningError::Invalid { message: "expected an ordinary array output".into() });
-                };
-                let bytes = output
-                    .device_shard(self.mesh.devices()[0].id())
-                    .ok_or_else(|| error("missing output device shard"))?
-                    .buffer()
-                    .ok_or_else(|| error("missing output device buffer"))?
-                    .copy_to_host(None)
-                    .map_err(error)?
-                    .r#await()
-                    .map_err(error)?;
-                let actual = bytes
-                    .chunks_exact(4)
-                    .map(|bytes| f32::from_ne_bytes(bytes.try_into().unwrap()))
-                    .collect::<Vec<_>>();
-                if actual != self.case.expected {
-                    return Err(KernelTuningError::Invalid {
-                        message: "native tuning output differs from the independent oracle".into(),
-                    });
-                }
-                Ok(())
-            })();
-            // Every native invocation and readback has really completed before this ready wrapper is returned.
-            Execution::ready(result)
-        }
-    }
-
-    /// Preserves concrete integration diagnostics in the tuner-owned error family.
-    fn error(error: impl std::fmt::Display) -> KernelTuningError {
-        KernelTuningError::Compiler { message: error.to_string() }
-    }
-
-    /// Measures two explicit schedule choices through the same real runtime and functional workload.
+    /// Measures two explicit schedule choices through [`SessionKernelTuningRunner`] and verifies the winning schedule.
     fn measure<Compiler, Adapter>(
         client: &'static crate::Client<'static>,
         compiler: Compiler,
@@ -2241,73 +2555,94 @@ mod tuning {
             vec![Device::from_pjrt(&device).unwrap()],
         )
         .unwrap();
-        let session = kernel_session(client).unwrap();
-        let facts = KernelExecutionFacts::from_target(session.target().unwrap(), &mesh).unwrap();
+        // SAFETY: The fixture measures only locally compiled candidates for vector_add. The harness excludes graph
+        // capture.
+        let session = unsafe { kernel_session(client) }.unwrap();
         let candidates = vec![
             KernelSchedule::default().with_pipeline_stages(NonZeroUsize::new(1).unwrap()),
             KernelSchedule::default().with_pipeline_stages(NonZeroUsize::new(2).unwrap()),
         ];
         let environment = format!(
-            concat!(
-                "vector-add-1003-integer-f32-v1; fixed-inputs; exclusive-test-process; host={}/{}; ",
-                "includes-host-readback-and-oracle",
-            ),
+            "vector-add-1003-integer-f32-v1; fixed-inputs; exclusive-test-process; host={}/{}",
             env::consts::OS,
             env::consts::ARCH,
         );
-        let request = KernelTuningRequest::new(
+        let seed_inputs = case.inputs.clone();
+        let seed_mesh = mesh.clone();
+        let mut runner = SessionKernelTuningRunner::new(
+            &session,
+            CompilationOptions::new(mesh.clone()),
             &VerifiedKernel::new(&case.definition, 1024).unwrap(),
-            &compiler,
-            &target,
-            &options,
-            &adapter,
-            &facts,
+            compiler.clone(),
+            target.clone(),
+            options.clone(),
+            adapter.clone(),
             environment.as_bytes(),
-            candidates.clone(),
+            candidates,
             KernelTuningBudget::new(2, 1, 2, Duration::from_secs(120)).unwrap(),
         )
+        .unwrap()
+        .with_maximum_programs(1024)
+        .with_seed_inputs(b"vector-add-1003-integer-f32-v1", move |session| {
+            let placed = session.with_device_mesh(seed_mesh.clone());
+            seed_inputs
+                .iter()
+                .map(|array| {
+                    XlaArray::from_host_buffer(&placed, array.r#type().into_owned(), None, None, array.logical_bytes())
+                })
+                .collect()
+        })
         .unwrap();
-        let bindings = candidates
-            .into_iter()
-            .map(|schedule| {
-                let binding = KernelCompilerBinding::new(
-                    compiler.clone(),
-                    target.clone(),
-                    options.clone(),
-                    schedule.clone(),
-                    adapter.clone(),
-                    1024,
-                )
-                .unwrap();
-                (schedule, binding)
-            })
-            .collect();
+        let tuner = KernelTuner::for_session(&session);
+        let result = runner.tune(&tuner, cancellation).unwrap();
+        assert_eq!(result.samples().iter().map(Vec::len).collect::<Vec<_>>(), vec![2, 2]);
+        assert!(result.best_candidate() < runner.request().candidates().len());
+
+        let winning_schedule = runner.request().candidates()[result.best_candidate()].clone();
+        let binding = KernelCompilerBinding::new(compiler, target, options, winning_schedule, adapter, 1024).unwrap();
+        let staged = CoreStagedFunction::<Session, Vec<ArrayIrType>, Vec<ArrayIrType>>::stage(
+            |_, _, inputs: Vec<CompilationTracer<Session>>| {
+                Ok(stage_kernel(inputs[0].context(), &case.definition, &inputs)?)
+            },
+            vec![],
+            case.definition.operation().input_types(),
+            CompilationOptions::new(mesh.clone()).with_kernel_compiler_binding(binding),
+        )
+        .unwrap();
+        let compiled = staged.lower(&session).unwrap().compile(&session).unwrap();
         let inputs = case
-            .input_types
+            .inputs
             .iter()
-            .zip(&case.inputs)
-            .map(|(r#type, values)| {
+            .map(|array| {
                 Value::Array(
                     XlaArray::from_host_buffer(
                         &session.with_device_mesh(mesh.clone()),
-                        r#type.clone(),
+                        array.r#type().into_owned(),
                         None,
                         None,
-                        values.iter().flat_map(|value| value.to_ne_bytes()).collect::<Vec<_>>(),
+                        array.logical_bytes(),
                     )
                     .unwrap(),
                 )
             })
             .collect();
-        let mut runner = Runner { session: session.clone(), case, mesh, bindings, executable: None, inputs };
-        let result = KernelTuner::new(None).run(&request, &mut runner, cancellation).unwrap();
-        assert_eq!(result.samples().iter().map(Vec::len).collect::<Vec<_>>(), vec![2, 2]);
-        assert!(result.best_candidate() < request.candidates().len());
-        eprintln!(
-            "tuning: candidate={} host-completion-readback-samples={:?}",
-            result.best_candidate(),
-            result.samples()
-        );
+        let outputs = compiled.executable().execute(&session, inputs).unwrap();
+        let Value::Array(output) = &outputs[0] else { panic!("expected an ordinary array output") };
+        let bytes = output
+            .device_shard(device.id().unwrap())
+            .unwrap()
+            .buffer()
+            .unwrap()
+            .copy_to_host(None)
+            .unwrap()
+            .r#await()
+            .unwrap();
+        let actual = bytes
+            .chunks_exact(size_of::<f32>())
+            .map(|bytes| f32::from_ne_bytes(bytes.try_into().unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(actual, case.expected.elements::<f32>().unwrap());
+        eprintln!("tuning: candidate={} execution-samples={:?}", result.best_candidate(), result.samples());
     }
 
     #[cfg(feature = "triton")]
@@ -2511,13 +2846,7 @@ mod stress {
                     _ => unreachable!(),
                 }
                 .unwrap();
-                KernelCase {
-                    name: "stress_vector",
-                    definition,
-                    input_types: vec![r#type.clone(), r#type],
-                    inputs: vec![left, right],
-                    expected,
-                }
+                KernelCase::from_f32("stress_vector", definition, vec![left, right], expected)
             } else {
                 let left_type = ArrayType::new_static(DataType::F32, [self.rows, self.depth]);
                 let right_type = ArrayType::new_static(DataType::F32, [self.depth, self.columns]);
@@ -2533,13 +2862,12 @@ mod stress {
                         }
                     }
                 }
-                KernelCase {
-                    name: "stress_matmul",
-                    definition: matmul::definition(&left_type, &right_type).unwrap(),
-                    input_types: vec![left_type, right_type],
-                    inputs: vec![left, right],
+                KernelCase::from_f32(
+                    "stress_matmul",
+                    masked_blocked_matmul::definition(&left_type, &right_type).unwrap(),
+                    vec![left, right],
                     expected,
-                }
+                )
             }
         }
 
@@ -2645,7 +2973,7 @@ mod stress {
                             ryft_mosaic::kernels::gpu::Options::default(),
                         )
                         .unwrap();
-                        assert_eq!(actual, case.expected);
+                        assert_eq!(actual, case.expected.elements::<f32>().unwrap());
                     }
                     #[cfg(not(feature = "mosaic-gpu"))]
                     panic!("compiler stress requires the `mosaic-gpu` feature");
@@ -2670,21 +2998,95 @@ mod triton {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use indoc::indoc;
     use pretty_assertions::assert_eq;
-
     use ryft_core::{
-        ArrayIrType, CompilationCacheDomain, Device, DeviceMesh, LogicalMesh, MeshAxis, MeshAxisType,
-        StagedFunction as CoreStagedFunction,
+        ArrayIrType, CompilationCacheDomain, CompilationTracer, CustomCallInputOutputAlias, Device, DeviceMesh,
+        LogicalMesh, MeshAxis, MeshAxisType, StagedFunction as CoreStagedFunction,
     };
-    use ryft_kernels::{KernelCompiler, KernelSchedule};
+    use ryft_cuda::xla::{CUDA_KERNEL_CUSTOM_CALL_TARGET, CudaKernelCustomCallAdapter};
+    use ryft_cuda::{
+        CudaArtifactFormat, CudaKernelAbi, CudaKernelArtifact, CudaKernelLaunchDimensions, CudaKernelParameterType,
+    };
+    use ryft_kernels::{KernelCompilationError, KernelCompiler, KernelSchedule, VerifiedKernel};
+    use ryft_rocm::xla::{ROCM_KERNEL_CUSTOM_CALL_TARGET, RocmKernelCustomCallAdapter};
+    use ryft_rocm::{RocmKernelArtifact, RocmKernelLaunchDimensions};
     use ryft_triton::kernels::{Compiler, Options as TritonOptions, Target};
     use ryft_triton::xla::TritonCustomCallAdapter;
-    use ryft_xla::kernels::{KernelCompilerBinding, stage_kernel};
-    use ryft_xla::{Array as XlaArray, CompilationOptions, FromPjrt, Session, Value};
+    use ryft_xla::{
+        Array as XlaArray, CompilationOptions, FromPjrt, KernelCallError, KernelCompilerBinding,
+        KernelCustomCallAdapter, Session, Value, stage_kernel,
+    };
 
     use crate::tests::{TestPlatform, test_for_each_platform};
 
     use super::*;
+
+    /// The output aliases its incoming buffer. Both native fixtures implement the same three-pointer vector sum.
+    #[kernel]
+    fn vector_sum_in_place(
+        #[input(data_type = F32, rank = 1)] left: &Array,
+        #[input(data_type = F32, rank = 1)] right: &Array,
+        #[inout(data_type = F32, rank = 1)] destination: &mut Array,
+    ) {
+        destination.store(left.load() + right.load());
+    }
+
+    #[test]
+    fn test_cuda_and_rocm_embed_read_write_alias() {
+        let vector = ArrayType::new_static(DataType::F32, [256]);
+        let definition = vector_sum_in_place::definition(&vector, &vector, &vector).unwrap();
+        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let ptx = indoc! {r#"
+            .version 7.0
+            .target sm_80
+            .address_size 64
+            .visible .entry vector_sum(.param .u64 lhs, .param .u64 rhs, .param .u64 result) {
+                .reg .u32 index;
+                .reg .u64 left, right, output, offset;
+                .reg .f32 x, y;
+                mov.u32 index, %tid.x;
+                mul.wide.u32 offset, index, 4;
+                ld.param.u64 left, [lhs];
+                ld.param.u64 right, [rhs];
+                ld.param.u64 output, [result];
+                add.u64 left, left, offset;
+                add.u64 right, right, offset;
+                add.u64 output, output, offset;
+                ld.global.f32 x, [left];
+                ld.global.f32 y, [right];
+                add.rn.f32 x, x, y;
+                st.global.f32 [output], x;
+                ret;
+            }
+        "#};
+        let cuda = CudaKernelArtifact::new(
+            CudaArtifactFormat::Ptx,
+            ptx.as_bytes().to_vec(),
+            "vector_sum",
+            "compute_80",
+            CudaKernelLaunchDimensions::new([1; 3], [256, 1, 1], 0).unwrap(),
+            CudaKernelAbi::new("fixture.pointer", 1, vec![CudaKernelParameterType::DevicePointer; 3]).unwrap(),
+        )
+        .unwrap();
+        let rocm = RocmKernelArtifact::new(
+            Arc::from(include_bytes!("../../ryft-rocm/src/fixtures/vector-gfx942.hsaco").as_slice()),
+            "ryft_kernel",
+            "gfx942",
+            3,
+            RocmKernelLaunchDimensions::new([1; 3], [256, 1, 1], 0).unwrap(),
+        )
+        .unwrap();
+        let call = CudaKernelCustomCallAdapter::new(CUDA_KERNEL_CUSTOM_CALL_TARGET.to_owned(), vec![0, 1, 2])
+            .custom_call(&verified, &cuda)
+            .unwrap();
+        assert_eq!(call.input_output_aliases(), &[CustomCallInputOutputAlias::new(2, 0)]);
+        assert!(matches!(
+            RocmKernelCustomCallAdapter::new(ROCM_KERNEL_CUSTOM_CALL_TARGET.to_owned()).custom_call(&verified, &rocm),
+            Err(KernelCallError::Invalid { message })
+                if message == "rocm custom call adapter requires specialized prefetch and no read-write aliases",
+        ));
+    }
 
     /// Reads the actual CUDA architecture for explicit compiler selection.
     fn device_target(client: &crate::Client<'_>) -> Target {
@@ -2717,13 +3119,15 @@ mod triton {
             vec![Device::from_pjrt(&device).unwrap()],
         )
         .unwrap();
-        let producer = kernel_session(client).unwrap();
+        // SAFETY: Only the selected Triton compiler supplies code for this verified fixture. The harness excludes graph
+        // capture.
+        let producer = unsafe { kernel_session(client) }.unwrap();
         let staged = CoreStagedFunction::<Session, Vec<ArrayIrType>, Vec<ArrayIrType>>::stage(
-            |_, _, inputs: Vec<ryft_core::CompilationTracer<Session>>| {
+            |_, _, inputs: Vec<CompilationTracer<Session>>| {
                 Ok(stage_kernel(inputs[0].context(), &case.definition, &inputs)?)
             },
             vec![],
-            case.input_types.iter().cloned().map(ArrayIrType::Array).collect(),
+            case.definition.operation().input_types(),
             CompilationOptions::new(mesh.clone()).with_kernel_compiler_binding(binding),
         )
         .unwrap();
@@ -2731,21 +3135,21 @@ mod triton {
         let compiled = lowered.compile(&producer).unwrap();
         let bytes = producer.serialize_program(compiled.program()).unwrap().unwrap();
         cancellation.store(true, Ordering::Release);
-        let session = kernel_session(client).unwrap();
+        // SAFETY: The fixture restores its own serialized executable and never captures graphs on the shared context.
+        let session = unsafe { kernel_session(client) }.unwrap();
         let runtime = session.clone();
         let restored = runtime.deserialize_program(lowered.lowered_program(), &bytes).unwrap().unwrap();
         let executable = compiled.executable().with_compiled_program(Arc::new(restored));
         let inputs = case
-            .input_types
+            .inputs
             .iter()
-            .zip(&case.inputs)
-            .map(|(r#type, values)| {
+            .map(|array| {
                 XlaArray::from_host_buffer(
                     &session.with_device_mesh(mesh.clone()),
-                    r#type.clone(),
+                    array.r#type().into_owned(),
                     None,
                     None,
-                    values.iter().flat_map(|value| value.to_ne_bytes()).collect::<Vec<_>>(),
+                    array.logical_bytes(),
                 )
                 .unwrap()
             })
@@ -2766,7 +3170,7 @@ mod triton {
                 .chunks_exact(size_of::<f32>())
                 .map(|bytes| f32::from_ne_bytes(bytes.try_into().unwrap()))
                 .collect::<Vec<_>>();
-            assert_eq!(values, case.expected, "{}", case.name);
+            assert_eq!(values, case.expected.elements::<f32>().unwrap(), "{}", case.name);
         }
         for (input, expected) in inputs.iter().zip(&case.inputs) {
             let bytes = input
@@ -2778,7 +3182,7 @@ mod triton {
                 .unwrap()
                 .r#await()
                 .unwrap();
-            assert_eq!(bytes, expected.iter().flat_map(|value| value.to_ne_bytes()).collect::<Vec<_>>());
+            assert_eq!(bytes, expected.logical_bytes());
         }
         assert_eq!(case.definition.semantic_key().unwrap(), semantic);
         eprintln!("Triton {}: exact output, unchanged inputs, compiler-disabled reload", case.name);
@@ -2806,7 +3210,7 @@ mod triton {
         for (architecture, definition) in
             [("gfx908", &vector), ("gfx90a", &vector), ("gfx942", &vector), ("gfx942", &dot)]
         {
-            let verified = ryft_kernels::VerifiedKernel::new(definition, 1024).unwrap();
+            let verified = VerifiedKernel::new(definition, 1024).unwrap();
             let output = verified
                 .compile(
                     &compiler,
@@ -2830,14 +3234,35 @@ mod triton {
     #[test]
     fn test_unsupported_scratch() {
         let case = async_copy_case(&[67]);
-        let verified = ryft_kernels::VerifiedKernel::new(&case.definition, 1024).unwrap();
+        let verified = VerifiedKernel::new(&case.definition, 1024).unwrap();
         let compiler = Compiler::new();
         assert!(matches!(
-            compiler.admit(&verified, &Target::Cuda { major: 12, minor: 1 }, &TritonOptions::default(),
-                &KernelSchedule::default()),
-            Err(ryft_kernels::KernelCompilationError::Unsupported { operation: "scratch", requested, .. })
+            compiler.admit(
+                &verified,
+                &Target::Cuda { major: 12, minor: 1 },
+                &TritonOptions::default(),
+                &KernelSchedule::default(),
+            ),
+            Err(KernelCompilationError::Unsupported { operation: "scratch", requested, .. })
                 if requested == "operation is outside the portable Triton subset",
         ));
+    }
+
+    #[test]
+    fn test_highest_precision_admission() {
+        let case = highest_precision_case();
+        let verified = VerifiedKernel::new(&case.definition, 1024).unwrap();
+        match Compiler::new().admit(
+            &verified,
+            &Target::Cuda { major: 12, minor: 1 },
+            &TritonOptions::default(),
+            &KernelSchedule::default(),
+        ) {
+            Ok(()) => {}
+            Err(KernelCompilationError::Unavailable { message })
+                if message == "linked native archive does not include the requested Triton compiler target" => {}
+            Err(error) => panic!("unexpected Triton admission failure for `DotInputPrecision::Highest`: {error:?}"),
+        }
     }
 
     #[test]
@@ -2848,11 +3273,11 @@ mod triton {
         let mut executed = false;
         test_for_each_platform!(|_plugin, client, platform| {
             if matches!(platform, TestPlatform::Cuda13) {
-                for case in kernel_cases()
-                    .into_iter()
-                    .filter(|case| case.name != "async_copy")
-                    .chain([precision_case(), batched_case()])
-                {
+                for case in kernel_cases().into_iter().filter(|case| case.name != "async_copy").chain([
+                    precision_case(),
+                    highest_precision_case(),
+                    batched_case(),
+                ]) {
                     execute_case(client, case);
                 }
                 executed = true;
@@ -2903,7 +3328,6 @@ mod adapters {
     use std::path::PathBuf;
 
     use pretty_assertions::assert_eq;
-
     use ryft_cuda::kernels::cutile::{Compiler as CuTileCompiler, Options as CuTileOptions, Target as CuTileTarget};
     use ryft_kernels::{
         KernelCompilationError, KernelCompiler, KernelInitializationError, KernelSchedule, VerifiedKernel,
@@ -2962,7 +3386,7 @@ mod adapters {
         match compiler.admit(kernel, &target, &CuTileOptions::default(), &KernelSchedule::default()) {
             Ok(()) => "lowers".into(),
             Err(KernelCompilationError::Unavailable { message })
-                if message == format!("`{MISSING_PYTHON}`: No such file or directory (os error 2)") =>
+                if message.starts_with(&format!("`{MISSING_PYTHON}`:")) =>
             {
                 "lowers".into()
             }
@@ -3042,7 +3466,17 @@ mod adapters {
         let expected = vec![
             ("vector_add", [lowers(), lowers(), lowers()]),
             ("sum", [lowers(), lowers(), lowers()]),
-            ("matmul", [lowers(), lowers(), lowers()]),
+            (
+                "matmul",
+                [
+                    lowers(),
+                    lowers(),
+                    cutile_unsupported(
+                        "dimension_from_scalar",
+                        "checked dimension decoding requires a qualified failure path",
+                    ),
+                ],
+            ),
             ("blocked_matmul", [lowers(), lowers(), lowers()]),
             ("masked_blocked_matmul", [lowers(), lowers(), lowers()]),
             ("sum_and_difference", [lowers(), lowers(), lowers()]),

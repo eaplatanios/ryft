@@ -86,7 +86,7 @@ pub enum DistributedKernelError {
 
     /// Live local participant admission failed.
     #[error(transparent)]
-    CustomCall(#[from] KernelCallError),
+    KernelCall(#[from] KernelCallError),
 }
 
 impl From<serde_json::Error> for DistributedKernelError {
@@ -122,7 +122,7 @@ impl PartialEq for DistributedKernelError {
             (Self::Aot(left), Self::Aot(right)) => left == right,
             (Self::Xla(left), Self::Xla(right)) => left == right,
             (Self::Serialization(left), Self::Serialization(right)) => Arc::ptr_eq(left, right),
-            (Self::CustomCall(left), Self::CustomCall(right)) => left == right,
+            (Self::KernelCall(left), Self::KernelCall(right)) => left == right,
             _ => false,
         }
     }
@@ -149,7 +149,7 @@ impl Hash for DistributedKernelError {
             Self::Aot(error) => error.hash(state),
             Self::Xla(error) => error.hash(state),
             Self::Serialization(error) => Arc::as_ptr(error).hash(state),
-            Self::CustomCall(error) => error.hash(state),
+            Self::KernelCall(error) => error.hash(state),
         }
     }
 }

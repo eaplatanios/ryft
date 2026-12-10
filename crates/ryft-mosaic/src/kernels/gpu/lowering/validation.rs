@@ -4,10 +4,10 @@ use std::collections::HashMap;
 
 use ryft_core::{
     ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayType, AtomId, DataType,
-    Dimension, InstructionId, Layout, Memory, Operation, RegionId, Typed, ValueId,
+    InstructionId, Memory, Operation, RegionId, Typed, ValueId,
 };
 use ryft_kernels::{
-    GridExecution, KernelExtension, KernelOperation, KernelParameterAccess, KernelSchedule, VerifiedKernel,
+    GridError, KernelExtension, KernelOperation, KernelParameterAccess, KernelSchedule, VerifiedKernel,
 };
 
 use crate::kernels::gpu::lowering::memory::{TmaCopyPlan, plan as plan_tma_copies};
@@ -31,6 +31,9 @@ pub(in crate::kernels::gpu) struct Plan {
 
     /// Static extents of the logical grid axes in source order.
     pub(super) grid_extents: Vec<usize>,
+
+    /// Number of parallel programs in the flattened launch, before expanding each program to its cluster.
+    parallel_count: usize,
 
     /// TMA descriptor and transaction-barrier owners in canonical instruction order.
     pub(super) tma_copies: Vec<TmaCopyPlan>,
@@ -72,27 +75,16 @@ impl Plan {
                 reason: "scalar prefetch must be specialized".to_owned(),
             });
         }
-        let grid_extents = logical
+        let parallel_count = logical
             .grid()
-            .axes()
-            .iter()
-            .map(|axis| match axis.extent() {
-                Dimension::Static(extent) => Ok(*extent),
-                _ => Err(Error::Unsupported {
-                    operation: "kernel_call",
-                    reason: "grid extents must be static".to_owned(),
-                }),
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        grid_extents
-            .iter()
-            .zip(logical.grid().axes())
-            .filter(|(_, axis)| axis.execution() == GridExecution::Parallel)
-            .try_fold(target.blocks_per_cluster() as usize, |size, (extent, _)| size.checked_mul(*extent))
-            .filter(|size| *size <= i32::MAX as usize)
-            .ok_or_else(|| Error::Invalid {
-                message: "flattened grid exceeds the native launch dimension range".to_owned(),
+            .flattened_parallel_count(i32::MAX as usize / target.blocks_per_cluster() as usize)
+            .map_err(|error| match error {
+                GridError::DynamicExtent { .. } => {
+                    Error::Unsupported { operation: "kernel_call", reason: "grid extents must be static".to_owned() }
+                }
+                _ => Error::Invalid { message: "flattened grid exceeds the native launch dimension range".to_owned() },
             })?;
+        let grid_extents = logical.grid().static_extents().unwrap();
         let inputs = logical
             .parameters()
             .iter()
@@ -491,10 +483,16 @@ impl Plan {
             parameter_slots,
             shared_memory_bytes,
             grid_extents,
+            parallel_count,
             tma_copies,
             instruction_scratch,
             uses_tmem,
         })
+    }
+
+    /// Returns the checked number of parallel programs before cluster expansion.
+    pub(super) fn parallel_count(&self) -> usize {
+        self.parallel_count
     }
 }
 
@@ -544,13 +542,8 @@ pub(super) fn checked_array(r#type: &ArrayType) -> Result<(), Error> {
     if shape.dimensions().iter().any(|extent| *extent > i32::MAX as usize) {
         return Err(Error::Invalid { message: "array extent exceeds the native signed index range".to_owned() });
     }
-    if let Some(layout) = r#type.layout() {
-        let valid = matches!(layout, Layout::Tiled(layout)
-            if layout.tiles().is_empty()
-                && layout.minor_to_major().iter().copied().eq((0..r#type.rank()).rev()));
-        if !valid {
-            return Err(unsupported("requires untiled dense row-major arrays"));
-        }
+    if !r#type.has_contiguous_row_major_layout() {
+        return Err(unsupported("requires untiled dense row-major arrays"));
     }
     let addressing = ArrayAddressing::new(r#type.clone())?;
     if addressing.element_count() > i32::MAX as usize || addressing.storage_byte_len() > i64::MAX as usize {
@@ -563,12 +556,13 @@ pub(super) fn checked_array(r#type: &ArrayType) -> Result<(), Error> {
 mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::{
-        Array, ArrayIrOperation, ArrayIrValue, Context, ProgramBuilder, ReferenceRead, ReferenceRoot, ReferenceWrite,
-        TiledLayout,
+        Array, ArrayIrOperation, ArrayIrValue, Context, Dimension, Layout, ProgramBuilder, ReferenceRead,
+        ReferenceRoot, ReferenceWrite, TiledLayout,
     };
     use ryft_kernels::{
-        AsyncCopyOperation, BlockMapping, BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelDefinition,
-        KernelInitializationError, KernelParameter, ScratchOperation, WaitOperation, whole_array_parameter,
+        AsyncCopyOperation, BlockMapping, BoundaryPolicy, Grid, GridAxis, GridExecution, KernelCallOperation,
+        KernelDefinition, KernelInitializationError, KernelParameter, ScratchOperation, WaitOperation,
+        whole_array_parameter,
     };
 
     use super::*;
