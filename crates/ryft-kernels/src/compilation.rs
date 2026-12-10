@@ -406,37 +406,89 @@ pub const fn lowering_sources_sha256(sources: &[&str]) -> [u8; 64] {
     ];
 
     const fn compress(mut state: [u32; 8], block: &[u8], offset: usize) -> [u32; 8] {
+        // Rotates a 32-bit word right without calling `u32::rotate_right` in CTFE.
+        macro_rules! rotr {
+            ($value:expr, $shift:expr) => {
+                ($value >> $shift) | ($value << (32 - $shift))
+            };
+        }
+        // Decodes one big-endian 32-bit word from `block` at `offset`.
+        macro_rules! word {
+            ($slot:expr) => {{
+                let base = offset + ($slot) * 4;
+                ((block[base] as u32) << 24)
+                    | ((block[base + 1] as u32) << 16)
+                    | ((block[base + 2] as u32) << 8)
+                    | (block[base + 3] as u32)
+            }};
+        }
+        // Expands one SHA-256 message-schedule word in `words`.
+        macro_rules! extend {
+            ($words:ident, $index:expr) => {{
+                let w15 = $words[$index - 15];
+                let w2 = $words[$index - 2];
+                let s0 = rotr!(w15, 7) ^ rotr!(w15, 18) ^ (w15 >> 3);
+                let s1 = rotr!(w2, 17) ^ rotr!(w2, 19) ^ (w2 >> 10);
+                $words[$index] =
+                    ($words[$index - 16] as u64 + s0 as u64 + $words[$index - 7] as u64 + s1 as u64) as u32;
+            }};
+        }
+        // Executes one SHA-256 compression round in place over rotated state registers.
+        macro_rules! round {
+            ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $words:ident, $index:expr) => {{
+                let s1 = rotr!($e, 6) ^ rotr!($e, 11) ^ rotr!($e, 25);
+                let ch = ($e & $f) ^ ((!$e) & $g);
+                let temp1 = $h as u64 + s1 as u64 + ch as u64 + K[$index] as u64 + $words[$index] as u64;
+                let s0 = rotr!($a, 2) ^ rotr!($a, 13) ^ rotr!($a, 22);
+                let maj = ($a & $b) ^ ($a & $c) ^ ($b & $c);
+                $d = ($d as u64 + temp1) as u32;
+                $h = (temp1 + s0 as u64 + maj as u64) as u32;
+            }};
+        }
+
         let mut words = [0u32; 64];
-        let mut index = 0;
-        while index < 16 {
-            let base = offset + index * 4;
-            words[index] = u32::from_be_bytes([block[base], block[base + 1], block[base + 2], block[base + 3]]);
-            index += 1;
-        }
+        words[0] = word!(0);
+        words[1] = word!(1);
+        words[2] = word!(2);
+        words[3] = word!(3);
+        words[4] = word!(4);
+        words[5] = word!(5);
+        words[6] = word!(6);
+        words[7] = word!(7);
+        words[8] = word!(8);
+        words[9] = word!(9);
+        words[10] = word!(10);
+        words[11] = word!(11);
+        words[12] = word!(12);
+        words[13] = word!(13);
+        words[14] = word!(14);
+        words[15] = word!(15);
+
+        let mut index = 16;
         while index < 64 {
-            let s0 = words[index - 15].rotate_right(7) ^ words[index - 15].rotate_right(18) ^ (words[index - 15] >> 3);
-            let s1 = words[index - 2].rotate_right(17) ^ words[index - 2].rotate_right(19) ^ (words[index - 2] >> 10);
-            words[index] = words[index - 16].wrapping_add(s0).wrapping_add(words[index - 7]).wrapping_add(s1);
-            index += 1;
+            extend!(words, index);
+            extend!(words, index + 1);
+            extend!(words, index + 2);
+            extend!(words, index + 3);
+            extend!(words, index + 4);
+            extend!(words, index + 5);
+            extend!(words, index + 6);
+            extend!(words, index + 7);
+            index += 8;
         }
+
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
         index = 0;
         while index < 64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[index]).wrapping_add(words[index]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-            index += 1;
+            round!(a, b, c, d, e, f, g, h, words, index);
+            round!(h, a, b, c, d, e, f, g, words, index + 1);
+            round!(g, h, a, b, c, d, e, f, words, index + 2);
+            round!(f, g, h, a, b, c, d, e, words, index + 3);
+            round!(e, f, g, h, a, b, c, d, words, index + 4);
+            round!(d, e, f, g, h, a, b, c, words, index + 5);
+            round!(c, d, e, f, g, h, a, b, words, index + 6);
+            round!(b, c, d, e, f, g, h, a, words, index + 7);
+            index += 8;
         }
         state[0] = state[0].wrapping_add(a);
         state[1] = state[1].wrapping_add(b);
@@ -513,6 +565,43 @@ pub const fn lowering_sources_sha256(sources: &[&str]) -> [u8; 64] {
         let mut end = bytes.len();
         let mut crlf_count = 0usize;
         let mut index = 0;
+        while index + 8 <= bytes.len() {
+            let word = ((bytes[index] as u64) << 56)
+                | ((bytes[index + 1] as u64) << 48)
+                | ((bytes[index + 2] as u64) << 40)
+                | ((bytes[index + 3] as u64) << 32)
+                | ((bytes[index + 4] as u64) << 24)
+                | ((bytes[index + 5] as u64) << 16)
+                | ((bytes[index + 6] as u64) << 8)
+                | (bytes[index + 7] as u64);
+            let lf = word ^ 0x0a0a_0a0a_0a0a_0a0a;
+            let cr = word ^ 0x0d0d_0d0d_0d0d_0d0d;
+            let has_lf_or_cr = ((lf.wrapping_sub(0x0101_0101_0101_0101) & !lf)
+                | (cr.wrapping_sub(0x0101_0101_0101_0101) & !cr))
+                & 0x8080_8080_8080_8080
+                != 0;
+            if !has_lf_or_cr {
+                index += 8;
+                continue;
+            }
+            let stop = index + 8;
+            while index < stop {
+                if bytes[index] == b'\r' && index + 1 < bytes.len() && bytes[index + 1] == b'\n' {
+                    crlf_count += 1;
+                }
+                if bytes[index] == b'\n'
+                    && (starts_with(bytes, index + 1, b"#[cfg(test)]\n")
+                        || starts_with(bytes, index + 1, b"#[cfg(test)]\r\n")
+                        || starts_with(bytes, index + 1, b"#[cfg(all(test, unix))]\n")
+                        || starts_with(bytes, index + 1, b"#[cfg(all(test, unix))]\r\n"))
+                {
+                    end = index + 1;
+                    index = bytes.len();
+                    break;
+                }
+                index += 1;
+            }
+        }
         while index < bytes.len() {
             if bytes[index] == b'\r' && index + 1 < bytes.len() && bytes[index + 1] == b'\n' {
                 crlf_count += 1;

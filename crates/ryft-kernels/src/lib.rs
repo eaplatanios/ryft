@@ -28,14 +28,15 @@
 //!
 //! # Lifecycle
 //!
-//! A kernel is authored either with the [`kernel`] attribute macro or with [`KernelDefinition::trace`], which traces a
-//! closure over the body inputs of an explicitly constructed [`KernelCallOperation`]. Both paths validate the traced
-//! body into a [`KernelDefinition`], which [`validate_kernel_body`] checks against the declared parameter accesses.
-//! [`VerifiedKernel::new`] then verifies that the definition initializes every result completely, accesses only valid
-//! windows, and has no conflicting writes. A definition can be interpreted on the host through
-//! [`KernelDefinition::interpret`], which performs the same verification first, or compiled by passing its
-//! [`VerifiedKernel`] to [`VerifiedKernel::compile`] with a [`KernelCompiler`]. Compiler options never rewrite the
-//! definition, so different compilers can compile the same verified definition.
+//! A kernel is authored either with the [`kernel`](ryft_macros::kernel) attribute macro or with
+//! [`KernelDefinition::trace`], which traces a closure over the body inputs of an explicitly constructed
+//! [`KernelCallOperation`]. Both paths validate the traced body into a [`KernelDefinition`], which
+//! [`validate_kernel_body`] checks against the declared parameter accesses. [`VerifiedKernel::new`] then verifies
+//! that the definition initializes every result completely, accesses only valid windows, and has no conflicting
+//! writes. A definition can be interpreted on the host through [`KernelDefinition::interpret`], which performs
+//! the same verification first, or compiled by passing its [`VerifiedKernel`] to [`VerifiedKernel::compile`] with
+//! a [`KernelCompiler`]. Compiler options never rewrite the definition, so different compilers can compile the same
+//! verified definition.
 //!
 //! ```rust
 //! # use ryft_core::{Array, ArrayType, DataType};
@@ -62,9 +63,9 @@
 //! assert_eq!(verified.definition().semantic_key().unwrap(), definition.semantic_key().unwrap());
 //! ```
 //!
-//! The [`kernel`] macro replaces the annotated function with a callable of the same name and a module that contains
-//! a `definition` function. The callable takes values of any [`KernelCall`] type. It interprets concrete host
-//! [`Array`](ryft_core::Array)s through [`KernelDefinition::interpret`] with
+//! The [`kernel`](ryft_macros::kernel) macro replaces the annotated function with a callable of the same name and a
+//! module that contains a `definition` function. The callable takes values of any [`KernelCall`] type. It interprets
+//! concrete host [`Array`](ryft_core::Array)s through [`KernelDefinition::interpret`] with
 //! [`DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS`] as its qualification bound, and it binds or executes the call
 //! together with its body in any [`KernelCallContext`] (e.g., values traced over [`KernelOperation`] or arrays and
 //! tracers in `ryft-xla`, where the compilation options of the XLA session select the compiler adapter that compiles
@@ -227,10 +228,10 @@
 //! of the sequential grid axes that carry a window (refer to [`initialization`]), and a launch with more than one such
 //! case and more cases than `maximum_programs` raises the same error, whatever the size of its grid.
 //!
-//! Execution has separate bounds. [`KernelDefinition::interpret`], which the [`kernel`] callable uses for host arrays
-//! and which ordinary [`Program::interpret`](ryft_core::Program::interpret) of a [`KernelCallOperation`] uses with
-//! [`DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS`], replays every grid point without a step limit, because kernel
-//! bodies admit only bounded loops. [`KernelDefinition::interpret_with_limits`],
+//! Execution has separate bounds. [`KernelDefinition::interpret`], which the [`kernel`](ryft_macros::kernel)
+//! callable uses for host arrays and which ordinary [`Program::interpret`](ryft_core::Program::interpret) of a
+//! [`KernelCallOperation`] uses with [`DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS`], replays every grid point
+//! without a step limit, because kernel bodies admit only bounded loops. [`KernelDefinition::interpret_with_limits`],
 //! [`KernelDefinition::interpret_with_options`], and [`KernelDefinition::interpret_with_trace`] cap the number of grid
 //! points before qualification, whether or not a parameter is enumerated, and they cap the replay steps (i.e.,
 //! operation bindings and region entries) of the whole invocation. The schedule explorers
@@ -320,11 +321,12 @@ pub use validation::{
     KernelReferenceSummary, KernelSwapLowering, KernelValidationError, validate_kernel_body,
 };
 
-/// Macro support re-exports used by the code that [`kernel`] generates, which are not public API. The generated code
-/// needs the core crate at a path derived from the kernel namespace, because a re-exported procedural attribute cannot
-/// see which path invoked it. Generated `definition` functions also call the checked shape metadata helpers (i.e.,
-/// [`static_extent`](authoring::static_extent) and [`shape_div_ceil`](authoring::shape_div_ceil)) and the tiled kernel
-/// call constructor [`tiled_call`](authoring::tiled_call) re-exported here, which exist only for that generated code.
+/// Macro support re-exports used by the code that [`kernel`](ryft_macros::kernel) generates, which are not public API.
+/// The generated code needs the core crate at a path derived from the kernel namespace, because a procedural attribute
+/// cannot see which path its caller uses to reach other crates. Generated `definition` functions also call the checked
+/// shape metadata helpers (i.e., [`static_extent`](authoring::static_extent) and
+/// [`shape_div_ceil`](authoring::shape_div_ceil)) and the tiled kernel call constructor
+/// [`tiled_call`](authoring::tiled_call) re-exported here, which exist only for that generated code.
 #[doc(hidden)]
 pub mod __private {
     pub use ryft_core as core;

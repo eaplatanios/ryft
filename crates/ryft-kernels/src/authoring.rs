@@ -1,9 +1,9 @@
 //! Authoring functions that build kernel calls and stage operations into kernel bodies.
 //!
-//! The [`kernel`](crate::kernel) attribute macro expands into calls of these functions, and explicit builders that use
-//! [`KernelDefinition::trace`] can call them directly. Each function binds its operations through the context of its
-//! values and adds no operation semantics or host evaluation path of its own, so explicit builders, generated code, and
-//! ordinary program replay all see the same operation payloads.
+//! The [`kernel`](ryft_macros::kernel) attribute macro expands into calls of these functions, and explicit builders
+//! that use [`KernelDefinition::trace`] can call them directly. Each function binds its operations through the context
+//! of its values and adds no operation semantics or host evaluation path of its own, so explicit builders, generated
+//! code, and ordinary program replay all see the same operation payloads.
 //!
 //!   - [`KernelCall`], [`KernelCallContext`], and [`call_kernel_in`] invoke or stage a portable [`KernelDefinition`]
 //!     across concrete host arrays, array IR tracing and transform contexts, and backend execution and compilation

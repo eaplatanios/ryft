@@ -560,7 +560,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::{
         Array, ArrayIrValue, ArrayOperation, CustomCallBatching, EffectClasses, Layout, Placeholder, ProgramBuilder,
-        ReferenceRead, ReferenceWrite, StridedLayout,
+        ReferenceRead, ReferenceWrite, StridedLayout, TiledLayout,
     };
     use ryft_kernels::{
         BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelDefinition, KernelOperation, MappingExpression,
@@ -693,9 +693,16 @@ mod tests {
 
         // Equivalent dense row-major input layouts pass, while mismatched counts, non-row-major layouts, and changed
         // batching policies are rejected.
-        let equivalent =
-            operation.clone().with_input_layouts([Some(Layout::Strided(StridedLayout::new(vec![4]))), None]);
+        let equivalent = operation
+            .clone()
+            .with_input_layouts([Some(Layout::Tiled(TiledLayout::new(vec![0], Vec::new()))), None]);
         assert_eq!(RocmKernelCustomCallAdapter::from_custom_call(&verified, &equivalent).unwrap().0, adapter);
+        assert_eq!(
+            RocmKernelCustomCallAdapter::from_custom_call(&verified, &operation.clone().with_input_layouts(Vec::new()))
+                .unwrap()
+                .0,
+            adapter,
+        );
         let wrong_layout_count = operation.clone().with_input_layouts([None]);
         assert!(matches!(
             RocmKernelCustomCallAdapter::from_custom_call(&verified, &wrong_layout_count),
