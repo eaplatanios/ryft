@@ -9,6 +9,7 @@ use ryft_core::{
     AxisError, BatchingError, BroadcastingError, DataTypeError, DifferentiationError, DimensionError,
     Error as CoreError, LayoutError, ParameterError, ProgramError, ReferenceError, ShardingError, TypeError,
 };
+use ryft_kernels::KernelError;
 use ryft_mlir::Error as MlirError;
 use ryft_pjrt::Error as PjrtError;
 
@@ -44,6 +45,9 @@ pub enum Error {
 
     #[error(transparent)]
     Compilation(#[from] CompilationError),
+
+    #[error(transparent)]
+    Kernel(#[from] KernelError),
 
     #[error("{0}")]
     KernelCall(#[from] KernelCustomCallError),
@@ -118,6 +122,7 @@ impl PartialEq for Error {
             (Self::Array(left), Self::Array(right)) => left == right,
             (Self::Lowering(left), Self::Lowering(right)) => left == right,
             (Self::Compilation(left), Self::Compilation(right)) => left == right,
+            (Self::Kernel(left), Self::Kernel(right)) => left == right,
             (Self::KernelCall(left), Self::KernelCall(right)) => left == right,
             (Self::KernelTuning(left), Self::KernelTuning(right)) => left == right,
             (Self::KernelAot(left), Self::KernelAot(right)) => left == right,
@@ -150,6 +155,7 @@ impl Hash for Error {
             Self::Array(error) => error.hash(state),
             Self::Lowering(error) => error.hash(state),
             Self::Compilation(error) => error.hash(state),
+            Self::Kernel(error) => error.hash(state),
             Self::KernelCall(error) => error.hash(state),
             Self::KernelTuning(error) => error.hash(state),
             Self::KernelAot(error) => error.hash(state),
@@ -290,6 +296,7 @@ impl From<Error> for ProgramError {
             Error::Array(error) => Self::custom(*error),
             Error::Lowering(error) => Self::custom(error),
             Error::Compilation(error) => Self::custom(error),
+            Error::Kernel(error) => Self::custom(error),
             Error::Execution(error) => Self::custom(error),
             Error::Export(error) => Self::custom(error),
             Error::Runtime(error) => Self::custom(error),
@@ -322,6 +329,8 @@ mod tests {
     use std::io;
 
     use pretty_assertions::assert_eq;
+
+    use ryft_kernels::BlockMappingError;
 
     use crate::BoundarySide;
 
@@ -517,6 +526,15 @@ mod tests {
                 ),
             ));
         }
+    }
+
+    #[test]
+    fn test_error_from_kernel_error() {
+        let kernel_error = KernelError::Mapping(BlockMappingError::RankMismatch { block_rank: 2, array_rank: 3 });
+        let error = Error::from(kernel_error.clone());
+        assert_eq!(error.to_string(), "block shape has rank 2 but the array has rank 3");
+        assert_eq!(error, Error::Kernel(kernel_error.clone()));
+        assert_eq!(ProgramError::from(error).downcast_custom::<KernelError>(), Some(&kernel_error));
     }
 
     #[test]

@@ -6,7 +6,7 @@ use ryft_core::{
     AnalyzableCompilationDomain, ArrayType, CompilationCacheDomain, CompilationTracer, DeviceMesh, EffectClass,
     EffectsSummary, StagedFunction,
 };
-use ryft_kernels::{KernelDefinition, VerifiedKernel};
+use ryft_kernels::{KernelDefinition, KernelInitializationError, VerifiedKernel};
 use ryft_pjrt::Execution;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -35,7 +35,10 @@ pub enum KernelAotError {
     #[error(transparent)]
     Serialization(Arc<serde_json::Error>),
 
-    /// Source verification or custom call construction failed.
+    #[error("invalid kernel AOT bundle: {0}")]
+    Verification(#[source] Box<KernelInitializationError>),
+
+    /// Custom call construction failed.
     #[error(transparent)]
     CustomCall(#[from] KernelCustomCallError),
 
@@ -47,6 +50,12 @@ pub enum KernelAotError {
 impl From<serde_json::Error> for KernelAotError {
     fn from(error: serde_json::Error) -> Self {
         Self::Serialization(Arc::new(error))
+    }
+}
+
+impl From<KernelInitializationError> for KernelAotError {
+    fn from(error: KernelInitializationError) -> Self {
+        Self::Verification(Box::new(error))
     }
 }
 
@@ -64,6 +73,7 @@ impl PartialEq for KernelAotError {
         match (self, other) {
             (Self::Invalid { message: left }, Self::Invalid { message: right }) => left == right,
             (Self::Serialization(left), Self::Serialization(right)) => Arc::ptr_eq(left, right),
+            (Self::Verification(left), Self::Verification(right)) => left == right,
             (Self::CustomCall(left), Self::CustomCall(right)) => left == right,
             (Self::Xla(left), Self::Xla(right)) => left == right,
             _ => false,
@@ -79,6 +89,7 @@ impl Hash for KernelAotError {
         match self {
             Self::Invalid { message } => message.hash(state),
             Self::Serialization(error) => Arc::as_ptr(error).hash(state),
+            Self::Verification(error) => error.hash(state),
             Self::CustomCall(error) => error.hash(state),
             Self::Xla(error) => error.hash(state),
         }
@@ -191,7 +202,7 @@ impl KernelAotBundle {
         options: CompilationOptions,
         maximum_programs: usize,
     ) -> Result<Self, KernelAotError> {
-        VerifiedKernel::new(definition, maximum_programs).map_err(|error| Self::invalid(error.to_string()))?;
+        VerifiedKernel::new(definition, maximum_programs)?;
         if definition.operation().input_types().is_empty() {
             return Err(Self::invalid("aot compilation requires at least one ordinary kernel input"));
         }
@@ -294,7 +305,7 @@ impl KernelAotBundle {
         }
         let manifest: Manifest = serde_json::from_slice(sections[0])?;
         let definition: KernelDefinition = serde_json::from_slice(sections[1])?;
-        VerifiedKernel::new(&definition, maximum_programs).map_err(|error| Self::invalid(error.to_string()))?;
+        VerifiedKernel::new(&definition, maximum_programs)?;
         if manifest.semantic_digest != Self::semantic_digest(&definition)? {
             return Err(Self::invalid("source semantic identity mismatch"));
         }
@@ -480,7 +491,7 @@ pub(crate) mod tests {
     };
     use ryft_kernels::{Grid, KernelCallOperation};
 
-    use crate::kernels::tests::{binding, definition};
+    use crate::kernels::tests::{binding, definition, mapping_assertion_definition};
     use crate::tests::execution_client;
     use crate::{FromPjrt, Session};
 
@@ -593,6 +604,28 @@ pub(crate) mod tests {
             roundtrip,
             Error::KernelAot(error) if matches!(error.as_ref(),
                 KernelAotError::Invalid { message } if message == "invalid AOT bundle"),
+        ));
+    }
+
+    #[test]
+    fn test_kernel_aot_bundle_preserves_verification_errors() {
+        let definition = mapping_assertion_definition();
+        let client = execution_client();
+        let mesh = single_device_mesh(client);
+        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
+        let expected = KernelInitializationError::QualificationLimit { programs: 2, maximum: 1 };
+        assert!(matches!(
+            KernelAotBundle::compile(&definition, &session, CompilationOptions::new(mesh), 1),
+            Err(KernelAotError::Verification(error)) if *error == expected,
+        ));
+
+        let mut bundle = bundle();
+        bundle.source = serde_json::to_vec(&definition).unwrap();
+        bundle.manifest.semantic_digest = KernelAotBundle::semantic_digest(&definition).unwrap();
+        bundle.definition = definition;
+        assert!(matches!(
+            KernelAotBundle::from_bytes(&bundle.to_bytes().unwrap(), 1),
+            Err(KernelAotError::Verification(error)) if *error == expected,
         ));
     }
 

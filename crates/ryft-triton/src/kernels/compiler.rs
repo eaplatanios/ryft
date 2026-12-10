@@ -8,7 +8,8 @@ use ryft_cuda::{
     CudaArtifactFormat, CudaKernelAbi, CudaKernelArtifact, CudaKernelLaunchDimensions, CudaKernelParameterType,
 };
 use ryft_kernels::{
-    KERNEL_CALL_OPERATION_NAME, KernelCompilationError, KernelCompiler, KernelSchedule, VerifiedKernel,
+    KERNEL_CALL_OPERATION_NAME, KernelAdmissionError, KernelCompilationError, KernelCompiler, KernelSchedule,
+    VerifiedKernel,
 };
 use ryft_mlir::{Context, StringRef};
 use ryft_rocm::{RocmKernelArtifact, RocmKernelLaunchDimensions};
@@ -112,7 +113,8 @@ impl Compiler {
         }
         let target: Target = serde_json::from_value(configuration["target"].clone())?;
         target.validate()?;
-        Self::validate_versions(&configuration["versions"], &target)?;
+        Self::validate_versions(&configuration["versions"], &target)
+            .map_err(|error| Error::Invalid { message: error.to_string() })?;
         let warps = configuration["warp_count"].as_u64().unwrap_or(0);
         let stages = configuration["pipeline_stages"].as_u64().unwrap_or(0);
         if !matches!(warps, 1 | 2 | 4 | 8)
@@ -217,9 +219,7 @@ impl Compiler {
             || versions["rocm_available"].as_bool().is_none()
             || !valid_toolchain
         {
-            return Err(Error::Invalid {
-                message: "compiler installation differs from the qualified source and toolchain contract".into(),
-            });
+            return Err(Error::IncompatibleVersions);
         }
         Ok(())
     }
@@ -436,16 +436,13 @@ unsafe fn copy_native_bytes(pointer: *const u8, size: usize, maximum: usize) -> 
 
 /// Preserves canonical admission categories and concrete native diagnostics.
 fn classify(error: Error) -> KernelCompilationError<Error> {
-    match error {
-        Error::Unavailable { message } => KernelCompilationError::Unavailable { message },
-        Error::Unsupported { operation, reason } => KernelCompilationError::Unsupported {
-            owner: "ryft_triton::kernels".into(),
-            operation,
-            requested: reason,
-            capability: "direct Triton lowering".into(),
-        },
-        error => KernelCompilationError::Compiler(error),
-    }
+    let admission = match error {
+        Error::Unavailable { message } => KernelAdmissionError::Unavailable { message },
+        Error::IncompatibleVersions => KernelAdmissionError::Incompatible { message: error.to_string() },
+        Error::Unsupported { operation, reason } => KernelAdmissionError::Unsupported { operation, reason },
+        error => return KernelCompilationError::Compiler(error),
+    };
+    admission.into_compilation_error("ryft_triton::kernels", "direct Triton lowering")
 }
 
 /// Tokenizes PTX declarations while excluding comments and quoted strings from ABI inspection.
@@ -578,9 +575,8 @@ mod tests {
     use indoc::indoc;
     use pretty_assertions::assert_eq;
     use ryft_core::{ArrayIrType, ArrayType, DataType, ReferenceRead, ReferenceWrite};
-    use ryft_kernels::{
-        Grid, KernelCallOperation, KernelDefinition, KernelParameterAccess, kernel, whole_array_parameter,
-    };
+    use ryft_kernels::{Grid, KernelCallOperation, KernelDefinition, KernelParameterAccess, whole_array_parameter};
+    use ryft_macros::kernel;
 
     use super::*;
 
@@ -799,8 +795,11 @@ mod tests {
         for field in ["xla", "jax", "triton"] {
             let mut changed = versions.clone();
             changed[field] = json!("a77e7c793abc0d0c923a9afb275058e2fe57a198");
-            assert!(matches!(Compiler::validate_versions(&changed, &target), Err(Error::Invalid { message })
-                if message == "compiler installation differs from the qualified source and toolchain contract"));
+            assert!(matches!(
+                Compiler::validate_versions(&changed, &target).map_err(classify),
+                Err(KernelCompilationError::Incompatible { message })
+                    if message == "compiler installation differs from the qualified source and toolchain contract"
+            ));
         }
     }
 

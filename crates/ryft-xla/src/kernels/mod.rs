@@ -111,22 +111,19 @@
 //! Use a trusted runtime service and cooperative participants. The key-value store allocates returned values before
 //! receivers can check their size, and the service retains records for the lifetime of the runtime launch.
 
-// TODO(eaplatanios): Review this module.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
-use thiserror::Error;
 
 use ryft_core::{
     ArrayType, Context, CustomCallAttribute, CustomCallOperation, DataType, EffectClass, Memory, MeshAxis,
     MeshAxisType, Operation, ProgramError, ShardingDimension, TypeError, Typed,
 };
 use ryft_kernels::{
-    KERNEL_KEY_VERSION, KernelCompiler, KernelDefinition, KernelExtension as PortableKernelExtension, KernelSchedule,
-    NoKernelExtension, VerifiedKernel,
+    KERNEL_KEY_VERSION, KernelCompiler, KernelDefinition, KernelError, KernelExtension as PortableKernelExtension,
+    KernelInitializationError, KernelSchedule, NoKernelExtension, VerifiedKernel,
 };
 use ryft_mlir::dialects::stable_hlo::CustomCallMemoryLayouts;
 use ryft_pjrt::extensions::ffi::{
@@ -168,9 +165,9 @@ const KERNEL_PROVENANCE_ATTRIBUTE: &str = "ryft.kernel.provenance";
 
 /// Represents errors produced while compiling a kernel or converting it to an XLA custom call
 /// through [`CompiledKernel`]. Converting to [`crate::Error`] preserves the concrete error in
-/// [`crate::Error::KernelCall`].
-/// Compiler, platform, and JSON sources compare by identity and are shared by clones of the error.
-#[derive(Clone, Debug, Error)]
+/// [`Error::KernelCall`](crate::Error::KernelCall). Compiler, platform, and JSON sources
+/// compare by identity and are shared by clones of the error.
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum KernelCustomCallError {
     #[error(transparent)]
     Runtime(#[from] ryft_pjrt::Error),
@@ -187,6 +184,12 @@ pub enum KernelCustomCallError {
     #[error(transparent)]
     Type(#[from] TypeError),
 
+    #[error("invalid kernel custom call: {0}")]
+    Definition(#[source] Box<KernelError>),
+
+    #[error("invalid kernel custom call: {0}")]
+    Verification(#[source] Box<KernelInitializationError>),
+
     #[error("invalid kernel custom call: {message}")]
     Invalid { message: String },
 
@@ -200,6 +203,18 @@ impl From<serde_json::Error> for KernelCustomCallError {
     }
 }
 
+impl From<KernelError> for KernelCustomCallError {
+    fn from(error: KernelError) -> Self {
+        Self::Definition(Box::new(error))
+    }
+}
+
+impl From<KernelInitializationError> for KernelCustomCallError {
+    fn from(error: KernelInitializationError) -> Self {
+        Self::Verification(Box::new(error))
+    }
+}
+
 impl PartialEq for KernelCustomCallError {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -209,6 +224,8 @@ impl PartialEq for KernelCustomCallError {
             }
             (Self::Payload(left), Self::Payload(right)) => Arc::ptr_eq(left, right),
             (Self::Type(left), Self::Type(right)) => left == right,
+            (Self::Definition(left), Self::Definition(right)) => left == right,
+            (Self::Verification(left), Self::Verification(right)) => left == right,
             (Self::Invalid { message: left }, Self::Invalid { message: right }) => left == right,
             (Self::UnsupportedEffect { effect: left }, Self::UnsupportedEffect { effect: right }) => left == right,
             _ => false,
@@ -226,19 +243,15 @@ impl Hash for KernelCustomCallError {
             Self::Platform(error) | Self::Compiler(error) => Arc::as_ptr(error).cast::<()>().hash(state),
             Self::Payload(error) => Arc::as_ptr(error).hash(state),
             Self::Type(error) => error.hash(state),
+            Self::Definition(error) => error.hash(state),
+            Self::Verification(error) => error.hash(state),
             Self::Invalid { message } => message.hash(state),
             Self::UnsupportedEffect { effect } => effect.hash(state),
         }
     }
 }
 
-// TODO(eaplatanios): Review this module.
-
-impl From<ryft_kernels::KernelError> for crate::Error {
-    fn from(error: ryft_kernels::KernelError) -> Self {
-        Self::custom(error)
-    }
-}
+// TODO(eaplatanios): Review from here onwards.
 
 /// Validates a kernel compiler's typed output and converts it into an XLA custom call.
 ///
@@ -742,10 +755,9 @@ pub(crate) mod tests {
         ReferenceWrite, Sharding, ShardingError, StridedLayout, TiledLayout, Tracer, TracingContext,
     };
     use ryft_kernels::{
-        BlockMapping, BlockMappingError, BoundaryPolicy, DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS, Grid,
-        GridAxis, GridExecution, KernelCallOperation, KernelCompilationError, KernelError,
-        KernelOperation as PortableKernelOperation, KernelParameter, KernelParameterAccess, MappingExpression,
-        ParameterWindow, mapped_call,
+        BlockMapping, BoundaryPolicy, DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS, Grid, GridAxis, GridExecution,
+        KernelCallOperation, KernelCompilationError, KernelOperation as PortableKernelOperation, KernelParameter,
+        KernelParameterAccess, MappingExpression, ParameterWindow, mapped_call,
     };
 
     use crate::{Constant, LoweringOptions, Operation, ProgramLoweringExtension};
@@ -1005,14 +1017,6 @@ pub(crate) mod tests {
         let source = error.source().unwrap();
         assert_eq!(source.to_string(), "kernel compilation failed: compiler failed");
         assert_eq!(source.source().unwrap().to_string(), "compiler failed");
-    }
-
-    #[test]
-    fn test_error_from_kernel_error() {
-        let kernel_error = KernelError::Mapping(BlockMappingError::RankMismatch { block_rank: 2, array_rank: 3 });
-        let error = crate::Error::from(kernel_error.clone());
-        assert_eq!(error.to_string(), "block shape has rank 2 but the array has rank 3");
-        assert_eq!(error.downcast_custom::<KernelError>(), Some(&kernel_error));
     }
 
     #[test]

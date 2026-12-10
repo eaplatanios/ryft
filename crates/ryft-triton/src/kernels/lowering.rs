@@ -124,14 +124,14 @@ use ryft_core::{
     Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayReferenceTransform,
     ArrayReferenceTransformIndex, ArrayType, Atom, AtomId, ComparisonDirection, DOT_OPERATION_NAME, DataType,
     Dimension, DimensionOperation, DimensionValue, DotAlgorithm, DotAlgorithmPreset, DotDimensionNumbers,
-    DotInputPrecision, DotOperation, DotPrecision, EffectClass, InstructionId, Layout, Memory,
-    Operation as CoreOperation, ReductionKind, ReferenceAccess, ReferenceAccessMode, ReferenceAccessOperation,
-    ReferenceRoot, RegionRef, Typed, validated_reference_access_descriptors,
+    DotInputPrecision, DotOperation, DotPrecision, EffectClass, InstructionId, Memory, Operation as CoreOperation,
+    ReductionKind, ReferenceAccess, ReferenceAccessMode, ReferenceAccessOperation, ReferenceRoot, RegionRef, Typed,
+    validated_reference_access_descriptors,
 };
 use ryft_kernels::{
-    ASYNC_COPY_OPERATION_NAME, BoundaryPolicy, GridExecution, KernelCallOperation, KernelOperation, KernelParameter,
+    ASYNC_COPY_OPERATION_NAME, GridError, GridExecution, KernelCallOperation, KernelOperation, KernelParameter,
     KernelParameterAccess, KernelReferenceSummary, KernelSchedule, KernelSwapLowering, TILE_LOAD_OPERATION_NAME,
-    TileLoadOperation, VerifiedKernel,
+    VerifiedKernel,
 };
 use ryft_mlir::dialects::triton::{tt, ttg};
 use ryft_mlir::dialects::{arith, scf};
@@ -276,10 +276,16 @@ pub(super) fn lower<'c, 't>(
     _schedule: &KernelSchedule,
 ) -> Result<Lowered<'c, 't>, Error> {
     let call = kernel.definition().operation();
-    let MemoryOrdering { promotions, barriers_before } = validate_memory_ordering(kernel)?;
     if !call.prefetch_types().is_empty() {
         return Err(unsupported("kernel_call", "scalar prefetch must be specialized before Triton compilation"));
     }
+    if kernel.boundary_effects().contains(EffectClass::OrderedAssertion) {
+        return Err(unsupported(
+            "kernel_call",
+            "runtime checks in grid or block mappings require native failure propagation",
+        ));
+    }
+    let MemoryOrdering { promotions, barriers_before } = validate_memory_ordering(kernel)?;
     context.load_dialect(DialectHandle::triton_tt()?)?;
     if !barriers_before.is_empty() {
         context.load_dialect(
@@ -307,10 +313,7 @@ pub(super) fn lower<'c, 't>(
         if r#type.data_type() != DataType::F32
             || r#type.memory() != Memory::Device
             || r#type.sharding().is_some()
-            || r#type.layout().is_some_and(|layout| {
-                !matches!(layout, Layout::Tiled(layout)
-                if layout.tiles().is_empty() && layout.minor_to_major().iter().copied().eq((0..r#type.rank()).rev()))
-            })
+            || !r#type.has_contiguous_row_major_layout()
         {
             return Err(unsupported("parameter", "requires unsharded dense row-major F32 device arrays"));
         }
@@ -320,20 +323,10 @@ pub(super) fn lower<'c, 't>(
     let pointer = context.triton_tt_pointer_type(context.float32_type(), 1)?;
     let arguments = vec![(pointer, location); parameter_types.len()];
     let mut block = context.block(&arguments);
-    let mut count = 1usize;
-    for axis in call.grid().axes() {
-        let Dimension::Static(extent) = axis.extent() else {
-            return Err(unsupported("kernel_call", "grid extents must be static"));
-        };
-        if axis.execution() == GridExecution::Parallel {
-            count = count
-                .checked_mul(*extent)
-                .filter(|count| *count <= i32::MAX as usize)
-                .ok_or_else(|| unsupported("kernel_call", "parallel grid exceeds signed 32-bit launch bounds"))?;
-        } else if *extent > i64::MAX as usize {
-            return Err(unsupported("kernel_call", "sequential grid extents exceed signed 64-bit loop bounds"));
-        }
-    }
+    let count = call.grid().flattened_parallel_count(i32::MAX as usize).map_err(|error| match error {
+        GridError::DynamicExtent { .. } => unsupported("kernel_call", "grid extents must be static"),
+        _ => unsupported("kernel_call", "parallel grid exceeds signed 32-bit launch bounds"),
+    })?;
     let mut coordinate = append(
         &mut block,
         tt::get_program_id(tt::ProgramIdDim::X, context.signless_integer_type(32).as_ref(), location)?,
@@ -1132,25 +1125,47 @@ impl<'c, 't> Lowering<'c, 't> {
                 )?)],
                 KernelOperation::Portable(ArrayIrOperation::DimensionToScalar(_)) => vec![inputs[0].clone()],
                 KernelOperation::Portable(ArrayIrOperation::DimensionFromScalar(operation)) => {
-                    let bounds = operation.output_type().bounds();
-                    let minimum = self.integer(block, bounds.lower() as i64)?;
-                    let maximum = self.integer(block, bounds.upper().unwrap() as i64)?;
-                    let above = append(
-                        block,
-                        arith::cmpi(
-                            native(0)?,
-                            minimum,
-                            arith::IntegerComparisonPredicate::SignedGreaterThanOrEqual,
-                            location,
-                        )?,
-                    )?;
-                    let below = append(
-                        block,
-                        arith::cmpi(native(0)?, maximum, arith::IntegerComparisonPredicate::SignedLessThan, location)?,
-                    )?;
-                    let valid = append(block, arith::andi(above, below, location)?)?;
-                    block.append_operation(tt::assert(valid, "dimension bounds", location)?)?;
-                    vec![inputs[0].clone()]
+                    let ArrayIrType::Array(input_type) = &input_types[0] else { unreachable!() };
+                    let data_type = input_type.data_type();
+                    let range = operation.input_extent_range(data_type).ok_or_else(|| {
+                        unsupported(operation.name(), "no input scalar satisfies the declared dimension bounds")
+                    })?;
+                    let mut value = native(0)?;
+                    let unsigned = data_type.is_unsigned();
+                    if data_type.bit_width() < 64 {
+                        let wide = self.context.signless_integer_type(64);
+                        value = if unsigned {
+                            append(block, arith::extui(value, wide, location)?)?
+                        } else {
+                            append(block, arith::extsi(value, wide, location)?)?
+                        };
+                    }
+                    if !operation.is_infallible_for(data_type) {
+                        let minimum = self.integer(block, *range.start() as i64)?;
+                        let maximum = self.integer(block, *range.end() as i64)?;
+                        let above = append(
+                            block,
+                            arith::cmpi(
+                                value,
+                                minimum,
+                                integer_comparison(ComparisonDirection::GreaterThanOrEqual, unsigned),
+                                location,
+                            )?,
+                        )?;
+                        let below = append(
+                            block,
+                            arith::cmpi(
+                                value,
+                                maximum,
+                                integer_comparison(ComparisonDirection::LessThanOrEqual, unsigned),
+                                location,
+                            )?,
+                        )?;
+                        let valid = append(block, arith::andi(above, below, location)?)?;
+                        block.append_operation(tt::assert(valid, "dimension bounds", location)?)?;
+                        value = append(block, arith::select(valid, value, minimum, location)?)?;
+                    }
+                    vec![LoweringValue::Native(value)]
                 }
                 KernelOperation::Portable(ArrayIrOperation::DimensionSize(operation)) => {
                     vec![LoweringValue::Native(
@@ -1234,7 +1249,9 @@ impl<'c, 't> Lowering<'c, 't> {
                     vec![]
                 }
                 KernelOperation::TileLoad(operation) => {
-                    validate_tile_load(operation, &input_types)?;
+                    if let Some(reason) = operation.unproven_window_reason(&input_types)? {
+                        return Err(unsupported(TILE_LOAD_OPERATION_NAME, reason));
+                    }
                     let mut reference = inputs[0].reference()?.clone();
                     reference.shape = operation.block_shape().to_vec();
                     for (axis, start) in reference.starts.iter_mut().enumerate() {
@@ -2014,25 +2031,6 @@ fn validate_dot(operation: &DotOperation, types: &[ArrayType], output: &ArrayTyp
     Ok(())
 }
 
-/// Validates that the start bounds of a tile load with the input types `input_types` prove that the host never rejects
-/// its window, which the lowering cannot report at run time. Every window limit must fit the canonical dimension width,
-/// and the window of an in-bounds load must also lie inside the view that its transforms select. An in-bounds load that
-/// satisfies this check reads only valid elements, so it lowers like a masked load.
-fn validate_tile_load(operation: &TileLoadOperation, input_types: &[ArrayIrType]) -> Result<(), Error> {
-    if operation.clone().with_input_types(input_types)?.requires_runtime_assertion() {
-        let reason = match operation.boundary_policy() {
-            BoundaryPolicy::InBounds => {
-                "in-bounds tile loads require start bounds that prove the window lies inside the source view"
-            }
-            BoundaryPolicy::Masked => {
-                "tile load start bounds must prove that the window limit fits the canonical dimension width"
-            }
-        };
-        return Err(unsupported(TILE_LOAD_OPERATION_NAME, reason));
-    }
-    Ok(())
-}
-
 /// Maps canonical integer predicates without changing signed ordering.
 fn integer_comparison(direction: ComparisonDirection, unsigned: bool) -> arith::IntegerComparisonPredicate {
     use arith::IntegerComparisonPredicate;
@@ -2081,15 +2079,18 @@ mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::{
         ArraySliceAxis, BroadcastLikeOperation, BroadcastOperation, Compare, ConditionOperation,
-        Context as CoreContext, FillLikeOperation, IotaLikeOperation, IotaOperation, MAX_DIMENSION_EXTENT, Placeholder,
-        ProgramBuilder, ProgramError, ReferenceRead, ReferenceReadOperation, ReferenceWrite, ReferenceWriteOperation,
-        TypeError,
+        Context as CoreContext, DimensionBounds, DimensionFromScalarOperation, DimensionType, EffectClasses,
+        FillLikeOperation, IotaLikeOperation, IotaOperation, MAX_DIMENSION_EXTENT, Placeholder, ProgramBuilder,
+        ProgramError, ReferenceRead, ReferenceReadOperation, ReferenceWrite, ReferenceWriteOperation, TypeError,
+        WhileOperation,
     };
     use ryft_kernels::{
-        BlockMappingError, Grid, GridAxis, KernelCallOperation, KernelCompiler, KernelDefinition,
-        KernelParameterAccess, MappingExpression, ParameterWindow, kernel, mapped_call, masked_load, masked_load_or,
-        masked_store, masked_swap, whole_array_parameter, window_mask,
+        BlockMappingError, BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelCompiler, KernelDefinition,
+        KernelParameterAccess, MappingExpression, ParameterWindow, TileLoadOperation, mapped_call, masked_load,
+        masked_load_or, masked_store, masked_swap, whole_array_parameter, window_mask,
     };
+    use ryft_macros::kernel;
+    use ryft_mlir::dialects::arith::CmpiOperation;
     use ryft_mlir::{OpRef, Region, WalkOrder, WalkResult};
 
     use crate::kernels::{Artifact, Compiler, Target};
@@ -2433,9 +2434,6 @@ mod tests {
 
     /// The condition writes one and the body writes two; a bound of one must leave two in the output.
     fn condition_write_definition() -> ryft_kernels::KernelDefinition {
-        use ryft_core::{Placeholder, ProgramBuilder, ReferenceWriteOperation, WhileOperation};
-        use ryft_kernels::{Grid, KernelCallOperation, KernelDefinition, KernelParameterAccess, whole_array_parameter};
-
         let call = KernelCallOperation::new(
             Grid::new(vec![]).unwrap(),
             vec![whole_array_parameter(ArrayType::scalar(DataType::F32), KernelParameterAccess::WriteOnly).unwrap()],
@@ -4561,6 +4559,55 @@ mod tests {
     }
 
     #[test]
+    fn test_lower_rejects_boundary_assertions() {
+        // Coordinate product `c * (1 - c)` on `{0, 1}` always evaluates to zero when enumerated, yet its non-affine
+        // window start carries a boundary assertion that lowering rejects both alone and alongside a body assertion.
+        for body_assertion in [false, true] {
+            let coordinate = MappingExpression::GridCoordinate(0);
+            let call = mapped_call(
+                Grid::new(vec![GridAxis::sequential(2usize)]).unwrap(),
+                vec![(
+                    ArrayType::new_static(DataType::F32, [2]),
+                    KernelParameterAccess::ReadWrite,
+                    ParameterWindow::ElementStarts {
+                        block_shape: vec![2],
+                        boundary: BoundaryPolicy::InBounds,
+                        starts: vec![coordinate.clone() * (MappingExpression::Constant(1) - coordinate)],
+                    },
+                )],
+                vec![],
+            )
+            .unwrap();
+            let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+                let context = references[0].context();
+                if body_assertion {
+                    let scalar = context.lift(ArrayIrValue::Array(Array::scalar(1i32)?))?;
+                    context.bind(
+                        ArrayIrOperation::DimensionFromScalar(DimensionFromScalarOperation::new(DimensionType::new(
+                            "extent",
+                            DimensionBounds::new(0, Some(4))?,
+                        ))),
+                        vec![],
+                        &[scalar],
+                    )?;
+                }
+                references[0].write(&references[0].read()?)
+            })
+            .unwrap();
+            let verified = VerifiedKernel::new(&definition, 2).unwrap();
+            assert_eq!(verified.boundary_effects(), EffectClasses::single(EffectClass::OrderedAssertion));
+            assert_eq!(definition.body().effects().classes().contains(EffectClass::OrderedAssertion), body_assertion,);
+            assert_eq!(
+                rejection(&definition),
+                (
+                    "kernel_call",
+                    "runtime checks in grid or block mappings require native failure propagation".to_owned(),
+                ),
+            );
+        }
+    }
+
+    #[test]
     fn test_lower_tile_load() {
         // A masked window at element 3 of `[3, 5, 7, 9]` loads its valid element and takes the padding value for the
         // element beyond the source view.
@@ -5561,8 +5608,6 @@ mod tests {
 
     #[test]
     fn test_lowering_array_boolean_comparison() {
-        use ryft_mlir::dialects::arith::CmpiOperation;
-
         let context = Context::new();
         let mut lowering = Lowering {
             context: &context,
@@ -5958,6 +6003,32 @@ mod tests {
         assert!(matches!(shape(&ArrayType::new_static(DataType::F32, [i32::MAX as usize + 1])),
             Err(Error::Unsupported { operation: "array", reason })
                 if reason == "array extents exceed signed 32-bit indexing"));
+    }
+
+    #[test]
+    fn test_lower_dimension_from_scalar_bounds() {
+        let definition = |bounds| {
+            let call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), vec![]).unwrap();
+            let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+            let input = builder.add_constant(ArrayIrValue::Array(Array::scalar(3i64).unwrap()));
+            builder
+                .add_instruction(
+                    DimensionFromScalarOperation::new(DimensionType::new("extent", bounds)),
+                    vec![],
+                    vec![input],
+                    None,
+                )
+                .unwrap();
+            KernelDefinition::new(call, builder.build(vec![], vec![], vec![]).unwrap()).unwrap()
+        };
+        let module = lowered_module(&definition(DimensionBounds::new(2, Some(5)).unwrap()));
+        assert!(module.contains("arith.cmpi sge"));
+        assert!(module.contains("arith.cmpi sle"));
+        assert!(module.contains("tt.assert"));
+        assert_eq!(
+            rejection(&definition(DimensionBounds::unbounded())),
+            ("dimension", "dimension bounds must fit the signed 32-bit indexing domain".to_owned()),
+        );
     }
 
     #[test]

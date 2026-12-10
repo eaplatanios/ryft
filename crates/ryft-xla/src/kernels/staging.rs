@@ -23,7 +23,7 @@ use ryft_core::{
 use ryft_kernels::authoring::{KernelCallFamily, verify_kernel_call};
 use ryft_kernels::transforms::prepare_batched_inputs;
 use ryft_kernels::{
-    KernelCall, KernelCallOperation, KernelCompiler, KernelCompletionProtocol, KernelDefinition,
+    KernelCall, KernelCallOperation, KernelCompiler, KernelCompletionProtocol, KernelDefinition, KernelError,
     KernelExtension as PortableKernelExtension, KernelExtensionMemory, KernelInitializationError,
     KernelOperation as PortableKernelOperation, KernelParameterAccess, KernelSchedule, NoKernelExtension,
     VerifiedKernel,
@@ -741,7 +741,10 @@ where
                 message: format!("kernel operation `{}` must be batched through its complete kernel call", self.name()),
             });
         };
-        let definition = definition_from_body(call, driver.region(0)?)?;
+        let definition = definition_from_body(call, driver.region(0)?).map_err(|error| match error {
+            KernelError::Program(error) => error,
+            error => ProgramError::custom(error),
+        })?;
 
         // One kernel call runs on one device, so a batch that is placed on mesh axes outside of every manual region
         // is batched per device inside a `shard_map` over those axes. Scalar prefetched inputs are not parameters and
@@ -1530,10 +1533,8 @@ impl KernelCompilerBinding {
                 .body()
                 .map_operations(|operation| operation.clone().map_extension(Extension::try_from))
                 .map_err(|error| KernelCustomCallError::Invalid { message: error.to_string() })?;
-            let definition = KernelDefinition::new(definition.operation().clone(), body)
-                .map_err(|error| KernelCustomCallError::Invalid { message: error.to_string() })?;
-            let verified = VerifiedKernel::new(&definition, maximum_programs)
-                .map_err(|error| KernelCustomCallError::Invalid { message: error.to_string() })?;
+            let definition = KernelDefinition::new(definition.operation().clone(), body)?;
+            let verified = VerifiedKernel::new(&definition, maximum_programs)?;
             let output = verified
                 .compile(&compiler, &target, &options, &schedule)
                 .map_err(|error| KernelCustomCallError::Compiler(Arc::new(error)))?;
@@ -1671,8 +1672,7 @@ pub(crate) fn select_kernels(
                     {
                         let body = RegionRef::new(program.regions(), instruction.regions()[0])
                             .map_err(|error| KernelCustomCallError::Invalid { message: error.to_string() })?;
-                        let definition = definition_from_body(operation, body)
-                            .map_err(|error| KernelCustomCallError::Invalid { message: error.to_string() })?;
+                        let definition = definition_from_body(operation, body)?;
                         // The parameter types of a kernel are physical, so the placement to validate is that of the
                         // values that the call receives.
                         let input_types = instruction
@@ -1850,7 +1850,7 @@ pub(super) fn kernel_program<Extension: PortableKernelExtension + Into<KernelExt
 fn definition_from_body(
     operation: &KernelCallOperation,
     body: RegionRef<'_, Constant, Operation>,
-) -> Result<KernelDefinition<KernelExtension>, ProgramError> {
+) -> Result<KernelDefinition<KernelExtension>, KernelError> {
     let body = body.to_program();
     let regions = body
         .regions()
@@ -1914,7 +1914,7 @@ fn definition_from_body(
         regions,
         body.entry(),
     )?;
-    KernelDefinition::new(operation.clone(), body).map_err(|error| ProgramError::MalformedProgram(error.to_string()))
+    KernelDefinition::new(operation.clone(), body)
 }
 
 #[cfg(test)]
@@ -4715,6 +4715,17 @@ mod tests {
     }
 
     #[test]
+    fn test_select_kernels_preserves_verification_error() {
+        let definition = crate::kernels::tests::mapping_assertion_definition();
+        let program = kernel_program(&definition, definition.operation().input_types()).unwrap();
+        assert!(matches!(
+            select_kernels(&program, Some(&binding(1)), facts),
+            Err(KernelCustomCallError::Verification(error))
+                if *error == KernelInitializationError::QualificationLimit { programs: 2, maximum: 1 },
+        ));
+    }
+
+    #[test]
     fn test_select_kernels_in_shard_map() {
         // Builds a `shard_map` whose body applies a kernel to its local shard and returns that body and the program,
         // so that independently built equal programs can be compared. With `Some(request)`, the kernel also reshapes
@@ -5367,7 +5378,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             definition_from_body(definition.operation(), body.entry_region_ref()),
-            Err(ProgramError::MalformedProgram(message))
+            Err(KernelError::Program(ProgramError::MalformedProgram(message)))
                 if message == "operation `add` of the XLA family has no kernel reconstruction",
         ));
     }

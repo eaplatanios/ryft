@@ -71,7 +71,8 @@ For XLA, enable this crate's `xla` feature and pass these choices with `ryft_tri
 `KernelCompilerBinding::new`, then select the binding through `CompilationOptions::with_kernel_compiler_binding`. CUDA artifacts execute
 through the CUDA kernel runtime of `ryft-cuda` and ROCm artifacts through the ROCm kernel runtime of `ryft-rocm`.
 Sessions install neither, so add `ryft_cuda::xla::runtime_provider()` or `ryft_rocm::xla::runtime_provider()` to the
-session's `RuntimeExtensions`. Compiler and target selection are explicit.
+session's `RuntimeExtensions`. Creating the provider is unsafe. Its installer vouches for each submitted kernel and its
+buffer ABI, including restored executables, and coordinates graph capture across shared contexts until teardown.
 `ryft_kernels` has no Triton or AMD operation family, and the macro-authored portable definition is unchanged.
 
 ## Persistence and deployment

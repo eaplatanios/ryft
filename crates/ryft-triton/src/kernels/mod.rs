@@ -7,14 +7,14 @@
 //! corresponding runtime adapter.
 
 use ryft_core::{ArrayType, ProgramError, TypeError};
+use ryft_kernels::kernel_lowering_sha256;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 /// Configuration, portable admission, native compilation and artifact failures.
 #[derive(Debug, Error)]
 pub enum Error {
-    /// An option, target or compiler installation violates the admitted contract.
+    /// An option, target or recorded compiler configuration violates the admitted contract.
     #[error("invalid Triton configuration: {message}")]
     Invalid {
         /// Failed invariant.
@@ -27,6 +27,9 @@ pub enum Error {
         /// Required compiler capability.
         message: String,
     },
+
+    #[error("compiler installation differs from the qualified source and toolchain contract")]
+    IncompatibleVersions,
 
     /// A canonical operation requires semantics unavailable in this adapter.
     #[error("triton cannot lower `{operation}`: {reason}")]
@@ -88,23 +91,10 @@ pub use compiler::Compiler;
 
 // TODO(eaplatanios): Review this module.
 
-/// Returns the hexadecimal SHA-256 digest of every Rust source file of this adapter (i.e., `kernels/mod.rs`,
-/// `kernels/lowering.rs`, and `kernels/compiler.rs`), in that order and each preceded by its byte length. These files
-/// determine the emitted module and its admission.
-///
-/// The compiler configuration key includes it, so that runtime-only records of a different lowering or admission
-/// policy (e.g., XLA ahead-of-time bundles and persisted tuning measurements) never match the current compiler,
-/// without a revision constant that must be changed by hand. The digest covers whole files, so formatting,
-/// documentation, and test edits also change it, which is the conservative direction. It does not cover dependencies
-/// such as `ryft-core`, `ryft-kernels`, and `ryft-mlir`, or the native compiler, which the recorded source revisions
-/// identify.
+/// Returns the source fingerprint of the shared kernel admission policy and the Triton adapter, as recorded in
+/// compiler configurations. Native tool versions are recorded separately. See [`kernel_lowering_sha256`].
 pub fn lowering_sha256() -> String {
-    let mut hash = Sha256::new();
-    for source in [include_str!("mod.rs"), include_str!("lowering.rs"), include_str!("compiler.rs")] {
-        hash.update((source.len() as u64).to_le_bytes());
-        hash.update(source);
-    }
-    hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect()
+    kernel_lowering_sha256(&[env!("RYFT_TRITON_ADAPTER_SHA256")])
 }
 
 /// Version of the typed lowering, native bridge and physical argument contract.
@@ -343,6 +333,13 @@ mod tests {
             configuration_key: vec![1, 2],
             diagnostics: "diagnostic".into(),
         }
+    }
+
+    #[test]
+    fn test_lowering_sha256() {
+        let fingerprint = lowering_sha256();
+        assert_eq!(fingerprint.len(), 64);
+        assert_eq!(fingerprint, kernel_lowering_sha256(&[env!("RYFT_TRITON_ADAPTER_SHA256")]));
     }
 
     #[test]

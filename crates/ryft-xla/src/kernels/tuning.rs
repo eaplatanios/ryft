@@ -1105,9 +1105,12 @@ fn kernel_call_error(error: &Error) -> Option<&KernelCustomCallError> {
 fn map_xla_error(error: Error) -> KernelTuningError {
     match kernel_call_error(&error) {
         Some(KernelCustomCallError::Compiler(inner)) => KernelTuningError::Compiler { message: inner.to_string() },
-        Some(error @ (KernelCustomCallError::Invalid { .. } | KernelCustomCallError::UnsupportedEffect { .. })) => {
-            KernelTuningError::CustomCall(error.clone())
-        }
+        Some(
+            error @ (KernelCustomCallError::Definition(_)
+            | KernelCustomCallError::Verification(_)
+            | KernelCustomCallError::Invalid { .. }
+            | KernelCustomCallError::UnsupportedEffect { .. }),
+        ) => KernelTuningError::CustomCall(error.clone()),
         _ => KernelTuningError::Compiler { message: error.to_string() },
     }
 }
@@ -1116,9 +1119,12 @@ fn map_xla_error(error: Error) -> KernelTuningError {
 /// failures as [`KernelTuningError::Execution`] rather than as compiler failures or invalid requests.
 fn map_execution_error(error: Error) -> KernelTuningError {
     match kernel_call_error(&error) {
-        Some(error @ (KernelCustomCallError::Invalid { .. } | KernelCustomCallError::UnsupportedEffect { .. })) => {
-            KernelTuningError::CustomCall(error.clone())
-        }
+        Some(
+            error @ (KernelCustomCallError::Definition(_)
+            | KernelCustomCallError::Verification(_)
+            | KernelCustomCallError::Invalid { .. }
+            | KernelCustomCallError::UnsupportedEffect { .. }),
+        ) => KernelTuningError::CustomCall(error.clone()),
         _ => KernelTuningError::Execution { message: error.to_string() },
     }
 }

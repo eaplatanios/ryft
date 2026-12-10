@@ -6,7 +6,7 @@
 //! `ryft_rocm::xla::runtime_provider`).
 
 use ryft_core::{CustomCallOperation, EffectClass, Typed};
-use ryft_cuda::xla::{CUDA_KERNEL_CUSTOM_CALL_TARGET, CudaKernelCustomCallAdapter, CudaKernelParameterBinding};
+use ryft_cuda::xla::{CUDA_KERNEL_CUSTOM_CALL_TARGET, CudaKernelCustomCallAdapter};
 use ryft_kernels::VerifiedKernel;
 use ryft_rocm::xla::{ROCM_KERNEL_CUSTOM_CALL_TARGET, RocmKernelCustomCallAdapter};
 use ryft_xla::{KernelCustomCallAdapter, KernelCustomCallError, KernelExecutionFacts, KernelTarget};
@@ -24,7 +24,7 @@ impl KernelCustomCallAdapter<CompiledKernel> for TritonCustomCallAdapter {
     fn configuration_key(&self) -> Result<Vec<u8>, KernelCustomCallError> {
         // The legacy label is part of persisted compiler binding identities.
         Ok(format!(
-            "Triton embedding 1; compiler schema {COMPILER_SCHEMA_VERSION}; cuda envelope 1; \
+            "Triton embedding 1; compiler schema {COMPILER_SCHEMA_VERSION}; cuda envelope 1 with binary image and effective input layouts; \
              rocm envelope 1; static global pointers"
         )
         .into_bytes())
@@ -48,13 +48,14 @@ impl KernelCustomCallAdapter<CompiledKernel> for TritonCustomCallAdapter {
             });
         }
         let operation = match output.artifact() {
-            Artifact::Cuda(artifact) => CudaKernelCustomCallAdapter::from_parameters(
-                CUDA_KERNEL_CUSTOM_CALL_TARGET.into(),
-                (0..types.len()).map(CudaKernelParameterBinding::Array).collect(),
-            )
-            .with_row_major_layouts(true)
-            .with_assertions(kernel.definition().body().effects().classes().contains(EffectClass::OrderedAssertion))
-            .custom_call(kernel, artifact)?,
+            Artifact::Cuda(artifact) => {
+                CudaKernelCustomCallAdapter::new(CUDA_KERNEL_CUSTOM_CALL_TARGET.into(), (0..types.len()).collect())
+                    .with_row_major_layouts(true)
+                    .with_assertions(
+                        kernel.definition().body().effects().classes().contains(EffectClass::OrderedAssertion),
+                    )
+                    .custom_call(kernel, artifact)?
+            }
             Artifact::Rocm(artifact) => {
                 RocmKernelCustomCallAdapter::new(ROCM_KERNEL_CUSTOM_CALL_TARGET.into()).custom_call(kernel, artifact)?
             }
@@ -125,7 +126,8 @@ mod tests {
 
     use pretty_assertions::assert_eq;
     use ryft_core::{ArrayType, CustomCallAttribute, DataType, DiskCache, Execution};
-    use ryft_kernels::{KernelCompilationError, KernelCompiler, KernelSchedule, kernel};
+    use ryft_kernels::{KernelCompilationError, KernelCompiler, KernelSchedule};
+    use ryft_macros::kernel;
     use ryft_xla::{
         KernelCompilerBinding, KernelDeviceFacts, KernelTuner, KernelTuningBudget, KernelTuningError,
         KernelTuningRequest, KernelTuningRunner,
@@ -146,7 +148,8 @@ mod tests {
             ArrayType, CompilationTracer, DataType, Device, DeviceMesh, LogicalMesh, MeshAxis, MeshAxisType,
             StagedFunction,
         };
-        use ryft_kernels::{KernelSchedule, kernel};
+        use ryft_kernels::KernelSchedule;
+        use ryft_macros::kernel;
         use ryft_pjrt::{ClientOptions, GpuClientOptions, GpuMemoryAllocator, GpuPlatform};
         use ryft_xla::{
             Array, CompilationOptions, FromPjrt, KernelCompilerBinding, Platform, RuntimeExtensions, Session, Type,
@@ -192,7 +195,10 @@ mod tests {
                 vec![Device::from_pjrt(&device).unwrap()],
             )
             .unwrap();
-            let extensions = RuntimeExtensions::new().with_provider(ryft_cuda::xla::runtime_provider()).unwrap();
+            // SAFETY: This session runs only the Triton compiler's fixed test kernel, with the matching buffer ABI.
+            // The test owns the device context through teardown and never captures a CUDA graph.
+            let provider = unsafe { ryft_cuda::xla::runtime_provider() };
+            let extensions = RuntimeExtensions::new().with_provider(provider).unwrap();
             let session = Session::builder()
                 .client(client)
                 .runtime_extensions(extensions)
@@ -331,7 +337,7 @@ mod tests {
     fn test_triton_custom_call_adapter_configuration_key() {
         assert_eq!(
             String::from_utf8(TritonCustomCallAdapter.configuration_key().unwrap()).unwrap(),
-            "Triton embedding 1; compiler schema 1; cuda envelope 1; \
+            "Triton embedding 1; compiler schema 1; cuda envelope 1 with binary image and effective input layouts; \
              rocm envelope 1; static global pointers"
         );
     }
