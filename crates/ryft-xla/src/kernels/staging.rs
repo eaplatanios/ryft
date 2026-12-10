@@ -20,13 +20,11 @@ use ryft_core::{
     TransposableOperation, TranspositionContext, TranspositionDriver, Type as CoreType, TypeError,
     TypeIdentityRenaming, Typed, TypedProgram, Value,
 };
-use ryft_kernels::authoring::{KernelCallFamily, verify_kernel_call};
-use ryft_kernels::transforms::prepare_batched_inputs;
 use ryft_kernels::{
-    KernelCall, KernelCallOperation, KernelCompiler, KernelCompletionProtocol, KernelDefinition, KernelError,
-    KernelExtension as PortableKernelExtension, KernelExtensionMemory, KernelInitializationError,
-    KernelOperation as PortableKernelOperation, KernelParameterAccess, KernelSchedule, NoKernelExtension,
-    VerifiedKernel,
+    KernelCall, KernelCallFamily, KernelCallOperation, KernelCompiler, KernelCompletionProtocol, KernelDefinition,
+    KernelError, KernelExtension as PortableKernelExtension, KernelExtensionMemory, KernelInitializationError,
+    KernelOperation as PortableKernelOperation, KernelParameterAccess, KernelSchedule, KernelTransformError,
+    NoKernelExtension, VerifiedKernel, prepare_batched_inputs, validate_kernel_call,
 };
 use ryft_mlir::ValueRef;
 
@@ -748,37 +746,41 @@ where
 
         // One kernel call runs on one device, so a batch that is placed on mesh axes outside of every manual region
         // is batched per device inside a `shard_map` over those axes. Scalar prefetched inputs are not parameters and
-        // must be specialized before batching, which the ordinary path reports. The placement is the batch-axis
+        // must be specialized before batching, which the ordinary path reports. The placement is the batch axis
         // sharding that preparing the inputs reconciles, and not the placement of the packed inputs alone, because the
         // batching context may place the batch explicitly while a mapped input is unplaced. The copy that batching
         // broadcasts from a placed replicated input then carries that placement, and one call could not hold it.
         let bound_axes = context.parent().manual_axes();
-        let (inputs, explicit_batch_size, mesh, axis_sharding) = prepare_batched_inputs(context, &definition, inputs)?;
-        let placement = match (mesh, axis_sharding) {
+        let prepared = prepare_batched_inputs(context, &definition, inputs.to_vec())?;
+        let placement = match (prepared.mesh(), prepared.axis_sharding()) {
             (Some(mesh), ShardingDimension::Sharded(axes))
                 if call.prefetch_types().is_empty()
-                    && inputs.iter().any(|input| input.batch_axis_position().is_some()) =>
+                    && prepared.inputs().iter().any(|input| input.batch_axis_position().is_some()) =>
             {
-                unbound_batch_placement(mesh, axes, &bound_axes)?
+                unbound_batch_placement(mesh.clone(), axes.clone(), &bound_axes)?
             }
             _ => None,
         };
         if let Some((mesh, axes)) = placement {
-            return batch_in_shard_map(context.parent(), &definition, &inputs, &mesh, axes, &bound_axes);
+            return batch_in_shard_map(context.parent(), &definition, prepared.inputs(), &mesh, axes, &bound_axes);
         }
+
         // Staging verifies the batched call like every other staged call.
-        let (definition, axes) =
-            definition.batched_inputs_unverified(&inputs, explicit_batch_size).map_err(ProgramError::custom)?;
+        let (definition, axes) = definition
+            .batched_inputs_unverified(prepared.inputs(), prepared.explicit_batch_size())
+            .map_err(|error| match error {
+                KernelTransformError::Kernel(KernelError::Type(error)) => BatchingError::from(error),
+                error @ KernelTransformError::Kernel(_) => ProgramError::custom(error).into(),
+                error @ KernelTransformError::Initialization(_) => ProgramError::custom(error).into(),
+                KernelTransformError::Batching(error) => error,
+                error @ KernelTransformError::Unsupported { .. } => ProgramError::custom(error).into(),
+            })?;
         let values = stage_kernel(
             context.parent(),
             &definition,
-            &inputs.iter().map(|input| input.value().clone()).collect::<Vec<_>>(),
+            &prepared.inputs().iter().map(|input| input.value().clone()).collect::<Vec<_>>(),
         )?;
-        values
-            .into_iter()
-            .zip(axes)
-            .map(|(value, axis)| ArrayIrBatch::new(value, axis.map(|axis| axis as isize)))
-            .collect::<Result<Vec<_>, _>>()
+        prepared.finish_outputs(context.parent(), &definition, &axes, values)
     }
 }
 
@@ -848,15 +850,6 @@ fn batch_in_shard_map<C>(
 where
     C: Context<Type = Type, Constant = Constant, Operation = Operation>,
 {
-    // The map transfers nothing and converts nothing, so the packed inputs must already be the declared inputs of the
-    // kernel up to their batch axes and their shardings, as on the ordinary path.
-    let unbatched_types = inputs.iter().map(ArrayIrBatch::unbatched_type).collect::<Vec<_>>();
-    if definition.operation().output_types_for(&unbatched_types).is_err() {
-        return Err(ProgramError::custom(ryft_kernels::KernelTransformError::Unsupported {
-            message: "batched input types differ from the kernel signature".to_owned(),
-        })
-        .into());
-    }
     let explicit_count = axes.iter().filter(|axis| mesh.axis_type(axis) == Some(MeshAxisType::Explicit)).count();
     if explicit_count != 0 && explicit_count != axes.len() {
         return Err(BatchingError::UnsupportedOperation {
@@ -1751,9 +1744,9 @@ pub(crate) fn select_kernels(
     Ok(Some(selected))
 }
 
-/// Verifies `definition` with [`verify_kernel_call`] and converts its body into the XLA value universe without hiding
-/// its region graph. Every staging path of a kernel call converts its body here, so a definition that fails static
-/// qualification is rejected before its call is staged.
+/// Validates `definition` with [`validate_kernel_call`] and converts its body into the XLA value universe without
+/// hiding its region graph. Every staging path of a kernel call converts its body here, so a definition that fails
+/// static qualification is rejected before its call is staged.
 ///
 /// This is a structural conversion of the whole arena, like
 /// [`Program::map_operations`](ryft_core::Program::map_operations), so atom and region identifiers stay stable,
@@ -1762,7 +1755,7 @@ pub(crate) fn select_kernels(
 fn stage_body<Extension: PortableKernelExtension + Into<KernelExtension>>(
     definition: &KernelDefinition<Extension>,
 ) -> Result<FlatProgram<Session>, ProgramError> {
-    verify_kernel_call(definition).map_err(ProgramError::custom)?;
+    validate_kernel_call(definition).map_err(ProgramError::custom)?;
     let body = definition.body();
     let regions = body
         .regions()
@@ -1939,11 +1932,10 @@ mod tests {
         ShardMapOperation, Sharding, ShardingDimension, StagedFunction, StagingContext, TransferToMemoryOperation,
         TypedProgram, WhileOperation,
     };
-    use ryft_kernels::authoring::{KernelCallContext, call_kernel_in};
     use ryft_kernels::{
-        BlockMapping, BoundaryPolicy, Grid, GridAxis, KernelCompilationError, KernelCompiler, KernelParameter,
-        KernelParameterAccess, KernelSchedule, MappingExpression, ParameterWindow, TileLoadOperation, VerifiedKernel,
-        mapped_call, whole_array_parameter,
+        BlockMapping, BoundaryPolicy, Grid, GridAxis, KernelCallContext, KernelCompilationError, KernelCompiler,
+        KernelParameter, KernelParameterAccess, KernelSchedule, MappingExpression, ParameterWindow, TileLoadOperation,
+        VerifiedKernel, call_kernel_in, mapped_call, whole_array_parameter,
     };
     use ryft_pjrt::{ClientOptions, CpuClientOptions};
 
@@ -3367,13 +3359,32 @@ mod tests {
         };
 
         // A batch that is placed on mesh axes that an enclosing manual region binds is the local batch of that region,
-        // so the kernel is batched in place, whether or not the region tracks manual variation.
+        // so the kernel is batched in place, whether or not the region tracks manual variation, and a write-only
+        // output retains both the batch-axis sharding and the manual variation of the input.
         let local = sharded(mesh(MeshAxisType::Manual), &["x"]);
-        assert!(matches!(
-            batch(local.clone().with_varying_manual_axes(["x"]).unwrap(), &["x"], true),
-            Ok(Operation::Kernel(_)),
-        ));
+        let local_varying = local.clone().with_varying_manual_axes(["x"]).unwrap();
+        assert!(matches!(batch(local_varying.clone(), &["x"], true), Ok(Operation::Kernel(_))));
         assert!(matches!(batch(local, &["x"], false), Ok(Operation::Kernel(_))));
+        let bound_x = vec![(
+            "x".to_string(),
+            NamedAxis::Mesh { mesh: local_varying.mesh().clone(), axis: 0, size: 2, checks_manual_variation: true },
+        )];
+        let (write_only_program, write_only_axes) =
+            batch_sharded(&item_copy_definition(false), local_varying.clone(), bound_x).unwrap();
+        let expected_write_only_sharding = Sharding::new(
+            local_varying.mesh().clone(),
+            vec![ShardingDimension::sharded(["x"]), ShardingDimension::Replicated],
+        )
+        .unwrap()
+        .with_varying_manual_axes(["x"])
+        .unwrap();
+        assert_eq!(write_only_axes, vec![Some(0)]);
+        assert_eq!(
+            write_only_program.output_types(),
+            vec![Type::Array(
+                ArrayType::new_static(DataType::F32, [4, 3]).with_sharding(expected_write_only_sharding).unwrap(),
+            )],
+        );
 
         // A global batch is wrapped in a `shard_map` over the axes that it is placed on, including when an enclosing
         // manual region binds another axis.
@@ -3479,10 +3490,7 @@ mod tests {
 
         // A packed input in another memory than the kernel declares is not an input of that kernel.
         let error = batch_sharded_with_memory(&definition(Memory::Device), sharding, memory).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "kernel transform is unsupported: batched input types differ from the kernel signature",
-        );
+        assert_eq!(error.to_string(), "`kernel_call` input types do not match its logical signature");
     }
 
     #[test]
