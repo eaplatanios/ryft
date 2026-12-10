@@ -73,7 +73,7 @@ def campaign(binary, output, backend, seed, iterations, start_iteration, timeout
                                 "RYFT_KERNEL_STRESS_BACKEND": backend,
                                 "RYFT_KERNEL_STRESS_CASE_DIRECTORY": str(directory.resolve()),
                                 "RYFT_CUTILE_ARTIFACT_DIRECTORY": str((directory / "artifacts").resolve())})
-            replay_keys = ("RYFT_CUTILE_PYTHON", "RYFT_CUTILE_ARTIFACT_DIRECTORY", "CUDA_VISIBLE_DEVICES")
+            replay_keys = ("RYFT_CUTILE_TILEIRAS", "RYFT_CUTILE_ARTIFACT_DIRECTORY", "CUDA_VISIBLE_DEVICES")
             replay_environment = {key: value for key, value in environment.items()
                                   if key.startswith("RYFT_KERNEL_STRESS_") or key in replay_keys}
             record = {"schema": 1, "seed": seed, "iteration": iteration, "backend": backend,

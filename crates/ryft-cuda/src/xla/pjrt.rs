@@ -46,6 +46,8 @@ pub trait ClientExtension {
     /// (case-insensitive), and its version must have the form `cuda <encoded-version>`, where CUDA encodes versions as
     /// `1000 * major + 10 * minor`.
     ///
+    /// # Errors
+    ///
     /// Returns [`Error::Integration`] for a non-CUDA client, failed platform queries, or an unparseable version
     /// string. Parsed values are validated by [`CudaVersion::from_encoded`], which requires a supported encoding.
     fn cuda_version(&self) -> Result<CudaVersion, Error>;
@@ -58,6 +60,8 @@ pub trait ClientExtension {
     /// Loads the system CUDA driver and creates an empty module cache with the launcher's default limits. The launcher
     /// does not retain the client or select a device, because CUDA contexts and streams are supplied at launch time.
     /// Reuse the launcher across invocations and shut it down before destroying contexts whose modules it caches.
+    ///
+    /// # Errors
     ///
     /// Propagates errors from [`Self::cuda_version`] and [`CudaKernelLauncher::new`], including an unavailable or
     /// incompatible driver. No kernel is compiled, loaded, or submitted by this function.
@@ -97,17 +101,19 @@ impl ClientExtension for Client<'_> {
 
     #[inline]
     fn cuda_kernel_launcher(&self) -> Result<CudaKernelLauncher, Error> {
-        let version = self.cuda_version()?;
-        CudaKernelLauncher::new(CudaVersion::from_encoded(version.major() * 1000)?)
+        let version = CudaVersion::from_encoded(self.cuda_version()?.major() * 1000)?;
+        CudaKernelLauncher::new(version)
     }
 }
 
 /// CUDA launch arguments for XLA [`FfiBuffer`]s.
 pub trait FfiBufferExtension<'o> {
     /// Creates a [`CudaKernelArgument::DevicePointer`] borrowing this [`FfiBuffer`]'s device address. Does not copy
-    /// data, extend the allocation's lifetime, or add shape or stride arguments. Returns [`Error::InvalidArgument`]
-    /// when the data address is null, including for an empty buffer with a null address. The adapter cannot check
-    /// allocation ownership, bounds, or access permissions from the raw address.
+    /// data, extend the allocation's lifetime, or add shape or stride arguments.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidArgument`] when the buffer has a null address, including an empty buffer.
     ///
     /// # Safety
     ///
@@ -125,7 +131,7 @@ impl<'o> FfiBufferExtension<'o> for FfiBuffer<'o> {
     unsafe fn cuda_kernel_argument(&self) -> Result<CudaKernelArgument<'o>, Error> {
         // SAFETY: The caller guarantees that the address belongs to a live CUDA allocation for `'o`. The pointer is
         // wrapped without copying or retaining the allocation, which the runtime owns.
-        let pointer = unsafe { CudaDevicePointer::from_raw(self.data()) }?;
+        let pointer = unsafe { CudaDevicePointer::from_c_api(self.data()) }?;
         Ok(CudaKernelArgument::DevicePointer(pointer))
     }
 }
@@ -134,15 +140,18 @@ impl<'o> FfiBufferExtension<'o> for FfiBuffer<'o> {
 pub trait FfiExecutionContextExtension<'o> {
     /// Creates a [`CudaKernelLaunch`] borrowing this [`FfiExecutionContext`]'s CUDA stream. The frame owns the ordered
     /// argument list and scalar values, while device addresses and the stream remain borrowed. This function only
-    /// constructs the frame and neither validates it against an artifact nor submits work. Returns
-    /// [`Error::Integration`] if stream discovery fails and [`Error::InvalidArgument`] for a null or unsupported
-    /// default stream handle.
+    /// constructs the frame. The launcher validates it against the artifact at submission.
     ///
     /// # Parameters
     ///
     ///   - `arguments`: Flattened [`CudaKernelArgument`]s in the order required by the artifact's Application Binary
     ///     Interface (ABI). Include explicit scalar, shape, or stride arguments where required. Device pointers must
     ///     satisfy their allocation and access contracts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Integration`] if stream discovery fails and [`Error::InvalidArgument`] for a null or
+    /// unsupported default stream handle.
     ///
     /// # Safety
     ///
@@ -172,7 +181,7 @@ impl<'o> FfiExecutionContextExtension<'o> for FfiExecutionContext<'o> {
 
         // SAFETY: The caller guarantees that this context belongs to a CUDA invocation whose stream outlives `'o`.
         // Null and default handles are rejected without taking ownership of the stream or its CUDA context.
-        let stream = unsafe { CudaStream::from_raw(stream) }?;
+        let stream = unsafe { CudaStream::from_c_api(stream) }?;
         Ok(CudaKernelLaunch::new(stream, arguments))
     }
 }
@@ -201,19 +210,29 @@ mod tests {
         load_cpu_plugin().unwrap().client(ClientOptions::CPU(CpuClientOptions::default())).unwrap()
     }
 
-    /// Returns a client of each enabled CUDA plugin, together with the major CUDA version that its runtime must report.
+    /// Opens only the CUDA major selected for device testing, and propagates a selected plugin's failures.
     #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
-    fn cuda_clients() -> Vec<(u32, Client<'static>)> {
+    fn cuda_client() -> Result<Option<(u32, Client<'static>)>, ryft_pjrt::Error> {
+        let (major, plugin) = match std::env::var("RYFT_TEST_EXECUTION_PLATFORM").as_deref() {
+            #[cfg(feature = "cuda-12")]
+            Ok("cuda-12") => (12, ryft_pjrt::load_cuda_12_plugin()?),
+            #[cfg(feature = "cuda-13")]
+            Ok("cuda-13") => (13, ryft_pjrt::load_cuda_13_plugin()?),
+            #[cfg(not(feature = "cuda-12"))]
+            Ok("cuda-12") => {
+                return Err(ryft_pjrt::Error::invalid_argument("CUDA 12 tests require the cuda-12 feature"));
+            }
+            #[cfg(not(feature = "cuda-13"))]
+            Ok("cuda-13") => {
+                return Err(ryft_pjrt::Error::invalid_argument("CUDA 13 tests require the cuda-13 feature"));
+            }
+            _ => return Ok(None),
+        };
         let options = ClientOptions::GPU(GpuClientOptions {
             allocator: GpuMemoryAllocator::CudaAsync { memory_fraction_to_preallocate: None },
             ..Default::default()
         });
-        vec![
-            #[cfg(feature = "cuda-12")]
-            (12, ryft_pjrt::load_cuda_12_plugin().unwrap().client(options.clone()).unwrap()),
-            #[cfg(feature = "cuda-13")]
-            (13, ryft_pjrt::load_cuda_13_plugin().unwrap().client(options.clone()).unwrap()),
-        ]
+        Ok(Some((major, plugin.client(options)?)))
     }
 
     /// Returns a synthetic call frame that carries `api` and an execution context that points to `stream`, which
@@ -237,7 +256,7 @@ mod tests {
     }
 
     #[test]
-    fn test_client_extension_cuda_version() {
+    fn test_client_extension_cuda_version() -> Result<(), ryft_pjrt::Error> {
         assert!(matches!(
             cpu_client().cuda_version(),
             Err(Error::Integration { message, .. })
@@ -245,15 +264,16 @@ mod tests {
                                platform `cpu`",
         ));
         #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
-        for (major, client) in cuda_clients() {
+        if let Some((major, client)) = cuda_client()? {
             let version = client.cuda_version().unwrap();
             assert_eq!(version.major(), major);
             assert_eq!(client.platform_version().unwrap(), format!("cuda {}", version.encoded()));
         }
+        Ok(())
     }
 
     #[test]
-    fn test_client_extension_cuda_kernel_launcher() {
+    fn test_client_extension_cuda_kernel_launcher() -> Result<(), ryft_pjrt::Error> {
         assert!(matches!(
             cpu_client().cuda_kernel_launcher(),
             Err(Error::Integration { message, .. })
@@ -261,12 +281,13 @@ mod tests {
                                platform `cpu`",
         ));
         #[cfg(any(feature = "cuda-12", feature = "cuda-13"))]
-        for (_, client) in cuda_clients() {
+        if let Some((_, client)) = cuda_client()? {
             let mut launcher = client.cuda_kernel_launcher().unwrap();
             assert_eq!(launcher.cuda_version().encoded(), client.cuda_version().unwrap().major() * 1000);
             // No work has been submitted, and the client still owns any external CUDA contexts.
             assert_eq!(unsafe { launcher.shutdown() }, Ok(()));
         }
+        Ok(())
     }
 
     #[test]
@@ -283,7 +304,7 @@ mod tests {
         let buffer = unsafe { FfiBuffer::from_c_api(&raw_buffer) }.unwrap();
         assert_eq!(
             unsafe { buffer.cuda_kernel_argument() },
-            Ok(CudaKernelArgument::DevicePointer(unsafe { CudaDevicePointer::from_raw(raw_buffer.data).unwrap() })),
+            Ok(CudaKernelArgument::DevicePointer(unsafe { CudaDevicePointer::from_c_api(raw_buffer.data).unwrap() })),
         );
         assert_eq!(unsafe { buffer.cuda_kernel_argument() }.unwrap().r#type(), CudaKernelParameterType::DevicePointer);
 

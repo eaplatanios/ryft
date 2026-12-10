@@ -1775,9 +1775,9 @@ mod cutile {
                     panic!("missing CUDA compute capability")
                 };
                 let (major, minor) = capability.split_once('.').unwrap();
-                let python = PathBuf::from(env::var_os("RYFT_CUTILE_PYTHON").unwrap());
+                let tileiras = PathBuf::from(env::var_os("RYFT_CUTILE_TILEIRAS").unwrap());
                 let binding = KernelCompilerBinding::new(
-                    Compiler::new(python),
+                    Compiler::new(tileiras),
                     Target::new(major.parse().unwrap(), minor.parse().unwrap()).unwrap(),
                     CuTileOptions::default(),
                     KernelSchedule::default(),
@@ -1837,10 +1837,10 @@ mod cutile {
         let (major, minor) = capability.split_once('.').unwrap();
         let target = Target::new(major.parse().unwrap(), minor.parse().unwrap()).unwrap();
         let cancellation = Arc::new(AtomicBool::new(false));
-        let python = PathBuf::from(
-            env::var_os("RYFT_CUTILE_PYTHON").expect("`RYFT_CUTILE_PYTHON` must name the pinned compiler Python"),
+        let tileiras = PathBuf::from(
+            env::var_os("RYFT_CUTILE_TILEIRAS").expect("`RYFT_CUTILE_TILEIRAS` must name the pinned `tileiras`"),
         );
-        let compiler = Compiler::new(python).with_cancellation(Arc::clone(&cancellation));
+        let compiler = Compiler::new(tileiras).with_cancellation(Arc::clone(&cancellation));
         let schedule = KernelSchedule::default();
         let options = CuTileOptions::default();
         eprintln!(
@@ -1908,7 +1908,7 @@ mod cutile {
             Comparison::ExactBits.check(case.name, &original.copy_to_host_bytes()?, input);
         }
         eprintln!(
-            "cuTile {}: cubin={}; manifest={}; executable={}; Python disabled before reload",
+            "cuTile {}: cubin={}; manifest={}; executable={}; compiler cancelled before reload",
             case.name,
             hex::encode(Sha256::digest(output.artifact().bytes())),
             hex::encode(Sha256::digest(output.manifest())),
@@ -2038,7 +2038,7 @@ mod cutile {
                 };
                 let (major, minor) = capability.split_once('.').unwrap();
                 let target = Target::new(major.parse().unwrap(), minor.parse().unwrap()).unwrap();
-                let compiler = Compiler::new(PathBuf::from(env::var_os("RYFT_CUTILE_PYTHON").unwrap()));
+                let compiler = Compiler::new(PathBuf::from(env::var_os("RYFT_CUTILE_TILEIRAS").unwrap()));
                 let binding = KernelCompilerBinding::new(
                     compiler,
                     target,
@@ -2431,7 +2431,7 @@ mod cutile {
         })
         .unwrap();
         let verified = VerifiedKernel::new(&definition, 1).unwrap();
-        let compiler = Compiler::new(PathBuf::from("/nonexistent/ryft/python"));
+        let compiler = Compiler::new(PathBuf::from("/nonexistent/ryft/tileiras"));
         let result = compiler.admit(
             &verified,
             &Target::new(12, 1).unwrap(),
@@ -2449,7 +2449,7 @@ mod cutile {
     fn test_highest_precision_admission() {
         let case = highest_precision_case();
         let verified = VerifiedKernel::new(&case.definition, 1).unwrap();
-        let compiler = Compiler::new(PathBuf::from("/nonexistent/ryft/python"));
+        let compiler = Compiler::new(PathBuf::from("/nonexistent/ryft/tileiras"));
         let result = compiler.admit(
             &verified,
             &Target::new(12, 1).unwrap(),
@@ -2475,9 +2475,9 @@ mod cutile {
     }
 
     #[test]
-    fn test_export_with_pinned_frontend() {
-        let Some(python) = env::var_os("RYFT_CUTILE_PYTHON") else { return };
-        let compiler = Compiler::new(PathBuf::from(python));
+    fn test_compile_with_pinned_tileiras() {
+        let Some(tileiras) = env::var_os("RYFT_CUTILE_TILEIRAS") else { return };
+        let compiler = Compiler::new(PathBuf::from(tileiras));
         let target = Target::new(12, 1).unwrap();
         let mut cases = typed_cases();
         cases.push(masked_matmul_case(precision_case()));
@@ -2485,8 +2485,8 @@ mod cutile {
             let verified = VerifiedKernel::new(&case.definition, 1024).unwrap();
             verified
                 .compile(&compiler, &target, &CuTileOptions::default(), &KernelSchedule::default())
-                .unwrap_or_else(|error| panic!("cuTile export of {} failed: {error}", case.name));
-            eprintln!("cuTile exported {}", case.name);
+                .unwrap_or_else(|error| panic!("cuTile compilation of {} failed: {error}", case.name));
+            eprintln!("cuTile compiled {}", case.name);
         }
     }
 
@@ -2718,7 +2718,7 @@ mod tuning {
                 let (major, minor) = capability.split_once('.').unwrap();
                 let cancellation = Arc::new(AtomicBool::new(false));
                 let compiler = ryft_cuda::kernels::cutile::Compiler::new(std::path::PathBuf::from(
-                    env::var_os("RYFT_CUTILE_PYTHON").unwrap(),
+                    env::var_os("RYFT_CUTILE_TILEIRAS").unwrap(),
                 ))
                 .with_cancellation(cancellation.clone());
                 measure(
@@ -3322,7 +3322,7 @@ mod triton {
 }
 
 /// Records which macro kernels each compiler adapter admits and lowers for a CUDA 12.1 target, as far as this is
-/// possible without a GPU, a native compiler invocation, or the cuTile Python compiler.
+/// possible without a GPU or a native compiler invocation.
 #[cfg(all(feature = "cutile", feature = "mosaic-gpu", feature = "triton"))]
 mod adapters {
     use std::path::PathBuf;
@@ -3337,9 +3337,9 @@ mod adapters {
 
     use super::*;
 
-    /// Absolute path of a Python executable that does not exist. cuTile admission lowers the kernel to Python source
-    /// before it probes the compiler installation, so failing to launch this executable means that lowering succeeded.
-    const MISSING_PYTHON: &str = "/nonexistent/ryft/python";
+    /// Absolute path of a `tileiras` executable that does not exist. cuTile admission lowers the kernel to Tile IR
+    /// before it probes the compiler installation, so failing to find this executable means that lowering succeeded.
+    const MISSING_TILEIRAS: &str = "/nonexistent/ryft/tileiras";
 
     /// Admits a kernel through Mosaic GPU, builds and verifies its MLIR module, and serializes the module into the
     /// bytes that XLA compiles. Returns `lowers` when every step succeeds and the debug rendering of the first error
@@ -3378,15 +3378,15 @@ mod adapters {
         }
     }
 
-    /// Admits a kernel through cuTile with [`MISSING_PYTHON`]. Returns `lowers` when admission fails only because that
+    /// Admits a kernel through cuTile with [`MISSING_TILEIRAS`]. Returns `lowers` when admission fails only because that
     /// executable cannot be launched, and the debug rendering of its error otherwise.
     fn cutile(kernel: &VerifiedKernel<'_>) -> String {
         let target = CuTileTarget::new(12, 1).unwrap();
-        let compiler = CuTileCompiler::new(PathBuf::from(MISSING_PYTHON));
+        let compiler = CuTileCompiler::new(PathBuf::from(MISSING_TILEIRAS));
         match compiler.admit(kernel, &target, &CuTileOptions::default(), &KernelSchedule::default()) {
             Ok(()) => "lowers".into(),
             Err(KernelCompilationError::Unavailable { message })
-                if message.starts_with(&format!("`{MISSING_PYTHON}`:")) =>
+                if message.starts_with(&format!("`{MISSING_TILEIRAS}`:")) =>
             {
                 "lowers".into()
             }
@@ -3456,7 +3456,7 @@ mod adapters {
         let cutile_unsupported = |operation: &str, requested: &str| {
             format!(
                 "Unsupported {{ owner: \"ryft_cuda::kernels::cutile\", operation: {operation:?}, \
-                 requested: {requested:?}, capability: \"cuTile source lowering\" }}",
+                 requested: {requested:?}, capability: \"cuTile lowering\" }}",
             )
         };
         // Triton orders no global memory access across the threads of one program without a CTA barrier, which

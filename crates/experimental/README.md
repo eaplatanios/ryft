@@ -121,9 +121,9 @@ is rejected by `cuTile` admission rather than silently rounded and executes with
 select `ryft_cuda::kernels::cutile` through `CuTileCustomCallAdapter`, validate the adapter manifest against the verified
 body and cubin, and serialize/reload the enclosing XLA executable in a fresh session after setting the compiler's
 cancellation flag.
-The reload and execution path must not invoke Python. Existing handwritten cuTile ABI probes remain separate.
+The reload and execution path must not invoke the compiler. Existing handwritten cuTile ABI probes remain separate.
 
-Set `RYFT_CUTILE_PYTHON` to the Python executable containing the pinned cuTile toolchain, then run
+Set `RYFT_CUTILE_TILEIRAS` to the pinned `tileiras` executable described in the `ryft-cuda` documentation, then run
 `RYFT_PJRT_RUN_CUTILE_KERNELS=1 cargo test -p ryft-experimental --features cutile,cuda-13 kernels::cutile`.
 An enabled request requires an actual CUDA13 platform and propagates compiler or device failures. Optionally set
 `RYFT_CUTILE_ARTIFACT_DIRECTORY` to retain cubins, validated manifests, and serialized executables; the test log

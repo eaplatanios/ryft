@@ -2,53 +2,48 @@
 //!
 //! This crate launches producer-independent CUDA artifacts on streams borrowed from external runtimes. By default, it
 //! does not depend on PJRT or XLA. Default features require neither a CUDA toolkit nor compiler dependencies. Enable
-//! `cutile` for cuTile artifact validation and `cutile-compiler` for optional ahead-of-time compilation through the
-//! pinned Python tool. Those APIs live in the optional cuTile module under [`kernels`]; the shared launcher remains
-//! producer-independent. The optional `xla` feature adds the XLA integration in the `xla` module, which embeds CUDA
-//! artifacts in XLA programs, provides their session runtime, and adapts PJRT clients and XLA FFI resources to the
-//! launcher. The `cuda-12` and `cuda-13` features include `xla` and select the corresponding PJRT plugin.
+//! `cutile` for the cuTile lowering and artifact validation and `cutile-compiler` for optional ahead-of-time
+//! compilation with the pinned `tileiras`. The optional cuTile APIs live under [`kernels`]. The `xla` feature adds
+//! the `xla` module, which embeds CUDA artifacts in XLA programs, provides their session runtime, and adapts PJRT
+//! clients and XLA FFI resources to the launcher. The `cuda-12` and `cuda-13` features include `xla` and select its
+//! PJRT plugin.
 //!
 //! # Type and Ownership Model
 //!
 //! - [`CudaKernelArtifact`] represents immutable, shareable producer output. It owns cubin/PTX bytes, a kernel symbol,
 //!   a target architecture, default [`CudaKernelLaunchDimensions`], and a versioned [`CudaKernelAbi`]. The ABI is a
 //!   flattened sequence of [`CudaKernelParameterType`] values, whose scalar cases use [`CudaScalarType`]. Cubin bytes
-//!   are inspected statically: their ELF64 header must describe an NVIDIA CUDA object whose SM number agrees with the
-//!   recorded `sm_<N>` target (see [`CudaKernelArtifact::cubin_architecture`]).
+//!   are inspected statically. Their ELF64 header must describe an NVIDIA CUDA object whose SM number agrees with
+//!   the recorded `sm_<N>` target (see [`CudaKernelArtifact::cubin_architecture`]).
 //! - [`CudaKernelLaunch`] is one execution frame. It borrows an external [`CudaStream`] and contains ordered
 //!   [`CudaKernelArgument`] values. Device-pointer arguments borrow [`CudaDevicePointer`] values, while scalar
 //!   arguments own [`CudaScalarValue`] storage bits.
 //! - [`CudaKernelLauncher`] is configured with a required [`CudaVersion`], loads a compatible NVIDIA driver API,
 //!   validates artifacts and launch frames, checks the artifact target against the compute capability of the current
-//!   device before loading a module, and owns a bounded context/device/artifact-keyed module cache. It never owns the
+//!   device on every launch, and caches loaded modules per context and device. It never owns the
 //!   external CUDA contexts, streams, or device allocations.
 //! - Internally, `CudaDriverApi` separates cache/lifecycle policy from CUDA calls so tests can use a deterministic
 //!   mock. `CudaDriver` adapts the raw, version-aware Foreign Function Interface (FFI) table.
-//! - [`CudaDeviceReader`] copies device bytes to the host through a borrowed [`CudaStream`] and waits for the copies,
-//!   for host callbacks of an external runtime that receive [`CudaDevicePointer`] values. It is independent of the
-//!   launcher and owns only its loaded driver API.
 //!
-//! CUDA 12 and CUDA 13 use the same canonical system driver (i.e., `libcuda.so.1` or `nvcuda.dll`), not
-//! toolkit-versioned driver libraries. Each launcher retains its required CUDA version and rejects an older driver.
+//! CUDA 12 and CUDA 13 use the same canonical system driver (`libcuda.so.1` or `nvcuda.dll`). Each launcher retains
+//! its required CUDA version and rejects an older driver.
 //! Operational entry points are resolved through
 //! `cuGetProcAddress_v2` at the exact CUDA 12.0 ABI represented by this module's function-pointer definitions.
-//!
-//! The principal data flow is therefore:
-//!
-//! `CudaKernelArtifact + CudaKernelLaunch -> CudaKernelLauncher -> Cached CUDA Module/Function -> Borrowed Stream`.
 //!
 //! # Supported Launches
 //!
 //! Ordinary cubins support the same major and a greater or equal minor compute capability. Restricted architecture
 //! targets are validated by CUDA itself. PTX for ordinary targets can be JIT-compiled for newer devices. Header and
 //! parameter metadata checks do not establish the safety of executable code or verify its actual kernel signature.
-//! [`CudaKernelArtifact::with_launch_dimensions`] changes launch resources while sharing the image and cached hash.
+//! [`CudaKernelArtifact::with_launch_dimensions`] changes launch resources without copying or rehashing the image, so
+//! grid and thread-block changes reuse the same cached function while a different dynamic shared-memory size selects
+//! its own configured function.
 //!
 //! Launches accept explicitly owned non-default streams, non-null device pointers, and the listed scalar types.
 //! Null/default stream handles, optional null pointer arguments, by-value aggregates, cooperative launches, and runtime
-//! cluster configuration are outside this API. Graph capture is unsupported: a capturing launch stream is rejected
-//! before cache mutation. Callers must also exclude capture on other streams in any context being synchronized for
-//! eviction or cleanup, including destructor cleanup, and exclude graph references to modules managed by this launcher.
+//! cluster configuration are outside this API. The launcher rejects a capturing launch stream before cache mutation.
+//! Callers must exclude graph references to launcher-managed modules and capture on every stream of a context
+//! synchronized during explicit or destructor cleanup.
 //!
 //! # Resource Lifetime and Completion
 //!
@@ -82,8 +77,10 @@
 //! }
 //! ```
 //!
-//! Explicit cleanup returns errors for retry while owners are still live. Destructor failures are retained for
-//! observation through [`Error::take_cleanup_errors`]; context destruction owns resources that remain unreleased.
+//! Explicit cleanup returns every failure to its caller. A failure before module unload can be retried while the
+//! context remains live. Once the driver has been asked to unload a module, the launcher retires its handle even on
+//! error. The context owner can release any remaining resources by destroying the context. Call
+//! [`Error::take_cleanup_errors`] to observe destructor failures.
 
 // TODO(eaplatanios): Review this.
 
@@ -97,11 +94,12 @@ mod versions;
 #[cfg(feature = "xla")]
 pub mod xla;
 
+#[cfg(any(feature = "cutile", feature = "xla"))]
+pub use artifacts::CudaKernelParameterBinding;
 pub use artifacts::{
     CudaArtifactFormat, CudaKernelAbi, CudaKernelArtifact, CudaKernelLaunchDimensions, CudaKernelParameterType,
     CudaScalarType,
 };
-pub use drivers::CudaDeviceReader;
 pub use errors::Error;
 pub use launchers::{CudaKernelCacheLimits, CudaKernelCacheStatistics, CudaKernelLauncher};
 pub use launches::{CudaDevicePointer, CudaKernelArgument, CudaKernelLaunch, CudaScalarValue, CudaStream};
@@ -116,10 +114,51 @@ pub(crate) mod ffi {
     //! Operational entry points retain that ABI even when the installed driver supports newer CUDA versions.
 
     use std::ffi::{CStr, CString, c_char, c_void};
+    use std::marker::{PhantomData, PhantomPinned};
 
     use libloading::Library;
 
-    use crate::Error;
+    use crate::{CudaVersion, Error};
+
+    // We represent opaque C types as structs with a particular structure that is following the convention
+    // suggested in [the Rustonomicon](https://doc.rust-lang.org/nomicon/ffi.html#representing-opaque-structs).
+    #[repr(C)]
+    pub struct CUctx_st {
+        _data: [u8; 0],
+        _marker: PhantomData<(*mut u8, PhantomPinned)>,
+    }
+
+    // We represent opaque C types as structs with a particular structure that is following the convention
+    // suggested in [the Rustonomicon](https://doc.rust-lang.org/nomicon/ffi.html#representing-opaque-structs).
+    #[repr(C)]
+    pub struct CUmod_st {
+        _data: [u8; 0],
+        _marker: PhantomData<(*mut u8, PhantomPinned)>,
+    }
+
+    // We represent opaque C types as structs with a particular structure that is following the convention
+    // suggested in [the Rustonomicon](https://doc.rust-lang.org/nomicon/ffi.html#representing-opaque-structs).
+    #[repr(C)]
+    pub struct CUfunc_st {
+        _data: [u8; 0],
+        _marker: PhantomData<(*mut u8, PhantomPinned)>,
+    }
+
+    // We represent opaque C types as structs with a particular structure that is following the convention
+    // suggested in [the Rustonomicon](https://doc.rust-lang.org/nomicon/ffi.html#representing-opaque-structs).
+    #[repr(C)]
+    pub struct CUstream_st {
+        _data: [u8; 0],
+        _marker: PhantomData<(*mut u8, PhantomPinned)>,
+    }
+
+    // We represent opaque C types as structs with a particular structure that is following the convention
+    // suggested in [the Rustonomicon](https://doc.rust-lang.org/nomicon/ffi.html#representing-opaque-structs).
+    #[repr(C)]
+    pub struct CUevent_st {
+        _data: [u8; 0],
+        _marker: PhantomData<(*mut u8, PhantomPinned)>,
+    }
 
     /// `CUDA_SUCCESS` from the CUDA Driver API result enumeration.
     pub const SUCCESS: i32 = 0;
@@ -129,8 +168,11 @@ pub(crate) mod ffi {
     /// This must remain tied to the typedefs rather than to the version reported by the loaded driver.
     pub const ENTRY_POINT_ABI_VERSION: i32 = 12_000;
 
-    /// Resolves the legacy default-stream entry points; explicit special stream handles retain their semantics.
+    /// Resolves entry points with legacy default-stream behavior. Explicit streams retain their semantics.
     const GET_PROC_ADDRESS_DEFAULT: u64 = 0;
+
+    /// `CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK` from `CUdevice_attribute`.
+    pub const DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK: i32 = 8;
 
     /// `CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR` from the CUDA Driver API `CUdevice_attribute` enumeration.
     pub const DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: i32 = 75;
@@ -169,43 +211,57 @@ pub(crate) mod ffi {
     pub type CuDeviceGetAttribute = unsafe extern "C" fn(value: *mut i32, attribute: i32, device: i32) -> i32;
 
     /// Signature of `cuCtxGetCurrent` at the selected CUDA ABI version.
-    pub type CuCtxGetCurrent = unsafe extern "C" fn(context: *mut *mut c_void) -> i32;
+    pub type CuCtxGetCurrent = unsafe extern "C" fn(context: *mut *mut CUctx_st) -> i32;
 
     /// Signature of `cuCtxGetId` at the selected CUDA ABI version.
-    pub type CuCtxGetId = unsafe extern "C" fn(context: *mut c_void, id: *mut u64) -> i32;
+    pub type CuCtxGetId = unsafe extern "C" fn(context: *mut CUctx_st, id: *mut u64) -> i32;
 
     /// Signature of `cuCtxGetDevice` at the selected CUDA ABI version.
     pub type CuCtxGetDevice = unsafe extern "C" fn(device: *mut i32) -> i32;
 
     /// Signature of `cuCtxSetCurrent` at the selected CUDA ABI version.
-    pub type CuCtxSetCurrent = unsafe extern "C" fn(context: *mut c_void) -> i32;
+    pub type CuCtxSetCurrent = unsafe extern "C" fn(context: *mut CUctx_st) -> i32;
 
     /// Signature of `cuCtxSynchronize` at the selected CUDA ABI version.
     pub type CuCtxSynchronize = unsafe extern "C" fn() -> i32;
 
     /// Signature of `cuStreamGetCtx` at the selected CUDA ABI version.
-    pub type CuStreamGetCtx = unsafe extern "C" fn(stream: *mut c_void, context: *mut *mut c_void) -> i32;
+    pub type CuStreamGetCtx = unsafe extern "C" fn(stream: *mut CUstream_st, context: *mut *mut CUctx_st) -> i32;
 
     /// Signature of `cuStreamIsCapturing` at the selected CUDA ABI version.
-    pub type CuStreamIsCapturing = unsafe extern "C" fn(stream: *mut c_void, status: *mut i32) -> i32;
+    pub type CuStreamIsCapturing = unsafe extern "C" fn(stream: *mut CUstream_st, status: *mut i32) -> i32;
 
-    /// Signature of `cuStreamSynchronize` at the selected CUDA ABI version.
-    pub type CuStreamSynchronize = unsafe extern "C" fn(stream: *mut c_void) -> i32;
+    /// Signature of `cuStreamGetId`, whose result distinguishes recycled stream handles.
+    pub type CuStreamGetId = unsafe extern "C" fn(stream: *mut CUstream_st, id: *mut u64) -> i32;
 
-    /// Signature of `cuMemcpyDtoHAsync` at the selected CUDA ABI version, at which a device address is 64 bits wide
-    /// (i.e., the exported symbol is `cuMemcpyDtoHAsync_v2`).
-    pub type CuMemcpyDtoHAsync =
-        unsafe extern "C" fn(destination: *mut c_void, source: u64, byte_count: usize, stream: *mut c_void) -> i32;
+    /// Signature of `cuEventCreate`.
+    pub type CuEventCreate = unsafe extern "C" fn(event: *mut *mut CUevent_st, flags: u32) -> i32;
+
+    /// Signature of `cuEventRecord`.
+    pub type CuEventRecord = unsafe extern "C" fn(event: *mut CUevent_st, stream: *mut CUstream_st) -> i32;
+
+    /// Signature of `cuEventQuery`.
+    pub type CuEventQuery = unsafe extern "C" fn(event: *mut CUevent_st) -> i32;
+
+    /// Signature of `cuEventDestroy`.
+    pub type CuEventDestroy = unsafe extern "C" fn(event: *mut CUevent_st) -> i32;
+
+    /// `CU_EVENT_DISABLE_TIMING` for events that observe completion only.
+    pub const EVENT_DISABLE_TIMING: u32 = 2;
+
+    /// `CUDA_ERROR_NOT_READY` from a nonblocking event query.
+    pub const NOT_READY: i32 = 600;
 
     /// Signature of `cuFuncGetAttribute` at the selected CUDA ABI version.
-    pub type CuFuncGetAttribute = unsafe extern "C" fn(value: *mut i32, attribute: i32, function: *mut c_void) -> i32;
+    pub type CuFuncGetAttribute =
+        unsafe extern "C" fn(value: *mut i32, attribute: i32, function: *mut CUfunc_st) -> i32;
 
     /// Signature of `cuFuncSetAttribute` at the selected CUDA ABI version.
-    pub type CuFuncSetAttribute = unsafe extern "C" fn(function: *mut c_void, attribute: i32, value: i32) -> i32;
+    pub type CuFuncSetAttribute = unsafe extern "C" fn(function: *mut CUfunc_st, attribute: i32, value: i32) -> i32;
 
     /// Signature of `cuModuleLoadDataEx` at the selected CUDA ABI version.
     pub type CuModuleLoadDataEx = unsafe extern "C" fn(
-        module: *mut *mut c_void,
+        module: *mut *mut CUmod_st,
         image: *const c_void,
         option_count: u32,
         options: *mut u32,
@@ -213,15 +269,15 @@ pub(crate) mod ffi {
     ) -> i32;
 
     /// Signature of `cuModuleUnload` at the selected CUDA ABI version.
-    pub type CuModuleUnload = unsafe extern "C" fn(module: *mut c_void) -> i32;
+    pub type CuModuleUnload = unsafe extern "C" fn(module: *mut CUmod_st) -> i32;
 
     /// Signature of `cuModuleGetFunction` at the selected CUDA ABI version.
     pub type CuModuleGetFunction =
-        unsafe extern "C" fn(function: *mut *mut c_void, module: *mut c_void, name: *const c_char) -> i32;
+        unsafe extern "C" fn(function: *mut *mut CUfunc_st, module: *mut CUmod_st, name: *const c_char) -> i32;
 
     /// Signature of `cuLaunchKernel` at the selected CUDA ABI version.
     pub type CuLaunchKernel = unsafe extern "C" fn(
-        function: *mut c_void,
+        function: *mut CUfunc_st,
         grid_x: u32,
         grid_y: u32,
         grid_z: u32,
@@ -229,7 +285,7 @@ pub(crate) mod ffi {
         block_y: u32,
         block_z: u32,
         shared_memory_bytes: u32,
-        stream: *mut c_void,
+        stream: *mut CUstream_st,
         parameters: *mut *mut c_void,
         extra: *mut *mut c_void,
     ) -> i32;
@@ -240,106 +296,125 @@ pub(crate) mod ffi {
     /// Signature of `cuGetErrorString` at the selected CUDA ABI version.
     pub type CuGetErrorString = unsafe extern "C" fn(error: i32, message: *mut *const c_char) -> i32;
 
-    /// Loaded CUDA Driver API table.
-    pub struct Api {
-        /// Keeps the CUDA driver library loaded for the lifetime of every resolved function pointer.
-        pub(super) _library: Library,
+    /// Declares the typed driver table and its version-pinned resolution from one list of entry points.
+    macro_rules! driver_api {
+        ($(#[doc = $description:literal] $field:ident: $signature:ty = $name:literal),+ $(,)?) => {
+            /// Loaded CUDA functions and the library that owns them.
+            pub(super) struct Api {
+                /// Retains every function pointer in the table.
+                _library: Library,
+
+                /// Bootstrap functions that resolve entry points and interpret error codes.
+                bootstrap: BootstrapApi,
+
+                $(
+                    #[doc = $description]
+                    $field: $signature,
+                )+
+            }
+
+            impl Api {
+                /// Loads the canonical CUDA driver library and resolves the exact API table required by this module.
+                ///
+                /// # Errors
+                ///
+                /// Returns an error if the driver cannot be loaded or initialized, its version is insufficient, or a
+                /// required entry point is absent.
+                pub(super) fn load(required_driver_version: i32) -> Result<Self, Error> {
+                    let library = load_library()?;
+                    let initialize = unsafe { load_bootstrap_symbol::<CuInit>(&library, b"cuInit\0")? };
+                    let driver_get_version =
+                        unsafe { load_bootstrap_symbol::<CuDriverGetVersion>(&library, b"cuDriverGetVersion\0")? };
+                    let bootstrap = BootstrapApi {
+                        get_proc_address: unsafe { load_bootstrap_symbol(&library, b"cuGetProcAddress_v2\0")? },
+                        get_error_name: unsafe { load_bootstrap_symbol(&library, b"cuGetErrorName\0")? },
+                        get_error_string: unsafe { load_bootstrap_symbol(&library, b"cuGetErrorString\0")? },
+                    };
+
+                    bootstrap.check(unsafe { initialize(0) }, "cuInit")?;
+                    let mut driver_version = 0;
+                    bootstrap.check(unsafe { driver_get_version(&mut driver_version) }, "cuDriverGetVersion")?;
+                    validate_driver_version(required_driver_version, driver_version)?;
+
+                    Self::from_bootstrap(library, bootstrap)
+                }
+
+                /// Resolves all required functions for the CUDA ABI represented by the typedefs.
+                fn from_bootstrap(library: Library, bootstrap: BootstrapApi) -> Result<Self, Error> {
+                    Ok(Self {
+                        $(
+                            // SAFETY: Each declared symbol and typedef describes the same entry point at CUDA 12.0.
+                            $field: unsafe { bootstrap.resolve($name)? },
+                        )+
+                        bootstrap,
+                        _library: library,
+                    })
+                }
+
+                $(
+                    #[doc = $description]
+                    pub(super) fn $field(&self) -> $signature { self.$field }
+                )+
+
+                /// Converts a result code using this driver's diagnostic functions.
+                pub(super) fn check(&self, code: i32, operation: &str) -> Result<(), Error> {
+                    self.bootstrap.check(code, operation)
+                }
+            }
+        };
+    }
+
+    driver_api! {
         /// Queries a numeric device attribute.
-        pub device_get_attribute: CuDeviceGetAttribute,
+        device_get_attribute: CuDeviceGetAttribute = "cuDeviceGetAttribute",
         /// Reads the context bound to the calling host thread.
-        pub context_get_current: CuCtxGetCurrent,
+        context_get_current: CuCtxGetCurrent = "cuCtxGetCurrent",
         /// Queries the process-unique identity of a context.
-        pub context_get_id: CuCtxGetId,
+        context_get_id: CuCtxGetId = "cuCtxGetId",
         /// Queries the current context's device ordinal.
-        pub context_get_device: CuCtxGetDevice,
+        context_get_device: CuCtxGetDevice = "cuCtxGetDevice",
         /// Changes the context bound to the calling host thread.
-        pub context_set_current: CuCtxSetCurrent,
+        context_set_current: CuCtxSetCurrent = "cuCtxSetCurrent",
         /// Waits for all preceding work in the current context.
-        pub context_synchronize: CuCtxSynchronize,
+        context_synchronize: CuCtxSynchronize = "cuCtxSynchronize",
         /// Queries the context owning a stream.
-        pub stream_get_context: CuStreamGetCtx,
+        stream_get_context: CuStreamGetCtx = "cuStreamGetCtx",
+        /// Queries the process-unique stream identity.
+        stream_get_id: CuStreamGetId = "cuStreamGetId",
+        /// Creates a completion event.
+        event_create: CuEventCreate = "cuEventCreate",
+        /// Records an event on a stream.
+        event_record: CuEventRecord = "cuEventRecord",
+        /// Queries completion without blocking.
+        event_query: CuEventQuery = "cuEventQuery",
+        /// Releases an event.
+        event_destroy: CuEventDestroy = "cuEventDestroy",
         /// Inspects stream capture without changing its state.
-        pub stream_is_capturing: CuStreamIsCapturing,
-        /// Waits for all work that was enqueued on a stream.
-        pub stream_synchronize: CuStreamSynchronize,
-        /// Enqueues a device-to-host copy on a stream.
-        pub memory_copy_to_host_async: CuMemcpyDtoHAsync,
+        stream_is_capturing: CuStreamIsCapturing = "cuStreamIsCapturing",
         /// Queries a loaded function's resource requirements.
-        pub function_get_attribute: CuFuncGetAttribute,
+        function_get_attribute: CuFuncGetAttribute = "cuFuncGetAttribute",
         /// Configures a loaded function's resource allowance.
-        pub function_set_attribute: CuFuncSetAttribute,
+        function_set_attribute: CuFuncSetAttribute = "cuFuncSetAttribute",
         /// Loads a CUDA image with optional JIT settings.
-        pub module_load_data_ex: CuModuleLoadDataEx,
+        module_load_data_ex: CuModuleLoadDataEx = "cuModuleLoadDataEx",
         /// Releases a loaded module.
-        pub module_unload: CuModuleUnload,
+        module_unload: CuModuleUnload = "cuModuleUnload",
         /// Resolves a kernel symbol in a loaded module.
-        pub module_get_function: CuModuleGetFunction,
+        module_get_function: CuModuleGetFunction = "cuModuleGetFunction",
         /// Enqueues a function with explicit dimensions and host argument storage.
-        pub launch_kernel: CuLaunchKernel,
-        /// Looks up the symbolic CUDA error name.
-        pub get_error_name: CuGetErrorName,
-        /// Looks up the CUDA diagnostic description.
-        pub get_error_string: CuGetErrorString,
+        launch_kernel: CuLaunchKernel = "cuLaunchKernel",
     }
 
     /// Bootstrap entry points resolved directly from the canonical CUDA driver library.
     struct BootstrapApi {
         /// Version-aware driver symbol resolver.
         get_proc_address: CuGetProcAddressV2,
+
         /// Driver error-name lookup.
         get_error_name: CuGetErrorName,
+
         /// Driver error-description lookup.
         get_error_string: CuGetErrorString,
-    }
-
-    impl Api {
-        /// Loads the canonical CUDA driver library and resolves the exact API table required by this module.
-        pub fn load(required_driver_version: i32) -> Result<Self, Error> {
-            let library = load_library()?;
-            let initialize = unsafe { load_bootstrap_symbol::<CuInit>(&library, b"cuInit\0")? };
-            let driver_get_version =
-                unsafe { load_bootstrap_symbol::<CuDriverGetVersion>(&library, b"cuDriverGetVersion\0")? };
-            let bootstrap = BootstrapApi {
-                get_proc_address: unsafe { load_bootstrap_symbol(&library, b"cuGetProcAddress_v2\0")? },
-                get_error_name: unsafe { load_bootstrap_symbol(&library, b"cuGetErrorName\0")? },
-                get_error_string: unsafe { load_bootstrap_symbol(&library, b"cuGetErrorString\0")? },
-            };
-
-            bootstrap.check(unsafe { initialize(0) }, "cuInit")?;
-            let mut driver_version = 0;
-            bootstrap.check(unsafe { driver_get_version(&mut driver_version) }, "cuDriverGetVersion")?;
-            validate_driver_version(required_driver_version, driver_version)?;
-
-            Ok(Self {
-                device_get_attribute: unsafe { bootstrap.resolve("cuDeviceGetAttribute")? },
-                context_get_current: unsafe { bootstrap.resolve("cuCtxGetCurrent")? },
-                context_get_id: unsafe { bootstrap.resolve("cuCtxGetId")? },
-                context_get_device: unsafe { bootstrap.resolve("cuCtxGetDevice")? },
-                context_set_current: unsafe { bootstrap.resolve("cuCtxSetCurrent")? },
-                context_synchronize: unsafe { bootstrap.resolve("cuCtxSynchronize")? },
-                stream_get_context: unsafe { bootstrap.resolve("cuStreamGetCtx")? },
-                stream_is_capturing: unsafe { bootstrap.resolve("cuStreamIsCapturing")? },
-                stream_synchronize: unsafe { bootstrap.resolve("cuStreamSynchronize")? },
-                memory_copy_to_host_async: unsafe { bootstrap.resolve("cuMemcpyDtoHAsync")? },
-                function_get_attribute: unsafe { bootstrap.resolve("cuFuncGetAttribute")? },
-                function_set_attribute: unsafe { bootstrap.resolve("cuFuncSetAttribute")? },
-                module_load_data_ex: unsafe { bootstrap.resolve("cuModuleLoadDataEx")? },
-                module_unload: unsafe { bootstrap.resolve("cuModuleUnload")? },
-                module_get_function: unsafe { bootstrap.resolve("cuModuleGetFunction")? },
-                launch_kernel: unsafe { bootstrap.resolve("cuLaunchKernel")? },
-                get_error_name: bootstrap.get_error_name,
-                get_error_string: bootstrap.get_error_string,
-                _library: library,
-            })
-        }
-
-        /// Converts a driver result code using the diagnostic functions retained by this table.
-        pub fn check(&self, code: i32, operation: &str) -> Result<(), Error> {
-            if code == SUCCESS {
-                return Ok(());
-            }
-            Err(driver_error(code, operation, self.get_error_name, self.get_error_string))
-        }
     }
 
     impl BootstrapApi {
@@ -376,7 +451,7 @@ pub(crate) mod ffi {
                 return Err(Error::unavailable(format!(
                     "CUDA driver could not resolve required entry point `{}` at API version {}: {}",
                     name.to_string_lossy(),
-                    format_version(ENTRY_POINT_ABI_VERSION),
+                    CudaVersion::display_encoded(ENTRY_POINT_ABI_VERSION),
                     proc_address_status_description(symbol_status),
                 )));
             }
@@ -444,33 +519,28 @@ pub(crate) mod ffi {
         if loaded < required {
             return Err(Error::unavailable(format!(
                 "the integration requires CUDA {}, but the loaded CUDA driver supports CUDA {}",
-                format_version(required),
-                format_version(loaded),
+                CudaVersion::display_encoded(required),
+                CudaVersion::display_encoded(loaded),
             )));
         }
         Ok(())
     }
 
-    /// Formats CUDA's integer version encoding as `major.minor`.
-    pub fn format_version(version: i32) -> String {
-        format!("{}.{}", version / 1000, version.rem_euclid(1000) / 10)
-    }
-
-    #[cfg(target_os = "linux")]
     /// Returns canonical CUDA driver library names for the current platform.
-    pub fn library_candidates() -> &'static [&'static str] {
+    #[cfg(target_os = "linux")]
+    fn library_candidates() -> &'static [&'static str] {
         &["libcuda.so.1"]
     }
 
-    #[cfg(target_os = "windows")]
     /// Returns canonical CUDA driver library names for the current platform.
-    pub fn library_candidates() -> &'static [&'static str] {
+    #[cfg(target_os = "windows")]
+    fn library_candidates() -> &'static [&'static str] {
         &["nvcuda.dll"]
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     /// Returns canonical CUDA driver library names for the current platform.
-    pub fn library_candidates() -> &'static [&'static str] {
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    fn library_candidates() -> &'static [&'static str] {
         &[]
     }
 
@@ -494,26 +564,44 @@ pub(crate) mod ffi {
     }
 
     #[cfg(test)]
-    mod tests {
+    pub(super) mod tests {
         use std::cell::RefCell;
 
         use pretty_assertions::assert_eq;
 
         use super::*;
 
+        /// Builds the adapter through the normal symbol resolver, using a table of deterministic test functions.
+        pub(crate) fn stub_api(
+            get_proc_address: CuGetProcAddressV2,
+            get_error_name: CuGetErrorName,
+            get_error_string: CuGetErrorString,
+        ) -> Api {
+            #[cfg(unix)]
+            let library = libloading::os::unix::Library::this().into();
+            #[cfg(windows)]
+            let library = libloading::os::windows::Library::this().unwrap().into();
+            Api::from_bootstrap(library, BootstrapApi { get_proc_address, get_error_name, get_error_string }).unwrap()
+        }
+
         /// Resolver outputs and recorded calls isolated to the current test thread.
         #[derive(Default)]
         struct TestBootstrapState {
             /// CUDA return code from symbol resolution.
             result: i32,
+
             /// Symbol query status returned independently from the CUDA result.
             symbol_status: i32,
+
             /// Whether a successful resolver lookup returns a null address.
             null_function: bool,
+
             /// Names, ABI versions, and flags supplied to the resolver.
             queries: Vec<(String, i32, u64)>,
+
             /// Error diagnostic result code and whether returned strings are null.
             diagnostic_result: i32,
+
             /// Whether error lookups return null despite reporting success.
             null_diagnostics: bool,
         }
@@ -704,13 +792,6 @@ pub(crate) mod ffi {
         }
 
         #[test]
-        fn test_format_version() {
-            assert_eq!(format_version(12_090), "12.9");
-            assert_eq!(format_version(13_000), "13.0");
-            assert_eq!(format_version(13_030), "13.3");
-        }
-
-        #[test]
         fn test_library_candidates() {
             #[cfg(target_os = "linux")]
             assert_eq!(library_candidates(), ["libcuda.so.1"]);
@@ -756,8 +837,8 @@ pub(crate) mod tests {
         test_artifact_with_bytes(test_cubin(100, &[1, 2, 3]), parameters)
     }
 
-    /// Returns a synthetic cubin: a little-endian ELF64 header for NVIDIA CUDA (`e_machine` 190) using the
-    /// `ELFABIVERSION_CUDA_V1` encoding, whose `e_flags` low byte records `architecture`, followed by `payload`.
+    /// Creates a synthetic CUDA ELF64 image with the supplied `payload`. Its ABI v7 header records `architecture`
+    /// in the low byte of `e_flags` and uses NVIDIA CUDA machine number 190.
     pub(crate) fn test_cubin(architecture: u32, payload: &[u8]) -> Vec<u8> {
         let mut bytes = vec![0u8; 64];
         bytes[..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);

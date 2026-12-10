@@ -11,27 +11,29 @@
 //! `ryft-xla` knows nothing about CUDA kernels. Everything that is specific to them comes from `ryft-cuda` (i.e., the
 //! compiler, the adapter that turns its output into an XLA custom call, and the runtime that launches the kernel).
 //!
-//! The example requires an NVIDIA GPU, the CUDA PJRT plugin, and a Python installation with the cuTile compiler,
-//! whose interpreter the `RYFT_CUTILE_PYTHON` environment variable names:
+//! The GPU run requires compute capability 12.1 (i.e., `sm_121`, as on the DGX Spark), the pinned CUDA 13.4 PJRT
+//! plugin, and the pinned `tileiras` with the `ptxas` and `libnvvm` of its installation. Set `RYFT_CUTILE_TILEIRAS`
+//! to the path of that `tileiras`.
 //!
 //! ```sh
-//! RYFT_CUTILE_PYTHON=/path/to/python cargo run -p ryft --features cutile,cuda-13 --example cutile_kernel
+//! RYFT_CUTILE_TILEIRAS=/path/to/tileiras cargo run -p ryft --features cutile,cuda-13 --example cutile_kernel
 //! ```
 
 use std::error::Error;
 use std::path::PathBuf;
 
+use ryft::cuda::kernels::cutile::{Compiler, Options as CuTileOptions, Target};
+use ryft::cuda::xla::CuTileCustomCallAdapter;
 use ryft::kernels::KernelSchedule;
 use ryft::pjrt::Value as PjrtValue;
-use ryft::xla::kernels::{KernelCompilerBinding, stage_kernel};
-use ryft::xla::{Array as XlaArray, CompilationOptions, FromPjrt, Platform, RuntimeExtensions, Session, Type, Value};
+use ryft::xla::{
+    Array as XlaArray, CompilationOptions, FromPjrt, KernelCompilerBinding, Platform, RuntimeExtensions, Session, Type,
+    Value, stage_kernel,
+};
 use ryft::{
     Array, ArrayType, CompilationTracer, DataType, Device, DeviceMesh, LogicalMesh, MeshAxis, MeshAxisType,
     StagedFunction, kernel,
 };
-// TODO(eaplatanios): This should be `ryft::cuda`.
-use ryft_cuda::kernels::cutile::{Compiler, Options as CuTileOptions, Target};
-use ryft_cuda::xla::CuTileCustomCallAdapter;
 
 /// Computes `a * x + y` over two vectors of the same size. The attributes declare the data type and the rank of each
 /// input and the shape of the output in terms of the inputs. The body loads the inputs, computes with ordinary array
@@ -58,7 +60,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     // Step 2. Create a session on the CUDA platform. A session installs no kernel runtime by default, so the runtime
     // that launches CUDA kernels is added to its runtime extensions from `ryft-cuda`.
     let client = Platform::Cuda.client(None)?;
-    let extensions = RuntimeExtensions::new().with_provider(ryft_cuda::xla::runtime_provider())?;
+
+    // SAFETY: This session runs only the local cuTile compiler's `scaled_add` program. The example controls its
+    // inputs and device context through session teardown and never starts graph capture.
+    let provider = unsafe { ryft::cuda::xla::runtime_provider() };
+    let extensions = RuntimeExtensions::new().with_provider(provider)?;
     let session = Session::builder().client(client).runtime_extensions(extensions).build()?;
 
     // The kernel runs on the first GPU, which the program refers to through a mesh of one device.
@@ -75,9 +81,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("the device does not report its compute capability".into());
     };
     let (major, minor) = capability.split_once('.').ok_or("malformed compute capability")?;
-    let python = PathBuf::from(std::env::var_os("RYFT_CUTILE_PYTHON").ok_or("`RYFT_CUTILE_PYTHON` is not set")?);
+    let tileiras = PathBuf::from(std::env::var_os("RYFT_CUTILE_TILEIRAS").ok_or("`RYFT_CUTILE_TILEIRAS` is not set")?);
     let binding = KernelCompilerBinding::new(
-        Compiler::new(python),
+        Compiler::new(tileiras),
         Target::new(major.parse()?, minor.parse()?)?,
         CuTileOptions::default(),
         KernelSchedule::default(),

@@ -114,27 +114,35 @@ plugin exposes staged GPU custom calls, falling back to stateless per-invocation
 
 ## Optional cuTile Compiler
 
-`ryft_cuda::kernels::cutile` compiles verified portable `ryft_kernels` definitions through NVIDIA's official cuTile
-Python AOT interface. This optional module owns source generation, compiler admission, tool isolation, and the
-adapter-authored manifest. It reuses this crate's producer-neutral artifacts and launcher without depending on XLA,
-PJRT, or MLIR.
+`ryft_cuda::kernels::cutile` lowers verified portable `ryft_kernels` definitions to Tile IR bytecode and compiles it
+with `tileiras`, the Tile IR assembler of the CUDA toolkit. The lowering is written in Rust on NVIDIA's
+[`cutile-ir`][cutile-ir] crate, so neither Python nor the cuTile Python distribution is involved. This optional
+module owns the lowering, compiler admission, tool isolation, and the adapter-authored manifest. It reuses this
+crate's producer-neutral artifacts and launcher without depending on XLA, PJRT, or MLIR.
 
-Enable `cutile` for the target, compiled output, and manifest decoder. Enable `cutile-compiler` where ahead-of-time
-compilation runs. It includes `cutile` and adds the compiler and its process dependencies. Both features are
-disabled by default, preserving the existing lightweight CUDA APIs. Python is not needed for manifest validation,
-CUDA loading, invocation, or executable reload. With the `xla` feature, `ryft_cuda::xla::CuTileCustomCallAdapter`
-builds XLA custom calls for cuTile artifacts through the shared CUDA adapter.
+Enable `cutile` for the target, the lowering, compiled output, and manifest decoder. Enable `cutile-compiler` where
+ahead-of-time compilation runs. It includes `cutile` and adds the compiler and its process dependencies. Both
+features are disabled by default, preserving the existing lightweight CUDA APIs. No tool is needed for manifest
+validation, CUDA loading, invocation, or executable reload. With the `xla` feature,
+`ryft_cuda::xla::CuTileCustomCallAdapter` builds XLA custom calls for cuTile artifacts through the shared CUDA adapter.
+
+The lowering emits the operations that the cuTile Python frontend 1.5.0 emits for the same kernel, in the same order
+and after the same passes, because `tileiras` generates different machine code for modules that differ only in what
+it later removes or merges. For the 84 kernels of the lowering tests, the December 9, 2026 comparison on the DGX
+Spark found the code sections of the cubins byte-identical to the ones compiled through that frontend.
 
 ### Installation and identity
 
-Use an explicit Python executable with `cuda-tile==1.5.0`, `nvidia-cuda-tileiras==13.3.36`,
-`nvidia-cuda-nvcc==13.3.73`, and `nvidia-nvvm==13.3.73`. Admission probes installed versions before accepting a kernel,
-and compilation verifies them inside the single exporter worker invocation before running native compilation. The
-configuration key includes the schema, exporter and Rust lowering digest (including the shared kernel admission
-policy), pinned tool versions, absolute Python path, target, and scratch bound. Ignored pipeline-stage and
-buffering-depth hints, process deadlines, and cancellation do not change the key. Building the key requires no Python
-process. The worker checks the executable version and package origin, selects bytecode version `13.3`, clears frontend
-environment overrides, and keeps compilation files in an isolated directory.
+Select an explicit `tileiras` executable of version 13.3.36 whose installation holds `ptxas` 13.3.73 beside it and
+`libnvvm` in its `lib` or `nvvm/lib64` directory (e.g., the `bin/tileiras` of the `nvidia-cuda-tileiras==13.3.36`,
+`nvidia-cuda-nvcc==13.3.73`, and `nvidia-nvvm==13.3.73` wheels installed into one environment). `tileiras` finds both
+companions from its own location. Admission and compilation read the versions that `tileiras` and `ptxas` report and
+reject any other, and the manifest records them together with the SHA-256 digest of `libnvvm`, which reports no
+version. The configuration key includes the schema, the digest of the Rust lowering sources, the pinned tool versions,
+the absolute `tileiras` path, the target, and the scratch bound. Ignored pipeline-stage and buffering-depth hints,
+process deadlines, and cancellation do not change the key. Building the key starts no process. Every tool runs with
+an environment that holds only a search path with its own directory and a private temporary directory, the bytecode
+has version `13.3`, and compilation files stay in an isolated directory.
 
 The adapter admits `sm_100`, `sm_103`, `sm_110`, `sm_120`, and `sm_121` for offline compilation.
 The pinned assembler also produced cubins for a copy kernel on `sm_80`, `sm_86`, `sm_87`, `sm_88`, `sm_89`, and
@@ -143,34 +151,33 @@ participating device, and the pinned CUDA PJRT platform and FFI ABI.
 
 ### Artifact and ABI
 
-The worker uses explicit `ArrayConstraint` values and `CallingConvention.cutile_python_v2()`. It never derives
-constraints from example arrays or addresses. Physical arguments are a pointer followed by every signed I32 shape
-component and then every signed I32 element stride. Static shapes and strides remain in this ABI. Constant values
-inside the generated body do not become runtime arguments. A logical rank-0 array uses a physical one-element array
-constraint `[1]` and stride `[1]` because the AOT partition-view contract requires a positive rank. The lowerer
-loads/stores this element and reshapes private scalar values.
+The entry function has the `cutile_python_v2` calling convention of the kernels that the cuTile Python frontend
+exports. Physical arguments are a pointer followed by every signed I32 shape component and then every signed I32
+element stride. Static shapes and strides remain in this ABI, and the function states what the static values imply.
+Constant values inside the generated body do not become runtime arguments. A logical rank-0 array uses a physical
+one-element array with shape `[1]` and stride `[1]` because a partition view requires a positive rank. The lowering
+loads and stores this element and reshapes private scalar values.
 
 An array argument index refers to the canonical kernel parameter order. The execution integration maps read-only
 parameters to inputs and writable parameters to results, retaining its ordinary input liveness and alias policy.
 Zero-sized external arrays are rejected before compilation because the shared runtime does not admit null CUDA
 pointers. An empty logical grid over nonempty arrays remains a valid no-op.
-When two or more parameters exist, array constraints share an alias group so repeated read-only inputs remain legal.
-A single parameter has an empty alias-group list because the exporter rejects redundant singleton alias groups.
-Dense row-major storage has no internal element aliases. The exporter assumes one-byte address alignment and uses
-launch block dimensions `(1,1,1)` as required by CUDA Tile's launch convention. The compiler chooses the physical
-thread allocation.
+All parameters may alias one another, so repeated read-only inputs remain legal, and the lowering orders every load
+after the last store with Tile IR tokens. Dense row-major storage has no internal element aliases. The lowering
+assumes one-byte address alignment and uses launch block dimensions `(1,1,1)` as required by CUDA Tile's launch
+convention. The compiler chooses the physical thread allocation.
 
 `CompiledKernel::from_manifest` derives logical parameter types from the supplied verified kernel. It reconstructs
-its physical ABI, admission and emitted source, then checks the semantic identity, source digest, producer metadata,
-launch grid, cubin size and digest, and ELF architecture against the manifest and image. The manifest is specific to
-Ryft's adapter. Its integrity checks require a trusted producer for native execution.
+its physical ABI, admission and emitted bytecode, then checks the semantic identity, bytecode digest, producer
+metadata, launch grid, cubin size and digest, and ELF architecture against the manifest and image. The manifest is
+specific to Ryft's adapter. Its integrity checks require a trusted producer for native execution.
 
 ### Compiler process
 
-Compilation runs in a fresh temporary directory and Unix process group. A caller-owned atomic cancellation signal, a
-wall-clock deadline, and bounded diagnostic capture terminate the whole compiler group. Partial stdout and stderr
-remain in errors. A failed invocation publishes no artifact and cannot poison an independent compilation. Manifest
-validation is portable. The compiler process implementation requires Unix.
+Compilation runs `tileiras` in a fresh temporary directory and Unix process group. A caller-owned atomic cancellation
+signal, a wall-clock deadline, and bounded diagnostic capture terminate the whole compiler group. Partial stdout and
+stderr remain in errors. A failed invocation publishes no artifact and cannot poison an independent compilation.
+Manifest validation is portable. The compiler process implementation requires Unix.
 
 ### Portable subset
 
@@ -205,6 +212,7 @@ The physical ABI and indexing follow NVIDIA's [compilation and export documentat
 [CUDA Tile launch contract][launch], and [cuTile data model][data].
 
 [export]: https://docs.nvidia.com/cuda/cutile-python/compilation.html
+[cutile-ir]: https://crates.io/crates/cutile-ir
 [launch]: https://github.com/NVIDIA/cuda-tile
 [data]: https://docs.nvidia.com/cuda/cutile-python/data.html
 
@@ -241,7 +249,8 @@ the pinned compiler for the real-driver cubin test above.
 ```sh
 RYFT_TEST_EXECUTION_PLATFORM=cuda-13 \
   cargo test -p ryft-cuda --features cutile-compiler,cuda-13 --lib xla::
-RYFT_PJRT_RUN_CUTILE_KERNELS=1 RYFT_CUTILE_PYTHON="$HOME/venvs/ryft-cutile/bin/python" \
+RYFT_PJRT_RUN_CUTILE_KERNELS=1 \
+  RYFT_CUTILE_TILEIRAS="$HOME/venvs/ryft-cutile/lib/python3.12/site-packages/nvidia/cu13/bin/tileiras" \
   cargo test -p ryft-experimental --features cutile,cuda-13 --lib kernels::cutile:: -- --test-threads=1
 ```
 

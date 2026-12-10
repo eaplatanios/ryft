@@ -4,9 +4,9 @@
 
 use std::ffi::c_void;
 use std::marker::PhantomData;
-use std::ptr::NonNull;
+use std::ptr::{self, NonNull};
 
-use crate::{CudaKernelArtifact, CudaKernelParameterType, CudaScalarType, Error};
+use crate::{CudaKernelArtifact, CudaKernelParameterType, CudaScalarType, Error, ffi};
 
 // TODO(eaplatanios): Review this module.
 
@@ -132,6 +132,10 @@ pub struct CudaDevicePointer<'o> {
 impl<'o> CudaDevicePointer<'o> {
     /// Borrows a raw CUDA device address owned by an external runtime.
     ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidArgument`] if the address is null.
+    ///
     /// # Safety
     ///
     /// `pointer` must be a valid CUDA device address for `'o` and for every launch that receives the returned value.
@@ -139,22 +143,27 @@ impl<'o> CudaDevicePointer<'o> {
     /// Access bounds, permissions, aliasing, and stream ordering must satisfy the safety contract of
     /// [`CudaKernelLauncher::launch`](crate::CudaKernelLauncher::launch). This function is exposed because CUDA
     /// framework integrations represent device memory using raw addresses.
-    pub unsafe fn from_raw(pointer: *mut c_void) -> Result<Self, Error> {
+    pub unsafe fn from_c_api(pointer: *mut c_void) -> Result<Self, Error> {
         let pointer = NonNull::new(pointer)
             .ok_or_else(|| Error::invalid_argument("CUDA kernel device pointer is a null pointer"))?;
         Ok(Self { pointer, owner: PhantomData })
     }
 
-    /// Returns the borrowed CUDA device address for argument packing.
-    pub(crate) fn as_raw(self) -> *mut c_void {
+    /// Returns the device address for interoperability with a CUDA runtime.
+    ///
+    /// # Safety
+    ///
+    /// The caller must keep the external allocation live and respect access bounds, permissions, aliasing, and stream
+    /// ordering whenever it uses the returned address.
+    pub unsafe fn to_c_api(&self) -> *mut c_void {
         self.pointer.as_ptr()
     }
 }
 
 /// One per-execution CUDA kernel argument.
 ///
-/// Only non-null device addresses and the listed scalar types are supported; by-value aggregates require a separate
-/// ABI.
+/// The launch ABI accepts non-null device addresses and the listed scalar types. By-value aggregates require a
+/// separate ABI.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum CudaKernelArgument<'o> {
     /// Device address borrowed from an external runtime.
@@ -172,6 +181,41 @@ impl CudaKernelArgument<'_> {
             Self::Scalar(value) => CudaKernelParameterType::Scalar(value.r#type()),
         }
     }
+
+    /// Borrows the argument's native value for the driver's synchronous copy in `cuLaunchKernel`. CUDA declares
+    /// these pointers mutable but only reads their contents. Every pointer is valid for the borrow of `self`.
+    pub(super) fn parameter_pointer(&self) -> *mut c_void {
+        match self {
+            // NonNull has the layout and alignment of the device pointer it wraps.
+            Self::DevicePointer(address) => ptr::from_ref(&address.pointer).cast::<c_void>(),
+            Self::Scalar(value) => match value {
+                CudaScalarValue::I8(value) => ptr::from_ref(value).cast(),
+                CudaScalarValue::I16(value) => ptr::from_ref(value).cast(),
+                CudaScalarValue::I32(value) => ptr::from_ref(value).cast(),
+                CudaScalarValue::I64(value) => ptr::from_ref(value).cast(),
+                CudaScalarValue::U8(value)
+                | CudaScalarValue::F4E2M1FN(value)
+                | CudaScalarValue::F6E2M3FN(value)
+                | CudaScalarValue::F6E3M2FN(value)
+                | CudaScalarValue::F8E3M4(value)
+                | CudaScalarValue::F8E4M3(value)
+                | CudaScalarValue::F8E4M3FN(value)
+                | CudaScalarValue::F8E4M3FNUZ(value)
+                | CudaScalarValue::F8E4M3B11FNUZ(value)
+                | CudaScalarValue::F8E5M2(value)
+                | CudaScalarValue::F8E5M2FNUZ(value)
+                | CudaScalarValue::F8E8M0FNU(value) => ptr::from_ref(value).cast(),
+                CudaScalarValue::U16(value) | CudaScalarValue::BF16(value) | CudaScalarValue::F16(value) => {
+                    ptr::from_ref(value).cast()
+                }
+                CudaScalarValue::U32(value) => ptr::from_ref(value).cast(),
+                CudaScalarValue::U64(value) => ptr::from_ref(value).cast(),
+                CudaScalarValue::F32(value) => ptr::from_ref(value).cast(),
+                CudaScalarValue::F64(value) => ptr::from_ref(value).cast(),
+            },
+        }
+        .cast_mut()
+    }
 }
 
 /// Borrowed, explicitly created CUDA stream supplied by an external runtime.
@@ -180,7 +224,7 @@ impl CudaKernelArgument<'_> {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CudaStream<'o> {
     /// Non-null CUDA stream handle.
-    handle: NonNull<c_void>,
+    handle: NonNull<ffi::CUstream_st>,
 
     /// Tracks the lifetime of the external runtime that owns the stream.
     owner: PhantomData<&'o c_void>,
@@ -189,31 +233,40 @@ pub struct CudaStream<'o> {
 impl<'o> CudaStream<'o> {
     /// Borrows a raw CUDA stream handle owned by an external runtime.
     ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidArgument`] for a null, legacy-default, or per-thread-default stream.
+    ///
     /// # Safety
     ///
     /// `handle` must identify a live CUDA stream for `'o`. Its owning CUDA context must remain live and current while
     /// the stream is used. This function is exposed because CUDA framework integrations represent streams as raw
     /// handles.
-    pub unsafe fn from_raw(handle: *mut c_void) -> Result<Self, Error> {
+    pub unsafe fn from_c_api(handle: *mut c_void) -> Result<Self, Error> {
         if matches!(handle.addr(), 1 | 2) {
             return Err(Error::invalid_argument("CUDA default stream handles are unsupported"));
         }
-        let handle =
-            NonNull::new(handle).ok_or_else(|| Error::invalid_argument("CUDA stream handle is a null pointer"))?;
+        let handle = NonNull::new(handle.cast::<ffi::CUstream_st>())
+            .ok_or_else(|| Error::invalid_argument("CUDA stream handle is a null pointer"))?;
         Ok(Self { handle, owner: PhantomData })
     }
 
-    /// Returns the borrowed CUDA stream handle for driver calls.
-    pub(crate) fn as_raw(self) -> *mut c_void {
-        self.handle.as_ptr()
+    /// Returns the borrowed handle for interoperability with a CUDA runtime.
+    ///
+    /// # Safety
+    ///
+    /// The caller must keep the stream and its owning context live and use the handle with the correct current
+    /// context. The returned pointer carries no ownership.
+    pub unsafe fn to_c_api(&self) -> *mut c_void {
+        self.handle.as_ptr().cast()
     }
 }
 
 /// Per-execution CUDA kernel launch state.
 ///
-/// This frame owns host parameter storage, but it does not retain external device allocations until GPU completion.
-/// [`CudaKernelLauncher::launch`](crate::CudaKernelLauncher::launch) enqueues asynchronously; callers retain resources
-/// and arrange synchronization before reading results or releasing allocations.
+/// This frame owns the host argument storage through enqueue. After [`launch`](crate::CudaKernelLauncher::launch)
+/// returns, callers retain the external allocations through device completion and arrange synchronization before
+/// reading results or releasing allocations.
 pub struct CudaKernelLaunch<'o> {
     /// Externally owned CUDA stream on which the launch must be enqueued.
     stream: CudaStream<'o>,
@@ -234,121 +287,31 @@ impl<'o> CudaKernelLaunch<'o> {
     }
 
     /// Returns the externally owned CUDA stream stored in this launch frame.
-    pub(super) fn stream(&self) -> *mut c_void {
-        self.stream.as_raw()
+    pub(super) fn stream(&self) -> CudaStream<'o> {
+        self.stream
     }
-}
 
-/// Validates one launch frame against the immutable ABI declared by its artifact.
-pub(super) fn validate_launch(artifact: &CudaKernelArtifact, launch: &CudaKernelLaunch<'_>) -> Result<(), Error> {
-    let expected = artifact.abi().parameters();
-    if expected.len() != launch.arguments.len() {
-        return Err(Error::invalid_argument(format!(
-            "CUDA kernel `{}` expects {} parameters but the launch frame contains {}",
-            artifact.symbol(),
-            expected.len(),
-            launch.arguments.len(),
-        )));
-    }
-    for (index, (expected, argument)) in expected.iter().zip(launch.arguments.iter()).enumerate() {
-        let actual = argument.r#type();
-        if *expected != actual {
+    /// Checks the number and types of the frame's arguments against the artifact ABI.
+    pub(super) fn validate(&self, artifact: &CudaKernelArtifact) -> Result<(), Error> {
+        let expected = artifact.abi().parameters();
+        if expected.len() != self.arguments.len() {
             return Err(Error::invalid_argument(format!(
-                "CUDA kernel `{}` parameter {index} expects `{expected:?}` but received `{actual:?}`",
+                "CUDA kernel `{}` expects {} parameters but the launch frame contains {}",
                 artifact.symbol(),
+                expected.len(),
+                self.arguments.len(),
             )));
         }
-    }
-    Ok(())
-}
-
-/// Properly aligned native parameter storage borrowed only for the duration of a driver enqueue call.
-pub(super) enum CudaKernelArgumentStorage {
-    DevicePointer(*mut c_void),
-    I8(i8),
-    I16(i16),
-    I32(i32),
-    I64(i64),
-    U8(u8),
-    U16(u16),
-    U32(u32),
-    U64(u64),
-    F4E2M1FN(u8),
-    F6E2M3FN(u8),
-    F6E3M2FN(u8),
-    F8E3M4(u8),
-    F8E4M3(u8),
-    F8E4M3FN(u8),
-    F8E4M3FNUZ(u8),
-    F8E4M3B11FNUZ(u8),
-    F8E5M2(u8),
-    F8E5M2FNUZ(u8),
-    F8E8M0FNU(u8),
-    BF16(u16),
-    F16(u16),
-    F32(f32),
-    F64(f64),
-}
-
-impl CudaKernelArgumentStorage {
-    /// Packs one typed argument into the storage representation expected by `cuLaunchKernel`.
-    pub(super) fn from_argument(argument: &CudaKernelArgument<'_>) -> Self {
-        match argument {
-            CudaKernelArgument::DevicePointer(pointer) => Self::DevicePointer(pointer.as_raw()),
-            CudaKernelArgument::Scalar(CudaScalarValue::I8(value)) => Self::I8(*value),
-            CudaKernelArgument::Scalar(CudaScalarValue::I16(value)) => Self::I16(*value),
-            CudaKernelArgument::Scalar(CudaScalarValue::I32(value)) => Self::I32(*value),
-            CudaKernelArgument::Scalar(CudaScalarValue::I64(value)) => Self::I64(*value),
-            CudaKernelArgument::Scalar(CudaScalarValue::U8(value)) => Self::U8(*value),
-            CudaKernelArgument::Scalar(CudaScalarValue::U16(value)) => Self::U16(*value),
-            CudaKernelArgument::Scalar(CudaScalarValue::U32(value)) => Self::U32(*value),
-            CudaKernelArgument::Scalar(CudaScalarValue::U64(value)) => Self::U64(*value),
-            CudaKernelArgument::Scalar(CudaScalarValue::F4E2M1FN(bits)) => Self::F4E2M1FN(*bits),
-            CudaKernelArgument::Scalar(CudaScalarValue::F6E2M3FN(bits)) => Self::F6E2M3FN(*bits),
-            CudaKernelArgument::Scalar(CudaScalarValue::F6E3M2FN(bits)) => Self::F6E3M2FN(*bits),
-            CudaKernelArgument::Scalar(CudaScalarValue::F8E3M4(bits)) => Self::F8E3M4(*bits),
-            CudaKernelArgument::Scalar(CudaScalarValue::F8E4M3(bits)) => Self::F8E4M3(*bits),
-            CudaKernelArgument::Scalar(CudaScalarValue::F8E4M3FN(bits)) => Self::F8E4M3FN(*bits),
-            CudaKernelArgument::Scalar(CudaScalarValue::F8E4M3FNUZ(bits)) => Self::F8E4M3FNUZ(*bits),
-            CudaKernelArgument::Scalar(CudaScalarValue::F8E4M3B11FNUZ(bits)) => Self::F8E4M3B11FNUZ(*bits),
-            CudaKernelArgument::Scalar(CudaScalarValue::F8E5M2(bits)) => Self::F8E5M2(*bits),
-            CudaKernelArgument::Scalar(CudaScalarValue::F8E5M2FNUZ(bits)) => Self::F8E5M2FNUZ(*bits),
-            CudaKernelArgument::Scalar(CudaScalarValue::F8E8M0FNU(bits)) => Self::F8E8M0FNU(*bits),
-            CudaKernelArgument::Scalar(CudaScalarValue::BF16(bits)) => Self::BF16(*bits),
-            CudaKernelArgument::Scalar(CudaScalarValue::F16(bits)) => Self::F16(*bits),
-            CudaKernelArgument::Scalar(CudaScalarValue::F32(value)) => Self::F32(*value),
-            CudaKernelArgument::Scalar(CudaScalarValue::F64(value)) => Self::F64(*value),
+        for (index, (expected, argument)) in expected.iter().zip(self.arguments.iter()).enumerate() {
+            let actual = argument.r#type();
+            if *expected != actual {
+                return Err(Error::invalid_argument(format!(
+                    "CUDA kernel `{}` parameter {index} expects `{expected:?}` but received `{actual:?}`",
+                    artifact.symbol(),
+                )));
+            }
         }
-    }
-
-    /// Returns a mutable pointer to the packed value for the CUDA Driver API argument vector.
-    pub(super) fn as_mut_ptr(&mut self) -> *mut c_void {
-        match self {
-            Self::DevicePointer(value) => (value as *mut *mut c_void).cast(),
-            Self::I8(value) => (value as *mut i8).cast(),
-            Self::I16(value) => (value as *mut i16).cast(),
-            Self::I32(value) => (value as *mut i32).cast(),
-            Self::I64(value) => (value as *mut i64).cast(),
-            Self::U8(value) => (value as *mut u8).cast(),
-            Self::U16(value) => (value as *mut u16).cast(),
-            Self::U32(value) => (value as *mut u32).cast(),
-            Self::U64(value) => (value as *mut u64).cast(),
-            Self::F4E2M1FN(bits) => (bits as *mut u8).cast(),
-            Self::F6E2M3FN(bits) => (bits as *mut u8).cast(),
-            Self::F6E3M2FN(bits) => (bits as *mut u8).cast(),
-            Self::F8E3M4(bits) => (bits as *mut u8).cast(),
-            Self::F8E4M3(bits) => (bits as *mut u8).cast(),
-            Self::F8E4M3FN(bits) => (bits as *mut u8).cast(),
-            Self::F8E4M3FNUZ(bits) => (bits as *mut u8).cast(),
-            Self::F8E4M3B11FNUZ(bits) => (bits as *mut u8).cast(),
-            Self::F8E5M2(bits) => (bits as *mut u8).cast(),
-            Self::F8E5M2FNUZ(bits) => (bits as *mut u8).cast(),
-            Self::F8E8M0FNU(bits) => (bits as *mut u8).cast(),
-            Self::BF16(bits) => (bits as *mut u16).cast(),
-            Self::F16(bits) => (bits as *mut u16).cast(),
-            Self::F32(value) => (value as *mut f32).cast(),
-            Self::F64(value) => (value as *mut f64).cast(),
-        }
+        Ok(())
     }
 }
 
@@ -399,17 +362,24 @@ mod tests {
     }
 
     #[test]
-    fn test_cuda_device_pointer_from_raw() {
+    fn test_cuda_device_pointer_from_c_api() {
         let mut allocation = 0u64;
         let address = (&mut allocation as *mut u64).cast();
-        // Construction only wraps the address; these tests never submit the host allocation to CUDA.
-        let pointer = unsafe { CudaDevicePointer::from_raw(address) }.unwrap();
-        assert_eq!(pointer.as_raw(), address);
+        // Construction only wraps the address. This test inspects it on the host.
+        let pointer = unsafe { CudaDevicePointer::from_c_api(address) }.unwrap();
+        assert_eq!(unsafe { pointer.to_c_api() }, address);
         assert!(matches!(
-            unsafe { CudaDevicePointer::from_raw(std::ptr::null_mut()) },
+            unsafe { CudaDevicePointer::from_c_api(std::ptr::null_mut()) },
             Err(Error::InvalidArgument { message, .. })
                 if message == "CUDA kernel device pointer is a null pointer",
         ));
+    }
+
+    #[test]
+    fn test_cuda_device_pointer_to_c_api() {
+        let address = NonNull::<u64>::dangling().cast();
+        let pointer = CudaDevicePointer { pointer: address, owner: PhantomData };
+        assert_eq!(unsafe { pointer.to_c_api() }, address.as_ptr());
     }
 
     #[test]
@@ -421,7 +391,9 @@ mod tests {
         assert_eq!(HashMap::from([(pointer, 7)]).get(&pointer), Some(&7));
         assert_eq!(
             format!("{pointer:?}"),
-            format!("CudaDevicePointer {{ pointer: {:?}, owner: PhantomData<&core::ffi::c_void> }}", pointer.as_raw()),
+            format!("CudaDevicePointer {{ pointer: {:?}, owner: PhantomData<&core::ffi::c_void> }}", unsafe {
+                pointer.to_c_api()
+            }),
         );
     }
 
@@ -440,20 +412,77 @@ mod tests {
     }
 
     #[test]
-    fn test_cuda_stream_from_raw() {
-        assert_eq!(unsafe { CudaStream::from_raw(test_stream().as_raw()) }, Ok(test_stream()));
+    fn test_cuda_kernel_argument_parameter_pointer() {
+        // Read exactly the bytes the driver copies. Check alignment and membership of the actual frame to catch
+        // pointers to temporaries, discriminants, and truncated or numerically converted values.
+        fn check<T: Copy + std::fmt::Debug + PartialEq>(argument: CudaKernelArgument, expected: T) {
+            let launch = CudaKernelLaunch::new(test_stream(), [argument]);
+            let argument = &launch.arguments()[0];
+            let value = argument.parameter_pointer().cast::<T>();
+            let start = ptr::from_ref(argument).addr();
+            assert!(value.is_aligned());
+            assert!(value.addr() >= start && value.addr() + size_of::<T>() <= start + size_of_val(argument));
+            assert_eq!(unsafe { value.read() }, expected);
+        }
+
+        let address = NonNull::<u64>::dangling().cast();
+        check(
+            CudaKernelArgument::DevicePointer(CudaDevicePointer { pointer: address, owner: PhantomData }),
+            address.as_ptr(),
+        );
+        check(CudaKernelArgument::Scalar(CudaScalarValue::I8(-7)), -7i8);
+        check(CudaKernelArgument::Scalar(CudaScalarValue::I16(-513)), -513i16);
+        check(CudaKernelArgument::Scalar(CudaScalarValue::I32(i32::MIN)), i32::MIN);
+        check(CudaKernelArgument::Scalar(CudaScalarValue::I64(i64::MIN)), i64::MIN);
+        for value in [
+            CudaScalarValue::U8(0x81),
+            CudaScalarValue::F4E2M1FN(0x81),
+            CudaScalarValue::F6E2M3FN(0x81),
+            CudaScalarValue::F6E3M2FN(0x81),
+            CudaScalarValue::F8E3M4(0x81),
+            CudaScalarValue::F8E4M3(0x81),
+            CudaScalarValue::F8E4M3FN(0x81),
+            CudaScalarValue::F8E4M3FNUZ(0x81),
+            CudaScalarValue::F8E4M3B11FNUZ(0x81),
+            CudaScalarValue::F8E5M2(0x81),
+            CudaScalarValue::F8E5M2FNUZ(0x81),
+            CudaScalarValue::F8E8M0FNU(0x81),
+        ] {
+            check(CudaKernelArgument::Scalar(value), 0x81u8);
+        }
+        check(CudaKernelArgument::Scalar(CudaScalarValue::U16(0x8102)), 0x8102u16);
+        check(CudaKernelArgument::Scalar(CudaScalarValue::U32(0x81234567)), 0x81234567u32);
+        check(CudaKernelArgument::Scalar(CudaScalarValue::U64(0x8123456789abcdef)), 0x8123456789abcdefu64);
+        check(CudaKernelArgument::Scalar(CudaScalarValue::BF16(0x7fc1)), 0x7fc1u16);
+        check(CudaKernelArgument::Scalar(CudaScalarValue::F16(0x7e01)), 0x7e01u16);
+        check(CudaKernelArgument::Scalar(CudaScalarValue::F32(f32::from_bits(0x7fc12345))), 0x7fc12345u32);
+        check(
+            CudaKernelArgument::Scalar(CudaScalarValue::F64(f64::from_bits(0x7ff8123456789abc))),
+            0x7ff8123456789abcu64,
+        );
+    }
+
+    #[test]
+    fn test_cuda_stream_from_c_api() {
+        assert_eq!(unsafe { CudaStream::from_c_api(test_stream().to_c_api()) }, Ok(test_stream()));
         assert!(matches!(
-            unsafe { CudaStream::from_raw(std::ptr::null_mut()) },
+            unsafe { CudaStream::from_c_api(std::ptr::null_mut()) },
             Err(Error::InvalidArgument { message, .. })
                 if message == "CUDA stream handle is a null pointer",
         ));
         for address in [1, 2] {
             assert!(matches!(
-                unsafe { CudaStream::from_raw(std::ptr::without_provenance_mut(address)) },
+                unsafe { CudaStream::from_c_api(std::ptr::without_provenance_mut(address)) },
                 Err(Error::InvalidArgument { message, .. })
                     if message == "CUDA default stream handles are unsupported",
             ));
         }
+    }
+
+    #[test]
+    fn test_cuda_stream_to_c_api() {
+        let stream = test_stream();
+        assert_eq!(unsafe { stream.to_c_api() }, stream.handle.as_ptr().cast());
     }
 
     #[test]
@@ -465,7 +494,9 @@ mod tests {
         assert_eq!(HashMap::from([(stream, 7)]).get(&stream), Some(&7));
         assert_eq!(
             format!("{stream:?}"),
-            format!("CudaStream {{ handle: {:?}, owner: PhantomData<&core::ffi::c_void> }}", stream.as_raw()),
+            format!("CudaStream {{ handle: {:?}, owner: PhantomData<&core::ffi::c_void> }}", unsafe {
+                stream.to_c_api()
+            }),
         );
     }
 
@@ -473,7 +504,7 @@ mod tests {
     fn test_cuda_kernel_launch_new() {
         let arguments = vec![CudaKernelArgument::Scalar(CudaScalarValue::I32(-7))];
         let launch = CudaKernelLaunch::new(test_stream(), arguments.clone());
-        assert_eq!(launch.stream, test_stream());
+        assert_eq!(launch.stream(), test_stream());
         assert_eq!(launch.arguments.as_ref(), arguments);
     }
 
@@ -488,32 +519,29 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_launch() {
+    fn test_cuda_kernel_launch_validate() {
         let artifact = test_artifact(vec![CudaKernelParameterType::Scalar(CudaScalarType::I32)]);
         let launch = CudaKernelLaunch::new(test_stream(), vec![CudaKernelArgument::Scalar(CudaScalarValue::I32(-1))]);
-        assert_eq!(validate_launch(&artifact, &launch), Ok(()));
-        assert_eq!(
-            validate_launch(&test_artifact(Vec::new()), &CudaKernelLaunch::new(test_stream(), Vec::new())),
-            Ok(()),
-        );
+        assert_eq!(launch.validate(&artifact), Ok(()));
+        assert_eq!(CudaKernelLaunch::new(test_stream(), Vec::new()).validate(&test_artifact(Vec::new())), Ok(()),);
     }
 
     #[test]
-    fn test_validate_launch_parameter_count() {
+    fn test_cuda_kernel_launch_validate_parameter_count() {
         let artifact = test_artifact(vec![CudaKernelParameterType::Scalar(CudaScalarType::I32)]);
         assert!(matches!(
-            validate_launch(&artifact, &CudaKernelLaunch::new(test_stream(), Vec::new())),
+            CudaKernelLaunch::new(test_stream(), Vec::new()).validate(&artifact),
             Err(Error::InvalidArgument { message, .. })
                 if message == "CUDA kernel `test_kernel` expects 1 parameters but the launch frame contains 0",
         ));
     }
 
     #[test]
-    fn test_validate_launch_parameter_type() {
+    fn test_cuda_kernel_launch_validate_parameter_type() {
         let artifact = test_artifact(vec![CudaKernelParameterType::Scalar(CudaScalarType::I32)]);
         let launch = CudaKernelLaunch::new(test_stream(), vec![CudaKernelArgument::Scalar(CudaScalarValue::U32(1))]);
         assert!(matches!(
-            validate_launch(&artifact, &launch),
+            launch.validate(&artifact),
             Err(Error::InvalidArgument { message, .. })
                 if message == "CUDA kernel `test_kernel` parameter 0 expects `Scalar(I32)` but received `Scalar(U32)`",
         ));
@@ -521,234 +549,9 @@ mod tests {
         let launch =
             CudaKernelLaunch::new(test_stream(), vec![CudaKernelArgument::Scalar(CudaScalarValue::BF16(0x3f80))]);
         assert!(matches!(
-            validate_launch(&artifact, &launch),
+            launch.validate(&artifact),
             Err(Error::InvalidArgument { message, .. })
                 if message == "CUDA kernel `test_kernel` parameter 0 expects `Scalar(F16)` but received `Scalar(BF16)`",
         ));
-    }
-
-    #[test]
-    fn test_cuda_kernel_argument_storage_from_argument() {
-        let pointer = CudaDevicePointer { pointer: NonNull::dangling(), owner: PhantomData };
-        assert!(matches!(
-            CudaKernelArgumentStorage::from_argument(&CudaKernelArgument::DevicePointer(pointer)),
-            CudaKernelArgumentStorage::DevicePointer(address) if address == pointer.as_raw(),
-        ));
-        let argument = CudaKernelArgument::Scalar(CudaScalarValue::I8(-7));
-        assert!(matches!(
-            CudaKernelArgumentStorage::from_argument(&argument),
-            CudaKernelArgumentStorage::I8(value) if value == -7,
-        ));
-        let argument = CudaKernelArgument::Scalar(CudaScalarValue::I16(-7));
-        assert!(matches!(
-            CudaKernelArgumentStorage::from_argument(&argument),
-            CudaKernelArgumentStorage::I16(value) if value == -7,
-        ));
-        let argument = CudaKernelArgument::Scalar(CudaScalarValue::I32(-7));
-        assert!(matches!(
-            CudaKernelArgumentStorage::from_argument(&argument),
-            CudaKernelArgumentStorage::I32(value) if value == -7,
-        ));
-        let argument = CudaKernelArgument::Scalar(CudaScalarValue::I64(-7));
-        assert!(matches!(
-            CudaKernelArgumentStorage::from_argument(&argument),
-            CudaKernelArgumentStorage::I64(value) if value == -7,
-        ));
-        let argument = CudaKernelArgument::Scalar(CudaScalarValue::U8(0x81));
-        assert!(matches!(
-            CudaKernelArgumentStorage::from_argument(&argument),
-            CudaKernelArgumentStorage::U8(value) if value == 0x81,
-        ));
-        let argument = CudaKernelArgument::Scalar(CudaScalarValue::U16(0x81));
-        assert!(matches!(
-            CudaKernelArgumentStorage::from_argument(&argument),
-            CudaKernelArgumentStorage::U16(value) if value == 0x81,
-        ));
-        let argument = CudaKernelArgument::Scalar(CudaScalarValue::U32(0x81));
-        assert!(matches!(
-            CudaKernelArgumentStorage::from_argument(&argument),
-            CudaKernelArgumentStorage::U32(value) if value == 0x81,
-        ));
-        let argument = CudaKernelArgument::Scalar(CudaScalarValue::U64(0x81));
-        assert!(matches!(
-            CudaKernelArgumentStorage::from_argument(&argument),
-            CudaKernelArgumentStorage::U64(value) if value == 0x81,
-        ));
-        let argument = CudaKernelArgument::Scalar(CudaScalarValue::F4E2M1FN(0x81));
-        assert!(matches!(
-            CudaKernelArgumentStorage::from_argument(&argument),
-            CudaKernelArgumentStorage::F4E2M1FN(value) if value == 0x81,
-        ));
-        let argument = CudaKernelArgument::Scalar(CudaScalarValue::F6E2M3FN(0x81));
-        assert!(matches!(
-            CudaKernelArgumentStorage::from_argument(&argument),
-            CudaKernelArgumentStorage::F6E2M3FN(value) if value == 0x81,
-        ));
-        let argument = CudaKernelArgument::Scalar(CudaScalarValue::F6E3M2FN(0x81));
-        assert!(matches!(
-            CudaKernelArgumentStorage::from_argument(&argument),
-            CudaKernelArgumentStorage::F6E3M2FN(value) if value == 0x81,
-        ));
-        let argument = CudaKernelArgument::Scalar(CudaScalarValue::F8E3M4(0x81));
-        assert!(matches!(
-            CudaKernelArgumentStorage::from_argument(&argument),
-            CudaKernelArgumentStorage::F8E3M4(value) if value == 0x81,
-        ));
-        let argument = CudaKernelArgument::Scalar(CudaScalarValue::F8E4M3(0x81));
-        assert!(matches!(
-            CudaKernelArgumentStorage::from_argument(&argument),
-            CudaKernelArgumentStorage::F8E4M3(value) if value == 0x81,
-        ));
-        let argument = CudaKernelArgument::Scalar(CudaScalarValue::F8E4M3FN(0x81));
-        assert!(matches!(
-            CudaKernelArgumentStorage::from_argument(&argument),
-            CudaKernelArgumentStorage::F8E4M3FN(value) if value == 0x81,
-        ));
-        let argument = CudaKernelArgument::Scalar(CudaScalarValue::F8E4M3FNUZ(0x81));
-        assert!(matches!(
-            CudaKernelArgumentStorage::from_argument(&argument),
-            CudaKernelArgumentStorage::F8E4M3FNUZ(value) if value == 0x81,
-        ));
-        let argument = CudaKernelArgument::Scalar(CudaScalarValue::F8E4M3B11FNUZ(0x81));
-        assert!(matches!(
-            CudaKernelArgumentStorage::from_argument(&argument),
-            CudaKernelArgumentStorage::F8E4M3B11FNUZ(value) if value == 0x81,
-        ));
-        let argument = CudaKernelArgument::Scalar(CudaScalarValue::F8E5M2(0x81));
-        assert!(matches!(
-            CudaKernelArgumentStorage::from_argument(&argument),
-            CudaKernelArgumentStorage::F8E5M2(value) if value == 0x81,
-        ));
-        let argument = CudaKernelArgument::Scalar(CudaScalarValue::F8E5M2FNUZ(0x81));
-        assert!(matches!(
-            CudaKernelArgumentStorage::from_argument(&argument),
-            CudaKernelArgumentStorage::F8E5M2FNUZ(value) if value == 0x81,
-        ));
-        let argument = CudaKernelArgument::Scalar(CudaScalarValue::F8E8M0FNU(0x81));
-        assert!(matches!(
-            CudaKernelArgumentStorage::from_argument(&argument),
-            CudaKernelArgumentStorage::F8E8M0FNU(value) if value == 0x81,
-        ));
-        let argument = CudaKernelArgument::Scalar(CudaScalarValue::BF16(0x7fc1));
-        assert!(matches!(
-            CudaKernelArgumentStorage::from_argument(&argument),
-            CudaKernelArgumentStorage::BF16(value) if value == 0x7fc1,
-        ));
-        let argument = CudaKernelArgument::Scalar(CudaScalarValue::F16(0x7fc1));
-        assert!(matches!(
-            CudaKernelArgumentStorage::from_argument(&argument),
-            CudaKernelArgumentStorage::F16(value) if value == 0x7fc1,
-        ));
-        let argument = CudaKernelArgument::Scalar(CudaScalarValue::F32(1.5));
-        assert!(matches!(
-            CudaKernelArgumentStorage::from_argument(&argument),
-            CudaKernelArgumentStorage::F32(value) if value == 1.5,
-        ));
-        let argument = CudaKernelArgument::Scalar(CudaScalarValue::F64(1.5));
-        assert!(matches!(
-            CudaKernelArgumentStorage::from_argument(&argument),
-            CudaKernelArgumentStorage::F64(value) if value == 1.5,
-        ));
-    }
-
-    #[test]
-    fn test_cuda_kernel_argument_storage_as_mut_ptr() {
-        let pointer = CudaDevicePointer { pointer: NonNull::dangling(), owner: PhantomData };
-        let mut storage = CudaKernelArgumentStorage::from_argument(&CudaKernelArgument::DevicePointer(pointer));
-        assert_eq!(unsafe { *storage.as_mut_ptr().cast::<*mut c_void>() }, pointer.as_raw());
-        let mut storage =
-            CudaKernelArgumentStorage::from_argument(&CudaKernelArgument::Scalar(CudaScalarValue::I8(-7)));
-        assert_eq!(storage.as_mut_ptr().addr() % std::mem::align_of::<i8>(), 0);
-        assert_eq!(unsafe { *storage.as_mut_ptr().cast::<i8>() }, -7);
-        let mut storage =
-            CudaKernelArgumentStorage::from_argument(&CudaKernelArgument::Scalar(CudaScalarValue::I16(-7)));
-        assert_eq!(storage.as_mut_ptr().addr() % std::mem::align_of::<i16>(), 0);
-        assert_eq!(unsafe { *storage.as_mut_ptr().cast::<i16>() }, -7);
-        let mut storage =
-            CudaKernelArgumentStorage::from_argument(&CudaKernelArgument::Scalar(CudaScalarValue::I32(-7)));
-        assert_eq!(storage.as_mut_ptr().addr() % std::mem::align_of::<i32>(), 0);
-        assert_eq!(unsafe { *storage.as_mut_ptr().cast::<i32>() }, -7);
-        let mut storage =
-            CudaKernelArgumentStorage::from_argument(&CudaKernelArgument::Scalar(CudaScalarValue::I64(-7)));
-        assert_eq!(storage.as_mut_ptr().addr() % std::mem::align_of::<i64>(), 0);
-        assert_eq!(unsafe { *storage.as_mut_ptr().cast::<i64>() }, -7);
-        let mut storage =
-            CudaKernelArgumentStorage::from_argument(&CudaKernelArgument::Scalar(CudaScalarValue::U8(0x81)));
-        assert_eq!(storage.as_mut_ptr().addr() % std::mem::align_of::<u8>(), 0);
-        assert_eq!(unsafe { *storage.as_mut_ptr().cast::<u8>() }, 0x81);
-        let mut storage =
-            CudaKernelArgumentStorage::from_argument(&CudaKernelArgument::Scalar(CudaScalarValue::U16(0x81)));
-        assert_eq!(storage.as_mut_ptr().addr() % std::mem::align_of::<u16>(), 0);
-        assert_eq!(unsafe { *storage.as_mut_ptr().cast::<u16>() }, 0x81);
-        let mut storage =
-            CudaKernelArgumentStorage::from_argument(&CudaKernelArgument::Scalar(CudaScalarValue::U32(0x81)));
-        assert_eq!(storage.as_mut_ptr().addr() % std::mem::align_of::<u32>(), 0);
-        assert_eq!(unsafe { *storage.as_mut_ptr().cast::<u32>() }, 0x81);
-        let mut storage =
-            CudaKernelArgumentStorage::from_argument(&CudaKernelArgument::Scalar(CudaScalarValue::U64(0x81)));
-        assert_eq!(storage.as_mut_ptr().addr() % std::mem::align_of::<u64>(), 0);
-        assert_eq!(unsafe { *storage.as_mut_ptr().cast::<u64>() }, 0x81);
-        let mut storage =
-            CudaKernelArgumentStorage::from_argument(&CudaKernelArgument::Scalar(CudaScalarValue::F4E2M1FN(0x81)));
-        assert_eq!(storage.as_mut_ptr().addr() % std::mem::align_of::<u8>(), 0);
-        assert_eq!(unsafe { *storage.as_mut_ptr().cast::<u8>() }, 0x81);
-        let mut storage =
-            CudaKernelArgumentStorage::from_argument(&CudaKernelArgument::Scalar(CudaScalarValue::F6E2M3FN(0x81)));
-        assert_eq!(storage.as_mut_ptr().addr() % std::mem::align_of::<u8>(), 0);
-        assert_eq!(unsafe { *storage.as_mut_ptr().cast::<u8>() }, 0x81);
-        let mut storage =
-            CudaKernelArgumentStorage::from_argument(&CudaKernelArgument::Scalar(CudaScalarValue::F6E3M2FN(0x81)));
-        assert_eq!(storage.as_mut_ptr().addr() % std::mem::align_of::<u8>(), 0);
-        assert_eq!(unsafe { *storage.as_mut_ptr().cast::<u8>() }, 0x81);
-        let mut storage =
-            CudaKernelArgumentStorage::from_argument(&CudaKernelArgument::Scalar(CudaScalarValue::F8E3M4(0x81)));
-        assert_eq!(storage.as_mut_ptr().addr() % std::mem::align_of::<u8>(), 0);
-        assert_eq!(unsafe { *storage.as_mut_ptr().cast::<u8>() }, 0x81);
-        let mut storage =
-            CudaKernelArgumentStorage::from_argument(&CudaKernelArgument::Scalar(CudaScalarValue::F8E4M3(0x81)));
-        assert_eq!(storage.as_mut_ptr().addr() % std::mem::align_of::<u8>(), 0);
-        assert_eq!(unsafe { *storage.as_mut_ptr().cast::<u8>() }, 0x81);
-        let mut storage =
-            CudaKernelArgumentStorage::from_argument(&CudaKernelArgument::Scalar(CudaScalarValue::F8E4M3FN(0x81)));
-        assert_eq!(storage.as_mut_ptr().addr() % std::mem::align_of::<u8>(), 0);
-        assert_eq!(unsafe { *storage.as_mut_ptr().cast::<u8>() }, 0x81);
-        let mut storage =
-            CudaKernelArgumentStorage::from_argument(&CudaKernelArgument::Scalar(CudaScalarValue::F8E4M3FNUZ(0x81)));
-        assert_eq!(storage.as_mut_ptr().addr() % std::mem::align_of::<u8>(), 0);
-        assert_eq!(unsafe { *storage.as_mut_ptr().cast::<u8>() }, 0x81);
-        let mut storage =
-            CudaKernelArgumentStorage::from_argument(&CudaKernelArgument::Scalar(CudaScalarValue::F8E4M3B11FNUZ(0x81)));
-        assert_eq!(storage.as_mut_ptr().addr() % std::mem::align_of::<u8>(), 0);
-        assert_eq!(unsafe { *storage.as_mut_ptr().cast::<u8>() }, 0x81);
-        let mut storage =
-            CudaKernelArgumentStorage::from_argument(&CudaKernelArgument::Scalar(CudaScalarValue::F8E5M2(0x81)));
-        assert_eq!(storage.as_mut_ptr().addr() % std::mem::align_of::<u8>(), 0);
-        assert_eq!(unsafe { *storage.as_mut_ptr().cast::<u8>() }, 0x81);
-        let mut storage =
-            CudaKernelArgumentStorage::from_argument(&CudaKernelArgument::Scalar(CudaScalarValue::F8E5M2FNUZ(0x81)));
-        assert_eq!(storage.as_mut_ptr().addr() % std::mem::align_of::<u8>(), 0);
-        assert_eq!(unsafe { *storage.as_mut_ptr().cast::<u8>() }, 0x81);
-        let mut storage =
-            CudaKernelArgumentStorage::from_argument(&CudaKernelArgument::Scalar(CudaScalarValue::F8E8M0FNU(0x81)));
-        assert_eq!(storage.as_mut_ptr().addr() % std::mem::align_of::<u8>(), 0);
-        assert_eq!(unsafe { *storage.as_mut_ptr().cast::<u8>() }, 0x81);
-        let mut storage =
-            CudaKernelArgumentStorage::from_argument(&CudaKernelArgument::Scalar(CudaScalarValue::BF16(0x7fc1)));
-        assert_eq!(storage.as_mut_ptr().addr() % std::mem::align_of::<u16>(), 0);
-        assert_eq!(unsafe { *storage.as_mut_ptr().cast::<u16>() }, 0x7fc1);
-        let mut storage =
-            CudaKernelArgumentStorage::from_argument(&CudaKernelArgument::Scalar(CudaScalarValue::F16(0x7fc1)));
-        assert_eq!(storage.as_mut_ptr().addr() % std::mem::align_of::<u16>(), 0);
-        assert_eq!(unsafe { *storage.as_mut_ptr().cast::<u16>() }, 0x7fc1);
-        let mut storage = CudaKernelArgumentStorage::from_argument(&CudaKernelArgument::Scalar(CudaScalarValue::F32(
-            f32::from_bits(0x7fc12345),
-        )));
-        assert_eq!(storage.as_mut_ptr().addr() % std::mem::align_of::<u32>(), 0);
-        assert_eq!(unsafe { *storage.as_mut_ptr().cast::<u32>() }, 0x7fc12345);
-        let mut storage = CudaKernelArgumentStorage::from_argument(&CudaKernelArgument::Scalar(CudaScalarValue::F64(
-            f64::from_bits(0x7ff8123456789abc),
-        )));
-        assert_eq!(storage.as_mut_ptr().addr() % std::mem::align_of::<u64>(), 0);
-        assert_eq!(unsafe { *storage.as_mut_ptr().cast::<u64>() }, 0x7ff8123456789abc);
     }
 }

@@ -7,7 +7,7 @@ through 35×35×65. Matrix cases exercise the existing staged contraction loop. 
 Each iteration also checks a canonical source roundtrip and rejects schema, region-index, unknown-field, and truncation
 mutations. This does not claim arbitrary-operation coverage, random byte mutation, or automatic shrinking.
 
-Build the existing experimental test binary on the qualified CUDA host (the compiler requires the pinned Python
+Build the existing experimental test binary on the qualified CUDA host (the compiler requires the pinned `tileiras`
 installation described in the cuTile documentation):
 
 ```sh
@@ -17,7 +17,7 @@ python3 crates/experimental/tools/kernel_stress.py \
   --backend both --seed 7 --iterations 32 --timeout 120 --time-budget 240
 ```
 
-Set `RYFT_CUTILE_PYTHON` and the normal PJRT CUDA-plugin configuration as for the existing native examples. The driver
+Set `RYFT_CUTILE_TILEIRAS` and the normal PJRT CUDA-plugin configuration as for the existing native examples. The driver
 never discovers a GPU or changes compiler selection implicitly. Missing backend features, an unavailable CUDA 13
 platform, compilation failure, wrong results, missing native-completion markers, and timeouts fail the campaign.
 A wrong test binary that executes zero tests cannot pass. Exit 0 means all requested iterations passed; exit 1 means
@@ -29,7 +29,7 @@ Every case directory is created without replacement. `replay.json` is written be
 seed, index, backend, command, and exact case environment. The Rust fixture saves the generated descriptor and canonical
 IR before execution, then writes each malformed input before decoding. `run.log` retains compiler/runtime diagnostics;
 `campaign.jsonl` distinguishes started, passed, failed, and interrupted work. Keep the binary, dependencies and parent launch script (including plugin/archive and linker configuration)
-alongside the ledger for exact replay. Only the case controls, `RYFT_CUTILE_PYTHON`, and `CUDA_VISIBLE_DEVICES` are
+alongside the ledger for exact replay. Only the case controls, `RYFT_CUTILE_TILEIRAS`, and `CUDA_VISIBLE_DEVICES` are
 recorded from the environment; the driver never dumps unrelated environment values. The existing cuTile runner also
 writes its artifact, manifest and executable into the case's own `artifacts` directory, whose path is recorded. The
 descriptor plus the source revision identifies generator semantics; the seed alone does not promise compatibility across generator changes.
