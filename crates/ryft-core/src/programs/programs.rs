@@ -1017,8 +1017,9 @@ impl<V: Value, O: Operation<Type = V::Type>, Input: Parameterized<V>, Output: Pa
     /// produced by an [`Instruction`] of this program. Reaching any other source variable (e.g., an original program
     /// input that was not selected) is reported as a [`ProgramError::MalformedProgram`]. So is a retained constant
     /// whose type refers to a [`TypeIdentity`](crate::TypeIdentity) that nothing establishes under the rules above.
-    /// Every entry of `inputs` must be an [`Atom::Variable`] and must appear at most once. [`Atom::Constant`]s are
-    /// rebuilt automatically and need not be listed.
+    /// When several such identities are missing, the error names the first one in the original input signature. Every
+    /// entry of `inputs` must be an [`Atom::Variable`] and must appear at most once. [`Atom::Constant`]s are rebuilt
+    /// automatically and need not be listed.
     ///
     /// An entry of `inputs` that an [`Instruction`] of this program produces cuts the program there. The rebuilt
     /// program takes that atom as an input, and the instruction is removed when nothing else retains it. The selection
@@ -1591,9 +1592,11 @@ impl<V: Value, O: Operation<Type = V::Type>, Input: Parameterized<V>, Output: Pa
             }
         }
 
-        // The identity that is reported is the first one that the type of the earliest such input mentions, so that
-        // the error does not depend on the order of the constants either.
-        if let Some(input) = missing.iter().map(|(input, _)| *input).min_by_key(|input| input.index()) {
+        // The identity that is reported is the first one that the type of the earliest formal input mentions, so that
+        // the error does not depend on the order of the constants or of the atom table.
+        if let Some(&input) =
+            self.input_ids().iter().find(|&&input| missing.iter().any(|&(candidate, _)| candidate == input))
+        {
             let r#type = self.atoms()[input.index()].r#type();
             let is_missing = |identity| missing.contains(&(input, identity));
             let identity = r#type.identities().map(|(_, identity)| identity).find(|identity| is_missing(*identity));
@@ -6252,22 +6255,24 @@ mod tests {
                 )),
             );
 
-            // When that is the same input for both, the one that its type mentions first is reported.
-            let mut builder = ProgramBuilder::<StructuralType, StructuralOperation>::new();
-            builder.add_input(references(&[&second, &first]));
-            let mut constants = vec![references(&[&first]), references(&[&second])];
+            // The first formal input mentions `second` before `first`. The other input has a smaller atom number
+            // and establishes `third`, which is missing too.
+            let mut atoms = vec![Atom::Variable(references(&[&third])), Atom::Variable(references(&[&second, &first]))];
+            let mut constants = vec![references(&[&first]), references(&[&second]), references(&[&third])];
             if reversed {
                 constants.reverse();
             }
 
-            let outputs = constants.into_iter().map(|constant| builder.add_constant(constant)).collect::<Vec<_>>();
-            let program = builder
-                .build::<Vec<StructuralType>, Vec<StructuralType>>(
-                    outputs.clone(),
-                    vec![Placeholder],
-                    vec![Placeholder; 2],
-                )
-                .unwrap();
+            atoms.extend(constants.into_iter().map(Atom::Constant));
+            let outputs = [2, 3, 4].map(AtomId::new);
+            let region = Region::new(atoms, vec![AtomId::new(1), AtomId::new(0)], outputs.to_vec(), Vec::new());
+            let program = Program::<_, StructuralOperation, Vec<StructuralType>, Vec<StructuralType>>::new(
+                vec![Placeholder; 2],
+                vec![Placeholder; 3],
+                vec![region],
+                RegionId::new(0),
+            )
+            .unwrap();
             assert_eq!(
                 program.into_filtered(&[], &outputs, &[]).map(|(_, live)| live),
                 Err(ProgramError::MalformedProgram(

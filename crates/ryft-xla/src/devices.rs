@@ -108,21 +108,15 @@ impl MemoryExtension for Memory {
     }
 }
 
-/// Platform driver through which the host callbacks of built-in operations (i.e., `print` and runtime assertions)
-/// read device memory. An XLA FFI handler on a GPU platform receives device pointers and the stream of its invocation,
-/// and XLA offers no host copy of a handler operand inside a program. The handlers of the built-in operations therefore
-/// copy their operands to the host themselves with the two calls of the platform driver that this needs (i.e., an
-/// asynchronous copy from device to host on the stream, followed by a synchronization of the stream). These calls are
-/// made directly through the system driver library, which is loaded on the first read and kept for the lifetime of the
-/// process. It is a library handle and not configuration, and keeping it outside of any session runtime lets a handler
-/// read its operands without an execution context, as the default print sink and a module executed directly through
-/// PJRT require. Note that this is not a kernel integration. Kernel runtimes belong to platform-specific crates.
+/// System driver used by print and assertion callbacks, including direct PJRT invocations without Ryft session data.
+/// Each callback receives an invocation stream and borrowed device addresses. A read fences that stream before copying
+/// and uses a transfer that finishes reading the source within the driver call.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DeviceDriver {
-    /// CUDA driver (i.e., `cuMemcpyDtoHAsync` and `cuStreamSynchronize`).
+    /// NVIDIA CUDA driver.
     Cuda,
 
-    /// HIP runtime of ROCm (i.e., `hipMemcpyDtoHAsync` and `hipStreamSynchronize`).
+    /// AMD HIP runtime.
     Rocm,
 }
 
@@ -167,13 +161,26 @@ impl DeviceDriver {
         // SAFETY: The signatures below are those that the driver headers declare for these entry points, and the
         // library is stored next to the copied function pointers, so it outlives them.
         let loaded = unsafe {
-            let copy_to_host = match self {
-                Self::Cuda => CopyToHost::Cuda(*library.get(b"cuMemcpyDtoHAsync_v2\0").map_err(unavailable)?),
-                Self::Rocm => CopyToHost::Rocm(*library.get(b"hipMemcpyDtoHAsync\0").map_err(unavailable)?),
-            };
-            let synchronize = match self {
-                Self::Cuda => *library.get(b"cuStreamSynchronize\0").map_err(unavailable)?,
-                Self::Rocm => *library.get(b"hipStreamSynchronize\0").map_err(unavailable)?,
+            // Use the CUDA 12.8 ABI, including its failIdx argument. CUDA 13 exports its newer ABI under
+            // `cuMemcpyBatchAsync_v2`. Drivers without the source access order contract cannot read borrowed operands.
+            let (copy_to_host, synchronize) = match self {
+                Self::Cuda => (
+                    CopyToHost::Cuda(*library.get(b"cuMemcpyBatchAsync\0").map_err(|error| {
+                        FfiError::unavailable(format!(
+                            "reading CUDA print and assertion operands requires the CUDA 12.8 driver entry point \
+                             `cuMemcpyBatchAsync`: {error}"
+                        ))
+                    })?),
+                    *library.get(b"cuStreamSynchronize\0").map_err(unavailable)?,
+                ),
+                Self::Rocm => (
+                    CopyToHost::Rocm {
+                        copy: *library.get(b"hipMemcpyWithStream\0").map_err(unavailable)?,
+                        pointer_attribute: *library.get(b"hipPointerGetAttribute\0").map_err(unavailable)?,
+                        stream_device: *library.get(b"hipStreamGetDevice\0").map_err(unavailable)?,
+                    },
+                    *library.get(b"hipStreamSynchronize\0").map_err(unavailable)?,
+                ),
             };
             DriverEntryPoints { copy_to_host, synchronize, _library: library }
         };
@@ -181,17 +188,28 @@ impl DeviceDriver {
         Ok(entry_points.get_or_init(|| loaded))
     }
 
-    /// Copies each of the `sources` into a new host vector and waits for all of the copies to complete. Each source is
-    /// a device address and the number of bytes to read from it, and the result holds one vector for each source, in
-    /// order. A source of zero bytes is not read and may have a null address, and no driver call is made when every
-    /// source is empty. The copies are enqueued on `stream`, so they observe every device write ordered before the
-    /// invoking custom call. Refer to [`copy_buffers`] for what happens when a driver call fails.
+    /// Copies the sources into host vectors in order. A zero-byte source may be null and an all-empty read needs no
+    /// driver. The initial stream fence makes earlier writes visible before the driver accesses a borrowed source.
+    ///
+    /// XLA's [custom call thunk] lends slices of its buffer allocations only for the invocation. The CUDA reader uses
+    /// [access during the API call] so that even an error from the final stream fence cannot leave a pending source
+    /// read. HIP [recognizes unregistered host destinations]. The placement checks keep HIP's [copy command] on the
+    /// invocation stream. [HIP's synchronous stream copy] validates before enqueue and [waits for the enqueued command]
+    /// before returning. Neither transfer depends on the allocator keeping the device range mapped after the invocation
+    /// returns.
+    ///
+    /// [custom call thunk]: https://github.com/openxla/xla/blob/81e0dbf11b269cffad51cfc546dab6f078249227/xla/backends/gpu/runtime/custom_call_thunk.cc#L338-L385
+    /// [access during the API call]: https://docs.nvidia.com/cuda/archive/12.9.1/cuda-driver-api/group__CUDA__MEM.html
+    /// [recognizes unregistered host destinations]: https://github.com/ROCm/rocm-systems/blob/43fa692e568e65a1fb84f2d1c74415b042839f10/projects/clr/hipamd/src/hip_memory.cpp#L4057-L4092
+    /// [copy command]: https://github.com/ROCm/rocm-systems/blob/43fa692e568e65a1fb84f2d1c74415b042839f10/projects/clr/hipamd/src/hip_memory.cpp#L626-L696
+    /// [HIP's synchronous stream copy]: https://github.com/ROCm/rocm-systems/blob/43fa692e568e65a1fb84f2d1c74415b042839f10/projects/clr/hipamd/src/hip_memory.cpp#L721-L931
+    /// [waits for the enqueued command]: https://github.com/ROCm/rocm-systems/blob/43fa692e568e65a1fb84f2d1c74415b042839f10/projects/clr/rocclr/platform/commandqueue.cpp#L141-L157
     ///
     /// # Safety
     ///
-    /// `stream` must be the stream of the current FFI invocation of a plugin of this driver, and each source of a
-    /// non-zero number of bytes must be a device allocation of at least that many bytes that stays valid until this
-    /// function returns.
+    /// A non-empty read requires a live stream owned by the invocation. Its owner must exclude starting capture on it
+    /// during the read. XLA owns this stream and the print and assertion handlers register without command buffer
+    /// compatibility. Each non-empty source must be readable for its stated size through this invocation.
     unsafe fn copy_to_host(
         self,
         stream: FfiStream,
@@ -201,48 +219,42 @@ impl DeviceDriver {
             return Ok(sources.iter().map(|_| Vec::new()).collect());
         }
 
+        if stream.addr() <= 2 {
+            // CUDA and HIP reserve null, 1 and 2 for default streams.
+            return Err(FfiError::failed_precondition(
+                "reading device operands requires an explicit invocation stream",
+            ));
+        }
+
         let entry_points = self.entry_points()?;
 
-        let check = |status: c_int, operation: &str| {
-            if status == 0 {
-                Ok(())
-            } else {
-                Err(FfiError::internal(format!("{} `{}` failed with driver error {}", self.name(), operation, status)))
-            }
-        };
-
+        // The read does not query whether the stream is capturing a graph, and on HIP it does not relax the capture
+        // mode of this thread. XLA invokes a handler during capture only if the handler was registered as compatible
+        // with command buffers, and the print and assertion handlers are not. A fence or a copy issued here therefore
+        // never lands in a capture, and the safety contract of this function covers any other owner of the stream.
         copy_buffers(
+            stream,
             sources,
-            |source, destination, byte_count| {
-                // SAFETY: The caller guarantees that `source` holds `byte_count` bytes and that `stream` is valid,
-                // `destination` is a host allocation of `byte_count` bytes, and the synchronization that follows
-                // completes the copy before `destination` can be observed or released.
-                let status = unsafe {
-                    match entry_points.copy_to_host {
-                        CopyToHost::Cuda(copy) => copy(destination, source.addr() as u64, byte_count, stream),
-                        CopyToHost::Rocm(copy) => copy(destination, source, byte_count, stream),
-                    }
-                };
-                check(status, "device-to-host copy")
+            |stream, transfers| {
+                // SAFETY: The invocation supplies the source ranges and stream. Each destination holds its stated
+                // writable byte count and `copy_buffers` keeps all destinations alive until writes have completed.
+                unsafe { entry_points.copy_to_host.copy(stream, transfers) }
             },
-            || {
-                // SAFETY: The caller guarantees that `stream` is valid until this function returns.
-                check(unsafe { (entry_points.synchronize)(stream) }, "stream synchronization")
+            |stream| {
+                // SAFETY: The caller guarantees the stream remains valid through both fences.
+                self.check(unsafe { (entry_points.synchronize)(stream) }, "stream synchronization")
             },
         )
     }
-}
 
-/// Entry points of one loaded driver library.
-struct DriverEntryPoints {
-    /// Enqueues a copy from device to host on a stream.
-    copy_to_host: CopyToHost,
-
-    /// Waits for all work that was enqueued on a stream.
-    synchronize: unsafe extern "C" fn(FfiStream) -> c_int,
-
-    /// Loaded library, which must outlive the entry points above.
-    _library: Library,
+    /// Converts a non-zero driver status code for `operation` into [`FfiError::Internal`].
+    fn check(self, status: c_int, operation: &str) -> Result<(), FfiError> {
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(FfiError::internal(format!("{} `{operation}` failed with driver error {status}", self.name())))
+        }
+    }
 }
 
 /// Memory holding the input buffers of an XLA FFI invocation.
@@ -306,7 +318,7 @@ impl FfiBufferMemory {
         }
     }
 
-    /// Copies validated inputs into host vectors in input order, synchronizing once for a batch of device buffers.
+    /// Copies validated inputs into host vectors in input order. Device reads share the invocation stream.
     ///
     /// # Safety
     ///
@@ -335,41 +347,207 @@ impl FfiBufferMemory {
     }
 }
 
-/// Entry point that enqueues a copy from device to host, with the device address type of its driver.
-enum CopyToHost {
-    /// `cuMemcpyDtoHAsync(destination, source, byte_count, stream)`, whose source is an integer device address.
-    Cuda(unsafe extern "C" fn(*mut c_void, u64, usize, FfiStream) -> c_int),
+/// Symbols from one system driver, retained with the library that owns them.
+struct DriverEntryPoints {
+    /// Entry point that copies device buffers to host memory on an invocation stream.
+    copy_to_host: CopyToHost,
 
-    /// `hipMemcpyDtoHAsync(destination, source, byte_count, stream)`, whose source is a device pointer.
-    Rocm(unsafe extern "C" fn(*mut c_void, *mut c_void, usize, FfiStream) -> c_int),
+    /// Entry point that waits for all work enqueued on an invocation stream to complete.
+    synchronize: unsafe extern "system" fn(FfiStream) -> c_int,
+
+    /// Loaded system driver library, which must outlive the entry points above.
+    _library: Library,
 }
 
-/// Copies a group of buffers, draining queued transfers even when a later enqueue fails. A source of zero bytes
-/// is not enqueued, and neither function is called when every source is empty. The destinations remain allocated if
-/// synchronization fails because completion of asynchronous writes cannot then be established. This exceptional leak
-/// prevents a driver failure from becoming a host use-after-free.
-fn copy_buffers<E, S>(
-    sources: &[(*mut c_void, usize)],
-    mut enqueue: E,
-    synchronize: S,
-) -> Result<Vec<Vec<u8>>, FfiError>
-where
-    E: FnMut(*mut c_void, *mut c_void, usize) -> Result<(), FfiError>,
-    S: FnOnce() -> Result<(), FfiError>,
-{
-    let mut destinations = sources.iter().map(|(_, size)| vec![0; *size]).collect::<Vec<_>>();
+/// Driver entry points that copy device buffers to host memory while finishing source reads before returning.
+enum CopyToHost {
+    /// `cuMemcpyBatchAsync`, which copies a batch of non-empty ranges on an invocation stream while reading every
+    /// source during the driver call.
+    Cuda(
+        unsafe extern "system" fn(
+            *mut u64,
+            *mut u64,
+            *mut usize,
+            usize,
+            *mut CudaCopyAttributes,
+            *mut usize,
+            usize,
+            *mut usize,
+            FfiStream,
+        ) -> c_int,
+    ),
 
-    if sources.iter().all(|(_, size)| *size == 0) {
-        return Ok(destinations);
+    /// HIP runtime entry points that validate pointer placement on the invocation device and copy each range
+    /// synchronously on the invocation stream.
+    Rocm {
+        /// `hipMemcpyWithStream`, which copies one validated device range to host memory on the invocation stream.
+        copy: unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int, FfiStream) -> c_int,
+
+        /// `hipPointerGetAttribute`, used to verify host destination memory type and device ordinal placement.
+        pointer_attribute: unsafe extern "C" fn(*mut c_void, c_int, *mut c_void) -> c_int,
+
+        /// `hipStreamGetDevice`, used to query the device ordinal of the invocation stream.
+        stream_device: unsafe extern "C" fn(FfiStream, *mut c_int) -> c_int,
+    },
+}
+
+impl CopyToHost {
+    /// Copies a batch of non-empty `(source, destination, byte_count)` ranges on `stream`. Both drivers finish
+    /// reading every source before returning, while CUDA may still be writing the host destinations until `stream`
+    /// is synchronized.
+    ///
+    /// # Safety
+    ///
+    /// The caller provides live, disjoint source and destination ranges for each entry's `byte_count` bytes and a
+    /// valid explicit invocation stream. Every destination must stay allocated until writes to it have completed.
+    unsafe fn copy(&self, stream: FfiStream, transfers: &[(*mut c_void, *mut c_void, usize)]) -> Result<(), FfiError> {
+        if transfers.is_empty() {
+            return Ok(());
+        }
+        match self {
+            Self::Cuda(copy) => {
+                const CU_MEMCPY_SRC_ACCESS_ORDER_DURING_API_CALL: c_int = 2;
+
+                let mut attributes = CudaCopyAttributes {
+                    source_access_order: CU_MEMCPY_SRC_ACCESS_ORDER_DURING_API_CALL,
+                    source_location_hint: [0; 2],
+                    destination_location_hint: [0; 2],
+                    flags: 0,
+                };
+
+                let mut sources = transfers.iter().map(|&(source, _, _)| source.addr() as u64).collect::<Vec<_>>();
+                let mut destinations = transfers
+                    .iter()
+                    .map(|&(_, destination, _)| destination.expose_provenance() as u64)
+                    .collect::<Vec<_>>();
+                let mut sizes = transfers.iter().map(|&(_, _, byte_count)| byte_count).collect::<Vec<_>>();
+                let mut first_copy = 0;
+                let mut failed_copy = usize::MAX;
+
+                // SAFETY: All three transfer arrays have `transfers.len()` entries, and the single attribute applies
+                // from copy index zero across the entire batch.
+                let status = unsafe {
+                    copy(
+                        destinations.as_mut_ptr(),
+                        sources.as_mut_ptr(),
+                        sizes.as_mut_ptr(),
+                        transfers.len(),
+                        &mut attributes,
+                        &mut first_copy,
+                        1,
+                        &mut failed_copy,
+                        stream,
+                    )
+                };
+
+                DeviceDriver::Cuda.check(status, "device-to-host copy")
+            }
+            Self::Rocm { copy, pointer_attribute, stream_device } => {
+                const HIP_POINTER_ATTRIBUTE_MEMORY_TYPE: c_int = 2;
+                const HIP_POINTER_ATTRIBUTE_DEVICE_ORDINAL: c_int = 9;
+                const HIP_MEMORY_TYPE_UNREGISTERED: c_int = 0;
+                const HIP_MEMORY_TYPE_HOST: c_int = 1;
+                const HIP_MEMCPY_DEVICE_TO_HOST: c_int = 2;
+
+                let attribute = |pointer, attribute| {
+                    let mut value = 0i32;
+
+                    // SAFETY: Both queried attributes return a single integer, and both pointers are live.
+                    let status =
+                        unsafe { pointer_attribute(std::ptr::from_mut(&mut value).cast(), attribute, pointer) };
+                    DeviceDriver::Rocm.check(status, "pointer attribute query")?;
+                    Ok::<_, FfiError>(value)
+                };
+
+                let mut device = -1;
+
+                // SAFETY: The caller provides a live explicit stream and device holds the output ordinal.
+                let status = unsafe { stream_device(stream, &mut device) };
+
+                DeviceDriver::Rocm.check(status, "stream device query")?;
+
+                for &(source, destination, byte_count) in transfers {
+                    // HIP may treat a device-to-device copy as host-asynchronous even through hipMemcpyWithStream.
+                    // A custom global allocator can back a Rust vector with device-accessible storage.
+                    let memory_type = attribute(destination, HIP_POINTER_ATTRIBUTE_MEMORY_TYPE)?;
+                    if !matches!(memory_type, HIP_MEMORY_TYPE_UNREGISTERED | HIP_MEMORY_TYPE_HOST) {
+                        return Err(FfiError::failed_precondition(
+                            "HIP device reads require a host memory destination",
+                        ));
+                    }
+
+                    // HIP redirects reads of peer allocations onto the owning device's default stream.
+                    if attribute(source, HIP_POINTER_ATTRIBUTE_DEVICE_ORDINAL)? != device {
+                        return Err(FfiError::failed_precondition(
+                            "HIP device reads require a source on the invocation device",
+                        ));
+                    }
+
+                    // When both ranges are HIP allocations, a copy involving a host allocation registered on a peer
+                    // can also be redirected onto that peer's default stream.
+                    if memory_type == HIP_MEMORY_TYPE_HOST
+                        && attribute(destination, HIP_POINTER_ATTRIBUTE_DEVICE_ORDINAL)? != device
+                    {
+                        return Err(FfiError::failed_precondition(
+                            "HIP device reads require a registered host destination on the invocation device",
+                        ));
+                    }
+
+                    // SAFETY: Both ranges are live and have the placement required for a synchronous stream copy.
+                    let status = unsafe { copy(destination, source, byte_count, HIP_MEMCPY_DEVICE_TO_HOST, stream) };
+                    DeviceDriver::Rocm.check(status, "device-to-host copy")?;
+                }
+
+                Ok(())
+            }
+        }
     }
+}
 
-    let copied = sources.iter().zip(&mut destinations).try_for_each(|((source, size), destination)| {
-        if *size == 0 { Ok(()) } else { enqueue(*source, destination.as_mut_ptr().cast(), *size) }
-    });
+/// Layout of CUDA's `CUmemcpyAttributes_v1`, where each `CUmemLocation_v1` consists of a location type and device ID.
+#[repr(C)]
+struct CudaCopyAttributes {
+    /// Ordering constraint for when the source buffer may be read relative to the API call.
+    source_access_order: c_int,
 
-    if let Err(error) = synchronize() {
+    /// Optional `[type, id]` location hint for the source operand.
+    source_location_hint: [c_int; 2],
+
+    /// Optional `[type, id]` location hint for the destination operand.
+    destination_location_hint: [c_int; 2],
+
+    /// Additional `CUmemcpyFlags` bitmask (zero for default behavior).
+    flags: u32,
+}
+
+/// Performs a batch on the invocation stream. A failed initial fence issues no copies. After a copy is attempted,
+/// a failed final fence leaves the host destinations allocated because CUDA may still write them. The transfers
+/// finish accessing each source during their respective API calls.
+fn copy_buffers(
+    stream: FfiStream,
+    sources: &[(*mut c_void, usize)],
+    copy: impl FnOnce(FfiStream, &[(*mut c_void, *mut c_void, usize)]) -> Result<(), FfiError>,
+    mut synchronize: impl FnMut(FfiStream) -> Result<(), FfiError>,
+) -> Result<Vec<Vec<u8>>, FfiError> {
+    synchronize(stream)?;
+
+    let mut destinations = sources.iter().map(|(_, size)| vec![0; *size]).collect::<Vec<_>>();
+    let transfers = sources
+        .iter()
+        .zip(&mut destinations)
+        .filter(|((_, size), _)| *size > 0)
+        .map(|(&(source, size), destination)| (source, destination.as_mut_ptr().cast(), size))
+        .collect::<Vec<_>>();
+
+    let copied = if transfers.is_empty() { Ok(()) } else { copy(stream, &transfers) };
+    if let Err(fence_error) = synchronize(stream) {
         std::mem::forget(destinations);
-        return Err(error);
+        return Err(match copied {
+            Err(copy_error) => {
+                FfiError::internal(format!("{copy_error}. The final stream fence also failed ({fence_error})"))
+            }
+            Ok(()) => fence_error,
+        });
     }
 
     copied?;
@@ -379,7 +557,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::cell::{Cell, RefCell};
+    use std::cell::Cell;
 
     use pretty_assertions::assert_eq;
 
@@ -434,6 +612,16 @@ mod tests {
                 driver.copy_to_host(std::ptr::null_mut(), &[(std::ptr::null_mut(), 0), (std::ptr::null_mut(), 0)])
             };
             assert_eq!(output, Ok(vec![Vec::new(), Vec::new()]));
+            for reserved in 0..=2 {
+                // SAFETY: A reserved stream is rejected before the driver or source pointer can be touched.
+                let output = unsafe {
+                    driver.copy_to_host(
+                        std::ptr::without_provenance_mut(reserved),
+                        &[(std::ptr::dangling_mut::<u8>().cast(), 1)],
+                    )
+                };
+                assert!(matches!(output, Err(FfiError::FailedPrecondition { .. })));
+            }
         }
     }
 
@@ -484,98 +672,227 @@ mod tests {
     }
 
     #[test]
-    fn test_copy_buffers() {
-        for failed_enqueue in [None, Some(1)] {
-            let queued = RefCell::new(Vec::new());
-            let synchronized = Cell::new(0);
-            let source = [4u8, 7];
-            let sources =
-                source.iter().map(|value| (std::ptr::from_ref(value).cast_mut().cast(), 1)).collect::<Vec<_>>();
-            let output = copy_buffers(
-                &sources,
-                |source, destination, size| {
-                    if failed_enqueue == Some(queued.borrow().len()) {
-                        return Err(FfiError::internal("mock enqueue failure"));
-                    }
-                    queued.borrow_mut().push((source, destination, size));
-                    Ok(())
-                },
-                || {
-                    synchronized.set(synchronized.get() + 1);
-                    for (source, destination, size) in queued.borrow().iter().copied() {
-                        // SAFETY: Each source is one byte of `source`, which outlives the call, and each destination
-                        // is a distinct host allocation of `size` bytes that `copy_buffers` keeps alive until
-                        // synchronization returns.
-                        unsafe { std::ptr::copy_nonoverlapping(source.cast::<u8>(), destination.cast::<u8>(), size) };
-                    }
-                    Ok(())
-                },
-            );
+    fn test_device_copy_entry_points() {
+        thread_local! { static CUDA_CALLS: Cell<usize> = const { Cell::new(0) }; }
 
-            assert_eq!(synchronized.get(), 1);
+        // Both stubs validate the actual call arguments before writing a byte. Return driver errors for malformed
+        // calls so a test failure can be reported outside the FFI boundary.
+        unsafe extern "system" fn cuda(
+            destinations: *mut u64,
+            sources: *mut u64,
+            sizes: *mut usize,
+            count: usize,
+            attributes: *mut CudaCopyAttributes,
+            indices: *mut usize,
+            attribute_count: usize,
+            failed_copy: *mut usize,
+            stream: FfiStream,
+        ) -> c_int {
+            CUDA_CALLS.set(CUDA_CALLS.get() + 1);
 
-            if failed_enqueue.is_some() {
-                assert!(matches!(
-                    output,
-                    Err(FfiError::Internal { message, .. }) if message == "mock enqueue failure",
-                ));
-                assert_eq!(queued.borrow().len(), 1);
-            } else {
-                assert_eq!(output, Ok(vec![vec![4], vec![7]]));
+            // SAFETY: The CUDA wrapper supplies `count`-entry arrays and an initialized attribute and output slot.
+            unsafe {
+                if !matches!(count, 1 | 2)
+                    || attribute_count != 1
+                    || *indices != 0
+                    || failed_copy.is_null()
+                    || stream.addr() != 3
+                    || (*attributes).source_access_order != 2
+                    || (*attributes).flags != 0
+                    || (*attributes).source_location_hint != [0, 0]
+                    || (*attributes).destination_location_hint != [0, 0]
+                {
+                    return -1;
+                }
+
+                for index in 0..count {
+                    if *sources.add(index) != 123 + index as u64 || *sizes.add(index) != 1 {
+                        return -1;
+                    }
+                    std::ptr::with_exposed_provenance_mut::<u8>(*destinations.add(index) as usize)
+                        .write(42 + index as u8);
+                }
             }
+
+            0
         }
 
-        assert_eq!(
-            copy_buffers(&[], |_, _, _| panic!("unexpected copy"), || panic!("unexpected synchronization")),
-            Ok(Vec::new()),
-        );
+        unsafe extern "C" fn rocm(
+            destination: *mut c_void,
+            source: *const c_void,
+            size: usize,
+            kind: c_int,
+            stream: FfiStream,
+        ) -> c_int {
+            if stream.addr() != 3
+                || !matches!(source.addr(), 123 | 124)
+                || destination.addr() <= 126
+                || size != 1
+                || kind != 2
+            {
+                return -1;
+            }
 
-        // An empty source between two others is skipped and still has a result.
-        let source = [4u8, 7];
-        let sources = [
-            (std::ptr::from_ref(&source[0]).cast_mut().cast(), 1),
-            (std::ptr::null_mut(), 0),
-            (std::ptr::from_ref(&source[1]).cast_mut().cast(), 1),
-        ];
+            // SAFETY: The test supplies a writable byte as the destination.
+            unsafe { destination.cast::<u8>().write(42 + (source.addr() - 123) as u8) };
 
-        let output = copy_buffers(
-            &sources,
-            |source, destination, size| {
-                // SAFETY: Each enqueued source is one byte of `source` and each destination holds `size` bytes.
-                unsafe { std::ptr::copy_nonoverlapping(source.cast::<u8>(), destination.cast::<u8>(), size) };
-                Ok(())
-            },
-            || Ok(()),
-        );
+            0
+        }
 
-        assert_eq!(output, Ok(vec![vec![4], vec![], vec![7]]));
+        unsafe extern "C" fn pointer_attribute<const HOST_MEMORY_TYPE: c_int>(
+            value: *mut c_void,
+            attribute: c_int,
+            pointer: *mut c_void,
+        ) -> c_int {
+            let result = match (attribute, pointer.addr()) {
+                (2, 125) => 2, // A custom allocator's device destination.
+                (2, 126) => 1, // Host memory registered on a peer.
+                (2, _) => HOST_MEMORY_TYPE,
+                (9, 123 | 124) => 3,
+                (9, 127 | 126) => 4,
+                (9, _) if HOST_MEMORY_TYPE == 1 => 3,
+                _ => return -1,
+            };
+
+            // SAFETY: The wrapper supplies a live integer slot to receive the attribute.
+            unsafe { value.cast::<c_int>().write(result) };
+            0
+        }
+        unsafe extern "C" fn stream_device(stream: FfiStream, device: *mut c_int) -> c_int {
+            // SAFETY: The wrapper supplies a live integer slot to receive the device ordinal.
+            unsafe { device.write(stream.addr() as c_int) };
+            0
+        }
+
+        let hip = |pointer_attribute| CopyToHost::Rocm { copy: rocm, pointer_attribute, stream_device };
+
+        // ROCm reports 0 for ordinary host memory and 1 for registered host memory, while CUDA batches both ranges
+        // into a single `cuMemcpyBatchAsync` driver call.
+        CUDA_CALLS.set(0);
+
+        for copy in [CopyToHost::Cuda(cuda), hip(pointer_attribute::<0>), hip(pointer_attribute::<1>)] {
+            let mut first = 0u8;
+            let mut second = 0u8;
+
+            // SAFETY: The stubs recognize this stream and source addresses and only write to the live destination bytes.
+            let status = unsafe {
+                copy.copy(
+                    std::ptr::without_provenance_mut(3),
+                    &[
+                        (std::ptr::without_provenance_mut(123), std::ptr::from_mut(&mut first).cast(), 1),
+                        (std::ptr::without_provenance_mut(124), std::ptr::from_mut(&mut second).cast(), 1),
+                    ],
+                )
+            };
+
+            assert_eq!(status, Ok(()));
+            assert_eq!([first, second], [42, 43]);
+        }
+
+        assert_eq!(CUDA_CALLS.get(), 1);
+
+        let hip = hip(pointer_attribute::<0>);
+        let mut destination = 0u8;
+        for (source, output) in [
+            (123, std::ptr::without_provenance_mut(125)),
+            (123, std::ptr::without_provenance_mut(126)),
+            (127, std::ptr::from_mut(&mut destination).cast()),
+        ] {
+            // SAFETY: The stubs only query these sentinel addresses. The copy must be rejected before writing.
+            let result = unsafe {
+                hip.copy(std::ptr::without_provenance_mut(3), &[(std::ptr::without_provenance_mut(source), output, 1)])
+            };
+
+            assert!(matches!(result, Err(FfiError::FailedPrecondition { .. })));
+        }
+
+        assert_eq!(destination, 0);
     }
 
     #[test]
-    fn test_copy_buffers_failed_synchronization() {
-        let destination = Cell::new(std::ptr::null_mut::<u8>());
-        let source = 4u8;
+    fn test_copy_buffers_use_only_the_invocation_stream() {
+        let invocation = std::ptr::without_provenance_mut(3);
+        let bytes = [4u8, 7];
+        let sources = [
+            (std::ptr::from_ref(&bytes[0]).cast_mut().cast(), 1),
+            (std::ptr::null_mut(), 0),
+            (std::ptr::from_ref(&bytes[1]).cast_mut().cast(), 1),
+        ];
+        let fences = Cell::new(0);
         let output = copy_buffers(
-            &[(std::ptr::from_ref(&source).cast_mut().cast(), 1)],
-            |_, buffer, _| {
-                destination.set(buffer.cast());
+            invocation,
+            &sources,
+            |stream, transfers| {
+                assert_eq!(stream, invocation);
+                assert_eq!(fences.get(), 1);
+                assert_eq!(transfers.len(), 2);
+                for &(source, destination, size) in transfers {
+                    // SAFETY: Each non-empty source is one byte of `bytes`, and each destination is a fresh allocation.
+                    unsafe { std::ptr::copy_nonoverlapping(source.cast::<u8>(), destination.cast::<u8>(), size) };
+                }
                 Ok(())
             },
-            || Err(FfiError::internal("mock synchronization failure")),
+            |stream| {
+                assert_eq!(stream, invocation, "reading must not wait for a peer or a default stream");
+                fences.set(fences.get() + 1);
+                Ok(())
+            },
         );
-        assert!(matches!(
-            output,
-            Err(FfiError::Internal { message, .. }) if message == "mock synchronization failure",
-        ));
+        assert_eq!(output, Ok(vec![vec![4], vec![], vec![7]]));
+        assert_eq!(fences.get(), 2);
+    }
 
-        // The failed synchronization leaves the allocation alive for a potentially outstanding asynchronous write.
-        // SAFETY: `destination` points to the one-byte host allocation that `copy_buffers` deliberately leaked when
-        // synchronization failed, so it stays valid for the rest of the process.
-        let written = unsafe {
-            destination.get().write(7);
-            destination.get().read()
-        };
+    #[test]
+    fn test_copy_buffers_fence_before_copy() {
+        // A failed initial fence issues no copy, since earlier writes to the sources may not have completed.
+        let fences = Cell::new(0);
+        let output = copy_buffers(
+            std::ptr::without_provenance_mut(3),
+            &[(std::ptr::dangling_mut::<u8>().cast(), 1)],
+            |_, _| panic!("issued a copy after a failed fence"),
+            |_| {
+                fences.set(fences.get() + 1);
+                Err(FfiError::internal("initial fence failed"))
+            },
+        );
+        assert_eq!(fences.get(), 1);
+        assert!(matches!(output, Err(FfiError::Internal { message, .. }) if message == "initial fence failed"));
+    }
 
-        assert_eq!(written, 7);
+    #[test]
+    fn test_copy_buffers_preserve_copy_and_fence_errors() {
+        for (fail_copy, fail_fence) in [(true, false), (false, true), (true, true)] {
+            let destination = Cell::new(std::ptr::null_mut::<u8>());
+            let fences = Cell::new(0);
+            let copies = Cell::new(0);
+            let source = 4u8;
+            let range = (std::ptr::from_ref(&source).cast_mut().cast(), 1);
+            let output = copy_buffers(
+                std::ptr::without_provenance_mut(3),
+                &[range, range],
+                |_, transfers| {
+                    copies.set(copies.get() + 1);
+                    assert_eq!(transfers.len(), 2);
+                    destination.set(transfers[0].1.cast());
+                    if fail_copy {
+                        return Err(FfiError::internal("copy failed"));
+                    }
+                    Ok(())
+                },
+                |_| {
+                    fences.set(fences.get() + 1);
+                    if fail_fence && fences.get() == 2 { Err(FfiError::internal("fence failed")) } else { Ok(()) }
+                },
+            );
+            let error = output.unwrap_err().to_string();
+            assert_eq!(error.contains("copy failed"), fail_copy);
+            assert_eq!(error.contains("fence failed"), fail_fence);
+            assert_eq!(copies.get(), 1);
+            assert_eq!(fences.get(), 2);
+            if fail_fence {
+                // SAFETY: An attempted copy followed by a failed fence preserves this allocation for the driver.
+                unsafe { destination.get().write(7) };
+            }
+        }
     }
 }

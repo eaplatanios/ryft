@@ -31,10 +31,11 @@
 //! [`PartitionedProgram::with_residual_policy`] decides everything before emitting anything. Starting from the known
 //! values that the residual program reads, it classifies each demanded value once, and it marks the producers of
 //! recomputed values for replay in the residual program, which demands their own inputs in turn. Known inputs are
-//! forwarded as edges and constants are re-created in the residual program without consulting the policy. Work that
-//! cannot be replayed safely (e.g., reads of references that the known program shares with its caller, or other
-//! observable effects) is saved regardless of the policy. Local reference state is replayed together with its
-//! complete lifecycle prefix, and lifecycles that the known program no longer observes are removed from it.
+//! forwarded as edges and constants are re-created in the residual program unless an edge already establishes their
+//! defined identity, without consulting the policy. Work that cannot be replayed safely (e.g., reads of references
+//! that the known program shares with its caller, or other observable effects) is saved regardless of the policy.
+//! Local reference state is replayed together with its complete lifecycle prefix, and lifecycles that the known
+//! program no longer observes are removed from it.
 //!
 //! Residual demand is distinct from knownness. When partitioning places residuals (e.g., via
 //! [`Program::partition_with_residual_policy`](crate::Program::partition_with_residual_policy)) and residual work
@@ -59,10 +60,12 @@ use thiserror::Error;
 use crate::parameters::Placeholder;
 use crate::partial::partitions::PartitionedProgram;
 use crate::partial::values::{PartialEvaluationOutput, ResidualInputSource};
+use crate::programs::references::LocalReferenceLifecycles;
 use crate::programs::{
     Atom, AtomId, AttachedRegionLiveness, ErasedOperation, Instruction, Operation, OperationPayloadProjection, Program,
     ProgramBuilder, ProgramError, RegionDataFlow, RegionDataFlowBoundary, RegionDataFlowSource, RegionDataFlowSources,
-    RegionId, RegionPruningAnalysis, RegionRef, RegionRole, Type, TypeIdentityPosition, Typed, Value, ValueId,
+    RegionId, RegionPruningAnalysis, RegionRef, RegionRole, Type, TypeIdentityPosition, TypeIdentityRenaming, Typed,
+    Value, ValueId,
 };
 
 /// Error returned when classifying residuals with a [`ResidualPolicy`], staging their [`ResidualStorage`],
@@ -267,7 +270,8 @@ pub enum ResidualDecision<S> {
     /// Recomputes the residual in the residual program by replaying the operation that produced it. That replay needs
     /// the operation's inputs in the residual program too, so each of them becomes a known value that residual work
     /// demands and is classified in the same way. For example, recomputing `cos(dot(x, x))` demands `dot(x, x)`, which
-    /// the policy may save or recompute in turn, while known inputs such as `x` are always forwarded.
+    /// the policy may save or recompute in turn, while known inputs such as `x` are always forwarded. Placement
+    /// keeps an original edge when replay would change the dimension bindings checked by either program.
     Recompute,
 }
 
@@ -1066,6 +1070,10 @@ impl<V: Value<Type: 'static>, O: Operation<Type = V::Type> + OperationPayloadPro
     ///   - Values whose producers cannot be replayed safely are saved regardless of the policy. This covers producers
     ///     that access references shared with the caller of the known program (e.g., reference inputs, or local
     ///     references that escape through an output), producers with other observable effects, and deferred work.
+    ///   - The known and residual programs bind their type identities separately. Uncoupled input identities of the
+    ///     known program are renamed when replayed into a residual program that binds the same name independently,
+    ///     values whose replay would merge independent internal definitions stay on their edges, and a constant or
+    ///     instruction whose defined identity is already established by a saved input crosses an edge instead.
     ///   - Values whose provenance contains only region inputs or constants are saved without consulting the policy,
     ///     because they have no operation producer to classify. Region-input correspondence does not establish value
     ///     identity: a loop carry, for example, can change on each iteration.
@@ -1170,7 +1178,8 @@ impl<V: Value<Type: 'static>, O: Operation<Type = V::Type> + OperationPayloadPro
         let (known_program, residual_program, metadata) = self.into_programs_and_metadata();
         let edges = known_program.output_ids()[known_output_count..].to_vec();
 
-        // Residual demand starts from the edges that the residual program actually reads.
+        // Residual demand starts from the edges that the residual program actually reads, together with any edge
+        // required to establish the type identity of a live constant in the residual program.
         let mut read = vec![false; residual_program.atoms().len()];
         residual_program
             .instructions()
@@ -1178,6 +1187,10 @@ impl<V: Value<Type: 'static>, O: Operation<Type = V::Type> + OperationPayloadPro
             .flat_map(|instruction| instruction.inputs())
             .chain(residual_program.output_ids())
             .for_each(|atom| read[atom.index()] = true);
+        let boundary =
+            ResidualReplayBoundary::between(&known_program, &residual_program, &edges, &residual_inputs, &mut read)?;
+        let replay_scope = boundary.fresh_replay_scope(&known_program, &residual_program)?;
+        let replay_renaming = replay_scope.as_ref().map(|(_, renaming)| renaming);
         let seeds = residual_inputs
             .iter()
             .zip(residual_program.input_ids())
@@ -1188,7 +1201,17 @@ impl<V: Value<Type: 'static>, O: Operation<Type = V::Type> + OperationPayloadPro
             .collect::<Vec<_>>();
 
         // Plan every demanded known atom before emitting anything, so that emission sees the final decisions.
-        let plan = Self::plan_known_atoms(&known_program, policy, mode, &edges, seeds, demand_splitter, rounding)?;
+        let plan = Self::plan_known_atoms(
+            &known_program,
+            policy,
+            mode,
+            &edges,
+            &seeds,
+            &boundary,
+            replay_renaming,
+            demand_splitter,
+            rounding,
+        )?;
         let plans = &plan.atoms;
         let replay_instructions = &plan.replayed_instructions;
         let splits = &plan.splits;
@@ -1295,6 +1318,16 @@ impl<V: Value<Type: 'static>, O: Operation<Type = V::Type> + OperationPayloadPro
             .into_simplified()?
             .into_pruned()?;
 
+        let replay_source = replay_scope.as_ref().map_or(&known_program, |(source, _)| source);
+        let replay_edge_types = match replay_renaming {
+            Some(renaming) => edge_types
+                .iter()
+                .map(|r#type| r#type.rename_identities(renaming))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(ProgramError::from)?,
+            None => edge_types,
+        };
+
         // Emit the resulting residual program, starting with its inputs: the unknown inputs and the original edges that
         // remain edges at their original relative positions, followed by the new edges. Each edge becomes one input,
         // even when the original residual program received it more than once.
@@ -1310,7 +1343,7 @@ impl<V: Value<Type: 'static>, O: Operation<Type = V::Type> + OperationPayloadPro
             if let Some(position) = position
                 && !edge_inputs.contains_key(&edge)
             {
-                edge_inputs.insert(edge, builder.add_input(edge_types[position].clone()));
+                edge_inputs.insert(edge, builder.add_input(replay_edge_types[position].clone()));
                 inputs.push(ResidualInputSource::ResidualEdge(position));
             }
         };
@@ -1339,7 +1372,7 @@ impl<V: Value<Type: 'static>, O: Operation<Type = V::Type> + OperationPayloadPro
         // instructions, in program order, so that every replayed state access observes the same local reference state
         // as in the known program and every replay part follows the values that it reads.
         let mut known_atoms = vec![None; atom_count];
-        plan.emit_replay(&known_program, &mut known_atoms, &mut builder, &edge_inputs)?;
+        plan.emit_replay(replay_source, &mut known_atoms, &mut builder, &edge_inputs)?;
 
         // Edge inputs of the original residual program resolve to the known atoms that they received. Edges that the
         // original residual program does not read were never demanded, so they have no plan and are dropped.
@@ -1348,12 +1381,21 @@ impl<V: Value<Type: 'static>, O: Operation<Type = V::Type> + OperationPayloadPro
                 && plans[edges[*edge].index()].is_some()
             {
                 residual_atoms[atom.index()] = Some(plan.resolve_atom(
-                    &known_program,
+                    replay_source,
                     edges[*edge],
                     &mut known_atoms,
                     &mut builder,
                     &edge_inputs,
                 )?);
+            }
+        }
+
+        // Share defining capture constants emitted by the replayed known work with the residual program before copying
+        // its instructions and outputs, so that a shared captured dimension is defined at most once.
+        copy_constant_type_dependencies(replay_source, &mut known_atoms, &mut builder);
+        for (known, residual) in boundary.shared_captures {
+            if let Some(copy) = known_atoms[known.index()] {
+                residual_atoms[residual.index()] = Some(copy);
             }
         }
 
@@ -1377,7 +1419,6 @@ impl<V: Value<Type: 'static>, O: Operation<Type = V::Type> + OperationPayloadPro
             .map(|output| copy_atom(&residual_program, *output, &mut residual_atoms, &mut builder))
             .collect::<Result<Vec<_>, _>>()?;
 
-        copy_constant_type_dependencies(&known_program, &mut known_atoms, &mut builder);
         copy_constant_type_dependencies(&residual_program, &mut residual_atoms, &mut builder);
 
         let input_count = new_residual_inputs.len();
@@ -1488,21 +1529,20 @@ impl<V: Value<Type: 'static>, O: Operation<Type = V::Type> + OperationPayloadPro
     /// `mode` extends a placement for recomputation, every atom of `edges` has already been placed, and the policy does
     /// not classify it again. When `rounding` is provided, the policy classifies each value that a rounding operation
     /// of `rounding` produces like the value that it rounds (refer to [`ResidualProvenanceAnalysis`]).
+    #[allow(clippy::too_many_arguments)]
     fn plan_known_atoms(
         known_program: &Program<V, O, Vec<V>, Vec<V>>,
         policy: &ResidualPolicyReference<V::Type>,
         mode: ResidualPlanningMode,
         edges: &[AtomId],
-        seeds: Vec<AtomId>,
+        seeds: &[AtomId],
+        boundary: &ResidualReplayBoundary<V::Type>,
+        replay_renaming: Option<&TypeIdentityRenaming<<V::Type as Type>::Identity>>,
         demand_splitter: Option<&ResidualDemandSplitter<'_, V, O>>,
         rounding: Option<&dyn ResidualRounding<V::Type>>,
     ) -> Result<ResidualProgramPlan<V, O>, ResidualPolicyError> {
-        // Local references that escape through an output of the known program (including handle edges) are shared with
-        // work outside it, so their lifecycles are not tracked and none of their accesses is ever replayed.
         let region = known_program.entry_region_ref();
-        let analysis = region.reference_analysis(0).map_err(ProgramError::from)?;
-        let escaping = analysis.output_roots().iter().flatten().copied().collect::<HashSet<_>>();
-        let lifecycles = analysis.local_lifecycles(region, |root| !escaping.contains(&root))?;
+        let lifecycles = &boundary.lifecycles;
         let atom_count = known_program.atoms().len();
         let instruction_by_output = known_program.instruction_by_output();
         let mut output_positions = vec![0; atom_count];
@@ -1531,7 +1571,9 @@ impl<V: Value<Type: 'static>, O: Operation<Type = V::Type> + OperationPayloadPro
         // and memoizes the provenance of every visited value across calls.
         let mut provenance = ResidualProvenanceAnalysis::new(known_program, rounding);
         let mut plan = |atom: AtomId| -> Result<ResidualPlan<V::Type>, ResidualPolicyError> {
+            let pinned = boundary.pinned_atoms[atom.index()];
             let atom_type = match &known_program.atoms()[atom.index()] {
+                Atom::Constant(_) if pinned => return Ok(ResidualPlan::Edge(None)),
                 Atom::Constant(_) => return Ok(ResidualPlan::Constant),
                 Atom::Variable(r#type) => r#type.clone(),
             };
@@ -1547,7 +1589,7 @@ impl<V: Value<Type: 'static>, O: Operation<Type = V::Type> + OperationPayloadPro
                 // handle edges. The handle edges of the original partition stay edges.
                 return if is_edge[atom.index()] {
                     Ok(ResidualPlan::Edge(None))
-                } else if replayable[index] {
+                } else if replayable[index] && !pinned {
                     Ok(ResidualPlan::Recompute)
                 } else {
                     Err(ProgramError::MalformedProgram(format!(
@@ -1571,6 +1613,7 @@ impl<V: Value<Type: 'static>, O: Operation<Type = V::Type> + OperationPayloadPro
             Ok(match policy.classify(&candidate)? {
                 ResidualDecision::Save => ResidualPlan::Edge(None),
                 ResidualDecision::SaveWith(storage) => ResidualPlan::Edge(Some(storage)),
+                ResidualDecision::Recompute if pinned => ResidualPlan::Edge(None),
                 ResidualDecision::Recompute => {
                     // Classify the demanded output before consulting the nested replay guard, so a sibling's save
                     // cannot hide its rejection or its requested storage. Only recomputation can overwrite the existing
@@ -1598,72 +1641,398 @@ impl<V: Value<Type: 'static>, O: Operation<Type = V::Type> + OperationPayloadPro
         // draining the pending atoms and marking the next pending instruction for replay, and splits the latest
         // requested instruction once neither remains, until nothing remains. A split demands the inputs that its replay
         // part reads, which precede the instruction, so no demand ever reaches an instruction after it was split.
-        let mut plans = (0..atom_count).map(|_| None).collect::<Vec<Option<ResidualPlan<V::Type>>>>();
-        let mut replay_instructions = BTreeSet::new();
-        let mut split_requests = BTreeMap::<usize, Vec<bool>>::new();
-        let mut splits = BTreeMap::new();
-        let mut pending_atoms = seeds;
-        pending_atoms.reverse();
-        let mut pending_instructions = Vec::new();
+        let mut forced = Vec::new();
         loop {
-            while let Some(atom) = pending_atoms.pop() {
-                if plans[atom.index()].is_some() {
+            let mut plans = (0..atom_count).map(|_| None).collect::<Vec<Option<ResidualPlan<V::Type>>>>();
+            let mut replay_instructions = BTreeSet::new();
+            let mut split_requests = BTreeMap::<usize, Vec<bool>>::new();
+            let mut splits = BTreeMap::new();
+            let mut pending_atoms = seeds.iter().rev().copied().collect::<Vec<_>>();
+            let mut pending_instructions = Vec::new();
+            loop {
+                while let Some(atom) = pending_atoms.pop() {
+                    if plans[atom.index()].is_some() {
+                        continue;
+                    }
+                    let mut atom_plan = if forced.get(atom.index()) == Some(&true) {
+                        if known_program.atoms()[atom.index()].r#type().is_reference() && !is_edge[atom.index()] {
+                            return Err(ProgramError::MalformedProgram(format!(
+                                "residual work requires the reference {atom} as a new edge",
+                            ))
+                            .into());
+                        }
+                        ResidualPlan::Edge(None)
+                    } else {
+                        plan(atom)?
+                    };
+                    if forced.get(atom.index()) == Some(&true) && !matches!(atom_plan, ResidualPlan::Edge(_)) {
+                        atom_plan = ResidualPlan::Edge(None);
+                    }
+                    match atom_plan {
+                        // The `unwrap`s are safe because only atoms produced by instructions are ever recomputed
+                        // or split.
+                        ResidualPlan::Recompute => {
+                            pending_instructions.push(instruction_by_output[atom.index()].unwrap())
+                        }
+                        ResidualPlan::Split => {
+                            let index = instruction_by_output[atom.index()].unwrap();
+                            let outputs = known_program.instructions()[index].outputs();
+                            let demanded_outputs =
+                                split_requests.entry(index).or_insert_with(|| vec![false; outputs.len()]);
+                            demanded_outputs[output_positions[atom.index()]] = true;
+                        }
+                        ResidualPlan::Edge(_) | ResidualPlan::Constant => {}
+                    }
+                    plans[atom.index()] = Some(atom_plan);
+                }
+
+                if let Some(index) = pending_instructions.pop() {
+                    if replay_instructions.insert(index) {
+                        pending_atoms.extend(known_program.instructions()[index].inputs().iter().rev().copied());
+                        pending_instructions.extend(lifecycles.state_predecessors(index));
+                    }
                     continue;
                 }
-                let atom_plan = plan(atom)?;
-                match atom_plan {
-                    // The `unwrap`s are safe because only atoms produced by instructions are ever recomputed or split.
-                    ResidualPlan::Recompute => pending_instructions.push(instruction_by_output[atom.index()].unwrap()),
-                    ResidualPlan::Split => {
-                        let index = instruction_by_output[atom.index()].unwrap();
-                        let outputs = known_program.instructions()[index].outputs();
-                        let demanded_outputs =
-                            split_requests.entry(index).or_insert_with(|| vec![false; outputs.len()]);
-                        demanded_outputs[output_positions[atom.index()]] = true;
+
+                let Some((index, demanded_outputs)) = split_requests.pop_last() else {
+                    break;
+                };
+
+                // An instruction whose operation does not split it saves its demanded outputs instead.
+                let instruction = &known_program.instructions()[index];
+                let partition = match demand_splitter {
+                    Some(demand_splitter) => demand_splitter(region, index, &demanded_outputs)?,
+                    None => None,
+                };
+                match partition {
+                    Some(partition) => {
+                        let split = ResidualSplit::new(partition, instruction, &demanded_outputs)?;
+                        pending_atoms.extend(split.inputs.iter().rev().filter_map(|input| match input {
+                            ResidualSplitInput::Input(position) => Some(instruction.inputs()[*position]),
+                            ResidualSplitInput::Saved(_) => None,
+                        }));
+                        splits.insert(index, split);
                     }
-                    ResidualPlan::Edge(_) | ResidualPlan::Constant => {}
+                    None => {
+                        for (output, _) in
+                            instruction.outputs().iter().zip(&demanded_outputs).filter(|(_, demanded)| **demanded)
+                        {
+                            plans[output.index()] = Some(ResidualPlan::Edge(None));
+                        }
+                    }
                 }
-                plans[atom.index()] = Some(atom_plan);
             }
 
-            if let Some(index) = pending_instructions.pop() {
-                if replay_instructions.insert(index) {
-                    pending_atoms.extend(known_program.instructions()[index].inputs().iter().rev().copied());
-                    pending_instructions.extend(lifecycles.state_predecessors(index));
-                }
-                continue;
+            let placed = ResidualProgramPlan { atoms: plans, replayed_instructions: replay_instructions, splits };
+            if !placed.pin_conflicting_producers(known_program, boundary, replay_renaming, &mut forced)? {
+                return Ok(placed);
             }
+        }
+    }
+}
 
-            let Some((index, demanded_outputs)) = split_requests.pop_last() else {
-                break;
-            };
+/// Type-identity and local-reference constraints between a known program and the residual program it replays into.
+struct ResidualReplayBoundary<T: Type> {
+    /// State dependencies of reference lifecycles local to the known program.
+    lifecycles: LocalReferenceLifecycles,
 
-            // An instruction whose operation does not split it saves its demanded outputs instead.
-            let instruction = &known_program.instructions()[index];
-            let partition = match demand_splitter {
-                Some(demand_splitter) => demand_splitter(region, index, &demanded_outputs)?,
-                None => None,
-            };
-            match partition {
-                Some(partition) => {
-                    let split = ResidualSplit::new(partition, instruction, &demanded_outputs)?;
-                    pending_atoms.extend(split.inputs.iter().rev().filter_map(|input| match input {
-                        ResidualSplitInput::Input(position) => Some(instruction.inputs()[*position]),
-                        ResidualSplitInput::Saved(_) => None,
-                    }));
-                    splits.insert(index, split);
-                }
-                None => {
-                    for (output, _) in
-                        instruction.outputs().iter().zip(&demanded_outputs).filter(|(_, demanded)| **demanded)
-                    {
-                        plans[output.index()] = Some(ResidualPlan::Edge(None));
+    /// Known atoms that must cross an edge rather than being replayed or re-created in the residual program.
+    pinned_atoms: Vec<bool>,
+
+    /// Defining capture constants shared between the known and residual entry regions, as `(known, residual)` pairs.
+    shared_captures: Vec<(AtomId, AtomId)>,
+
+    /// Identities already established by unknown inputs of the residual program.
+    residual_input_identities: Vec<T::Identity>,
+
+    /// Positions in `known.type_identity_signature()` of input identities that the residual program binds
+    /// independently, which replay renames to fresh identities.
+    fresh_replay_identities: Vec<usize>,
+}
+
+impl<T: Type> ResidualReplayBoundary<T> {
+    /// Tracks local reference lifecycles of `known` that do not escape through its outputs.
+    fn new<V: Value<Type = T>, O: Operation<Type = T>>(
+        known: &Program<V, O, Vec<V>, Vec<V>>,
+    ) -> Result<Self, ProgramError> {
+        let region = known.entry_region_ref();
+        let analysis = region.reference_analysis(0).map_err(ProgramError::from)?;
+        let escaping = analysis.output_roots().iter().flatten().copied().collect::<HashSet<_>>();
+        let lifecycles = analysis.local_lifecycles(region, |root| !escaping.contains(&root))?;
+        Ok(Self {
+            lifecycles,
+            pinned_atoms: vec![false; known.atoms().len()],
+            shared_captures: Vec::new(),
+            residual_input_identities: Vec::new(),
+            fresh_replay_identities: Vec::new(),
+        })
+    }
+
+    /// Derives the type-identity constraints for replaying work from `known` into `residual`.
+    fn between<V: Value<Type = T>, O: Operation<Type = T>>(
+        known: &Program<V, O, Vec<V>, Vec<V>>,
+        residual: &Program<V, O, Vec<V>, Vec<V>>,
+        edges: &[AtomId],
+        sources: &[ResidualInputSource],
+        read: &mut [bool],
+    ) -> Result<Self, ProgramError> {
+        let mut boundary = Self::new(known)?;
+        let known_producers = known.instruction_by_output();
+
+        // Record identities defined by constants that the residual program reads directly, before `mark_live` adds
+        // type-only constant providers. A saved variable cannot re-establish such an identity as a formal input.
+        let mut directly_read_definitions = Vec::new();
+        for (atom, &is_read) in residual.atoms().iter().zip(&*read) {
+            if is_read && let Some(value) = atom.as_constant() {
+                for (position, identity) in value.r#type().identities() {
+                    if position == TypeIdentityPosition::Definition && !directly_read_definitions.contains(identity) {
+                        directly_read_definitions.push(identity.clone());
                     }
                 }
             }
         }
 
-        Ok(ResidualProgramPlan { atoms: plans, replayed_instructions: replay_instructions, splits })
+        // Ensure that every live constant in the residual program whose type refers to a boundary identity retains at
+        // least one formal input provider at entry, pinning that edge when an instruction in `known` produced it.
+        let dependencies = residual.entry_region_ref().constant_type_dependencies();
+        if !dependencies.is_empty() {
+            let mut edge_by_input = vec![None; residual.atoms().len()];
+            for (&input, source) in residual.input_ids().iter().zip(sources) {
+                if let ResidualInputSource::ResidualEdge(edge) = source {
+                    edge_by_input[input.index()] =
+                        Some((edges[*edge], std::mem::replace(&mut read[input.index()], false)));
+                } else {
+                    read[input.index()] = true;
+                }
+            }
+
+            let pinned_atoms = &mut boundary.pinned_atoms;
+            dependencies.mark_live(read, |_, providers| {
+                if residual.atoms()[providers[0].index()].as_constant().is_some() {
+                    return Some(providers[0]);
+                }
+
+                let &input = providers
+                    .iter()
+                    .min_by_key(|provider| {
+                        let (edge, used) = edge_by_input[provider.index()].unwrap();
+                        (known_producers[edge.index()].is_some() && !pinned_atoms[edge.index()], !used)
+                    })
+                    .unwrap();
+                let (edge, _) = edge_by_input[input.index()].unwrap();
+
+                pinned_atoms[edge.index()] |= known_producers[edge.index()].is_some();
+
+                Some(input)
+            });
+
+            for &input in residual.input_ids() {
+                if edge_by_input[input.index()].is_some_and(|(_, used)| used) {
+                    read[input.index()] = true;
+                }
+            }
+        }
+
+        // Partition residual identities into those already coupled with `known` identities across an edge and
+        // those bound independently by `residual`.
+        let known_identities = known.type_identity_signature().identities();
+        let mut coupled = Vec::new();
+        let mut independent = Vec::new();
+        for (input, source) in residual.input_ids().iter().zip(sources) {
+            let declared = residual.atoms()[input.index()].r#type();
+            match source {
+                ResidualInputSource::UnknownInput(_) => {
+                    for (_, identity) in declared.identities() {
+                        if !boundary.residual_input_identities.contains(identity) {
+                            boundary.residual_input_identities.push(identity.clone());
+                        }
+                        independent.push(identity.clone());
+                    }
+                }
+                ResidualInputSource::ResidualEdge(edge) => {
+                    let known_type = known.atoms()[edges[*edge].index()].r#type();
+                    if known_type == declared {
+                        for (_, identity) in declared.identities() {
+                            if known_identities.contains(identity) && !coupled.contains(identity) {
+                                coupled.push(identity.clone());
+                            }
+                        }
+                    } else if let Ok(renaming) = T::derive_identity_renaming(
+                        std::slice::from_ref(&*declared),
+                        std::slice::from_ref(&*known_type),
+                    ) {
+                        for (declared_identity, known_identity) in renaming.replacements() {
+                            if declared_identity == known_identity
+                                && known_identities.contains(known_identity)
+                                && !coupled.contains(known_identity)
+                            {
+                                coupled.push(known_identity.clone());
+                            }
+                        }
+                    }
+                    independent.extend(declared.identities().map(|(_, identity)| identity.clone()));
+                }
+                ResidualInputSource::KnownInput(_) | ResidualInputSource::KnownOutput(_) => {}
+            }
+        }
+
+        // Defining constants that name the same capture slot with the same type share one runtime definition.
+        let mut shared_identities = Vec::new();
+        if !known.type_identity_signature().internal_identities().is_empty()
+            && !residual.type_identity_signature().internal_identities().is_empty()
+        {
+            let mut known_captures = HashMap::new();
+            for (index, atom) in known.atoms().iter().enumerate() {
+                if let Some(value) = atom.as_constant()
+                    && let Some(slot) = value.capture_index()
+                    && value.r#type().identities().any(|(position, _)| position == TypeIdentityPosition::Definition)
+                {
+                    known_captures.insert(slot, AtomId::new(index));
+                }
+            }
+
+            for (index, atom) in residual.atoms().iter().enumerate() {
+                if let Some(slot) = atom.as_constant().and_then(Value::capture_index)
+                    && let Some(&source) = known_captures.get(&slot)
+                    && known.atoms()[source.index()].r#type() == atom.r#type()
+                {
+                    boundary.shared_captures.push((source, AtomId::new(index)));
+                    shared_identities.extend(
+                        atom.r#type()
+                            .identities()
+                            .filter(|(position, _)| *position == TypeIdentityPosition::Definition)
+                            .map(|(_, identity)| identity.clone()),
+                    );
+                }
+            }
+        }
+
+        independent.extend(
+            residual
+                .type_identity_signature()
+                .internal_identities()
+                .iter()
+                .filter(|identity| !shared_identities.contains(identity))
+                .cloned(),
+        );
+
+        for region in residual.regions().iter().take(residual.entry().index()) {
+            for value in
+                region.atoms().iter().filter_map(Atom::as_constant).filter(|value| value.capture_index().is_some())
+            {
+                independent.extend(value.r#type().identities().map(|(_, identity)| identity.clone()));
+            }
+        }
+
+        independent.retain(|identity| !coupled.contains(identity));
+        independent.dedup();
+
+        let mut unreplayable = vec![false; known.atoms().len()];
+        if !directly_read_definitions.is_empty() {
+            for (atom, marked) in known.atoms().iter().zip(&mut unreplayable) {
+                if let Atom::Variable(r#type) = atom {
+                    *marked |= r#type.identities().any(|(_, identity)| directly_read_definitions.contains(identity));
+                }
+            }
+        }
+
+        if !independent.is_empty() {
+            let signature = known.type_identity_signature();
+            let input_count = signature.input_identities().len();
+            let mut overlap = Vec::new();
+            for (position, identity) in signature.identities().iter().enumerate() {
+                if !independent.contains(identity) {
+                    continue;
+                }
+
+                let captured_in_known = position < input_count
+                    && known.regions().iter().any(|region| {
+                        region
+                            .atoms()
+                            .iter()
+                            .filter_map(Atom::as_constant)
+                            .filter(|value| value.capture_index().is_some())
+                            .any(|value| value.r#type().identities().any(|(_, candidate)| candidate == identity))
+                    });
+
+                if position < input_count && !captured_in_known {
+                    boundary.fresh_replay_identities.push(position);
+                } else {
+                    overlap.push(identity);
+                }
+            }
+
+            if !overlap.is_empty() {
+                for (atom, marked) in known.atoms().iter().zip(&mut unreplayable) {
+                    *marked |= atom.r#type().identities().any(|(_, identity)| overlap.contains(&identity));
+                }
+            }
+        }
+
+        if unreplayable.contains(&true) {
+            let mut private_instructions = Vec::with_capacity(known.instructions().len());
+            for (index, instruction) in known.instructions().iter().enumerate() {
+                let private = instruction
+                    .inputs()
+                    .iter()
+                    .chain(instruction.outputs())
+                    .any(|atom_id| unreplayable[atom_id.index()])
+                    || boundary.lifecycles.state_predecessors(index).any(|previous| private_instructions[previous]);
+                private_instructions.push(private);
+                if private {
+                    for output in instruction.outputs() {
+                        unreplayable[output.index()] = true;
+                    }
+                }
+            }
+
+            for (pinned, blocked) in boundary.pinned_atoms.iter_mut().zip(unreplayable) {
+                *pinned |= blocked;
+            }
+        }
+
+        Ok(boundary)
+    }
+
+    /// Returns a copy of `known` in which a fresh identity stands for each of [`Self::fresh_replay_identities`],
+    /// together with that renaming, or [`None`] when there is no such identity.
+    #[allow(clippy::type_complexity)]
+    fn fresh_replay_scope<V: Value<Type = T>, O: Operation<Type = T>>(
+        &self,
+        known: &Program<V, O, Vec<V>, Vec<V>>,
+        residual: &Program<V, O, Vec<V>, Vec<V>>,
+    ) -> Result<Option<(Program<V, O, Vec<V>, Vec<V>>, TypeIdentityRenaming<T::Identity>)>, ProgramError> {
+        if self.fresh_replay_identities.is_empty() {
+            return Ok(None);
+        }
+
+        let identities = known.type_identity_signature().identities();
+        let mut unavailable = identities.to_vec();
+        for identity in residual.type_identity_signature().identities() {
+            if !unavailable.contains(identity) {
+                unavailable.push(identity.clone());
+            }
+        }
+
+        for region in residual.regions().iter().take(residual.entry().index()) {
+            for value in
+                region.atoms().iter().filter_map(Atom::as_constant).filter(|value| value.capture_index().is_some())
+            {
+                for (_, identity) in value.r#type().identities() {
+                    if !unavailable.contains(identity) {
+                        unavailable.push(identity.clone());
+                    }
+                }
+            }
+        }
+
+        let mut renaming = TypeIdentityRenaming::new();
+        for &position in &self.fresh_replay_identities {
+            let fresh = renaming.insert_fresh(identities[position].clone(), &unavailable)?;
+            unavailable.push(fresh);
+        }
+
+        Ok(Some((known.rename_type_identities(&renaming)?, renaming)))
     }
 }
 
@@ -1758,6 +2127,174 @@ impl<V: Value<Type: 'static>, O: Operation<Type = V::Type> + OperationPayloadPro
             stored_atoms.insert(atom, (atoms[stored.index()].unwrap(), store_count));
         }
         Ok((saved_atoms, stored_atoms))
+    }
+
+    /// Pins constants and replayed instructions whose replay would either redefine a type identity already established
+    /// by a residual input or materialize a constant whose input type identity is unestablished at residual entry.
+    fn pin_conflicting_producers(
+        &self,
+        known: &Program<V, O, Vec<V>, Vec<V>>,
+        boundary: &ResidualReplayBoundary<V::Type>,
+        replay_renaming: Option<&TypeIdentityRenaming<<V::Type as Type>::Identity>>,
+        forced: &mut Vec<bool>,
+    ) -> Result<bool, ResidualPolicyError> {
+        let has_internal_identities = !known.type_identity_signature().internal_identities().is_empty();
+        let has_constant_dependencies = !known.entry_region_ref().constant_type_dependencies().is_empty()
+            && !known.type_identity_signature().input_identities().is_empty();
+        if !has_internal_identities && !has_constant_dependencies {
+            return Ok(false);
+        }
+
+        let mut constant_definitions = Vec::new();
+        let mut instruction_definitions = Vec::new();
+        if has_internal_identities {
+            for (index, plan) in self.atoms.iter().enumerate() {
+                if matches!(plan, Some(ResidualPlan::Constant)) {
+                    let r#type = known.atoms()[index].r#type();
+                    for (position, identity) in r#type.identities() {
+                        if position == TypeIdentityPosition::Definition {
+                            constant_definitions.push((index, identity.clone()));
+                        }
+                    }
+                }
+            }
+
+            for &index in &self.replayed_instructions {
+                let instruction = &known.instructions()[index];
+                let declarations = instruction.operation().defined_type_identities();
+                for output in instruction.outputs() {
+                    let r#type = known.atoms()[output.index()].r#type();
+                    for (position, identity) in r#type.identities() {
+                        if (position == TypeIdentityPosition::Definition || declarations.contains(identity))
+                            && !instruction.inputs().iter().any(|input| {
+                                known.atoms()[input.index()].r#type().identities().any(|(_, input)| input == identity)
+                            })
+                        {
+                            instruction_definitions.push((index, identity.clone()));
+                        }
+                    }
+                }
+            }
+        }
+
+        if constant_definitions.is_empty() && instruction_definitions.is_empty() && !has_constant_dependencies {
+            return Ok(false);
+        }
+
+        let mut entry_identities = boundary.residual_input_identities.clone();
+        let mut record_entry_type = |r#type: &V::Type| -> Result<(), ResidualPolicyError> {
+            let renamed = match replay_renaming {
+                Some(renaming) => Cow::Owned(r#type.rename_identities(renaming).map_err(ProgramError::from)?),
+                None => Cow::Borrowed(r#type),
+            };
+
+            for (_, identity) in renamed.identities() {
+                if !entry_identities.contains(identity) {
+                    entry_identities.push(identity.clone());
+                }
+            }
+
+            Ok(())
+        };
+
+        for (atom, plan) in known.atoms().iter().zip(&self.atoms) {
+            match plan {
+                Some(ResidualPlan::Edge(None)) => record_entry_type(&atom.r#type())?,
+                Some(ResidualPlan::Edge(Some(storage))) => {
+                    let r#type = atom.r#type().into_owned();
+                    let payloads = storage.store_payloads(&r#type)?;
+                    let mut builder = ProgramBuilder::<V, O>::new();
+                    let input = builder.add_input(r#type);
+                    let output = stage_storage(&mut builder, input, payloads, storage.as_ref())?;
+                    record_entry_type(&builder.atoms()[output.index()].r#type())?;
+                }
+                _ => {}
+            }
+        }
+
+        for split in self.splits.values() {
+            for (&input, role) in split.residual_program.input_ids().iter().zip(&split.inputs) {
+                if matches!(role, ResidualSplitInput::Saved(_)) {
+                    record_entry_type(&split.residual_program.atoms()[input.index()].r#type())?;
+                }
+            }
+        }
+
+        let mut conflicting_constants = Vec::new();
+        let mut conflicting_instructions = BTreeSet::new();
+        for (index, identity) in constant_definitions {
+            if entry_identities.contains(&identity) {
+                conflicting_constants.push(index);
+            }
+        }
+
+        for (index, identity) in instruction_definitions {
+            if entry_identities.contains(&identity) {
+                conflicting_instructions.insert(index);
+            }
+        }
+
+        if has_constant_dependencies {
+            let known_inputs = known.type_identity_signature().input_identities();
+            let is_unestablished = |index: usize| {
+                known.atoms()[index].as_constant().is_some()
+                    && !matches!(self.atoms[index], Some(ResidualPlan::Edge(_)))
+                    && known.atoms()[index].r#type().identities().any(|(position, identity)| {
+                        position == TypeIdentityPosition::Reference
+                            && known_inputs.contains(identity)
+                            && !entry_identities.contains(
+                                replay_renaming.and_then(|renaming| renaming.target(identity)).unwrap_or(identity),
+                            )
+                    })
+            };
+
+            for (index, plan) in self.atoms.iter().enumerate() {
+                if matches!(plan, Some(ResidualPlan::Constant)) && is_unestablished(index) {
+                    conflicting_constants.push(index);
+                }
+            }
+
+            for &index in &self.replayed_instructions {
+                if known.instructions()[index].inputs().iter().any(|input| is_unestablished(input.index())) {
+                    conflicting_instructions.insert(index);
+                }
+            }
+
+            for (&index, split) in &self.splits {
+                let inputs = known.instructions()[index].inputs();
+                if split.inputs.iter().any(|input| {
+                    matches!(input, ResidualSplitInput::Input(position) if is_unestablished(inputs[*position].index()))
+                }) {
+                    conflicting_instructions.insert(index);
+                }
+            }
+        }
+
+        let replayed = self.replayed_instructions.iter().chain(self.splits.keys()).copied().collect::<BTreeSet<_>>();
+        let mut changed = false;
+        forced.resize(known.atoms().len(), false);
+        for index in conflicting_constants {
+            changed |= !std::mem::replace(&mut forced[index], true);
+        }
+
+        let mut pinned_state = vec![false; known.instructions().len()];
+        for index in replayed {
+            let instruction = &known.instructions()[index];
+            let uses_pinned_state =
+                boundary.lifecycles.state_predecessors(index).any(|previous| pinned_state[previous])
+                    || instruction
+                        .inputs()
+                        .iter()
+                        .any(|input| forced[input.index()] && known.atoms()[input.index()].r#type().is_reference());
+            if conflicting_instructions.contains(&index) || uses_pinned_state {
+                pinned_state[index] = true;
+                for &output in instruction.outputs() {
+                    changed |= !std::mem::replace(&mut forced[output.index()], true);
+                }
+            }
+        }
+
+        Ok(changed)
     }
 
     /// Emits the original applications marked for replay and the replay parts of splits in source order.
@@ -2037,8 +2574,8 @@ pub(crate) trait ResidualPlacement<V: Value, O: Operation<Type = V::Type>> {
     /// not split the instruction, the demanded outputs are inputs of the recomputation instead.
     ///
     /// Policy-based placements save values through their requested [`ResidualStorage`] in the known program and
-    /// restore them before their first use in the recomputation. The values that the known part of a split saves are likewise received in the
-    /// representation that its replay part reads, which restores them if they are stored.
+    /// restore them before their first use in the recomputation. The values that the known part of a split saves are
+    /// likewise received in the representation that its replay part reads, which restores them if they are stored.
     fn plan_recomputation(
         &self,
         known_program: &Program<V, O, Vec<V>, Vec<V>>,
@@ -2097,12 +2634,15 @@ impl<V: Value<Type: 'static>, O: Operation<Type = V::Type> + OperationPayloadPro
         demand_splitter: Option<&ResidualDemandSplitter<'_, V, O>>,
         rounding: Option<&dyn ResidualRounding<V::Type>>,
     ) -> Result<Self, ProgramError> {
+        let boundary = ResidualReplayBoundary::new(known_program)?;
         let plan = PartitionedProgram::plan_known_atoms(
             known_program,
             policy,
             ResidualPlanningMode::Recomputation,
             saved,
-            values.to_vec(),
+            values,
+            &boundary,
+            None,
             demand_splitter,
             rounding,
         )?;
@@ -2122,6 +2662,7 @@ impl<V: Value<Type: 'static>, O: Operation<Type = V::Type> + OperationPayloadPro
             let mut builder = ProgramBuilder::<V, O>::new();
             atoms.fill(None);
             (saved_atoms, stored_atoms) = plan.emit_known_program(known_program, &mut atoms, &mut builder)?;
+
             let mut outputs = known_program
                 .output_ids()
                 .iter()
@@ -2135,9 +2676,20 @@ impl<V: Value<Type: 'static>, O: Operation<Type = V::Type> + OperationPayloadPro
                     .filter(|&(_, plan)| matches!(plan, Some(ResidualPlan::Edge(Some(_)))))
                     .map(|(index, _)| stored_atoms[&AtomId::new(index)].0),
             );
+
+            // A requested constant can be absent from every instruction and output. Keep the source of its input
+            // available if a saved value establishes that constant's identity in the recomputation.
+            for &value in values {
+                if matches!(plans[value.index()], Some(ResidualPlan::Edge(_))) && atoms[value.index()].is_none() {
+                    copy_atom(known_program, value, &mut atoms, &mut builder)?;
+                }
+            }
+
             copy_constant_type_dependencies(known_program, &mut atoms, &mut builder);
+
             let input_count = known_program.input_ids().len();
             let output_count = outputs.len();
+
             Some(builder.build::<Vec<V>, Vec<V>>(
                 outputs,
                 vec![Placeholder; input_count],
@@ -3551,23 +4103,29 @@ mod tests {
 
     use crate::arrays::{
         Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayType, DataType, DimensionBounds,
-        DimensionType, Memory,
+        DimensionError, DimensionType, DimensionValue, Memory, Shape,
     };
-    use crate::differentiation::{MemoryTransferStorage, NothingSavable};
+    use crate::captures::{CaptureReference, ClosedProgram};
+    use crate::differentiation::{
+        MemoryTransferStorage, NothingSavable, ResidualSource, SavedResidual, differentiate_at, rematerialize,
+        saved_residuals,
+    };
     use crate::operations::{
         AddOperation, CallOperation, CompareOperation, ComparisonDirection, CompositeJvpRule, CompositeOperation,
-        ConditionOperation, CosOperation, DimensionSizeOperation, DotDimensionNumbers, DotOperation, ExpOperation,
+        ConditionOperation, Cos, CosOperation, DimensionFromScalarOperation, DimensionSizeOperation,
+        DimensionToScalarOperation, DotDimensionNumbers, DotOperation, ExpOperation, IotaOperation,
         LinearCallOperation, MulOperation, NegOperation, ReducePrecisionOperation, ReferenceFreezeOperation,
         ReferenceNewOperation, ReferenceReadOperation, ReferenceWriteOperation, RematerializeOperation,
-        ReshapeOperation, ScanOperation, SinOperation, TagOperation, TransferToMemoryOperation, WhileOperation,
+        ReshapeOperation, ScanOperation, Sin, SinOperation, TagOperation, TransferToMemoryOperation, WhileOperation,
     };
     use crate::partial::values::PartialEvaluationOutput;
     use crate::programs::regions::tests::{StructuralIdentity, StructuralOperation, StructuralType};
     use crate::programs::{
-        Effects, InputRegionProvenance, OutputRegionProvenance, ReferenceType, RegionDataFlow, RegionInterface,
+        Effects, InputRegionProvenance, OutputRegionProvenance, ReferenceType, Region, RegionDataFlow, RegionInterface,
         RegionSlot, TypeError,
     };
     use crate::tests::TestRegionOperation;
+    use crate::tracing::{Tracer, TracingContext};
 
     use super::*;
 
@@ -3575,6 +4133,8 @@ mod tests {
     type TestOperation = ArrayIrOperation<Array>;
     type TestProgram = Program<TestValue, TestOperation, Vec<TestValue>, Vec<TestValue>>;
     type TestPartition = PartitionedProgram<TestValue, TestOperation>;
+    type Capture = CaptureReference<ArrayIrType>;
+    type CapturedProgram = Program<Capture, TestOperation, Vec<Capture>, Vec<Capture>>;
 
     // Test roundings may be plain functions from types to optional rounding operations. Such a rounding does not
     // recognize its own operations, so it rounds values that are already rounded again.
@@ -3716,6 +4276,15 @@ mod tests {
         policy("save_everything", |_| Ok(ResidualDecision::<NoStorage>::Save))
     }
 
+    /// Saves sine results and recomputes other residuals.
+    fn save_sines() -> ResidualPolicyReference<ArrayIrType> {
+        policy("save_sines", |candidate| {
+            let sine =
+                candidate.producers().iter().any(|producer| producer.payload::<SinOperation<ArrayType>>().is_some());
+            Ok(if sine { ResidualDecision::<NoStorage>::Save } else { ResidualDecision::Recompute })
+        })
+    }
+
     /// Returns a policy that saves the residuals produced by dot products, through `storage` when one is provided, and
     /// recomputes every other residual.
     fn save_dots(storage: Option<NegationStorage>) -> ResidualPolicyReference<ArrayIrType> {
@@ -3831,6 +4400,187 @@ mod tests {
                 PartialEvaluationOutput::Unknown(index) => residual_outputs[*index].clone(),
             })
             .collect()
+    }
+
+    fn run_captured_program(
+        program: &CapturedProgram,
+        captures: &[Capture],
+        values: &[TestValue],
+        inputs: Vec<TestValue>,
+    ) -> Result<Vec<TestValue>, ProgramError> {
+        // Close each half with the original capture table, exactly as a caller would. Once lifted, the entry has
+        // ordinary inputs. Switch its constant carrier to eager values so normal interpretation checks their joint
+        // shape refinements and executes the operations. Any captures in attached regions use the same compact table.
+        let closed = ClosedProgram::new(program.clone(), captures.to_vec())?.without_unused_captures()?;
+        let lifted = closed.to_program_with_lifted_captures()?;
+        let captures = closed.captures().iter().map(|capture| values[capture.index()].clone()).collect::<Vec<_>>();
+        let regions = lifted
+            .regions()
+            .iter()
+            .map(|region| {
+                let atoms = region
+                    .atoms()
+                    .iter()
+                    .map(|atom| match atom {
+                        Atom::Variable(r#type) => Atom::Variable(r#type.clone()),
+                        Atom::Constant(capture) => Atom::Constant(captures[capture.index()].clone()),
+                    })
+                    .collect();
+                Region::new(
+                    atoms,
+                    region.input_ids().to_vec(),
+                    region.output_ids().to_vec(),
+                    region.instructions().to_vec(),
+                )
+            })
+            .collect();
+        let eager = TestProgram::new(
+            lifted.input_structure().clone(),
+            lifted.output_structure().clone(),
+            regions,
+            lifted.entry(),
+        )?;
+        eager.interpret(captures.into_iter().chain(inputs).collect())
+    }
+
+    fn run_captured_partition(
+        partition: &PartitionedProgram<Capture, TestOperation>,
+        captures: &[Capture],
+        values: &[TestValue],
+        known_inputs: Vec<TestValue>,
+    ) -> Result<Vec<TestValue>, ProgramError> {
+        // These partitions have only known public inputs, and their residual programs receive only residual edges.
+        let known = run_captured_program(partition.known_program(), captures, values, known_inputs)?;
+        let known_output_count = partition.outputs().iter().filter(|output| output.is_known()).count();
+        let inputs = partition
+            .residual_inputs()
+            .iter()
+            .map(|input| match *input {
+                ResidualInputSource::ResidualEdge(position) => known[known_output_count + position].clone(),
+                _ => unreachable!("only residual edges feed these programs"),
+            })
+            .collect();
+        let residual = run_captured_program(partition.residual_program(), captures, values, inputs)?;
+        Ok(partition
+            .outputs()
+            .iter()
+            .map(|output| match *output {
+                PartialEvaluationOutput::Known(position) => known[position].clone(),
+                PartialEvaluationOutput::Unknown(position) => residual[position].clone(),
+            })
+            .collect())
+    }
+
+    fn capture_placements(
+        known: &CapturedProgram,
+        residual: &CapturedProgram,
+        outputs: &[PartialEvaluationOutput<usize>],
+    ) -> [PartitionedProgram<Capture, TestOperation>; 3] {
+        let partition = || {
+            PartitionedProgram::from_parts(
+                known.clone(),
+                residual.clone(),
+                known.input_ids().len(),
+                (0..known.input_ids().len()).collect(),
+                (0..residual.input_ids().len()).map(ResidualInputSource::ResidualEdge).collect(),
+                outputs.to_vec(),
+            )
+            .unwrap()
+        };
+        [
+            partition(),
+            partition().with_residual_policy(&save_everything()).unwrap(),
+            partition().with_residual_policy(&save_nothing()).unwrap(),
+        ]
+    }
+
+    fn check_captured_dimension_placement(shared: bool, read_dimensions: bool) {
+        // Both regions use the same local dimension declaration. Only the capture index decides whether the two
+        // occurrences of that dimension name the same runtime value. Their connecting edges are scalars.
+        let extent = DimensionType::new("n", DimensionBounds::positive(Some(8)).unwrap());
+        let array_type = ArrayType::new(DataType::F64, Shape::new(vec![extent.dimension().clone()]));
+        let captures = [
+            Capture::new(0, extent.clone().into()),
+            Capture::new(1, array_type.clone().into()),
+            Capture::new(2, array_type.into()),
+            Capture::new(3, extent.into()),
+        ];
+        let mut known = ProgramBuilder::<Capture, TestOperation>::new();
+        let dimension = known.add_constant(captures[0].clone());
+        let vector = known.add_constant(captures[1].clone());
+        let squared_norm = known.add_instruction(dot(), vec![], vec![vector, vector], None).unwrap()[0];
+        let mut edges = vec![squared_norm];
+        if read_dimensions {
+            edges.push(known.add_instruction(DimensionToScalarOperation, vec![], vec![dimension], None).unwrap()[0]);
+        }
+        let edge_count = edges.len();
+        let known = known.build::<Vec<Capture>, Vec<Capture>>(edges, vec![], vec![Placeholder; edge_count]).unwrap();
+
+        let mut residual = ProgramBuilder::<Capture, TestOperation>::new();
+        let mut outputs = known
+            .entry_region()
+            .output_types()
+            .into_iter()
+            .map(|r#type| residual.add_input(r#type))
+            .collect::<Vec<_>>();
+        let dimension = residual.add_constant(captures[if shared { 0 } else { 3 }].clone());
+        outputs.push(residual.add_constant(captures[2].clone()));
+        if read_dimensions {
+            outputs.push(dimension);
+        }
+        let output_count = outputs.len();
+        let residual = residual
+            .build::<Vec<Capture>, Vec<Capture>>(
+                outputs,
+                vec![Placeholder; edge_count],
+                vec![Placeholder; output_count],
+            )
+            .unwrap();
+        let left =
+            TestValue::Array(Array::from_elements(ArrayType::new_static(DataType::F64, [2]), &[1., 2.]).unwrap());
+        let right_extent = if shared { 2 } else { 3 };
+        let right = TestValue::Array(
+            Array::from_elements(ArrayType::new_static(DataType::F64, [right_extent]), &[9.; 3][..right_extent])
+                .unwrap(),
+        );
+        let left_dimension = TestValue::Dimension(DimensionValue::constant(2).unwrap());
+        let right_dimension = TestValue::Dimension(DimensionValue::constant(right_extent).unwrap());
+        let values = [left_dimension, left, right.clone(), right_dimension.clone()];
+        let mut expected = vec![TestValue::Array(Array::scalar(5f64).unwrap())];
+        if read_dimensions {
+            expected.push(TestValue::Array(Array::scalar(2i64).unwrap()));
+        }
+        expected.push(right);
+        if read_dimensions {
+            expected.push(right_dimension);
+        }
+
+        // With independent captures each wrong vector agrees with the other region's dimension.
+        let wrong_vector =
+            TestValue::Array(Array::from_elements(ArrayType::new_static(DataType::F64, [4]), &[9.; 4]).unwrap());
+        let mut wrong_known = values.clone();
+        wrong_known[1] = if shared { wrong_vector.clone() } else { values[2].clone() };
+        let mut wrong_residual = values.clone();
+        wrong_residual[2] = if shared { wrong_vector } else { values[1].clone() };
+        let outputs = (0..output_count).map(PartialEvaluationOutput::Unknown).collect::<Vec<_>>();
+        let [original, saved, recomputed] = capture_placements(&known, &residual, &outputs);
+        if shared {
+            assert!(recomputed.residual_inputs().is_empty());
+        }
+        for partition in [original, saved, recomputed] {
+            assert_eq!(run_captured_partition(&partition, &captures, &values, vec![]), Ok(expected.clone()));
+
+            for mismatched in [&wrong_known, &wrong_residual] {
+                assert!(matches!(
+                    run_captured_partition(&partition, &captures, mismatched, vec![]),
+                    Err(ProgramError::Type(error))
+                        if matches!(
+                            error.downcast_custom::<DimensionError>(),
+                            Some(DimensionError::InputDimensionMismatch { .. }),
+                        ),
+                ));
+            }
+        }
     }
 
     /// Builds `f(x, t) = (sin(dot(x, x)), cos(dot(x, x)) * t)`, whose partition with `x` known and `t` unknown has the
@@ -4755,6 +5505,582 @@ mod tests {
                 policy: "rejecting".to_owned(),
                 rejection: ResidualRejection::new("never"),
             }),
+        );
+    }
+
+    #[test]
+    fn test_partitioned_program_with_residual_policy_keeps_computed_extent_for_a_capture() {
+        // Decoding u8 into [0, 256) needs no runtime assertion, so the policy could otherwise replay the conversion.
+        // Its result establishes the captured vector's extent at entry, even when it is also returned as data.
+        let extent = DimensionType::new("n", DimensionBounds::non_negative(Some(256)).unwrap());
+        let scalar = ArrayIrType::from(ArrayType::scalar(DataType::U8));
+        let vector = ArrayType::new(DataType::F64, Shape::new(vec![extent.dimension().clone()]));
+        let capture = Capture::new(0, vector.into());
+        let mut builder = ProgramBuilder::<Capture, TestOperation>::new();
+        let input = builder.add_input(scalar.clone());
+        let decode = DimensionFromScalarOperation::new(extent.clone()).with_input_types(&[scalar]).unwrap();
+        let dimension = builder.add_instruction(decode, vec![], vec![input], None).unwrap()[0];
+        let known = builder
+            .build::<Vec<Capture>, Vec<Capture>>(vec![dimension], vec![Placeholder], vec![Placeholder])
+            .unwrap();
+
+        for return_extent in [false, true] {
+            let mut builder = ProgramBuilder::<Capture, TestOperation>::new();
+            let input = builder.add_input(extent.clone().into());
+            let mut outputs = vec![builder.add_constant(capture.clone())];
+            if return_extent {
+                outputs.push(input);
+            }
+            let output_count = outputs.len();
+            let residual = builder
+                .build::<Vec<Capture>, Vec<Capture>>(outputs, vec![Placeholder], vec![Placeholder; output_count])
+                .unwrap();
+            let partition = || {
+                PartitionedProgram::from_parts(
+                    known.clone(),
+                    residual.clone(),
+                    1,
+                    vec![0],
+                    vec![ResidualInputSource::ResidualEdge(0)],
+                    (0..output_count).map(PartialEvaluationOutput::Unknown).collect(),
+                )
+                .unwrap()
+            };
+            let original = partition();
+            let placed = partition().with_residual_policy(&save_nothing()).unwrap();
+            assert_eq!(placed.residual_inputs(), &[ResidualInputSource::ResidualEdge(0)]);
+            let captures = std::slice::from_ref(&capture);
+            let values = [TestValue::Array(Array::vector(vec![1.0f64, 2.0]).unwrap())];
+            for length in [2u8, 3] {
+                let run = |partition: &PartitionedProgram<Capture, TestOperation>| {
+                    let input = TestValue::Array(Array::scalar(length).unwrap());
+                    let edges = run_captured_program(partition.known_program(), captures, &values, vec![input])?;
+                    run_captured_program(partition.residual_program(), captures, &values, edges)
+                };
+                let expected = run(&original);
+                assert_eq!(expected.is_ok(), length == 2);
+                assert_eq!(run(&placed), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn test_partitioned_program_with_residual_policy_uses_an_existing_capture_extent_provider() {
+        // Either original edge can supply the extent of the captured vector. The first would need its sine result
+        // to be saved. The known input on the second edge can instead supply the extent without computing the sine.
+        let extent = DimensionType::new("n", DimensionBounds::positive(Some(8)).unwrap());
+        let vector = ArrayIrType::from(ArrayType::new(DataType::F64, Shape::new(vec![extent.dimension().clone()])));
+        let mut builder = ProgramBuilder::<Capture, TestOperation>::new();
+        let input = builder.add_input(vector.clone());
+        let sine = builder
+            .add_instruction(ArrayOperation::Sin(SinOperation::new()), vec![], vec![input], None)
+            .unwrap()[0];
+        let known = builder
+            .build::<Vec<Capture>, Vec<Capture>>(vec![sine, input], vec![Placeholder], vec![Placeholder; 2])
+            .unwrap();
+        let mut builder = ProgramBuilder::<Capture, TestOperation>::new();
+        builder.add_input(vector.clone());
+        builder.add_input(vector.clone());
+        let captured = builder.add_constant(Capture::new(0, vector));
+        let residual = builder
+            .build::<Vec<Capture>, Vec<Capture>>(vec![captured], vec![Placeholder; 2], vec![Placeholder])
+            .unwrap();
+        let placed = PartitionedProgram::from_parts(
+            known,
+            residual,
+            1,
+            vec![0],
+            vec![ResidualInputSource::ResidualEdge(0), ResidualInputSource::ResidualEdge(1)],
+            vec![PartialEvaluationOutput::Unknown(0)],
+        )
+        .unwrap()
+        .with_residual_policy(&save_nothing())
+        .unwrap();
+        assert_eq!(placed.known_program().output_ids(), placed.known_program().input_ids());
+        assert!(placed.known_program().instructions().is_empty());
+        assert_eq!(placed.residual_inputs(), &[ResidualInputSource::ResidualEdge(0)]);
+        assert!(placed.residual_program().instructions().is_empty());
+    }
+
+    #[test]
+    fn test_partitioned_program_with_residual_policy_preserves_independent_dimension_captures() {
+        check_captured_dimension_placement(false, false);
+        check_captured_dimension_placement(false, true);
+    }
+
+    #[test]
+    fn test_partitioned_program_with_residual_policy_preserves_shared_dimension_captures() {
+        check_captured_dimension_placement(true, false);
+        check_captured_dimension_placement(true, true);
+    }
+
+    #[test]
+    fn test_partitioned_program_with_residual_policy_preserves_shared_capture_checks_under_a_mixed_policy() {
+        let extent = DimensionType::new("n", DimensionBounds::positive(Some(8)).unwrap());
+        let vector = ArrayType::new(DataType::F64, Shape::new(vec![extent.dimension().clone()]));
+        let captures =
+            [Capture::new(0, extent.into()), Capture::new(1, vector.clone().into()), Capture::new(2, vector.into())];
+        let mut known = ProgramBuilder::<Capture, TestOperation>::new();
+        known.add_constant(captures[0].clone());
+        let array = known.add_constant(captures[1].clone());
+        let sine =
+            known.add_instruction(ArrayOperation::Sin(SinOperation::new()), vec![], vec![array], None).unwrap()[0];
+        let norm = known.add_instruction(dot(), vec![], vec![sine, sine], None).unwrap()[0];
+        let known = known.build::<Vec<Capture>, Vec<Capture>>(vec![norm], vec![], vec![Placeholder]).unwrap();
+        let mut residual = ProgramBuilder::<Capture, TestOperation>::new();
+        let scalar = residual.add_input(scalar_type());
+        residual.add_constant(captures[0].clone());
+        let other = residual.add_constant(captures[2].clone());
+        let residual = residual
+            .build::<Vec<Capture>, Vec<Capture>>(vec![scalar, other], vec![Placeholder], vec![Placeholder; 2])
+            .unwrap();
+        let partition = || {
+            PartitionedProgram::from_parts(
+                known.clone(),
+                residual.clone(),
+                0,
+                vec![],
+                vec![ResidualInputSource::ResidualEdge(0)],
+                vec![PartialEvaluationOutput::Unknown(0), PartialEvaluationOutput::Unknown(1)],
+            )
+            .unwrap()
+        };
+
+        // Saving the sine establishes `n` at the residual entry while replaying the dot product there.
+        let save_sines = save_sines();
+        let original = partition();
+        let placed = partition().with_residual_policy(&save_sines).unwrap();
+        assert_eq!(placed.known_program().instructions().len(), 1);
+        assert_eq!(placed.residual_program().instructions().len(), 1);
+        let values = [
+            TestValue::Dimension(DimensionValue::constant(2).unwrap()),
+            TestValue::Array(Array::vector(vec![0.0f64, 1.0]).unwrap()),
+            TestValue::Array(Array::vector(vec![4.0f64, 7.0]).unwrap()),
+        ];
+        let original_outputs = run_captured_partition(&original, &captures, &values, vec![]).unwrap();
+        assert_eq!(run_captured_partition(&placed, &captures, &values, vec![]), Ok(original_outputs));
+        for slot in [1, 2] {
+            let mut mismatched = values.clone();
+            mismatched[slot] = TestValue::Array(Array::vector(vec![1.0f64, 2.0, 3.0]).unwrap());
+            for candidate in [&original, &placed] {
+                let error = run_captured_partition(candidate, &captures, &mismatched, vec![]).unwrap_err();
+                assert!(matches!(
+                    &error,
+                    ProgramError::Type(error)
+                        if matches!(
+                            error.downcast_custom::<DimensionError>(),
+                            Some(DimensionError::InputDimensionMismatch { .. }),
+                        ),
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn test_partitioned_program_with_residual_policy_replays_dimension_of_saved_value() {
+        let extent = DimensionType::new("n", DimensionBounds::positive(Some(8)).unwrap());
+        let vector = ArrayType::new(DataType::F64, Shape::new(vec![extent.dimension().clone()]));
+        let captures = [Capture::new(0, extent.into()), Capture::new(1, vector.into())];
+        let mut known = ProgramBuilder::<Capture, TestOperation>::new();
+        let dimension = known.add_constant(captures[0].clone());
+        let array = known.add_constant(captures[1].clone());
+        let sine =
+            known.add_instruction(ArrayOperation::Sin(SinOperation::new()), vec![], vec![array], None).unwrap()[0];
+        let size = known.add_instruction(DimensionToScalarOperation, vec![], vec![dimension], None).unwrap()[0];
+        let known = known.build::<Vec<Capture>, Vec<Capture>>(vec![sine, size], vec![], vec![Placeholder; 2]).unwrap();
+        let mut residual = ProgramBuilder::<Capture, TestOperation>::new();
+        let outputs = known
+            .entry_region()
+            .output_types()
+            .into_iter()
+            .map(|r#type| residual.add_input(r#type))
+            .collect::<Vec<_>>();
+        let residual = residual
+            .build::<Vec<Capture>, Vec<Capture>>(outputs, vec![Placeholder; 2], vec![Placeholder; 2])
+            .unwrap();
+        let partition = || {
+            PartitionedProgram::from_parts(
+                known.clone(),
+                residual.clone(),
+                0,
+                vec![],
+                vec![ResidualInputSource::ResidualEdge(0), ResidualInputSource::ResidualEdge(1)],
+                vec![PartialEvaluationOutput::Unknown(0), PartialEvaluationOutput::Unknown(1)],
+            )
+            .unwrap()
+        };
+        let save_sines = save_sines();
+        let values = [
+            TestValue::Dimension(DimensionValue::constant(2).unwrap()),
+            TestValue::Array(Array::vector(vec![0.0f64, 1.0]).unwrap()),
+        ];
+        let original = partition();
+        let placed = partition().with_residual_policy(&save_sines).unwrap();
+        let replay = indoc! {"
+            lambda %0:f64[n], %1:dimension<n ∈ [1, 8)> .
+            let %2:i64[] = dimension_to_scalar %1
+            in (%0, %2)"};
+        assert_eq!(placed.residual_program().to_string(), replay);
+        let recomputation = ResidualPlacement::<Capture, TestOperation>::plan_recomputation(
+            &save_sines,
+            &known,
+            &[sine],
+            &[sine, size],
+            None,
+        )
+        .unwrap();
+        assert_eq!(recomputation.inputs, vec![dimension, sine]);
+        assert_eq!(
+            recomputation.program.to_string(),
+            indoc! {"
+            lambda %0:dimension<n ∈ [1, 8)>, %1:f64[n] .
+            let %2:i64[] = dimension_to_scalar %0
+            in (%1, %2)"}
+        );
+        let expected = run_captured_partition(&original, &captures, &values, vec![]).unwrap();
+        assert_eq!(run_captured_partition(&placed, &captures, &values, vec![]), Ok(expected));
+        let mismatched = [TestValue::Dimension(DimensionValue::constant(3).unwrap()), values[1].clone()];
+        let error = run_captured_partition(&original, &captures, &mismatched, vec![]).unwrap_err();
+        assert_eq!(run_captured_partition(&placed, &captures, &mismatched, vec![]), Err(error));
+    }
+
+    #[test]
+    fn test_partitioned_program_with_residual_policy_replays_computed_dimension_of_saved_value() {
+        let extent = DimensionType::new("n", DimensionBounds::non_negative(Some(256)).unwrap());
+        let vector = ArrayType::new(DataType::F64, Shape::new(vec![extent.dimension().clone()]));
+        let scalar = ArrayType::scalar(DataType::U8).into();
+        let mut known = ProgramBuilder::<TestValue, TestOperation>::new();
+        let length = known.add_constant(TestValue::Array(Array::scalar(2u8).unwrap()));
+        let decode = DimensionFromScalarOperation::new(extent).with_input_types(&[scalar]).unwrap();
+        let dimension = known.add_instruction(decode, vec![], vec![length], None).unwrap()[0];
+        let iota = known
+            .add_instruction(IotaOperation::new(vector, 0).unwrap(), vec![], vec![dimension], None)
+            .unwrap()[0];
+        let sine = add(&mut known, ArrayOperation::Sin(SinOperation::new()), vec![iota]);
+        let size = known.add_instruction(DimensionToScalarOperation, vec![], vec![dimension], None).unwrap()[0];
+        let known = build(known, vec![sine, size]);
+        let mut residual = ProgramBuilder::<TestValue, TestOperation>::new();
+        let outputs =
+            known.entry_region().output_types().into_iter().map(|r#type| residual.add_input(r#type)).collect();
+        let residual = build(residual, outputs);
+        let partition = || {
+            PartitionedProgram::from_parts(
+                known.clone(),
+                residual.clone(),
+                0,
+                vec![],
+                vec![ResidualInputSource::ResidualEdge(0), ResidualInputSource::ResidualEdge(1)],
+                vec![PartialEvaluationOutput::Unknown(0), PartialEvaluationOutput::Unknown(1)],
+            )
+            .unwrap()
+        };
+        let save_sines = save_sines();
+        let expected = run(&partition(), &[]);
+        let placed = partition().with_residual_policy(&save_sines).unwrap();
+        assert_eq!(run(&placed, &[]), expected);
+        let replay = indoc! {"
+            lambda %0:f64[n], %1:dimension<n ∈ [0, 256)> .
+            let %2:i64[] = dimension_to_scalar %1
+            in (%0, %2)"};
+        assert_eq!(placed.residual_program().to_string(), replay);
+        let recomputation = ResidualPlacement::<TestValue, TestOperation>::plan_recomputation(
+            &save_sines,
+            &known,
+            &[sine],
+            &[sine, size],
+            None,
+        )
+        .unwrap();
+        assert_eq!(recomputation.inputs, vec![dimension, sine]);
+        assert_eq!(
+            recomputation.program.to_string(),
+            indoc! {"
+            lambda %0:dimension<n ∈ [0, 256)>, %1:f64[n] .
+            let %2:i64[] = dimension_to_scalar %0
+            in (%1, %2)"}
+        );
+
+        // Negation stores the scalar size without carrying its symbolic dimension. The residual can still
+        // recompute the dimension, iota and sine, so the stored scalar is its only input.
+        let store_size = policy("store_size", |candidate| {
+            let size = candidate
+                .producers()
+                .iter()
+                .any(|producer| producer.payload::<DimensionToScalarOperation>().is_some());
+            Ok(if size { ResidualDecision::SaveWith(NegationStorage) } else { ResidualDecision::Recompute })
+        });
+        let placed = partition().with_residual_policy(&store_size).unwrap();
+        assert_eq!(placed.residual_inputs(), &[ResidualInputSource::ResidualEdge(0)]);
+        assert_eq!(run(&placed, &[]), expected);
+    }
+
+    #[test]
+    fn test_partitioned_program_with_residual_policy_preserves_capture_extent_from_known_input() {
+        // The dot product only reads the captured vector, but its extent must match the known input.
+        let extent = DimensionType::new("n", DimensionBounds::positive(Some(8)).unwrap());
+        let vector_type: ArrayIrType =
+            ArrayType::new(DataType::F32, Shape::new(vec![extent.dimension().clone()])).into();
+        let captures = [Capture::new(0, vector_type.clone())];
+        let mut known = ProgramBuilder::<Capture, TestOperation>::new();
+        known.add_input(vector_type.clone());
+        let vector = known.add_constant(captures[0].clone());
+        let squared_norm = known.add_instruction(dot(), vec![], vec![vector, vector], None).unwrap()[0];
+        let known = known
+            .build::<Vec<Capture>, Vec<Capture>>(vec![squared_norm], vec![Placeholder], vec![Placeholder])
+            .unwrap();
+        let mut residual = ProgramBuilder::<Capture, TestOperation>::new();
+        let edge = residual.add_input(ArrayType::scalar(DataType::F32).into());
+        let residual = residual
+            .build::<Vec<Capture>, Vec<Capture>>(vec![edge], vec![Placeholder], vec![Placeholder])
+            .unwrap();
+        let pair = ArrayType::new_static(DataType::F32, [2]);
+        let values = [TestValue::Array(Array::from_elements(pair.clone(), &[1f32, 2.]).unwrap())];
+        let matching = TestValue::Array(Array::from_elements(pair, &[8f32, 9.]).unwrap());
+        let mismatched = TestValue::Array(
+            Array::from_elements(ArrayType::new_static(DataType::F32, [3]), &[8f32, 9., 10.]).unwrap(),
+        );
+        for partition in capture_placements(&known, &residual, &[PartialEvaluationOutput::Unknown(0)]) {
+            assert_eq!(
+                run_captured_partition(&partition, &captures, &values, vec![matching.clone()]),
+                Ok(vec![TestValue::Array(Array::scalar(5f32).unwrap())]),
+            );
+            assert_eq!(
+                run_captured_partition(&partition, &captures, &values, vec![mismatched.clone()]),
+                Err(ProgramError::Type(TypeError::custom(DimensionError::InputDimensionMismatch {
+                    dimension: "n".to_owned(),
+                    expected: 2,
+                    actual: 3,
+                }))),
+            );
+        }
+
+        // When the known input identity is already coupled across a residual edge, consumers of an input-sized
+        // capture can be replayed in the residual program instead of being pinned to the known side.
+        let mut coupled_known = ProgramBuilder::<Capture, TestOperation>::new();
+        let input = coupled_known.add_input(vector_type.clone());
+        let weight = coupled_known.add_constant(captures[0].clone());
+        let product = coupled_known
+            .add_instruction(ArrayOperation::Mul(MulOperation::new()), vec![], vec![input, weight], None)
+            .unwrap()[0];
+        let sine = coupled_known
+            .add_instruction(ArrayOperation::Sin(SinOperation::new()), vec![], vec![product], None)
+            .unwrap()[0];
+        let coupled_known = coupled_known
+            .build::<Vec<Capture>, Vec<Capture>>(vec![sine], vec![Placeholder], vec![Placeholder])
+            .unwrap();
+        let mut coupled_residual = ProgramBuilder::<Capture, TestOperation>::new();
+        let coupled_edge = coupled_residual.add_input(vector_type);
+        let coupled_residual = coupled_residual
+            .build::<Vec<Capture>, Vec<Capture>>(vec![coupled_edge], vec![Placeholder], vec![Placeholder])
+            .unwrap();
+        let [original_coupled, _, recomputed_coupled] =
+            capture_placements(&coupled_known, &coupled_residual, &[PartialEvaluationOutput::Unknown(0)]);
+        assert_eq!(recomputed_coupled.known_program().instructions().len(), 0);
+        assert_eq!(recomputed_coupled.known_program().output_ids().len(), 1);
+        assert_eq!(recomputed_coupled.residual_program().instructions().len(), 2);
+        assert_eq!(
+            run_captured_partition(&recomputed_coupled, &captures, &values, vec![matching.clone()]),
+            run_captured_partition(&original_coupled, &captures, &values, vec![matching]),
+        );
+        assert_eq!(
+            run_captured_partition(&recomputed_coupled, &captures, &values, vec![mismatched]),
+            Err(ProgramError::Type(TypeError::custom(DimensionError::InputDimensionMismatch {
+                dimension: "n".to_owned(),
+                expected: 2,
+                actual: 3,
+            }))),
+        );
+    }
+
+    #[test]
+    fn test_partitioned_program_with_residual_policy_replays_work_on_an_independently_bound_extent() {
+        // When the known input and the unknown input declare the same extent `n` and only a scalar edge crosses the
+        // cut, nothing in the original partition compares the two extents. Replaying the known work under
+        // `save_nothing` introduces a fresh extent on the new edge and keeps the two extents independent.
+        let extent = DimensionType::new("n", DimensionBounds::positive(Some(8)).unwrap());
+        let vector_type: ArrayIrType =
+            ArrayType::new(DataType::F64, Shape::new(vec![extent.dimension().clone()])).into();
+        let mut independent_known = ProgramBuilder::<TestValue, TestOperation>::new();
+        let x = independent_known.add_input(vector_type.clone());
+        let norm = add(&mut independent_known, dot(), vec![x, x]);
+        let sine = add(&mut independent_known, ArrayOperation::Sin(SinOperation::new()), vec![norm]);
+        let independent_known = build(independent_known, vec![sine]);
+        let mut independent_residual = ProgramBuilder::<TestValue, TestOperation>::new();
+        let edge = independent_residual.add_input(scalar_type());
+        let unknown = independent_residual.add_input(vector_type.clone());
+        let independent_residual = build(independent_residual, vec![edge, unknown]);
+        let independent_partition = || {
+            PartitionedProgram::from_parts(
+                independent_known.clone(),
+                independent_residual.clone(),
+                2,
+                vec![0],
+                vec![ResidualInputSource::ResidualEdge(0), ResidualInputSource::UnknownInput(1)],
+                vec![PartialEvaluationOutput::Unknown(0), PartialEvaluationOutput::Unknown(1)],
+            )
+            .unwrap()
+        };
+        let placed_independent = independent_partition().with_residual_policy(&save_nothing()).unwrap();
+        assert_eq!(
+            placed_independent.known_program().to_string(),
+            indoc! {"
+                lambda %0:f64[n] .
+                in (%0)"},
+        );
+        assert_eq!(
+            placed_independent.residual_program().to_string(),
+            indoc! {"
+                lambda %0:f64[n], %1:f64[n] .
+                let %2:f64[] = dot [
+                    dimensions=(lhs_contracting=[0], rhs_contracting=[0], lhs_batching=[], rhs_batching=[]),
+                ] %1 %1
+                    %3:f64[] = sin %2
+                in (%3, %0)"},
+        );
+        assert_eq!(placed_independent.residual_program().type_identity_signature().input_identities().len(), 2);
+        assert_eq!(
+            placed_independent.residual_inputs(),
+            &[ResidualInputSource::UnknownInput(1), ResidualInputSource::ResidualEdge(0)],
+        );
+        let vector = |values: &[f64]| TestValue::Array(Array::vector(values.to_vec()).unwrap());
+        for inputs in [[vector(&[1., 2.]), vector(&[3., 4.])], [vector(&[1., 2.]), vector(&[3., 4., 5.])]] {
+            assert_eq!(run(&placed_independent, &inputs), run(&independent_partition(), &inputs));
+        }
+
+        // When a residual edge with extent `n` already couples the known and unknown extents in the original
+        // partition, saving nothing recomputes both `sin(dot(x, x))` and `sin(x)` in the residual program while saving
+        // only `x` in the known program and keeping the single shared extent check.
+        let mut coupled_known = ProgramBuilder::<TestValue, TestOperation>::new();
+        let x = coupled_known.add_input(vector_type.clone());
+        let norm = add(&mut coupled_known, dot(), vec![x, x]);
+        let sine = add(&mut coupled_known, ArrayOperation::Sin(SinOperation::new()), vec![norm]);
+        let scaled = add(&mut coupled_known, ArrayOperation::Sin(SinOperation::new()), vec![x]);
+        let coupled_known = build(coupled_known, vec![sine, scaled]);
+        let mut coupled_residual = ProgramBuilder::<TestValue, TestOperation>::new();
+        let edge = coupled_residual.add_input(scalar_type());
+        let checked = coupled_residual.add_input(vector_type.clone());
+        let unknown = coupled_residual.add_input(vector_type.clone());
+        let coupled_residual = build(coupled_residual, vec![edge, checked, unknown]);
+        let coupled_partition = || {
+            PartitionedProgram::from_parts(
+                coupled_known.clone(),
+                coupled_residual.clone(),
+                2,
+                vec![0],
+                vec![
+                    ResidualInputSource::ResidualEdge(0),
+                    ResidualInputSource::ResidualEdge(1),
+                    ResidualInputSource::UnknownInput(1),
+                ],
+                (0..3).map(PartialEvaluationOutput::Unknown).collect(),
+            )
+            .unwrap()
+        };
+        let placed_coupled = coupled_partition().with_residual_policy(&save_nothing()).unwrap();
+        assert_eq!(
+            placed_coupled.known_program().to_string(),
+            indoc! {"
+                lambda %0:f64[n] .
+                in (%0)"},
+        );
+        assert_eq!(
+            placed_coupled.residual_program().to_string(),
+            indoc! {"
+                lambda %0:f64[n], %1:f64[n] .
+                let %2:f64[] = dot [
+                    dimensions=(lhs_contracting=[0], rhs_contracting=[0], lhs_batching=[], rhs_batching=[]),
+                ] %1 %1
+                    %3:f64[] = sin %2
+                    %4:f64[n] = sin %1
+                in (%3, %4, %0)"},
+        );
+        assert_eq!(placed_coupled.residual_program().type_identity_signature().input_identities().len(), 1);
+        assert_eq!(
+            placed_coupled.residual_inputs(),
+            &[ResidualInputSource::UnknownInput(1), ResidualInputSource::ResidualEdge(0)],
+        );
+        for inputs in [[vector(&[1., 2.]), vector(&[3., 4.])], [vector(&[1., 2., 3.]), vector(&[3., 4., 5.])]] {
+            assert_eq!(run(&placed_coupled, &inputs), run(&coupled_partition(), &inputs));
+        }
+        let known_edge = placed_coupled.known_program().interpret(vec![vector(&[1., 2.])]).unwrap().remove(0);
+        assert_eq!(
+            placed_coupled.residual_program().interpret(vec![vector(&[3., 4., 5.]), known_edge]),
+            Err(ProgramError::Type(TypeError::custom(DimensionError::InputDimensionMismatch {
+                dimension: "n".to_owned(),
+                expected: 3,
+                actual: 2,
+            }))),
+        );
+    }
+
+    #[test]
+    fn test_partitioned_program_with_residual_policy_rematerializes_dynamic_shapes_under_vjp() {
+        type ArrayTracer = Tracer<TracingContext<Array, ArrayOperation<Array>>>;
+
+        let extent = DimensionType::new("n", DimensionBounds::positive(Some(8)).unwrap());
+        let dynamic_vector = ArrayType::new(DataType::F64, Shape::new(vec![extent.dimension().clone()]));
+        let checkpointed = rematerialize(|x: ArrayTracer| x.cos()?.sin());
+
+        // Under `NothingSavable`, linearizing `sin(cos(x))` on `f64[n]` saves only `x` and no intermediate `sin`/`cos`
+        // activations.
+        assert_eq!(
+            saved_residuals(|x: ArrayTracer| checkpointed.call(x), dynamic_vector.clone()),
+            Ok(vec![SavedResidual::new(dynamic_vector.clone(), ResidualSource::Input { index: 0 })]),
+        );
+
+        let (_, vjp_program) = TracingContext::<Array, ArrayOperation<Array>>::trace(
+            |(x, cotangent)| {
+                let (primal, pullback) = differentiate_at(x).vjp(|input| checkpointed.call(input))?;
+                Ok((primal, pullback.apply_materialized(cotangent)?))
+            },
+            (dynamic_vector.clone(), dynamic_vector),
+        )
+        .unwrap();
+        assert_eq!(
+            vjp_program.to_string(),
+            indoc! {"
+                lambda %0:f64[n], %1:f64[n] .
+                let %2:f64[n] = cos %0
+                    %3:f64[n] = sin %2
+                    %4:f64[n] = rematerialize [differentiated=true] %1 %0 [
+                        body={
+                            lambda %0:f64[n], %1:f64[n] .
+                            let %2:f64[n] = cos %1
+                                %3:f64[n] = cos %2
+                                %4:f64[n] = mul %3 %0
+                                %5:f64[n] = neg %4
+                                %6:f64[n] = sin %1
+                                %7:f64[n] = mul %6 %5
+                            in (%7)
+                        },
+                    ]
+                in (%3, %4)"},
+        );
+
+        for (primals, cotangents) in
+            [(vec![0.2f64, -0.7], vec![1.5f64, -2.0]), (vec![0.1f64, 0.5, -1.1], vec![0.4f64, -0.8, 1.2])]
+        {
+            let primal_input = Array::vector(primals.clone()).unwrap();
+            let cotangent_input = Array::vector(cotangents.clone()).unwrap();
+            let (expected_primal, uncheckpointed_pullback) =
+                differentiate_at(primal_input.clone()).vjp(|input| input.cos()?.sin()).unwrap();
+            let expected_gradient = uncheckpointed_pullback.apply_materialized(cotangent_input.clone()).unwrap();
+            let (actual_primal, actual_gradient) = vjp_program.interpret((primal_input, cotangent_input)).unwrap();
+            assert_eq!(actual_primal, expected_primal);
+            assert_eq!(actual_gradient, expected_gradient);
+            for ((&actual, &value), &cotangent) in actual_gradient.to_f64s().iter().zip(&primals).zip(&cotangents) {
+                let analytical = -value.sin() * value.cos().cos() * cotangent;
+                assert!((actual - analytical).abs() <= 1e-12);
+            }
+        }
+        assert_eq!(
+            vjp_program
+                .interpret((Array::vector(vec![0.2f64, -0.7]).unwrap(), Array::vector(vec![1.0f64; 3]).unwrap(),)),
+            Err(ProgramError::Type(TypeError::custom(DimensionError::InputDimensionMismatch {
+                dimension: "n".to_owned(),
+                expected: 2,
+                actual: 3,
+            }))),
         );
     }
 

@@ -90,9 +90,11 @@
 //! The [`DistributedRuntime`](crate::DistributedRuntime) owns compilation agreement. Its
 //! [`artifact exchange`](crate::DistributedRuntime::new_compilation_artifact_exchange) addresses every checksummed
 //! artifact by its exact persistent compilation key within one launch, so processes may compile programs in different
-//! orders. A follower accepts an artifact only after its leader announced that key with the same process count. The
-//! keys include kernel compiler, target, plugin, and topology identities. Native launch still requires a fully
-//! addressable local mesh even when processes agree on the artifact.
+//! orders. Before receiving an artifact, the follower's [`CompilationCache`](ryft_core::CompilationCache) checks
+//! that the leader announced the same key and process count. Callers using the exchange directly can request this
+//! check with [`validate_compatibility`](ryft_core::CompilationArtifactExchange::validate_compatibility). The keys
+//! include kernel compiler, target, plugin, and topology identities. Native launch still requires a fully addressable
+//! local mesh even when processes agree on the artifact.
 //!
 //! [`DistributedKernel`] provides experimental coordination of local invocations across processes through explicit
 //! host transfers. Each participant uses one local device and calls the same kernel with the same compiler
@@ -119,14 +121,17 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use ryft_core::{
-    ArrayType, Context, CustomCallOperation, DataType, EffectClass, Layout, Memory, MeshAxis, MeshAxisType, Operation,
-    ProgramError, ShardingDimension, TypeError, Typed,
+    ArrayType, Context, CustomCallAttribute, CustomCallOperation, DataType, EffectClass, Memory, MeshAxis,
+    MeshAxisType, Operation, ProgramError, ShardingDimension, TypeError, Typed,
 };
 use ryft_kernels::{
     KERNEL_KEY_VERSION, KernelCompiler, KernelDefinition, KernelExtension as PortableKernelExtension, KernelSchedule,
     NoKernelExtension, VerifiedKernel,
 };
 use ryft_mlir::dialects::stable_hlo::CustomCallMemoryLayouts;
+use ryft_pjrt::extensions::ffi::{
+    FfiBuffer, FfiBufferType, FfiCallFrame, FfiError, FfiExecutionContext, FfiTypeId, XLA_FFI_CallFrame, XLA_FFI_Error,
+};
 
 use crate::Type;
 
@@ -369,18 +374,16 @@ where
             }
         }
         let adapter_configuration = adapter.configuration_key()?;
-        let mut configuration_hash = Sha256::new();
-        for component in [configuration, adapter_configuration.as_slice()] {
-            configuration_hash.update((component.len() as u64).to_le_bytes());
-            configuration_hash.update(component);
-        }
         custom_call = custom_call
             .with_attribute(KERNEL_SCHEMA_ATTRIBUTE, i64::from(KERNEL_KEY_VERSION))
             .with_attribute(
                 KERNEL_SEMANTIC_ATTRIBUTE,
                 hex::encode(Sha256::digest(kernel.definition().semantic_key()?.as_bytes())),
             )
-            .with_attribute(KERNEL_CONFIGURATION_ATTRIBUTE, hex::encode(configuration_hash.finalize()));
+            .with_attribute(
+                KERNEL_CONFIGURATION_ATTRIBUTE,
+                configuration_digest(configuration, &adapter_configuration),
+            );
         let provenance = kernel
             .definition()
             .body()
@@ -426,6 +429,82 @@ where
         let custom_call = placed_custom_call(self.definition.operation(), &self.custom_call, &actual)?;
         context.bind(custom_call, Vec::new(), inputs)
     }
+}
+
+/// Validates the compiler identity annotations of a custom call against its verified source.
+///
+/// A raw call may omit all three annotations. A compiled call must carry the current schema and both SHA-256
+/// digests. Its semantic digest must identify `kernel`. Supply the original producer and adapter configuration
+/// bytes to also compare its configuration digest. For staged calls the producer component includes the execution
+/// facts, as it did at compilation. Neither the annotations nor a matching digest authenticates a native image.
+///
+/// # Errors
+///
+/// Returns an error for partial, duplicated, malformed, or mismatched identity annotations, and for a raw call
+/// when an expected configuration was supplied.
+pub fn validate_custom_call_identity<Extension: PortableKernelExtension>(
+    operation: &CustomCallOperation,
+    kernel: &VerifiedKernel<'_, Extension>,
+    expected_configuration: Option<(&[u8], &[u8])>,
+) -> Result<(), KernelCustomCallError> {
+    let attribute = |name| {
+        let mut values = operation.attributes().iter().filter(|(key, _)| key == name).map(|(_, value)| value);
+        let value = values.next();
+        if values.next().is_some() {
+            return Err(KernelCustomCallError::Invalid { message: format!("duplicate kernel annotation `{name}`") });
+        }
+        Ok(value)
+    };
+    let schema = attribute(KERNEL_SCHEMA_ATTRIBUTE)?;
+    let semantic = attribute(KERNEL_SEMANTIC_ATTRIBUTE)?;
+    let configuration = attribute(KERNEL_CONFIGURATION_ATTRIBUTE)?;
+    if schema.is_none() && semantic.is_none() && configuration.is_none() && expected_configuration.is_none() {
+        return Ok(());
+    }
+    let (
+        Some(CustomCallAttribute::I64(schema)),
+        Some(CustomCallAttribute::String(semantic)),
+        Some(CustomCallAttribute::String(configuration)),
+    ) = (schema, semantic, configuration)
+    else {
+        return Err(KernelCustomCallError::Invalid {
+            message: "incomplete or mistyped kernel identity annotations".into(),
+        });
+    };
+    if *schema != i64::from(KERNEL_KEY_VERSION) {
+        return Err(KernelCustomCallError::Invalid {
+            message: format!("unsupported kernel identity schema `{schema}`"),
+        });
+    }
+    let is_digest = |value: &str| {
+        value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    };
+    if !is_digest(semantic) || !is_digest(configuration) {
+        return Err(KernelCustomCallError::Invalid { message: "invalid SHA-256 kernel identity annotation".into() });
+    }
+    if *semantic != hex::encode(Sha256::digest(kernel.definition().semantic_key()?.as_bytes())) {
+        return Err(KernelCustomCallError::Invalid {
+            message: "kernel semantic digest differs from the verified definition".into(),
+        });
+    }
+    if expected_configuration
+        .is_some_and(|(producer, adapter)| configuration_digest(producer, adapter) != *configuration)
+    {
+        return Err(KernelCustomCallError::Invalid {
+            message: "kernel configuration digest differs from the expected binding".into(),
+        });
+    }
+    Ok(())
+}
+
+/// Hashes the two length-delimited components of the compiler configuration recorded on the call.
+fn configuration_digest(producer: &[u8], adapter: &[u8]) -> String {
+    let mut hash = Sha256::new();
+    for component in [producer, adapter] {
+        hash.update((component.len() as u64).to_le_bytes());
+        hash.update(component);
+    }
+    hex::encode(hash.finalize())
 }
 
 /// Returns whether the custom call carries the Ryft kernel schema marker.
@@ -515,24 +594,87 @@ pub fn dense_memory_layouts(
                 message: format!("{owner} requires static device array buffers"),
             });
         }
-        if let Some(layout) = r#type.layout() {
-            let valid = match layout {
-                Layout::Tiled(layout) => {
-                    layout.tiles().is_empty() && layout.minor_to_major().iter().copied().eq((0..r#type.rank()).rev())
-                }
-                Layout::Strided(_) => false,
-            };
-            if !valid {
-                return Err(KernelCustomCallError::Invalid {
-                    message: format!("{owner} requires untiled dense row-major array layouts"),
-                });
-            }
+        if !r#type.has_contiguous_row_major_layout() {
+            return Err(KernelCustomCallError::Invalid {
+                message: format!("{owner} requires untiled dense row-major array layouts"),
+            });
         }
     }
     Ok(CustomCallMemoryLayouts {
         operands: inputs.iter().map(|r#type| (0..r#type.rank()).rev().collect()).collect(),
         results: outputs.iter().map(|r#type| (0..r#type.rank()).rev().collect()).collect(),
     })
+}
+
+/// Registers handler state metadata when requested and otherwise dispatches a typed XLA FFI invocation.
+/// The callback selects the stages it handles. XLA takes ownership of any returned native error.
+///
+/// # Safety
+///
+/// XLA must own `frame` and keep it valid for the invocation, under the contract of [`FfiCallFrame::from_c_api`].
+pub unsafe fn handle_ffi_call(
+    frame: *mut XLA_FFI_CallFrame,
+    state_type_id: FfiTypeId,
+    callback: impl FnOnce(&FfiCallFrame<'_>) -> Result<(), FfiError>,
+) -> *mut XLA_FFI_Error {
+    // SAFETY: The caller supplies XLA's live frame for this invocation.
+    let Ok(frame) = (unsafe { FfiCallFrame::from_c_api(frame) }) else { return std::ptr::null_mut() };
+    if frame.register_metadata(state_type_id) {
+        return std::ptr::null_mut();
+    }
+    let Ok(api) = frame.api() else { return std::ptr::null_mut() };
+    match callback(&frame) {
+        Ok(()) => std::ptr::null_mut(),
+        // SAFETY: The frame's API remains live and the caller transfers the returned error to XLA.
+        Err(error) => unsafe { error.to_c_api(api) },
+    }
+}
+
+/// Looks up the invocation context and its session-owned runtime data for a platform kernel handler. The pointer
+/// is borrowed from the submitting runtime through the invocation's completion. A consumer may interpret it only
+/// as the type its provider registered with `type_id`.
+///
+/// # Errors
+///
+/// Returns [`FfiError::InvalidArgument`] if a direct invocation does not supply the runtime required by `owner`.
+pub fn kernel_runtime_data<'o>(
+    frame: &FfiCallFrame<'o>,
+    type_id: FfiTypeId,
+    owner: &str,
+) -> Result<(FfiExecutionContext<'o>, *mut std::ffi::c_void), FfiError> {
+    let missing = || FfiError::invalid_argument(format!("missing session {owner} runtime"));
+    let context = frame.context().map_err(|_| missing())?;
+    let data = context.user_data(type_id).map_err(|_| missing())?.data;
+    if data.is_null() {
+        return Err(missing());
+    }
+    Ok((context, data))
+}
+
+/// Checks the element type and dimensions of a live FFI buffer against a compiler's static buffer signature.
+///
+/// # Errors
+///
+/// Returns [`FfiError::InvalidArgument`] naming `owner` when the element type or any dimension differs.
+pub fn validate_kernel_buffer(
+    buffer: &FfiBuffer<'_>,
+    element_type: FfiBufferType,
+    dimensions: &[usize],
+    owner: &str,
+) -> Result<(), FfiError> {
+    if buffer.element_type() != element_type
+        || buffer.rank() != dimensions.len()
+        || buffer
+            .dimensions()
+            .iter()
+            .zip(dimensions)
+            .any(|(&actual, &expected)| usize::try_from(actual) != Ok(expected))
+    {
+        return Err(FfiError::invalid_argument(format!(
+            "{owner} buffer differs from its declared element type or shape"
+        )));
+    }
+    Ok(())
 }
 
 /// Requires the array inputs of a kernel call to be manual shards that are already local, because kernel selection
@@ -593,12 +735,11 @@ pub(crate) mod tests {
 
     use indoc::{formatdoc, indoc};
     use pretty_assertions::assert_eq;
-
     use ryft_core::{
         Array, ArrayIrOperation, ArrayIrValue, ArrayOperation, Context, DataType, Dimension, DimensionBounds,
-        DimensionSubOperation, DimensionType, DimensionValue, EffectClasses, LogicalMesh, MeshAxis,
+        DimensionSubOperation, DimensionType, DimensionValue, EffectClasses, Layout, LogicalMesh, MeshAxis,
         Operation as CoreOperation, Placeholder, ProgramBuilder as CoreProgramBuilder, ProvenanceScope, ReferenceRead,
-        ReferenceWrite, Sharding, ShardingError, TiledLayout, Tracer, TracingContext,
+        ReferenceWrite, Sharding, ShardingError, StridedLayout, TiledLayout, Tracer, TracingContext,
     };
     use ryft_kernels::{
         BlockMapping, BlockMappingError, BoundaryPolicy, DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS, Grid,
@@ -607,8 +748,7 @@ pub(crate) mod tests {
         ParameterWindow, mapped_call,
     };
 
-    use crate::lowering::programs::{LoweringOptions, ProgramLoweringExtension};
-    use crate::{Constant, Operation};
+    use crate::{Constant, LoweringOptions, Operation, ProgramLoweringExtension};
 
     use super::*;
 
@@ -1336,6 +1476,95 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_validate_custom_call_identity() {
+        let definition = definition();
+        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let adapter_key = DeferredAdapter.configuration_key().unwrap();
+
+        // Raw calls without annotations pass when no configuration is expected and fail when one is required.
+        let raw = CustomCallOperation::new("ryft.test.raw", vec![]);
+        assert_eq!(validate_custom_call_identity(&raw, &verified, None), Ok(()));
+        assert!(matches!(
+            validate_custom_call_identity(&raw, &verified, Some((b"producer", &adapter_key))),
+            Err(KernelCustomCallError::Invalid { message })
+                if message == "incomplete or mistyped kernel identity annotations",
+        ));
+
+        // Compiled calls pass both without and with the matching producer and adapter configuration bytes.
+        let compiled =
+            CompiledKernel::from_output(&verified, b"producer", &DeferredCopy { schema: 1 }, &DeferredAdapter).unwrap();
+        let call = compiled.custom_call();
+        assert_eq!(validate_custom_call_identity(call, &verified, None), Ok(()));
+        assert_eq!(validate_custom_call_identity(call, &verified, Some((b"producer", &adapter_key))), Ok(()));
+
+        // Duplicate, incomplete, mistyped, unsupported-schema, malformed-hex, and mismatched annotations are rejected.
+        let duplicate = call.clone().with_attribute(KERNEL_SCHEMA_ATTRIBUTE, i64::from(KERNEL_KEY_VERSION));
+        assert!(matches!(
+            validate_custom_call_identity(&duplicate, &verified, None),
+            Err(KernelCustomCallError::Invalid { message })
+                if message == "duplicate kernel annotation `ryft.kernel.schema`",
+        ));
+
+        let incomplete = CustomCallOperation::new("ryft.test.raw", vec![])
+            .with_attribute(KERNEL_SCHEMA_ATTRIBUTE, i64::from(KERNEL_KEY_VERSION));
+        assert!(matches!(
+            validate_custom_call_identity(&incomplete, &verified, None),
+            Err(KernelCustomCallError::Invalid { message })
+                if message == "incomplete or mistyped kernel identity annotations",
+        ));
+
+        let semantic = hex::encode(Sha256::digest(definition.semantic_key().unwrap().as_bytes()));
+        let configuration = configuration_digest(b"producer", &adapter_key);
+        let mistyped = CustomCallOperation::new("ryft.test.raw", vec![])
+            .with_attribute(KERNEL_SCHEMA_ATTRIBUTE, "1")
+            .with_attribute(KERNEL_SEMANTIC_ATTRIBUTE, semantic.clone())
+            .with_attribute(KERNEL_CONFIGURATION_ATTRIBUTE, configuration.clone());
+        assert!(matches!(
+            validate_custom_call_identity(&mistyped, &verified, None),
+            Err(KernelCustomCallError::Invalid { message })
+                if message == "incomplete or mistyped kernel identity annotations",
+        ));
+
+        let bad_schema = CustomCallOperation::new("ryft.test.raw", vec![])
+            .with_attribute(KERNEL_SCHEMA_ATTRIBUTE, i64::from(KERNEL_KEY_VERSION) + 1)
+            .with_attribute(KERNEL_SEMANTIC_ATTRIBUTE, semantic.clone())
+            .with_attribute(KERNEL_CONFIGURATION_ATTRIBUTE, configuration.clone());
+        assert!(matches!(
+            validate_custom_call_identity(&bad_schema, &verified, None),
+            Err(KernelCustomCallError::Invalid { message })
+                if message == format!("unsupported kernel identity schema `{}`", i64::from(KERNEL_KEY_VERSION) + 1),
+        ));
+
+        for malformed in ["abcd".to_owned(), "A".repeat(64), "g".repeat(64)] {
+            let bad_hex = CustomCallOperation::new("ryft.test.raw", vec![])
+                .with_attribute(KERNEL_SCHEMA_ATTRIBUTE, i64::from(KERNEL_KEY_VERSION))
+                .with_attribute(KERNEL_SEMANTIC_ATTRIBUTE, malformed)
+                .with_attribute(KERNEL_CONFIGURATION_ATTRIBUTE, configuration.clone());
+            assert!(matches!(
+                validate_custom_call_identity(&bad_hex, &verified, None),
+                Err(KernelCustomCallError::Invalid { message })
+                    if message == "invalid SHA-256 kernel identity annotation",
+            ));
+        }
+
+        let semantic_mismatch = CustomCallOperation::new("ryft.test.raw", vec![])
+            .with_attribute(KERNEL_SCHEMA_ATTRIBUTE, i64::from(KERNEL_KEY_VERSION))
+            .with_attribute(KERNEL_SEMANTIC_ATTRIBUTE, "0".repeat(64))
+            .with_attribute(KERNEL_CONFIGURATION_ATTRIBUTE, configuration);
+        assert!(matches!(
+            validate_custom_call_identity(&semantic_mismatch, &verified, None),
+            Err(KernelCustomCallError::Invalid { message })
+                if message == "kernel semantic digest differs from the verified definition",
+        ));
+
+        assert!(matches!(
+            validate_custom_call_identity(call, &verified, Some((b"other", &adapter_key))),
+            Err(KernelCustomCallError::Invalid { message })
+                if message == "kernel configuration digest differs from the expected binding",
+        ));
+    }
+
+    #[test]
     fn test_dense_memory_layouts() {
         let matrix = ArrayType::new_static(DataType::F32, [2, 3]);
         let scalar = ArrayType::new_static(DataType::F32, []);
@@ -1346,17 +1575,63 @@ pub(crate) mod tests {
         assert_eq!(layouts.results, vec![vec![1, 0]]);
         let explicit = matrix.clone().with_layout(Layout::Tiled(TiledLayout::new(vec![1, 0], vec![])));
         assert_eq!(dense_memory_layouts(&[explicit], &[], "fixture kernel").unwrap().operands, vec![vec![1, 0]]);
-        let column_major = matrix.with_layout(Layout::Tiled(TiledLayout::new(vec![0, 1], vec![])));
-        assert!(matches!(
-            dense_memory_layouts(&[column_major], &[], "fixture kernel"),
-            Err(KernelCustomCallError::Invalid { message })
-                if message == "fixture kernel requires untiled dense row-major array layouts",
-        ));
+        for layout in [
+            Layout::Tiled(TiledLayout::new(vec![0, 1], vec![])),
+            Layout::Strided(StridedLayout::new(vec![12, 4])),
+            Layout::Strided(StridedLayout::new(vec![16, 4])),
+        ] {
+            assert!(matches!(
+                dense_memory_layouts(&[matrix.clone().with_layout(layout)], &[], "fixture kernel"),
+                Err(KernelCustomCallError::Invalid { message })
+                    if message == "fixture kernel requires untiled dense row-major array layouts",
+            ));
+        }
         assert!(matches!(
             dense_memory_layouts(&[scalar.with_memory(Memory::Host { pinned: false })], &[], "fixture kernel"),
             Err(KernelCustomCallError::Invalid { message })
                 if message == "fixture kernel requires static device array buffers",
         ));
+    }
+
+    /// An empty CPU call frame with the linked runtime's error API and no PJRT execution context.
+    fn empty_ffi_frame() -> XLA_FFI_CallFrame {
+        // SAFETY: All fields are integer or pointer values. XLA is never asked to dereference an operand or context.
+        let mut frame: XLA_FFI_CallFrame = unsafe { std::mem::zeroed() };
+        frame.struct_size = size_of::<XLA_FFI_CallFrame>();
+        frame.api = unsafe { ryft_xla_sys::bindings::XLA_FFI_GetApi().cast() };
+        frame
+    }
+
+    #[test]
+    fn test_handle_ffi_call() {
+        let mut frame = empty_ffi_frame();
+        // SAFETY: The frame and API remain live and the callback only returns an error.
+        let error =
+            unsafe { handle_ffi_call(&mut frame, FfiTypeId::UNKNOWN, |_| Err(FfiError::invalid_argument("fixture"))) };
+        let api = unsafe { FfiCallFrame::from_c_api(&mut frame) }.unwrap().api().unwrap();
+        assert!(matches!(unsafe { FfiError::from_c_api(error, api) },
+            Ok(Some(FfiError::InvalidArgument { message, .. })) if message == "fixture"));
+    }
+
+    #[test]
+    fn test_kernel_runtime_data() {
+        let mut frame = empty_ffi_frame();
+        let frame = unsafe { FfiCallFrame::from_c_api(&mut frame) }.unwrap();
+        assert!(matches!(kernel_runtime_data(&frame, FfiTypeId::UNKNOWN, "test"),
+            Err(FfiError::InvalidArgument { message, .. }) if message == "missing session test runtime"));
+    }
+
+    #[test]
+    fn test_validate_kernel_buffer() {
+        let descriptor = crate::tests::ffi_buffer(FfiBufferType::I32, &[0; 24], &[2, 3]);
+        let buffer = unsafe { FfiBuffer::from_c_api(&descriptor) }.unwrap();
+        assert_eq!(validate_kernel_buffer(&buffer, FfiBufferType::I32, &[2, 3], "test"), Ok(()));
+        for (element_type, shape) in
+            [(FfiBufferType::F32, &[2, 3][..]), (FfiBufferType::I32, &[3, 2]), (FfiBufferType::I32, &[2])]
+        {
+            assert!(matches!(validate_kernel_buffer(&buffer, element_type, shape, "test"),
+                Err(FfiError::InvalidArgument { message, .. }) if message == "test buffer differs from its declared element type or shape"));
+        }
     }
 
     #[test]

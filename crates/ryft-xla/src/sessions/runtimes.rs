@@ -10,6 +10,8 @@ use ryft_core::{CustomCallAttribute, CustomCallOperation, DeviceMesh};
 use ryft_pjrt::extensions::ffi::{FfiTypeId, FfiUserData};
 use ryft_pjrt::{Client, ExecutionContext, ExecutionFence, NamedValue};
 
+pub use ryft_pjrt::EXECUTION_CONTEXT_OPTION;
+
 use crate::operations::assertions::assertion_runtime_provider;
 use crate::operations::debugging::print_runtime_provider;
 use crate::{Error, Platform};
@@ -54,14 +56,6 @@ pub const RUNTIME_REQUIREMENTS_ATTRIBUTE: &str = "ryft.runtime.requirements";
 
 /// Maximum size of one encoded runtime requirement annotation, in bytes.
 pub const MAX_RUNTIME_REQUIREMENTS_BYTES: usize = 1024 * 1024;
-
-/// Name of the custom execute option through which a native handler learns that its execution carries an
-/// [`ExecutionContext`], and so that it may look up user data (added via [`ExecutionResources::add_ffi_user_data`]).
-/// A session passes this option, with the value `true`, to exactly the executions to which it attaches a context.
-/// A handler that can also run without a context (e.g., in a module that PJRT executes directly) checks for the
-/// option among the custom options of its execution context before it looks up user data, because XLA dereferences
-/// a missing context without checking for it and crashes.
-pub const EXECUTION_CONTEXT_OPTION: &str = "ryft.execution_context";
 
 /// Immutable, portable identity of a runtime extension contract. Identifiers must be non-empty and contain no
 /// NUL characters. Each provider defines the invocation contract of every ABI version it supports. Compiled programs
@@ -199,30 +193,6 @@ impl CustomCallOperationExtension for CustomCallOperation {
         self,
         requirements: R,
     ) -> Result<Self, Error> {
-        /// Writer that stops serialization before an oversized annotation can allocate its complete encoded form.
-        struct Annotation {
-            /// Encoded JSON, bounded by the public annotation size limit.
-            bytes: Vec<u8>,
-
-            /// Whether serialization encountered the size limit rather than another encoding failure.
-            exceeded: bool,
-        }
-
-        impl Write for Annotation {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                if bytes.len() > MAX_RUNTIME_REQUIREMENTS_BYTES - self.bytes.len() {
-                    self.exceeded = true;
-                    return Err(std::io::Error::other("runtime requirements exceed the metadata size limit"));
-                }
-                self.bytes.extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
         if self.attributes().iter().any(|(name, _)| name == RUNTIME_REQUIREMENTS_ATTRIBUTE) {
             return Err(
                 RuntimeError::InvalidRequirement { reason: "duplicate runtime-requirement annotation".into() }.into()
@@ -234,18 +204,16 @@ impl CustomCallOperationExtension for CustomCallOperation {
             return Ok(self);
         }
 
-        let mut encoded = Annotation { bytes: Vec::new(), exceeded: false };
-        if let Err(error) = serde_json::to_writer(&mut encoded, &(RUNTIME_REQUIREMENTS_ENCODING_VERSION, requirements))
-        {
-            if encoded.exceeded {
-                return Err(Error::SizeLimitExceeded {
-                    message: "runtime requirements exceed the metadata size limit".into(),
-                });
-            }
-            return Err(RuntimeError::InvalidRequirement { reason: error.to_string() }.into());
-        }
+        let encoded = encode_bounded_metadata(
+            &(RUNTIME_REQUIREMENTS_ENCODING_VERSION, requirements),
+            MAX_RUNTIME_REQUIREMENTS_BYTES,
+        )
+        .map_err(|error| RuntimeError::InvalidRequirement { reason: error.to_string() })?
+        .ok_or_else(|| Error::SizeLimitExceeded {
+            message: "runtime requirements exceed the metadata size limit".into(),
+        })?;
 
-        Ok(self.with_attribute(RUNTIME_REQUIREMENTS_ATTRIBUTE, String::from_utf8(encoded.bytes).unwrap()))
+        Ok(self.with_attribute(RUNTIME_REQUIREMENTS_ATTRIBUTE, encoded))
     }
 
     fn runtime_requirements(&self) -> Result<Vec<RuntimeRequirement>, Error> {
@@ -284,6 +252,56 @@ impl CustomCallOperationExtension for CustomCallOperation {
 
         normalize_runtime_requirements(requirements)
     }
+}
+
+/// Encodes a portable runtime or custom call annotation as compact JSON while enforcing its byte limit during
+/// serialization. Returns [`None`] when the encoded data would exceed `maximum_bytes`. Each metadata owner chooses
+/// the limit and reports it in its own error type.
+///
+/// # Errors
+///
+/// Returns the JSON serialization error if `value` cannot be encoded.
+pub fn encode_bounded_metadata<T: ?Sized + Serialize>(
+    value: &T,
+    maximum_bytes: usize,
+) -> Result<Option<String>, serde_json::Error> {
+    /// Accumulates only complete writes that fit the caller's metadata budget.
+    struct Annotation {
+        /// Encoded JSON bytes.
+        bytes: Vec<u8>,
+
+        /// Maximum number of encoded bytes accepted.
+        maximum_bytes: usize,
+
+        /// Distinguishes a size rejection from other serialization errors.
+        exceeded: bool,
+    }
+
+    impl Write for Annotation {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if bytes.len() > self.maximum_bytes - self.bytes.len() {
+                self.exceeded = true;
+                return Err(std::io::Error::other("metadata size limit exceeded"));
+            }
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut encoded = Annotation { bytes: Vec::new(), maximum_bytes, exceeded: false };
+    let result = serde_json::to_writer(&mut encoded, value);
+
+    if encoded.exceeded {
+        return Ok(None);
+    }
+
+    result?;
+
+    Ok(Some(String::from_utf8(encoded.bytes).expect("JSON serialization writes UTF-8")))
 }
 
 /// Factory for one named runtime contract, configured before a session is constructed. Providers use the invoking
@@ -1368,6 +1386,16 @@ mod tests {
     }
 
     #[test]
+    fn test_encode_bounded_metadata() {
+        let text = "\"".repeat(32);
+        let expected = serde_json::to_string(&text).unwrap();
+        assert_eq!(encode_bounded_metadata(&text, expected.len() - 1).unwrap(), None);
+        assert_eq!(encode_bounded_metadata(&text, expected.len()).unwrap(), Some(expected));
+        let result = encode_bounded_metadata(&BTreeMap::from([(vec![1], 2)]), 128);
+        assert!(matches!(result, Err(error) if error.to_string() == "key must be a string"));
+    }
+
+    #[test]
     fn test_custom_call_operation_with_runtime_requirements() {
         let call = CustomCallOperation::new("test.call", vec![]).with_attribute("enabled", true);
         let first = RuntimeRequirement::builtin("test.a");
@@ -1974,6 +2002,37 @@ mod tests {
         assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
         assert!(context.is_none());
         assert!(retained.is_none());
+    }
+
+    #[test]
+    fn test_runtime_registry_keeps_registered_extension_through_fence() {
+        let client = cpu_client(1);
+        let providers = state_providers(&Arc::default(), &Arc::default(), false);
+        let registry = RuntimeRegistry::new(client, providers);
+        let requirement = RuntimeRequirement::builtin(LEFT_STATE_IDENTIFIER);
+        let runtime = Arc::downgrade(&registry.instance(&requirement).unwrap());
+        let mut resources = registry.prepare(&[requirement], &domain_mesh(client, "x", 1)).unwrap();
+        let (context, _, retained) = resources.take_for_submission();
+        assert!(context.is_some());
+        let (event, promise) = client.event(()).unwrap();
+        registry.retain(&ExecutionFence::new(vec![event]), retained);
+        let (started, waiting) = mpsc::channel();
+        let (released, completed) = mpsc::channel();
+        let teardown = thread::spawn(move || {
+            started.send(()).unwrap();
+            drop(registry);
+            released.send(()).unwrap();
+        });
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        let before_completion = completed.recv_timeout(Duration::from_millis(100));
+        let live_before_completion = runtime.upgrade().is_some();
+        drop(context);
+        promise.set(None).unwrap();
+        completed.recv_timeout(Duration::from_secs(5)).unwrap();
+        teardown.join().unwrap();
+        assert_eq!(before_completion, Err(RecvTimeoutError::Timeout));
+        assert!(live_before_completion);
+        assert!(runtime.upgrade().is_none());
     }
 
     #[test]

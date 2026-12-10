@@ -8,6 +8,7 @@ use ryft_pjrt::extensions::ffi::{
 use ryft_pjrt::{Buffer, ExecutionFence};
 
 use crate::devices::{DeviceDriver, FfiBufferMemory};
+use crate::kernels::handle_ffi_call;
 use crate::sessions::synchronization::WorkTracker;
 use crate::{Error, SessionError};
 
@@ -299,25 +300,12 @@ pub(crate) unsafe fn handle_effect_callback(
 ) -> *mut XLA_FFI_Error {
     let _callback_guard = EffectCallbackGuard::enter();
 
-    // SAFETY: XLA owns the call frame and keeps it valid for the duration of the invocation.
-    let Ok(call_frame) = (unsafe { FfiCallFrame::from_c_api(call_frame) }) else {
-        return std::ptr::null_mut();
-    };
-
-    if call_frame.register_metadata(FfiTypeId::default()) || call_frame.stage() != FfiExecutionStage::Execution {
-        return std::ptr::null_mut();
-    }
-
-    let Ok(api) = call_frame.api() else {
-        return std::ptr::null_mut();
-    };
-
-    match FfiBufferMemory::from_call_frame(&call_frame, driver).and_then(|memory| callback(&call_frame, memory)) {
-        Ok(()) => std::ptr::null_mut(),
-        Err(error) => {
-            // SAFETY: The call frame's API is valid for the invocation. XLA takes ownership of the returned error.
-            unsafe { error.to_c_api(api) }
-        }
+    // SAFETY: XLA owns the call frame and keeps it valid for this callback.
+    unsafe {
+        handle_ffi_call(call_frame, FfiTypeId::default(), |frame| match frame.stage() {
+            FfiExecutionStage::Execution => callback(frame, FfiBufferMemory::from_call_frame(frame, driver)?),
+            _ => Ok(()),
+        })
     }
 }
 

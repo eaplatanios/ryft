@@ -1,11 +1,12 @@
 use std::borrow::Cow;
 use std::fmt::Display;
+use std::ops::RangeInclusive;
 
 use ryft_macros::capability;
 
 use crate::arrays::{
     Array, ArrayIrBatch, ArrayIrBatchingPolicy, ArrayIrType, ArrayIrValue, ArrayType, DataType, DimensionError,
-    DimensionType, DimensionValue, DimensionVariable, MAX_DIMENSION_EXTENT,
+    DimensionType, DimensionValue, DimensionVariable,
 };
 use crate::batching::{BatchableOperation, BatchingContext, BatchingDriver, BatchingError};
 use crate::contexts::{Context, Domain};
@@ -49,7 +50,8 @@ pub struct DimensionFromScalarOperation {
     output_type: DimensionType,
 
     /// Whether execution must check that the input scalar lies inside [`Self::output_type`]'s bounds and fits
-    /// [`MAX_DIMENSION_EXTENT`]. Initialized conservatively to `true` and refined by [`Self::with_input_types`].
+    /// [`MAX_DIMENSION_EXTENT`](crate::MAX_DIMENSION_EXTENT). It starts at `true` and [`Self::with_input_types`]
+    /// refines it.
     requires_runtime_assertion: bool,
 }
 
@@ -59,7 +61,7 @@ impl DimensionFromScalarOperation {
     /// checks that the scalar equals its extent, just as it checks a symbolic output against its bounds. The
     /// operation initially retains its runtime bounds check. Use [`Self::with_input_types`] to remove it when the
     /// input type proves that every representable scalar value lies within [`Self::output_type`]'s bounds and fits
-    /// [`MAX_DIMENSION_EXTENT`].
+    /// [`MAX_DIMENSION_EXTENT`](crate::MAX_DIMENSION_EXTENT).
     #[inline]
     pub fn new(output_type: DimensionType) -> Self {
         Self { output_type, requires_runtime_assertion: true }
@@ -68,12 +70,12 @@ impl DimensionFromScalarOperation {
     /// Returns this [`DimensionFromScalarOperation`] with its runtime bounds check requirement recomputed from the
     /// provided input types, after validating the complete input signature.
     ///
-    /// The conversion is proved infallible when `input_types[0]` is an unsigned integer scalar (`u1`, `u2`, `u4`,
-    /// `u8`, `u16`, or `u32`) whose maximum representable value fits [`MAX_DIMENSION_EXTENT`], the lower bound of
-    /// [`Self::output_type`] is zero, and any exclusive upper bound of [`Self::output_type`] strictly exceeds that
-    /// maximum value. Every bit pattern of the scalar then decodes to an in-bounds extent, so the returned operation
-    /// is free of [`EffectClass::OrderedAssertion`]. Otherwise, it retains that effect, because a runtime input can
-    /// fail conversion.
+    /// The conversion is proved infallible when `input_types[0]` is an unsigned integer scalar
+    /// (i.e., `u1`, `u2`, `u4`, `u8`, `u16`, or `u32`) whose maximum representable value fits
+    /// [`MAX_DIMENSION_EXTENT`](crate::MAX_DIMENSION_EXTENT), the lower bound of [`Self::output_type`] is zero,
+    /// and any exclusive upper bound of [`Self::output_type`] strictly exceeds that maximum value. Every bit pattern
+    /// then decodes to an in-bounds extent, so the returned operation is free of [`EffectClass::OrderedAssertion`].
+    /// Otherwise, it retains that effect because a runtime input can fail conversion.
     ///
     /// An operation without the check rejects subsequent type inference requests for input types that would require
     /// one, rather than silently changing its effects. Calling this function again recomputes the requirement for a
@@ -90,7 +92,7 @@ impl DimensionFromScalarOperation {
         self.requires_runtime_assertion = true;
         self.infer_output_types(input_types, &[])?;
         let input_type = <&ArrayType>::try_from(&input_types[0])?;
-        self.requires_runtime_assertion = !self.is_infallible_for_input_type(input_type);
+        self.requires_runtime_assertion = !self.is_infallible_for(input_type.data_type());
         Ok(self)
     }
 
@@ -100,13 +102,38 @@ impl DimensionFromScalarOperation {
         &self.output_type
     }
 
-    /// Returns whether execution must check that the input scalar lies inside [`Self::output_type`]'s bounds and fits
-    /// [`MAX_DIMENSION_EXTENT`]. When `true`, the operation carries [`EffectClass::OrderedAssertion`], so a failing
-    /// check is observable even when the decoded dimension is unused. [`Self::with_input_types`] sets this flag to
-    /// `false` when the input type proves every representable scalar value valid.
+    /// Returns whether execution must check that the input scalar lies inside [`Self::output_type`]'s
+    /// bounds and fits [`MAX_DIMENSION_EXTENT`](crate::MAX_DIMENSION_EXTENT). When `true`, the operation carries
+    /// [`EffectClass::OrderedAssertion`], so a failing check is observable even when the decoded dimension is unused.
+    /// [`Self::with_input_types`] sets this flag to `false` when every representable scalar value is valid.
     #[inline]
     pub const fn requires_runtime_assertion(&self) -> bool {
         self.requires_runtime_assertion
+    }
+
+    /// Returns the inclusive range of extents that an integer scalar of `data_type` can
+    /// decode to. Both endpoints fit `data_type`, the declared bounds of [`Self::output_type`], and
+    /// [`MAX_DIMENSION_EXTENT`](crate::MAX_DIMENSION_EXTENT). Returns [`None`] for non-integer [`DataType`]s
+    /// or when no input value can satisfy all three constraints.
+    pub fn input_extent_range(&self, data_type: DataType) -> Option<RangeInclusive<usize>> {
+        if !data_type.is_integer() {
+            return None;
+        }
+        let magnitude_bits = data_type.bit_width() - usize::from(data_type.is_signed());
+        let input_maximum = usize::try_from((1u128 << magnitude_bits) - 1).unwrap_or(usize::MAX);
+        let (lower, upper) = self.output_type.bounds().representable_extent_range().ok()?;
+        let upper = upper.min(input_maximum);
+        (lower <= upper).then_some(lower..=upper)
+    }
+
+    /// Returns whether every value of an integer scalar of `data_type` decodes to a valid extent, in which case the
+    /// conversion needs no runtime check. This holds for an unsigned `data_type` whose values are exactly the extents
+    /// of [`Self::input_extent_range`].
+    pub fn is_infallible_for(&self, data_type: DataType) -> bool {
+        data_type.is_unsigned()
+            && self
+                .input_extent_range(data_type)
+                .is_some_and(|range| *range.start() == 0 && *range.end() as u128 + 1 == 1u128 << data_type.bit_width())
     }
 
     /// Reconstructs a [`DimensionFromScalarOperation`] from its decoded `output_type` and its recorded runtime bounds
@@ -145,7 +172,7 @@ impl DimensionFromScalarOperation {
             }
         }
 
-        if !self.requires_runtime_assertion && !self.is_infallible_for_input_type(input_type) {
+        if !self.requires_runtime_assertion && !self.is_infallible_for(input_type.data_type()) {
             return Err(TypeError::invalid(format!(
                 "`{DIMENSION_FROM_SCALAR_OPERATION_NAME}` was constructed without a runtime assertion, \
                  but input type `{input_type}` requires one",
@@ -153,25 +180,6 @@ impl DimensionFromScalarOperation {
         }
 
         Ok(())
-    }
-
-    /// Returns whether every representable value of `input_type` fits [`MAX_DIMENSION_EXTENT`] and lies inside
-    /// [`Self::output_type`]'s bounds.
-    fn is_infallible_for_input_type(&self, input_type: &ArrayType) -> bool {
-        let max_value = match input_type.data_type() {
-            DataType::U1 => Some(1usize),
-            DataType::U2 => Some(3usize),
-            DataType::U4 => Some(15usize),
-            DataType::U8 => Some(usize::from(u8::MAX)),
-            DataType::U16 => Some(usize::from(u16::MAX)),
-            DataType::U32 => usize::try_from(u32::MAX).ok(),
-            _ => None,
-        };
-        max_value.is_some_and(|max_value| {
-            max_value <= MAX_DIMENSION_EXTENT
-                && self.output_type.bounds().lower() == 0
-                && self.output_type.bounds().upper().is_none_or(|upper| max_value < upper)
-        })
     }
 }
 
@@ -421,8 +429,8 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use crate::arrays::{
-        ArrayIrOperation, ArrayOperation, Dimension, DimensionBounds, LogicalMesh, MeshAxis, MeshAxisType, Shape,
-        Sharding, i1, i2, i4, u1, u2, u4,
+        ArrayIrOperation, ArrayOperation, Dimension, DimensionBounds, LogicalMesh, MAX_DIMENSION_EXTENT, MeshAxis,
+        MeshAxisType, Shape, Sharding, i1, i2, i4, u1, u2, u4,
     };
     use crate::batching::{BatchAxis, batch};
     use crate::contexts::{EagerContext, StagingContext};
@@ -571,6 +579,43 @@ mod tests {
         let renamed = pure_u32.rename_type_identities(&renaming).unwrap();
         assert!(!renamed.requires_runtime_assertion());
         assert_eq!(renamed.effects().as_ref(), Effects::empty());
+    }
+
+    #[test]
+    fn test_dimension_from_scalar_input_extent_range() {
+        let operation = |bounds| DimensionFromScalarOperation::new(DimensionVariable::new("extent", bounds).into());
+        let unbounded = operation(DimensionBounds::unbounded());
+        assert_eq!(unbounded.input_extent_range(DataType::I1), Some(0..=0));
+        assert_eq!(unbounded.input_extent_range(DataType::I32), Some(0..=i32::MAX as usize));
+        assert_eq!(unbounded.input_extent_range(DataType::U32), Some(0..=u32::MAX as usize));
+        assert_eq!(unbounded.input_extent_range(DataType::U64), Some(0..=MAX_DIMENSION_EXTENT));
+        assert_eq!(unbounded.input_extent_range(DataType::Boolean), None);
+        assert_eq!(unbounded.input_extent_range(DataType::F32), None);
+
+        // Declared bounds narrow the range, and bounds that the input type cannot reach leave no extent.
+        let bounded = operation(DimensionBounds::new(32, Some(300)).unwrap());
+        assert_eq!(bounded.input_extent_range(DataType::U4), None);
+        assert_eq!(bounded.input_extent_range(DataType::U8), Some(32..=255));
+        assert_eq!(bounded.input_extent_range(DataType::U16), Some(32..=299));
+    }
+
+    #[test]
+    fn test_dimension_from_scalar_is_infallible_for() {
+        let operation = |bounds| DimensionFromScalarOperation::new(DimensionVariable::new("extent", bounds).into());
+        let unbounded = operation(DimensionBounds::unbounded());
+        assert!(unbounded.is_infallible_for(DataType::U1));
+        assert!(unbounded.is_infallible_for(DataType::U32));
+
+        // Signed inputs can be negative, and wide or non-integer inputs can exceed the largest extent.
+        assert!(!unbounded.is_infallible_for(DataType::I1));
+        assert!(!unbounded.is_infallible_for(DataType::I32));
+        assert!(!unbounded.is_infallible_for(DataType::U64));
+        assert!(!unbounded.is_infallible_for(DataType::F32));
+
+        // Declared bounds must admit every input value.
+        assert!(operation(DimensionBounds::new(0, Some(256)).unwrap()).is_infallible_for(DataType::U8));
+        assert!(!operation(DimensionBounds::new(0, Some(255)).unwrap()).is_infallible_for(DataType::U8));
+        assert!(!operation(DimensionBounds::new(1, None).unwrap()).is_infallible_for(DataType::U8));
     }
 
     #[test]
