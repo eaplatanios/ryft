@@ -1145,10 +1145,7 @@ mod tests {
         assert_eq!(DIGEST, UNIX_TEST_MARKER);
         assert!(std::str::from_utf8(&DIGEST).unwrap().bytes().all(|byte| byte.is_ascii_hexdigit()));
         assert_ne!(DIGEST, lowering_sources_sha256(&["beta", "fn alpha() {}\n"]));
-        assert_ne!(
-            lowering_sources_sha256(&["ab", "cd"]),
-            lowering_sources_sha256(&["a", "bcd"]),
-        );
+        assert_ne!(lowering_sources_sha256(&["ab", "cd"]), lowering_sources_sha256(&["a", "bcd"]),);
 
         // Multi-block input (>128 bytes) exercises multi-chunk compression and 56-byte padding boundary handling.
         let long = "x".repeat(200);

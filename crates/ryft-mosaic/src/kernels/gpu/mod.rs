@@ -37,7 +37,7 @@
 use ryft_core::{ArrayType, ProgramError, TypeError};
 use ryft_kernels::{
     KernelAdmissionError, KernelCompilationError, KernelCompiler, KernelExtension, KernelSchedule, VerifiedKernel,
-    kernel_lowering_sha256,
+    lowering_sources_sha256,
 };
 use ryft_mlir::{Context, Module};
 use sha2::{Digest, Sha256};
@@ -427,10 +427,27 @@ fn classify(error: Error) -> KernelCompilationError<Error> {
     }
 }
 
-/// Returns the fingerprint of the shared kernel admission policy and the sources of this Mosaic GPU adapter.
-/// Native tool versions are recorded separately. See [`kernel_lowering_sha256`].
+/// Returns the hexadecimal SHA-256 digest of the non-test Rust sources of this Mosaic GPU adapter.
 fn lowering_sha256() -> String {
-    kernel_lowering_sha256(&[env!("RYFT_MOSAIC_GPU_ADAPTER_SHA256")])
+    const DIGEST: [u8; 64] = lowering_sources_sha256(&[
+        include_str!("mod.rs"),
+        include_str!("lowering.rs"),
+        include_str!("lowering/arrays.rs"),
+        include_str!("lowering/dimensions.rs"),
+        include_str!("lowering/memory.rs"),
+        include_str!("lowering/mma.rs"),
+        include_str!("lowering/module.rs"),
+        include_str!("lowering/nvfp4.rs"),
+        include_str!("lowering/tmem.rs"),
+        include_str!("lowering/validation.rs"),
+        include_str!("operations.rs"),
+        include_str!("synchronization.rs"),
+        include_str!("tmem.rs"),
+    ]);
+    match std::str::from_utf8(&DIGEST) {
+        Ok(digest) => digest.to_owned(),
+        Err(_) => unreachable!(),
+    }
 }
 
 #[cfg(test)]
@@ -754,7 +771,32 @@ mod tests {
     fn test_compiler_configuration_key_lowering() {
         // The key identifies the non-test Rust sources of this adapter so that an executable or tuning record of a
         // different lowering or admission policy never matches it.
-        let fingerprint = kernel_lowering_sha256(&[env!("RYFT_MOSAIC_GPU_ADAPTER_SHA256")]);
+        let mut expected_hash = Sha256::new();
+        for source in [
+            include_str!("mod.rs"),
+            include_str!("lowering.rs"),
+            include_str!("lowering/arrays.rs"),
+            include_str!("lowering/dimensions.rs"),
+            include_str!("lowering/memory.rs"),
+            include_str!("lowering/mma.rs"),
+            include_str!("lowering/module.rs"),
+            include_str!("lowering/nvfp4.rs"),
+            include_str!("lowering/tmem.rs"),
+            include_str!("lowering/validation.rs"),
+            include_str!("operations.rs"),
+            include_str!("synchronization.rs"),
+            include_str!("tmem.rs"),
+        ] {
+            let normalized = source.replace("\r\n", "\n");
+            let production = match normalized.find("\n#[cfg(test)]\n") {
+                Some(index) => &normalized[..index + 1],
+                None => normalized.as_str(),
+            };
+            expected_hash.update((production.len() as u64).to_le_bytes());
+            expected_hash.update(production.as_bytes());
+        }
+        let fingerprint: String = expected_hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(lowering_sha256(), fingerprint);
         let (target, options, schedule) = (Target::new(9, 0).unwrap(), Options::default(), KernelSchedule::default());
         let key = <Compiler as KernelCompiler>::configuration_key(&Compiler, &target, &options, &schedule).unwrap();
         assert_eq!(

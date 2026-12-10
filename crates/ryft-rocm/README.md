@@ -4,9 +4,9 @@
 compile kernels, allocate outer program buffers, or create streams. The embedding runtime supplies a primary-context
 stream and pointer arguments and retains them through its existing asynchronous completion fence.
 
-The driver contract is HIP **7.13 or 7.17** on 64-bit Linux. Runtime major/minor are checked before versioned device properties
-or module APIs are used. Missing libraries, incompatible versions, graph capture, unsupported targets, and invalid
-launch geometry produce explicit errors. AMD hardware execution remains unqualified; deterministic native-call
+The driver contract is HIP **7.13 or 7.17** on 64-bit Linux. Runtime major/minor are checked before versioned device
+properties or module APIs are used. Missing libraries, incompatible versions, graph capture, unsupported targets, and
+invalid launch geometry produce explicit errors. AMD hardware execution remains unqualified; deterministic native-call
 injection tests establish ownership and validation behavior, not hardware correctness.
 
 The launcher retains modules in a bounded cache across all device contexts. Eviction synchronizes the owning context
@@ -21,13 +21,13 @@ obligations form the safety contract of the borrowed-handle constructors and lau
 ## XLA integration
 
 By default, this crate does not depend on PJRT or XLA. The optional `xla` feature adds `ryft_rocm::xla`.
-`RocmKernelCustomCallAdapter` builds XLA custom calls from HSACO artifacts, and the ROCm kernel runtime executes
-calls to `ROCM_KERNEL_CUSTOM_CALL_TARGET` (i.e., `ryft.kernel.rocm`). Add `ryft_rocm::xla::runtime_provider()` to the
-session's `RuntimeExtensions` with `RuntimeExtensions::with_provider`. Creating this provider is unsafe. The caller
-vouches for each native image and its ABI in every submitting session, including restored executables, and coordinates
-graph capture across shared contexts until teardown. The `rocm-10` feature includes `xla` and selects
-the ROCm PJRT plugin. Custom call construction and validation run on hosts without HIP, and the runtime has never been
-run on an AMD GPU.
+`RocmKernelCustomCallAdapter` builds XLA custom calls from HSACO artifacts, and the ROCm kernel runtime executes calls
+to `ROCM_KERNEL_CUSTOM_CALL_TARGET` (i.e., `ryft.kernel.rocm`). Add `ryft_rocm::xla::runtime_provider()` to the
+session's `RuntimeExtensions` with `RuntimeExtensions::with_provider`. Creating this provider is unsafe because the
+caller vouches for each native image and its ABI in every submitting session, including restored executables, and
+coordinates graph capture across shared contexts until teardown. The `rocm-10` feature includes `xla` and selects the
+ROCm PJRT plugin. Custom call construction and validation run on hosts without HIP, and the runtime has never been run
+on an AMD GPU.
 
 ## Native source contract
 

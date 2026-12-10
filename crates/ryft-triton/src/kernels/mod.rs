@@ -7,7 +7,7 @@
 //! corresponding runtime adapter.
 
 use ryft_core::{ArrayType, ProgramError, TypeError};
-use ryft_kernels::kernel_lowering_sha256;
+use ryft_kernels::lowering_sources_sha256;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -91,10 +91,15 @@ pub use compiler::Compiler;
 
 // TODO(eaplatanios): Review this module.
 
-/// Returns the source fingerprint of the shared kernel admission policy and the Triton adapter, as recorded in
-/// compiler configurations. Native tool versions are recorded separately. See [`kernel_lowering_sha256`].
+/// Returns the hexadecimal SHA-256 digest of the non-test Rust sources of this Triton adapter, as recorded in
+/// compiler configurations. Native tool versions are recorded separately.
 pub fn lowering_sha256() -> String {
-    kernel_lowering_sha256(&[env!("RYFT_TRITON_ADAPTER_SHA256")])
+    const DIGEST: [u8; 64] =
+        lowering_sources_sha256(&[include_str!("mod.rs"), include_str!("lowering.rs"), include_str!("compiler.rs")]);
+    match std::str::from_utf8(&DIGEST) {
+        Ok(digest) => digest.to_owned(),
+        Err(_) => unreachable!(),
+    }
 }
 
 /// Version of the typed lowering, native bridge and physical argument contract.
@@ -310,6 +315,7 @@ mod tests {
     use ryft_cuda::{
         CudaArtifactFormat, CudaKernelAbi, CudaKernelArtifact, CudaKernelLaunchDimensions, CudaKernelParameterType,
     };
+    use sha2::{Digest, Sha256};
 
     use super::*;
 
@@ -337,9 +343,18 @@ mod tests {
 
     #[test]
     fn test_lowering_sha256() {
-        let fingerprint = lowering_sha256();
-        assert_eq!(fingerprint.len(), 64);
-        assert_eq!(fingerprint, kernel_lowering_sha256(&[env!("RYFT_TRITON_ADAPTER_SHA256")]));
+        let mut expected_hash = Sha256::new();
+        for source in [include_str!("mod.rs"), include_str!("lowering.rs"), include_str!("compiler.rs")] {
+            let normalized = source.replace("\r\n", "\n");
+            let production = match normalized.find("\n#[cfg(test)]\n") {
+                Some(index) => &normalized[..index + 1],
+                None => normalized.as_str(),
+            };
+            expected_hash.update((production.len() as u64).to_le_bytes());
+            expected_hash.update(production.as_bytes());
+        }
+        let expected: String = expected_hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(lowering_sha256(), expected);
     }
 
     #[test]

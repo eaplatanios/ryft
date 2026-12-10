@@ -6,9 +6,7 @@ use ryft_core::{
     ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayType, AtomId, DataType,
     InstructionId, Memory, Operation, RegionId, Typed, ValueId,
 };
-use ryft_kernels::{
-    GridError, KernelExtension, KernelOperation, KernelParameterAccess, KernelSchedule, VerifiedKernel,
-};
+use ryft_kernels::{KernelExtension, KernelOperation, KernelParameterAccess, KernelSchedule, VerifiedKernel};
 
 use crate::kernels::gpu::lowering::memory::{TmaCopyPlan, plan as plan_tma_copies};
 use crate::kernels::gpu::{Error, GpuOperation, Mma, Options, Target, TmemOperation};
@@ -75,15 +73,15 @@ impl Plan {
                 reason: "scalar prefetch must be specialized".to_owned(),
             });
         }
-        let parallel_count = logical
-            .grid()
-            .flattened_parallel_count(i32::MAX as usize / target.blocks_per_cluster() as usize)
-            .map_err(|error| match error {
-                GridError::DynamicExtent { .. } => {
-                    Error::Unsupported { operation: "kernel_call", reason: "grid extents must be static".to_owned() }
-                }
-                _ => Error::Invalid { message: "flattened grid exceeds the native launch dimension range".to_owned() },
-            })?;
+        let parallel_count = logical.grid().parallel_count().ok_or_else(|| Error::Unsupported {
+            operation: "kernel_call",
+            reason: "grid extents must be static".to_owned(),
+        })?;
+        if parallel_count > i32::MAX as usize / target.blocks_per_cluster() as usize {
+            return Err(Error::Invalid {
+                message: "flattened grid exceeds the native launch dimension range".to_owned(),
+            });
+        }
         let grid_extents = logical.grid().static_extents().unwrap();
         let inputs = logical
             .parameters()

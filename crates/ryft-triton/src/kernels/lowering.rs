@@ -129,7 +129,7 @@ use ryft_core::{
     validated_reference_access_descriptors,
 };
 use ryft_kernels::{
-    ASYNC_COPY_OPERATION_NAME, GridError, GridExecution, KernelCallOperation, KernelOperation, KernelParameter,
+    ASYNC_COPY_OPERATION_NAME, GridExecution, KernelCallOperation, KernelOperation, KernelParameter,
     KernelParameterAccess, KernelReferenceSummary, KernelSchedule, KernelSwapLowering, TILE_LOAD_OPERATION_NAME,
     TileLoadWindowError, VerifiedKernel,
 };
@@ -323,10 +323,13 @@ pub(super) fn lower<'c, 't>(
     let pointer = context.triton_tt_pointer_type(context.float32_type(), 1)?;
     let arguments = vec![(pointer, location); parameter_types.len()];
     let mut block = context.block(&arguments);
-    let count = call.grid().flattened_parallel_count(i32::MAX as usize).map_err(|error| match error {
-        GridError::DynamicExtent { .. } => unsupported("kernel_call", "grid extents must be static"),
-        _ => unsupported("kernel_call", "parallel grid exceeds signed 32-bit launch bounds"),
-    })?;
+    let count = call
+        .grid()
+        .parallel_count()
+        .ok_or_else(|| unsupported("kernel_call", "grid extents must be static"))?;
+    if count > i32::MAX as usize {
+        return Err(unsupported("kernel_call", "parallel grid exceeds signed 32-bit launch bounds"));
+    }
     let mut coordinate = append(
         &mut block,
         tt::get_program_id(tt::ProgramIdDim::X, context.signless_integer_type(32).as_ref(), location)?,
