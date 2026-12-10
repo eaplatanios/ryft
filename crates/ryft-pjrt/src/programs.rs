@@ -851,6 +851,7 @@ impl<'c> LoadedExecutable<'c> {
     ///     specified at compile time. Note that not all PJRT [`Plugin`]s or [`LoadedExecutable`]s support overriding
     ///     the execution device.
     ///   - `custom_options`: Per-execution runtime options. PJRT copies these values if it retains them after the call.
+    ///     The [`EXECUTION_CONTEXT_OPTION`] marker opts into FFI user data lookup and requires a supplied `context`.
     ///
     /// If native submission succeeds but a later step of this function fails or unwinds, this function waits for every
     /// participating device to complete before returning, so borrowed resources are never released early.
@@ -867,6 +868,12 @@ impl<'c> LoadedExecutable<'c> {
         custom_options: &[NamedValue],
     ) -> Result<Execution<Vec<ExecutionDeviceOutputs<'c>>>, Error> {
         use ffi::PJRT_LoadedExecutable_Execute_Args;
+
+        if context.is_none() && custom_options.iter().any(|option| option.name == EXECUTION_CONTEXT_OPTION) {
+            return Err(Error::invalid_argument(format!(
+                "the `{EXECUTION_CONTEXT_OPTION}` execute option requires an execution context",
+            )));
+        }
 
         let mut inputs = inputs;
         let (addressable_device_count, output_count) = match self.execution_counts.get() {
@@ -1894,6 +1901,11 @@ impl HloOutputCallback {
         }
     }
 }
+
+/// Reserved PJRT execute option for FFI handlers that look up user data in an [`ExecutionContext`].
+/// [`LoadedExecutable::execute`] requires a context whenever this option is present. Omit the option to keep
+/// user data private from handlers that only read it when the caller opts in.
+pub const EXECUTION_CONTEXT_OPTION: &str = "ryft.execution_context";
 
 /// Opaque context that can be provided when executing [`LoadedExecutable`]s to supply additional information
 /// to the runtime.
@@ -4979,6 +4991,26 @@ mod tests {
         let executable = client.compile(&program, &options).unwrap();
         let devices = executable.addressable_devices().unwrap();
         assert_eq!(devices.len(), 2);
+
+        // Presence is what handlers check, so even a false value cannot stand in for a missing context.
+        for value in [true, false] {
+            assert!(matches!(
+                executable.execute(
+                    vec![],
+                    vec![],
+                    0,
+                    None,
+                    None,
+                    None,
+                    None,
+                    &[NamedValue::new(EXECUTION_CONTEXT_OPTION, value)],
+                ),
+                Err(Error::InvalidArgument { message, .. })
+                    if message == format!(
+                        "the `{EXECUTION_CONTEXT_OPTION}` execute option requires an execution context",
+                    ),
+            ));
+        }
 
         // `LoadedExecutable::execute` expects a `Vec` of inputs per device.
         assert!(matches!(

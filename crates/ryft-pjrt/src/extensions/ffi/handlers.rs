@@ -163,6 +163,11 @@ pub struct FfiCallFrame<'o> {
 impl<'o> FfiCallFrame<'o> {
     /// Constructs a new [`FfiCallFrame`] from the provided [`XLA_FFI_CallFrame`](ffi::XLA_FFI_CallFrame)
     /// handle that came from a function in the XLA FFI API.
+    ///
+    /// # Safety
+    ///
+    /// The frame and its borrowed handles must be valid for the invocation. A frame carrying the reserved
+    /// [`EXECUTION_CONTEXT_OPTION`](crate::EXECUTION_CONTEXT_OPTION) option must have a live PJRT execution context.
     pub unsafe fn from_c_api(handle: *mut ffi::XLA_FFI_CallFrame) -> Result<Self, FfiError> {
         if handle.is_null() {
             Err(FfiError::invalid_argument("the provided XLA FFI call frame handle is a null pointer"))

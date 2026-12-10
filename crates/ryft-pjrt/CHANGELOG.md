@@ -77,6 +77,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Added the unsigned `F8E5M3FNU` type to PJRT buffers and XLA FFI buffers and attributes.
 - Added `Client::borrowed_on_device_buffer_with_mutability` for explicitly permitting in-place donation of a borrowed
   device buffer. The existing constructor requests the default read-only view.
+- Added the reserved `EXECUTION_CONTEXT_OPTION` execute option, which marks an execution that carries an
+  `ExecutionContext` so that XLA FFI handlers may look up user data. `LoadedExecutable::execute` rejects the option when
+  no context is supplied.
+- Added the unsafe `FfiExecutionContext::user_data_unchecked` for integrations that guarantee a live execution context
+  themselves, without the `EXECUTION_CONTEXT_OPTION` marker.
 
 ### Changed
 
@@ -141,6 +146,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   dimensions of the buffer that it is transferred into, a dense layout whose minor-to-major order is a valid
   permutation (i.e., strided and tiled layouts are rejected), and data of exactly the size in bytes of that literal.
   Token literals must be empty.
+- Removed `FfiAttribute::String`. Every native string attribute is now an `FfiAttribute::Bytes` holding its raw payload,
+  and the new `FfiAttribute::string` accessor decodes that payload as UTF-8 on request. Reading an attribute therefore
+  no longer validates its payload, and the variant no longer depends on the payload's contents.
+- Changed `FfiExecutionContext::user_data` to return an `InvalidArgument` error unless the execution carries the
+  `EXECUTION_CONTEXT_OPTION` execute option. The native lookup dereferences the PJRT execution context without checking
+  it, so a handler invoked by an execution without a context previously crashed the process. Callers that submit an
+  `ExecutionContext` with user data must now also pass this option.
 
 ### Fixed
 
@@ -176,6 +188,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Fixed `DistributedRuntimeClient::blocking_key_value_get` and `DistributedRuntimeClient::key_value_try_get` leaking
   the native copy of every value that they returned, which also affected `DistributedKeyValueStore`. They now release
   it with the deleter that the native lookup returns, which requires native archives that include this fix.
+- Fixed XLA FFI string attributes with a zero length and a null data pointer being rejected. They now decode as empty
+  strings.
+- Fixed negative native attribute counts being converted to large unsigned lengths in `FfiAttributes` and in
+  `FfiCallFrame::attribute_count` and `FfiCallFrame::attribute`. They are now read as empty.
 
 ### Removed
 

@@ -705,6 +705,22 @@ impl CustomCallOperation {
         Ok(self)
     }
 
+    /// Replaces this operation's [`CustomCallInputOutputAlias`]es with `aliases`, in declaration order.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`TypeError`] when two aliases share an input or output. Array bounds and types are validated during
+    /// type inference, when the input types are available.
+    pub fn with_input_output_aliases<A: IntoIterator<Item = CustomCallInputOutputAlias>>(
+        mut self,
+        aliases: A,
+    ) -> Result<Self, TypeError> {
+        self.input_output_aliases.clear();
+        aliases
+            .into_iter()
+            .try_fold(self, |operation, alias| operation.with_input_output_alias(alias.input_index, alias.output_index))
+    }
+
     /// Returns this call declaring [`EffectClass::UnorderedIo`], replacing any earlier effect selection. This is the
     /// same contract as JAX's `has_side_effect=True`: the call is kept alive through dead-code elimination and remains
     /// observable, but promises no ordering relative to other effects and adds no token to the kernel's calling
@@ -2593,6 +2609,26 @@ mod tests {
                 if message == "`custom_call` cannot add alias 1->1 because alias `2->1` already uses the same input \
                                or output",
         ));
+    }
+
+    #[test]
+    fn test_custom_call_with_input_output_aliases() {
+        let array = ArrayType::scalar(DataType::I32);
+        let operation = CustomCallOperation::new("target", vec![array.clone(), array])
+            .with_input_output_alias(0, 0)
+            .unwrap();
+        let aliases = [CustomCallInputOutputAlias::new(0, 1), CustomCallInputOutputAlias::new(1, 0)];
+        assert_eq!(operation.clone().with_input_output_aliases(aliases).unwrap().input_output_aliases(), &aliases);
+        for duplicate in [CustomCallInputOutputAlias::new(0, 0), CustomCallInputOutputAlias::new(1, 1)] {
+            assert_eq!(
+                operation.clone().with_input_output_aliases([aliases[0], duplicate]),
+                Err(TypeError::invalid(format!(
+                    "`{}` cannot add alias {} because alias `{}` already uses the same input or output",
+                    CUSTOM_CALL_OPERATION_NAME, duplicate, aliases[0],
+                ))),
+            );
+        }
+        assert!(operation.with_input_output_aliases([]).unwrap().input_output_aliases().is_empty());
     }
 
     #[test]

@@ -351,6 +351,23 @@ impl ArrayType {
         self.payload.layout.as_ref()
     }
 
+    /// Returns whether arrays of this type use contiguous row-major storage with no explicit strides. An unspecified
+    /// [`Layout`] allows the compiler to select this order, and an explicit [`Layout::Tiled`] layout must specify the
+    /// descending minor-to-major dimension order with no tiles. Unlike [`ArrayAddressing::is_dense_row_major`], which
+    /// accepts a static [`Layout::Strided`] layout whose byte strides happen to match dense row-major storage, this
+    /// function always returns `false` for [`Layout::Strided`] because strided layouts require a backend that supports
+    /// explicit strides and this query also applies to dynamically shaped types.
+    #[inline]
+    pub fn has_contiguous_row_major_layout(&self) -> bool {
+        match self.layout() {
+            None => true,
+            Some(Layout::Tiled(layout)) => {
+                layout.tiles().is_empty() && layout.minor_to_major().iter().copied().eq((0..self.rank()).rev())
+            }
+            Some(Layout::Strided(_)) => false,
+        }
+    }
+
     /// Returns the [`Sharding`] tracked by this type, if any. A concrete array on [`LogicalMesh::single_device`]
     /// has no type sharding. Its placement is available through [`Placed`](crate::Placed) when supported by the value.
     #[inline]
@@ -1628,6 +1645,26 @@ mod tests {
         assert_eq!(scalar.element_count(), Ok(Some(1)));
         assert_eq!(static_array_type.element_count(), Ok(Some(336)));
         assert_eq!(dynamic_array_type.element_count(), Ok(None));
+    }
+
+    #[test]
+    fn test_array_type_has_contiguous_row_major_layout() {
+        let matrix = ArrayType::new_static(F32, [2, 3]);
+        assert!(matrix.has_contiguous_row_major_layout());
+        assert!(
+            matrix
+                .clone()
+                .with_layout(Layout::Tiled(TiledLayout::new(vec![1, 0], vec![])))
+                .has_contiguous_row_major_layout()
+        );
+        for layout in [
+            Layout::Tiled(TiledLayout::new(vec![0, 1], vec![])),
+            Layout::Tiled(TiledLayout::new(vec![1, 0], vec![Tile::new(vec![TileDimension::Sized(2)])])),
+            Layout::Strided(StridedLayout::new(vec![12, 4])),
+            Layout::Strided(StridedLayout::new(vec![16, 4])),
+        ] {
+            assert!(!matrix.clone().with_layout(layout).has_contiguous_row_major_layout());
+        }
     }
 
     #[test]

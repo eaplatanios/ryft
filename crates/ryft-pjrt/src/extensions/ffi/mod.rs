@@ -229,8 +229,9 @@ impl ExecutionContext {
     ///
     /// # Safety
     ///
-    /// The caller must ensure that `data` remains valid/alive for the duration of the lifetime of the underlying
-    /// XLA runtime execution context (since it may be accessed by custom [`FfiHandler`]s during that time).
+    /// The pointee must match the type registered for the identifier in `data` and remain valid until all executions
+    /// using this context complete. It must support every access a registered [`FfiHandler`] may perform, including
+    /// concurrent access when invocations share the context.
     pub unsafe fn add_ffi_user_data(&self, data: FfiUserData) -> Result<(), Error> {
         use ffi::PJRT_FFI_UserData_Add_Args;
         let extension = self.api().ffi_extension()?;
@@ -385,13 +386,26 @@ pub(crate) mod tests {
     };
     use crate::protos::{CompilationOptions, ExecutableCompilationOptions, Precision};
     use crate::tests::{test_cpu_client, test_cpu_plugin};
-    use crate::{BufferType, ExecutionDeviceInputs, ExecutionInput, NamedValue, Program};
+    use crate::{
+        BufferType, EXECUTION_CONTEXT_OPTION, Error, ExecutionDeviceInputs, ExecutionInput, NamedValue, Program,
+    };
 
     const TEST_CALL_FRAME_USER_DATA_TYPE_NAME: &str = "ryft.test.ffi.call_frame.user_data";
     const TEST_CALL_FRAME_USER_DATA_TYPE_ID: FfiTypeId = FfiTypeId::new(9_000_001);
 
     /// Executes the provided closure with an [`FfiCallFrame`] captured from the current XLA runtime.
     pub(crate) fn with_test_ffi_call_frame<F>(handler: F)
+    where
+        F: FnOnce(FfiCallFrame<'_>),
+    {
+        with_test_ffi_call_frame_options(
+            &[NamedValue::new("runtime_option", 42i64), NamedValue::new(EXECUTION_CONTEXT_OPTION, true)],
+            handler,
+        )
+    }
+
+    /// Executes the closure with a genuine PJRT context and the explicitly supplied execute options.
+    pub(crate) fn with_test_ffi_call_frame_options<F>(options: &[NamedValue], handler: F)
     where
         F: FnOnce(FfiCallFrame<'_>),
     {
@@ -422,28 +436,35 @@ pub(crate) mod tests {
                         let Ok(context) = call_frame.context() else {
                             return std::ptr::null_mut();
                         };
-                        let Ok(user_data) = context.user_data(TEST_CALL_FRAME_USER_DATA_TYPE_ID) else {
+
+                        // Every invocation of this test target installs its private closure in a live PJRT context.
+                        let Ok(user_data) = context.user_data_unchecked(TEST_CALL_FRAME_USER_DATA_TYPE_ID) else {
                             return std::ptr::null_mut();
                         };
+
                         if user_data.data.is_null() {
                             return std::ptr::null_mut();
                         }
+
                         let invocation = &mut *(user_data.data as *mut TestFfiCallFrameInvocation);
                         if invocation.handler_ptr == 0 {
                             return std::ptr::null_mut();
                         };
+
                         let handler = &mut *(invocation.handler_ptr as *mut Option<F>);
                         if let Some(handler) = handler.take() {
                             let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 handler(call_frame);
                             }))
                             .err();
+
                             if let Some(panic) = panic {
                                 let panic_payload =
                                     &mut *(invocation.panic_payload_ptr as *mut Option<Box<dyn Any + Send>>);
                                 *panic_payload = Some(panic);
                             }
                         }
+
                         std::ptr::null_mut()
                     }
                 }
@@ -510,7 +531,7 @@ pub(crate) mod tests {
             .as_bytes()
             .to_vec(),
         };
-        let options = CompilationOptions {
+        let compilation_options = CompilationOptions {
             argument_layouts: Vec::new(),
             parameter_is_tupled_arguments: false,
             executable_build_options: Some(ExecutableCompilationOptions {
@@ -529,7 +550,7 @@ pub(crate) mod tests {
             matrix_unit_operand_precision: Precision::Default as i32,
             ..Default::default()
         };
-        let executable = client.compile(&program, &options).unwrap();
+        let executable = client.compile(&program, &compilation_options).unwrap();
         let execution_context = client.execution_context().unwrap();
         assert!(unsafe {
             execution_context
@@ -547,16 +568,7 @@ pub(crate) mod tests {
             ..Default::default()
         };
         let execution = executable
-            .execute(
-                vec![inputs],
-                vec![],
-                0,
-                Some(execution_context),
-                None,
-                None,
-                None,
-                &[NamedValue::new("runtime_option", 42i64)],
-            )
+            .execute(vec![inputs], vec![], 0, Some(execution_context), None, None, None, options)
             .unwrap();
         assert!(execution.fence().block_until_ready().is_ok());
         assert!(handler.is_none(), "test call-frame handler was never invoked");
@@ -646,7 +658,8 @@ pub(crate) mod tests {
 
                         let user_data = match context.user_data(TEST_HANDLER_USER_DATA_TYPE_ID) {
                             Ok(user_data) if !user_data.data.is_null() => user_data,
-                            _ => return FfiError::internal("failed to get test handler user data").to_c_api(api),
+                            Ok(_) => return FfiError::internal("failed to get test handler user data").to_c_api(api),
+                            Err(error) => return error.to_c_api(api),
                         };
 
                         let user_data = &*(user_data.data as *const TestFfiHandlerUserData);
@@ -735,36 +748,64 @@ pub(crate) mod tests {
                 .is_ok()
         });
 
-        let inputs = ExecutionDeviceInputs {
-            inputs: &[
-                ExecutionInput {
-                    buffer: Arc::new(
-                        client
-                            .buffer(7i32.to_ne_bytes().as_slice(), BufferType::I32, [1], None, device.clone(), None)
-                            .unwrap(),
-                    ),
-                    donatable: false,
-                },
-                ExecutionInput {
-                    buffer: Arc::new(
-                        client
-                            .buffer(35i32.to_ne_bytes().as_slice(), BufferType::I32, [1], None, device.clone(), None)
-                            .unwrap(),
-                    ),
-                    donatable: false,
-                },
-            ],
-            ..Default::default()
-        };
+        let inputs = [
+            ExecutionInput {
+                buffer: Arc::new(
+                    client
+                        .buffer(7i32.to_ne_bytes().as_slice(), BufferType::I32, [1], None, device.clone(), None)
+                        .unwrap(),
+                ),
+                donatable: false,
+            },
+            ExecutionInput {
+                buffer: Arc::new(
+                    client
+                        .buffer(35i32.to_ne_bytes().as_slice(), BufferType::I32, [1], None, device.clone(), None)
+                        .unwrap(),
+                ),
+                donatable: false,
+            },
+        ];
 
-        let execution =
-            executable.execute(vec![inputs], vec![], 0, Some(execution_context), None, None, None, &[]).unwrap();
+        let execution = executable
+            .execute(
+                vec![ExecutionDeviceInputs { inputs: &inputs, ..Default::default() }],
+                vec![],
+                0,
+                Some(execution_context),
+                None,
+                None,
+                None,
+                &[NamedValue::new(crate::EXECUTION_CONTEXT_OPTION, true)],
+            )
+            .unwrap();
         let mut outputs = execution.block_until_ready().unwrap();
         assert_eq!(outputs.len(), 1);
         let mut outputs = outputs.remove(0);
         assert_eq!(outputs.outputs.len(), 1);
         let output_bytes = outputs.outputs.remove(0).copy_to_host(None).unwrap().r#await().unwrap();
         assert_eq!(output_bytes, 53i32.to_ne_bytes().to_vec());
+        assert_eq!(user_data.invocation_count.load(Ordering::SeqCst), 1);
+
+        // A direct execution can omit the execution context, which the native lookup would dereference without
+        // checking it. The guarded lookup fails before it reaches native code, and the handler reports that error.
+        let result = executable
+            .execute(
+                vec![ExecutionDeviceInputs { inputs: &inputs, ..Default::default() }],
+                vec![],
+                0,
+                None,
+                None,
+                None,
+                None,
+                &[],
+            )
+            .and_then(|execution| execution.block_until_ready());
+        assert!(matches!(
+            result,
+            Err(Error::InvalidArgument { message, .. })
+                if message.contains("FFI user data requires a marked execution context"),
+        ));
         assert_eq!(user_data.invocation_count.load(Ordering::SeqCst), 1);
     }
 }

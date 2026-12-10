@@ -6,6 +6,7 @@ use crate::extensions::ffi::handlers::{FfiApi, FfiExecutionStage};
 use crate::extensions::ffi::types::FfiTypeId;
 use crate::extensions::ffi::versions::Version;
 use crate::macros::invoke_xla_ffi_api_error_fn;
+use crate::programs::EXECUTION_CONTEXT_OPTION;
 
 /// Function pointer for a task that is to be scheduled on a thread pool. The XLA runtime will call this function with
 /// a user-defined data pointer on one of the runtime-managed threads. For CPU backends, the task will be invoked on a
@@ -132,9 +133,13 @@ pub struct FfiExecutionContext<'o> {
 }
 
 impl<'o> FfiExecutionContext<'o> {
-    /// Constructs a new [`FfiExecutionContext`] from the provided
-    /// [`XLA_FFI_InvokeContext`](ffi::XLA_FFI_InvokeContext) handle that came
-    /// from a function in the XLA FFI API.
+    /// Constructs a new [`FfiExecutionContext`] from the provided [`XLA_FFI_InvokeContext`](ffi::XLA_FFI_InvokeContext)
+    /// handle that came from a function in the XLA FFI API.
+    ///
+    /// # Safety
+    ///
+    /// The handle and API must remain valid for the borrow. When the caller supplies the reserved
+    /// [`EXECUTION_CONTEXT_OPTION`] option, the invocation must carry a live PJRT execution context.
     pub unsafe fn from_c_api(handle: *mut ffi::XLA_FFI_InvokeContext, api: FfiApi) -> Result<Self, FfiError> {
         if handle.is_null() {
             Err(FfiError::invalid_argument("the provided XLA FFI execution context handle is a null pointer"))
@@ -182,8 +187,31 @@ impl<'o> FfiExecutionContext<'o> {
         unsafe { FfiAttributes::from_c_api(attributes) }
     }
 
-    /// Returns opaque user data from this [`FfiExecutionContext`] for the provided `type_id`.
+    /// Looks up data of `type_id` when the caller opts in through [`EXECUTION_CONTEXT_OPTION`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FfiError::InvalidArgument`] when the invocation does not opt in, or the native lookup error
+    /// when the execution context contains no data registered with this identifier.
     pub fn user_data(&self, type_id: FfiTypeId) -> Result<FfiUserData, FfiError> {
+        if !self.custom_options()?.contains_key(EXECUTION_CONTEXT_OPTION)? {
+            return Err(FfiError::invalid_argument("FFI user data requires a marked execution context"));
+        }
+
+        // SAFETY: Ryft's LoadedExecutable::execute requires a live execution context when this marker is present.
+        // Callers constructing the context through from_c_api must uphold the same contract.
+        unsafe { self.user_data_unchecked(type_id) }
+    }
+
+    /// Looks up data of `type_id` in a caller-provided execution context without requiring an opt-in marker.
+    ///
+    /// # Safety
+    ///
+    /// The submitter must have attached a live PJRT [`ExecutionContext`](crate::ExecutionContext) to this execution.
+    /// XLA can supply an FFI invocation context even when the underlying PJRT execution context is absent. Native user
+    /// data lookup dereferences the latter. Foreign integrations that guarantee the context themselves can use this
+    /// function without requiring Ryft execute options.
+    pub unsafe fn user_data_unchecked(&self, type_id: FfiTypeId) -> Result<FfiUserData, FfiError> {
         use ffi::XLA_FFI_InvokeContext_Get_Args;
         let mut type_id_handle = unsafe { type_id.to_c_api() };
         invoke_xla_ffi_api_error_fn!(
@@ -618,10 +646,11 @@ pub(crate) mod ffi {
 #[cfg(test)]
 mod tests {
     use pretty_assertions::assert_eq;
+
     use ryft_xla_sys::bindings;
 
     use crate::extensions::ffi::handlers::ffi::XLA_FFI_Api;
-    use crate::extensions::ffi::tests::with_test_ffi_call_frame;
+    use crate::extensions::ffi::tests::{with_test_ffi_call_frame, with_test_ffi_call_frame_options};
 
     use super::*;
 
@@ -750,12 +779,30 @@ mod tests {
         with_test_ffi_call_frame(|call_frame| {
             let context = call_frame.context().unwrap();
             let options = context.custom_options().unwrap();
-            assert_eq!(options.len(), 1);
+            assert_eq!(options.len(), 2);
             assert!(matches!(
                 options.get("runtime_option").unwrap(),
                 crate::extensions::ffi::FfiAttribute::Scalar { scalar: crate::extensions::ffi::FfiScalar::I64(42) },
             ));
             assert_eq!(options.contains_key("scalar_attr"), Ok(false));
+        });
+    }
+
+    #[test]
+    fn test_ffi_execution_context_user_data_unmarked() {
+        with_test_ffi_call_frame_options(&[], |frame| {
+            let context = frame.context().unwrap();
+            assert!(matches!(
+                context.user_data(FfiTypeId::new(42)),
+                Err(FfiError::InvalidArgument { message, .. })
+                    if message == "FFI user data requires a marked execution context",
+            ));
+            // SAFETY: This fixture always attaches a native PJRT execution context, independently of its options.
+            assert!(matches!(
+                unsafe { context.user_data_unchecked(FfiTypeId::new(42)) },
+                Err(FfiError::NotFound { message, .. })
+                    if message == "User data with type id 42 not found in execution context",
+            ));
         });
     }
 
