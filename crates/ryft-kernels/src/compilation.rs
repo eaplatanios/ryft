@@ -1131,4 +1131,31 @@ mod tests {
         );
         assert_eq!(*single_pass.events.borrow(), vec!["admit_and_compile", "admit_and_compile"]);
     }
+
+    #[test]
+    fn test_lowering_sources_sha256() {
+        const DIGEST: [u8; 64] = lowering_sources_sha256(&["fn alpha() {}\n#[cfg(test)]\nmod tests {}\n", "beta"]);
+        const CRLF_AND_DIFF_TESTS: [u8; 64] = lowering_sources_sha256(&[
+            "fn alpha() {}\r\n#[cfg(test)]\r\nmod tests { #[test] fn changed() {} }\r\n",
+            "beta",
+        ]);
+        const UNIX_TEST_MARKER: [u8; 64] =
+            lowering_sources_sha256(&["fn alpha() {}\n#[cfg(all(test, unix))]\nmod tests {}\n", "beta"]);
+        assert_eq!(DIGEST, CRLF_AND_DIFF_TESTS);
+        assert_eq!(DIGEST, UNIX_TEST_MARKER);
+        assert!(std::str::from_utf8(&DIGEST).unwrap().bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_ne!(DIGEST, lowering_sources_sha256(&["beta", "fn alpha() {}\n"]));
+        assert_ne!(
+            lowering_sources_sha256(&["ab", "cd"]),
+            lowering_sources_sha256(&["a", "bcd"]),
+        );
+
+        // Multi-block input (>128 bytes) exercises multi-chunk compression and 56-byte padding boundary handling.
+        let long = "x".repeat(200);
+        let first = lowering_sources_sha256(&[long.as_str()]);
+        let second = lowering_sources_sha256(&[&format!("{long}\n#[cfg(test)]\nmod ignored {{}}\n")]);
+        assert_ne!(first, second);
+        let with_newline = lowering_sources_sha256(&[&format!("{long}\n")]);
+        assert_eq!(with_newline, second);
+    }
 }

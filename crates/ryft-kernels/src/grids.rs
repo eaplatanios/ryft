@@ -271,6 +271,22 @@ impl Grid {
         self.axes.iter().map(|axis| axis.extent().value()).collect()
     }
 
+    /// Returns the number of parallel coordinate tuples in this grid, or [`None`] when any axis is dynamic. An empty
+    /// axis, including a sequential one, gives a count of zero, and a rank-0 grid has a count of one.
+    pub fn parallel_count(&self) -> Option<usize> {
+        let mut empty = false;
+        let mut count = 1usize;
+        for axis in &self.axes {
+            let extent = axis.extent().value()?;
+            empty |= extent == 0;
+            if axis.execution() == GridExecution::Parallel && extent > 0 {
+                // `Grid::new` checked that the product of all nonzero static extents fits in `usize`.
+                count *= extent;
+            }
+        }
+        Some(if empty { 0 } else { count })
+    }
+
     /// Returns the grid axis at `index`. Negative indices count from the end according to the [`Axis`] rules.
     ///
     /// # Errors
@@ -829,6 +845,23 @@ mod tests {
         let variable = DimensionVariable::new("rows", DimensionBounds::non_negative(Some(4)).unwrap());
         let dynamic_grid = Grid::new(vec![GridAxis::parallel(variable), GridAxis::parallel(3)]).unwrap();
         assert_eq!(dynamic_grid.static_extents(), None);
+    }
+
+    #[test]
+    fn test_grid_parallel_count() {
+        assert_eq!(Grid::empty().parallel_count(), Some(1));
+
+        let grid = Grid::new(vec![GridAxis::parallel(2), GridAxis::sequential(3), GridAxis::parallel(4)]).unwrap();
+        assert_eq!(grid.parallel_count(), Some(8));
+
+        // Both parallel and sequential empty axes yield zero programs, even after a large parallel prefix.
+        for empty in [GridAxis::parallel(0), GridAxis::sequential(0)] {
+            let grid = Grid::new(vec![GridAxis::parallel(32_768), GridAxis::parallel(65_536), empty]).unwrap();
+            assert_eq!(grid.parallel_count(), Some(0));
+        }
+        let dynamic = DimensionVariable::new("rows", DimensionBounds::non_negative(Some(4)).unwrap());
+        let grid = Grid::new(vec![GridAxis::parallel(0), GridAxis::parallel(dynamic)]).unwrap();
+        assert_eq!(grid.parallel_count(), None);
     }
 
     #[test]
