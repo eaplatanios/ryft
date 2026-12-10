@@ -2622,7 +2622,7 @@ pub(crate) mod tests {
         session_with_remote_devices, shard_values, test_compilation_options, values_from_bytes, values_to_bytes,
     };
     use crate::{
-        ArrayCompilationTracer, CompilationOptions, Constant, KernelCustomCallError, KernelExecutionFacts,
+        ArrayCompilationTracer, CompilationOptions, Constant, KernelCallError, KernelExecutionFacts,
         LogicalMeshExtension, LoweredProgram, OpenDimensions, Operation, PRINT_CUSTOM_CALL_TARGET, Reference,
         RetainedArray, RuntimeError, RuntimeExtension, RuntimeExtensions, RuntimeProvider, RuntimeRequirement,
         SessionError, ShardingExtension, StatefulCompiledFunction, compile, compile_statefully, stage,
@@ -5430,14 +5430,14 @@ pub(crate) mod tests {
         let message = "cross-process kernel execution requires a qualified collective ordering and completion contract";
         assert!(matches!(
             session.prepare_execution_resources(&program),
-            Err(Error::KernelCall(KernelCustomCallError::Invalid { message: actual })) if actual == message,
+            Err(Error::KernelCall(KernelCallError::Invalid { message: actual })) if actual == message,
         ));
 
         // An execution on a mesh of another process is rejected before it reaches resharding, donation, or PJRT
         // execution.
         assert!(matches!(
             session.execute_async_using_arrays(&program, vec![input]),
-            Err(Error::KernelCall(KernelCustomCallError::Invalid { message: actual })) if actual == message,
+            Err(Error::KernelCall(KernelCallError::Invalid { message: actual })) if actual == message,
         ));
     }
 

@@ -5,14 +5,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
 use ryft_core::{
     ArrayAddressing, Device, DeviceMesh, Execution, ReferenceCompletion, ReferenceCompletionBackend, Typed,
 };
 use ryft_pjrt::{Client, Execution as PjrtExecution, ExecutionFence, KeyValueStore};
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
-use crate::kernels::KernelCustomCallError;
+use crate::kernels::KernelCallError;
 use crate::kernels::aot::{KernelAotError, LoadedKernel};
 use crate::kernels::staging::KernelExecutionFacts;
 use crate::{Array, DistributedRuntime, Error, FromPjrt};
@@ -85,7 +86,7 @@ pub enum DistributedKernelError {
 
     /// Live local participant admission failed.
     #[error(transparent)]
-    CustomCall(#[from] KernelCustomCallError),
+    CustomCall(#[from] KernelCallError),
 }
 
 impl From<serde_json::Error> for DistributedKernelError {
@@ -766,17 +767,17 @@ impl Drop for KernelCompletion {
 }
 
 /// Rejects participant sets without a qualified collective completion contract before any native submission.
-pub fn validate_kernel_participants(client: &Client<'_>, mesh: &DeviceMesh) -> Result<(), KernelCustomCallError> {
+pub fn validate_kernel_participants(client: &Client<'_>, mesh: &DeviceMesh) -> Result<(), KernelCallError> {
     let process = client.process_index()?;
     if mesh.devices().iter().any(|device| device.process_index() != process) {
-        return Err(KernelCustomCallError::Invalid {
+        return Err(KernelCallError::Invalid {
             message: "cross-process kernel execution requires a qualified collective ordering and completion contract"
                 .to_owned(),
         });
     }
     let addressable = client.addressable_devices()?.iter().map(Device::from_pjrt).collect::<Result<Vec<_>, _>>()?;
     if mesh.devices().iter().any(|device| !addressable.contains(device)) {
-        return Err(KernelCustomCallError::Invalid {
+        return Err(KernelCallError::Invalid {
             message: "kernel execution requires every mesh device to be addressable by the submitting client"
                 .to_owned(),
         });
@@ -1265,7 +1266,7 @@ mod tests {
         let expected =
             "cross-process kernel execution requires a qualified collective ordering and completion contract";
         assert!(matches!(validate_kernel_participants(client, &mesh),
-            Err(KernelCustomCallError::Invalid { message }) if message == expected));
+            Err(KernelCallError::Invalid { message }) if message == expected));
     }
 
     #[test]
@@ -1278,6 +1279,6 @@ mod tests {
         .unwrap();
         let expected = "kernel execution requires every mesh device to be addressable by the submitting client";
         assert!(matches!(validate_kernel_participants(client, &mesh),
-            Err(KernelCustomCallError::Invalid { message }) if message == expected));
+            Err(KernelCallError::Invalid { message }) if message == expected));
     }
 }

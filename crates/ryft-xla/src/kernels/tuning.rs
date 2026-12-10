@@ -25,9 +25,7 @@ use crate::execution::validate_input_type;
 use crate::kernels::staging::{
     KernelCompilerBinding, KernelExecutionFacts, KernelExtension, KernelTarget, kernel_program,
 };
-use crate::kernels::{
-    KernelCustomCallAdapter, KernelCustomCallError, unbound_kernel_axis_message, validate_kernel_sharding,
-};
+use crate::kernels::{KernelCallError, KernelCustomCallAdapter, unbound_kernel_axis_message, validate_kernel_sharding};
 use crate::{
     Array, CompilationOptions, CompiledProgram, Error, ExtentBucketing, FeedbackDirectedProfile,
     RaggedDotLoweringStrategy, Session, Type, with_input_shardings,
@@ -73,7 +71,7 @@ pub enum KernelTuningError {
 
     /// Kernel custom call construction or validation failed.
     #[error(transparent)]
-    CustomCall(#[from] KernelCustomCallError),
+    CustomCall(#[from] KernelCallError),
 
     /// Persistent storage failed checksum, envelope, or filesystem validation.
     #[error(transparent)]
@@ -768,7 +766,7 @@ impl SessionKernelTuningRunner {
                 true
             });
         if !unchanged || !remaining.is_empty() {
-            return Err(KernelCustomCallError::Invalid {
+            return Err(KernelCallError::Invalid {
                 message:
                     "selected kernel compiler or custom call adapter configuration changed after request construction"
                         .to_owned(),
@@ -815,8 +813,7 @@ impl SessionKernelTuningRunner {
 }
 
 /// Type-erased factory constructing a [`KernelCompilerBinding`] for one candidate [`KernelSchedule`].
-type BindingFactory =
-    Box<dyn Fn(&KernelSchedule, usize) -> Result<KernelCompilerBinding, KernelCustomCallError> + Send>;
+type BindingFactory = Box<dyn Fn(&KernelSchedule, usize) -> Result<KernelCompilerBinding, KernelCallError> + Send>;
 
 /// Lazy seed input generator evaluated during candidate preparation, and retried until seeds materialize cleanly.
 type SeedGenerator = Box<dyn FnMut(&Session) -> Result<Vec<Array>, Error> + Send>;
@@ -924,7 +921,7 @@ where
 struct SharedKernelTarget<T>(Arc<T>);
 
 impl<T: KernelTarget> KernelTarget for SharedKernelTarget<T> {
-    fn admit_execution(&self, facts: &KernelExecutionFacts) -> Result<(), KernelCustomCallError> {
+    fn admit_execution(&self, facts: &KernelExecutionFacts) -> Result<(), KernelCallError> {
         self.0.admit_execution(facts)
     }
 }
@@ -938,7 +935,7 @@ where
     Extension: PortableKernelExtension,
     E: KernelCustomCallAdapter<Output, Extension>,
 {
-    fn configuration_key(&self) -> Result<Vec<u8>, KernelCustomCallError> {
+    fn configuration_key(&self) -> Result<Vec<u8>, KernelCallError> {
         self.0.configuration_key()
     }
 
@@ -946,7 +943,7 @@ where
         &self,
         kernel: &VerifiedKernel<'_, Extension>,
         output: &Output,
-    ) -> Result<ryft_core::CustomCallOperation, KernelCustomCallError> {
+    ) -> Result<ryft_core::CustomCallOperation, KernelCallError> {
         self.0.custom_call(kernel, output)
     }
 }
@@ -989,10 +986,10 @@ fn validate_tuning_progress(
 
 /// Validates explicit [`CompilationOptions::input_shardings`] before auto-axis stripping so top-level kernel tuning
 /// rejects partitioned, unconstrained, or unreduced overrides across `Auto`, `Explicit`, and `Manual` mesh axes alike.
-fn validate_kernel_sharding_overrides(shardings: &[Sharding]) -> Result<(), KernelCustomCallError> {
+fn validate_kernel_sharding_overrides(shardings: &[Sharding]) -> Result<(), KernelCallError> {
     for (index, sharding) in shardings.iter().enumerate() {
         if !sharding.unreduced_axes().is_empty() || !sharding.reduced_axes().is_empty() {
-            return Err(KernelCustomCallError::Invalid {
+            return Err(KernelCallError::Invalid {
                 message: format!("kernel input {index} carries a pending reduction, which a kernel cannot complete"),
             });
         }
@@ -1002,7 +999,7 @@ fn validate_kernel_sharding_overrides(shardings: &[Sharding]) -> Result<(), Kern
                 ShardingDimension::Replicated => {}
                 ShardingDimension::Sharded(names) => axes.extend(names.iter().cloned()),
                 ShardingDimension::Unconstrained => {
-                    return Err(KernelCustomCallError::Invalid {
+                    return Err(KernelCallError::Invalid {
                         message: format!(
                             "kernel input {index} has an unconstrained dimension placement, so it is not known to be \
                              a local shard",
@@ -1012,7 +1009,7 @@ fn validate_kernel_sharding_overrides(shardings: &[Sharding]) -> Result<(), Kern
             }
         }
         if let Some(axis) = axes.iter().next() {
-            return Err(KernelCustomCallError::Invalid { message: unbound_kernel_axis_message(index, axis) });
+            return Err(KernelCallError::Invalid { message: unbound_kernel_axis_message(index, axis) });
         }
     }
     Ok(())
@@ -1092,9 +1089,9 @@ fn compute_session_tuning_environment(
     Ok(encoded)
 }
 
-/// Returns the [`KernelCustomCallError`] that `error` carries, which is either the payload of [`Error::KernelCall`] or
+/// Returns the [`KernelCallError`] that `error` carries, which is either the payload of [`Error::KernelCall`] or
 /// a payload that a callback wrapped with [`Error::custom`].
-fn kernel_call_error(error: &Error) -> Option<&KernelCustomCallError> {
+fn kernel_call_error(error: &Error) -> Option<&KernelCallError> {
     match error {
         Error::KernelCall(error) => Some(error),
         error => error.downcast_custom(),
@@ -1104,12 +1101,12 @@ fn kernel_call_error(error: &Error) -> Option<&KernelCustomCallError> {
 /// Maps an XLA [`Error`] from lowering or candidate compilation into [`KernelTuningError`].
 fn map_xla_error(error: Error) -> KernelTuningError {
     match kernel_call_error(&error) {
-        Some(KernelCustomCallError::Compiler(inner)) => KernelTuningError::Compiler { message: inner.to_string() },
+        Some(KernelCallError::Compiler(inner)) => KernelTuningError::Compiler { message: inner.to_string() },
         Some(
-            error @ (KernelCustomCallError::Definition(_)
-            | KernelCustomCallError::Verification(_)
-            | KernelCustomCallError::Invalid { .. }
-            | KernelCustomCallError::UnsupportedEffect { .. }),
+            error @ (KernelCallError::Definition(_)
+            | KernelCallError::Verification(_)
+            | KernelCallError::Invalid { .. }
+            | KernelCallError::UnsupportedEffect { .. }),
         ) => KernelTuningError::CustomCall(error.clone()),
         _ => KernelTuningError::Compiler { message: error.to_string() },
     }
@@ -1120,10 +1117,10 @@ fn map_xla_error(error: Error) -> KernelTuningError {
 fn map_execution_error(error: Error) -> KernelTuningError {
     match kernel_call_error(&error) {
         Some(
-            error @ (KernelCustomCallError::Definition(_)
-            | KernelCustomCallError::Verification(_)
-            | KernelCustomCallError::Invalid { .. }
-            | KernelCustomCallError::UnsupportedEffect { .. }),
+            error @ (KernelCallError::Definition(_)
+            | KernelCallError::Verification(_)
+            | KernelCallError::Invalid { .. }
+            | KernelCallError::UnsupportedEffect { .. }),
         ) => KernelTuningError::CustomCall(error.clone()),
         _ => KernelTuningError::Execution { message: error.to_string() },
     }
@@ -1201,7 +1198,7 @@ mod tests {
     struct Target;
 
     impl KernelTarget for Target {
-        fn admit_execution(&self, facts: &KernelExecutionFacts) -> Result<(), KernelCustomCallError> {
+        fn admit_execution(&self, facts: &KernelExecutionFacts) -> Result<(), KernelCallError> {
             let _ = facts;
             Ok(())
         }
@@ -1211,7 +1208,7 @@ mod tests {
     struct Adapter(u8);
 
     impl KernelCustomCallAdapter<()> for Adapter {
-        fn configuration_key(&self) -> Result<Vec<u8>, KernelCustomCallError> {
+        fn configuration_key(&self) -> Result<Vec<u8>, KernelCallError> {
             Ok(vec![self.0])
         }
 
@@ -1219,7 +1216,7 @@ mod tests {
             &self,
             kernel: &VerifiedKernel<'_>,
             output: &(),
-        ) -> Result<CustomCallOperation, KernelCustomCallError> {
+        ) -> Result<CustomCallOperation, KernelCallError> {
             let _ = (kernel, output);
             Ok(CustomCallOperation::new("fixture", vec![]))
         }
@@ -1394,7 +1391,7 @@ mod tests {
     }
 
     impl KernelCustomCallAdapter<()> for DynamicAdapter {
-        fn configuration_key(&self) -> Result<Vec<u8>, KernelCustomCallError> {
+        fn configuration_key(&self) -> Result<Vec<u8>, KernelCallError> {
             Ok(vec![self.tag.load(Ordering::SeqCst)])
         }
 
@@ -1402,7 +1399,7 @@ mod tests {
             &self,
             kernel: &VerifiedKernel<'_>,
             output: &(),
-        ) -> Result<CustomCallOperation, KernelCustomCallError> {
+        ) -> Result<CustomCallOperation, KernelCallError> {
             let _ = output;
             let operation = kernel.definition().operation();
             let output_types = operation
@@ -1510,11 +1507,11 @@ mod tests {
     fn test_map_xla_error() {
         // A kernel custom call error is classified the same way whether it arrives in its own variant or as the
         // payload of a custom error.
-        let invalid = KernelCustomCallError::Invalid { message: "invalid launch payload".into() };
-        let unsupported = KernelCustomCallError::UnsupportedEffect { effect: EffectClass::OrderedIo };
-        let compiler = KernelCustomCallError::Compiler(Arc::new(std::io::Error::other("compiler failure")));
-        let payload = KernelCustomCallError::from(serde_json::from_str::<u8>("x").unwrap_err());
-        for wrap in [Error::from as fn(KernelCustomCallError) -> Error, Error::custom] {
+        let invalid = KernelCallError::Invalid { message: "invalid launch payload".into() };
+        let unsupported = KernelCallError::UnsupportedEffect { effect: EffectClass::OrderedIo };
+        let compiler = KernelCallError::Compiler(Arc::new(std::io::Error::other("compiler failure")));
+        let payload = KernelCallError::from(serde_json::from_str::<u8>("x").unwrap_err());
+        for wrap in [Error::from as fn(KernelCallError) -> Error, Error::custom] {
             assert_eq!(map_xla_error(wrap(invalid.clone())), KernelTuningError::CustomCall(invalid.clone()));
             assert_eq!(map_xla_error(wrap(unsupported.clone())), KernelTuningError::CustomCall(unsupported.clone()));
             assert_eq!(
@@ -1535,10 +1532,10 @@ mod tests {
 
     #[test]
     fn test_map_execution_error() {
-        let invalid = KernelCustomCallError::Invalid { message: "invalid launch payload".into() };
-        let unsupported = KernelCustomCallError::UnsupportedEffect { effect: EffectClass::OrderedIo };
-        let compiler = KernelCustomCallError::Compiler(Arc::new(std::io::Error::other("compiler failure")));
-        for wrap in [Error::from as fn(KernelCustomCallError) -> Error, Error::custom] {
+        let invalid = KernelCallError::Invalid { message: "invalid launch payload".into() };
+        let unsupported = KernelCallError::UnsupportedEffect { effect: EffectClass::OrderedIo };
+        let compiler = KernelCallError::Compiler(Arc::new(std::io::Error::other("compiler failure")));
+        for wrap in [Error::from as fn(KernelCallError) -> Error, Error::custom] {
             assert_eq!(map_execution_error(wrap(invalid.clone())), KernelTuningError::CustomCall(invalid.clone()));
             assert_eq!(
                 map_execution_error(wrap(unsupported.clone())),
@@ -1991,7 +1988,7 @@ mod tests {
                     &vector_kernel,
                     b"partitioned-input",
                 ),
-                Err(KernelTuningError::CustomCall(KernelCustomCallError::Invalid { message }))
+                Err(KernelTuningError::CustomCall(KernelCallError::Invalid { message }))
                     if message == unbound_kernel_axis_message(0, "x"),
             ));
             let replicated = Sharding::replicated(two_device_mesh.logical_mesh().clone(), 1);
@@ -2471,7 +2468,7 @@ mod tests {
             adapter_drift.store(adapter_tag, Ordering::SeqCst);
             assert!(matches!(
                 runner.tune(&tuner, &AtomicBool::new(false)),
-                Err(KernelTuningError::CustomCall(KernelCustomCallError::Invalid { message }))
+                Err(KernelTuningError::CustomCall(KernelCallError::Invalid { message }))
                     if message
                         == "selected kernel compiler or custom call adapter configuration changed after request construction",
             ));

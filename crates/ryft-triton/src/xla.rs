@@ -9,7 +9,7 @@ use ryft_core::{CustomCallOperation, EffectClass, Typed};
 use ryft_cuda::xla::{CUDA_KERNEL_CUSTOM_CALL_TARGET, CudaKernelCustomCallAdapter};
 use ryft_kernels::VerifiedKernel;
 use ryft_rocm::xla::{ROCM_KERNEL_CUSTOM_CALL_TARGET, RocmKernelCustomCallAdapter};
-use ryft_xla::{KernelCustomCallAdapter, KernelCustomCallError, KernelExecutionFacts, KernelTarget};
+use ryft_xla::{KernelCallError, KernelCustomCallAdapter, KernelExecutionFacts, KernelTarget};
 use sha2::{Digest, Sha256};
 
 use crate::kernels::{Artifact, COMPILER_SCHEMA_VERSION, CompiledKernel, Target};
@@ -21,7 +21,7 @@ use crate::kernels::{Artifact, COMPILER_SCHEMA_VERSION, CompiledKernel, Target};
 pub struct TritonCustomCallAdapter;
 
 impl KernelCustomCallAdapter<CompiledKernel> for TritonCustomCallAdapter {
-    fn configuration_key(&self) -> Result<Vec<u8>, KernelCustomCallError> {
+    fn configuration_key(&self) -> Result<Vec<u8>, KernelCallError> {
         // The legacy label is part of persisted compiler binding identities.
         Ok(format!(
             "Triton embedding 1; compiler schema {COMPILER_SCHEMA_VERSION}; cuda envelope 1 with binary image and effective input layouts; \
@@ -34,16 +34,16 @@ impl KernelCustomCallAdapter<CompiledKernel> for TritonCustomCallAdapter {
         &self,
         kernel: &VerifiedKernel<'_>,
         output: &CompiledKernel,
-    ) -> Result<CustomCallOperation, KernelCustomCallError> {
+    ) -> Result<CustomCallOperation, KernelCallError> {
         let logical = kernel.definition().operation();
         if output.semantic_key() != kernel.definition().semantic_key()? || !logical.prefetch_types().is_empty() {
-            return Err(KernelCustomCallError::Invalid {
+            return Err(KernelCallError::Invalid {
                 message: "triton artifact differs from the specialized kernel definition".into(),
             });
         }
         let types = logical.parameters().iter().map(|parameter| parameter.r#type().into_owned()).collect::<Vec<_>>();
         if output.parameter_types() != types {
-            return Err(KernelCustomCallError::Invalid {
+            return Err(KernelCallError::Invalid {
                 message: "triton parameter types differ from the logical kernel boundary".into(),
             });
         }
@@ -67,7 +67,7 @@ impl KernelCustomCallAdapter<CompiledKernel> for TritonCustomCallAdapter {
 }
 
 impl KernelTarget for Target {
-    fn admit_execution(&self, facts: &KernelExecutionFacts) -> Result<(), KernelCustomCallError> {
+    fn admit_execution(&self, facts: &KernelExecutionFacts) -> Result<(), KernelCallError> {
         let capability = match self {
             Target::Cuda { major, minor } => {
                 if !matches!((*major, *minor), (8, 0) | (12, 1))
@@ -77,7 +77,7 @@ impl KernelTarget for Target {
                     || !facts.has_ffi_extension()
                     || facts.devices().is_empty()
                 {
-                    return Err(KernelCustomCallError::Invalid {
+                    return Err(KernelCallError::Invalid {
                         message:
                             "triton requires a qualified CUDA target and a pinned CUDA 12.9 or 13.4 PJRT FFI platform"
                                 .into(),
@@ -99,7 +99,7 @@ impl KernelTarget for Target {
                     || !facts.has_ffi_extension()
                     || facts.devices().is_empty()
                 {
-                    return Err(KernelCustomCallError::Invalid {
+                    return Err(KernelCallError::Invalid {
                         message: "triton requires a supported AMD target and the HIP 7.17 PJRT FFI platform".into(),
                     });
                 }
@@ -109,7 +109,7 @@ impl KernelTarget for Target {
         if facts.devices().iter().any(|device| {
             device.attributes().get("compute_capability") != Some(&ryft_pjrt::Value::String(capability.clone()))
         }) {
-            return Err(KernelCustomCallError::Invalid {
+            return Err(KernelCallError::Invalid {
                 message: format!("triton requires exact device compute capability `{capability}`"),
             });
         }
@@ -381,7 +381,7 @@ mod tests {
                 }
             }
             assert!(matches!(TritonCustomCallAdapter.custom_call(&changed, &compiled),
-                Err(KernelCustomCallError::Invalid { message })
+                Err(KernelCallError::Invalid { message })
                     if message == "triton artifact differs from the specialized kernel definition"));
         }
     }
@@ -504,13 +504,11 @@ mod tests {
             target.admit_execution(&facts(version, true)).unwrap();
         }
         let result = Target::Cuda { major: 8, minor: 0 }.admit_execution(&facts("cuda 13040", true));
-        assert!(matches!(result, Err(KernelCustomCallError::Invalid { message })
+        assert!(matches!(result, Err(KernelCallError::Invalid { message })
             if message == "triton requires exact device compute capability `8.0`"));
         for (version, ffi) in [("cuda 13040", false), ("cuda 13020", true), ("cuda 12080", true)] {
-            assert!(
-                matches!(target.admit_execution(&facts(version, ffi)), Err(KernelCustomCallError::Invalid { message })
-                if message == "triton requires a qualified CUDA target and a pinned CUDA 12.9 or 13.4 PJRT FFI platform")
-            );
+            assert!(matches!(target.admit_execution(&facts(version, ffi)), Err(KernelCallError::Invalid { message })
+                if message == "triton requires a qualified CUDA target and a pinned CUDA 12.9 or 13.4 PJRT FFI platform"));
         }
     }
 
@@ -532,10 +530,10 @@ mod tests {
         let target = Target::Rocm { architecture: "gfx942".into() };
         target.admit_execution(&facts("rocm 71726434", "gfx942")).unwrap();
         let result = target.admit_execution(&facts("rocm 71726434", "gfx90a"));
-        assert!(matches!(result, Err(KernelCustomCallError::Invalid { message })
+        assert!(matches!(result, Err(KernelCallError::Invalid { message })
             if message == "triton requires exact device compute capability `gfx942`"));
         let result = target.admit_execution(&facts("rocm 71399004", "gfx942"));
-        assert!(matches!(result, Err(KernelCustomCallError::Invalid { message })
+        assert!(matches!(result, Err(KernelCallError::Invalid { message })
             if message == "triton requires a supported AMD target and the HIP 7.17 PJRT FFI platform"));
     }
 }

@@ -14,8 +14,8 @@ use ryft_mlir::Error as MlirError;
 use ryft_pjrt::Error as PjrtError;
 
 use crate::{
-    ArrayError, CompilationError, DistributedKernelError, ExecutionError, ExportError, KernelAotError,
-    KernelCustomCallError, KernelTuningError, LoweringError, RuntimeError, SessionError,
+    ArrayError, CompilationError, DistributedKernelError, ExecutionError, ExportError, KernelAotError, KernelCallError,
+    KernelTuningError, LoweringError, RuntimeError, SessionError,
 };
 
 /// Represents errors that can occur in the Ryft XLA backend. This type groups errors such as [`ArrayError`] and
@@ -50,7 +50,7 @@ pub enum Error {
     Kernel(#[from] KernelError),
 
     #[error("{0}")]
-    KernelCall(#[from] KernelCustomCallError),
+    KernelCall(#[from] KernelCallError),
 
     #[error("{0}")]
     KernelTuning(#[from] KernelTuningError),
@@ -367,7 +367,7 @@ mod tests {
             Error::SizeLimitExceeded { message: "too large".into() },
         );
 
-        let invalid_kernel_call = || KernelCustomCallError::Invalid { message: "invalid launch payload".into() };
+        let invalid_kernel_call = || KernelCallError::Invalid { message: "invalid launch payload".into() };
         let kernel = Error::from(invalid_kernel_call());
         assert_eq!(kernel, Error::from(invalid_kernel_call()));
         assert_eq!(hash(&kernel), hash(&Error::from(invalid_kernel_call())));
@@ -390,7 +390,7 @@ mod tests {
         assert_ne!(distributed, participant(2));
 
         // Opaque sources retain their identity across a clone.
-        let compiler = || Error::from(KernelCustomCallError::Compiler(Arc::new(io::Error::other("compiler failure"))));
+        let compiler = || Error::from(KernelCallError::Compiler(Arc::new(io::Error::other("compiler failure"))));
         let original = compiler();
         assert_eq!(original, original.clone());
         assert_eq!(hash(&original), hash(&original.clone()));
@@ -567,7 +567,7 @@ mod tests {
         assert_eq!(error, ProgramError::from(backend));
         assert_ne!(error, ProgramError::from(Error::from(io::Error::other("I/O failure"))));
 
-        let backend = Error::from(KernelCustomCallError::Invalid { message: "invalid launch payload".into() });
+        let backend = Error::from(KernelCallError::Invalid { message: "invalid launch payload".into() });
         let error = ProgramError::from(backend.clone());
         assert_eq!(error.downcast_custom::<Error>(), Some(&backend));
         assert_eq!(error.to_string(), "invalid kernel custom call: invalid launch payload");

@@ -54,7 +54,7 @@ pub use execution::{ExecutionArguments, ExecutionError};
 pub use export::{ExportError, ExportOptions, ExportedFunction};
 pub use kernels::{
     CompiledKernel, DistributedKernel, DistributedKernelError, DistributedKernelOptions, KernelAotBundle,
-    KernelAotError, KernelCompilationReport, KernelCompilerBinding, KernelCustomCallAdapter, KernelCustomCallError,
+    KernelAotError, KernelCallError, KernelCompilationReport, KernelCompilerBinding, KernelCustomCallAdapter,
     KernelDeviceFacts, KernelExecutionFacts, KernelExtension, KernelOperation, KernelTarget, KernelTuner,
     KernelTuningBudget, KernelTuningError, KernelTuningRequest, KernelTuningResult, KernelTuningRunner, LoadedKernel,
     SessionKernelTuningRunner, stage_kernel, stage_kernel_with_fallback, stage_kernel_with_jvp,

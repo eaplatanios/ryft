@@ -11,7 +11,7 @@ use ryft_pjrt::Execution;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::kernels::KernelCustomCallError;
+use crate::kernels::KernelCallError;
 use crate::kernels::staging::{KernelCompilerBinding, KernelExecutionFacts, stage_kernel};
 use crate::{
     Array, CompilationAnalysis, CompilationOptions, CompiledProgram, Error, Session, Type, encode_bounded_metadata,
@@ -40,7 +40,7 @@ pub enum KernelAotError {
 
     /// Custom call construction failed.
     #[error(transparent)]
-    CustomCall(#[from] KernelCustomCallError),
+    CustomCall(#[from] KernelCallError),
 
     /// Existing XLA compilation, persistence, or runtime checks failed.
     #[error(transparent)]
@@ -446,11 +446,11 @@ impl LoadedKernel {
     /// Rejects external effects which cannot be rolled back by discarding functional outputs.
     pub(crate) fn validate_distributed_effects(&self) -> Result<(), KernelAotError> {
         if self.effects.has_explicit_ordered_state() {
-            return Err(KernelCustomCallError::UnsupportedEffect { effect: EffectClass::OrderedState }.into());
+            return Err(KernelCallError::UnsupportedEffect { effect: EffectClass::OrderedState }.into());
         }
         for effect in self.effects.classes() {
             if !matches!(effect, EffectClass::OrderedAssertion | EffectClass::OrderedState) {
-                return Err(KernelCustomCallError::UnsupportedEffect { effect }.into());
+                return Err(KernelCallError::UnsupportedEffect { effect }.into());
             }
         }
         Ok(())
@@ -863,7 +863,7 @@ pub(crate) mod tests {
             loaded.effects = Effects::new(EffectClasses::single(effect), vec![]).unwrap().summary();
             assert!(matches!(
                 loaded.validate_distributed_effects(),
-                Err(KernelAotError::CustomCall(KernelCustomCallError::UnsupportedEffect { effect: actual }))
+                Err(KernelAotError::CustomCall(KernelCallError::UnsupportedEffect { effect: actual }))
                     if actual == effect,
             ));
         }

@@ -33,7 +33,7 @@ use crate::lowering::programs::{
 };
 use crate::lowering::rules::LoweringRules;
 use crate::{
-    ArrayTypeExtension, Constant, Error, KernelCustomCallError, KernelExecutionFacts, LoweringError, LoweringOptions,
+    ArrayTypeExtension, Constant, Error, KernelCallError, KernelExecutionFacts, LoweringError, LoweringOptions,
     OpShardingExtension, Operation, ProgramLoweringExtension, RetainedArray, Session, Type, Value,
 };
 
@@ -507,8 +507,7 @@ impl Session {
         let kernel_compiler_binding =
             options.kernel_compiler_binding().or_else(|| self.compilation_options().kernel_compiler_binding());
         let selected = select_kernels(program, kernel_compiler_binding, || {
-            let target =
-                self.target().map_err(|error| KernelCustomCallError::Invalid { message: error.to_string() })?;
+            let target = self.target().map_err(|error| KernelCallError::Invalid { message: error.to_string() })?;
             KernelExecutionFacts::from_target(target, options.mesh())
         })?;
         let program = selected.as_ref().unwrap_or(program);
