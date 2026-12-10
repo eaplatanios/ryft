@@ -1,4 +1,4 @@
-use ryft_kernels::kernel;
+use ryft_macros::kernel;
 
 #[kernel(crate = "ryft_kernels", schedule = [1])]
 fn arguments(#[output(data_type = F32, shape = [])] output: &mut Array) {}

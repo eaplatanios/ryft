@@ -308,19 +308,18 @@ pub fn capability(attributes: TokenStream, input: TokenStream) -> TokenStream {
 /// path as `crate = "path"`:
 ///
 /// ```rust,ignore
-/// #[ryft::kernels::kernel]                                           // `ryft` facade (default namespace).
-/// #[ryft::kernel]                                                    // `ryft` facade's top-level re-export.
-/// #[ryft_kernels::kernel(crate = "ryft_kernels")]                    // Direct `ryft-kernels` dependency.
-/// #[kernels_alias::kernel(crate = "kernels_alias")]                  // Renamed `ryft-kernels` dependency.
-/// #[facade_alias::kernels::kernel(crate = "facade_alias::kernels")]  // Renamed `ryft` facade dependency.
+/// #[ryft::kernel]                                           // `ryft` facade (default namespace).
+/// #[ryft_macros::kernel(crate = "ryft_kernels")]            // Direct `ryft-kernels` dependency.
+/// #[ryft_macros::kernel(crate = "kernels_alias")]           // Renamed `ryft-kernels` dependency.
+/// #[facade_alias::kernel(crate = "facade_alias::kernels")]  // Renamed `ryft` facade dependency.
 /// ```
 ///
-/// The macro cannot infer the namespace from the attribute path because a re-exported procedural attribute cannot see
-/// the path through which it was invoked. Relative namespace paths resolve in the module that contains the kernel
-/// function, like the other paths in the kernel (e.g., the element type in `zeros::<T>`). The path always names the
-/// kernel namespace. A stale override that names the core crate (e.g., `crate = "ryft_core"`) is not diagnosed by the
-/// macro and instead fails with unresolved-path errors inside the generated code, the first of which is that
-/// `__private` cannot be found in `ryft_core`.
+/// The macro cannot infer the namespace from the attribute path because a procedural attribute cannot see the path
+/// through which it was invoked. Relative namespace paths resolve in the module that contains the kernel function, like
+/// the other paths in the kernel (e.g., the element type in `zeros::<T>`). The path always names the kernel namespace.
+/// A stale override that names the core crate (e.g., `crate = "ryft_core"`) is not diagnosed by the macro and instead
+/// fails with unresolved-path errors inside the generated code, the first of which is that `__private` cannot be found
+/// in `ryft_core`.
 #[proc_macro_attribute]
 pub fn kernel(attributes: TokenStream, input: TokenStream) -> TokenStream {
     KernelCodeGenerator::generate_kernel_impl(attributes.into(), input.into()).into()

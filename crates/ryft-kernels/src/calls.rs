@@ -829,75 +829,46 @@ impl KernelCallOperation {
         Ok(outputs)
     }
 
+    /// Returns each parameter's outer array input and output positions, in declaration order.
+    /// Read-write parameters occupy both slots. Scalar prefetch inputs follow the parameter inputs.
+    pub fn parameter_slots(&self) -> impl ExactSizeIterator<Item = (Option<usize>, Option<usize>)> {
+        let mut inputs = 0;
+        let mut outputs = 0;
+        self.parameters.iter().map(move |parameter| {
+            let input = (parameter.access != KernelParameterAccess::WriteOnly).then_some(inputs);
+            let output = (parameter.access != KernelParameterAccess::ReadOnly).then_some(outputs);
+            inputs += usize::from(input.is_some());
+            outputs += usize::from(output.is_some());
+            (input, output)
+        })
+    }
+
     /// Returns `(output, input)` alias candidates for read-write parameters, which are local to this operation. The
     /// execution backend must honor its ordinary donation and liveness rules before reusing storage, because these are
     /// not external state slots.
     pub fn aliases(&self) -> Vec<(usize, usize)> {
-        let mut aliases = Vec::new();
-        let mut input = 0;
-        let mut output = 0;
-        for parameter in &self.parameters {
-            match parameter.access {
-                KernelParameterAccess::ReadOnly => input += 1,
-                KernelParameterAccess::WriteOnly => output += 1,
-                KernelParameterAccess::ReadWrite => {
-                    aliases.push((output, input));
-                    input += 1;
-                    output += 1;
-                }
-            }
-        }
-        aliases
+        self.parameter_slots().filter_map(|(input, output)| Some((output?, input?))).collect()
     }
 
     /// Returns typed [`KernelParameterAlias`] descriptors for read-write parameters in parameter order, recording each
     /// parameter's index alongside its outer input and output positions.
     pub fn parameter_aliases(&self) -> Vec<KernelParameterAlias> {
-        let mut aliases = Vec::new();
-        let mut input_index = 0;
-        let mut output_index = 0;
-        for (parameter_index, parameter) in self.parameters.iter().enumerate() {
-            match parameter.access {
-                KernelParameterAccess::ReadOnly => input_index += 1,
-                KernelParameterAccess::WriteOnly => output_index += 1,
-                KernelParameterAccess::ReadWrite => {
-                    aliases.push(KernelParameterAlias::new(parameter_index, input_index, output_index));
-                    input_index += 1;
-                    output_index += 1;
-                }
-            }
-        }
-        aliases
+        self.parameter_slots()
+            .enumerate()
+            .filter_map(|(index, (input, output))| Some(KernelParameterAlias::new(index, input?, output?)))
+            .collect()
     }
 
     /// Returns the position in [`Self::input_types`] of the outer array input contributed by the parameter at
     /// `parameter_index`, or [`None`] when `parameter_index` is out of bounds or names a write-only parameter.
     pub fn parameter_input_index(&self, parameter_index: usize) -> Option<usize> {
-        let parameter = self.parameters.get(parameter_index)?;
-        if parameter.access == KernelParameterAccess::WriteOnly {
-            return None;
-        }
-        Some(
-            self.parameters[..parameter_index]
-                .iter()
-                .filter(|earlier| earlier.access != KernelParameterAccess::WriteOnly)
-                .count(),
-        )
+        self.parameter_slots().nth(parameter_index)?.0
     }
 
     /// Returns the position in [`Self::output_types`] of the outer array result contributed by the parameter at
     /// `parameter_index`, or [`None`] when `parameter_index` is out of bounds or names a read-only parameter.
     pub fn parameter_output_index(&self, parameter_index: usize) -> Option<usize> {
-        let parameter = self.parameters.get(parameter_index)?;
-        if parameter.access == KernelParameterAccess::ReadOnly {
-            return None;
-        }
-        Some(
-            self.parameters[..parameter_index]
-                .iter()
-                .filter(|earlier| earlier.access != KernelParameterAccess::ReadOnly)
-                .count(),
-        )
+        self.parameter_slots().nth(parameter_index)?.1
     }
 
     /// Derives the body access declaration (i.e., the [`KernelBoundaryContract`]) from the parameter metadata without
@@ -2746,6 +2717,23 @@ mod tests {
         .unwrap();
         assert_eq!(operation.aliases(), vec![(1, 1)]);
         assert_eq!(copy_definition().operation().aliases(), vec![]);
+    }
+
+    #[test]
+    fn test_kernel_call_operation_parameter_slots() {
+        let operation = KernelCallOperation::new(
+            Grid::new(vec![]).unwrap(),
+            vec![
+                parameter(KernelParameterAccess::WriteOnly),
+                parameter(KernelParameterAccess::ReadOnly),
+                parameter(KernelParameterAccess::ReadWrite),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            operation.parameter_slots().collect::<Vec<_>>(),
+            vec![(None, Some(0)), (Some(0), None), (Some(1), Some(1)),]
+        );
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use ryft_kernels::kernel;
+use ryft_macros::kernel;
 
 #[kernel(crate = "ryft_kernels")]
 fn duplicate_rank(

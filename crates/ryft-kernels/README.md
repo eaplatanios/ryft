@@ -5,10 +5,10 @@
 
 `ryft-kernels` hosts Ryft's portable kernel subsystem independent of any backend, including the kernel operation
 family, kernel definitions and verification, host interpretation for debugging, serialization, transforms, and the
-`KernelCompiler` interface that native compiler adapters implement. It also re-exports the `#[kernel]` authoring macro,
-which `ryft-macros` defines. Kernel bodies are ordinary [`ryft-core`](../ryft-core) programs built from canonical
-array, dimension, reference, and control flow operations together with the kernel operations of this crate (e.g., tile
-loads and masked memory accesses).
+`KernelCompiler` interface that native compiler adapters implement. The `#[kernel]` authoring macro lives in
+`ryft-macros` and is not re-exported here. Kernel bodies are ordinary [`ryft-core`](../ryft-core) programs built from
+canonical array, dimension, reference, and control flow operations together with the kernel operations of this crate
+(e.g., tile loads and masked memory accesses).
 
 This crate has no native compiler, MLIR, PJRT, CUDA, ROCm, Mosaic, Triton, or XLA dependency. Native compilation and
 execution belong to the adapter crates and the XLA integration. The `ryft` crate re-exports this crate as
@@ -24,7 +24,7 @@ Crates that use the `ryft` facade write `#[ryft::kernel(...)]` without the `crat
 
 ```rust
 use ryft_core::{Array, ArrayType, DataType, Dimension};
-use ryft_kernels::kernel;
+use ryft_macros::kernel;
 
 #[kernel(crate = "ryft_kernels", requires = left.shape()[0] == right.shape()[0])]
 fn tiled_add(

@@ -36,7 +36,8 @@
 
 use std::num::NonZeroUsize;
 
-use ryft_core::{ArrayIrType, Effects, EffectsSummary, Operation};
+use ryft_core::{ArrayIrType, EffectClasses, Effects, EffectsSummary, Operation};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::calls::KernelDefinition;
@@ -76,6 +77,61 @@ pub enum KernelCompilationError<E: std::error::Error> {
 
     #[error(transparent)]
     Compiler(E),
+}
+
+/// Admission failures shared by compiler adapters. Tool invocation failures retain their adapter-specific error.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum KernelAdmissionError {
+    #[error("unsupported kernel operation `{operation}`: {reason}")]
+    Unsupported { operation: &'static str, reason: String },
+
+    #[error("kernel compiler is unavailable: {message}")]
+    Unavailable { message: String },
+
+    #[error("kernel compiler is incompatible: {message}")]
+    Incompatible { message: String },
+}
+
+impl KernelAdmissionError {
+    /// Attributes this admission failure to the adapter and capability that implement the compiler contract.
+    pub fn into_compilation_error<E: std::error::Error>(
+        self,
+        owner: &str,
+        capability: &str,
+    ) -> KernelCompilationError<E> {
+        match self {
+            Self::Unsupported { operation, reason } => KernelCompilationError::Unsupported {
+                owner: owner.into(),
+                operation,
+                requested: reason,
+                capability: capability.into(),
+            },
+            Self::Unavailable { message } => KernelCompilationError::Unavailable { message },
+            Self::Incompatible { message } => KernelCompilationError::Incompatible { message },
+        }
+    }
+}
+
+/// Hexadecimal SHA-256 digest of the normalized non-test sources of `ryft-kernels` that define and validate portable
+/// kernel calls, grids, indexing, mappings, initialization, memory, serialization, transforms, and compilation.
+pub const KERNEL_ADMISSION_SHA256: &str = env!("RYFT_KERNELS_ADMISSION_SHA256");
+
+/// Fingerprints [`KERNEL_ADMISSION_SHA256`] together with the ordered source digests or components of a compiler
+/// adapter.
+///
+/// Each component is preceded by its byte length. Editing any covered production source file invalidates the compiler
+/// configuration even when the definition of a particular kernel is unchanged, without retaining raw source text in
+/// binary `.rodata` or invalidating persisted records on unit-test edits. Dependencies outside `ryft-kernels` (e.g.,
+/// type rules in `ryft-core`) and separately identified native tools have their own contracts.
+pub fn kernel_lowering_sha256(components: &[&str]) -> String {
+    let mut hash = Sha256::new();
+    hash.update((KERNEL_ADMISSION_SHA256.len() as u64).to_le_bytes());
+    hash.update(KERNEL_ADMISSION_SHA256.as_bytes());
+    for component in components {
+        hash.update((component.len() as u64).to_le_bytes());
+        hash.update(component.as_bytes());
+    }
+    hex::encode(hash.finalize())
 }
 
 /// Optional compilation hints that preserve kernel results. Absence leaves the choice to the adapter.
@@ -207,6 +263,16 @@ impl<'o, Extension: Operation<Type = ArrayIrType>> VerifiedKernel<'o, Extension>
         self.definition
     }
 
+    /// Returns the observable effects of the verified call boundary, excluding its body.
+    ///
+    /// Qualification checks the selected windows by a static tiling proof or by enumerating the concrete grid. It
+    /// discharges the staging budget check. The call still declares any checks of the mapping program, grid, or
+    /// windows that its types do not prove total. An adapter replacing the call must preserve these checks or reject
+    /// them, independently of any assertion in the body.
+    pub fn boundary_effects(&self) -> EffectClasses {
+        self.definition.operation().effect_classes(true)
+    }
+
     /// Returns the observable effects of one application of the verified definition, which is the summary for every
     /// consumer that replaces the call after verifying it (e.g., a backend that builds a custom call). They are the
     /// [`KernelDefinition::effects`] without the assertion that the call declares only because static qualification
@@ -215,9 +281,7 @@ impl<'o, Extension: Operation<Type = ArrayIrType>> VerifiedKernel<'o, Extension>
     /// mappings, the scalar prefetch conversions, the launch-time grid and window checks, and the body are observable
     /// at every launch and remain.
     pub fn effects(&self) -> EffectsSummary {
-        Effects::explicit(self.definition.operation().effect_classes(true))
-            .summary()
-            .union(self.definition.body().effects())
+        Effects::explicit(self.boundary_effects()).summary().union(self.definition.body().effects())
     }
 
     /// Admits and compiles this verified kernel for the requested target, options, and schedule by delegating to
@@ -485,6 +549,58 @@ mod tests {
     }
 
     #[test]
+    fn test_kernel_admission_error_into_compilation_error() {
+        let unsupported = KernelAdmissionError::Unsupported {
+            operation: KERNEL_CALL_OPERATION_NAME,
+            reason: "scalar arrays".to_owned(),
+        };
+        assert_eq!(
+            unsupported.to_string(),
+            format!("unsupported kernel operation `{KERNEL_CALL_OPERATION_NAME}`: scalar arrays")
+        );
+        assert_eq!(
+            unsupported.into_compilation_error::<Infallible>("TestCompiler", "array support"),
+            KernelCompilationError::Unsupported {
+                owner: "TestCompiler".to_owned(),
+                operation: KERNEL_CALL_OPERATION_NAME,
+                requested: "scalar arrays".to_owned(),
+                capability: "array support".to_owned(),
+            },
+        );
+        let unavailable = KernelAdmissionError::Unavailable { message: "tool missing".to_owned() };
+        assert_eq!(unavailable.to_string(), "kernel compiler is unavailable: tool missing");
+        assert_eq!(
+            unavailable.into_compilation_error::<Infallible>("TestCompiler", "array support"),
+            KernelCompilationError::Unavailable { message: "tool missing".to_owned() },
+        );
+        let incompatible = KernelAdmissionError::Incompatible { message: "schema 2".to_owned() };
+        assert_eq!(incompatible.to_string(), "kernel compiler is incompatible: schema 2");
+        assert_eq!(
+            incompatible.into_compilation_error::<Infallible>("TestCompiler", "array support"),
+            KernelCompilationError::Incompatible { message: "schema 2".to_owned() },
+        );
+    }
+
+    #[test]
+    fn test_kernel_lowering_sha256() {
+        assert_eq!(KERNEL_ADMISSION_SHA256.len(), 64);
+        assert_eq!(hex::decode(KERNEL_ADMISSION_SHA256).unwrap().len(), 32);
+        let fingerprint = kernel_lowering_sha256(&["load", "store"]);
+        assert_eq!(fingerprint.len(), 64);
+        assert_eq!(hex::decode(&fingerprint).unwrap().len(), 32);
+        assert_eq!(fingerprint, kernel_lowering_sha256(&["load", "store"]));
+        assert_ne!(fingerprint, kernel_lowering_sha256(&["store", "load"]));
+        assert_ne!(fingerprint, kernel_lowering_sha256(&["loadstore"]));
+        // A producer predating the shared window proof used only its own length-prefixed components.
+        let mut historical = Sha256::new();
+        for component in ["load", "store"] {
+            historical.update((component.len() as u64).to_le_bytes());
+            historical.update(component);
+        }
+        assert_ne!(fingerprint, hex::encode(historical.finalize()));
+    }
+
+    #[test]
     fn test_kernel_schedule() {
         let default = KernelSchedule::default();
         let scheduled = default.with_maximum_scratch_bytes(0);
@@ -619,6 +735,39 @@ mod tests {
         let definition = definition(true);
         let borrowed = VerifiedKernel::new(&definition, 1).unwrap().definition();
         assert!(std::ptr::eq(borrowed, &definition));
+    }
+
+    #[test]
+    fn test_verified_kernel_boundary_effects() {
+        let trivial = definition(true);
+        assert_eq!(VerifiedKernel::new(&trivial, 1).unwrap().boundary_effects(), EffectClasses::NONE);
+
+        // Coordinate product `c * (1 - c)` on `{0, 1}` is always zero when enumerated, yet its non-affine mapping
+        // expression still carries an unproven runtime bounds assertion on the call boundary.
+        let coordinate = MappingExpression::GridCoordinate(0);
+        let call = mapped_call(
+            Grid::new(vec![GridAxis::sequential(2usize)]).unwrap(),
+            vec![(
+                ArrayType::new_static(DataType::I32, [2]),
+                KernelParameterAccess::ReadWrite,
+                ParameterWindow::ElementStarts {
+                    block_shape: vec![2],
+                    boundary: BoundaryPolicy::InBounds,
+                    starts: vec![coordinate.clone() * (MappingExpression::Constant(1) - coordinate)],
+                },
+            )],
+            vec![],
+        )
+        .unwrap();
+        let bounded: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+            references[0].write(&references[0].read()?)?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            VerifiedKernel::new(&bounded, 2).unwrap().boundary_effects(),
+            EffectClasses::single(EffectClass::OrderedAssertion),
+        );
     }
 
     #[test]

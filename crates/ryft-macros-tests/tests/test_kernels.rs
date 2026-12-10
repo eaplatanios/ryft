@@ -4,6 +4,9 @@
 extern crate ryft_core as core_alias;
 extern crate ryft_kernels as kernels_alias;
 
+use indoc::indoc;
+use pretty_assertions::assert_eq;
+
 use core_alias::{
     Abs, AddOperation, Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayType, Atan2, Ceil,
     Compare, ComparisonDirection, Condition, Context, ConvertElementType, Cos, DataType, Erf, Exp, ExpM1, Floor, Ln1p,
@@ -11,16 +14,14 @@ use core_alias::{
     ProjectedValue, Reduce, ReductionKind, ReferenceAtomicAddUpdate, ReferenceRead, ReferenceWrite, Rem, Round, Rsqrt,
     Select, Sharding, Sign, Sin, Sqrt, Tan, Tanh, Tracer, TracingContext, TypeError, Typed, bf16, f16,
 };
-use indoc::indoc;
 use kernels_alias::{
     BoundaryPolicy, Grid, GridAxis, GridExecution, KernelDefinition, KernelError, KernelOperation,
     KernelParameterAccess, MappingExpression, ParameterWindow, async_copy, compare_dimension, dot, for_loop, full,
     mapped_call, masked_load_or, ones, scratch, tile_load, wait, window_mask, zeros,
 };
-use pretty_assertions::assert_eq;
 
 /// Adds two vectors. This is the only kernel that names its namespace with a leading `::`.
-#[kernels_alias::kernel(crate = "::kernels_alias", requires = left.shape()[0] == right.shape()[0])]
+#[ryft_macros::kernel(crate = "::kernels_alias", requires = left.shape()[0] == right.shape()[0])]
 fn add(
     #[input(data_type = F32, rank = 1)] left: &Array,
     #[input(data_type = F32, rank = 1)] right: &Array,
@@ -32,7 +33,7 @@ fn add(
 }
 
 /// Multiplies two matrices using a whole-array kernel body.
-#[kernels_alias::kernel(crate = "kernels_alias", requires = left.shape()[1] == right.shape()[0])]
+#[ryft_macros::kernel(crate = "kernels_alias", requires = left.shape()[1] == right.shape()[0])]
 fn matmul(
     #[input(data_type = F32, rank = 2)] left: &Array,
     #[input(data_type = F32, rank = 2)] right: &Array,
@@ -42,7 +43,7 @@ fn matmul(
 }
 
 /// Multiplies two matrices using padded tile loads on a parallel grid over the output tiles.
-#[kernels_alias::kernel(crate = "kernels_alias", requires = left.shape()[1] == right.shape()[0])]
+#[ryft_macros::kernel(crate = "kernels_alias", requires = left.shape()[1] == right.shape()[0])]
 fn tiled_matmul(
     #[input(data_type = F32, rank = 2)] left: &Array,
     #[input(data_type = F32, rank = 2)] right: &Array,
@@ -62,7 +63,7 @@ fn tiled_matmul(
 }
 
 /// Subtracts the tiles of two vectors, with the tiled output declared before both of its inputs.
-#[kernels_alias::kernel(crate = "kernels_alias", requires = left.shape()[0] == right.shape()[0])]
+#[ryft_macros::kernel(crate = "kernels_alias", requires = left.shape()[0] == right.shape()[0])]
 fn tiled_difference_output_first(
     #[output(data_type = F32, shape = [left.shape()[0]], tile = [2], boundary = masked)] output: &mut Array,
     #[input(data_type = F32, rank = 1)] left: &Array,
@@ -75,7 +76,7 @@ fn tiled_difference_output_first(
 }
 
 /// Subtracts the tiles of two vectors, with the tiled output declared between its inputs.
-#[kernels_alias::kernel(crate = "kernels_alias", requires = left.shape()[0] == right.shape()[0])]
+#[ryft_macros::kernel(crate = "kernels_alias", requires = left.shape()[0] == right.shape()[0])]
 fn tiled_difference_output_middle(
     #[input(data_type = F32, rank = 1)] left: &Array,
     #[output(data_type = F32, shape = [left.shape()[0]], tile = [2], boundary = masked)] output: &mut Array,
@@ -88,7 +89,7 @@ fn tiled_difference_output_middle(
 }
 
 /// Subtracts the tiles of two vectors, with the tiled output declared after both of its inputs.
-#[kernels_alias::kernel(crate = "kernels_alias", requires = left.shape()[0] == right.shape()[0])]
+#[ryft_macros::kernel(crate = "kernels_alias", requires = left.shape()[0] == right.shape()[0])]
 fn tiled_difference_output_last(
     #[input(data_type = F32, rank = 1)] left: &Array,
     #[input(data_type = F32, rank = 1)] right: &Array,
@@ -101,7 +102,7 @@ fn tiled_difference_output_last(
 }
 
 /// Constructs a vector without inputs. Its `#[cfg_attr]` attribute applies only to the generated callable.
-#[kernels_alias::kernel(crate = "kernels_alias")]
+#[ryft_macros::kernel(crate = "kernels_alias")]
 #[cfg_attr(all(), inline)]
 fn zero(#[output(data_type = F32, shape = [2])] output: &mut Array) {
     let value = zeros::<f32>([2]);
@@ -109,13 +110,13 @@ fn zero(#[output(data_type = F32, shape = [2])] output: &mut Array) {
 }
 
 /// Reduces a vector through the canonical sum operation.
-#[kernels_alias::kernel(crate = "kernels_alias")]
+#[ryft_macros::kernel(crate = "kernels_alias")]
 fn sum(#[input(data_type = F32, rank = 1)] input: &Array, #[output(data_type = F32, shape = [])] output: &mut Array) {
     output.store(input.load().sum([0]));
 }
 
 /// Carries an accumulator through a loop whose bound depends on the input shape.
-#[kernels_alias::kernel(crate = "kernels_alias")]
+#[ryft_macros::kernel(crate = "kernels_alias")]
 fn accumulate(
     #[input(data_type = F32, rank = 1)] input: &Array,
     #[output(data_type = F32, shape = [input.shape()[0]])] output: &mut Array,
@@ -128,7 +129,7 @@ fn accumulate(
 }
 
 /// Selects additive or subtractive updates inside a staged loop.
-#[kernels_alias::kernel(crate = "kernels_alias")]
+#[ryft_macros::kernel(crate = "kernels_alias")]
 fn conditional_accumulate(
     #[input(data_type = Boolean, rank = 0)] flag: &Array,
     #[input(data_type = F32, rank = 1)] input: &Array,
@@ -147,7 +148,7 @@ fn conditional_accumulate(
 
 /// Multiplies a vector by twice itself through a compound assignment whose right-hand side input is a binary
 /// expression.
-#[kernels_alias::kernel(crate = "kernels_alias")]
+#[ryft_macros::kernel(crate = "kernels_alias")]
 fn compound_assignment(
     #[input(data_type = F32, rank = 1)] input: &Array,
     #[output(data_type = F32, shape = [input.shape()[0]])] output: &mut Array,
@@ -165,7 +166,7 @@ mod relative {
     type Element = f32;
 
     /// Constructs a vector of zeros with the element type `Element`.
-    #[kernels::kernel(crate = "kernels")]
+    #[ryft_macros::kernel(crate = "kernels")]
     pub(super) fn zero(#[output(data_type = F32, shape = [3])] output: &mut Array) {
         output.store(zeros::<Element>([3]));
     }
@@ -187,7 +188,7 @@ mod shadowed {
 
 const LOCATED_SOURCE_LINE: u32 = line!() + 7;
 /// Copies a vector, recording the source location of its store.
-#[kernels_alias::kernel(crate = "kernels_alias")]
+#[ryft_macros::kernel(crate = "kernels_alias")]
 fn located(
     #[input(data_type = F32, rank = 1)] input: &Array,
     #[output(data_type = F32, shape = [input.shape()[0]])] output: &mut Array,
@@ -197,7 +198,7 @@ fn located(
 
 /// Multiplies two matrices whose extents are multiples of 2, accumulating each output block over the sequential grid
 /// axis `k` after zeroing it at the first step.
-#[kernels_alias::kernel(
+#[ryft_macros::kernel(
     crate = "kernels_alias",
     grid(
         i = left.shape()[0].div_ceil(2),
@@ -219,7 +220,7 @@ fn carried_matmul(
 }
 
 /// Multiplies two matrices of any shape like [`carried_matmul`], with masked edge blocks whose padding is zero.
-#[kernels_alias::kernel(
+#[ryft_macros::kernel(
     crate = "kernels_alias",
     grid(
         i = parallel(left.shape()[0].div_ceil(2)),
@@ -247,7 +248,7 @@ fn masked_carried_matmul(
 }
 
 /// Converts the elements of a vector to integers and keeps the elements above `2.5`, in two outputs.
-#[kernels_alias::kernel(crate = "kernels_alias", grid(i = input.shape()[0].div_ceil(2)))]
+#[ryft_macros::kernel(crate = "kernels_alias", grid(i = input.shape()[0].div_ceil(2)))]
 fn split(
     #[input(data_type = F32, rank = 1, block = [2], index = [i])] input: &Array,
     #[output(data_type = I32, shape = [input.shape()[0]], block = [2], index = [i])] converted: &mut Array,
@@ -261,7 +262,7 @@ fn split(
 }
 
 /// Increments each element of `counts` in place and atomically adds the number of elements to `total`.
-#[kernels_alias::kernel(crate = "kernels_alias", grid(i = counts.shape()[0]))]
+#[ryft_macros::kernel(crate = "kernels_alias", grid(i = counts.shape()[0]))]
 fn count(
     #[inout(data_type = I32, rank = 1, block = [1], index = [i])] counts: &mut Array,
     #[inout(data_type = I32, rank = 0)] total: &mut Array,
@@ -271,14 +272,14 @@ fn count(
 }
 
 /// Negates the negative elements of a vector in place, in masked blocks whose padding is never written.
-#[kernels_alias::kernel(crate = "kernels_alias", grid(i = values.shape()[0].div_ceil(2)))]
+#[ryft_macros::kernel(crate = "kernels_alias", grid(i = values.shape()[0].div_ceil(2)))]
 fn absolute(#[inout(data_type = I32, rank = 1, block = [2], index = [i], boundary = masked)] values: &mut Array) {
     let value = values.load_or(0);
     values.store_where(-value, value < 0);
 }
 
 /// Returns which elements of the masked blocks of a vector of 3 elements are valid.
-#[kernels_alias::kernel(crate = "kernels_alias", grid(i = 2))]
+#[ryft_macros::kernel(crate = "kernels_alias", grid(i = 2))]
 fn validity(
     #[input(data_type = I32, rank = 1, block = [2], index = [i], boundary = masked)] input: &Array,
     #[output(data_type = Boolean, shape = [4], block = [2], index = [i])] output: &mut Array,
@@ -288,7 +289,7 @@ fn validity(
 
 /// Loads the elements of a vector of 2 elements that a computed mask selects into a vector of 4 elements, filling the
 /// other elements and the padding of the masked window with `7`.
-#[kernels_alias::kernel(crate = "kernels_alias", grid(i = 1))]
+#[ryft_macros::kernel(crate = "kernels_alias", grid(i = 1))]
 fn select_elements(
     #[input(data_type = I32, rank = 1, block = [4], index = [i], boundary = masked)] input: &Array,
     #[output(data_type = I32, shape = [4])] output: &mut Array,
@@ -298,7 +299,7 @@ fn select_elements(
 
 /// Swaps the elements of the masked blocks of `values` that a computed mask selects with `9 + index`, and returns the
 /// previous elements with `-1` for the elements that were not swapped.
-#[kernels_alias::kernel(crate = "kernels_alias", grid(i = values.shape()[0].div_ceil(4)))]
+#[ryft_macros::kernel(crate = "kernels_alias", grid(i = values.shape()[0].div_ceil(4)))]
 fn swap(
     #[inout(data_type = I32, rank = 1, block = [4], index = [i], boundary = masked)] values: &mut Array,
     #[output(data_type = I32, shape = [values.shape()[0]], block = [4], index = [i], boundary = masked)]
@@ -310,7 +311,7 @@ fn swap(
 }
 
 /// Copies a scalar through scratch storage.
-#[kernels_alias::kernel(crate = "kernels_alias")]
+#[ryft_macros::kernel(crate = "kernels_alias")]
 fn scratch_copy(
     #[input(data_type = I32, rank = 0)] input: &Array,
     #[output(data_type = I32, shape = [])] output: &mut Array,
@@ -321,7 +322,7 @@ fn scratch_copy(
 }
 
 /// Copies a vector asynchronously through aligned scratch storage.
-#[kernels_alias::kernel(crate = "kernels_alias")]
+#[ryft_macros::kernel(crate = "kernels_alias")]
 fn staged_copy(
     #[input(data_type = I32, rank = 1)] input: &Array,
     #[output(data_type = I32, shape = [input.shape()[0]])] output: &mut Array,
@@ -333,7 +334,7 @@ fn staged_copy(
 }
 
 /// Gathers the block of 2 elements of `input` whose block index is the prefetched `offset`.
-#[kernels_alias::kernel(crate = "kernels_alias", grid(i = 1))]
+#[ryft_macros::kernel(crate = "kernels_alias", grid(i = 1))]
 fn gather(
     #[input(data_type = I32, rank = 1, block = [2], index = [offset])] input: &Array,
     #[prefetch(data_type = I32)] offset: &Array,
@@ -343,7 +344,7 @@ fn gather(
 }
 
 /// Reverses the blocks of 2 elements of a vector of 6 elements through element starts that run backwards.
-#[kernels_alias::kernel(crate = "kernels_alias", grid(i = 3))]
+#[ryft_macros::kernel(crate = "kernels_alias", grid(i = 3))]
 fn reverse_blocks(
     #[input(data_type = I32, rank = 1, block = [2], start = [4 - i * 2])] input: &Array,
     #[output(data_type = I32, shape = [6], block = [2], index = [i])] output: &mut Array,
@@ -353,7 +354,7 @@ fn reverse_blocks(
 
 /// Copies the block of 2 elements at block index `COORDINATE_BLOCK` and the block of 2 elements that starts at element
 /// `COORDINATE_BLOCK` of a vector of 6 elements, through window metadata that names a constant.
-#[kernels_alias::kernel(crate = "kernels_alias", grid(i = 1))]
+#[ryft_macros::kernel(crate = "kernels_alias", grid(i = 1))]
 fn constant_windows(
     #[input(data_type = I32, rank = 1, block = [2], index = [i + COORDINATE_BLOCK])] blocks: &Array,
     #[input(data_type = I32, rank = 1, block = [2], start = [COORDINATE_BLOCK])] elements: &Array,
@@ -365,7 +366,7 @@ fn constant_windows(
 }
 
 /// Copies the last two columns of a matrix through a static slice.
-#[kernels_alias::kernel(crate = "kernels_alias")]
+#[ryft_macros::kernel(crate = "kernels_alias")]
 fn columns(
     #[input(data_type = I32, rank = 2)] input: &Array,
     #[output(data_type = I32, shape = [input.shape()[0], 2])] output: &mut Array,
@@ -375,7 +376,7 @@ fn columns(
 }
 
 /// Adds a vector into the first elements of an `inout` vector through a slice.
-#[kernels_alias::kernel(crate = "kernels_alias")]
+#[ryft_macros::kernel(crate = "kernels_alias")]
 fn add_prefix(
     #[input(data_type = I32, rank = 1)] input: &Array,
     #[inout(data_type = I32, rank = 1)] output: &mut Array,
@@ -385,7 +386,7 @@ fn add_prefix(
 
 /// Loads the second element of `first` through a slice of a local that is rebound to `second` after the slice is
 /// declared, followed by the second element of `second` through the rebound local.
-#[kernels_alias::kernel(crate = "kernels_alias")]
+#[ryft_macros::kernel(crate = "kernels_alias")]
 fn rebound_slice_load(
     #[input(data_type = I32, rank = 1)] first: &Array,
     #[input(data_type = I32, rank = 1)] second: &Array,
@@ -401,7 +402,7 @@ fn rebound_slice_load(
 /// Stores `7` into the first element of `values` through a slice of a local that is rebound to scratch storage after
 /// the slice is declared, then increments that element through `values`. `observed` records the element through
 /// `values` after the store and through the slice after the increment.
-#[kernels_alias::kernel(crate = "kernels_alias")]
+#[ryft_macros::kernel(crate = "kernels_alias")]
 fn rebound_slice_store(
     #[inout(data_type = I32, rank = 1)] values: &mut Array,
     #[output(data_type = I32, shape = [2])] observed: &mut Array,
@@ -419,7 +420,7 @@ fn rebound_slice_store(
 /// Sums the second elements of `first` and the first elements of `second` twice in a staged loop, through a slice of
 /// a local that is rebound to `second` after the slice is declared and through a slice of the rebound local that the
 /// loop body declares. After the loop, loads through the first slice and through the rebound local.
-#[kernels_alias::kernel(crate = "kernels_alias")]
+#[ryft_macros::kernel(crate = "kernels_alias")]
 fn rebound_slice_loop(
     #[input(data_type = I32, rank = 1)] first: &Array,
     #[input(data_type = I32, rank = 1)] second: &Array,
@@ -441,7 +442,7 @@ fn rebound_slice_loop(
 /// Loads the second element of `first` through a slice of a local that is rebound to `second` after the slice is
 /// declared, inside the `true` branch of a staged condition and after it. The `false` branch loads the second element
 /// of `second` through the rebound local instead.
-#[kernels_alias::kernel(crate = "kernels_alias")]
+#[ryft_macros::kernel(crate = "kernels_alias")]
 fn rebound_slice_condition(
     #[input(data_type = Boolean, rank = 0)] flag: &Array,
     #[input(data_type = I32, rank = 1)] first: &Array,
@@ -466,7 +467,7 @@ fn rebound_slice_condition(
 /// through its ordinary spelling, and through a slice of a mutable local that is declared with an ordinary identifier,
 /// sliced through its raw spelling, and rebound to `second` through its raw spelling after the slice is declared,
 /// followed by the first element of `second` through the rebound local.
-#[kernels_alias::kernel(crate = "kernels_alias")]
+#[ryft_macros::kernel(crate = "kernels_alias")]
 fn raw_identifier_slices(
     #[input(data_type = I32, rank = 1)] first: &Array,
     #[input(data_type = I32, rank = 1)] second: &Array,
@@ -483,7 +484,7 @@ fn raw_identifier_slices(
 }
 
 /// Copies a vector.
-#[kernels_alias::kernel(crate = "kernels_alias")]
+#[ryft_macros::kernel(crate = "kernels_alias")]
 fn copy(
     #[input(data_type = I32, rank = 1)] input: &Array,
     #[output(data_type = I32, shape = [input.shape()[0]])] output: &mut Array,
@@ -492,13 +493,13 @@ fn copy(
 }
 
 /// Combines constant vectors of 3 elements.
-#[kernels_alias::kernel(crate = "kernels_alias")]
+#[ryft_macros::kernel(crate = "kernels_alias")]
 fn constants(#[output(data_type = I32, shape = [3])] output: &mut Array) {
     output.store(iota::<i32>(3) + ones::<i32>([3]) * full::<i32>([3], 2));
 }
 
 /// Applies elementwise logic to two Boolean vectors.
-#[kernels_alias::kernel(crate = "kernels_alias")]
+#[ryft_macros::kernel(crate = "kernels_alias")]
 fn logic(
     #[input(data_type = Boolean, rank = 1)] left: &Array,
     #[input(data_type = Boolean, rank = 1)] right: &Array,
@@ -508,7 +509,7 @@ fn logic(
 }
 
 /// Negates the remainder of two integer vectors.
-#[kernels_alias::kernel(crate = "kernels_alias")]
+#[ryft_macros::kernel(crate = "kernels_alias")]
 fn negated_remainder(
     #[input(data_type = I32, rank = 1)] left: &Array,
     #[input(data_type = I32, rank = 1)] right: &Array,
@@ -518,7 +519,7 @@ fn negated_remainder(
 }
 
 /// Combines a vector with unsuffixed literals, which take its element type, as either input of an operation.
-#[kernels_alias::kernel(crate = "kernels_alias")]
+#[ryft_macros::kernel(crate = "kernels_alias")]
 fn unsuffixed_literals(
     #[input(data_type = F32, rank = 1)] input: &Array,
     #[output(data_type = F32, shape = [input.shape()[0]])] scaled: &mut Array,
@@ -533,7 +534,7 @@ fn unsuffixed_literals(
 }
 
 /// Adds an integer literal beyond the `i32` range to a 64-bit integer vector.
-#[kernels_alias::kernel(crate = "kernels_alias")]
+#[ryft_macros::kernel(crate = "kernels_alias")]
 fn wide_integer_literal(
     #[input(data_type = I64, rank = 1)] input: &Array,
     #[output(data_type = I64, shape = [input.shape()[0]])] output: &mut Array,
@@ -542,7 +543,7 @@ fn wide_integer_literal(
 }
 
 /// Compares a byte vector with an integer literal that its element type cannot represent.
-#[kernels_alias::kernel(crate = "kernels_alias")]
+#[ryft_macros::kernel(crate = "kernels_alias")]
 fn out_of_range_integer_literal(
     #[input(data_type = U8, rank = 1)] input: &Array,
     #[output(data_type = Boolean, shape = [input.shape()[0]])] output: &mut Array,
@@ -552,7 +553,7 @@ fn out_of_range_integer_literal(
 
 /// Compares a single-precision vector of two elements with a floating-point literal just above the midpoint of two of
 /// its values, and fills the elements that a slice and scratch storage do not select with that literal.
-#[kernels_alias::kernel(crate = "kernels_alias")]
+#[ryft_macros::kernel(crate = "kernels_alias")]
 fn midpoint_floating_point_literal(
     #[input(data_type = F32, rank = 1)] input: &Array,
     #[input(data_type = Boolean, rank = 1)] mask: &Array,
@@ -570,7 +571,7 @@ fn midpoint_floating_point_literal(
 
 /// Adds an integer literal that exceeds every Rust integer type (i.e., `2^129`) to a double-precision vector, in its
 /// decimal and in its hexadecimal spelling.
-#[kernels_alias::kernel(crate = "kernels_alias")]
+#[ryft_macros::kernel(crate = "kernels_alias")]
 fn wide_literals(
     #[input(data_type = F64, rank = 1)] input: &Array,
     #[output(data_type = F64, shape = [input.shape()[0]])] decimal: &mut Array,
@@ -581,7 +582,7 @@ fn wide_literals(
 }
 
 /// Divides a single-precision vector by the negation of an integer zero and by a negative floating-point zero.
-#[kernels_alias::kernel(crate = "kernels_alias")]
+#[ryft_macros::kernel(crate = "kernels_alias")]
 fn zero_divisors(
     #[input(data_type = F32, rank = 1)] input: &Array,
     #[output(data_type = F32, shape = [input.shape()[0]])] integer: &mut Array,
@@ -593,7 +594,7 @@ fn zero_divisors(
 
 /// Fills the elements of a 64-bit integer vector that a mask does not select with an integer literal that `f64` cannot
 /// represent and with a floating-point literal, through the parameter itself, a slice of it, and scratch storage.
-#[kernels_alias::kernel(crate = "kernels_alias")]
+#[ryft_macros::kernel(crate = "kernels_alias")]
 fn integer_fills(
     #[input(data_type = I64, rank = 1)] input: &Array,
     #[input(data_type = Boolean, rank = 1)] mask: &Array,
@@ -618,7 +619,7 @@ fn integer_fills(
 /// Fills the elements of a single-precision vector that a mask does not select with integer literals and with a
 /// floating-point literal just above the midpoint of two of its values, through the parameter itself, a slice of it,
 /// and scratch storage.
-#[kernels_alias::kernel(crate = "kernels_alias")]
+#[ryft_macros::kernel(crate = "kernels_alias")]
 fn floating_point_fills(
     #[input(data_type = F32, rank = 1)] input: &Array,
     #[input(data_type = Boolean, rank = 1)] mask: &Array,
@@ -643,7 +644,7 @@ fn floating_point_fills(
 }
 
 /// Fills a byte vector with an integer literal that its element type cannot represent.
-#[kernels_alias::kernel(crate = "kernels_alias")]
+#[ryft_macros::kernel(crate = "kernels_alias")]
 fn out_of_range_parameter_fill(
     #[input(data_type = U8, rank = 1)] input: &Array,
     #[input(data_type = Boolean, rank = 1)] mask: &Array,
@@ -653,7 +654,7 @@ fn out_of_range_parameter_fill(
 }
 
 /// Fills a slice of a byte vector with an integer literal that its element type cannot represent.
-#[kernels_alias::kernel(crate = "kernels_alias")]
+#[ryft_macros::kernel(crate = "kernels_alias")]
 fn out_of_range_slice_fill(
     #[input(data_type = U8, rank = 1)] input: &Array,
     #[input(data_type = Boolean, rank = 1)] mask: &Array,
@@ -663,7 +664,7 @@ fn out_of_range_slice_fill(
 }
 
 /// Fills byte scratch storage with an integer literal that its element type cannot represent.
-#[kernels_alias::kernel(crate = "kernels_alias")]
+#[ryft_macros::kernel(crate = "kernels_alias")]
 fn out_of_range_scratch_fill(
     #[input(data_type = U8, rank = 1)] input: &Array,
     #[input(data_type = Boolean, rank = 1)] mask: &Array,
@@ -677,7 +678,7 @@ fn out_of_range_scratch_fill(
 /// Adds literals under casts to a single-precision vector and to a 64-bit integer vector. The first literal lies just
 /// above the midpoint of two `f32` values, which its nearest `f64` does not, the second exceeds `i32`, and the third
 /// is a floating-point literal under a cast to an integer type.
-#[kernels_alias::kernel(crate = "kernels_alias", requires = single.shape()[0] == wide.shape()[0])]
+#[ryft_macros::kernel(crate = "kernels_alias", requires = single.shape()[0] == wide.shape()[0])]
 fn cast_literals(
     #[input(data_type = F32, rank = 1)] single: &Array,
     #[input(data_type = I64, rank = 1)] wide: &Array,
@@ -691,7 +692,7 @@ fn cast_literals(
 }
 
 /// Adds an integer literal under a cast to a type that cannot represent it.
-#[kernels_alias::kernel(crate = "kernels_alias")]
+#[ryft_macros::kernel(crate = "kernels_alias")]
 fn out_of_range_cast(
     #[input(data_type = U8, rank = 1)] input: &Array,
     #[output(data_type = U8, shape = [input.shape()[0]])] output: &mut Array,
@@ -700,7 +701,7 @@ fn out_of_range_cast(
 }
 
 /// Selects the elements of a single-precision vector that a mask selects and a literal for every other element.
-#[kernels_alias::kernel(crate = "kernels_alias", requires = input.shape()[0] == mask.shape()[0])]
+#[ryft_macros::kernel(crate = "kernels_alias", requires = input.shape()[0] == mask.shape()[0])]
 fn select_literal(
     #[input(data_type = F32, rank = 1)] input: &Array,
     #[input(data_type = Boolean, rank = 1)] mask: &Array,
@@ -714,7 +715,7 @@ mod unimported {
     use core_alias::Array;
 
     /// Loads a vector through a slice, with a fill for the elements that a mask does not select.
-    #[kernels_alias::kernel(crate = "kernels_alias", requires = input.shape()[0] == mask.shape()[0])]
+    #[ryft_macros::kernel(crate = "kernels_alias", requires = input.shape()[0] == mask.shape()[0])]
     pub(super) fn slice_fill(
         #[input(data_type = F32, rank = 1)] input: &Array,
         #[input(data_type = Boolean, rank = 1)] mask: &Array,
@@ -725,7 +726,7 @@ mod unimported {
 }
 
 /// Scales an integer vector by a floating-point literal, which keeps its own element type.
-#[kernels_alias::kernel(crate = "kernels_alias")]
+#[ryft_macros::kernel(crate = "kernels_alias")]
 fn floating_point_literal_scaled_integers(
     #[input(data_type = I32, rank = 1)] input: &Array,
     #[output(data_type = I32, shape = [input.shape()[0]])] output: &mut Array,
@@ -734,7 +735,7 @@ fn floating_point_literal_scaled_integers(
 }
 
 /// Compares two vectors with each comparison operator, comparing with an integer literal on either side in two cases.
-#[kernels_alias::kernel(crate = "kernels_alias", requires = left.shape()[0] == right.shape()[0])]
+#[ryft_macros::kernel(crate = "kernels_alias", requires = left.shape()[0] == right.shape()[0])]
 fn comparisons(
     #[input(data_type = I32, rank = 1)] left: &Array,
     #[input(data_type = I32, rank = 1)] right: &Array,
@@ -754,7 +755,7 @@ fn comparisons(
 }
 
 /// Keeps the elements of `left` that are less than those of `right` and replaces the others with the literal `9`.
-#[kernels_alias::kernel(crate = "kernels_alias", requires = left.shape()[0] == right.shape()[0])]
+#[ryft_macros::kernel(crate = "kernels_alias", requires = left.shape()[0] == right.shape()[0])]
 fn select_less(
     #[input(data_type = I32, rank = 1)] left: &Array,
     #[input(data_type = I32, rank = 1)] right: &Array,
@@ -765,7 +766,7 @@ fn select_less(
 
 /// Selects with a predicate that swaps the flags which the selected value input loads afterwards, next to a literal
 /// that takes the type of that value input.
-#[kernels_alias::kernel(crate = "kernels_alias")]
+#[ryft_macros::kernel(crate = "kernels_alias")]
 fn select_after_swap(
     #[inout(data_type = Boolean, rank = 1)] flags: &mut Array,
     #[output(data_type = I32, shape = [flags.shape()[0]])] output: &mut Array,
@@ -775,7 +776,7 @@ fn select_after_swap(
 
 /// Compares the grid coordinate `i` with constants, with the coordinate on either side, and records each comparison
 /// of every program as `1` or `0` in its element of one output per comparison operator.
-#[kernels_alias::kernel(crate = "kernels_alias", grid(i = 4))]
+#[ryft_macros::kernel(crate = "kernels_alias", grid(i = 4))]
 fn coordinate_comparisons(
     #[output(data_type = I32, shape = [4], block = [1], index = [i])] equal: &mut Array,
     #[output(data_type = I32, shape = [4], block = [1], index = [i])] not_equal: &mut Array,
@@ -801,7 +802,7 @@ mod capabilities {
         ($($function:ident),* $(,)?) => {
             $(
                 /// Applies one unary elementwise capability function.
-                #[kernels_alias::kernel(crate = "kernels_alias")]
+                #[ryft_macros::kernel(crate = "kernels_alias")]
                 pub(super) fn $function(
                     #[input(data_type = F32, rank = 1)] input: &Array,
                     #[output(data_type = F32, shape = [input.shape()[0]])] output: &mut Array,
@@ -817,7 +818,7 @@ mod capabilities {
         ($($function:ident),* $(,)?) => {
             $(
                 /// Applies one binary elementwise capability function.
-                #[kernels_alias::kernel(crate = "kernels_alias")]
+                #[ryft_macros::kernel(crate = "kernels_alias")]
                 pub(super) fn $function(
                     #[input(data_type = F32, rank = 1)] left: &Array,
                     #[input(data_type = F32, rank = 1)] right: &Array,
@@ -834,7 +835,7 @@ mod capabilities {
         ($data_type:ident: $($function:ident),* $(,)?) => {
             $(
                 /// Reduces a vector through one reduction capability function.
-                #[kernels_alias::kernel(crate = "kernels_alias")]
+                #[ryft_macros::kernel(crate = "kernels_alias")]
                 pub(super) fn $function(
                     #[input(data_type = $data_type, rank = 1)] input: &Array,
                     #[output(data_type = $data_type, shape = [])] output: &mut Array,
@@ -848,7 +849,7 @@ mod capabilities {
     unary!(abs, ceil, cos, erf, exp, exp_m1, floor, ln_1p, log, logistic, round, rsqrt, sign, sin, sqrt, tan, tanh);
 
     /// Rounds the same input with both halfway tie policies.
-    #[kernels_alias::kernel(crate = "kernels_alias")]
+    #[ryft_macros::kernel(crate = "kernels_alias")]
     pub(super) fn round_with_method(
         #[input(data_type = F32, rank = 1)] input: &Array,
         #[output(data_type = F32, shape = [input.shape()[0]])] even: &mut Array,
@@ -869,7 +870,7 @@ const COORDINATE_BLOCK: usize = 2;
 
 /// Loads a masked input through a parenthesized local alias and accumulates it into a masked `inout` parameter
 /// through both a parenthesized receiver and a local alias.
-#[kernels_alias::kernel(
+#[ryft_macros::kernel(
     crate = "kernels_alias",
     grid(i = values.shape()[0].div_ceil(2)),
     requires = input.shape()[0] == values.shape()[0],
@@ -886,7 +887,7 @@ fn aliased_masked_accumulate(
 }
 
 /// Multiplies two `bf16` matrices in `f32` precision, adds `0.5`, and stores the rounded `bf16` tiles.
-#[kernels_alias::kernel(crate = "kernels_alias", requires = left.shape()[1] == right.shape()[0])]
+#[ryft_macros::kernel(crate = "kernels_alias", requires = left.shape()[1] == right.shape()[0])]
 fn bf16_tiled_matmul_bias(
     #[input(data_type = BF16, rank = 2)] left: &Array,
     #[input(data_type = BF16, rank = 2)] right: &Array,
@@ -912,7 +913,7 @@ fn bf16_tiled_matmul_bias(
 }
 
 /// Multiplies two `f16` matrices with masked edge blocks using `load_or(0.0)` and `dot_into::<f32>`.
-#[kernels_alias::kernel(
+#[ryft_macros::kernel(
     crate = "kernels_alias",
     grid(
         i = left.shape()[0].div_ceil(2),
@@ -941,7 +942,7 @@ fn f16_masked_matmul(
 
 /// Loads the current tile and the next tile along axis `0`, shifts the current tile by `row as i32`, and concatenates
 /// both into an output of shape `[input.shape()[0] * COORDINATE_BLOCK]`.
-#[kernels_alias::kernel(crate = "kernels_alias")]
+#[ryft_macros::kernel(crate = "kernels_alias")]
 fn shifted_coordinate_tiles(
     #[input(data_type = I32, rank = 1)] input: &Array,
     #[output(
@@ -961,7 +962,7 @@ fn shifted_coordinate_tiles(
 }
 
 /// Copies every element of a vector except its last one, whose output extent overflows for an empty vector.
-#[kernels_alias::kernel(crate = "kernels_alias")]
+#[ryft_macros::kernel(crate = "kernels_alias")]
 fn drop_last(
     #[input(data_type = F32, rank = 1)] input: &Array,
     #[output(data_type = F32, shape = [input.shape()[0] - 1])] output: &mut Array,
@@ -971,7 +972,7 @@ fn drop_last(
 
 /// Copies the first column of a matrix, truncated to its number of rows divided by its number of columns, which
 /// divides by zero for a matrix without columns.
-#[kernels_alias::kernel(crate = "kernels_alias")]
+#[ryft_macros::kernel(crate = "kernels_alias")]
 fn rows_per_column(
     #[input(data_type = F32, rank = 2)] input: &Array,
     #[output(data_type = F32, shape = [input.shape()[0] / input.shape()[1]])] output: &mut Array,
@@ -982,7 +983,7 @@ fn rows_per_column(
 
 /// Computes an attention block `softmax(queries · keysᵀ) · values` with optional causal masking through a
 /// value-producing `if` expression, reshapes the output block, and atomically accumulates masked row sums.
-#[kernels_alias::kernel(
+#[ryft_macros::kernel(
     crate = "kernels_alias",
     grid(i = queries.shape()[0].div_ceil(2)),
     requires = queries.shape()[1] == keys.shape()[1] && keys.shape()[0] == values.shape()[0],
@@ -1018,7 +1019,7 @@ fn attention_softmax_block(
 }
 
 /// Applies `reverse`, `clamp`, `saturating_sub`, `swap`, and bitwise/remainder compound assignments.
-#[kernels_alias::kernel(crate = "kernels_alias")]
+#[ryft_macros::kernel(crate = "kernels_alias")]
 fn manipulations_and_compound_assignments(
     #[input(data_type = U32, rank = 1)] input: &Array,
     #[inout(data_type = U32, rank = 1)] state: &mut Array,
@@ -1174,8 +1175,8 @@ fn test_kernel_callable_stages() {
 
 #[test]
 fn test_kernel_facade_namespace() {
-    // Facade callers rely on the default `::ryft::kernels` namespace at both re-exported attribute paths.
-    #[ryft::kernels::kernel(requires = left.shape()[0] == right.shape()[0])]
+    // Facade callers rely on the default `::ryft::kernels` namespace at both of the facade's attribute paths.
+    #[ryft::macros::kernel(requires = left.shape()[0] == right.shape()[0])]
     fn facade_add(
         #[input(data_type = F32, rank = 1)] left: &Array,
         #[input(data_type = F32, rank = 1)] right: &Array,
@@ -1420,7 +1421,7 @@ fn test_kernel_declarative_macro_fragments() {
     macro_rules! tiled_scale {
         ($width:literal, $scale:expr) => {
             /// Scales a vector tile by tile, with a partially populated final tile.
-            #[kernels_alias::kernel(crate = "kernels_alias")]
+            #[ryft_macros::kernel(crate = "kernels_alias")]
             fn scale(
                 #[input(data_type = F32, rank = 1)] input: &Array,
                 #[output(data_type = F32, shape = [input.shape()[0]], tile = [$width], boundary = masked)]

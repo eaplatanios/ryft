@@ -39,7 +39,8 @@
 //!
 //! ```rust
 //! # use ryft_core::{Array, ArrayType, DataType};
-//! # use ryft_kernels::{VerifiedKernel, kernel};
+//! # use ryft_kernels::VerifiedKernel;
+//! # use ryft_macros::kernel;
 //!
 //! // This example depends on `ryft-kernels` directly rather than through the `ryft` facade and thus the `crate =`.
 //! #[kernel(crate = "ryft_kernels", requires = left.shape()[0] == right.shape()[0])]
@@ -76,13 +77,14 @@
 //! `stage_kernel_with_rules`, and `stage_kernel_with_fallback` attach explicit derivative rules or a pure fallback
 //! program, because kernel calls have no implicit differentiation rule.
 //!
-//! The code that [`kernel`] generates names this crate through the `ryft` facade path `::ryft::kernels` by default, so
-//! `#[ryft::kernels::kernel]` and `#[ryft::kernel]` need no arguments. Crates that depend on `ryft-kernels` directly,
-//! as the example above does, pass `crate = "ryft_kernels"`, and other paths are passed the same way, as in
-//! `#[kernels_alias::kernel(crate = "kernels_alias")]` for a renamed dependency. The macro cannot infer this path
-//! because a re-exported procedural attribute cannot see the path through which it was invoked. The override always
-//! names this kernel namespace and never `ryft-core`, because generated code reaches core items through a hidden macro
-//! support re-export of this crate.
+//! This crate does not re-export the `#[kernel]` macro, which is `ryft_macros::kernel` and is also available as
+//! `ryft::kernel` through the facade. The code that it generates names this crate through the `ryft` facade path
+//! `::ryft::kernels` by default, so `#[ryft::kernel]` needs no arguments. Crates that depend on `ryft-kernels`
+//! directly, as the example above does, pass `crate = "ryft_kernels"`, and other paths are passed the same way, as
+//! in `#[ryft_macros::kernel(crate = "kernels_alias")]` for a renamed dependency. The macro cannot infer this path
+//! because a procedural attribute cannot see the paths through which its caller reaches other crates. The override
+//! always names this kernel namespace and never `ryft-core`, because generated code reaches core items through a
+//! hidden macro support re-export of this crate.
 //!
 //! # Authoring
 //!
@@ -112,7 +114,7 @@
 //!
 //! ```rust
 //! # use ryft_core::{Array, ArrayType, DataType, Dimension};
-//! # use ryft_kernels::kernel;
+//! # use ryft_macros::kernel;
 //!
 //! // This example depends on `ryft-kernels` directly rather than through the `ryft` facade and thus the `crate =`.
 //! #[kernel(crate = "ryft_kernels", requires = left.shape()[0] == right.shape()[0])]
@@ -149,7 +151,8 @@
 //!
 //! ```rust
 //! # use ryft_core::{Array, ArrayType, DataType};
-//! # use ryft_kernels::{GridExecution, kernel};
+//! # use ryft_kernels::GridExecution;
+//! # use ryft_macros::kernel;
 //!
 //! // This example depends on `ryft-kernels` directly rather than through the `ryft` facade and thus the `crate =`.
 //! #[kernel(
@@ -284,7 +287,10 @@ pub use calls::{
     KernelError, KernelParameter, KernelParameterAlias, KernelParameterKey, KernelTracer,
     SerializedKernelCallOperation, SerializedKernelParameter,
 };
-pub use compilation::{KernelCompilationError, KernelCompiler, KernelSchedule, VerifiedKernel};
+pub use compilation::{
+    KERNEL_ADMISSION_SHA256, KernelAdmissionError, KernelCompilationError, KernelCompiler, KernelSchedule,
+    VerifiedKernel, kernel_lowering_sha256,
+};
 pub use grids::{Grid, GridAxis, GridError, GridExecution, GridPoints, SerializedGridAxis};
 pub use indexing::{TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, TileLoadOperation, TileStoreOperation};
 pub use initialization::{KernelInitializationError, validate_kernel_initialization};
@@ -304,7 +310,6 @@ pub use operations::{
     KernelCompletionProtocol, KernelExtension, KernelExtensionMemory, KernelOperation, KernelOperationKey,
     NoKernelExtension, SerializedKernelOperation,
 };
-pub use ryft_macros::kernel;
 pub use scheduling::{KernelInterleaving, KernelSchedulingError};
 pub use serialization::{KernelSerializationError, KernelSource};
 pub use transforms::KernelTransformError;
