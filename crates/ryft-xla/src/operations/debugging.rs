@@ -12,8 +12,8 @@ use ryft_mlir::dialects::stable_hlo;
 use ryft_mlir::dialects::stable_hlo::{CustomCallApiVersion, CustomCallMemoryLayouts};
 use ryft_mlir::{Attribute, Block, Operation as MlirOperation, Value as MlirValue, ValueRef};
 use ryft_pjrt::extensions::ffi::{
-    FfiAttribute, FfiBuffer, FfiBufferType, FfiCallFrame, FfiError, FfiHandler, FfiHandlerTraits, FfiInput, FfiOutput,
-    FfiTypeId, FfiTypeInformation, FfiUserData, XLA_FFI_CallFrame, XLA_FFI_Error, XLA_FFI_Handler,
+    FfiBuffer, FfiBufferType, FfiCallFrame, FfiError, FfiHandler, FfiHandlerTraits, FfiInput, FfiOutput, FfiTypeId,
+    FfiTypeInformation, FfiUserData, XLA_FFI_CallFrame, XLA_FFI_Error, XLA_FFI_Handler,
 };
 use ryft_pjrt::{BufferType, Client, Error as PjrtError};
 
@@ -21,9 +21,8 @@ use crate::devices::{DeviceDriver, FfiBufferMemory};
 use crate::lowering::effects::EffectTokens;
 use crate::sessions::effects::handle_effect_callback;
 use crate::{
-    ArrayTypeLoweringExtension, EXECUTION_CONTEXT_OPTION, Error, ExecutionResources, FromPjrt, LowerableOperation,
-    LoweringContext, ProgramLoweringOperation, RuntimeExtension, RuntimeProvider, RuntimeRequirement,
-    ValueRefExtension,
+    ArrayTypeLoweringExtension, Error, ExecutionResources, FromPjrt, LowerableOperation, LoweringContext,
+    ProgramLoweringOperation, RuntimeExtension, RuntimeProvider, RuntimeRequirement, ValueRefExtension,
 };
 
 /// Name of the XLA custom call target that implements the host callback side of `print` lowering. A lowered
@@ -32,7 +31,7 @@ use crate::{
 ///
 ///   - `call_target_name` is [`PRINT_CUSTOM_CALL_TARGET`] (i.e., `"ryft.print"`).
 ///   - `api_version` is `4` (i.e., the typed FFI API version), so that the `backend_config` dictionary entries arrive
-///     in the XLA FFI call frame as decoded [`FfiAttribute`]s.
+///     in the XLA FFI call frame as decoded [`FfiAttribute`](ryft_pjrt::extensions::ffi::FfiAttribute)s.
 ///   - `has_side_effect` is `true`, so that the XLA compiler never elides or reorders the call.
 ///   - `backend_config` contains the string label to print and may supply the data type of the printed value, when
 ///     that differs from the element type of the buffer that carries it.
@@ -355,9 +354,7 @@ unsafe extern "C" fn handle_print_for_cuda(call_frame: *mut XLA_FFI_CallFrame) -
     unsafe { handle_effect_callback(call_frame, Some(DeviceDriver::Cuda), handle_print_call_frame) }
 }
 
-/// XLA FFI handler for [`PRINT_CUSTOM_CALL_TARGET`] custom calls whose operands live in ROCm device memory. It copies
-/// the operand to the host with `hipMemcpyDtoHAsync` on the HIP stream that the call frame context returns, and waits
-/// for it with `hipStreamSynchronize`, through a HIP library handle that the process loads on the first ROCm read.
+/// XLA FFI handler for [`PRINT_CUSTOM_CALL_TARGET`] custom calls whose operands live in ROCm device memory.
 unsafe extern "C" fn handle_print_for_rocm(call_frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
     // SAFETY: XLA passes a call frame that it owns and keeps valid for the duration of this invocation, and the
     // stream that the call frame context returns stays valid for the same duration.
@@ -394,19 +391,12 @@ fn handle_print_call_frame(call_frame: &FfiCallFrame<'_>, memory: FfiBufferMemor
 
     let line = format_print_buffer(label, data_type, &value, memory)?;
 
-    // An execution of a session without a sink, or one that PJRT runs directly, carries no sink, which is not an
-    // error. It may have no execution context at all, in which case looking up user data would crash, or a context
-    // without user data of the sink type.
-    let sink = match call_frame.context() {
-        Ok(context)
-            if context
-                .custom_options()
-                .is_ok_and(|options| options.contains_key(EXECUTION_CONTEXT_OPTION) == Ok(true)) =>
-        {
-            context.user_data(PRINT_SINK_TYPE_ID).map_or(std::ptr::null_mut(), |user_data| user_data.data)
-        }
-        _ => std::ptr::null_mut(),
-    };
+    // A direct PJRT caller can omit the execution context or its opt-in marker. In either case, and when a marked
+    // context has no print sink, use the standard error fallback.
+    let sink = call_frame
+        .context()
+        .and_then(|context| context.user_data(PRINT_SINK_TYPE_ID))
+        .map_or(std::ptr::null_mut(), |user_data| user_data.data);
 
     if sink.is_null() {
         eprintln!("{line}");
@@ -448,7 +438,7 @@ fn decode_print_attributes<'o>(call_frame: &FfiCallFrame<'o>) -> Result<(&'o str
             continue;
         }
 
-        let FfiAttribute::String { string } = attribute else {
+        let Some(string) = attribute.string() else {
             return Err(FfiError::invalid_argument(format!(
                 "expected the `{name}` attribute of the `{PRINT_CUSTOM_CALL_TARGET}` custom call to be a string",
             )));
@@ -589,7 +579,10 @@ mod tests {
         TiledLayout, Typed, batch, shard_map,
     };
     use ryft_pjrt::extensions::ffi::XLA_FFI_Buffer;
-    use ryft_pjrt::{ExecutionContext, ExecutionDeviceInputs, ExecutionFence, ExecutionInput, NamedValue, Program};
+    use ryft_pjrt::{
+        EXECUTION_CONTEXT_OPTION, ExecutionContext, ExecutionDeviceInputs, ExecutionFence, ExecutionInput, NamedValue,
+        Program,
+    };
 
     #[cfg(feature = "cuda-13")]
     use ryft_pjrt::{ClientOptions, GpuClientOptions, GpuMemoryAllocator, GpuPlatform};

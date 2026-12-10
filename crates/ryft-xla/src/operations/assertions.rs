@@ -245,12 +245,11 @@ impl<'a> Assertion<'a> {
         };
 
         let string = |name: &str| -> Result<&'a str, FfiError> {
-            match attribute(name)? {
-                FfiAttribute::String { string } => Ok(string),
-                _ => Err(FfiError::invalid_argument(format!(
+            attribute(name)?.string().ok_or_else(|| {
+                FfiError::invalid_argument(format!(
                     "expected the `{name}` attribute of `{ASSERT_CUSTOM_CALL_TARGET}` to be a string",
-                ))),
-            }
+                ))
+            })
         };
 
         let integer = |name: &str| -> Result<i64, FfiError> {
@@ -674,7 +673,7 @@ impl AssertionPredicateBuffer for FfiBuffer<'_> {
     }
 }
 
-/// Reads scalar assertion buffers together, synchronizing only once for device memory.
+/// Reads scalar assertion buffers together on the invocation stream when they reside in device memory.
 trait AssertionBuffers {
     /// Reads and renders scalar observations together without narrowing integers or changing float precision.
     fn scalar_observations(&self, memory: FfiBufferMemory) -> Result<Vec<String>, FfiError>;

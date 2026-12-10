@@ -13,7 +13,9 @@ use sha2::{Digest, Sha256};
 
 use crate::kernels::KernelCustomCallError;
 use crate::kernels::staging::{KernelCompilerBinding, KernelExecutionFacts, stage_kernel};
-use crate::{Array, CompilationAnalysis, CompilationOptions, CompiledProgram, Error, Session, Type};
+use crate::{
+    Array, CompilationAnalysis, CompilationOptions, CompiledProgram, Error, Session, Type, encode_bounded_metadata,
+};
 
 // TODO(eaplatanios): Review this module.
 
@@ -212,7 +214,13 @@ impl KernelAotBundle {
             options,
         )?;
         let lowered = staged.lower(session)?;
-        let stable_hlo = lowered.lowered_program().stable_hlo().to_owned();
+        let stable_hlo = lowered.lowered_program().stable_hlo();
+        // The printed module is already a lower bound on the encoded JSON section. An embedded binary image
+        // can fit its runtime contract and exceed this limit after MLIR escapes its bytes.
+        if stable_hlo.len() > Self::MAXIMUM_JSON_BYTES {
+            return Err(Self::invalid("encoded JSON section exceeds the size limit"));
+        }
+        let stable_hlo = stable_hlo.to_owned();
         let lowering_duration = start.elapsed();
         let start = Instant::now();
         let compiled = lowered.compile(session)?;
@@ -310,11 +318,12 @@ impl KernelAotBundle {
 
     /// Encodes the complete bundle with a versioned checksum. No external artifact paths are required.
     pub fn to_bytes(&self) -> Result<Vec<u8>, KernelAotError> {
-        let manifest = serde_json::to_vec(&self.manifest)?;
-        if manifest.len() > Self::MAXIMUM_JSON_BYTES || self.source.len() > Self::MAXIMUM_JSON_BYTES {
-            return Err(Self::invalid("encoded JSON section exceeds the size limit"));
+        let oversized = || Self::invalid("encoded JSON section exceeds the size limit");
+        if self.source.len() > Self::MAXIMUM_JSON_BYTES {
+            return Err(oversized());
         }
-        let sections = [manifest.as_slice(), self.source.as_slice(), self.executable.as_slice()];
+        let manifest = encode_bounded_metadata(&self.manifest, Self::MAXIMUM_JSON_BYTES)?.ok_or_else(oversized)?;
+        let sections = [manifest.as_bytes(), self.source.as_slice(), self.executable.as_slice()];
         let size = sections
             .iter()
             .try_fold(Self::HEADER_BYTES, |size, section| size.checked_add(section.len()))
@@ -723,6 +732,17 @@ pub(crate) mod tests {
     fn test_kernel_aot_bundle_to_bytes_size_limit() {
         let mut oversized = bundle();
         oversized.source.resize(KernelAotBundle::MAXIMUM_JSON_BYTES + 1, 0);
+        assert!(matches!(
+            oversized.to_bytes(),
+            Err(KernelAotError::Invalid { message }) if message == "encoded JSON section exceeds the size limit",
+        ));
+    }
+
+    #[test]
+    fn test_kernel_aot_bundle_to_bytes_escaped_stable_hlo() {
+        // The printed module fits the section, but each backslash takes two bytes in its JSON representation.
+        let mut oversized = bundle();
+        oversized.manifest.stable_hlo = "\\".repeat(KernelAotBundle::MAXIMUM_JSON_BYTES / 2);
         assert!(matches!(
             oversized.to_bytes(),
             Err(KernelAotError::Invalid { message }) if message == "encoded JSON section exceeds the size limit",

@@ -84,6 +84,7 @@ pub mod trigonometric;
 
 pub use calls::{EXPORTED_CALL_OPERATION_NAME, ExportedCallOperation};
 pub use comparisons::ComparisonDirectionLoweringExtension;
+pub use custom_call::custom_call_layout;
 pub use debugging::{
     PRINT_CUSTOM_CALL_TARGET, PRINT_LABEL_ATTRIBUTE, PrintCapture, PrintSink, ensure_print_handler_is_registered,
 };

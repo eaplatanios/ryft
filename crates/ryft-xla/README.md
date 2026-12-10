@@ -12,10 +12,19 @@ Note that this crate forwards the following feature flags directly to `ryft-pjrt
 `tpu`, `neuron`, `metal`, and `mps`. For information on what those flags represent and guidance on how to use them,
 refer to [`crates/ryft-xla-sys/README.md`](../ryft-xla-sys/README.md).
 
+On CUDA, printing or checking an assertion that reads device data requires the CUDA 12.8 driver entry point
+`cuMemcpyBatchAsync`. Refer to the
+[CUDA copy semantics](https://docs.nvidia.com/cuda/archive/12.8.1/cuda-driver-api/group__CUDA__MEM.html) for how
+source access order lets the callback finish reading each borrowed operand before returning, even if a later stream
+synchronization fails. When the driver lacks that entry point, the callback returns `Unavailable` for non-empty
+operand reads.
+
 Kernel platform integrations live in the crates of their platforms (e.g., the `xla` feature of
 [`ryft-cuda`](../ryft-cuda)), not in this crate. Sessions install no platform kernel runtime, so add
 the provider that such a crate exposes as `xla::runtime_provider()` to the session's `RuntimeExtensions` with
-`RuntimeExtensions::with_provider`.
+`RuntimeExtensions::with_provider`. The CUDA and ROCm providers require an unsafe attestation for all native kernels
+executed by sessions using the provider. Their safety contracts cover persisted executables, buffer accesses, and
+capture on shared device contexts through teardown.
 
 ## Coming Soon
 

@@ -297,6 +297,50 @@ impl MemberLowerableOperation<Type> for CustomCallOperation {
     }
 }
 
+/// Returns the complete dense minor-to-major permutation delivered to an XLA custom call for `array_type`.
+/// Unspecified layouts use contiguous row-major order.
+///
+/// # Errors
+///
+/// Returns a lowering error for strides, tiles, and invalid dimension permutations.
+pub fn custom_call_layout(array_type: &ArrayType) -> Result<Vec<usize>, Error> {
+    let Some(layout) = array_type.layout() else {
+        return Ok((0..array_type.rank()).rev().collect());
+    };
+
+    let Layout::Tiled(layout) = layout else {
+        return Err(Error::Lowering(LoweringError::UnsupportedOperation {
+            operation: CUSTOM_CALL_OPERATION_NAME.to_string(),
+            reason: format!("`{CUSTOM_CALL_OPERATION_NAME}` with strided array layout `{layout}`"),
+        }));
+    };
+
+    if !layout.tiles().is_empty() {
+        return Err(Error::Lowering(LoweringError::UnsupportedOperation {
+            operation: CUSTOM_CALL_OPERATION_NAME.to_string(),
+            reason: format!("`{CUSTOM_CALL_OPERATION_NAME}` with tiled array layout `{layout}`"),
+        }));
+    }
+
+    if layout.rank() != array_type.rank()
+        || layout.minor_to_major().iter().any(|axis| *axis >= array_type.rank())
+        || layout.minor_to_major().iter().collect::<HashSet<_>>().len() != array_type.rank()
+    {
+        return Err(Error::Lowering(LoweringError::UnsupportedOperation {
+            operation: CUSTOM_CALL_OPERATION_NAME.to_string(),
+            reason: format!(
+                "`{}` with invalid array layout `{}` for rank-{} type `{}`",
+                CUSTOM_CALL_OPERATION_NAME,
+                layout,
+                array_type.rank(),
+                array_type,
+            ),
+        }));
+    }
+
+    Ok(layout.minor_to_major().to_vec())
+}
+
 /// Returns the statically shaped buffer type that crosses the foreign boundary for one custom call array `input` or
 /// `output`, which `role` names. Every bounded dynamic dimension is widened to its inclusive upper bound, because XLA
 /// custom calls accept only static operand and result shapes.
@@ -351,12 +395,12 @@ fn custom_call_token_class(operation: &CustomCallOperation) -> Result<Option<Eff
 
 /// Lowers one custom call to a `stablehlo.custom_call` using the typed FFI calling convention (i.e.,
 /// `api_version = 4`). Typed attributes become the `backend_config` dictionary. Array layouts, which are the declared
-/// input layouts or else the input and output types' own layouts, become complete StableHLO operand and result layout
-/// lists, and flat input and output aliases become StableHLO output operand aliases. A call with an ordered effect
-/// class additionally consumes and produces the current token of its ordering domain, which is the ordered assertion
-/// chain or the ordered I/O chain for both [`EffectClass::OrderedIo`] and [`EffectClass::DeviceOrderedIo`]. Calls in
-/// that class therefore remain ordered even when their array results do not carry a data dependency, and their handlers
-/// receive a trailing token argument and result. An [`EffectClass::UnorderedIo`] call is only marked
+/// input layouts (with a row-major default) and the output types' own layouts, become StableHLO operand and result
+/// layout lists, and flat input and output aliases become StableHLO output operand aliases. A call with an ordered
+/// effect class additionally consumes and produces the current token of its ordering domain, which is the ordered
+/// assertion chain or the ordered I/O chain for both [`EffectClass::OrderedIo`] and [`EffectClass::DeviceOrderedIo`].
+/// Calls in that class therefore remain ordered even when their array results do not carry a data dependency, and their
+/// handlers receive a trailing token argument and result. An [`EffectClass::UnorderedIo`] call is only marked
 /// `has_side_effect = true`, which keeps it alive without ordering it and gives its handler the same ABI without tokens
 /// as a pure call, matching JAX's `has_side_effect=True`. The XLA runtime resolves handlers through the target name at
 /// execution time (e.g., handlers registered with
@@ -397,47 +441,8 @@ fn lower_custom_call<'b, 'c: 'b, 't: 'c>(
 
     let configuration = mlir_context.dictionary_attribute(&attributes);
 
-    // Supply complete layouts, with dense row-major storage for unspecified layouts.
-    let lower_layout = |array_type: &ArrayType| -> Result<Vec<usize>, Error> {
-        let Some(layout) = array_type.layout() else {
-            return Ok((0..array_type.rank()).rev().collect());
-        };
-
-        let Layout::Tiled(layout) = layout else {
-            return Err(Error::Lowering(LoweringError::UnsupportedOperation {
-                operation: CUSTOM_CALL_OPERATION_NAME.to_string(),
-                reason: format!("`{CUSTOM_CALL_OPERATION_NAME}` with strided array layout `{layout}`"),
-            }));
-        };
-
-        if !layout.tiles().is_empty() {
-            return Err(Error::Lowering(LoweringError::UnsupportedOperation {
-                operation: CUSTOM_CALL_OPERATION_NAME.to_string(),
-                reason: format!("`{CUSTOM_CALL_OPERATION_NAME}` with tiled array layout `{layout}`"),
-            }));
-        }
-
-        if layout.rank() != array_type.rank()
-            || layout.minor_to_major().iter().any(|axis| *axis >= array_type.rank())
-            || layout.minor_to_major().iter().collect::<HashSet<_>>().len() != array_type.rank()
-        {
-            return Err(Error::Lowering(LoweringError::UnsupportedOperation {
-                operation: CUSTOM_CALL_OPERATION_NAME.to_string(),
-                reason: format!(
-                    "`{}` with invalid array layout `{}` for rank-{} type `{}`",
-                    CUSTOM_CALL_OPERATION_NAME,
-                    layout,
-                    array_type.rank(),
-                    array_type,
-                ),
-            }));
-        }
-
-        Ok(layout.minor_to_major().to_vec())
-    };
-
-    let mut operands = input_types.iter().map(lower_layout).collect::<Result<Vec<_>, _>>()?;
-    let mut results = output_types.iter().map(lower_layout).collect::<Result<Vec<_>, _>>()?;
+    let mut operands = input_types.iter().map(custom_call_layout).collect::<Result<Vec<_>, _>>()?;
+    let mut results = output_types.iter().map(custom_call_layout).collect::<Result<Vec<_>, _>>()?;
     if has_token {
         operands.push(Vec::new());
         results.push(Vec::new());
@@ -1129,8 +1134,10 @@ mod tests {
         fn render_entry(name: &str, attribute: FfiAttribute<'_>) -> Result<String, FfiError> {
             let value = match attribute {
                 FfiAttribute::Scalar { scalar } => format!("{scalar:?}"),
-                FfiAttribute::String { string } => format!("{string:?}"),
-                FfiAttribute::Bytes { bytes } => format!("{bytes:02x?}"),
+                FfiAttribute::Bytes { bytes } => match attribute.string() {
+                    Some(string) => format!("{string:?}"),
+                    None => format!("{bytes:02x?}"),
+                },
                 FfiAttribute::Array { array } => format!("{:?}", array.iter().collect::<Result<Vec<_>, _>>()?),
                 FfiAttribute::Dictionary { dictionary } => render_dictionary(&dictionary)?,
             };
@@ -2168,6 +2175,44 @@ mod tests {
             Err(Error::Runtime(RuntimeError::ConflictingRequirements { identifier })) if identifier == "test.runtime",
         ));
         Ok(())
+    }
+
+    #[test]
+    fn test_custom_call_layout() {
+        assert_eq!(custom_call_layout(&ArrayType::scalar(DataType::F32)), Ok(Vec::new()));
+        let tensor = ArrayType::new_static(DataType::F32, [2, 3, 4]);
+        assert_eq!(custom_call_layout(&tensor), Ok(vec![2, 1, 0]));
+        let permuted = tensor.clone().with_layout(Some(TiledLayout::new(vec![0, 2, 1], Vec::new()).into()));
+        assert_eq!(custom_call_layout(&permuted), Ok(vec![0, 2, 1]));
+
+        let strided = test_matrix_type(2, 3).with_layout(Some(StridedLayout::new(vec![12, 4]).into()));
+        let tiled = test_matrix_type(2, 3)
+            .with_layout(Some(TiledLayout::new(vec![1, 0], vec![Tile::new(vec![TileDimension::Sized(2)])]).into()));
+        let wrong_rank = test_matrix_type(2, 3).with_layout(Some(TiledLayout::new(vec![0], Vec::new()).into()));
+        let out_of_bounds = test_matrix_type(2, 3).with_layout(Some(TiledLayout::new(vec![0, 2], Vec::new()).into()));
+        let duplicate = test_matrix_type(2, 3).with_layout(Some(TiledLayout::new(vec![0, 0], Vec::new()).into()));
+        for (array_type, expected_reason) in [
+            (strided, "`custom_call` with strided array layout `strided{12,4}`"),
+            (tiled, "`custom_call` with tiled array layout `tiled{1,0:T(2)}`"),
+            (
+                wrong_rank,
+                "`custom_call` with invalid array layout `tiled{0}` for rank-2 type `f32[2, 3][layout=tiled{0}]`",
+            ),
+            (
+                out_of_bounds,
+                "`custom_call` with invalid array layout `tiled{0,2}` for rank-2 type `f32[2, 3][layout=tiled{0,2}]`",
+            ),
+            (
+                duplicate,
+                "`custom_call` with invalid array layout `tiled{0,0}` for rank-2 type `f32[2, 3][layout=tiled{0,0}]`",
+            ),
+        ] {
+            assert!(matches!(
+                custom_call_layout(&array_type),
+                Err(Error::Lowering(LoweringError::UnsupportedOperation { operation, reason }))
+                    if operation == CUSTOM_CALL_OPERATION_NAME && reason == expected_reason,
+            ));
+        }
     }
 
     #[test]

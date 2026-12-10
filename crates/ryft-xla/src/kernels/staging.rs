@@ -1510,11 +1510,7 @@ impl KernelCompilerBinding {
             .configuration_key(&target, &options, &schedule)
             .map_err(|error| KernelCustomCallError::Compiler(Arc::new(error)))?;
         let adapter_configuration = adapter.configuration_key()?;
-        let mut configuration = Vec::new();
-        for component in [&compiler_configuration, &adapter_configuration] {
-            configuration.extend_from_slice(&(component.len() as u64).to_le_bytes());
-            configuration.extend_from_slice(component);
-        }
+        let configuration = Self::configuration_pair(&compiler_configuration, &adapter_configuration);
         let compile = Arc::new(move |definition: &KernelDefinition<KernelExtension>, facts: &KernelExecutionFacts| {
             target.admit_execution(facts)?;
             let current_configuration = compiler
@@ -1544,11 +1540,7 @@ impl KernelCompilerBinding {
             let facts_configuration = facts.configuration_key()?;
             // `CompiledKernel::from_output` appends the adapter key exactly once. This component retains the
             // compiler and execution facts identity, and the binding separately checks both captured configurations.
-            let mut configuration = Vec::new();
-            configuration.extend_from_slice(&(compiler_configuration.len() as u64).to_le_bytes());
-            configuration.extend_from_slice(&compiler_configuration);
-            configuration.extend_from_slice(&(facts_configuration.len() as u64).to_le_bytes());
-            configuration.extend_from_slice(&facts_configuration);
+            let configuration = Self::configuration_pair(&compiler_configuration, &facts_configuration);
             Ok(CompiledKernel::from_output(&verified, &configuration, &output, &adapter)?.custom_call().clone())
         });
         Ok(Self { configuration, maximum_programs, compile })
@@ -1566,6 +1558,16 @@ impl KernelCompilerBinding {
         facts: &KernelExecutionFacts,
     ) -> Result<CustomCallOperation, KernelCustomCallError> {
         (self.compile)(definition, facts)
+    }
+
+    /// Encodes a pair of binary key components with little-endian lengths.
+    fn configuration_pair(first: &[u8], second: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for component in [first, second] {
+            bytes.extend_from_slice(&(component.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(component);
+        }
+        bytes
     }
 }
 
@@ -4531,9 +4533,31 @@ mod tests {
             "}
             .trim_end(),
         );
+        let verified = VerifiedKernel::new(&portable, 1).unwrap();
+        let compiler_configuration = <Compiler as KernelCompiler>::configuration_key(
+            &Compiler,
+            &FixtureTarget(true),
+            &1,
+            &KernelSchedule::default(),
+        )
+        .unwrap();
+        let producer = KernelCompilerBinding::configuration_pair(
+            &compiler_configuration,
+            &first_facts.configuration_key().unwrap(),
+        );
+        assert_eq!(
+            crate::kernels::validate_custom_call_identity(&first, &verified, Some((&producer, b"ryft.test.aot"))),
+            Ok(()),
+        );
         let mut changed = first_facts.clone();
         changed.platform_version = "2".to_owned();
         let second = binding.compile(&definition, &changed).unwrap();
+        assert_eq!(
+            crate::kernels::validate_custom_call_identity(&second, &verified, Some((&producer, b"ryft.test.aot"))),
+            Err(KernelCustomCallError::Invalid {
+                message: "kernel configuration digest differs from the expected binding".into()
+            })
+        );
         assert_ne!(first.attributes(), second.attributes());
         changed.platform_name = "other".to_owned();
         assert!(matches!(binding.compile(&definition, &changed), Err(KernelCustomCallError::Invalid { message })

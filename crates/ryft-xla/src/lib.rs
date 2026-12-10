@@ -70,15 +70,17 @@ pub use lowering::{
     dimension_extent_to_i64, lower_i64_vector, lower_index_constant, lower_u64_scalar_constant,
 };
 pub use operations::{
-    EXPORTED_CALL_OPERATION_NAME, ExportedCallOperation, Operation, PRINT_CUSTOM_CALL_TARGET, PRINT_LABEL_ATTRIBUTE,
-    PrintCapture, PrintSink, ensure_print_handler_is_registered,
+    ComparisonDirectionLoweringExtension, EXPORTED_CALL_OPERATION_NAME, ExportedCallOperation, Operation,
+    PRINT_CUSTOM_CALL_TARGET, PRINT_LABEL_ATTRIBUTE, PrintCapture, PrintSink, custom_call_layout,
+    ensure_print_handler_is_registered,
 };
 pub use pjrt::{FromPjrt, OpShardingExtension, ToPjrt};
 pub use sessions::{
     CustomCallOperationExtension, EXECUTION_CONTEXT_OPTION, ExecutionResources, MAX_RUNTIME_REQUIREMENTS_BYTES,
     ORDERED_IO_RUNTIME_IDENTIFIER, Platform, RUNTIME_REQUIREMENTS_ATTRIBUTE, RuntimeError, RuntimeExtension,
     RuntimeExtensions, RuntimeProvider, RuntimeRequirement, Session, SessionBuilder, SessionError, Target,
-    TargetDevice, ThroughSession, Tracer, normalize_runtime_requirements, ordered_io_runtime_provider,
+    TargetDevice, ThroughSession, Tracer, encode_bounded_metadata, normalize_runtime_requirements,
+    ordered_io_runtime_provider,
 };
 pub use tracing::{ArrayTracer, TracedProgram, trace, trace_with_context};
 pub use types::ArrayTypeExtension;
