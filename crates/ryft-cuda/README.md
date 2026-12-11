@@ -1,25 +1,25 @@
 # **Ryft CUDA:** CUDA Kernel Loading & Execution
 
-This crate provides Rust APIs for loading CUDA cubin and PTX artifacts and launching kernels through the CUDA Driver
-API. It represents kernel signatures and launch dimensions explicitly, packs typed arguments, and caches loaded modules
-by CUDA context, device, image, symbol, and dynamic shared-memory size. Artifacts can come from any producer that
-supplies the compiled code and its corresponding metadata.
+This crate provides Rust APIs for loading CUDA cubin, fatbin, and PTX artifacts and launching kernels through the CUDA
+Driver API. It represents kernel signatures and launch dimensions explicitly, packs typed arguments, and caches loaded
+modules by CUDA context, device, image, symbol, and dynamic shared memory size. Artifacts can come from any producer
+that supplies the compiled code and its corresponding metadata.
 
-By default, `ryft-cuda` has no PJRT, XLA, or CUDA toolkit build dependency. Kernel execution requires a CUDA
-12.0-or-newer driver. You can construct artifacts on a host without CUDA. Frameworks supply the CUDA contexts,
-streams, and device allocations. The optional `xla` feature adds `ryft_cuda::xla`, which adapts PJRT clients and XLA
-FFI execution contexts and buffers to the launcher. `CudaKernelCustomCallAdapter` builds XLA custom calls from CUDA
-artifacts, and `ryft_cuda::xla::runtime_provider` supplies the CUDA kernel runtime of Ryft sessions. Sessions opt in
-by adding the provider to their `RuntimeExtensions`. Its installer must vouch for the actual code, declared ABI,
-buffer accesses, and CUDA capture requirements of every program submitted through a session using that provider,
-including hand-built calls and restored executables. Sharing the provider or its initialized extension grants the
-recipient the same capability and obligations. The `cuda-12` and `cuda-13` features include `xla` and select the
-corresponding PJRT plugin.
+By default, `ryft-cuda` has no PJRT, XLA, or CUDA toolkit build dependency. Kernel execution requires a CUDA 12.0 or
+newer driver on a 64-bit host. You can construct artifacts on a host without CUDA. Frameworks supply the CUDA contexts,
+streams, and device allocations. The optional `xla` feature adds `ryft_cuda::xla`, which adapts PJRT clients, devices,
+and XLA FFI execution contexts and buffers to the launcher. `CudaKernelCustomCallAdapter` builds XLA custom calls from
+CUDA artifacts, and `ryft_cuda::xla::runtime_provider` and `runtime_provider_with_cache_limits` supply the CUDA
+kernel runtime of Ryft sessions. Sessions opt in by adding the provider to their `RuntimeExtensions`. Its installer must
+vouch for the actual code, declared ABI, buffer accesses, and CUDA capture requirements of every program submitted
+through a session using that provider, including hand-built calls and restored executables. Sharing the provider or its
+initialized extension grants the recipient the same capability and obligations. The `cuda-12` and `cuda-13` features
+include `xla` and select the corresponding PJRT plugin.
 
 ## Introduction
 
-The following is an example for how you can describe a small PTX kernel that adds one to an unsigned integer and writes
-it to a device pointer. It packages the kernel with its argument signature and launch dimensions, ready for execution:
+The following example describes a small PTX kernel that adds one to an unsigned integer and writes it to a device
+pointer, packaging the kernel with its argument signature and launch dimensions ready for execution.
 
 ```rust
 use ryft_cuda::{
@@ -53,7 +53,7 @@ fn main() -> Result<(), Error> {
         ptx.to_vec(),
         "add_one",
         "compute_80",
-        CudaKernelLaunchDimensions::new([1; 3], [1; 3], 0)?,
+        CudaKernelLaunchDimensions::from_1d(1, 1)?,
         abi,
     )?;
     println!("Kernel: {}", artifact.symbol());
@@ -61,29 +61,35 @@ fn main() -> Result<(), Error> {
 }
 ```
 
-At a high level, a typical workflow for working with `ryft-cuda` looks as follows:
+At a high level, a typical workflow for working with `ryft-cuda` has four steps.
 
-1. **Describe a Kernel:** Construct a `CudaKernelArtifact` from cubin or PTX bytes, the entrypoint symbol, target
-   architecture, argument ABI, and grid, block, and dynamic shared-memory requirements. Use `with_launch_dimensions`
-   to change those dimensions without copying or rehashing the compiled image.
-2. **Create a Launcher:** Create a `CudaKernelLauncher` for the required `CudaVersion`. The launcher loads the driver
-   dynamically and reuses cached modules and functions across launches. It opts into larger per-block dynamic shared
-   memory only when a kernel's combined static and dynamic shared-memory size exceeds the device's default per-block
-   limit.
+1. **Describe a Kernel:** Construct a `CudaKernelArtifact` from cubin, fatbin, or PTX bytes, the entry point symbol,
+   target architecture, argument ABI, and grid, block, and dynamic shared memory requirements. Use
+   `with_launch_dimensions` to change those dimensions without copying or rehashing the compiled image.
+2. **Create a Launcher:** Create a `CudaKernelLauncher` for the required `CudaVersion` (e.g., `CudaVersion::CUDA_12_0`
+   or `CudaVersion::new(13, 0)?`). The launcher loads the driver dynamically and reuses cached modules and functions
+   across launches. It opts into larger per-block dynamic shared memory only when a kernel's combined static and dynamic
+   shared memory size exceeds the device's default per-block limit.
 3. **Supply Arguments & Launch:** Borrow an existing non-default stream and device allocations using `CudaStream` and
-   `CudaDevicePointer`, then build a `CudaKernelLaunch` with device pointers and typed `CudaScalarValue` arguments.
-   Call the launcher's unsafe `launch` function with the artifact and arguments.
+   `CudaDevicePointer`, then build a `CudaKernelLaunch` using `From` conversions for device pointers and typed
+   `CudaScalarValue` arguments. Call `preload` to warm the module cache ahead of time or call the launcher's unsafe
+   `launch` function with the artifact and launch frame.
 4. **Wait & Clean Up:** Synchronize through the framework that owns the stream before accessing results or releasing
-   allocations. Call `clear_context` before retiring a context, or `shutdown` before destroying all context owners.
-   The [crate documentation](src/lib.rs) includes an integration example showing enqueue, synchronization, and shutdown.
+   allocations. Call `clear_context`, `clear_current_context`, or `clear` before retiring a context, or `shutdown`
+   before destroying all context owners. The [crate documentation](src/lib.rs) includes an integration example showing
+   enqueue, synchronization, and shutdown.
 
-### Execution & Ownership
+### Execution and Ownership
 
 Artifact construction validates the declared metadata. For cubins, it checks the CUDA ELF64 header and requires both
-header tables and every file-backed segment and section to fit inside the image. The producer must still vouch for
-the executable code and its actual kernel signature. Ordinary cubins support the same major and a greater or equal
-minor compute capability. Ordinary PTX targets support forward Just-In-Time (JIT) compilation. Restricted architecture and
-family targets are delegated to CUDA. Refer to [NVIDIA's official compatibility documentation](
+header tables and every file-backed segment and section to fit inside the image. For fatbins, it validates the fatbinary
+header and payload size. The producer must still vouch for the executable code and its actual kernel signature. Ordinary
+cubins support the same major and a greater or equal minor compute capability. Ordinary PTX targets require a device
+with at least the recorded compute capability and support forward Just-In-Time (JIT) compilation, and fatbins follow
+the target architecture contract declared on their `CudaKernelArtifact`. Architecture accelerated targets (i.e., `a`
+suffix) require an exact compute capability match, family targets (i.e., `f` suffix) require the same major and a
+greater or equal minor capability, and other restricted targets are delegated to CUDA.
+Refer to [NVIDIA's official compatibility documentation](
 https://docs.nvidia.com/cuda/archive/13.0.0/blackwell-compatibility-guide/index.html) for more information.
 
 Framework integrations must provide an accurate ABI, valid memory extents, access permissions and aliasing, and correct
@@ -100,10 +106,10 @@ The launcher bounds the number and total image bytes of the modules it owns per 
 retire idle modules when their partition reaches a limit. A capacity error means the launcher could not make
 space before enqueue. The launcher records a stream event even when CUDA reports a launch error. Once its stream
 events complete, the module is eligible for eviction. A failed event record keeps the module until explicit cleanup
-through `clear_context`, `clear`, shutdown, or drop. Cold module loading and function lookup can synchronize inside
-the driver. Explicit cleanup can wait for device work and returns cleanup failures to its caller. An unload error leaves the
-amount of memory released unknown, and context destruction releases any remaining module storage. Call
-`Error::take_cleanup_errors()` after teardown to inspect destructor failures.
+through `clear_context`, `clear_current_context`, `clear`, `shutdown`, or drop. Cold module loading and function lookup
+can synchronize inside the driver. Explicit cleanup can wait for device work and returns cleanup failures to its caller.
+An unload error leaves the amount of memory released unknown, and context destruction releases any remaining module
+storage. Call `Error::take_cleanup_errors()` after teardown to inspect destructor failures.
 
 Sessions enable the built-in XLA handler by installing `unsafe { ryft_cuda::xla::runtime_provider() }` in
 `RuntimeExtensions`. The session waits on its execution fences before dropping its CUDA runtime, and destructor
@@ -131,28 +137,33 @@ and after the same passes, because `tileiras` generates different machine code f
 it later removes or merges. For the 84 kernels of the lowering tests, the December 9, 2026 comparison on the DGX
 Spark found the code sections of the cubins byte-identical to the ones compiled through that frontend.
 
-### Installation and identity
+### Installation and Identity
 
-Select an explicit `tileiras` executable of version 13.3.36 whose installation holds `ptxas` 13.3.73 beside it and
-`libnvvm` in its `lib` or `nvvm/lib64` directory (e.g., the `bin/tileiras` of the `nvidia-cuda-tileiras==13.3.36`,
-`nvidia-cuda-nvcc==13.3.73`, and `nvidia-nvvm==13.3.73` wheels installed into one environment). `tileiras` finds both
-companions from its own location. Admission and compilation read the versions that `tileiras` and `ptxas` report and
-reject any other, and the manifest records them together with the SHA-256 digest of `libnvvm`, which reports no
-version. The configuration key includes the schema, the digest of the Rust lowering sources, the pinned tool versions,
-the absolute `tileiras` path, the target, and the scratch bound. Ignored pipeline-stage and buffering-depth hints,
-process deadlines, and cancellation do not change the key. Building the key starts no process. Every tool runs with
-an environment that holds only a search path with its own directory and a private temporary directory, the bytecode
-has version `13.3`, and compilation files stay in an isolated directory.
+Select a `tileiras` executable of CUDA 13.3 or newer through `Compiler::new` or discover it from the environment via
+`Compiler::from_env`, where the installation holds `ptxas` 13.3+ beside it and `libnvvm` in its `lib` or `nvvm/lib64`
+directory (e.g., the `bin/tileiras` of the `nvidia-cuda-tileiras`, `nvidia-cuda-nvcc`, and `nvidia-nvvm` wheels
+installed into one environment, or a CUDA 13.3+ toolkit). `tileiras` finds both companions from its own location.
+Admission and compilation read the versions that `tileiras` and `ptxas` report, reject older installations, and record
+the observed versions in the manifest together with the SHA-256 digest of `libnvvm`, which reports no version. The
+relocatable configuration key includes the schema, the digest of the Rust lowering sources, the SHA-256 digests of the
+installed `tileiras`, `ptxas`, and `libnvvm` files computed without starting compiler subprocesses, the target, the
+optimization and launch hint options, and the scratch bound, without embedding host file paths. A `Compiler` reads
+the versions and digests once, on its first probe, and keeps them after the files at its paths are replaced, so
+construct a new `Compiler` after updating the installation. `Compiler::from_configuration` restores a recorded
+configuration for ahead-of-time bundle and tuner checks without requiring an installed compiler. Ignored pipeline
+stage and buffering depth hints, process deadlines, and cancellation do not change the key. Every tool runs with an
+environment that holds only a search path with its own directory and a private temporary directory, the bytecode has
+version `13.3`, and compilation files stay in an isolated directory.
 
-The adapter admits `sm_100`, `sm_103`, `sm_110`, `sm_120`, and `sm_121` for offline compilation.
-The pinned assembler also produced cubins for a copy kernel on `sm_80`, `sm_86`, `sm_87`, `sm_88`, `sm_89`, and
-`sm_90`. XLA execution requires the DGX Spark's `sm_121` target, an exact compute capability match on every
-participating device, and the pinned CUDA PJRT platform and FFI ABI.
+The adapter admits Ampere (i.e., `sm_80`, `sm_86`, `sm_87`, and `sm_88`), Ada (i.e., `sm_89`), Hopper (i.e., `sm_90`),
+and Blackwell (i.e., `sm_100`, `sm_103`, `sm_110`, `sm_120`, and `sm_121`) targets, validating all target-specific Tile
+IR dialect requirements before `tileiras` runs. XLA execution requires a CUDA 12.0 or newer PJRT platform with a
+compatible FFI extension and an exact compute capability match on every participating device.
 
 ### Artifact and ABI
 
 The entry function has the `cutile_python_v2` calling convention of the kernels that the cuTile Python frontend
-exports. Physical arguments are a pointer followed by every signed I32 shape component and then every signed I32
+exports. Physical arguments are a pointer followed by every signed `i32` shape component and then every signed `i32`
 element stride. Static shapes and strides remain in this ABI, and the function states what the static values imply.
 Constant values inside the generated body do not become runtime arguments. A logical rank-0 array uses a physical
 one-element array with shape `[1]` and stride `[1]` because a partition view requires a positive rank. The lowering
@@ -161,52 +172,62 @@ loads and stores this element and reshapes private scalar values.
 An array argument index refers to the canonical kernel parameter order. The execution integration maps read-only
 parameters to inputs and writable parameters to results, retaining its ordinary input liveness and alias policy.
 Zero-sized external arrays are rejected before compilation because the shared runtime does not admit null CUDA
-pointers. An empty logical grid over nonempty arrays remains a valid no-op.
-All parameters may alias one another, so repeated read-only inputs remain legal, and the lowering orders every load
-after the last store with Tile IR tokens. Dense row-major storage has no internal element aliases. The lowering
-assumes one-byte address alignment and uses launch block dimensions `(1,1,1)` as required by CUDA Tile's launch
-convention. The compiler chooses the physical thread allocation.
+pointers. An empty logical grid over non-empty arrays remains a valid no-op. All parameters may alias one another, so
+repeated read-only inputs remain legal, and the lowering orders every load after the last store or atomic update with
+Tile IR tokens. Dense row-major storage has no internal element aliases. The lowering assumes one-byte address alignment
+and uses launch block dimensions `(1,1,1)` as required by CUDA Tile's launch convention. The compiler chooses the
+physical thread allocation, optionally guided by `Options::with_worker_warps` and `Options::with_occupancy`.
 
 `CompiledKernel::from_manifest` derives logical parameter types from the supplied verified kernel. It reconstructs
-its physical ABI, admission and emitted bytecode, then checks the semantic identity, bytecode digest, producer
+its physical ABI, admission, and emitted bytecode, then checks the semantic identity, bytecode digest, producer
 metadata, launch grid, cubin size and digest, and ELF architecture against the manifest and image. The manifest is
 specific to Ryft's adapter. Its integrity checks require a trusted producer for native execution.
 
-### Compiler process
+### Compiler Process
 
 Compilation runs `tileiras` in a fresh temporary directory and Unix process group. A caller-owned atomic cancellation
 signal, a wall-clock deadline, and bounded diagnostic capture terminate the whole compiler group. Partial stdout and
 stderr remain in errors. A failed invocation publishes no artifact and cannot poison an independent compilation.
 Manifest validation is portable. The compiler process implementation requires Unix.
 
-### Portable subset
+### Portable Subset
 
-Admission checks the verified kernel and its operation contracts before starting the compiler. Parameters require
-unsharded static dense device arrays. Intermediate values may carry local manual sharding. Default F32 dot precision
-permits TensorFloat-32 on GPU under the core contract.
+Admission checks the verified kernel and its operation and target capability contracts before starting the compiler.
+Parameters require unsharded static dense device arrays. Intermediate values may carry local manual sharding. Default
+`f32` dot precision permits TensorFloat-32 on GPU under the core contract.
 
-| Area       | Operations and limits                                                                               |
-|------------|-----------------------------------------------------------------------------------------------------|
-| Values     | Boolean, I32/U32, I64/U64, F16/BF16, F32/F64.                                                       |
-| Arithmetic | Add, subtract, multiply, negate, floating division, exponential, min/max, comparisons, and select.   |
-| Shape      | Reshape, broadcast, transpose, and supported numeric and bit conversions, subject to tile limits.   |
-| Reduction  | Sum, minimum, and maximum. The reduced axes and the input element type determine admission.          |
-| Dot        | Rank-2 matrix multiplication with supported input and accumulator types.                             |
-| References | Read, write, swap, non-atomic add-update, tile load, masked load/store/swap, and window masks.       |
-| Control    | Static grids, bounded loops with scalar predicates, and conditional regions.                        |
+| Area       | Operations and limits                                                                                   |
+|------------|---------------------------------------------------------------------------------------------------------|
+| Values     | Boolean, I8/U8, I16/U16, I32/U32, I64/U64, F8E4M3FN/F8E5M2 on `sm_90`+, F16/BF16, F32/F64.              |
+| Arithmetic | Add, subtract, saturating subtract, multiply, total integer/float divide/remainder, negate, abs, sign.  |
+| Math       | Pow, sqrt, rsqrt, sin, cos, tan, tanh, atan2, exp, expm1, log, ln1p, logistic, floor, ceil, clamp.      |
+| Logic      | Bitwise/logical not, and, or, xor, min/max, comparisons, and select.                                    |
+| Shape      | Power-of-two and unit axis reshape, ordered/permuted broadcast, transpose, numeric/saturating casts.    |
+| Reduction  | Sum, product, minimum, maximum, any, all, and inclusive forward/reverse cumulative scans.               |
+| Dot        | 1D/2D/3D batched and transposed contractions with default F32 and FP8/F16/BF16/TF32/F64 algorithms.     |
+| References | Read, write, swap, add/atomic add update with `bf16` on `sm_90`+, tile load/store, and masked accesses. |
+| Control    | Static grids, bounded loops with scalar predicates, and conditionals over arrays/dimensions/references. |
 
-Dynamic tile stores, window masks with reference transforms, explicit scratch, asynchronous copy, barriers, atomic
-updates, target extensions, and block-scaled dots are outside this subset. A scratch-byte schedule bound is rejected
-because the compiler cannot certify its physical scratch allocation. Standalone `Assert` is unsupported. A dimension
-conversion that may fail requires a separately qualified failure path before later instructions can use its result.
-Ordered assertion tokens belong to the XLA execution contract and do not consume CUDA kernel arguments.
+Hardware `f32` global atomic additions follow NVIDIA GPU memory controller semantics and may flush subnormal operands
+and results to zero. Explicit scratch, asynchronous copy, barriers, target extensions, and block-scaled dots are
+outside this subset. A scratch byte schedule bound is rejected because the compiler cannot certify its physical scratch
+allocation. Standalone `Assert` is unsupported. A dimension conversion that may fail requires a separately qualified
+failure path before later instructions can use its result. Ordered assertion tokens belong to the XLA execution
+contract and do not consume CUDA kernel arguments.
 
 The November 17, 2026 DGX Spark run covered partial vector tiles, scalar reduction, partial matrix multiplication,
 independent batches, read-write aliases, repeated inputs, and execution inside a local manual shard map. Its
 persistence tests reloaded serialized kernels in a fresh session. The expanded suite checks mixed numeric conversions,
 NaN propagation and narrow accumulation. Its 23 experimental cases compiled to `sm_121` cubins with the pinned
-toolchain. Device readback is still pending for those cases,
-including the three F32 precision probes. Each additional architecture needs its own device qualification.
+toolchain.
+
+The December 10, 2026 DGX Spark run repeated the whole suite with kernels lowered to Tile IR, on the CUDA 13.4.3
+runtime libraries. Every typed case of that suite executed on the device and matched its host interpretation, and the
+three F32 precision probes kept the FP32 product at every position. The typed cases added after that run (i.e., the
+FP8 overflow conversions from F32, F16, and BF16, the special values of `Pow`, `Logistic`, the I32 to Boolean
+conversion, and the atomic F32 parallel sum) have no recorded run of the suite yet. The `sm_121` target of the DGX
+Spark is the only one with a device run, so every other admitted architecture still needs its own device
+qualification.
 
 The physical ABI and indexing follow NVIDIA's [compilation and export documentation][export],
 [CUDA Tile launch contract][launch], and [cuTile data model][data].
@@ -218,7 +239,7 @@ The physical ABI and indexing follow NVIDIA's [compilation and export documentat
 
 ## Verification
 
-Portable unit tests exercise the real driver adapter through function-pointer stubs, the bootstrap resolver, artifact
+Portable unit tests exercise the real driver adapter through function pointer stubs, the bootstrap resolver, artifact
 validation, the layout of every scalar argument, and cache concurrency and cleanup failures.
 
 ```sh
@@ -230,21 +251,21 @@ cargo clippy -p ryft-cuda --all-targets --features cutile-compiler,xla --no-deps
 cargo +nightly fmt -p ryft-cuda --check
 ```
 
-On Linux, the ordinary unit suite also exercises real CUDA execution when a CUDA 12-or-newer driver and an
-Ampere-or-newer NVIDIA GPU (compute capability 8.0+) are available. Missing prerequisites skip those cases with a
-message. Unexpected driver errors and incorrect results fail. The cubin case additionally needs `nvcc` and skips if
-its default path `/usr/local/cuda/bin/nvcc` is absent. An invalid explicit `CUDA_NVCC` override fails the cubin
-test. PTX cases do not require the toolkit. These tests verify output/completion, larger shared-memory launches,
-cache reuse, context cleanup, and preservation of graph capture when a launch is rejected.
+On Linux, the ordinary unit suite also exercises real CUDA execution when a CUDA 12.0 or newer driver and an Ampere or
+newer NVIDIA GPU (i.e., compute capability 8.0+) are available. Missing prerequisites skip those cases with a message.
+Unexpected driver errors and incorrect results fail. The cubin case additionally needs `nvcc` and skips if its default
+path `/usr/local/cuda/bin/nvcc` is absent. An invalid explicit `CUDA_NVCC` override fails the cubin test. PTX cases do
+not require the toolkit. These tests verify output and completion, larger shared memory launches, cache reuse, context
+cleanup, and preservation of graph capture when a launch is rejected.
 
-Select the real-driver cases and show their prerequisite messages with the following command.
+Select the real driver cases and show their prerequisite messages with the following command.
 
 ```sh
 timeout 600 cargo test -p ryft-cuda --lib _gpu -- --nocapture
 ```
 
 On the CUDA 13 DGX Spark, select the plugin before running XLA and cuTile execution tests. Set `CUDA_NVCC` to
-the pinned compiler for the real-driver cubin test above.
+the pinned compiler for the real driver cubin test above.
 
 ```sh
 RYFT_TEST_EXECUTION_PLATFORM=cuda-13 \

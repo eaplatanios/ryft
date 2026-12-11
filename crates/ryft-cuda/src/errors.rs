@@ -15,7 +15,14 @@ use thiserror::Error;
 // TODO(eaplatanios): Promote CUDA errors to dedicated `ryft_xla::Error` variants after
 //  this support leaves experimental status.
 /// Error produced while validating, loading, or launching a CUDA kernel artifact.
-#[derive(Error, Clone, Debug, PartialEq, Eq)]
+///
+/// Variants distinguish caller-side validation mistakes (i.e., [`Self::InvalidArgument`]), missing drivers, platforms,
+/// or cache capacity (i.e., [`Self::Unavailable`]), framework resource mismatches (i.e., [`Self::Integration`]),
+/// violated CUDA driver invariants (i.e., [`Self::Internal`]), and structured Driver API failures (i.e.,
+/// [`Self::Driver`]). [`Self::Submission`] wraps failures occurring once kernel enqueue may have happened, so retrying
+/// the launch could repeat device writes. [`Self::Multiple`] preserves ordered compound failures across execution and
+/// cleanup. Captured backtraces are stored as formatted strings so errors remain [`Clone`], [`Eq`], and [`Hash`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
 pub enum Error {
     #[error("{message}")]
     InvalidArgument { message: String, backtrace: String },
@@ -42,36 +49,14 @@ pub enum Error {
     Multiple { errors: Vec<Self> },
 }
 
-/// Cleanup failures that could not be returned because a resource was being dropped.
-static CLEANUP_ERRORS: Mutex<Vec<Error>> = Mutex::new(Vec::new());
-
 impl Error {
-    /// Takes all unobserved destructor cleanup failures recorded by this crate in the current process.
-    ///
-    /// Prefer explicit launcher cleanup, which returns failures directly. Destructors record otherwise unreportable
-    /// failures here without writing to standard error or panicking. Concurrent destructors may record new failures
-    /// after this snapshot, and each recorded failure is returned to exactly one caller.
-    pub fn take_cleanup_errors() -> Vec<Self> {
-        let mut errors = CLEANUP_ERRORS.lock().unwrap_or_else(PoisonError::into_inner);
-        std::mem::take(&mut *errors)
-    }
-
-    /// Records a destructor failure for later observation without performing fallible output operations.
-    pub(crate) fn record_cleanup_error(self) {
-        let mut recorded = CLEANUP_ERRORS.lock().unwrap_or_else(PoisonError::into_inner);
-        match self {
-            Self::Multiple { errors } => recorded.extend(errors),
-            error => recorded.push(error),
-        }
-    }
-
     /// Creates an error for an invalid artifact or launch request.
-    pub(super) fn invalid_argument<M: Into<String>>(message: M) -> Self {
+    pub(crate) fn invalid_argument<M: Into<String>>(message: M) -> Self {
         Self::InvalidArgument { message: message.into(), backtrace: Backtrace::capture().to_string() }
     }
 
     /// Creates an error for unavailable CUDA resources or launcher state.
-    pub(super) fn unavailable<M: Into<String>>(message: M) -> Self {
+    pub(crate) fn unavailable<M: Into<String>>(message: M) -> Self {
         Self::Unavailable { message: message.into(), backtrace: Backtrace::capture().to_string() }
     }
 
@@ -82,12 +67,12 @@ impl Error {
     }
 
     /// Creates an error for a violated driver invariant.
-    pub(super) fn internal<M: Into<String>>(message: M) -> Self {
+    pub(crate) fn internal<M: Into<String>>(message: M) -> Self {
         Self::Internal { message: message.into(), backtrace: Backtrace::capture().to_string() }
     }
 
     /// Creates a driver error preserving the operation, numeric code, name, and diagnostic.
-    pub(super) fn driver<O: Into<String>, N: Into<String>, M: Into<String>>(
+    pub(crate) fn driver<O: Into<String>, N: Into<String>, M: Into<String>>(
         operation: O,
         code: i32,
         name: N,
@@ -103,18 +88,26 @@ impl Error {
     }
 
     /// Describes a failure once submission has been attempted, when retrying could repeat writes by the kernel.
-    pub(super) fn submission(cause: Self) -> Self {
+    pub(crate) fn submission(cause: Self) -> Self {
         Self::Submission { cause: Box::new(cause) }
     }
 
     /// Preserves a single failure's category and returns multiple independent failures in operation order.
-    pub(super) fn combine(errors: Vec<Self>) -> Option<Self> {
-        let mut causes = Vec::new();
-        for error in errors {
+    pub(crate) fn combine(errors: Vec<Self>) -> Option<Self> {
+        fn collect(error: Error, causes: &mut Vec<Error>) {
             match error {
-                Self::Multiple { errors } => causes.extend(errors),
+                Error::Multiple { errors } => {
+                    for nested in errors {
+                        collect(nested, causes);
+                    }
+                }
                 error => causes.push(error),
             }
+        }
+
+        let mut causes = Vec::new();
+        for error in errors {
+            collect(error, &mut causes);
         }
         match causes.len() {
             0 => None,
@@ -122,35 +115,39 @@ impl Error {
             _ => Some(Self::Multiple { errors: causes }),
         }
     }
+
+    /// Takes all unobserved destructor cleanup failures recorded by this crate in the current process.
+    ///
+    /// Prefer explicit launcher cleanup, which returns failures directly. Destructors record otherwise unreportable
+    /// failures here without writing to standard error or panicking. Concurrent destructors may record new failures
+    /// after this snapshot, and each recorded failure is returned to exactly one caller.
+    pub fn take_cleanup_errors() -> Vec<Self> {
+        let mut errors = CLEANUP_ERRORS.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut *errors)
+    }
+
+    /// Records a destructor failure for later observation without performing fallible output operations.
+    pub(crate) fn record_cleanup_error(self) {
+        if let Some(combined) = Self::combine(vec![self]) {
+            let mut recorded = CLEANUP_ERRORS.lock().unwrap_or_else(PoisonError::into_inner);
+            match combined {
+                Self::Multiple { errors } => recorded.extend(errors),
+                error => recorded.push(error),
+            }
+        }
+    }
 }
+
+/// Cleanup failures that could not be returned because a resource was being dropped.
+static CLEANUP_ERRORS: Mutex<Vec<Error>> = Mutex::new(Vec::new());
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use pretty_assertions::assert_eq;
 
     use super::*;
-
-    #[test]
-    fn test_error_take_cleanup_errors() {
-        let _guard = crate::tests::CLEANUP_ERROR_TEST_LOCK.lock().unwrap();
-        // Other modules may record destructor failures concurrently, so identify this test's unique diagnostics.
-        Error::internal("cleanup observation single").record_cleanup_error();
-        Error::combine(vec![
-            Error::internal("cleanup observation first"),
-            Error::internal("cleanup observation second"),
-        ])
-        .unwrap()
-        .record_cleanup_error();
-        let errors = Error::take_cleanup_errors();
-        for expected in ["cleanup observation single", "cleanup observation first", "cleanup observation second"] {
-            assert_eq!(errors.iter().filter(|error| error.to_string() == expected).count(), 1);
-        }
-        assert!(
-            Error::take_cleanup_errors()
-                .iter()
-                .all(|error| !error.to_string().starts_with("cleanup observation "))
-        );
-    }
 
     #[test]
     fn test_error_invalid_argument() {
@@ -183,6 +180,10 @@ mod tests {
     #[test]
     fn test_error_driver() {
         let error = Error::driver("cuInit", 999, "CUDA_ERROR_UNKNOWN", "test diagnostic");
+        assert_eq!(
+            error.to_string(),
+            "CUDA driver function `cuInit` failed with `CUDA_ERROR_UNKNOWN` (999): test diagnostic"
+        );
         assert!(matches!(
             error,
             Error::Driver { operation, code: 999, name, message, .. }
@@ -195,6 +196,7 @@ mod tests {
         let cause = Error::internal("event record failed");
         let error = Error::submission(cause.clone());
         assert_eq!(error.to_string(), "CUDA kernel submission may have happened: event record failed");
+        assert_eq!(std::error::Error::source(&error).map(ToString::to_string).as_deref(), Some("event record failed"));
         assert_eq!(error, Error::Submission { cause: Box::new(cause) });
     }
 
@@ -204,11 +206,34 @@ mod tests {
         let second = Error::unavailable("second");
         let third = Error::invalid_argument("third");
         assert_eq!(Error::combine(vec![]), None);
+        assert_eq!(Error::combine(vec![Error::Multiple { errors: vec![Error::Multiple { errors: vec![] }] }]), None);
         assert_eq!(Error::combine(vec![first.clone()]), Some(first.clone()));
         let pair = Error::combine(vec![first.clone(), second.clone()]).unwrap();
-        assert_eq!(
-            Error::combine(vec![pair, third.clone()]),
-            Some(Error::Multiple { errors: vec![first, second, third] }),
+        let combined = Error::combine(vec![pair, third.clone()]).unwrap();
+        assert_eq!(combined.to_string(), "first; second; third");
+        assert_eq!(combined, Error::Multiple { errors: vec![first, second, third] });
+    }
+
+    #[test]
+    fn test_error_take_cleanup_errors() {
+        let _guard = crate::tests::CLEANUP_ERROR_TEST_LOCK.lock().unwrap();
+        // Other modules may record destructor failures concurrently, so identify this test's unique diagnostics.
+        Error::Multiple { errors: vec![Error::Multiple { errors: vec![] }] }.record_cleanup_error();
+        Error::internal("cleanup observation single").record_cleanup_error();
+        Error::combine(vec![
+            Error::internal("cleanup observation first"),
+            Error::internal("cleanup observation second"),
+        ])
+        .unwrap()
+        .record_cleanup_error();
+        let errors = Error::take_cleanup_errors();
+        for expected in ["cleanup observation single", "cleanup observation first", "cleanup observation second"] {
+            assert_eq!(errors.iter().filter(|error| error.to_string() == expected).count(), 1);
+        }
+        assert!(
+            Error::take_cleanup_errors()
+                .iter()
+                .all(|error| !error.to_string().starts_with("cleanup observation "))
         );
     }
 
@@ -231,5 +256,16 @@ mod tests {
             "Driver { operation: \"cuModuleLoadDataEx\", code: 209, name: \"CUDA_ERROR_NO_BINARY_FOR_GPU\", \
              message: \"no kernel image is available for execution on the device\", backtrace: \"test backtrace\" }",
         );
+    }
+
+    #[test]
+    fn test_error_equality_and_hash() {
+        let error = Error::InvalidArgument { message: "bad input".to_string(), backtrace: "bt".to_string() };
+        let other = Error::Unavailable { message: "bad input".to_string(), backtrace: "bt".to_string() };
+        assert_eq!(error, error.clone());
+        assert_ne!(error, other);
+        let map = HashMap::from([(error.clone(), 42)]);
+        assert_eq!(map.get(&error), Some(&42));
+        assert_eq!(map.get(&other), None);
     }
 }

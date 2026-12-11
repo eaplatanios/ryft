@@ -3,10 +3,18 @@
 // TODO(eaplatanios): Review this.
 
 use std::fmt::{Display, Formatter};
+use std::hash::{Hash, Hasher};
+use std::str::FromStr;
 use std::sync::Arc;
 
+#[cfg(any(feature = "cutile", feature = "xla"))]
+use ryft_core::DataType;
+#[cfg(any(feature = "cutile", feature = "xla"))]
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+#[cfg(any(feature = "cutile", feature = "xla"))]
+use crate::CudaScalarValue;
 use crate::Error;
 
 // TODO(eaplatanios): Review this module.
@@ -14,16 +22,110 @@ use crate::Error;
 /// Binary representation carried by a [`CudaKernelArtifact`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CudaArtifactFormat {
-    /// Device machine code packaged as an ELF image.
+    /// Device machine code packaged as an ELF64 image.
     Cubin,
 
     /// Virtual assembly compiled by the CUDA driver when loaded.
     Ptx,
+
+    /// Multi-architecture CUDA binary container packaged with a fatbin header.
+    Fatbin,
+}
+
+impl Display for CudaArtifactFormat {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Cubin => "cubin",
+            Self::Ptx => "ptx",
+            Self::Fatbin => "fatbin",
+        })
+    }
+}
+
+/// Compute capability of a CUDA device (e.g., `9.0` for Hopper or `10.0` for Blackwell).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CudaComputeCapability {
+    /// Major architecture revision.
+    major: u32,
+
+    /// Minor architecture revision.
+    minor: u32,
+}
+
+impl CudaComputeCapability {
+    /// Creates a CUDA compute capability from explicit major and minor architecture revisions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidArgument`] when `major` is zero or `minor` is `10` or greater.
+    pub fn new(major: u32, minor: u32) -> Result<Self, Error> {
+        if major == 0 {
+            return Err(Error::invalid_argument("CUDA compute capability major revision must be positive"));
+        }
+        if minor >= 10 {
+            return Err(Error::invalid_argument(format!(
+                "CUDA compute capability minor revision `{minor}` must be less than 10",
+            )));
+        }
+        Ok(Self { major, minor })
+    }
+
+    /// Returns the major architecture revision.
+    pub const fn major(self) -> u32 {
+        self.major
+    }
+
+    /// Returns the minor architecture revision.
+    pub const fn minor(self) -> u32 {
+        self.minor
+    }
+
+    /// Returns the real architecture target spelling used by CUDA compilers (e.g., `sm_90` for `9.0`).
+    pub fn architecture(self) -> String {
+        format!("sm_{}", self.number())
+    }
+
+    /// Returns the SM number that names this capability in `sm_<N>` and `compute_<N>` targets (e.g., `90` for `9.0`).
+    fn number(self) -> u64 {
+        u64::from(self.major) * 10 + u64::from(self.minor)
+    }
+}
+
+impl Display for CudaComputeCapability {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}.{}", self.major, self.minor)
+    }
+}
+
+impl FromStr for CudaComputeCapability {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let invalid = || {
+            Error::invalid_argument(format!("invalid CUDA compute capability `{value}`; expected `<major>.<minor>`"))
+        };
+        let (major, minor) = value.split_once('.').ok_or_else(invalid)?;
+        if major.is_empty()
+            || minor.is_empty()
+            || (major.len() > 1 && major.starts_with('0'))
+            || (minor.len() > 1 && minor.starts_with('0'))
+            || !major.bytes().all(|byte| byte.is_ascii_digit())
+            || !minor.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            return Err(invalid());
+        }
+        let major = major.parse::<u32>().map_err(|_| invalid())?;
+        let minor = minor.parse::<u32>().map_err(|_| invalid())?;
+        Self::new(major, minor)
+    }
 }
 
 /// Scalar types accepted by CUDA kernel launch arguments.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CudaScalarType {
+    /// 8-bit boolean value using `0` for `false` and `1` for `true`.
+    Bool,
+
     /// Signed 8-bit integer.
     I8,
 
@@ -78,6 +180,9 @@ pub enum CudaScalarType {
     /// Finite-only, unsigned-zero 8-bit floating-point value with 5 exponent bits and 2 mantissa bits.
     F8E5M2FNUZ,
 
+    /// Finite-only, unsigned 8-bit floating-point value with 5 exponent bits and 3 mantissa bits.
+    F8E5M3FNU,
+
     /// Finite-only, unsigned 8-bit floating-point value with 8 exponent bits and no mantissa bits.
     F8E8M0FNU,
 
@@ -94,35 +199,130 @@ pub enum CudaScalarType {
     F64,
 }
 
+impl Display for CudaScalarType {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Bool => "bool",
+            Self::I8 => "i8",
+            Self::I16 => "i16",
+            Self::I32 => "i32",
+            Self::I64 => "i64",
+            Self::U8 => "u8",
+            Self::U16 => "u16",
+            Self::U32 => "u32",
+            Self::U64 => "u64",
+            Self::F4E2M1FN => "f4e2m1fn",
+            Self::F6E2M3FN => "f6e2m3fn",
+            Self::F6E3M2FN => "f6e3m2fn",
+            Self::F8E3M4 => "f8e3m4",
+            Self::F8E4M3 => "f8e4m3",
+            Self::F8E4M3FN => "f8e4m3fn",
+            Self::F8E4M3FNUZ => "f8e4m3fnuz",
+            Self::F8E4M3B11FNUZ => "f8e4m3b11fnuz",
+            Self::F8E5M2 => "f8e5m2",
+            Self::F8E5M2FNUZ => "f8e5m2fnuz",
+            Self::F8E5M3FNU => "f8e5m3fnu",
+            Self::F8E8M0FNU => "f8e8m0fnu",
+            Self::BF16 => "bf16",
+            Self::F16 => "f16",
+            Self::F32 => "f32",
+            Self::F64 => "f64",
+        })
+    }
+}
+
+#[cfg(any(feature = "cutile", feature = "xla"))]
+impl TryFrom<DataType> for CudaScalarType {
+    type Error = Error;
+
+    fn try_from(data_type: DataType) -> Result<Self, Self::Error> {
+        match data_type {
+            DataType::Token
+            | DataType::Zero
+            | DataType::I1
+            | DataType::I2
+            | DataType::I4
+            | DataType::U1
+            | DataType::U2
+            | DataType::U4
+            | DataType::C64
+            | DataType::C128 => Err(Error::invalid_argument(format!(
+                "data type `{data_type}` is not supported as a CUDA kernel scalar parameter",
+            ))),
+            DataType::Boolean => Ok(Self::Bool),
+            DataType::I8 => Ok(Self::I8),
+            DataType::I16 => Ok(Self::I16),
+            DataType::I32 => Ok(Self::I32),
+            DataType::I64 => Ok(Self::I64),
+            DataType::U8 => Ok(Self::U8),
+            DataType::U16 => Ok(Self::U16),
+            DataType::U32 => Ok(Self::U32),
+            DataType::U64 => Ok(Self::U64),
+            DataType::F4E2M1FN => Ok(Self::F4E2M1FN),
+            DataType::F6E2M3FN => Ok(Self::F6E2M3FN),
+            DataType::F6E3M2FN => Ok(Self::F6E3M2FN),
+            DataType::F8E3M4 => Ok(Self::F8E3M4),
+            DataType::F8E4M3 => Ok(Self::F8E4M3),
+            DataType::F8E4M3FN => Ok(Self::F8E4M3FN),
+            DataType::F8E4M3FNUZ => Ok(Self::F8E4M3FNUZ),
+            DataType::F8E4M3B11FNUZ => Ok(Self::F8E4M3B11FNUZ),
+            DataType::F8E5M2 => Ok(Self::F8E5M2),
+            DataType::F8E5M2FNUZ => Ok(Self::F8E5M2FNUZ),
+            DataType::F8E5M3FNU => Ok(Self::F8E5M3FNU),
+            DataType::F8E8M0FNU => Ok(Self::F8E8M0FNU),
+            DataType::BF16 => Ok(Self::BF16),
+            DataType::F16 => Ok(Self::F16),
+            DataType::F32 => Ok(Self::F32),
+            DataType::F64 => Ok(Self::F64),
+        }
+    }
+}
+
 /// Immutable ABI type of one flattened CUDA kernel parameter.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CudaKernelParameterType {
-    /// A non-null device address represented by one native pointer parameter.
+    /// Non-null device address represented by one native pointer parameter.
     DevicePointer,
 
     /// One by-value scalar with the specified native representation.
     Scalar(CudaScalarType),
 }
 
-/// Supplies a physical CUDA kernel argument from a logical array or a static signed 32-bit scalar.
+impl Display for CudaKernelParameterType {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DevicePointer => formatter.write_str("device_pointer"),
+            Self::Scalar(scalar_type) => Display::fmt(scalar_type, formatter),
+        }
+    }
+}
+
+/// Supplies a physical CUDA kernel argument from a logical array or a static scalar value.
 #[cfg(any(feature = "cutile", feature = "xla"))]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CudaKernelParameterBinding {
     /// Device address of the logical array at this index in canonical kernel parameter order.
     Array(usize),
 
-    /// Scalar stored directly in the launch frame, including static shape and stride components.
-    I32(i32),
+    /// Static scalar stored directly in the launch frame, including static shape and stride components.
+    Scalar(CudaScalarValue),
 }
 
 #[cfg(any(feature = "cutile", feature = "xla"))]
 impl CudaKernelParameterBinding {
-    /// Returns the CUDA ABI type of this physical argument.
-    pub(crate) fn parameter_type(self) -> CudaKernelParameterType {
+    /// Returns the immutable CUDA ABI type represented by this parameter binding.
+    pub const fn r#type(self) -> CudaKernelParameterType {
         match self {
             Self::Array(_) => CudaKernelParameterType::DevicePointer,
-            Self::I32(_) => CudaKernelParameterType::Scalar(CudaScalarType::I32),
+            Self::Scalar(value) => CudaKernelParameterType::Scalar(value.r#type()),
         }
+    }
+}
+
+#[cfg(any(feature = "cutile", feature = "xla"))]
+impl From<CudaScalarValue> for CudaKernelParameterBinding {
+    fn from(value: CudaScalarValue) -> Self {
+        Self::Scalar(value)
     }
 }
 
@@ -132,7 +332,7 @@ pub struct CudaKernelLaunchDimensions {
     /// CUDA grid dimensions.
     grid: [u32; 3],
 
-    /// CUDA thread-block dimensions.
+    /// CUDA thread block dimensions.
     block: [u32; 3],
 
     /// Dynamic shared memory requested for each thread block.
@@ -140,7 +340,7 @@ pub struct CudaKernelLaunchDimensions {
 }
 
 impl CudaKernelLaunchDimensions {
-    /// Creates launch dimensions after validating that all grid and thread-block dimensions are nonzero.
+    /// Creates launch dimensions after validating that all grid and thread block dimensions are non-zero.
     ///
     /// CUDA checks device limits and kernel resource requirements at launch time.
     ///
@@ -149,26 +349,76 @@ impl CudaKernelLaunchDimensions {
     /// Returns [`Error::InvalidArgument`] when any grid or block dimension is zero.
     pub fn new(grid: [u32; 3], block: [u32; 3], dynamic_shared_memory_bytes: u32) -> Result<Self, Error> {
         if grid.contains(&0) {
-            return Err(Error::invalid_argument("CUDA grid dimensions must be nonzero"));
+            return Err(Error::invalid_argument("CUDA grid dimensions must be non-zero"));
         }
         if block.contains(&0) {
-            return Err(Error::invalid_argument("CUDA thread-block dimensions must be nonzero"));
+            return Err(Error::invalid_argument("CUDA thread block dimensions must be non-zero"));
         }
         Ok(Self { grid, block, dynamic_shared_memory_bytes })
     }
 
+    /// Creates 1D launch dimensions with unit `y` and `z` extents and zero dynamic shared memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidArgument`] when `grid_x` or `block_x` is zero.
+    pub fn from_1d(grid_x: u32, block_x: u32) -> Result<Self, Error> {
+        Self::new([grid_x, 1, 1], [block_x, 1, 1], 0)
+    }
+
+    /// Creates 2D launch dimensions with unit `z` extents and zero dynamic shared memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidArgument`] when any grid or block dimension is zero.
+    pub fn from_2d(grid: [u32; 2], block: [u32; 2]) -> Result<Self, Error> {
+        Self::new([grid[0], grid[1], 1], [block[0], block[1], 1], 0)
+    }
+
+    /// Creates 3D launch dimensions with zero dynamic shared memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidArgument`] when any grid or block dimension is zero.
+    pub fn from_3d(grid: [u32; 3], block: [u32; 3]) -> Result<Self, Error> {
+        Self::new(grid, block, 0)
+    }
+
+    /// Returns launch dimensions with updated CUDA grid extents.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidArgument`] when any grid dimension is zero.
+    pub fn with_grid(self, grid: [u32; 3]) -> Result<Self, Error> {
+        Self::new(grid, self.block, self.dynamic_shared_memory_bytes)
+    }
+
+    /// Returns launch dimensions with updated CUDA thread block extents.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidArgument`] when any block dimension is zero.
+    pub fn with_block(self, block: [u32; 3]) -> Result<Self, Error> {
+        Self::new(self.grid, block, self.dynamic_shared_memory_bytes)
+    }
+
+    /// Returns launch dimensions with updated per-block dynamic shared memory bytes.
+    pub const fn with_dynamic_shared_memory_bytes(self, dynamic_shared_memory_bytes: u32) -> Self {
+        Self { dynamic_shared_memory_bytes, ..self }
+    }
+
     /// Returns the CUDA grid dimensions.
-    pub fn grid(&self) -> [u32; 3] {
+    pub const fn grid(self) -> [u32; 3] {
         self.grid
     }
 
-    /// Returns the CUDA thread-block dimensions.
-    pub fn block(&self) -> [u32; 3] {
+    /// Returns the CUDA thread block dimensions.
+    pub const fn block(self) -> [u32; 3] {
         self.block
     }
 
     /// Returns the dynamic shared memory requested for each thread block.
-    pub fn dynamic_shared_memory_bytes(&self) -> u32 {
+    pub const fn dynamic_shared_memory_bytes(self) -> u32 {
         self.dynamic_shared_memory_bytes
     }
 }
@@ -187,10 +437,10 @@ pub struct CudaKernelAbi {
 }
 
 impl CudaKernelAbi {
-    /// Creates an immutable CUDA kernel ABI description with a nonempty schema name.
+    /// Creates an immutable CUDA kernel ABI description with a non-empty schema name.
     ///
-    /// The schema and version are producer metadata. Parameter types describe the flattened native argument order
-    /// used during launch validation. The producer owns the correspondence to the executable signature.
+    /// The schema and version are producer metadata. Parameter types describe the flattened native argument order used
+    /// during launch validation, and the producer owns the correspondence to the executable signature.
     ///
     /// # Errors
     ///
@@ -224,9 +474,13 @@ impl CudaKernelAbi {
 }
 
 /// Immutable CUDA artifact and its backend-neutral launch metadata.
-#[derive(Clone, Debug)]
+///
+/// Equality and hashing compare [`Self::format`], canonical image bytes (i.e., treating NUL-terminated and
+/// unterminated PTX text identically), [`Self::symbol`], [`Self::target_architecture`], [`Self::launch_dimensions`],
+/// and [`Self::abi`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CudaKernelArtifact {
-    /// Shared immutable artifact state, including its loaded-resource content address.
+    /// Shared immutable artifact payload, including its loaded resource content address.
     payload: Arc<CudaKernelArtifactPayload>,
 
     /// Per-variant execution defaults, independent of the shared compiled image.
@@ -236,24 +490,25 @@ pub struct CudaKernelArtifact {
 impl CudaKernelArtifact {
     /// Creates an immutable CUDA kernel artifact.
     ///
-    /// A cubin must have a little-endian ELF64 header for NVIDIA CUDA, with program and section tables and their file
-    /// data inside the image. Its recorded SM number must agree with an `sm_<N>` target. Refer to
-    /// [`Self::cubin_architecture`] for the header encoding. Callers are responsible for the executable code and ABI
-    /// requirements of [`CudaKernelLauncher::launch`](crate::CudaKernelLauncher::launch).
+    /// A cubin must have a little-endian ELF64 executable header for NVIDIA CUDA, with program and section tables and
+    /// their file data inside the image, a real target architecture rather than `compute_<N>`, and an ELF SM number
+    /// that agrees with any `sm_<N>` target as described on [`Self::cubin_architecture`]. A fatbin must begin with a
+    /// valid 16-byte CUDA fatbin header whose declared payload fits within `bytes`. Callers are responsible for the
+    /// executable code and ABI requirements of [`CudaKernelLauncher::launch`](crate::CudaKernelLauncher::launch).
     ///
     /// # Parameters
     ///
     ///   - `format`: Binary representation of `bytes`.
-    ///   - `bytes`: Cubin or PTX bytes. PTX must not contain an interior NUL byte.
+    ///   - `bytes`: Cubin, PTX, or fatbin bytes. PTX must not contain an interior NUL byte.
     ///   - `symbol`: Exported kernel symbol.
     ///   - `target_architecture`: Producer-recorded target such as `sm_100` or `compute_90`.
-    ///   - `launch_dimensions`: Grid, thread-block, and dynamic shared-memory requirements.
+    ///   - `launch_dimensions`: Grid, thread block, and dynamic shared memory requirements.
     ///   - `abi`: Immutable flattened parameter ABI.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidArgument`] for empty image bytes or target metadata, an empty or NUL-containing
-    /// symbol, an interior NUL in PTX, or a cubin whose ELF metadata fails validation.
+    /// Returns [`Error::InvalidArgument`] for empty image bytes or target metadata, an empty, whitespace-only, or
+    /// NUL-containing symbol, an interior NUL in PTX, or a cubin or fatbin whose static header validation fails.
     pub fn new<B: Into<Box<[u8]>>, S: Into<String>, T: Into<String>>(
         format: CudaArtifactFormat,
         bytes: B,
@@ -267,6 +522,7 @@ impl CudaKernelArtifact {
         let image = match format {
             CudaArtifactFormat::Cubin => bytes.as_ref(),
             CudaArtifactFormat::Ptx => bytes.strip_suffix(&[0]).unwrap_or(&bytes),
+            CudaArtifactFormat::Fatbin => bytes.as_ref(),
         };
         if image.is_empty() {
             return Err(Error::invalid_argument("CUDA kernel artifact bytes must not be empty"));
@@ -275,8 +531,11 @@ impl CudaKernelArtifact {
             return Err(Error::invalid_argument("CUDA PTX must not contain an interior NUL byte"));
         }
         let symbol = symbol.into();
-        if symbol.is_empty() {
+        if symbol.trim().is_empty() {
             return Err(Error::invalid_argument("CUDA kernel symbol must not be empty"));
+        }
+        if symbol.trim() != symbol {
+            return Err(Error::invalid_argument("CUDA kernel symbol must not have leading or trailing whitespace"));
         }
         if symbol.as_bytes().contains(&0) {
             return Err(Error::invalid_argument("CUDA kernel symbol must not contain a NUL byte"));
@@ -285,13 +544,23 @@ impl CudaKernelArtifact {
         if target_architecture.trim().is_empty() {
             return Err(Error::invalid_argument("CUDA target architecture must not be empty"));
         }
+        if target_architecture.trim() != target_architecture {
+            return Err(Error::invalid_argument(
+                "CUDA target architecture must not have leading or trailing whitespace",
+            ));
+        }
         let cubin_architecture = match format {
             CudaArtifactFormat::Cubin => {
                 let architecture = cubin_elf_architecture(&bytes)?;
-                if let Some(CudaTargetArchitecture::Real(recorded) | CudaTargetArchitecture::Restricted(recorded)) =
+                if target_architecture.starts_with("compute_") {
+                    return Err(Error::invalid_argument(format!(
+                        "CUDA cubin target architecture `{target_architecture}` must name a real `sm_<N>` target, \
+                         not a virtual `compute_<N>` target",
+                    )));
+                }
+                if let Some(CudaTargetArchitecture::Real { number, .. }) =
                     CudaTargetArchitecture::parse(&target_architecture)
-                    && target_architecture.starts_with("sm_")
-                    && recorded != architecture
+                    && number != architecture
                 {
                     return Err(Error::invalid_argument(format!(
                         "CUDA cubin ELF header targets `sm_{architecture}`, but the artifact records target \
@@ -301,9 +570,13 @@ impl CudaKernelArtifact {
                 Some(architecture)
             }
             CudaArtifactFormat::Ptx => None,
+            CudaArtifactFormat::Fatbin => {
+                validate_fatbin(&bytes)?;
+                None
+            }
         };
         let content_address =
-            CudaKernelContentAddress::new(format, &bytes, &symbol, launch_dimensions.dynamic_shared_memory_bytes());
+            CudaKernelContentAddress::new(format, image, &symbol, launch_dimensions.dynamic_shared_memory_bytes());
         Ok(Self {
             launch_dimensions,
             payload: Arc::new(CudaKernelArtifactPayload {
@@ -320,10 +593,10 @@ impl CudaKernelArtifact {
 
     /// Returns an artifact variant with different execution defaults while sharing the original compiled image.
     ///
-    /// This function neither copies nor rehashes the compiled image. Changing grid or thread-block dimensions preserves
-    /// the loaded-resource cache identity, whereas changing `dynamic_shared_memory_bytes` selects a distinct content
-    /// address so each dynamic shared-memory configuration owns its own configured CUDA function. Device resource limits
-    /// are checked when the variant is loaded and launched.
+    /// This function neither copies nor rehashes the compiled image. Changing grid or thread block dimensions preserves
+    /// the loaded resource cache identity, whereas changing `dynamic_shared_memory_bytes` selects a distinct content
+    /// address so each dynamic shared memory configuration owns its own configured CUDA function. Device resource
+    /// limits are checked when the variant is loaded and launched.
     pub fn with_launch_dimensions(&self, launch_dimensions: CudaKernelLaunchDimensions) -> Self {
         Self { payload: self.payload.clone(), launch_dimensions }
     }
@@ -349,13 +622,13 @@ impl CudaKernelArtifact {
     }
 
     /// Returns the SM number recorded in the ELF64 header of a cubin artifact (e.g., `90` for `sm_90`), or [`None`]
-    /// for PTX artifacts.
+    /// for PTX and fatbin artifacts.
     ///
-    /// A cubin is a little-endian ELF64 image whose `e_machine` is `EM_CUDA` (190). Its `e_flags` field stores the SM
-    /// number in the low byte for `EI_ABIVERSION` 7 (`ELFABIVERSION_CUDA_V1`, e.g., `0x5a` for `sm_90`) and in the
-    /// second byte for `EI_ABIVERSION` 8 (`ELFABIVERSION_CUDA_V2`, e.g., `0x6400` for `sm_100`). Feature-specific
-    /// variants such as `sm_90a` set separate accelerator flag bits that are not part of the returned number. This
-    /// follows LLVM's
+    /// A cubin is a little-endian ELF64 executable whose `e_machine` is `EM_CUDA` (i.e., `190`). Its `e_flags` field
+    /// stores the SM number in the low byte for `EI_ABIVERSION` 7 (i.e., `ELFABIVERSION_CUDA_V1`, such as `0x5a` for
+    /// `sm_90`) and in the second byte for `EI_ABIVERSION` 8 (i.e., `ELFABIVERSION_CUDA_V2`, such as `0x6400` for
+    /// `sm_100`). Feature-specific variants such as `sm_90a` set separate accelerator flag bits that are not part of
+    /// the returned number. This follows LLVM's
     /// [CUDA ELF definitions](https://github.com/llvm/llvm-project/blob/main/llvm/include/llvm/BinaryFormat/ELF.h).
     pub fn cubin_architecture(&self) -> Option<u32> {
         self.payload.cubin_architecture
@@ -373,30 +646,46 @@ impl CudaKernelArtifact {
 
     /// Validates that this artifact can be loaded on a device with the provided compute capability.
     ///
-    /// Ordinary cubins require the same major architecture and an equal or newer minor revision. Ordinary PTX
-    /// targets require at least the recorded capability. Restricted targets with feature suffixes and unrecognized
-    /// representations defer their additional requirements to CUDA. This preflight check does not inspect instructions
-    /// or accelerator flags and does not replace the driver's authoritative image compatibility checks.
+    /// Ordinary cubins require the same major architecture and an equal or newer minor revision. Ordinary PTX and
+    /// fatbin targets require at least the recorded capability. Architecture accelerated `a` targets require the exact
+    /// major and minor revision, family specific `f` targets require the same major architecture and an equal or newer
+    /// minor revision, and other suffixes or unrecognized target strings defer their requirements to CUDA. This
+    /// pre-launch check does not inspect instructions or accelerator flags and does not replace the driver's
+    /// authoritative image compatibility checks.
     pub(super) fn validate_device_compatibility(
         &self,
         device: i32,
         capability: CudaComputeCapability,
     ) -> Result<(), Error> {
-        let compatible =
-            match (self.payload.cubin_architecture, CudaTargetArchitecture::parse(self.target_architecture())) {
-                (_, Some(CudaTargetArchitecture::Restricted(_))) => true,
-                (Some(architecture), _) => {
-                    architecture / 10 == capability.major() && architecture % 10 <= capability.minor()
-                }
-                (None, Some(target)) => capability.number() >= u64::from(target.number()),
-                (None, None) => true,
-            };
+        let parsed = CudaTargetArchitecture::parse(self.target_architecture());
+        let compatible = match (self.payload.cubin_architecture, parsed) {
+            (_, Some(target)) if target.restriction() == CudaTargetRestriction::Accelerated => {
+                capability.number() == u64::from(target.number())
+            }
+            (_, Some(target)) if target.restriction() == CudaTargetRestriction::Family => {
+                capability.major() == target.number() / 10 && capability.minor() >= target.number() % 10
+            }
+            (_, Some(target)) if target.restriction() == CudaTargetRestriction::Other => true,
+            (Some(architecture), _) => {
+                capability.major() == architecture / 10 && capability.minor() >= architecture % 10
+            }
+            (None, Some(target)) => capability.number() >= u64::from(target.number()),
+            (None, None) => true,
+        };
         if compatible {
             return Ok(());
         }
-        let description = match self.payload.cubin_architecture {
-            Some(architecture) => format!("CUDA cubin targets `sm_{architecture}`"),
-            None => format!("CUDA PTX targets `{}`", self.target_architecture()),
+        let description = match self.format() {
+            CudaArtifactFormat::Cubin => {
+                let target = if parsed.is_some() {
+                    self.target_architecture().to_string()
+                } else {
+                    format!("sm_{}", self.payload.cubin_architecture.unwrap())
+                };
+                format!("CUDA cubin targets `{target}`")
+            }
+            CudaArtifactFormat::Ptx => format!("CUDA PTX targets `{}`", self.target_architecture()),
+            CudaArtifactFormat::Fatbin => format!("CUDA fatbin targets `{}`", self.target_architecture()),
         };
         Err(Error::invalid_argument(format!(
             "{description}, but CUDA device {device} has compute capability {capability}",
@@ -411,87 +700,106 @@ impl CudaKernelArtifact {
     }
 }
 
-/// Compute capability reported by a CUDA device (e.g., `9.0` for Hopper or `10.0` for Blackwell).
+/// Content address of the fields that determine a loaded CUDA module and function resource.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) struct CudaComputeCapability {
-    /// Major architecture revision.
-    major: u32,
+pub(super) struct CudaKernelContentAddress {
+    /// SHA-256 digest of the unambiguously delimited format, canonical image bytes, and symbol.
+    image_digest: [u8; 32],
 
-    /// Minor architecture revision.
-    minor: u32,
+    /// Dynamic shared memory configured for each thread block.
+    dynamic_shared_memory_bytes: u32,
 }
 
-impl CudaComputeCapability {
-    /// Creates a capability from the architecture revisions reported by the CUDA driver.
-    pub(super) const fn new(major: u32, minor: u32) -> Self {
-        Self { major, minor }
+impl CudaKernelContentAddress {
+    /// Hashes the unambiguously delimited fields that identify one loaded function and records its dynamic shared
+    /// memory requirement.
+    fn new(format: CudaArtifactFormat, bytes: &[u8], symbol: &str, dynamic_shared_memory_bytes: u32) -> Self {
+        let canonical_bytes = match format {
+            CudaArtifactFormat::Cubin => bytes,
+            CudaArtifactFormat::Ptx => bytes.strip_suffix(&[0]).unwrap_or(bytes),
+            CudaArtifactFormat::Fatbin => bytes,
+        };
+        let mut digest = Sha256::new();
+        digest.update(b"ryft.cuda.kernel.v1\0");
+        digest.update([match format {
+            CudaArtifactFormat::Cubin => 0,
+            CudaArtifactFormat::Ptx => 1,
+            CudaArtifactFormat::Fatbin => 2,
+        }]);
+        digest.update(u64::try_from(canonical_bytes.len()).unwrap().to_le_bytes());
+        digest.update(canonical_bytes);
+        digest.update(u64::try_from(symbol.len()).unwrap().to_le_bytes());
+        digest.update(symbol.as_bytes());
+        Self { image_digest: digest.finalize().into(), dynamic_shared_memory_bytes }
     }
 
-    /// Returns the major architecture revision.
-    pub(super) const fn major(self) -> u32 {
-        self.major
-    }
-
-    /// Returns the minor architecture revision.
-    pub(super) const fn minor(self) -> u32 {
-        self.minor
-    }
-
-    /// Returns the real architecture target spelling used by CUDA compilers.
-    #[cfg(feature = "cutile")]
-    pub(super) fn architecture(self) -> String {
-        format!("sm_{}", self.number())
-    }
-
-    /// Returns the SM number that names this capability in `sm_<N>` and `compute_<N>` targets (e.g., `90` for `9.0`).
-    fn number(self) -> u64 {
-        u64::from(self.major()) * 10 + u64::from(self.minor())
-    }
-}
-
-impl Display for CudaComputeCapability {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{}.{}", self.major, self.minor)
+    /// Returns a content address sharing the same image digest with an updated dynamic shared memory size.
+    fn with_dynamic_shared_memory_bytes(self, dynamic_shared_memory_bytes: u32) -> Self {
+        Self { image_digest: self.image_digest, dynamic_shared_memory_bytes }
     }
 }
 
-/// Producer-recorded target architecture parsed from strings such as `sm_100`, `compute_90`, or `sm_90a`.
+/// Compatibility restriction encoded by a trailing suffix on a CUDA target architecture.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum CudaTargetRestriction {
+    /// Unqualified architecture target (e.g., `sm_90` or `compute_90`).
+    None,
+
+    /// Architecture accelerated `a` suffix (e.g., `sm_90a` or `compute_90a`), valid only on the exact SM revision.
+    Accelerated,
+
+    /// Family specific `f` suffix (e.g., `sm_100f` or `compute_120f`), valid within the major architecture family.
+    Family,
+
+    /// Unrecognized lowercase feature suffix whose compatibility rules are checked by CUDA.
+    Other,
+}
+
+/// Producer-recorded target architecture parsed from strings such as `sm_100`, `compute_90`, `sm_90a`, or `sm_100f`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum CudaTargetArchitecture {
-    /// A real architecture (`sm_<N>`) that a cubin was assembled for.
-    Real(u32),
+    /// Real architecture (i.e., `sm_<N>` with an optional feature suffix).
+    Real { number: u32, restriction: CudaTargetRestriction },
 
-    /// A virtual architecture (`compute_<N>`) that PTX was generated for.
-    Virtual(u32),
-
-    /// An architecture-specific or family-specific target whose restrictions are checked by CUDA.
-    Restricted(u32),
+    /// Virtual architecture (i.e., `compute_<N>` with an optional feature suffix).
+    Virtual { number: u32, restriction: CudaTargetRestriction },
 }
 
 impl CudaTargetArchitecture {
-    /// Parses `sm_<N>` and `compute_<N>` targets, tolerating a trailing feature suffix such as `a` or `f`.
-    /// Returns `None` for other representations so that unknown target encodings remain accepted.
+    /// Parses `sm_<N>` and `compute_<N>` targets, classifying optional lowercase feature suffixes such as `a` and `f`.
+    /// Returns [`None`] for other representations so that unknown target encodings remain accepted.
     fn parse(target: &str) -> Option<Self> {
-        let (constructor, digits): (fn(u32) -> Self, &str) = if let Some(digits) = target.strip_prefix("sm_") {
-            (Self::Real, digits)
+        let (is_real, digits) = if let Some(digits) = target.strip_prefix("sm_") {
+            (true, digits)
         } else {
-            let digits = target.strip_prefix("compute_")?;
-            (Self::Virtual, digits)
+            (false, target.strip_prefix("compute_")?)
         };
         let digit_count = digits.bytes().take_while(u8::is_ascii_digit).count();
-        if digit_count == 0 || !digits[digit_count..].bytes().all(|byte| byte.is_ascii_lowercase()) {
+        let suffix = &digits[digit_count..];
+        if digit_count == 0 || !suffix.bytes().all(|byte| byte.is_ascii_lowercase()) {
             return None;
         }
-        digits[..digit_count]
-            .parse()
-            .ok()
-            .map(|number| if digit_count == digits.len() { constructor(number) } else { Self::Restricted(number) })
+        let number = digits[..digit_count].parse().ok()?;
+        let restriction = match suffix {
+            "" => CudaTargetRestriction::None,
+            "a" => CudaTargetRestriction::Accelerated,
+            "f" => CudaTargetRestriction::Family,
+            _ => CudaTargetRestriction::Other,
+        };
+        Some(if is_real { Self::Real { number, restriction } } else { Self::Virtual { number, restriction } })
     }
 
     /// Returns the SM number of this target.
     fn number(self) -> u32 {
         match self {
-            Self::Real(number) | Self::Virtual(number) | Self::Restricted(number) => number,
+            Self::Real { number, .. } | Self::Virtual { number, .. } => number,
+        }
+    }
+
+    /// Returns the feature suffix restriction of this target.
+    fn restriction(self) -> CudaTargetRestriction {
+        match self {
+            Self::Real { restriction, .. } | Self::Virtual { restriction, .. } => restriction,
         }
     }
 }
@@ -499,7 +807,7 @@ impl CudaTargetArchitecture {
 /// Shared producer image and metadata that identify and describe one compiled function.
 #[derive(Debug)]
 struct CudaKernelArtifactPayload {
-    /// Loaded-resource identity computed once from the image, format, and symbol.
+    /// Loaded resource identity computed once from the canonical image, format, and symbol.
     content_address: CudaKernelContentAddress,
 
     /// Representation of the compiled image.
@@ -514,52 +822,54 @@ struct CudaKernelArtifactPayload {
     /// Producer-recorded target architecture.
     target_architecture: String,
 
-    /// SM number decoded from a cubin header, absent for PTX.
+    /// SM number decoded from a cubin header, absent for PTX and fatbin images.
     cubin_architecture: Option<u32>,
 
     /// Declared flattened parameter ABI.
     abi: CudaKernelAbi,
 }
 
-/// Content address of the fields that determine a loaded CUDA module/function resource.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) struct CudaKernelContentAddress {
-    /// SHA-256 digest of the unambiguously delimited format, image bytes, and symbol.
-    image_digest: [u8; 32],
-
-    /// Dynamic shared memory configured for each thread block.
-    dynamic_shared_memory_bytes: u32,
+impl CudaKernelArtifactPayload {
+    /// Returns the image bytes after stripping any optional trailing NUL byte from PTX text.
+    fn canonical_bytes(&self) -> &[u8] {
+        match self.format {
+            CudaArtifactFormat::Cubin => &self.bytes,
+            CudaArtifactFormat::Ptx => self.bytes.strip_suffix(&[0]).unwrap_or(&self.bytes),
+            CudaArtifactFormat::Fatbin => &self.bytes,
+        }
+    }
 }
 
-impl CudaKernelContentAddress {
-    /// Hashes the unambiguously delimited fields that identify one loaded function and records its dynamic shared
-    /// memory requirement.
-    fn new(format: CudaArtifactFormat, bytes: &[u8], symbol: &str, dynamic_shared_memory_bytes: u32) -> Self {
-        let mut digest = Sha256::new();
-        digest.update(b"ryft.cuda.kernel.v1\0");
-        digest.update([match format {
-            CudaArtifactFormat::Cubin => 0,
-            CudaArtifactFormat::Ptx => 1,
-        }]);
-        digest.update(u64::try_from(bytes.len()).unwrap().to_le_bytes());
-        digest.update(bytes);
-        digest.update(u64::try_from(symbol.len()).unwrap().to_le_bytes());
-        digest.update(symbol.as_bytes());
-        Self { image_digest: digest.finalize().into(), dynamic_shared_memory_bytes }
+impl PartialEq for CudaKernelArtifactPayload {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+            || (self.format == other.format
+                && self.canonical_bytes() == other.canonical_bytes()
+                && self.symbol == other.symbol
+                && self.target_architecture == other.target_architecture
+                && self.abi == other.abi)
     }
+}
 
-    /// Returns a content address sharing the same image digest with an updated dynamic shared-memory size.
-    fn with_dynamic_shared_memory_bytes(self, dynamic_shared_memory_bytes: u32) -> Self {
-        Self { image_digest: self.image_digest, dynamic_shared_memory_bytes }
+impl Eq for CudaKernelArtifactPayload {}
+
+impl Hash for CudaKernelArtifactPayload {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.format.hash(state);
+        self.canonical_bytes().hash(state);
+        self.symbol.hash(state);
+        self.target_architecture.hash(state);
+        self.abi.hash(state);
     }
 }
 
 /// Checks the ELF64 header, both header tables, and every file-backed segment and section. Returns the SM number
-/// stored in the low byte of `e_flags` for CUDA ABI 7 or the second byte for ABI 8. Accelerator flags occupy other
+/// stored in the low byte of `e_flags` for CUDA ABI 7 or the second byte for ABI 8 while ignoring accelerator flag
 /// bits. The architecture encoding follows LLVM's
 /// [CUDA ELF definitions](https://github.com/llvm/llvm-project/blob/main/llvm/include/llvm/BinaryFormat/ELF.h).
 fn cubin_elf_architecture(bytes: &[u8]) -> Result<u32, Error> {
     const ELF64_HEADER_SIZE: usize = 64;
+    const ELF_TYPE_EXECUTABLE: u16 = 2;
     const ELF_MACHINE_CUDA: u16 = 190;
     const PROGRAM_HEADER_SIZE: usize = 56;
     const SECTION_HEADER_SIZE: usize = 64;
@@ -567,14 +877,27 @@ fn cubin_elf_architecture(bytes: &[u8]) -> Result<u32, Error> {
     if bytes.len() < ELF64_HEADER_SIZE || !bytes.starts_with(b"\x7fELF\x02\x01") {
         return Err(Error::invalid_argument("CUDA cubin bytes do not start with a little-endian ELF64 header"));
     }
+    if bytes[6] != 1 {
+        return Err(Error::invalid_argument(format!("unsupported CUDA cubin ELF identifier version `{}`", bytes[6])));
+    }
     let u16_at = |offset| u16::from_le_bytes(bytes[offset..offset + 2].try_into().unwrap());
     let u32_at = |record: &[u8], offset| u32::from_le_bytes(record[offset..offset + 4].try_into().unwrap());
     let u64_at = |record: &[u8], offset| u64::from_le_bytes(record[offset..offset + 8].try_into().unwrap());
+    let elf_type = u16_at(16);
+    if elf_type != ELF_TYPE_EXECUTABLE {
+        return Err(Error::invalid_argument(format!(
+            "CUDA cubin ELF header has `e_type` {elf_type}, expected {ELF_TYPE_EXECUTABLE} (executable)",
+        )));
+    }
     let machine = u16_at(18);
     if machine != ELF_MACHINE_CUDA {
         return Err(Error::invalid_argument(format!(
             "CUDA cubin ELF header has `e_machine` {machine}, expected {ELF_MACHINE_CUDA} (NVIDIA CUDA)",
         )));
+    }
+    let elf_version = u32_at(bytes, 20);
+    if elf_version != 1 {
+        return Err(Error::invalid_argument(format!("unsupported CUDA cubin ELF object version `{elf_version}`")));
     }
     if usize::from(u16_at(52)) != ELF64_HEADER_SIZE {
         return Err(Error::invalid_argument("invalid CUDA cubin ELF64 header size"));
@@ -586,12 +909,21 @@ fn cubin_elf_architecture(bytes: &[u8]) -> Result<u32, Error> {
         8 => (flags >> 8) & 0xff,
         version => return Err(Error::invalid_argument(format!("unsupported CUDA cubin ELF ABI version `{version}`"))),
     };
-    // NVIDIA's 12.9 assembler writes (0x33, 7) for sm_80 and (0x41, 8) for sm_100. Version 13.0 writes (0x41, 8)
-    // for both. LLVM defines ELFOSABI_CUDA_V2 as decimal 41. Both V2 spellings use the same SM field.
+    // NVIDIA's 12.9 assembler writes `0x33` and `7` for `sm_80` and `0x41` and `8` for `sm_100`, while 13.0 writes
+    // `0x41` and `8` for both. LLVM defines `ELFOSABI_CUDA_V2` as decimal `41`, and both V2 spellings use the same SM
+    // field.
     let os_abi = bytes[7];
     if !matches!((abi_version, os_abi), (7, 0x33) | (8, 41 | 0x41)) {
         return Err(Error::invalid_argument(format!(
             "unsupported CUDA cubin ELF OS ABI `{os_abi:#04x}` for ABI version `{abi_version}`",
+        )));
+    }
+    if architecture == 0 {
+        return Err(Error::invalid_argument("CUDA cubin ELF header does not record a target architecture"));
+    }
+    if architecture < 10 {
+        return Err(Error::invalid_argument(format!(
+            "CUDA cubin ELF header records invalid target architecture `sm_{architecture}`",
         )));
     }
     let range = |offset: u64, length: u64, name: &str| {
@@ -617,11 +949,19 @@ fn cubin_elf_architecture(bytes: &[u8]) -> Result<u32, Error> {
     let section_offset = u64_at(bytes, 40);
     let mut program_count = u64::from(u16_at(56));
     let mut section_count = u64::from(u16_at(60));
-    // ELF extended numbering stores large section and program counts in section zero's sh_size and sh_info.
+    // ELF extended numbering stores large section and program counts in section zero's `sh_size` and `sh_info`.
     if (section_count == 0 && section_offset != 0) || program_count == 0xffff {
         let section_zero = table(section_offset, 1, u16_at(58), SECTION_HEADER_SIZE, "section header table")?;
+        if u32_at(section_zero, 4) != 0 {
+            return Err(Error::invalid_argument(
+                "CUDA cubin ELF extended header numbering requires an `SHT_NULL` section zero",
+            ));
+        }
         if section_count == 0 {
             section_count = u64_at(section_zero, 32);
+            if section_offset != 0 && section_count == 0 {
+                return Err(Error::invalid_argument("CUDA cubin ELF extended section count must be positive"));
+            }
         }
         if program_count == 0xffff {
             program_count = u64::from(u32_at(section_zero, 44));
@@ -629,15 +969,22 @@ fn cubin_elf_architecture(bytes: &[u8]) -> Result<u32, Error> {
     }
     let programs = table(program_offset, program_count, u16_at(54), PROGRAM_HEADER_SIZE, "program header table")?;
     for program in programs.as_chunks::<PROGRAM_HEADER_SIZE>().0 {
-        let size = u64_at(program, 32);
-        // A PT_NULL record is unused. Other segments with nonzero p_filesz refer to bytes in the image.
-        if u32_at(program, 0) != 0 && size != 0 {
-            range(u64_at(program, 8), size, "segment")?;
+        // A `PT_NULL` record is unused, while other segments must satisfy `p_memsz >= p_filesz` and stay in bounds.
+        if u32_at(program, 0) != 0 {
+            let size = u64_at(program, 32);
+            if u64_at(program, 40) < size {
+                return Err(Error::invalid_argument(
+                    "CUDA cubin ELF segment memory size is smaller than its file size",
+                ));
+            }
+            if size != 0 {
+                range(u64_at(program, 8), size, "segment")?;
+            }
         }
     }
     let sections = table(section_offset, section_count, u16_at(58), SECTION_HEADER_SIZE, "section header table")?;
     for section in sections.as_chunks::<SECTION_HEADER_SIZE>().0 {
-        // Neither SHT_NULL nor SHT_NOBITS names file data.
+        // Neither `SHT_NULL` nor `SHT_NOBITS` names file data.
         if !matches!(u32_at(section, 4), 0 | 8) {
             range(u64_at(section, 24), u64_at(section, 32), "section")?;
         }
@@ -645,18 +992,54 @@ fn cubin_elf_architecture(bytes: &[u8]) -> Result<u32, Error> {
     Ok(architecture)
 }
 
+/// Validates the 16-byte CUDA fatbin container header and verifies that its declared payload fits within `bytes`.
+fn validate_fatbin(bytes: &[u8]) -> Result<(), Error> {
+    const FATBIN_HEADER_MIN_SIZE: usize = 16;
+    const FATBIN_MAGIC: u32 = 0xba55_ed50;
+    const FATBIN_VERSION: u16 = 1;
+
+    if bytes.len() < FATBIN_HEADER_MIN_SIZE {
+        return Err(Error::invalid_argument("CUDA fatbin bytes are shorter than the 16-byte fatbin header"));
+    }
+    let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    if magic != FATBIN_MAGIC {
+        return Err(Error::invalid_argument(format!(
+            "CUDA fatbin header has magic `{magic:#010x}`, expected `{FATBIN_MAGIC:#010x}`",
+        )));
+    }
+    let version = u16::from_le_bytes(bytes[4..6].try_into().unwrap());
+    if version != FATBIN_VERSION {
+        return Err(Error::invalid_argument(format!("unsupported CUDA fatbin header version `{version}`")));
+    }
+    let header_size = u16::from_le_bytes(bytes[6..8].try_into().unwrap());
+    if usize::from(header_size) < FATBIN_HEADER_MIN_SIZE || !header_size.is_multiple_of(8) {
+        return Err(Error::invalid_argument(format!("invalid CUDA fatbin header size `{header_size}`")));
+    }
+    let fat_size = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+    if fat_size == 0 {
+        return Err(Error::invalid_argument("CUDA fatbin payload must not be empty"));
+    }
+    let total_size = u64::from(header_size)
+        .checked_add(fat_size)
+        .and_then(|size| usize::try_from(size).ok())
+        .ok_or_else(|| Error::invalid_argument("CUDA fatbin payload exceeds the image"))?;
+    if total_size > bytes.len() {
+        return Err(Error::invalid_argument("CUDA fatbin payload exceeds the image"));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
-    use std::sync::Arc;
 
     use pretty_assertions::assert_eq;
 
-    use crate::tests::{test_artifact, test_artifact_with_bytes, test_cubin};
+    use crate::tests::{test_artifact, test_artifact_with_bytes, test_cubin, test_fatbin};
 
     use super::*;
 
-    /// Builds a valid empty-parameter artifact for image and target validation.
+    /// Builds a valid artifact with an empty parameter list for image and target validation.
     fn test_image(format: CudaArtifactFormat, bytes: Vec<u8>, target: &str) -> Result<CudaKernelArtifact, Error> {
         CudaKernelArtifact::new(
             format,
@@ -674,27 +1057,191 @@ mod tests {
     }
 
     #[test]
-    fn test_cuda_artifact_format_equality_and_hash() {
+    fn test_cuda_artifact_format_display_equality_and_hash() {
+        for (format, expected) in [
+            (CudaArtifactFormat::Cubin, "cubin"),
+            (CudaArtifactFormat::Ptx, "ptx"),
+            (CudaArtifactFormat::Fatbin, "fatbin"),
+        ] {
+            assert_eq!(format.to_string(), expected);
+        }
         let format = CudaArtifactFormat::Cubin;
         let formats = HashMap::from([(format, "cubin")]);
         assert_eq!(format, CudaArtifactFormat::Cubin);
         assert_ne!(format, CudaArtifactFormat::Ptx);
+        assert_ne!(format, CudaArtifactFormat::Fatbin);
         assert_eq!(formats.get(&CudaArtifactFormat::Cubin), Some(&"cubin"));
         assert_eq!(formats.get(&CudaArtifactFormat::Ptx), None);
     }
 
     #[test]
-    fn test_cuda_scalar_type_equality_and_hash() {
-        let scalar = CudaScalarType::F8E4M3FN;
-        let scalars = HashMap::from([(scalar, 8)]);
-        assert_eq!(scalar, CudaScalarType::F8E4M3FN);
-        assert_ne!(scalar, CudaScalarType::F8E4M3FNUZ);
-        assert_eq!(scalars.get(&CudaScalarType::F8E4M3FN), Some(&8));
-        assert_eq!(scalars.get(&CudaScalarType::F8E4M3FNUZ), None);
+    fn test_cuda_compute_capability_new() {
+        let capability = CudaComputeCapability::new(12, 1).unwrap();
+        assert_eq!(capability, CudaComputeCapability { major: 12, minor: 1 });
+        assert_eq!(format!("{capability:?}"), "CudaComputeCapability { major: 12, minor: 1 }");
     }
 
     #[test]
-    fn test_cuda_kernel_parameter_type_equality_and_hash() {
+    fn test_cuda_compute_capability_new_invalid() {
+        assert!(matches!(
+            CudaComputeCapability::new(0, 0),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA compute capability major revision must be positive",
+        ));
+        assert!(matches!(
+            CudaComputeCapability::new(9, 10),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA compute capability minor revision `10` must be less than 10",
+        ));
+    }
+
+    #[test]
+    fn test_cuda_compute_capability_major() {
+        assert_eq!(CudaComputeCapability::new(12, 1).unwrap().major(), 12);
+    }
+
+    #[test]
+    fn test_cuda_compute_capability_minor() {
+        assert_eq!(CudaComputeCapability::new(12, 1).unwrap().minor(), 1);
+    }
+
+    #[test]
+    fn test_cuda_compute_capability_architecture() {
+        assert_eq!(CudaComputeCapability::new(9, 0).unwrap().architecture(), "sm_90");
+        assert_eq!(CudaComputeCapability::new(12, 1).unwrap().architecture(), "sm_121");
+    }
+
+    #[test]
+    fn test_cuda_compute_capability_number() {
+        assert_eq!(CudaComputeCapability::new(12, 1).unwrap().number(), 121);
+    }
+
+    #[test]
+    fn test_cuda_compute_capability_display_from_str_and_ordering() {
+        let hopper = CudaComputeCapability::new(9, 0).unwrap();
+        let blackwell = CudaComputeCapability::new(10, 0).unwrap();
+        assert_eq!(hopper.to_string(), "9.0");
+        assert_eq!("9.0".parse::<CudaComputeCapability>(), Ok(hopper));
+        assert_eq!("12.1".parse::<CudaComputeCapability>(), Ok(CudaComputeCapability::new(12, 1).unwrap()));
+        assert!(hopper < blackwell);
+        assert_eq!(HashMap::from([(hopper, "hopper")]).get(&hopper), Some(&"hopper"));
+
+        for invalid in ["", "90", "9.", ".0", "9.0.0", " 9.0", "9.0 ", "+9.0", "9.+0", "-9.0", "09.0", "9.00", "sm_90"]
+        {
+            assert!(matches!(
+                invalid.parse::<CudaComputeCapability>(),
+                Err(Error::InvalidArgument { message, .. })
+                    if message == format!("invalid CUDA compute capability `{invalid}`; expected `<major>.<minor>`"),
+            ));
+        }
+        assert!(matches!(
+            "0.0".parse::<CudaComputeCapability>(),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA compute capability major revision must be positive",
+        ));
+        assert!(matches!(
+            "9.10".parse::<CudaComputeCapability>(),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA compute capability minor revision `10` must be less than 10",
+        ));
+    }
+
+    #[test]
+    fn test_cuda_scalar_type_display_equality_and_hash() {
+        for (scalar, expected) in [
+            (CudaScalarType::Bool, "bool"),
+            (CudaScalarType::I8, "i8"),
+            (CudaScalarType::I16, "i16"),
+            (CudaScalarType::I32, "i32"),
+            (CudaScalarType::I64, "i64"),
+            (CudaScalarType::U8, "u8"),
+            (CudaScalarType::U16, "u16"),
+            (CudaScalarType::U32, "u32"),
+            (CudaScalarType::U64, "u64"),
+            (CudaScalarType::F4E2M1FN, "f4e2m1fn"),
+            (CudaScalarType::F6E2M3FN, "f6e2m3fn"),
+            (CudaScalarType::F6E3M2FN, "f6e3m2fn"),
+            (CudaScalarType::F8E3M4, "f8e3m4"),
+            (CudaScalarType::F8E4M3, "f8e4m3"),
+            (CudaScalarType::F8E4M3FN, "f8e4m3fn"),
+            (CudaScalarType::F8E4M3FNUZ, "f8e4m3fnuz"),
+            (CudaScalarType::F8E4M3B11FNUZ, "f8e4m3b11fnuz"),
+            (CudaScalarType::F8E5M2, "f8e5m2"),
+            (CudaScalarType::F8E5M2FNUZ, "f8e5m2fnuz"),
+            (CudaScalarType::F8E5M3FNU, "f8e5m3fnu"),
+            (CudaScalarType::F8E8M0FNU, "f8e8m0fnu"),
+            (CudaScalarType::BF16, "bf16"),
+            (CudaScalarType::F16, "f16"),
+            (CudaScalarType::F32, "f32"),
+            (CudaScalarType::F64, "f64"),
+        ] {
+            assert_eq!(scalar.to_string(), expected);
+        }
+        let scalar = CudaScalarType::F8E4M3FN;
+        let scalars = HashMap::from([(scalar, 8)]);
+        assert_eq!(scalar, CudaScalarType::F8E4M3FN);
+        assert_ne!(scalar, CudaScalarType::F8E5M3FNU);
+        assert_eq!(scalars.get(&CudaScalarType::F8E4M3FN), Some(&8));
+        assert_eq!(scalars.get(&CudaScalarType::F8E5M3FNU), None);
+    }
+
+    #[cfg(any(feature = "cutile", feature = "xla"))]
+    #[test]
+    fn test_cuda_scalar_type_try_from_data_type() {
+        for (data_type, expected) in [
+            (DataType::Boolean, CudaScalarType::Bool),
+            (DataType::I8, CudaScalarType::I8),
+            (DataType::I16, CudaScalarType::I16),
+            (DataType::I32, CudaScalarType::I32),
+            (DataType::I64, CudaScalarType::I64),
+            (DataType::U8, CudaScalarType::U8),
+            (DataType::U16, CudaScalarType::U16),
+            (DataType::U32, CudaScalarType::U32),
+            (DataType::U64, CudaScalarType::U64),
+            (DataType::F4E2M1FN, CudaScalarType::F4E2M1FN),
+            (DataType::F6E2M3FN, CudaScalarType::F6E2M3FN),
+            (DataType::F6E3M2FN, CudaScalarType::F6E3M2FN),
+            (DataType::F8E3M4, CudaScalarType::F8E3M4),
+            (DataType::F8E4M3, CudaScalarType::F8E4M3),
+            (DataType::F8E4M3FN, CudaScalarType::F8E4M3FN),
+            (DataType::F8E4M3FNUZ, CudaScalarType::F8E4M3FNUZ),
+            (DataType::F8E4M3B11FNUZ, CudaScalarType::F8E4M3B11FNUZ),
+            (DataType::F8E5M2, CudaScalarType::F8E5M2),
+            (DataType::F8E5M2FNUZ, CudaScalarType::F8E5M2FNUZ),
+            (DataType::F8E5M3FNU, CudaScalarType::F8E5M3FNU),
+            (DataType::F8E8M0FNU, CudaScalarType::F8E8M0FNU),
+            (DataType::BF16, CudaScalarType::BF16),
+            (DataType::F16, CudaScalarType::F16),
+            (DataType::F32, CudaScalarType::F32),
+            (DataType::F64, CudaScalarType::F64),
+        ] {
+            assert_eq!(CudaScalarType::try_from(data_type), Ok(expected));
+        }
+        for unsupported in [
+            DataType::Token,
+            DataType::Zero,
+            DataType::I1,
+            DataType::I2,
+            DataType::I4,
+            DataType::U1,
+            DataType::U2,
+            DataType::U4,
+            DataType::C64,
+            DataType::C128,
+        ] {
+            assert!(matches!(
+                CudaScalarType::try_from(unsupported),
+                Err(Error::InvalidArgument { message, .. })
+                    if message
+                        == format!("data type `{unsupported}` is not supported as a CUDA kernel scalar parameter"),
+            ));
+        }
+    }
+
+    #[test]
+    fn test_cuda_kernel_parameter_type_display_equality_and_hash() {
+        assert_eq!(CudaKernelParameterType::DevicePointer.to_string(), "device_pointer");
+        assert_eq!(CudaKernelParameterType::Scalar(CudaScalarType::Bool).to_string(), "bool");
         let parameter = CudaKernelParameterType::Scalar(CudaScalarType::U64);
         let parameters = HashMap::from([(parameter, 64)]);
         assert_eq!(parameter, CudaKernelParameterType::Scalar(CudaScalarType::U64));
@@ -705,23 +1252,51 @@ mod tests {
 
     #[cfg(any(feature = "cutile", feature = "xla"))]
     #[test]
-    fn test_cuda_kernel_parameter_binding_equality_and_hash() {
-        let binding = CudaKernelParameterBinding::Array(0);
-        let bindings = HashMap::from([(binding, "array")]);
-        assert_eq!(binding, CudaKernelParameterBinding::Array(0));
-        assert_ne!(binding, CudaKernelParameterBinding::Array(1));
-        assert_ne!(binding, CudaKernelParameterBinding::I32(0));
-        assert_eq!(bindings.get(&CudaKernelParameterBinding::Array(0)), Some(&"array"));
-        assert_eq!(bindings.get(&CudaKernelParameterBinding::I32(0)), None);
+    fn test_cuda_kernel_parameter_binding_type() {
+        assert_eq!(CudaKernelParameterBinding::Array(1).r#type(), CudaKernelParameterType::DevicePointer);
+        assert_eq!(
+            CudaKernelParameterBinding::from(-1i32).r#type(),
+            CudaKernelParameterType::Scalar(CudaScalarType::I32),
+        );
+        assert_eq!(
+            CudaKernelParameterBinding::from(CudaScalarValue::Bool(true)).r#type(),
+            CudaKernelParameterType::Scalar(CudaScalarType::Bool),
+        );
     }
 
     #[cfg(any(feature = "cutile", feature = "xla"))]
     #[test]
-    fn test_cuda_kernel_parameter_binding_parameter_type() {
-        assert_eq!(CudaKernelParameterBinding::Array(1).parameter_type(), CudaKernelParameterType::DevicePointer);
+    fn test_cuda_kernel_parameter_binding_from_equality_hash_and_serde() {
         assert_eq!(
-            CudaKernelParameterBinding::I32(-1).parameter_type(),
-            CudaKernelParameterType::Scalar(CudaScalarType::I32),
+            CudaKernelParameterBinding::from(-7i32),
+            CudaKernelParameterBinding::Scalar(CudaScalarValue::I32(-7))
+        );
+        assert_eq!(
+            CudaKernelParameterBinding::from(true),
+            CudaKernelParameterBinding::Scalar(CudaScalarValue::Bool(true))
+        );
+        assert_eq!(
+            CudaKernelParameterBinding::from(2.5f64),
+            CudaKernelParameterBinding::Scalar(CudaScalarValue::F64(2.5))
+        );
+
+        let binding = CudaKernelParameterBinding::Array(0);
+        let nan_binding = CudaKernelParameterBinding::from(f32::from_bits(0x7fc0_1234));
+        let bindings = HashMap::from([(binding, "array"), (nan_binding, "nan")]);
+        assert_eq!(binding, CudaKernelParameterBinding::Array(0));
+        assert_ne!(binding, CudaKernelParameterBinding::Array(1));
+        assert_ne!(binding, CudaKernelParameterBinding::from(0i32));
+        assert_eq!(nan_binding, nan_binding);
+        assert_eq!(bindings.get(&CudaKernelParameterBinding::Array(0)), Some(&"array"));
+        assert_eq!(bindings.get(&nan_binding), Some(&"nan"));
+
+        let encoded = serde_json::to_string(&nan_binding).unwrap();
+        assert_eq!(serde_json::from_str::<CudaKernelParameterBinding>(&encoded).unwrap(), nan_binding);
+        assert!(
+            serde_json::from_str::<CudaKernelParameterBinding>("{\"Scalar\":{\"F4E2M1FN\":16}}")
+                .unwrap_err()
+                .to_string()
+                .contains("CUDA `f4e2m1fn` scalar storage byte `0x10` has non-zero upper padding bits")
         );
     }
 
@@ -734,13 +1309,92 @@ mod tests {
         assert!(matches!(
             CudaKernelLaunchDimensions::new([0, 1, 1], [1, 1, 1], 0),
             Err(Error::InvalidArgument { message, .. })
-                if message == "CUDA grid dimensions must be nonzero",
+                if message == "CUDA grid dimensions must be non-zero",
         ));
         assert!(matches!(
             CudaKernelLaunchDimensions::new([1, 1, 1], [1, 0, 1], 0),
             Err(Error::InvalidArgument { message, .. })
-                if message == "CUDA thread-block dimensions must be nonzero",
+                if message == "CUDA thread block dimensions must be non-zero",
         ));
+    }
+
+    #[test]
+    fn test_cuda_kernel_launch_dimensions_from_1d() {
+        assert_eq!(
+            CudaKernelLaunchDimensions::from_1d(8, 64),
+            Ok(CudaKernelLaunchDimensions { grid: [8, 1, 1], block: [64, 1, 1], dynamic_shared_memory_bytes: 0 }),
+        );
+        assert!(matches!(
+            CudaKernelLaunchDimensions::from_1d(0, 64),
+            Err(Error::InvalidArgument { message, .. }) if message == "CUDA grid dimensions must be non-zero",
+        ));
+        assert!(matches!(
+            CudaKernelLaunchDimensions::from_1d(8, 0),
+            Err(Error::InvalidArgument { message, .. }) if message == "CUDA thread block dimensions must be non-zero",
+        ));
+    }
+
+    #[test]
+    fn test_cuda_kernel_launch_dimensions_from_2d() {
+        assert_eq!(
+            CudaKernelLaunchDimensions::from_2d([4, 8], [16, 8]),
+            Ok(CudaKernelLaunchDimensions { grid: [4, 8, 1], block: [16, 8, 1], dynamic_shared_memory_bytes: 0 }),
+        );
+        assert!(matches!(
+            CudaKernelLaunchDimensions::from_2d([4, 0], [16, 8]),
+            Err(Error::InvalidArgument { message, .. }) if message == "CUDA grid dimensions must be non-zero",
+        ));
+        assert!(matches!(
+            CudaKernelLaunchDimensions::from_2d([4, 8], [0, 8]),
+            Err(Error::InvalidArgument { message, .. }) if message == "CUDA thread block dimensions must be non-zero",
+        ));
+    }
+
+    #[test]
+    fn test_cuda_kernel_launch_dimensions_from_3d() {
+        assert_eq!(
+            CudaKernelLaunchDimensions::from_3d([2, 3, 4], [8, 4, 2]),
+            Ok(CudaKernelLaunchDimensions { grid: [2, 3, 4], block: [8, 4, 2], dynamic_shared_memory_bytes: 0 }),
+        );
+        assert!(matches!(
+            CudaKernelLaunchDimensions::from_3d([2, 3, 0], [8, 4, 2]),
+            Err(Error::InvalidArgument { message, .. }) if message == "CUDA grid dimensions must be non-zero",
+        ));
+    }
+
+    #[test]
+    fn test_cuda_kernel_launch_dimensions_with_grid() {
+        let dimensions = CudaKernelLaunchDimensions::new([1, 2, 3], [4, 5, 6], 128).unwrap();
+        assert_eq!(
+            dimensions.with_grid([7, 8, 9]),
+            Ok(CudaKernelLaunchDimensions { grid: [7, 8, 9], block: [4, 5, 6], dynamic_shared_memory_bytes: 128 }),
+        );
+        assert!(matches!(
+            dimensions.with_grid([7, 0, 9]),
+            Err(Error::InvalidArgument { message, .. }) if message == "CUDA grid dimensions must be non-zero",
+        ));
+    }
+
+    #[test]
+    fn test_cuda_kernel_launch_dimensions_with_block() {
+        let dimensions = CudaKernelLaunchDimensions::new([1, 2, 3], [4, 5, 6], 128).unwrap();
+        assert_eq!(
+            dimensions.with_block([8, 8, 2]),
+            Ok(CudaKernelLaunchDimensions { grid: [1, 2, 3], block: [8, 8, 2], dynamic_shared_memory_bytes: 128 }),
+        );
+        assert!(matches!(
+            dimensions.with_block([0, 8, 2]),
+            Err(Error::InvalidArgument { message, .. }) if message == "CUDA thread block dimensions must be non-zero",
+        ));
+    }
+
+    #[test]
+    fn test_cuda_kernel_launch_dimensions_with_dynamic_shared_memory_bytes() {
+        let dimensions = CudaKernelLaunchDimensions::from_1d(4, 32).unwrap().with_dynamic_shared_memory_bytes(4096);
+        assert_eq!(
+            dimensions,
+            CudaKernelLaunchDimensions { grid: [4, 1, 1], block: [32, 1, 1], dynamic_shared_memory_bytes: 4096 },
+        );
     }
 
     #[test]
@@ -762,7 +1416,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cuda_kernel_launch_dimensions_equality_hash_debug() {
+    fn test_cuda_kernel_launch_dimensions_equality_hash_and_debug() {
         let dimensions = CudaKernelLaunchDimensions::new([1, 2, 3], [4, 5, 6], 128).unwrap();
         let other = CudaKernelLaunchDimensions::new([2, 2, 3], [4, 5, 6], 128).unwrap();
         assert_eq!(dimensions, dimensions);
@@ -808,7 +1462,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cuda_kernel_abi_equality_hash_debug() {
+    fn test_cuda_kernel_abi_equality_hash_and_debug() {
         let abi = CudaKernelAbi::new("test", 1, Vec::new()).unwrap();
         assert_eq!(abi, abi.clone());
         assert_ne!(abi, CudaKernelAbi::new("test", 2, Vec::new()).unwrap());
@@ -820,23 +1474,10 @@ mod tests {
     fn test_cuda_kernel_artifact_new() {
         let artifact = test_artifact(Vec::new());
         assert!(Arc::ptr_eq(&artifact.payload, &artifact.clone().payload));
-    }
 
-    #[test]
-    fn test_cuda_kernel_artifact_new_concurrently_shareable() {
-        let artifact = Arc::new(test_artifact(Vec::new()));
-        let threads = (0..8)
-            .map(|_| {
-                let artifact = artifact.clone();
-                std::thread::spawn(move || {
-                    assert_eq!(artifact.symbol(), "test_kernel");
-                    assert_eq!(artifact.target_architecture(), "sm_100");
-                })
-            })
-            .collect::<Vec<_>>();
-        for thread in threads {
-            thread.join().unwrap();
-        }
+        let fatbin = test_image(CudaArtifactFormat::Fatbin, test_fatbin(&[1, 2, 3, 4, 5, 6, 7, 8]), "sm_90").unwrap();
+        assert_eq!(fatbin.format(), CudaArtifactFormat::Fatbin);
+        assert_eq!(fatbin.cubin_architecture(), None);
     }
 
     #[test]
@@ -845,6 +1486,13 @@ mod tests {
         for (format, bytes, symbol, target, expected) in [
             (CudaArtifactFormat::Cubin, Vec::new(), "kernel", "sm_100", "CUDA kernel artifact bytes must not be empty"),
             (
+                CudaArtifactFormat::Fatbin,
+                Vec::new(),
+                "kernel",
+                "sm_100",
+                "CUDA kernel artifact bytes must not be empty",
+            ),
+            (
                 CudaArtifactFormat::Ptx,
                 b"a\0b".to_vec(),
                 "kernel",
@@ -852,6 +1500,20 @@ mod tests {
                 "CUDA PTX must not contain an interior NUL byte",
             ),
             (CudaArtifactFormat::Cubin, test_cubin(100, &[]), "", "sm_100", "CUDA kernel symbol must not be empty"),
+            (
+                CudaArtifactFormat::Cubin,
+                test_cubin(100, &[]),
+                " \t\n",
+                "sm_100",
+                "CUDA kernel symbol must not be empty",
+            ),
+            (
+                CudaArtifactFormat::Cubin,
+                test_cubin(100, &[]),
+                " kernel",
+                "sm_100",
+                "CUDA kernel symbol must not have leading or trailing whitespace",
+            ),
             (
                 CudaArtifactFormat::Cubin,
                 test_cubin(100, &[]),
@@ -866,16 +1528,23 @@ mod tests {
                 " ",
                 "CUDA target architecture must not be empty",
             ),
+            (
+                CudaArtifactFormat::Cubin,
+                test_cubin(100, &[]),
+                "kernel",
+                " sm_90a ",
+                "CUDA target architecture must not have leading or trailing whitespace",
+            ),
         ] {
             assert!(matches!(
                 CudaKernelArtifact::new(
-                        format,
-                        bytes,
-                        symbol,
-                        target,
-                        dimensions,
-                        CudaKernelAbi::new("test", 1, Vec::new()).unwrap(),
-                    ),
+                    format,
+                    bytes,
+                    symbol,
+                    target,
+                    dimensions,
+                    CudaKernelAbi::new("test", 1, Vec::new()).unwrap(),
+                ),
                 Err(Error::InvalidArgument { message, .. })
                     if message == expected,
             ));
@@ -884,10 +1553,14 @@ mod tests {
 
     #[test]
     fn test_cuda_kernel_artifact_new_ptx_terminator() {
-        for ptx in [b"ret;".as_slice(), b"ret;\0".as_slice()] {
-            let artifact = test_image(CudaArtifactFormat::Ptx, ptx.to_vec(), "compute_80").unwrap();
-            assert_eq!(artifact.bytes(), ptx);
-        }
+        let plain = test_image(CudaArtifactFormat::Ptx, b"ret;".to_vec(), "compute_80").unwrap();
+        let terminated = test_image(CudaArtifactFormat::Ptx, b"ret;\0".to_vec(), "compute_80").unwrap();
+        assert_eq!(plain.bytes(), b"ret;");
+        assert_eq!(terminated.bytes(), b"ret;\0");
+        assert_eq!(plain.content_address(), terminated.content_address());
+        assert_eq!(plain, terminated);
+        assert_eq!(HashMap::from([(plain, 7)]).get(&terminated), Some(&7));
+
         assert!(matches!(
             test_image(CudaArtifactFormat::Ptx, b"ret;\0\0".to_vec(), "compute_80"),
             Err(Error::InvalidArgument { message, .. }) if message == "CUDA PTX must not contain an interior NUL byte",
@@ -920,10 +1593,36 @@ mod tests {
                 if message == "CUDA cubin ELF header has `e_machine` 62, expected 190 (NVIDIA CUDA)",
         ));
         assert!(matches!(
-            test_image(CudaArtifactFormat::Cubin, test_cubin(100, &[]), "sm_90"),
+            test_image(CudaArtifactFormat::Cubin, test_cubin(100, &[]), "compute_100"),
             Err(Error::InvalidArgument { message, .. })
-                if message == "CUDA cubin ELF header targets `sm_100`, but the artifact records target \
-                               architecture `sm_90`",
+                if message == "CUDA cubin target architecture `compute_100` must name a real `sm_<N>` target, \
+                               not a virtual `compute_<N>` target",
+        ));
+        for mismatched in ["sm_90", "sm_90a", "sm_120f"] {
+            assert!(matches!(
+                test_image(CudaArtifactFormat::Cubin, test_cubin(100, &[]), mismatched),
+                Err(Error::InvalidArgument { message, .. })
+                    if message == format!(
+                        "CUDA cubin ELF header targets `sm_100`, but the artifact records target \
+                         architecture `{mismatched}`",
+                    ),
+            ));
+        }
+    }
+
+    #[test]
+    fn test_cuda_kernel_artifact_new_invalid_fatbin() {
+        assert!(matches!(
+            test_image(CudaArtifactFormat::Fatbin, vec![1; 15], "sm_90"),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA fatbin bytes are shorter than the 16-byte fatbin header",
+        ));
+        let mut bad_magic = test_fatbin(&[1; 8]);
+        bad_magic[0..4].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        assert!(matches!(
+            test_image(CudaArtifactFormat::Fatbin, bad_magic, "sm_90"),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA fatbin header has magic `0x12345678`, expected `0xba55ed50`",
         ));
     }
 
@@ -966,13 +1665,13 @@ mod tests {
 
     #[test]
     fn test_cuda_kernel_artifact_cubin_architecture() {
-        // The pre-Blackwell ABI stores the SM number in the low byte of `e_flags` and the Blackwell ABI in the second
-        // byte; accelerator flag bits and feature suffixes do not participate in the comparison.
+        // The pre-Blackwell ABI stores the SM number in the low byte of `e_flags` and the Blackwell ABI stores it in
+        // the second byte, while accelerator flag bits and feature suffixes do not change the decoded SM number.
         assert_eq!(
             test_image(CudaArtifactFormat::Cubin, test_cubin(90, &[]), "sm_90").unwrap().cubin_architecture(),
             Some(90),
         );
-        let mut blackwell = test_cubin(0, &[]);
+        let mut blackwell = test_cubin(90, &[]);
         blackwell[7] = 0x41;
         blackwell[8] = 8;
         blackwell[48..52].copy_from_slice(&(0x0000_6400u32 | 0x8).to_le_bytes());
@@ -987,13 +1686,9 @@ mod tests {
             Some(90),
         );
         assert_eq!(test_ptx_artifact("compute_90").cubin_architecture(), None);
-
-        // Only `sm_<N>` targets are compared against the header; other representations remain open-ended.
         assert_eq!(
-            test_image(CudaArtifactFormat::Cubin, test_cubin(90, &[]), "compute_90")
-                .unwrap()
-                .cubin_architecture(),
-            Some(90),
+            test_image(CudaArtifactFormat::Fatbin, test_fatbin(&[1; 8]), "sm_90").unwrap().cubin_architecture(),
+            None,
         );
         assert_eq!(
             test_image(CudaArtifactFormat::Cubin, test_cubin(90, &[]), "hopper").unwrap().cubin_architecture(),
@@ -1019,52 +1714,102 @@ mod tests {
 
     #[test]
     fn test_cuda_kernel_artifact_validate_device_compatibility() {
+        let capability = |major, minor| CudaComputeCapability::new(major, minor).unwrap();
         let cubin = test_artifact(Vec::new());
-        assert_eq!(cubin.validate_device_compatibility(0, CudaComputeCapability::new(10, 0)), Ok(()));
+        assert_eq!(cubin.validate_device_compatibility(0, capability(10, 0)), Ok(()));
+        assert_eq!(cubin.validate_device_compatibility(0, capability(10, 3)), Ok(()));
         assert!(matches!(
-            cubin.validate_device_compatibility(1, CudaComputeCapability::new(9, 0)),
+            cubin.validate_device_compatibility(1, capability(9, 0)),
             Err(Error::InvalidArgument { message, .. })
                 if message == "CUDA cubin targets `sm_100`, but CUDA device 1 has compute capability 9.0",
         ));
         assert!(matches!(
-            cubin.validate_device_compatibility(0, CudaComputeCapability::new(12, 0)),
+            cubin.validate_device_compatibility(0, capability(12, 0)),
             Err(Error::InvalidArgument { message, .. })
                 if message == "CUDA cubin targets `sm_100`, but CUDA device 0 has compute capability 12.0",
         ));
-
-        // Ordinary PTX can JIT forward; restricted target acceptance is decided by CUDA.
-        let ptx = test_ptx_artifact("compute_90");
-        assert_eq!(ptx.validate_device_compatibility(0, CudaComputeCapability::new(9, 0)), Ok(()));
-        assert_eq!(ptx.validate_device_compatibility(0, CudaComputeCapability::new(12, 1)), Ok(()));
+        let unparsed_cubin = test_image(CudaArtifactFormat::Cubin, test_cubin(90, &[]), "hopper").unwrap();
+        assert_eq!(unparsed_cubin.validate_device_compatibility(0, capability(9, 0)), Ok(()));
         assert!(matches!(
-            ptx.validate_device_compatibility(2, CudaComputeCapability::new(8, 9)),
+            unparsed_cubin.validate_device_compatibility(0, capability(8, 0)),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA cubin targets `sm_90`, but CUDA device 0 has compute capability 8.0",
+        ));
+
+        // Ordinary PTX and fatbins can run on equal or newer capabilities.
+        let ptx = test_ptx_artifact("compute_90");
+        assert_eq!(ptx.validate_device_compatibility(0, capability(9, 0)), Ok(()));
+        assert_eq!(ptx.validate_device_compatibility(0, capability(12, 1)), Ok(()));
+        assert!(matches!(
+            ptx.validate_device_compatibility(2, capability(8, 9)),
             Err(Error::InvalidArgument { message, .. })
                 if message == "CUDA PTX targets `compute_90`, but CUDA device 2 has compute capability 8.9",
         ));
-        assert_eq!(
-            test_ptx_artifact("sm_90").validate_device_compatibility(0, CudaComputeCapability::new(10, 0)),
-            Ok(()),
-        );
-        assert_eq!(
-            test_ptx_artifact("hopper").validate_device_compatibility(0, CudaComputeCapability::new(7, 0)),
-            Ok(()),
-        );
+        assert_eq!(test_ptx_artifact("sm_90").validate_device_compatibility(0, capability(10, 0)), Ok(()));
+        assert_eq!(test_ptx_artifact("hopper").validate_device_compatibility(0, capability(7, 0)), Ok(()));
+
+        let fatbin = test_image(CudaArtifactFormat::Fatbin, test_fatbin(&[1; 8]), "sm_90").unwrap();
+        assert_eq!(fatbin.validate_device_compatibility(0, capability(9, 0)), Ok(()));
+        assert_eq!(fatbin.validate_device_compatibility(0, capability(10, 0)), Ok(()));
+        assert!(matches!(
+            fatbin.validate_device_compatibility(0, capability(8, 6)),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA fatbin targets `sm_90`, but CUDA device 0 has compute capability 8.6",
+        ));
+
+        // Minor revisions within an ordinary major family are forward-compatible.
         let older_minor = test_image(CudaArtifactFormat::Cubin, test_cubin(80, &[]), "sm_80").unwrap();
-        assert_eq!(older_minor.validate_device_compatibility(0, CudaComputeCapability::new(8, 6)), Ok(()));
+        assert_eq!(older_minor.validate_device_compatibility(0, capability(8, 6)), Ok(()));
         let newer_minor = test_image(CudaArtifactFormat::Cubin, test_cubin(86, &[]), "sm_86").unwrap();
         assert!(matches!(
-            newer_minor.validate_device_compatibility(0, CudaComputeCapability::new(8, 0)),
+            newer_minor.validate_device_compatibility(0, capability(8, 0)),
             Err(Error::InvalidArgument { message, .. })
                 if message == "CUDA cubin targets `sm_86`, but CUDA device 0 has compute capability 8.0",
         ));
-        for target in ["sm_90a", "compute_120f"] {
-            assert_eq!(
-                test_ptx_artifact(target).validate_device_compatibility(0, CudaComputeCapability::new(8, 0)),
-                Ok(()),
-            );
-        }
-        let restricted = test_image(CudaArtifactFormat::Cubin, test_cubin(90, &[]), "sm_90a").unwrap();
-        assert_eq!(restricted.validate_device_compatibility(0, CudaComputeCapability::new(10, 0)), Ok(()));
+
+        // Architecture accelerated `a` targets require the exact `(major, minor)` capability.
+        let accelerated_cubin = test_image(CudaArtifactFormat::Cubin, test_cubin(90, &[]), "sm_90a").unwrap();
+        assert_eq!(accelerated_cubin.validate_device_compatibility(0, capability(9, 0)), Ok(()));
+        assert!(matches!(
+            accelerated_cubin.validate_device_compatibility(0, capability(9, 2)),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA cubin targets `sm_90a`, but CUDA device 0 has compute capability 9.2",
+        ));
+        assert!(matches!(
+            accelerated_cubin.validate_device_compatibility(0, capability(10, 0)),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA cubin targets `sm_90a`, but CUDA device 0 has compute capability 10.0",
+        ));
+        let accelerated_ptx = test_ptx_artifact("compute_90a");
+        assert_eq!(accelerated_ptx.validate_device_compatibility(0, capability(9, 0)), Ok(()));
+        assert!(matches!(
+            accelerated_ptx.validate_device_compatibility(0, capability(10, 0)),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA PTX targets `compute_90a`, but CUDA device 0 has compute capability 10.0",
+        ));
+
+        // Family specific `f` targets require the same major architecture and an equal or newer minor revision.
+        let family_cubin = test_image(CudaArtifactFormat::Cubin, test_cubin(100, &[]), "sm_100f").unwrap();
+        assert_eq!(family_cubin.validate_device_compatibility(0, capability(10, 0)), Ok(()));
+        assert_eq!(family_cubin.validate_device_compatibility(0, capability(10, 3)), Ok(()));
+        assert!(matches!(
+            family_cubin.validate_device_compatibility(0, capability(12, 0)),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA cubin targets `sm_100f`, but CUDA device 0 has compute capability 12.0",
+        ));
+        let family_ptx = test_ptx_artifact("compute_120f");
+        assert_eq!(family_ptx.validate_device_compatibility(0, capability(12, 0)), Ok(()));
+        assert_eq!(family_ptx.validate_device_compatibility(0, capability(12, 1)), Ok(()));
+        assert!(matches!(
+            family_ptx.validate_device_compatibility(0, capability(10, 3)),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA PTX targets `compute_120f`, but CUDA device 0 has compute capability 10.3",
+        ));
+
+        // Other lowercase feature suffixes defer validation to CUDA.
+        assert_eq!(test_ptx_artifact("sm_90x").validate_device_compatibility(0, capability(8, 0)), Ok(()));
+        let custom_suffix_cubin = test_image(CudaArtifactFormat::Cubin, test_cubin(90, &[]), "sm_90x").unwrap();
+        assert_eq!(custom_suffix_cubin.validate_device_compatibility(0, capability(10, 0)), Ok(()));
     }
 
     #[test]
@@ -1091,45 +1836,18 @@ mod tests {
     }
 
     #[test]
-    fn test_cuda_compute_capability_new() {
-        let capability = CudaComputeCapability::new(12, 1);
-        assert_eq!(capability.major(), 12);
-        assert_eq!(capability.minor(), 1);
-        assert_eq!(capability.to_string(), "12.1");
-        assert_eq!(format!("{capability:?}"), "CudaComputeCapability { major: 12, minor: 1 }");
-    }
-
-    #[cfg(feature = "cutile")]
-    #[test]
-    fn test_cuda_compute_capability_architecture() {
-        assert_eq!(CudaComputeCapability::new(12, 1).architecture(), "sm_121");
-    }
-
-    #[test]
-    fn test_cuda_compute_capability_number() {
-        assert_eq!(CudaComputeCapability::new(12, 1).number(), 121);
-    }
-
-    #[test]
-    fn test_cuda_target_architecture_parse() {
-        assert_eq!(CudaTargetArchitecture::parse("sm_100"), Some(CudaTargetArchitecture::Real(100)));
-        assert_eq!(CudaTargetArchitecture::parse("compute_90"), Some(CudaTargetArchitecture::Virtual(90)));
-        assert_eq!(CudaTargetArchitecture::parse("sm_90a"), Some(CudaTargetArchitecture::Restricted(90)));
-        assert_eq!(CudaTargetArchitecture::parse("compute_120f"), Some(CudaTargetArchitecture::Restricted(120)));
-        for target in ["sm_", "sm_90A", "sm_9_0", "gfx942", "sm_99999999999999"] {
-            assert_eq!(CudaTargetArchitecture::parse(target), None);
-        }
-    }
-
-    #[test]
-    fn test_cuda_target_architecture_number() {
-        for target in [
-            CudaTargetArchitecture::Real(90),
-            CudaTargetArchitecture::Virtual(90),
-            CudaTargetArchitecture::Restricted(90),
-        ] {
-            assert_eq!(target.number(), 90);
-        }
+    fn test_cuda_kernel_artifact_equality_and_hash() {
+        let artifact = test_artifact(Vec::new());
+        let reconstructed = test_artifact(Vec::new());
+        let different_abi = test_artifact(vec![CudaKernelParameterType::DevicePointer]);
+        let different_dimensions = artifact.with_launch_dimensions(CudaKernelLaunchDimensions::from_1d(4, 32).unwrap());
+        assert_eq!(artifact, reconstructed);
+        assert_ne!(artifact, different_abi);
+        assert_ne!(artifact, different_dimensions);
+        let map = HashMap::from([(artifact, "cached")]);
+        assert_eq!(map.get(&reconstructed), Some(&"cached"));
+        assert_eq!(map.get(&different_abi), None);
+        assert_eq!(map.get(&different_dimensions), None);
     }
 
     #[test]
@@ -1137,14 +1855,74 @@ mod tests {
         let address = CudaKernelContentAddress::new(CudaArtifactFormat::Cubin, b"abc", "kernel", 0);
         assert_eq!(address, CudaKernelContentAddress::new(CudaArtifactFormat::Cubin, b"abc", "kernel", 0));
         assert_ne!(address, CudaKernelContentAddress::new(CudaArtifactFormat::Ptx, b"abc", "kernel", 0));
+        assert_ne!(address, CudaKernelContentAddress::new(CudaArtifactFormat::Fatbin, b"abc", "kernel", 0));
         assert_ne!(address, CudaKernelContentAddress::new(CudaArtifactFormat::Cubin, b"abd", "kernel", 0));
         assert_ne!(address, CudaKernelContentAddress::new(CudaArtifactFormat::Cubin, b"abc", "other", 0));
         assert_ne!(address, CudaKernelContentAddress::new(CudaArtifactFormat::Cubin, b"abc", "kernel", 128));
+        assert_eq!(
+            CudaKernelContentAddress::new(CudaArtifactFormat::Ptx, b"ret;", "kernel", 0),
+            CudaKernelContentAddress::new(CudaArtifactFormat::Ptx, b"ret;\0", "kernel", 0),
+        );
         assert_ne!(
             CudaKernelContentAddress::new(CudaArtifactFormat::Cubin, b"ab", "c", 0),
             CudaKernelContentAddress::new(CudaArtifactFormat::Cubin, b"a", "bc", 0),
         );
         assert_eq!(HashMap::from([(address, 7)]).get(&address), Some(&7));
+    }
+
+    #[test]
+    fn test_cuda_target_architecture_parse() {
+        assert_eq!(
+            CudaTargetArchitecture::parse("sm_100"),
+            Some(CudaTargetArchitecture::Real { number: 100, restriction: CudaTargetRestriction::None }),
+        );
+        assert_eq!(
+            CudaTargetArchitecture::parse("compute_90"),
+            Some(CudaTargetArchitecture::Virtual { number: 90, restriction: CudaTargetRestriction::None }),
+        );
+        assert_eq!(
+            CudaTargetArchitecture::parse("sm_90a"),
+            Some(CudaTargetArchitecture::Real { number: 90, restriction: CudaTargetRestriction::Accelerated }),
+        );
+        assert_eq!(
+            CudaTargetArchitecture::parse("compute_120f"),
+            Some(CudaTargetArchitecture::Virtual { number: 120, restriction: CudaTargetRestriction::Family }),
+        );
+        assert_eq!(
+            CudaTargetArchitecture::parse("sm_90x"),
+            Some(CudaTargetArchitecture::Real { number: 90, restriction: CudaTargetRestriction::Other }),
+        );
+        for target in ["sm_", "compute_", "sm_90A", "sm_9_0", "gfx942", "sm_99999999999999"] {
+            assert_eq!(CudaTargetArchitecture::parse(target), None);
+        }
+    }
+
+    #[test]
+    fn test_cuda_target_architecture_number() {
+        for target in [
+            CudaTargetArchitecture::Real { number: 90, restriction: CudaTargetRestriction::None },
+            CudaTargetArchitecture::Virtual { number: 90, restriction: CudaTargetRestriction::Accelerated },
+            CudaTargetArchitecture::Real { number: 90, restriction: CudaTargetRestriction::Family },
+        ] {
+            assert_eq!(target.number(), 90);
+        }
+    }
+
+    #[test]
+    fn test_cuda_target_architecture_restriction() {
+        assert_eq!(
+            CudaTargetArchitecture::Real { number: 90, restriction: CudaTargetRestriction::None }.restriction(),
+            CudaTargetRestriction::None,
+        );
+        assert_eq!(
+            CudaTargetArchitecture::Virtual { number: 90, restriction: CudaTargetRestriction::Accelerated }
+                .restriction(),
+            CudaTargetRestriction::Accelerated,
+        );
+        assert_eq!(
+            CudaTargetArchitecture::Real { number: 100, restriction: CudaTargetRestriction::Family }.restriction(),
+            CudaTargetRestriction::Family,
+        );
     }
 
     #[test]
@@ -1164,22 +1942,71 @@ mod tests {
             Err(Error::InvalidArgument { message, .. })
                 if message == "CUDA cubin bytes do not start with a little-endian ELF64 header",
         ));
+
+        let mut bad_identifier_version = test_cubin(90, &[]);
+        bad_identifier_version[6] = 2;
+        assert!(matches!(
+            cubin_elf_architecture(&bad_identifier_version),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "unsupported CUDA cubin ELF identifier version `2`",
+        ));
+
+        let mut relocatable = test_cubin(90, &[]);
+        relocatable[16..18].copy_from_slice(&1u16.to_le_bytes());
+        assert!(matches!(
+            cubin_elf_architecture(&relocatable),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA cubin ELF header has `e_type` 1, expected 2 (executable)",
+        ));
+
+        let mut bad_object_version = test_cubin(90, &[]);
+        bad_object_version[20..24].copy_from_slice(&0u32.to_le_bytes());
+        assert!(matches!(
+            cubin_elf_architecture(&bad_object_version),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "unsupported CUDA cubin ELF object version `0`",
+        ));
+
+        let mut bad_header_size = test_cubin(90, &[]);
+        bad_header_size[52..54].copy_from_slice(&56u16.to_le_bytes());
+        assert!(matches!(
+            cubin_elf_architecture(&bad_header_size),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "invalid CUDA cubin ELF64 header size",
+        ));
+
+        assert!(matches!(
+            cubin_elf_architecture(&test_cubin(0, &[])),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA cubin ELF header does not record a target architecture",
+        ));
+        assert!(matches!(
+            cubin_elf_architecture(&test_cubin(9, &[])),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA cubin ELF header records invalid target architecture `sm_9`",
+        ));
     }
 
     #[test]
     fn test_cubin_elf_architecture_rejects_unknown_abi() {
         let mut image = test_cubin(90, &[]);
         image[8] = 9;
-        assert!(matches!(cubin_elf_architecture(&image), Err(Error::InvalidArgument { message, .. })
-            if message == "unsupported CUDA cubin ELF ABI version `9`"));
+        assert!(matches!(
+            cubin_elf_architecture(&image),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "unsupported CUDA cubin ELF ABI version `9`",
+        ));
     }
 
     #[test]
     fn test_cubin_elf_architecture_os_abi() {
         let mut image = test_cubin(90, &[]);
         image[7] = 0;
-        assert!(matches!(cubin_elf_architecture(&image), Err(Error::InvalidArgument { message, .. })
-            if message == "unsupported CUDA cubin ELF OS ABI `0x00` for ABI version `7`"));
+        assert!(matches!(
+            cubin_elf_architecture(&image),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "unsupported CUDA cubin ELF OS ABI `0x00` for ABI version `7`",
+        ));
         image[8] = 8;
         image[48..52].copy_from_slice(&(121u32 << 8).to_le_bytes());
         for os_abi in [41, 0x41] {
@@ -1201,31 +2028,58 @@ mod tests {
         image[64..68].copy_from_slice(&1u32.to_le_bytes());
         image[72..80].copy_from_slice(&184u64.to_le_bytes());
         image[96..104].copy_from_slice(&1u64.to_le_bytes());
+        image[104..112].copy_from_slice(&1u64.to_le_bytes());
         image[124..128].copy_from_slice(&1u32.to_le_bytes());
         image[144..152].copy_from_slice(&184u64.to_le_bytes());
         image[152..160].copy_from_slice(&1u64.to_le_bytes());
         assert_eq!(cubin_elf_architecture(&image), Ok(90));
-        assert!(matches!(cubin_elf_architecture(&image[..119]), Err(Error::InvalidArgument { message, .. })
-            if message == "CUDA cubin ELF program header table exceeds the image"));
-        assert!(matches!(cubin_elf_architecture(&image[..184]), Err(Error::InvalidArgument { message, .. })
-            if message == "CUDA cubin ELF segment exceeds the image"));
+        assert!(matches!(
+            cubin_elf_architecture(&image[..119]),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA cubin ELF program header table exceeds the image",
+        ));
+        assert!(matches!(
+            cubin_elf_architecture(&image[..184]),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA cubin ELF segment exceeds the image",
+        ));
 
-        // A zero-sized segment consumes no file bytes. Its section must still fit in the file.
+        // Non-`PT_NULL` segments must reserve at least `p_filesz` bytes in memory.
+        image[104..112].fill(0);
+        assert!(matches!(
+            cubin_elf_architecture(&image),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA cubin ELF segment memory size is smaller than its file size",
+        ));
+
+        // A zero-sized segment consumes no file bytes while its section must still fit in the file.
         image[96..104].fill(0);
-        assert!(matches!(cubin_elf_architecture(&image[..183]), Err(Error::InvalidArgument { message, .. })
-            if message == "CUDA cubin ELF section header table exceeds the image"));
-        assert!(matches!(cubin_elf_architecture(&image[..184]), Err(Error::InvalidArgument { message, .. })
-            if message == "CUDA cubin ELF section exceeds the image"));
+        assert!(matches!(
+            cubin_elf_architecture(&image[..183]),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA cubin ELF section header table exceeds the image",
+        ));
+        assert!(matches!(
+            cubin_elf_architecture(&image[..184]),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA cubin ELF section exceeds the image",
+        ));
         image[144..152].copy_from_slice(&u64::MAX.to_le_bytes());
-        assert!(matches!(cubin_elf_architecture(&image), Err(Error::InvalidArgument { message, .. })
-            if message == "CUDA cubin ELF section exceeds the image"));
+        assert!(matches!(
+            cubin_elf_architecture(&image),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA cubin ELF section exceeds the image",
+        ));
 
-        // SHT_NOBITS takes space only in memory.
+        // `SHT_NOBITS` takes space only in memory.
         image[124..128].copy_from_slice(&8u32.to_le_bytes());
         assert_eq!(cubin_elf_architecture(&image[..184]), Ok(90));
         image[58..60].copy_from_slice(&8u16.to_le_bytes());
-        assert!(matches!(cubin_elf_architecture(&image), Err(Error::InvalidArgument { message, .. })
-            if message == "invalid CUDA cubin ELF section header table offset or entry size"));
+        assert!(matches!(
+            cubin_elf_architecture(&image),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "invalid CUDA cubin ELF section header table offset or entry size",
+        ));
     }
 
     #[test]
@@ -1233,11 +2087,103 @@ mod tests {
         let mut image = test_cubin(90, &[0; 64]);
         image[40..48].copy_from_slice(&64u64.to_le_bytes());
         image[58..60].copy_from_slice(&64u16.to_le_bytes());
-        // Section zero's sh_size carries the extended section count.
+        // Section zero's `sh_size` carries the extended section count.
         image[96..104].copy_from_slice(&1u64.to_le_bytes());
         assert_eq!(cubin_elf_architecture(&image), Ok(90));
+
+        // Section zero must not report a zero extended section count when `e_shoff` is non-zero.
+        image[96..104].fill(0);
+        assert!(matches!(
+            cubin_elf_architecture(&image),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA cubin ELF extended section count must be positive",
+        ));
+
+        // Section zero must have type `SHT_NULL`.
+        image[96..104].copy_from_slice(&1u64.to_le_bytes());
+        image[68..72].copy_from_slice(&1u32.to_le_bytes());
+        assert!(matches!(
+            cubin_elf_architecture(&image),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA cubin ELF extended header numbering requires an `SHT_NULL` section zero",
+        ));
+
+        image[68..72].fill(0);
         image[96..104].copy_from_slice(&u64::MAX.to_le_bytes());
-        assert!(matches!(cubin_elf_architecture(&image), Err(Error::InvalidArgument { message, .. })
-            if message == "CUDA cubin ELF section header table exceeds the image"));
+        assert!(matches!(
+            cubin_elf_architecture(&image),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA cubin ELF section header table exceeds the image",
+        ));
+
+        // Section zero's `sh_info` carries the extended program header count when `e_phnum == 0xffff`.
+        let mut extended_programs = test_cubin(90, &[0; 64 + 56]);
+        extended_programs[32..40].copy_from_slice(&128u64.to_le_bytes());
+        extended_programs[40..48].copy_from_slice(&64u64.to_le_bytes());
+        extended_programs[54..56].copy_from_slice(&56u16.to_le_bytes());
+        extended_programs[56..58].copy_from_slice(&0xffffu16.to_le_bytes());
+        extended_programs[58..60].copy_from_slice(&64u16.to_le_bytes());
+        extended_programs[60..62].copy_from_slice(&1u16.to_le_bytes());
+        extended_programs[108..112].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(cubin_elf_architecture(&extended_programs), Ok(90));
+        extended_programs[108..112].copy_from_slice(&2u32.to_le_bytes());
+        assert!(matches!(
+            cubin_elf_architecture(&extended_programs),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA cubin ELF program header table exceeds the image",
+        ));
+    }
+
+    #[test]
+    fn test_validate_fatbin() {
+        let fatbin = test_fatbin(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(validate_fatbin(&fatbin), Ok(()));
+
+        // Trailing alignment padding after `header_size + fat_size` is permitted.
+        let mut padded = fatbin.clone();
+        padded.extend_from_slice(&[0; 8]);
+        assert_eq!(validate_fatbin(&padded), Ok(()));
+
+        let mut bad_version = fatbin.clone();
+        bad_version[4..6].copy_from_slice(&2u16.to_le_bytes());
+        assert!(matches!(
+            validate_fatbin(&bad_version),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "unsupported CUDA fatbin header version `2`",
+        ));
+
+        for header_size in [8u16, 18u16] {
+            let mut bad_header_size = fatbin.clone();
+            bad_header_size[6..8].copy_from_slice(&header_size.to_le_bytes());
+            assert!(matches!(
+                validate_fatbin(&bad_header_size),
+                Err(Error::InvalidArgument { message, .. })
+                    if message == format!("invalid CUDA fatbin header size `{header_size}`"),
+            ));
+        }
+
+        let mut zero_payload = fatbin.clone();
+        zero_payload[8..16].fill(0);
+        assert!(matches!(
+            validate_fatbin(&zero_payload),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA fatbin payload must not be empty",
+        ));
+
+        let mut truncated = fatbin.clone();
+        truncated[8..16].copy_from_slice(&9u64.to_le_bytes());
+        assert!(matches!(
+            validate_fatbin(&truncated),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA fatbin payload exceeds the image",
+        ));
+
+        let mut overflow = fatbin;
+        overflow[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(matches!(
+            validate_fatbin(&overflow),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA fatbin payload exceeds the image",
+        ));
     }
 }

@@ -3,35 +3,72 @@
 // TODO(eaplatanios): Review this.
 
 use std::collections::HashMap;
-use std::ffi::{CString, c_void};
+use std::ffi::{CStr, CString, c_void};
 use std::sync::{Mutex, PoisonError};
 
-use crate::artifacts::CudaComputeCapability;
-use crate::{CudaArtifactFormat, CudaKernelArtifact, CudaKernelLaunchDimensions, CudaVersion, Error, ffi};
+use crate::{
+    CudaArtifactFormat, CudaComputeCapability, CudaKernelArtifact, CudaKernelLaunchDimensions, CudaVersion, Error, ffi,
+};
 
 // TODO(eaplatanios): Review this module.
 
-/// Which driver call failed determines whether the cache may use the handle again.
+/// Failure classification when unloading an idle module in its current context, distinguishing an uncertain
+/// `cuModuleUnload` call whose handle CUDA forbids using again from event cleanup failures paired with a confirmed
+/// `cuModuleUnload`.
 #[derive(Debug)]
 pub(super) enum CudaUnloadError {
-    /// A failure before the unload call left the module available for cleanup.
-    Retained(Error),
-
-    /// The unload call failed. CUDA forbids using its handle again.
+    /// `cuModuleUnload` failed and driver ownership of the module handle is uncertain.
     Uncertain(Error),
 
-    /// The module was unloaded, but event cleanup or context restoration failed.
+    /// Completion event destruction failed, while `cuModuleUnload` succeeded and released the module.
     Unloaded(Error),
 }
 
-/// Whether a failed load also encountered an uncertain unload of the unpublished module.
+/// Failure classification when loading and configuring a kernel module, distinguishing failures where no module
+/// remains from failures whose rollback `cuModuleUnload` left driver ownership uncertain.
 #[derive(Debug)]
 pub(super) enum CudaKernelLoadError {
-    /// No module remained after the failure.
+    /// No module was loaded, or the rollback `cuModuleUnload` succeeded cleanly.
     NoModule(Error),
 
-    /// An unpublished module's unload failed. Its handle has been retired.
+    /// Rollback `cuModuleUnload` failed after partial load, leaving driver ownership uncertain.
     Uncertain(Error),
+}
+
+/// Outcome of unloading a batch of modules that belong to one CUDA context partition.
+#[derive(Debug)]
+pub(super) struct CudaBatchUnloadOutcome {
+    /// Whether context activation or synchronization failed before any module was passed to `cuModuleUnload`, leaving
+    /// every module in the batch retained for a later retry.
+    retained: bool,
+
+    /// Number of `cuModuleUnload` calls that failed with uncertain driver ownership.
+    uncertain_unloads: u64,
+
+    /// Combined error across context activation, event queries, synchronization, module unloads, and restoration.
+    error: Option<Error>,
+}
+
+impl CudaBatchUnloadOutcome {
+    /// Creates a batch unload outcome.
+    pub(super) fn new(retained: bool, uncertain_unloads: u64, error: Option<Error>) -> Self {
+        Self { retained, uncertain_unloads, error }
+    }
+
+    /// Returns whether all modules in the batch remain owned for a cleanup retry.
+    pub(super) fn retained(&self) -> bool {
+        self.retained
+    }
+
+    /// Returns the number of `cuModuleUnload` calls whose effect on device memory was uncertain.
+    pub(super) fn uncertain_unloads(&self) -> u64 {
+        self.uncertain_unloads
+    }
+
+    /// Consumes the outcome and returns any combined failure.
+    pub(super) fn into_error(self) -> Option<Error> {
+        self.error
+    }
 }
 
 /// Borrowed identity of a live external CUDA context and its device.
@@ -53,11 +90,6 @@ impl CudaContext {
         Self { handle, id, device }
     }
 
-    /// Returns the borrowed context handle.
-    pub(super) fn handle(self) -> *mut ffi::CUctx_st {
-        self.handle
-    }
-
     /// Returns the process-unique context identity.
     pub(super) fn id(self) -> u64 {
         self.id
@@ -67,12 +99,18 @@ impl CudaContext {
     pub(super) fn device(self) -> i32 {
         self.device
     }
+
+    /// Returns the borrowed context handle.
+    fn handle(self) -> *mut ffi::CUctx_st {
+        self.handle
+    }
 }
 
 /// Loaded CUDA module and kernel function owned by the launcher cache.
 ///
 /// A host submission keeps a reference through enqueue and recording of its completion event. After the final host
-/// reference is released, eviction can query every event. Explicit cleanup may instead synchronize the owning context.
+/// reference is released, eviction can query every event. Explicit cleanup skips context synchronization when every
+/// module in a partition is already proven idle and otherwise synchronizes the owning context once per partition.
 pub(super) struct CudaLoadedKernel {
     /// Context that owns the module and its completion events.
     context: CudaContext,
@@ -89,8 +127,8 @@ pub(super) struct CudaLoadedKernel {
     /// Dynamic shared memory configured when loading the function.
     configured_dynamic_shared_memory_bytes: u32,
 
-    /// Event records from each stream on which this module has launched.
-    submissions: Mutex<Submissions>,
+    /// Completion event state from each stream on which this module has launched.
+    state: Mutex<CudaLoadedKernelState>,
 }
 
 impl CudaLoadedKernel {
@@ -108,7 +146,7 @@ impl CudaLoadedKernel {
             function,
             artifact_bytes,
             configured_dynamic_shared_memory_bytes,
-            submissions: Mutex::default(),
+            state: Mutex::default(),
         }
     }
 
@@ -118,6 +156,7 @@ impl CudaLoadedKernel {
     }
 
     /// Returns the native module handle.
+    #[cfg(test)]
     pub(super) fn module(&self) -> *mut ffi::CUmod_st {
         self.module
     }
@@ -128,18 +167,24 @@ impl CudaLoadedKernel {
     }
 }
 
-// CUDA module and function handles may be used from multiple host threads, and every operation is routed through the
-// thread-safe Driver API while retaining the owning context identity.
+// SAFETY: CUDA module and function handles may be used from multiple host threads, and every operation is routed
+// through the thread-safe Driver API while retaining the owning context identity.
 unsafe impl Send for CudaLoadedKernel {}
+// SAFETY: Shared access to `CudaLoadedKernel` synchronizes mutable event state behind `Mutex<CudaLoadedKernelState>`
+// and issues only thread-safe CUDA Driver API calls.
 unsafe impl Sync for CudaLoadedKernel {}
 
 /// CUDA operations used by the cache, separated for deterministic policy testing.
 ///
-/// Handles and argument pointers are validated by unsafe public constructors and launch contracts. A caller must
-/// keep every referenced context and stream alive, keep argument storage valid through launch submission, and make
-/// the stream's owning context current for load and launch. Context-wide synchronization requires that no stream in
-/// the affected context is being captured. Implementations must preserve the caller's current context on success.
+/// Handles and argument pointers are validated by unsafe public constructors and launch contracts. A caller must keep
+/// every referenced context and stream alive, keep argument storage valid through launch submission, and make the
+/// stream's owning context current for load and launch. Context-wide synchronization and module unloading require that
+/// no stream in the affected context is being captured. Implementations must preserve the caller's current context on
+/// success.
 pub(super) trait CudaDriverApi: Send + Sync {
+    /// Returns the identity of the CUDA context currently bound to the calling host thread.
+    fn current_context(&self) -> Result<CudaContext, Error>;
+
     /// Returns the current context identity after validating stream ownership and rejecting stream capture.
     ///
     /// # Safety
@@ -150,7 +195,7 @@ pub(super) trait CudaDriverApi: Send + Sync {
     /// Queries the compute capability used for artifact compatibility.
     fn device_compute_capability(&self, device: i32) -> Result<CudaComputeCapability, Error>;
 
-    /// Loads an image and configures its function in the supplied, already-current context.
+    /// Loads an image and configures its function in the supplied current context.
     fn load_kernel(
         &self,
         context: CudaContext,
@@ -161,8 +206,8 @@ pub(super) trait CudaDriverApi: Send + Sync {
     ///
     /// # Safety
     ///
-    /// The kernel signature must match the pointed-to arguments, and the stream and its context must remain live.
-    /// The caller must retain argument storage through submission and device buffers through GPU completion.
+    /// The kernel signature must match the arguments behind `parameters`, and the stream and its context must remain
+    /// live. The caller must retain argument storage through submission and device buffers through GPU completion.
     unsafe fn launch_kernel(
         &self,
         kernel: &CudaLoadedKernel,
@@ -171,17 +216,26 @@ pub(super) trait CudaDriverApi: Send + Sync {
         parameters: *mut *mut c_void,
     ) -> Result<(), Error>;
 
-    /// Returns whether every stream has completed this module's submissions in its current context. A subsequent
-    /// host submission invalidates a previous idle result. Queries never wait.
+    /// Returns whether every stream has completed this module's submissions in its current context. A subsequent host
+    /// submission invalidates a previous idle result, and queries never wait.
     fn is_idle(&self, kernel: &CudaLoadedKernel) -> Result<bool, Error>;
 
-    /// Unloads the module, optionally waiting for its context, and restores the previous context.
+    /// Unloads an idle module whose owning context is currently bound on the calling thread.
     ///
     /// # Safety
     ///
-    /// The module and context must remain live. The caller must exclude all host submissions and graph capture during
-    /// cleanup. Without synchronization the owning context must be current and every submission must have completed.
-    unsafe fn unload_kernel(&self, kernel: &CudaLoadedKernel, synchronize: bool) -> Result<(), CudaUnloadError>;
+    /// The module and its current context must remain live, every GPU submission of the module must have completed
+    /// before unloading, and no stream in the context may be capturing a CUDA graph.
+    unsafe fn unload_kernel(&self, kernel: &CudaLoadedKernel) -> Result<(), CudaUnloadError>;
+
+    /// Activates `context` once, synchronizes `context` at most once when any module in `kernels` is not yet proven
+    /// idle, unloads every module in `kernels`, and restores the previous context once.
+    ///
+    /// # Safety
+    ///
+    /// Every module in `kernels` must belong to `context`, `context` must remain live, and when `kernels` is non-empty
+    /// the caller must exclude concurrent host submissions and CUDA stream capture across `context`.
+    unsafe fn unload_kernels(&self, context: CudaContext, kernels: &[&CudaLoadedKernel]) -> CudaBatchUnloadOutcome;
 }
 
 /// Typed adapter for a retained CUDA Driver API table.
@@ -193,32 +247,67 @@ pub(super) struct CudaDriver {
 impl CudaDriver {
     /// Loads the driver at the minimum CUDA version requested by the integration.
     pub(super) fn load(cuda_version: CudaVersion) -> Result<Self, Error> {
-        Ok(Self { api: ffi::Api::load(cuda_version.encoded() as i32)? })
+        Ok(Self { api: ffi::Api::load(cuda_version)? })
+    }
+
+    /// Queries the process-unique identity and device ordinal of a validated current context handle.
+    fn current_context_identity(&self, current_context: *mut ffi::CUctx_st) -> Result<CudaContext, Error> {
+        let mut id = 0;
+        // SAFETY: `current_context` is the non-null context currently bound to the calling thread, and `&mut id` is a
+        // valid output pointer.
+        self.api
+            .validate_status(unsafe { (self.api.context_get_id())(current_context, &mut id) }, "cuCtxGetId")?;
+        let mut device = -1;
+        // SAFETY: A non-null CUDA context is bound to the calling thread, and `&mut device` is a valid output pointer.
+        self.api
+            .validate_status(unsafe { (self.api.context_get_device())(&mut device) }, "cuCtxGetDevice")?;
+        if device < 0 {
+            return Err(Error::internal("CUDA driver returned a negative current device ordinal"));
+        }
+        Ok(CudaContext::new(current_context, id, device))
     }
 
     /// Selects a context while retaining the previous context for restoration.
     fn make_context_current(&self, context: *mut ffi::CUctx_st) -> Result<CudaCurrentContextGuard<'_>, Error> {
         let mut previous = std::ptr::null_mut();
-        self.api.check(unsafe { (self.api.context_get_current())(&mut previous) }, "cuCtxGetCurrent")?;
+        // SAFETY: `&mut previous` is a valid output pointer for `cuCtxGetCurrent`.
+        self.api
+            .validate_status(unsafe { (self.api.context_get_current())(&mut previous) }, "cuCtxGetCurrent")?;
         let restore = previous != context;
         if restore {
-            self.api.check(unsafe { (self.api.context_set_current())(context) }, "cuCtxSetCurrent")?;
+            // SAFETY: The caller keeps `context` alive throughout the returned guard's scope.
+            self.api.validate_status(unsafe { (self.api.context_set_current())(context) }, "cuCtxSetCurrent")?;
         }
         Ok(CudaCurrentContextGuard { driver: self, previous, restore })
     }
 }
 
 impl CudaDriverApi for CudaDriver {
+    fn current_context(&self) -> Result<CudaContext, Error> {
+        let mut current_context = std::ptr::null_mut();
+        // SAFETY: `&mut current_context` is a valid output pointer for `cuCtxGetCurrent`.
+        self.api
+            .validate_status(unsafe { (self.api.context_get_current())(&mut current_context) }, "cuCtxGetCurrent")?;
+        if current_context.is_null() {
+            return Err(Error::invalid_argument("the current CUDA context is a null pointer"));
+        }
+        self.current_context_identity(current_context)
+    }
+
     unsafe fn context_for_stream(&self, stream: *mut ffi::CUstream_st) -> Result<CudaContext, Error> {
         let mut current_context = std::ptr::null_mut();
+        // SAFETY: `&mut current_context` is a valid output pointer for `cuCtxGetCurrent`.
         self.api
-            .check(unsafe { (self.api.context_get_current())(&mut current_context) }, "cuCtxGetCurrent")?;
+            .validate_status(unsafe { (self.api.context_get_current())(&mut current_context) }, "cuCtxGetCurrent")?;
         if current_context.is_null() {
             return Err(Error::invalid_argument("the current CUDA context is a null pointer"));
         }
         let mut stream_context = std::ptr::null_mut();
-        self.api
-            .check(unsafe { (self.api.stream_get_context())(stream, &mut stream_context) }, "cuStreamGetCtx")?;
+        // SAFETY: The caller guarantees `stream` is a live non-default CUDA stream, and `&mut stream_context` is valid.
+        self.api.validate_status(
+            unsafe { (self.api.stream_get_context())(stream, &mut stream_context) },
+            "cuStreamGetCtx",
+        )?;
         if stream_context.is_null() {
             return Err(Error::internal("CUDA driver returned a null context for the CUDA stream"));
         }
@@ -226,25 +315,22 @@ impl CudaDriverApi for CudaDriver {
             return Err(Error::invalid_argument("the CUDA stream does not belong to the current CUDA context"));
         }
         let mut capture_status = ffi::STREAM_CAPTURE_STATUS_NONE;
-        self.api
-            .check(unsafe { (self.api.stream_is_capturing())(stream, &mut capture_status) }, "cuStreamIsCapturing")?;
+        // SAFETY: `stream` is live and belongs to `current_context`, and `&mut capture_status` is a valid output slot.
+        self.api.validate_status(
+            unsafe { (self.api.stream_is_capturing())(stream, &mut capture_status) },
+            "cuStreamIsCapturing",
+        )?;
         if capture_status != ffi::STREAM_CAPTURE_STATUS_NONE {
             return Err(Error::unavailable("CUDA kernel launches on capturing streams are unsupported"));
         }
-        let mut id = 0;
-        self.api.check(unsafe { (self.api.context_get_id())(current_context, &mut id) }, "cuCtxGetId")?;
-        let mut device = -1;
-        self.api.check(unsafe { (self.api.context_get_device())(&mut device) }, "cuCtxGetDevice")?;
-        if device < 0 {
-            return Err(Error::internal("CUDA driver returned a negative current device ordinal"));
-        }
-        Ok(CudaContext::new(current_context, id, device))
+        self.current_context_identity(current_context)
     }
 
     fn device_compute_capability(&self, device: i32) -> Result<CudaComputeCapability, Error> {
         let attribute = |name: i32| -> Result<u32, Error> {
             let mut value = 0;
-            self.api.check(
+            // SAFETY: `&mut value` is a valid output pointer and the driver validates `device` and `name`.
+            self.api.validate_status(
                 unsafe { (self.api.device_get_attribute())(&mut value, name, device) },
                 "cuDeviceGetAttribute",
             )?;
@@ -252,10 +338,10 @@ impl CudaDriverApi for CudaDriver {
                 Error::internal(format!("CUDA driver returned negative compute capability component {value}"))
             })
         };
-        Ok(CudaComputeCapability::new(
-            attribute(ffi::DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?,
-            attribute(ffi::DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?,
-        ))
+        let major = attribute(ffi::DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)?;
+        let minor = attribute(ffi::DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR)?;
+        CudaComputeCapability::new(major, minor)
+            .map_err(|_| Error::internal(format!("CUDA driver returned invalid compute capability `{major}.{minor}`")))
     }
 
     fn load_kernel(
@@ -263,17 +349,24 @@ impl CudaDriverApi for CudaDriver {
         context: CudaContext,
         artifact: &CudaKernelArtifact,
     ) -> Result<CudaLoadedKernel, CudaKernelLoadError> {
-        let ptx;
+        let owned_ptx;
         let image = match artifact.format() {
             CudaArtifactFormat::Cubin => artifact.bytes().as_ptr().cast(),
             CudaArtifactFormat::Ptx => {
-                ptx = CString::new(artifact.bytes().strip_suffix(&[0]).unwrap_or(artifact.bytes())).unwrap();
-                ptx.as_ptr().cast()
+                if artifact.bytes().ends_with(&[0]) {
+                    CStr::from_bytes_with_nul(artifact.bytes()).unwrap().as_ptr().cast()
+                } else {
+                    owned_ptx = CString::new(artifact.bytes()).unwrap();
+                    owned_ptx.as_ptr().cast()
+                }
             }
+            CudaArtifactFormat::Fatbin => artifact.bytes().as_ptr().cast(),
         };
         let mut module = std::ptr::null_mut();
+        // SAFETY: `context` is bound on the calling thread, `image` points to a validated cubin, fatbin, or
+        // NUL-terminated PTX buffer that outlives this call, and zero JIT options are passed.
         self.api
-            .check(
+            .validate_status(
                 unsafe {
                     (self.api.module_load_data_ex())(&mut module, image, 0, std::ptr::null_mut(), std::ptr::null_mut())
                 },
@@ -288,9 +381,10 @@ impl CudaDriverApi for CudaDriver {
 
         let symbol = CString::new(artifact.symbol()).unwrap();
         let mut function = std::ptr::null_mut();
+        // SAFETY: `module` was just loaded in the current context and `symbol` is a valid NUL-terminated C string.
         let function_result = self
             .api
-            .check(
+            .validate_status(
                 unsafe { (self.api.module_get_function())(&mut function, module, symbol.as_ptr()) },
                 "cuModuleGetFunction",
             )
@@ -303,7 +397,9 @@ impl CudaDriverApi for CudaDriver {
             });
         let function_result = function_result.and_then(|()| {
             let mut static_shared_memory_bytes = 0;
-            self.api.check(
+            // SAFETY: `function` is a non-null function handle from `module` and `&mut static_shared_memory_bytes` is
+            // a valid output pointer.
+            self.api.validate_status(
                 unsafe {
                     (self.api.function_get_attribute())(
                         &mut static_shared_memory_bytes,
@@ -314,7 +410,8 @@ impl CudaDriverApi for CudaDriver {
                 "cuFuncGetAttribute",
             )?;
             let mut default_shared_memory_limit = 0;
-            self.api.check(
+            // SAFETY: `&mut default_shared_memory_limit` is a valid output pointer for `context.device`.
+            self.api.validate_status(
                 unsafe {
                     (self.api.device_get_attribute())(
                         &mut default_shared_memory_limit,
@@ -324,11 +421,12 @@ impl CudaDriverApi for CudaDriver {
                 },
                 "cuDeviceGetAttribute",
             )?;
-            let mut optin_shared_memory_limit = 0;
-            self.api.check(
+            let mut opt_in_shared_memory_limit = 0;
+            // SAFETY: `&mut opt_in_shared_memory_limit` is a valid output pointer for `context.device`.
+            self.api.validate_status(
                 unsafe {
                     (self.api.device_get_attribute())(
-                        &mut optin_shared_memory_limit,
+                        &mut opt_in_shared_memory_limit,
                         ffi::DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN,
                         context.device,
                     )
@@ -337,28 +435,37 @@ impl CudaDriverApi for CudaDriver {
             )?;
             if static_shared_memory_bytes < 0
                 || default_shared_memory_limit < 0
-                || optin_shared_memory_limit < default_shared_memory_limit
-                || optin_shared_memory_limit < static_shared_memory_bytes
+                || opt_in_shared_memory_limit < default_shared_memory_limit
             {
-                return Err(Error::internal("CUDA driver returned inconsistent kernel shared-memory limits"));
+                return Err(Error::internal("CUDA driver returned inconsistent kernel shared memory limits"));
+            }
+            if static_shared_memory_bytes > opt_in_shared_memory_limit {
+                return Err(Error::invalid_argument(format!(
+                    "CUDA kernel `{}` requires {static_shared_memory_bytes} bytes of static shared memory, exceeding \
+                     the {opt_in_shared_memory_limit}-byte limit on CUDA device {}",
+                    artifact.symbol(),
+                    context.device,
+                )));
             }
             let requested = artifact.launch_dimensions().dynamic_shared_memory_bytes();
-            let max_dynamic_shared_memory_bytes = (optin_shared_memory_limit - static_shared_memory_bytes) as u32;
-            if requested > max_dynamic_shared_memory_bytes {
+            let maximum_dynamic_shared_memory_bytes = (opt_in_shared_memory_limit - static_shared_memory_bytes) as u32;
+            if requested > maximum_dynamic_shared_memory_bytes {
                 return Err(Error::invalid_argument(format!(
                     "CUDA kernel `{}` requests {requested} bytes of dynamic shared memory, exceeding the \
-                     {max_dynamic_shared_memory_bytes}-byte limit on CUDA device {}",
+                     {maximum_dynamic_shared_memory_bytes}-byte limit on CUDA device {}",
                     artifact.symbol(),
                     context.device,
                 )));
             }
             // Opt into larger per-block shared memory only when the combined static and dynamic allocation exceeds
             // the device's default per-block limit. Leaving ordinary functions unconfigured preserves default SM
-            // L1/shared-memory partitioning and avoids breaking cluster-configured cubins.
+            // L1 and shared memory partitioning and avoids breaking cluster-configured cubins.
             if requested > 0
                 && i64::from(static_shared_memory_bytes) + i64::from(requested) > i64::from(default_shared_memory_limit)
             {
-                self.api.check(
+                // SAFETY: `function` is valid in the current context and `requested` was validated within the device's
+                // opt-in dynamic shared memory ceiling, which fits in `i32`.
+                self.api.validate_status(
                     unsafe {
                         (self.api.function_set_attribute())(
                             function,
@@ -374,11 +481,13 @@ impl CudaDriverApi for CudaDriver {
         let configured_dynamic_shared_memory_bytes = match function_result {
             Ok(bytes) => bytes,
             Err(error) => {
-                // The module has never been published or launched. Its load context is still current.
-                return Err(match self.api.check(unsafe { (self.api.module_unload())(module) }, "cuModuleUnload") {
-                    Ok(()) => CudaKernelLoadError::NoModule(error),
-                    Err(cleanup) => CudaKernelLoadError::Uncertain(Error::combine(vec![error, cleanup]).unwrap()),
-                });
+                // SAFETY: `module` has never been published or launched and its load context is still current.
+                return Err(
+                    match self.api.validate_status(unsafe { (self.api.module_unload())(module) }, "cuModuleUnload") {
+                        Ok(()) => CudaKernelLoadError::NoModule(error),
+                        Err(cleanup) => CudaKernelLoadError::Uncertain(Error::combine(vec![error, cleanup]).unwrap()),
+                    },
+                );
             }
         };
         Ok(CudaLoadedKernel::new(
@@ -405,21 +514,28 @@ impl CudaDriverApi for CudaDriver {
             )));
         }
         let mut stream_id = 0;
-        self.api.check(unsafe { (self.api.stream_get_id())(stream, &mut stream_id) }, "cuStreamGetId")?;
-        let mut submissions = kernel.submissions.lock().unwrap_or_else(PoisonError::into_inner);
+        // SAFETY: The caller guarantees `stream` is live in the current context and `&mut stream_id` is valid.
+        self.api
+            .validate_status(unsafe { (self.api.stream_get_id())(stream, &mut stream_id) }, "cuStreamGetId")?;
+        let mut state = kernel.state.lock().unwrap_or_else(PoisonError::into_inner);
         // Events are keyed by CUDA's permanent stream ID because the caller may destroy and replace a borrowed stream.
         // The lock covers submission and record so that a later submitter cannot overwrite its stream's evidence early.
-        if !submissions.events.contains_key(&stream_id) {
-            submissions.reclaim_completed(&self.api)?;
+        if !state.events.contains_key(&stream_id) {
+            state.reclaim_completed(&self.api)?;
             let mut event = std::ptr::null_mut();
-            self.api
-                .check(unsafe { (self.api.event_create())(&mut event, ffi::EVENT_DISABLE_TIMING) }, "cuEventCreate")?;
+            // SAFETY: The owning context is current and `&mut event` is a valid output pointer.
+            self.api.validate_status(
+                unsafe { (self.api.event_create())(&mut event, ffi::EVENT_DISABLE_TIMING) },
+                "cuEventCreate",
+            )?;
             if event.is_null() {
                 return Err(Error::internal("CUDA driver returned a null completion event"));
             }
-            submissions.events.insert(stream_id, event);
+            state.events.insert(stream_id, event);
         }
-        let launch = self.api.check(
+        // SAFETY: `kernel.function` belongs to the current context, `stream` is validated and non-capturing, and the
+        // caller upholds the kernel ABI and parameter buffer validity contracts through launch submission.
+        let launch = self.api.validate_status(
             unsafe {
                 (self.api.launch_kernel())(
                     kernel.function,
@@ -437,11 +553,14 @@ impl CudaDriverApi for CudaDriver {
             },
             "cuLaunchKernel",
         );
-        // cuLaunchKernel can report an earlier asynchronous error. Record the stream even on failure so the event
+        // `cuLaunchKernel` can report an earlier asynchronous error. Record the stream even on failure so the event
         // covers any work this call may have enqueued as well as previous launches of this module on the stream.
-        let event = submissions.events[&stream_id];
-        if let Err(error) = self.api.check(unsafe { (self.api.event_record())(event, stream) }, "cuEventRecord") {
-            submissions.completion_unknown = true;
+        let event = state.events[&stream_id];
+        // SAFETY: `event` and `stream` both belong to the current context and remain live under `kernel.state`.
+        if let Err(error) =
+            self.api.validate_status(unsafe { (self.api.event_record())(event, stream) }, "cuEventRecord")
+        {
+            state.completion_unknown = true;
             return Err(Error::submission(match launch {
                 Ok(()) => error,
                 Err(launch_error) => Error::Multiple { errors: vec![launch_error, error] },
@@ -451,71 +570,115 @@ impl CudaDriverApi for CudaDriver {
     }
 
     fn is_idle(&self, kernel: &CudaLoadedKernel) -> Result<bool, Error> {
-        let mut submissions = kernel.submissions.lock().unwrap_or_else(PoisonError::into_inner);
-        if submissions.completion_unknown {
+        let mut state = kernel.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.completion_unknown {
             return Ok(false);
         }
-        submissions.reclaim_completed(&self.api)?;
-        Ok(submissions.events.is_empty())
+        state.reclaim_completed(&self.api)?;
+        Ok(state.events.is_empty())
     }
 
-    unsafe fn unload_kernel(&self, kernel: &CudaLoadedKernel, synchronize: bool) -> Result<(), CudaUnloadError> {
-        let guard = if synchronize {
-            let guard = self.make_context_current(kernel.context().handle()).map_err(CudaUnloadError::Retained)?;
-            if let Err(error) = self.api.check(unsafe { (self.api.context_synchronize())() }, "cuCtxSynchronize") {
-                return Err(CudaUnloadError::Retained(
-                    Error::combine(std::iter::once(error).chain(guard.finish().err()).collect()).unwrap(),
-                ));
-            }
-            Some(guard)
-        } else {
-            // Eviction already runs in this module's context and holds fresh completion evidence.
-            None
-        };
+    unsafe fn unload_kernel(&self, kernel: &CudaLoadedKernel) -> Result<(), CudaUnloadError> {
         let mut failures = Vec::new();
-        let mut submissions = kernel.submissions.lock().unwrap_or_else(PoisonError::into_inner);
-        for (_, event) in submissions.events.drain() {
-            failures.extend(self.api.check(unsafe { (self.api.event_destroy())(event) }, "cuEventDestroy").err());
+        let mut state = kernel.state.lock().unwrap_or_else(PoisonError::into_inner);
+        for (_, event) in state.events.drain() {
+            // SAFETY: Each drained `event` is owned exclusively by `kernel.state` and destroyed at most once.
+            failures
+                .extend(self.api.validate_status(unsafe { (self.api.event_destroy())(event) }, "cuEventDestroy").err());
         }
-        let unload_error =
-            self.api.check(unsafe { (self.api.module_unload())(kernel.module()) }, "cuModuleUnload").err();
+        // SAFETY: The caller ensures `kernel`'s owning context is current, all launches have completed, and `module` is
+        // unloaded at most once.
+        let unload_error = self
+            .api
+            .validate_status(unsafe { (self.api.module_unload())(kernel.module) }, "cuModuleUnload")
+            .err();
         let uncertain = unload_error.is_some();
         failures.extend(unload_error);
-        if let Some(guard) = guard {
-            failures.extend(guard.finish().err());
-        }
         match Error::combine(failures) {
             Some(error) if uncertain => Err(CudaUnloadError::Uncertain(error)),
             Some(error) => Err(CudaUnloadError::Unloaded(error)),
             None => Ok(()),
         }
     }
+
+    unsafe fn unload_kernels(&self, context: CudaContext, kernels: &[&CudaLoadedKernel]) -> CudaBatchUnloadOutcome {
+        if kernels.is_empty() {
+            return CudaBatchUnloadOutcome::new(false, 0, None);
+        }
+        let guard = match self.make_context_current(context.handle()) {
+            Ok(guard) => guard,
+            Err(error) => return CudaBatchUnloadOutcome::new(true, 0, Some(error)),
+        };
+        let mut failures = Vec::new();
+        let mut needs_synchronize = false;
+        for kernel in kernels {
+            match self.is_idle(kernel) {
+                Ok(true) => {}
+                Ok(false) => {
+                    needs_synchronize = true;
+                    break;
+                }
+                Err(error) => {
+                    failures.push(error);
+                    needs_synchronize = true;
+                    break;
+                }
+            }
+        }
+        // SAFETY: `guard` bound `context` as current and the caller excludes stream capture across `context`.
+        if needs_synchronize
+            && let Err(error) =
+                self.api.validate_status(unsafe { (self.api.context_synchronize())() }, "cuCtxSynchronize")
+        {
+            failures.push(error);
+            failures.extend(guard.finish().err());
+            return CudaBatchUnloadOutcome::new(true, 0, Error::combine(failures));
+        }
+        let mut uncertain_unloads = 0;
+        for kernel in kernels {
+            // SAFETY: `context` is current and every kernel in `kernels` is proven idle or synchronized above.
+            match unsafe { self.unload_kernel(kernel) } {
+                Ok(()) => {}
+                Err(CudaUnloadError::Uncertain(error)) => {
+                    uncertain_unloads += 1;
+                    failures.push(error);
+                }
+                Err(CudaUnloadError::Unloaded(error)) => {
+                    failures.push(error);
+                }
+            }
+        }
+        failures.extend(guard.finish().err());
+        CudaBatchUnloadOutcome::new(false, uncertain_unloads, Error::combine(failures))
+    }
 }
 
-/// Completion evidence from submissions on the module's owning context.
+/// Completion evidence from submissions on a loaded module's owning context.
 #[derive(Debug, Default)]
-struct Submissions {
+struct CudaLoadedKernelState {
     /// Latest completion event recorded on each independent live or destroyed stream.
     events: HashMap<u64, *mut ffi::CUevent_st>,
 
-    /// Event recording failed after submission became possible. Only explicit cleanup may retire this module.
+    /// Whether event recording failed after submission became possible, requiring context synchronization on cleanup.
     completion_unknown: bool,
 }
 
-impl Submissions {
+impl CudaLoadedKernelState {
     /// Removes and destroys completed events, retaining unfinished events and errors for explicit cleanup.
     fn reclaim_completed(&mut self, api: &ffi::Api) -> Result<(), Error> {
         let mut errors = Vec::new();
         self.events.retain(|_, &mut event| {
+            // SAFETY: `event` is a live CUDA event owned by `self.events`.
             let status = unsafe { (api.event_query())(event) };
             if status == ffi::NOT_READY {
                 return true;
             }
-            if let Err(error) = api.check(status, "cuEventQuery") {
+            if let Err(error) = api.validate_status(status, "cuEventQuery") {
                 errors.push(error);
                 return true;
             }
-            errors.extend(api.check(unsafe { (api.event_destroy())(event) }, "cuEventDestroy").err());
+            // SAFETY: Returning `false` removes `event` from `self.events`, so it is destroyed exactly once.
+            errors.extend(api.validate_status(unsafe { (api.event_destroy())(event) }, "cuEventDestroy").err());
             false
         });
         Error::combine(errors).map_or(Ok(()), Err)
@@ -535,23 +698,35 @@ struct CudaCurrentContextGuard<'o> {
 }
 
 impl CudaCurrentContextGuard<'_> {
-    /// Restores the previous context once, retaining the retry obligation when restoration fails.
+    /// Restores the previous context once, retaining the restoration obligation when `cuCtxSetCurrent` fails.
     fn restore_once(&mut self) -> Result<(), Error> {
         if self.restore {
-            self.driver
-                .api
-                .check(unsafe { (self.driver.api.context_set_current())(self.previous) }, "cuCtxSetCurrent")?;
+            // SAFETY: `self.previous` is either null or the context handle bound when `make_context_current` began,
+            // which the caller keeps alive across the guarded scope.
+            self.driver.api.validate_status(
+                unsafe { (self.driver.api.context_set_current())(self.previous) },
+                "cuCtxSetCurrent",
+            )?;
             self.restore = false;
         }
         Ok(())
     }
 
-    /// Retries a transient restoration failure once, returning both errors to the operation that triggered cleanup.
+    /// Restores the previous context, retrying once on failure while preserving every reported error, and consumes
+    /// the guard without repeating a persistent failure on drop.
     fn finish(mut self) -> Result<(), Error> {
-        let Err(first) = self.restore_once() else { return Ok(()) };
-        let second = self.restore_once().err();
+        let mut errors = Vec::new();
+        if let Err(first_error) = self.restore_once() {
+            errors.push(first_error);
+            if let Err(retry_error) = self.restore_once() {
+                errors.push(retry_error);
+            }
+        }
         self.restore = false;
-        Err(Error::combine(std::iter::once(first).chain(second).collect()).unwrap())
+        match Error::combine(errors) {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 }
 
@@ -566,14 +741,14 @@ impl Drop for CudaCurrentContextGuard<'_> {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
-    use std::collections::{HashMap, VecDeque};
-    use std::ffi::{CStr, c_char};
+    use std::collections::VecDeque;
+    use std::ffi::c_char;
 
     use indoc::indoc;
     use pretty_assertions::assert_eq;
 
     use crate::CudaKernelAbi;
-    use crate::tests::test_artifact;
+    use crate::tests::{CLEANUP_ERROR_TEST_LOCK, test_artifact, test_fatbin};
 
     use super::*;
 
@@ -597,7 +772,7 @@ mod tests {
         /// Compute capability components.
         capability: [i32; 2],
 
-        /// Device default, device opt-in, and kernel static shared-memory byte counts.
+        /// Device default, device opt-in, and kernel static shared memory byte counts.
         shared_memory: [i32; 3],
 
         /// Context handles passed to the setter.
@@ -606,10 +781,13 @@ mod tests {
         /// Loaded image length, where `None` denotes NUL-terminated PTX.
         image_length: Option<usize>,
 
+        /// Raw pointer address passed to `cuModuleLoadDataEx`.
+        image_address: usize,
+
         /// Bytes passed to the module loader.
         image: Vec<u8>,
 
-        /// Module-load JIT options and option-pointer addresses.
+        /// Module load JIT compilation options and option pointer addresses.
         load_options: (u32, usize, usize),
 
         /// Symbol passed to the function resolver.
@@ -633,14 +811,17 @@ mod tests {
         /// Function attribute writes, including function identity.
         function_attributes: Vec<(usize, i32, i32)>,
 
-        /// Function, grid, block, shared-memory, stream, parameter storage, and extra launch fields.
+        /// Function, grid, block, shared memory, stream, parameter storage, and extra launch fields.
         launch: Option<(usize, [u32; 3], [u32; 3], u32, usize, usize, usize)>,
 
         /// Module handles passed to unload.
         unloaded_modules: Vec<usize>,
 
-        /// Whether the fixture's module and function can still be passed to the native interface.
-        module_live: bool,
+        /// Live module handles accepted by the native interface.
+        live_modules: Vec<usize>,
+
+        /// Whether `cuEventCreate` writes a null completion event despite returning success.
+        null_event: bool,
 
         /// A fresh generation simulates a newly created stream reusing the same raw address.
         stream_generation: u32,
@@ -670,6 +851,7 @@ mod tests {
                 shared_memory: [49_152, 98_304, 1_024],
                 selected_contexts: Vec::new(),
                 image_length: None,
+                image_address: 0,
                 image: Vec::new(),
                 load_options: (0, 0, 0),
                 symbol: Vec::new(),
@@ -681,7 +863,8 @@ mod tests {
                 function_attributes: Vec::new(),
                 launch: None,
                 unloaded_modules: Vec::new(),
-                module_live: true,
+                live_modules: vec![22, 23],
+                null_event: false,
                 stream_generation: 0,
                 next_event: 0,
                 recordings: Vec::new(),
@@ -711,7 +894,7 @@ mod tests {
         });
     }
 
-    /// Provides the function-table stubs for the native adapter. Launcher tests mock the driver trait directly.
+    /// Provides the function table stubs for the native adapter, while launcher tests mock the driver trait directly.
     fn test_driver() -> CudaDriver {
         STATE.with_borrow_mut(|state| *state = TestDriverState::default());
         CudaDriver { api: ffi::tests::stub_api(resolve, get_error_name, get_error_string) }
@@ -756,9 +939,14 @@ mod tests {
 
     /// Returns a configured borrowed kernel without invoking a module load.
     fn test_kernel() -> CudaLoadedKernel {
+        test_kernel_with_module(22)
+    }
+
+    /// Returns a configured borrowed kernel with an explicit module handle.
+    fn test_kernel_with_module(module: usize) -> CudaLoadedKernel {
         CudaLoadedKernel::new(
             CudaContext::new(11usize as *mut _, 123, 2),
-            22usize as *mut _,
+            module as *mut _,
             33usize as *mut _,
             64,
             97_280,
@@ -776,8 +964,12 @@ mod tests {
         let status = record("cuEventCreate");
         if status == ffi::SUCCESS && flags == ffi::EVENT_DISABLE_TIMING {
             STATE.with_borrow_mut(|state| {
-                state.next_event += 1;
-                unsafe { *event = state.next_event as *mut ffi::CUevent_st };
+                if state.null_event {
+                    unsafe { *event = std::ptr::null_mut() };
+                } else {
+                    state.next_event += 1;
+                    unsafe { *event = state.next_event as *mut ffi::CUevent_st };
+                }
             });
         }
         status
@@ -884,10 +1076,10 @@ mod tests {
         result
     }
 
-    /// Returns a kernel's static shared-memory requirement.
+    /// Returns a kernel's static shared memory requirement.
     unsafe extern "C" fn function_get_attribute(value: *mut i32, attribute: i32, function: *mut ffi::CUfunc_st) -> i32 {
         let result = record("cuFuncGetAttribute");
-        if !STATE.with_borrow(|state| state.module_live) {
+        if STATE.with_borrow(|state| state.live_modules.is_empty()) {
             return 400;
         }
         STATE.with_borrow_mut(|state| {
@@ -900,14 +1092,14 @@ mod tests {
     /// Records the configured function attribute and allowance.
     unsafe extern "C" fn function_set_attribute(function: *mut ffi::CUfunc_st, attribute: i32, value: i32) -> i32 {
         let result = record("cuFuncSetAttribute");
-        if !STATE.with_borrow(|state| state.module_live) {
+        if STATE.with_borrow(|state| state.live_modules.is_empty()) {
             return 400;
         }
         STATE.with_borrow_mut(|state| state.function_attributes.push((function as usize, attribute, value)));
         result
     }
 
-    /// Copies supplied PTX or cubin bytes before returning a configured module handle.
+    /// Copies supplied PTX, cubin, or fatbin bytes before returning a configured module handle.
     unsafe extern "C" fn module_load_data_ex(
         module: *mut *mut ffi::CUmod_st,
         image: *const c_void,
@@ -917,14 +1109,16 @@ mod tests {
     ) -> i32 {
         let result = record("cuModuleLoadDataEx");
         STATE.with_borrow_mut(|state| unsafe {
+            state.image_address = image as usize;
             state.image = match state.image_length {
                 Some(length) => std::slice::from_raw_parts(image.cast::<u8>(), length).to_vec(),
                 None => CStr::from_ptr(image.cast()).to_bytes_with_nul().to_vec(),
             };
             state.load_options = (option_count, options as usize, option_values as usize);
-            *module = state.handles[2] as *mut ffi::CUmod_st;
-            if result == ffi::SUCCESS {
-                state.module_live = !(*module).is_null();
+            let handle = state.handles[2];
+            *module = handle as *mut ffi::CUmod_st;
+            if result == ffi::SUCCESS && handle != 0 && !state.live_modules.contains(&handle) {
+                state.live_modules.push(handle);
             }
         });
         result
@@ -934,8 +1128,14 @@ mod tests {
     unsafe extern "C" fn module_unload(module: *mut ffi::CUmod_st) -> i32 {
         let result = record("cuModuleUnload");
         STATE.with_borrow_mut(|state| {
-            state.unloaded_modules.push(module as usize);
-            if std::mem::replace(&mut state.module_live, false) { result } else { 400 }
+            let handle = module as usize;
+            state.unloaded_modules.push(handle);
+            if let Some(position) = state.live_modules.iter().position(|&live| live == handle) {
+                state.live_modules.swap_remove(position);
+                result
+            } else {
+                400
+            }
         })
     }
 
@@ -946,11 +1146,12 @@ mod tests {
         name: *const c_char,
     ) -> i32 {
         let result = record("cuModuleGetFunction");
-        if !STATE.with_borrow(|state| state.module_live) {
+        let handle = module as usize;
+        if !STATE.with_borrow(|state| state.live_modules.contains(&handle)) {
             return 400;
         }
         STATE.with_borrow_mut(|state| unsafe {
-            state.inspected_modules.push(module as usize);
+            state.inspected_modules.push(handle);
             state.symbol = CStr::from_ptr(name).to_bytes().to_vec();
             *function = state.handles[3] as *mut ffi::CUfunc_st;
         });
@@ -972,7 +1173,7 @@ mod tests {
         extra: *mut *mut c_void,
     ) -> i32 {
         let result = record("cuLaunchKernel");
-        if !STATE.with_borrow(|state| state.module_live) {
+        if STATE.with_borrow(|state| state.live_modules.is_empty()) {
             return 400;
         }
         STATE.with_borrow_mut(|state| {
@@ -1002,7 +1203,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cuda_current_context_guard_restore() {
+    fn test_cuda_driver_make_context_current() {
         let driver = test_driver();
         let mut guard = driver.make_context_current(77usize as *mut ffi::CUctx_st).unwrap();
         assert_eq!(STATE.with_borrow(|state| state.handles[0]), 77);
@@ -1012,7 +1213,7 @@ mod tests {
         assert_eq!(STATE.with_borrow(|state| state.handles[0]), 11);
         assert_eq!(STATE.with_borrow(|state| state.selected_contexts.clone()), [77, 11]);
 
-        // Selecting the already-current context requires no mutation or restoration.
+        // Selecting the current context requires no mutation or restoration.
         drop(driver.make_context_current(11usize as *mut ffi::CUctx_st).unwrap());
         assert_eq!(STATE.with_borrow(|state| state.selected_contexts.clone()), [77, 11]);
 
@@ -1020,45 +1221,6 @@ mod tests {
         STATE.with_borrow_mut(|state| state.handles[0] = 0);
         drop(driver.make_context_current(77usize as *mut ffi::CUctx_st).unwrap());
         assert_eq!(STATE.with_borrow(|state| state.handles[0]), 0);
-    }
-
-    #[test]
-    fn test_cuda_current_context_guard_restore_retry() {
-        let driver = test_driver();
-        let mut guard = driver.make_context_current(77usize as *mut ffi::CUctx_st).unwrap();
-        fail("cuCtxSetCurrent", [701, 0]);
-        assert!(matches!(
-            guard.restore_once(),
-            Err(Error::Driver { operation, code: 701, .. })
-                if operation == "cuCtxSetCurrent",
-        ));
-        drop(guard);
-        assert_eq!(STATE.with_borrow(|state| state.handles[0]), 11);
-        assert_eq!(STATE.with_borrow(|state| state.selected_contexts.clone()), [77, 11, 11]);
-    }
-
-    #[test]
-    fn test_cuda_current_context_guard_drop_failure() {
-        let _cleanup_errors_guard = crate::tests::CLEANUP_ERROR_TEST_LOCK.lock().unwrap();
-        drop(Error::take_cleanup_errors());
-        let driver = test_driver();
-        let mut guard = driver.make_context_current(77usize as *mut ffi::CUctx_st).unwrap();
-        fail("cuCtxSetCurrent", [9_701, 9_702]);
-        assert!(matches!(
-            guard.restore_once(),
-            Err(Error::Driver { operation, code: 9_701, .. }) if operation == "cuCtxSetCurrent",
-        ));
-        // A second restoration failure is recorded instead of panicking or retrying indefinitely.
-        drop(guard);
-        assert_eq!(STATE.with_borrow(|state| state.handles[0]), 77);
-        assert_eq!(STATE.with_borrow(|state| state.selected_contexts.clone()), [77, 11, 11]);
-        assert!(Error::take_cleanup_errors().iter().any(|error| matches!(
-            error,
-            Error::Driver { operation, code: 9_702, name, message, .. }
-                if operation == "cuCtxSetCurrent"
-                    && name == "CUDA_ERROR_TEST"
-                    && message == "injected test error",
-        )));
     }
 
     #[test]
@@ -1077,6 +1239,39 @@ mod tests {
                 if operation == "cuCtxSetCurrent",
         ));
         assert_eq!(STATE.with_borrow(|state| state.handles[0]), 11);
+    }
+
+    #[test]
+    fn test_cuda_driver_current_context() {
+        let driver = test_driver();
+        assert_eq!(driver.current_context(), Ok(test_kernel().context()));
+        assert_eq!(STATE.with_borrow(|state| state.calls.clone()), ["cuCtxGetCurrent", "cuCtxGetId", "cuCtxGetDevice"]);
+    }
+
+    #[test]
+    fn test_cuda_driver_current_context_failures() {
+        let driver = test_driver();
+        STATE.with_borrow_mut(|state| state.handles[0] = 0);
+        assert!(matches!(
+            driver.current_context(),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "the current CUDA context is a null pointer",
+        ));
+        STATE.with_borrow_mut(|state| {
+            state.handles[0] = 11;
+            state.identity.1 = -1;
+        });
+        assert!(matches!(
+            driver.current_context(),
+            Err(Error::Internal { message, .. })
+                if message == "CUDA driver returned a negative current device ordinal",
+        ));
+        STATE.with_borrow_mut(|state| state.identity.1 = 2);
+        fail("cuCtxGetCurrent", [701]);
+        assert!(matches!(
+            driver.current_context(),
+            Err(Error::Driver { operation, code: 701, .. }) if operation == "cuCtxGetCurrent",
+        ));
     }
 
     #[test]
@@ -1191,8 +1386,14 @@ mod tests {
     #[test]
     fn test_cuda_driver_device_compute_capability() {
         let driver = test_driver();
-        assert_eq!(driver.device_compute_capability(2), Ok(CudaComputeCapability::new(9, 0)));
+        assert_eq!(driver.device_compute_capability(2), CudaComputeCapability::new(9, 0));
         assert_eq!(STATE.with_borrow(|state| state.device_attributes.clone()), [(75, 2), (76, 2)]);
+        STATE.with_borrow_mut(|state| state.capability = [0, 0]);
+        assert!(matches!(
+            driver.device_compute_capability(2),
+            Err(Error::Internal { message, .. })
+                if message == "CUDA driver returned invalid compute capability `0.0`",
+        ));
         STATE.with_borrow_mut(|state| state.capability[0] = -1);
         assert!(matches!(
             driver.device_compute_capability(2),
@@ -1236,7 +1437,7 @@ mod tests {
             ],
         );
 
-        // Requesting up to the default non-opt-in budget (49152 - 1024 = 48128) still avoids cuFuncSetAttribute,
+        // Requesting up to the default non-opt-in budget (i.e., `49152 - 1024 = 48128`) avoids `cuFuncSetAttribute`,
         // while exceeding that default limit configures the exact requested opt-in allowance.
         let at_default =
             artifact.with_launch_dimensions(CudaKernelLaunchDimensions::new([1, 2, 3], [4, 5, 6], 48_128).unwrap());
@@ -1244,9 +1445,9 @@ mod tests {
         assert_eq!(kernel.configured_dynamic_shared_memory_bytes, 48_128);
         assert_eq!(STATE.with_borrow(|state| state.function_attributes.clone()), Vec::<(usize, i32, i32)>::new());
 
-        let optin =
+        let opt_in =
             artifact.with_launch_dimensions(CudaKernelLaunchDimensions::new([1, 2, 3], [4, 5, 6], 65_536).unwrap());
-        let kernel = driver.load_kernel(test_kernel().context, &optin).unwrap();
+        let kernel = driver.load_kernel(test_kernel().context, &opt_in).unwrap();
         assert_eq!(kernel.configured_dynamic_shared_memory_bytes, 65_536);
         assert_eq!(STATE.with_borrow(|state| state.function_attributes.clone()), [(33, 8, 65_536)]);
 
@@ -1277,7 +1478,7 @@ mod tests {
             .visible .entry kernel() { ret; }
         "};
         let terminated = [ptx.as_slice(), &[0]].concat();
-        for bytes in [ptx.to_vec(), terminated.clone()] {
+        for (bytes, borrows_directly) in [(ptx.to_vec(), false), (terminated.clone(), true)] {
             let artifact = CudaKernelArtifact::new(
                 CudaArtifactFormat::Ptx,
                 bytes.clone(),
@@ -1292,7 +1493,30 @@ mod tests {
             assert_eq!(artifact.bytes(), bytes);
             assert_eq!(STATE.with_borrow(|state| state.image.clone()), terminated);
             assert_eq!(STATE.with_borrow(|state| state.symbol.clone()), b"kernel");
+            if borrows_directly {
+                assert_eq!(STATE.with_borrow(|state| state.image_address), artifact.bytes().as_ptr() as usize);
+            }
         }
+    }
+
+    #[test]
+    fn test_cuda_driver_load_kernel_fatbin() {
+        let driver = test_driver();
+        let bytes = test_fatbin(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        let artifact = CudaKernelArtifact::new(
+            CudaArtifactFormat::Fatbin,
+            bytes.clone(),
+            "kernel",
+            "sm_90",
+            CudaKernelLaunchDimensions::from_1d(1, 32).unwrap(),
+            CudaKernelAbi::new("test", 1, Vec::new()).unwrap(),
+        )
+        .unwrap();
+        STATE.with_borrow_mut(|state| state.image_length = Some(bytes.len()));
+        let kernel = driver.load_kernel(test_kernel().context, &artifact).unwrap();
+        assert_eq!(kernel.artifact_bytes(), bytes.len());
+        assert_eq!(STATE.with_borrow(|state| state.image_address), artifact.bytes().as_ptr() as usize);
+        assert_eq!(STATE.with_borrow(|state| state.image.clone()), bytes);
     }
 
     #[test]
@@ -1389,10 +1613,10 @@ mod tests {
         ));
         assert_eq!(STATE.with_borrow(|state| state.unloaded_modules.clone()), [22]);
         STATE.with_borrow_mut(|state| state.unloaded_modules.clear());
-        let optin =
+        let opt_in =
             artifact.with_launch_dimensions(CudaKernelLaunchDimensions::new([1, 2, 3], [4, 5, 6], 65_536).unwrap());
         fail("cuFuncSetAttribute", [701]);
-        let CudaKernelLoadError::NoModule(error) = driver.load_kernel(test_kernel().context, &optin).err().unwrap()
+        let CudaKernelLoadError::NoModule(error) = driver.load_kernel(test_kernel().context, &opt_in).err().unwrap()
         else {
             panic!("module was not released")
         };
@@ -1423,7 +1647,7 @@ mod tests {
         let driver = test_driver();
         let artifact = test_artifact(Vec::new());
         STATE.with_borrow_mut(|state| state.image_length = Some(artifact.bytes().len()));
-        for limits in [[512, 512, 1_024], [49_152, 32_768, 1_024], [-1, 98_304, 1_024], [49_152, 98_304, -1]] {
+        for limits in [[49_152, 32_768, 1_024], [-1, 98_304, 1_024], [49_152, 98_304, -1]] {
             STATE.with_borrow_mut(|state| {
                 state.unloaded_modules.clear();
                 state.shared_memory = limits;
@@ -1436,11 +1660,29 @@ mod tests {
             assert!(matches!(
                 error,
                 Error::Internal { message, .. }
-                    if message == "CUDA driver returned inconsistent kernel shared-memory limits",
+                    if message == "CUDA driver returned inconsistent kernel shared memory limits",
             ));
             assert_eq!(STATE.with_borrow(|state| state.unloaded_modules.clone()), [22]);
             assert_eq!(STATE.with_borrow(|state| state.function_attributes.clone()), Vec::<(usize, i32, i32)>::new());
         }
+
+        // Static shared memory exceeding the device's opt-in per-block limit is rejected as an invalid argument.
+        STATE.with_borrow_mut(|state| {
+            state.unloaded_modules.clear();
+            state.shared_memory = [512, 512, 1_024];
+        });
+        let CudaKernelLoadError::NoModule(error) = driver.load_kernel(test_kernel().context, &artifact).err().unwrap()
+        else {
+            panic!("module was not released")
+        };
+        assert!(matches!(
+            error,
+            Error::InvalidArgument { message, .. }
+                if message
+                    == "CUDA kernel `test_kernel` requires 1024 bytes of static shared memory, exceeding the 512-byte \
+                        limit on CUDA device 2",
+        ));
+        assert_eq!(STATE.with_borrow(|state| state.unloaded_modules.clone()), [22]);
     }
 
     #[test]
@@ -1454,7 +1696,7 @@ mod tests {
             unsafe {
                 driver.launch_kernel(&kernel, dimensions, 44usize as *mut ffi::CUstream_st, parameters.as_mut_ptr())
             },
-            Ok(())
+            Ok(()),
         );
         assert_eq!(
             STATE.with_borrow(|state| state.launch),
@@ -1462,7 +1704,7 @@ mod tests {
         );
         assert_eq!(
             STATE.with_borrow(|state| state.calls.clone()),
-            ["cuStreamGetId", "cuEventCreate", "cuLaunchKernel", "cuEventRecord"]
+            ["cuStreamGetId", "cuEventCreate", "cuLaunchKernel", "cuEventRecord"],
         );
 
         // A second launch can request less memory without lowering the shared function's configured allowance.
@@ -1471,7 +1713,7 @@ mod tests {
             unsafe {
                 driver.launch_kernel(&kernel, dimensions, 44usize as *mut ffi::CUstream_st, std::ptr::null_mut())
             },
-            Ok(())
+            Ok(()),
         );
         assert_eq!(STATE.with_borrow(|state| state.function_attributes.clone()), Vec::<(usize, i32, i32)>::new());
     }
@@ -1490,8 +1732,29 @@ mod tests {
                      97280 bytes",
         ));
         assert_eq!(STATE.with_borrow(|state| state.calls.clone()), Vec::<&str>::new());
-        fail("cuLaunchKernel", [701]);
+
+        // Stream identity and event creation failures precede kernel enqueue and leave the module idle.
         let dimensions = CudaKernelLaunchDimensions::new([1; 3], [1; 3], 0).unwrap();
+        fail("cuStreamGetId", [700]);
+        let error = unsafe { driver.launch_kernel(&kernel, dimensions, stream, std::ptr::null_mut()) }.unwrap_err();
+        assert!(matches!(error, Error::Driver { operation, code: 700, .. } if operation == "cuStreamGetId"));
+        assert_eq!(driver.is_idle(&kernel), Ok(true));
+
+        fail("cuEventCreate", [701]);
+        let error = unsafe { driver.launch_kernel(&kernel, dimensions, stream, std::ptr::null_mut()) }.unwrap_err();
+        assert!(matches!(error, Error::Driver { operation, code: 701, .. } if operation == "cuEventCreate"));
+        assert_eq!(driver.is_idle(&kernel), Ok(true));
+
+        STATE.with_borrow_mut(|state| state.null_event = true);
+        let error = unsafe { driver.launch_kernel(&kernel, dimensions, stream, std::ptr::null_mut()) }.unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Internal { message, .. } if message == "CUDA driver returned a null completion event",
+        ));
+        STATE.with_borrow_mut(|state| state.null_event = false);
+
+        // A failed `cuLaunchKernel` still records its stream event so completion remains observable.
+        fail("cuLaunchKernel", [701]);
         let error = unsafe { driver.launch_kernel(&kernel, dimensions, stream, std::ptr::null_mut()) }.unwrap_err();
         let Error::Submission { cause } = error else { panic!("missing submission failure") };
         assert!(matches!(*cause, Error::Driver { operation, code: 701, .. } if operation == "cuLaunchKernel"));
@@ -1499,13 +1762,57 @@ mod tests {
         assert_eq!(driver.is_idle(&kernel), Ok(false));
         STATE.with_borrow_mut(|state| state.completed.push(1));
         assert_eq!(driver.is_idle(&kernel), Ok(true));
-        unsafe { driver.unload_kernel(&kernel, false) }.unwrap();
+        unsafe { driver.unload_kernel(&kernel) }.unwrap();
         assert_eq!(STATE.with_borrow(|state| state.unloaded_modules.clone()), [22]);
         assert!(!STATE.with_borrow(|state| state.calls.contains(&"cuCtxSynchronize")));
     }
 
     #[test]
-    fn test_cuda_driver_tracks_independent_stream_completion() {
+    fn test_cuda_driver_launch_kernel_event_record_failure() {
+        let driver = test_driver();
+        let kernel = test_kernel();
+        let dimensions = CudaKernelLaunchDimensions::new([1; 3], [1; 3], 0).unwrap();
+        fail("cuEventRecord", [701]);
+        let error =
+            unsafe { driver.launch_kernel(&kernel, dimensions, 44usize as *mut _, std::ptr::null_mut()) }.unwrap_err();
+        let Error::Submission { cause } = error else { panic!("missing submission failure") };
+        assert!(matches!(*cause, Error::Driver { operation, code: 701, .. } if operation == "cuEventRecord"));
+        STATE.with_borrow_mut(|state| state.completed.push(1));
+        assert_eq!(driver.is_idle(&kernel), Ok(false));
+        let outcome = unsafe { driver.unload_kernels(kernel.context(), &[&kernel]) };
+        assert!(!outcome.retained());
+        assert_eq!(outcome.uncertain_unloads(), 0);
+        assert_eq!(outcome.into_error(), None);
+        assert_eq!(STATE.with_borrow(|state| state.destroyed.clone()), [1]);
+        assert_eq!(STATE.with_borrow(|state| state.unloaded_modules.clone()), [22]);
+        assert!(STATE.with_borrow(|state| state.calls.contains(&"cuCtxSynchronize")));
+    }
+
+    #[test]
+    fn test_cuda_driver_launch_kernel_combined_failure() {
+        let driver = test_driver();
+        let kernel = test_kernel();
+        let dimensions = CudaKernelLaunchDimensions::new([1; 3], [1; 3], 0).unwrap();
+        fail("cuLaunchKernel", [701]);
+        fail("cuEventRecord", [700]);
+        let error =
+            unsafe { driver.launch_kernel(&kernel, dimensions, 44usize as *mut _, std::ptr::null_mut()) }.unwrap_err();
+        let Error::Submission { cause } = error else { panic!("missing submission failure") };
+        let Error::Multiple { errors } = *cause else { panic!("missing driver errors") };
+        assert!(matches!(
+            errors.as_slice(),
+            [Error::Driver { operation: launch, code: 701, .. }, Error::Driver { operation: record, code: 700, .. }]
+                if launch == "cuLaunchKernel" && record == "cuEventRecord",
+        ));
+        STATE.with_borrow_mut(|state| state.completed.push(1));
+        assert_eq!(driver.is_idle(&kernel), Ok(false));
+        let outcome = unsafe { driver.unload_kernels(kernel.context(), &[&kernel]) };
+        assert_eq!(outcome.into_error(), None);
+        assert!(STATE.with_borrow(|state| state.calls.contains(&"cuCtxSynchronize")));
+    }
+
+    #[test]
+    fn test_cuda_driver_is_idle() {
         let driver = test_driver();
         let kernel = test_kernel();
         let dimensions = CudaKernelLaunchDimensions::new([1; 3], [1; 3], 0).unwrap();
@@ -1518,13 +1825,13 @@ mod tests {
         assert_eq!(STATE.with_borrow(|state| state.destroyed.clone()), [2]);
         STATE.with_borrow_mut(|state| state.completed.push(1));
         assert_eq!(driver.is_idle(&kernel), Ok(true));
-        unsafe { driver.unload_kernel(&kernel, false) }.unwrap();
+        unsafe { driver.unload_kernel(&kernel) }.unwrap();
         assert_eq!(STATE.with_borrow(|state| state.destroyed.clone()), [2, 1]);
         assert!(!STATE.with_borrow(|state| state.calls.contains(&"cuCtxSynchronize")));
     }
 
     #[test]
-    fn test_cuda_driver_reused_stream_address_preserves_old_event() {
+    fn test_cuda_driver_is_idle_reused_stream_address() {
         let driver = test_driver();
         let kernel = test_kernel();
         let dimensions = CudaKernelLaunchDimensions::new([1; 3], [1; 3], 0).unwrap();
@@ -1540,136 +1847,276 @@ mod tests {
     }
 
     #[test]
-    fn test_cuda_driver_event_creation_failure_precedes_enqueue() {
+    fn test_cuda_driver_is_idle_query_and_destroy_failures() {
         let driver = test_driver();
         let kernel = test_kernel();
         let dimensions = CudaKernelLaunchDimensions::new([1; 3], [1; 3], 0).unwrap();
-        fail("cuEventCreate", [701]);
-        let stream = 44usize as *mut ffi::CUstream_st;
-        let error = unsafe { driver.launch_kernel(&kernel, dimensions, stream, std::ptr::null_mut()) }.unwrap_err();
-        assert!(matches!(error, Error::Driver { operation, code: 701, .. } if operation == "cuEventCreate"));
-        assert_eq!(driver.is_idle(&kernel), Ok(true));
-        assert_eq!(STATE.with_borrow(|state| state.calls.clone()), ["cuStreamGetId", "cuEventCreate"]);
-    }
+        unsafe { driver.launch_kernel(&kernel, dimensions, 44usize as *mut _, std::ptr::null_mut()) }.unwrap();
 
-    #[test]
-    fn test_cuda_driver_failed_event_record_needs_context_synchronization() {
-        let driver = test_driver();
-        let kernel = test_kernel();
-        let dimensions = CudaKernelLaunchDimensions::new([1; 3], [1; 3], 0).unwrap();
-        fail("cuEventRecord", [701]);
-        let error =
-            unsafe { driver.launch_kernel(&kernel, dimensions, 44usize as *mut _, std::ptr::null_mut()) }.unwrap_err();
-        let Error::Submission { cause } = error else { panic!("missing submission failure") };
-        assert!(matches!(*cause, Error::Driver { operation, code: 701, .. } if operation == "cuEventRecord"));
-        STATE.with_borrow_mut(|state| state.completed.push(1));
-        assert_eq!(driver.is_idle(&kernel), Ok(false));
-        unsafe { driver.unload_kernel(&kernel, true) }.unwrap();
-        assert_eq!(STATE.with_borrow(|state| state.destroyed.clone()), [1]);
-        assert_eq!(STATE.with_borrow(|state| state.unloaded_modules.clone()), [22]);
-    }
-
-    #[test]
-    fn test_cuda_driver_failed_launch_and_record_preserve_both_errors() {
-        let driver = test_driver();
-        let kernel = test_kernel();
-        let dimensions = CudaKernelLaunchDimensions::new([1; 3], [1; 3], 0).unwrap();
-        fail("cuLaunchKernel", [701]);
-        fail("cuEventRecord", [700]);
-        let error =
-            unsafe { driver.launch_kernel(&kernel, dimensions, 44usize as *mut _, std::ptr::null_mut()) }.unwrap_err();
-        let Error::Submission { cause } = error else { panic!("missing submission failure") };
-        let Error::Multiple { errors } = *cause else { panic!("missing driver errors") };
+        fail("cuEventQuery", [705]);
         assert!(matches!(
-            errors.as_slice(),
-            [Error::Driver { operation: launch, code: 701, .. }, Error::Driver { operation: record, code: 700, .. }]
-                if launch == "cuLaunchKernel" && record == "cuEventRecord"
+            driver.is_idle(&kernel),
+            Err(Error::Driver { operation, code: 705, .. }) if operation == "cuEventQuery",
         ));
+
         STATE.with_borrow_mut(|state| state.completed.push(1));
-        assert_eq!(driver.is_idle(&kernel), Ok(false));
-        unsafe { driver.unload_kernel(&kernel, true) }.unwrap();
-        assert!(STATE.with_borrow(|state| state.calls.contains(&"cuCtxSynchronize")));
+        fail("cuEventDestroy", [706]);
+        assert!(matches!(
+            driver.is_idle(&kernel),
+            Err(Error::Driver { operation, code: 706, .. }) if operation == "cuEventDestroy",
+        ));
     }
 
     #[test]
     fn test_cuda_driver_unload_kernel() {
         let driver = test_driver();
-        STATE.with_borrow_mut(|state| state.handles[0] = 77);
-        unsafe { driver.unload_kernel(&test_kernel(), true) }.unwrap();
-        assert_eq!(STATE.with_borrow(|state| state.handles[0]), 77);
-        assert_eq!(
-            STATE.with_borrow(|state| state.calls.clone()),
-            ["cuCtxGetCurrent", "cuCtxSetCurrent", "cuCtxSynchronize", "cuModuleUnload", "cuCtxSetCurrent"],
-        );
-        assert_eq!(STATE.with_borrow(|state| state.selected_contexts.clone()), [11, 77]);
-        assert_eq!(STATE.with_borrow(|state| state.unloaded_modules.clone()), [22]);
-    }
+        let idle = test_kernel();
+        assert!(unsafe { driver.unload_kernel(&idle) }.is_ok());
 
-    #[test]
-    fn test_cuda_driver_unload_kernel_failures() {
-        let driver = test_driver();
-        STATE.with_borrow_mut(|state| state.handles[0] = 77);
-        fail("cuCtxSetCurrent", [700]);
-        let CudaUnloadError::Retained(error) = unsafe { driver.unload_kernel(&test_kernel(), true) }.err().unwrap()
-        else {
-            panic!("expected Retained")
+        STATE.with_borrow_mut(|state| state.live_modules.push(22));
+        let kernel = test_kernel();
+        let dimensions = CudaKernelLaunchDimensions::new([1; 3], [1; 3], 0).unwrap();
+        unsafe { driver.launch_kernel(&kernel, dimensions, 44usize as *mut _, std::ptr::null_mut()) }.unwrap();
+        fail("cuEventDestroy", [704]);
+        let CudaUnloadError::Unloaded(error) = unsafe { driver.unload_kernel(&kernel) }.err().unwrap() else {
+            panic!("expected Unloaded")
         };
-        assert!(matches!(error, Error::Driver { operation, code: 700, .. } if operation == "cuCtxSetCurrent"));
-        assert_eq!(STATE.with_borrow(|state| state.calls.clone()), ["cuCtxGetCurrent", "cuCtxSetCurrent"]);
-        assert_eq!(STATE.with_borrow(|state| state.handles[0]), 77);
+        assert!(matches!(error, Error::Driver { operation, code: 704, .. } if operation == "cuEventDestroy"));
 
-        fail("cuCtxSynchronize", [701]);
-        let CudaUnloadError::Retained(error) = unsafe { driver.unload_kernel(&test_kernel(), true) }.err().unwrap()
-        else {
-            panic!("expected Retained")
-        };
-        assert!(matches!(error, Error::Driver { operation, code: 701, .. } if operation == "cuCtxSynchronize"));
-        assert_eq!(STATE.with_borrow(|state| state.unloaded_modules.clone()), Vec::<usize>::new());
-        assert_eq!(STATE.with_borrow(|state| state.handles[0]), 77);
-
+        STATE.with_borrow_mut(|state| state.live_modules.push(22));
         fail("cuModuleUnload", [702]);
-        let CudaUnloadError::Uncertain(error) = unsafe { driver.unload_kernel(&test_kernel(), true) }.err().unwrap()
-        else {
+        let CudaUnloadError::Uncertain(error) = unsafe { driver.unload_kernel(&test_kernel()) }.err().unwrap() else {
             panic!("expected Uncertain")
         };
         assert!(matches!(error, Error::Driver { operation, code: 702, .. } if operation == "cuModuleUnload"));
-        assert_eq!(STATE.with_borrow(|state| state.handles[0]), 77);
-
-        assert!(!STATE.with_borrow(|state| state.module_live));
     }
 
     #[test]
-    fn test_cuda_driver_unload_kernel_restoration_failure() {
+    fn test_cuda_driver_unload_kernels() {
         let driver = test_driver();
-        STATE.with_borrow_mut(|state| state.handles[0] = 77);
-        fail("cuCtxSetCurrent", [0, 703, 0]);
-        let CudaUnloadError::Unloaded(error) = unsafe { driver.unload_kernel(&test_kernel(), true) }.err().unwrap()
-        else {
-            panic!("expected Unloaded")
-        };
-        assert!(matches!(error, Error::Driver { operation, code: 703, .. } if operation == "cuCtxSetCurrent"));
+        let first = test_kernel_with_module(22);
+        let second = test_kernel_with_module(23);
+
+        // An empty batch touches no driver entry points.
+        let empty = unsafe { driver.unload_kernels(first.context(), &[]) };
+        assert!(!empty.retained());
+        assert_eq!(empty.uncertain_unloads(), 0);
+        assert_eq!(empty.into_error(), None);
+        assert!(STATE.with_borrow(|state| state.calls.is_empty()));
+
+        // When every module in the batch is proven idle, `cuCtxSynchronize` is skipped.
+        let dimensions = CudaKernelLaunchDimensions::new([1; 3], [1; 3], 0).unwrap();
+        unsafe { driver.launch_kernel(&first, dimensions, 44usize as *mut _, std::ptr::null_mut()) }.unwrap();
+        STATE.with_borrow_mut(|state| {
+            state.completed.push(1);
+            state.calls.clear();
+            state.handles[0] = 77;
+        });
+
+        let outcome = unsafe { driver.unload_kernels(first.context(), &[&first, &second]) };
+        assert!(!outcome.retained());
+        assert_eq!(outcome.uncertain_unloads(), 0);
+        assert_eq!(outcome.into_error(), None);
         assert_eq!(STATE.with_borrow(|state| state.handles[0]), 77);
+        assert_eq!(
+            STATE.with_borrow(|state| state.calls.clone()),
+            [
+                "cuCtxGetCurrent",
+                "cuCtxSetCurrent",
+                "cuEventQuery",
+                "cuEventDestroy",
+                "cuModuleUnload",
+                "cuModuleUnload",
+                "cuCtxSetCurrent",
+            ],
+        );
+        assert_eq!(STATE.with_borrow(|state| state.selected_contexts.clone()), [11, 77]);
+        assert_eq!(STATE.with_borrow(|state| state.unloaded_modules.clone()), [22, 23]);
     }
 
     #[test]
-    fn test_cuda_driver_unload_kernel_combined_failure() {
-        let _cleanup_errors_guard = crate::tests::CLEANUP_ERROR_TEST_LOCK.lock().unwrap();
+    fn test_cuda_driver_unload_kernels_synchronizes_once_when_busy() {
+        let driver = test_driver();
+        let first = test_kernel_with_module(22);
+        let second = test_kernel_with_module(23);
+        let dimensions = CudaKernelLaunchDimensions::new([1; 3], [1; 3], 0).unwrap();
+        unsafe { driver.launch_kernel(&first, dimensions, 44usize as *mut _, std::ptr::null_mut()) }.unwrap();
+        unsafe { driver.launch_kernel(&second, dimensions, 55usize as *mut _, std::ptr::null_mut()) }.unwrap();
+        STATE.with_borrow_mut(|state| {
+            state.calls.clear();
+            state.handles[0] = 77;
+        });
+
+        let outcome = unsafe { driver.unload_kernels(first.context(), &[&first, &second]) };
+        assert!(!outcome.retained());
+        assert_eq!(outcome.uncertain_unloads(), 0);
+        assert_eq!(outcome.into_error(), None);
+        assert_eq!(STATE.with_borrow(|state| state.handles[0]), 77);
+        assert_eq!(
+            STATE.with_borrow(|state| state.calls.clone()),
+            [
+                "cuCtxGetCurrent",
+                "cuCtxSetCurrent",
+                "cuEventQuery",
+                "cuCtxSynchronize",
+                "cuEventDestroy",
+                "cuModuleUnload",
+                "cuEventDestroy",
+                "cuModuleUnload",
+                "cuCtxSetCurrent",
+            ],
+        );
+        assert_eq!(STATE.with_borrow(|state| state.selected_contexts.clone()), [11, 77]);
+        assert_eq!(STATE.with_borrow(|state| state.unloaded_modules.clone()), [22, 23]);
+    }
+
+    #[test]
+    fn test_cuda_driver_unload_kernels_failures() {
+        let _cleanup_errors_guard = CLEANUP_ERROR_TEST_LOCK.lock().unwrap();
         drop(Error::take_cleanup_errors());
         let driver = test_driver();
-        STATE.with_borrow_mut(|state| state.handles[0] = 77);
-        fail("cuModuleUnload", [701]);
-        fail("cuCtxSetCurrent", [0, 702, 703]);
-        let CudaUnloadError::Uncertain(error) = unsafe { driver.unload_kernel(&test_kernel(), true) }.err().unwrap()
-        else {
-            panic!("expected Uncertain")
-        };
-        let Error::Multiple { errors } = error else { panic!("missing combined failures") };
+        let busy = test_kernel();
+        let dimensions = CudaKernelLaunchDimensions::new([1; 3], [1; 3], 0).unwrap();
+        unsafe { driver.launch_kernel(&busy, dimensions, 44usize as *mut _, std::ptr::null_mut()) }.unwrap();
+        STATE.with_borrow_mut(|state| {
+            state.calls.clear();
+            state.handles[0] = 77;
+        });
+
+        // Context selection failure retains all modules without unloading.
+        fail("cuCtxSetCurrent", [700]);
+        let outcome = unsafe { driver.unload_kernels(busy.context(), &[&busy]) };
+        assert!(outcome.retained());
+        assert_eq!(outcome.uncertain_unloads(), 0);
+        assert!(matches!(
+            outcome.into_error(),
+            Some(Error::Driver { operation, code: 700, .. }) if operation == "cuCtxSetCurrent",
+        ));
+        assert_eq!(STATE.with_borrow(|state| state.handles[0]), 77);
+
+        // Context synchronization failure retains all modules and restores the caller's previous context once.
+        fail("cuCtxSynchronize", [701]);
+        let outcome = unsafe { driver.unload_kernels(busy.context(), &[&busy]) };
+        assert!(outcome.retained());
+        assert_eq!(outcome.uncertain_unloads(), 0);
+        assert!(matches!(
+            outcome.into_error(),
+            Some(Error::Driver { operation, code: 701, .. }) if operation == "cuCtxSynchronize",
+        ));
+        assert_eq!(STATE.with_borrow(|state| state.unloaded_modules.clone()), Vec::<usize>::new());
+        assert_eq!(STATE.with_borrow(|state| state.handles[0]), 77);
+
+        // An `is_idle` query error stops polling remaining modules, synchronizes once, and unloads the batch.
+        let second = test_kernel_with_module(23);
+        unsafe { driver.launch_kernel(&second, dimensions, 55usize as *mut _, std::ptr::null_mut()) }.unwrap();
+        STATE.with_borrow_mut(|state| state.calls.clear());
+        fail("cuEventQuery", [705]);
+        fail("cuEventDestroy", [0, 706]);
+        let outcome = unsafe { driver.unload_kernels(busy.context(), &[&busy, &second]) };
+        assert!(!outcome.retained());
+        assert_eq!(outcome.uncertain_unloads(), 0);
+        let Some(Error::Multiple { errors }) = outcome.into_error() else { panic!("missing query/destroy failures") };
+        assert!(matches!(&errors[..], [Error::Driver { code: 705, .. }, Error::Driver { code: 706, .. }]));
+        assert_eq!(STATE.with_borrow(|state| state.calls.iter().filter(|&&call| call == "cuEventQuery").count()), 1);
+        assert_eq!(STATE.with_borrow(|state| state.unloaded_modules.clone()), [22, 23]);
+
+        // Uncertain unload + restoration failure combines every error in order without recording a duplicate cleanup
+        // failure on drop.
+        STATE.with_borrow_mut(|state| {
+            state.live_modules.push(22);
+            state.unloaded_modules.clear();
+            state.selected_contexts.clear();
+        });
+        let third = test_kernel();
+        unsafe { driver.launch_kernel(&third, dimensions, 44usize as *mut _, std::ptr::null_mut()) }.unwrap();
+        fail("cuModuleUnload", [702]);
+        fail("cuCtxSetCurrent", [0, 703, 704]);
+        let outcome = unsafe { driver.unload_kernels(third.context(), &[&third]) };
+        assert!(!outcome.retained());
+        assert_eq!(outcome.uncertain_unloads(), 1);
+        let Some(Error::Multiple { errors }) = outcome.into_error() else { panic!("missing combined failures") };
         assert!(matches!(
             &errors[..],
-            [Error::Driver { code: 701, .. }, Error::Driver { code: 702, .. }, Error::Driver { code: 703, .. }],
+            [Error::Driver { code: 702, .. }, Error::Driver { code: 703, .. }, Error::Driver { code: 704, .. }],
         ));
         assert_eq!(STATE.with_borrow(|state| state.handles[0]), 11);
         assert_eq!(STATE.with_borrow(|state| state.selected_contexts.clone()), [11, 77, 77]);
         assert!(Error::take_cleanup_errors().is_empty());
+    }
+
+    #[test]
+    fn test_cuda_current_context_guard_finish() {
+        let _cleanup_errors_guard = CLEANUP_ERROR_TEST_LOCK.lock().unwrap();
+        drop(Error::take_cleanup_errors());
+        let driver = test_driver();
+
+        // A transient `cuCtxSetCurrent` failure restores the caller's context on the single retry while preserving the
+        // initial driver error, which may report an earlier asynchronous device failure.
+        let guard = driver.make_context_current(77usize as *mut ffi::CUctx_st).unwrap();
+        fail("cuCtxSetCurrent", [701, 0]);
+        assert!(matches!(
+            guard.finish(),
+            Err(Error::Driver { operation, code: 701, .. }) if operation == "cuCtxSetCurrent",
+        ));
+        assert_eq!(STATE.with_borrow(|state| state.handles[0]), 11);
+        assert_eq!(STATE.with_borrow(|state| state.selected_contexts.clone()), [77, 11, 11]);
+        assert!(Error::take_cleanup_errors().is_empty());
+
+        // A persistent restoration failure returns both diagnostics in order without recording a duplicate drop error.
+        STATE.with_borrow_mut(|state| state.selected_contexts.clear());
+        let guard = driver.make_context_current(77usize as *mut ffi::CUctx_st).unwrap();
+        fail("cuCtxSetCurrent", [701, 704]);
+        let Some(Error::Multiple { errors }) = guard.finish().err() else { panic!("missing combined restore errors") };
+        assert!(matches!(
+            &errors[..],
+            [Error::Driver { operation: first, code: 701, .. }, Error::Driver { operation: second, code: 704, .. }]
+                if first == "cuCtxSetCurrent" && second == "cuCtxSetCurrent",
+        ));
+        assert_eq!(STATE.with_borrow(|state| state.selected_contexts.clone()), [77, 11, 11]);
+        assert!(Error::take_cleanup_errors().is_empty());
+    }
+
+    #[test]
+    fn test_cuda_current_context_guard_restore_retry() {
+        let _cleanup_errors_guard = CLEANUP_ERROR_TEST_LOCK.lock().unwrap();
+        drop(Error::take_cleanup_errors());
+        let driver = test_driver();
+        let mut guard = driver.make_context_current(77usize as *mut ffi::CUctx_st).unwrap();
+        fail("cuCtxSetCurrent", [701, 0]);
+        assert!(matches!(
+            guard.restore_once(),
+            Err(Error::Driver { operation, code: 701, .. })
+                if operation == "cuCtxSetCurrent",
+        ));
+        // The guard keeps its restoration obligation after a failure, so its drop restores the caller's context and
+        // a successful retry records nothing.
+        drop(guard);
+        assert_eq!(STATE.with_borrow(|state| state.handles[0]), 11);
+        assert_eq!(STATE.with_borrow(|state| state.selected_contexts.clone()), [77, 11, 11]);
+        assert!(Error::take_cleanup_errors().is_empty());
+    }
+
+    #[test]
+    fn test_cuda_current_context_guard_drop_failure() {
+        let _cleanup_errors_guard = CLEANUP_ERROR_TEST_LOCK.lock().unwrap();
+        drop(Error::take_cleanup_errors());
+        let driver = test_driver();
+        let mut guard = driver.make_context_current(77usize as *mut ffi::CUctx_st).unwrap();
+        fail("cuCtxSetCurrent", [9_701, 9_702]);
+        assert!(matches!(
+            guard.restore_once(),
+            Err(Error::Driver { operation, code: 9_701, .. }) if operation == "cuCtxSetCurrent",
+        ));
+        // A drop restoration failure is recorded instead of panicking or retrying indefinitely.
+        drop(guard);
+        assert_eq!(STATE.with_borrow(|state| state.handles[0]), 77);
+        assert_eq!(STATE.with_borrow(|state| state.selected_contexts.clone()), [77, 11, 11]);
+        assert!(Error::take_cleanup_errors().iter().any(|error| matches!(
+            error,
+            Error::Driver { operation, code: 9_702, name, message, .. }
+                if operation == "cuCtxSetCurrent"
+                    && name == "CUDA_ERROR_TEST"
+                    && message == "injected test error",
+        )));
     }
 }

@@ -3,8 +3,17 @@
 // TODO(eaplatanios): Review this.
 
 use std::ffi::c_void;
+use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::ptr::{self, NonNull};
+
+#[cfg(any(feature = "cutile", feature = "xla"))]
+use ryft_core::{
+    bf16, f4e2m1fn, f6e2m3fn, f6e3m2fn, f8e3m4, f8e4m3, f8e4m3b11fnuz, f8e4m3fn, f8e4m3fnuz, f8e5m2, f8e5m2fnuz,
+    f8e5m3fnu, f8e8m0fnu, f16,
+};
+#[cfg(any(feature = "cutile", feature = "xla"))]
+use serde::{Deserialize, Serialize};
 
 use crate::{CudaKernelArtifact, CudaKernelParameterType, CudaScalarType, Error, ffi};
 
@@ -13,9 +22,16 @@ use crate::{CudaKernelArtifact, CudaKernelParameterType, CudaScalarType, Error, 
 /// Scalar value supplied in one CUDA kernel launch frame.
 ///
 /// Low-precision values carry their exact storage bits so launch packing never performs a numeric conversion or
-/// canonicalizes NaN encodings.
-#[derive(Copy, Clone, Debug, PartialEq)]
+/// canonicalizes NaN encodings. Equality and hashing compare exact IEEE 754 bit patterns, including NaN payloads and
+/// signed zeros, on [`Self::F32`] and [`Self::F64`] so launch frames and serialized parameter bindings are reflexive
+/// and lossless. [`From`] conversions from Rust primitive scalars, and from `ryft_core` floating-point scalars when
+/// the `cutile` or `xla` feature is enabled, preserve exact bit patterns.
+#[derive(Copy, Clone, Debug)]
+#[cfg_attr(any(feature = "cutile", feature = "xla"), derive(Serialize, Deserialize))]
 pub enum CudaScalarValue {
+    /// 8-bit boolean value (i.e., `false` encoded as `0` and `true` encoded as `1`).
+    Bool(bool),
+
     /// Signed 8-bit integer value.
     I8(i8),
 
@@ -40,13 +56,16 @@ pub enum CudaScalarValue {
     /// Unsigned 64-bit integer value.
     U64(u64),
 
-    /// Exact storage byte of a [`CudaScalarType::F4E2M1FN`] value.
+    /// Exact 4-bit storage value of a [`CudaScalarType::F4E2M1FN`] scalar in the low nibble.
+    #[cfg_attr(any(feature = "cutile", feature = "xla"), serde(with = "f4e2m1fn_bits"))]
     F4E2M1FN(u8),
 
-    /// Exact storage byte of a [`CudaScalarType::F6E2M3FN`] value.
+    /// Exact 6-bit storage value of a [`CudaScalarType::F6E2M3FN`] scalar in the low six bits.
+    #[cfg_attr(any(feature = "cutile", feature = "xla"), serde(with = "f6e2m3fn_bits"))]
     F6E2M3FN(u8),
 
-    /// Exact storage byte of a [`CudaScalarType::F6E3M2FN`] value.
+    /// Exact 6-bit storage value of a [`CudaScalarType::F6E3M2FN`] scalar in the low six bits.
+    #[cfg_attr(any(feature = "cutile", feature = "xla"), serde(with = "f6e3m2fn_bits"))]
     F6E3M2FN(u8),
 
     /// Exact storage bits of a [`CudaScalarType::F8E3M4`] value.
@@ -70,6 +89,9 @@ pub enum CudaScalarValue {
     /// Exact storage bits of a [`CudaScalarType::F8E5M2FNUZ`] value.
     F8E5M2FNUZ(u8),
 
+    /// Exact storage bits of a [`CudaScalarType::F8E5M3FNU`] value.
+    F8E5M3FNU(u8),
+
     /// Exact storage bits of a [`CudaScalarType::F8E8M0FNU`] value.
     F8E8M0FNU(u8),
 
@@ -80,16 +102,19 @@ pub enum CudaScalarValue {
     F16(u16),
 
     /// IEEE 32-bit floating-point value.
+    #[cfg_attr(any(feature = "cutile", feature = "xla"), serde(with = "f32_bits"))]
     F32(f32),
 
     /// IEEE 64-bit floating-point value.
+    #[cfg_attr(any(feature = "cutile", feature = "xla"), serde(with = "f64_bits"))]
     F64(f64),
 }
 
 impl CudaScalarValue {
     /// Returns the immutable ABI type represented by this scalar value.
-    pub fn r#type(self) -> CudaScalarType {
+    pub const fn r#type(self) -> CudaScalarType {
         match self {
+            Self::Bool(_) => CudaScalarType::Bool,
             Self::I8(_) => CudaScalarType::I8,
             Self::I16(_) => CudaScalarType::I16,
             Self::I32(_) => CudaScalarType::I32,
@@ -108,11 +133,116 @@ impl CudaScalarValue {
             Self::F8E4M3B11FNUZ(_) => CudaScalarType::F8E4M3B11FNUZ,
             Self::F8E5M2(_) => CudaScalarType::F8E5M2,
             Self::F8E5M2FNUZ(_) => CudaScalarType::F8E5M2FNUZ,
+            Self::F8E5M3FNU(_) => CudaScalarType::F8E5M3FNU,
             Self::F8E8M0FNU(_) => CudaScalarType::F8E8M0FNU,
             Self::BF16(_) => CudaScalarType::BF16,
             Self::F16(_) => CudaScalarType::F16,
             Self::F32(_) => CudaScalarType::F32,
             Self::F64(_) => CudaScalarType::F64,
+        }
+    }
+
+    /// Validates that sub-byte floating-point storage bytes have zero upper padding bits.
+    pub(crate) fn validate(self) -> Result<(), Error> {
+        match self {
+            Self::F4E2M1FN(bits) if bits & !0x0f != 0 => Err(Error::invalid_argument(format!(
+                "CUDA `f4e2m1fn` scalar storage byte `{bits:#04x}` has non-zero upper padding bits",
+            ))),
+            Self::F6E2M3FN(bits) | Self::F6E3M2FN(bits) if bits & !0x3f != 0 => Err(Error::invalid_argument(format!(
+                "CUDA `{}` scalar storage byte `{bits:#04x}` has non-zero upper padding bits",
+                self.r#type(),
+            ))),
+            Self::Bool(_)
+            | Self::I8(_)
+            | Self::I16(_)
+            | Self::I32(_)
+            | Self::I64(_)
+            | Self::U8(_)
+            | Self::U16(_)
+            | Self::U32(_)
+            | Self::U64(_)
+            | Self::F4E2M1FN(_)
+            | Self::F6E2M3FN(_)
+            | Self::F6E3M2FN(_)
+            | Self::F8E3M4(_)
+            | Self::F8E4M3(_)
+            | Self::F8E4M3FN(_)
+            | Self::F8E4M3FNUZ(_)
+            | Self::F8E4M3B11FNUZ(_)
+            | Self::F8E5M2(_)
+            | Self::F8E5M2FNUZ(_)
+            | Self::F8E5M3FNU(_)
+            | Self::F8E8M0FNU(_)
+            | Self::BF16(_)
+            | Self::F16(_)
+            | Self::F32(_)
+            | Self::F64(_) => Ok(()),
+        }
+    }
+}
+
+impl PartialEq for CudaScalarValue {
+    fn eq(&self, other: &Self) -> bool {
+        match (*self, *other) {
+            (Self::Bool(lhs), Self::Bool(rhs)) => lhs == rhs,
+            (Self::I8(lhs), Self::I8(rhs)) => lhs == rhs,
+            (Self::I16(lhs), Self::I16(rhs)) => lhs == rhs,
+            (Self::I32(lhs), Self::I32(rhs)) => lhs == rhs,
+            (Self::I64(lhs), Self::I64(rhs)) => lhs == rhs,
+            (Self::U8(lhs), Self::U8(rhs))
+            | (Self::F4E2M1FN(lhs), Self::F4E2M1FN(rhs))
+            | (Self::F6E2M3FN(lhs), Self::F6E2M3FN(rhs))
+            | (Self::F6E3M2FN(lhs), Self::F6E3M2FN(rhs))
+            | (Self::F8E3M4(lhs), Self::F8E3M4(rhs))
+            | (Self::F8E4M3(lhs), Self::F8E4M3(rhs))
+            | (Self::F8E4M3FN(lhs), Self::F8E4M3FN(rhs))
+            | (Self::F8E4M3FNUZ(lhs), Self::F8E4M3FNUZ(rhs))
+            | (Self::F8E4M3B11FNUZ(lhs), Self::F8E4M3B11FNUZ(rhs))
+            | (Self::F8E5M2(lhs), Self::F8E5M2(rhs))
+            | (Self::F8E5M2FNUZ(lhs), Self::F8E5M2FNUZ(rhs))
+            | (Self::F8E5M3FNU(lhs), Self::F8E5M3FNU(rhs))
+            | (Self::F8E8M0FNU(lhs), Self::F8E8M0FNU(rhs)) => lhs == rhs,
+            (Self::U16(lhs), Self::U16(rhs))
+            | (Self::BF16(lhs), Self::BF16(rhs))
+            | (Self::F16(lhs), Self::F16(rhs)) => lhs == rhs,
+            (Self::U32(lhs), Self::U32(rhs)) => lhs == rhs,
+            (Self::U64(lhs), Self::U64(rhs)) => lhs == rhs,
+            (Self::F32(lhs), Self::F32(rhs)) => lhs.to_bits() == rhs.to_bits(),
+            (Self::F64(lhs), Self::F64(rhs)) => lhs.to_bits() == rhs.to_bits(),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for CudaScalarValue {}
+
+impl Hash for CudaScalarValue {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match *self {
+            Self::Bool(value) => value.hash(state),
+            Self::I8(value) => value.hash(state),
+            Self::I16(value) => value.hash(state),
+            Self::I32(value) => value.hash(state),
+            Self::I64(value) => value.hash(state),
+            Self::U8(value)
+            | Self::F4E2M1FN(value)
+            | Self::F6E2M3FN(value)
+            | Self::F6E3M2FN(value)
+            | Self::F8E3M4(value)
+            | Self::F8E4M3(value)
+            | Self::F8E4M3FN(value)
+            | Self::F8E4M3FNUZ(value)
+            | Self::F8E4M3B11FNUZ(value)
+            | Self::F8E5M2(value)
+            | Self::F8E5M2FNUZ(value)
+            | Self::F8E5M3FNU(value)
+            | Self::F8E8M0FNU(value) => value.hash(state),
+            Self::U16(value) | Self::BF16(value) | Self::F16(value) => value.hash(state),
+            Self::U32(value) => value.hash(state),
+            Self::U64(value) => value.hash(state),
+            Self::F32(value) => value.to_bits().hash(state),
+            Self::F64(value) => value.to_bits().hash(state),
         }
     }
 }
@@ -163,8 +293,9 @@ impl<'o> CudaDevicePointer<'o> {
 /// One per-execution CUDA kernel argument.
 ///
 /// The launch ABI accepts non-null device addresses and the listed scalar types. By-value aggregates require a
-/// separate ABI.
-#[derive(Copy, Clone, Debug, PartialEq)]
+/// separate ABI. [`From`] implementations convert [`CudaDevicePointer`], [`CudaScalarValue`], and supported scalar
+/// primitives directly into launch arguments.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum CudaKernelArgument<'o> {
     /// Device address borrowed from an external runtime.
     DevicePointer(CudaDevicePointer<'o>),
@@ -175,20 +306,22 @@ pub enum CudaKernelArgument<'o> {
 
 impl CudaKernelArgument<'_> {
     /// Returns the immutable ABI type represented by this argument.
-    pub fn r#type(self) -> CudaKernelParameterType {
+    pub const fn r#type(self) -> CudaKernelParameterType {
         match self {
             Self::DevicePointer(_) => CudaKernelParameterType::DevicePointer,
             Self::Scalar(value) => CudaKernelParameterType::Scalar(value.r#type()),
         }
     }
 
-    /// Borrows the argument's native value for the driver's synchronous copy in `cuLaunchKernel`. CUDA declares
-    /// these pointers mutable but only reads their contents. Every pointer is valid for the borrow of `self`.
-    pub(super) fn parameter_pointer(&self) -> *mut c_void {
+    /// Borrows the argument's native value for the driver's synchronous copy in `cuLaunchKernel`. CUDA declares these
+    /// pointers mutable, though the driver only reads their contents, and every pointer remains valid for the borrow
+    /// of `self`.
+    pub(crate) fn parameter_pointer(&self) -> *mut c_void {
         match self {
-            // NonNull has the layout and alignment of the device pointer it wraps.
+            // `NonNull` has the layout and alignment of the device pointer it wraps.
             Self::DevicePointer(address) => ptr::from_ref(&address.pointer).cast::<c_void>(),
             Self::Scalar(value) => match value {
+                CudaScalarValue::Bool(value) => ptr::from_ref(value).cast(),
                 CudaScalarValue::I8(value) => ptr::from_ref(value).cast(),
                 CudaScalarValue::I16(value) => ptr::from_ref(value).cast(),
                 CudaScalarValue::I32(value) => ptr::from_ref(value).cast(),
@@ -204,6 +337,7 @@ impl CudaKernelArgument<'_> {
                 | CudaScalarValue::F8E4M3B11FNUZ(value)
                 | CudaScalarValue::F8E5M2(value)
                 | CudaScalarValue::F8E5M2FNUZ(value)
+                | CudaScalarValue::F8E5M3FNU(value)
                 | CudaScalarValue::F8E8M0FNU(value) => ptr::from_ref(value).cast(),
                 CudaScalarValue::U16(value) | CudaScalarValue::BF16(value) | CudaScalarValue::F16(value) => {
                     ptr::from_ref(value).cast()
@@ -218,9 +352,96 @@ impl CudaKernelArgument<'_> {
     }
 }
 
+impl<'o> From<CudaDevicePointer<'o>> for CudaKernelArgument<'o> {
+    fn from(pointer: CudaDevicePointer<'o>) -> Self {
+        Self::DevicePointer(pointer)
+    }
+}
+
+impl From<CudaScalarValue> for CudaKernelArgument<'_> {
+    fn from(value: CudaScalarValue) -> Self {
+        Self::Scalar(value)
+    }
+}
+
+/// Generates lossless `From` conversions for scalar types into `CudaScalarValue`, `CudaKernelArgument`, and
+/// `CudaKernelParameterBinding`.
+macro_rules! impl_cuda_scalar_from {
+    // Converts a native Rust primitive directly into its matching `CudaScalarValue` variant.
+    ($source:ty, $variant:ident) => {
+        impl From<$source> for CudaScalarValue {
+            fn from(value: $source) -> Self {
+                Self::$variant(value)
+            }
+        }
+
+        impl From<$source> for CudaKernelArgument<'_> {
+            fn from(value: $source) -> Self {
+                Self::Scalar(CudaScalarValue::from(value))
+            }
+        }
+
+        #[cfg(any(feature = "cutile", feature = "xla"))]
+        impl From<$source> for crate::CudaKernelParameterBinding {
+            fn from(value: $source) -> Self {
+                Self::Scalar(CudaScalarValue::from(value))
+            }
+        }
+    };
+    // Converts a bit-backed `ryft_core` floating-point type via `to_bits()`.
+    (@bits $source:ty, $variant:ident) => {
+        #[cfg(any(feature = "cutile", feature = "xla"))]
+        impl From<$source> for CudaScalarValue {
+            fn from(value: $source) -> Self {
+                Self::$variant(value.to_bits())
+            }
+        }
+
+        #[cfg(any(feature = "cutile", feature = "xla"))]
+        impl From<$source> for CudaKernelArgument<'_> {
+            fn from(value: $source) -> Self {
+                Self::Scalar(CudaScalarValue::from(value))
+            }
+        }
+
+        #[cfg(any(feature = "cutile", feature = "xla"))]
+        impl From<$source> for crate::CudaKernelParameterBinding {
+            fn from(value: $source) -> Self {
+                Self::Scalar(CudaScalarValue::from(value))
+            }
+        }
+    };
+}
+
+impl_cuda_scalar_from!(bool, Bool);
+impl_cuda_scalar_from!(i8, I8);
+impl_cuda_scalar_from!(i16, I16);
+impl_cuda_scalar_from!(i32, I32);
+impl_cuda_scalar_from!(i64, I64);
+impl_cuda_scalar_from!(u8, U8);
+impl_cuda_scalar_from!(u16, U16);
+impl_cuda_scalar_from!(u32, U32);
+impl_cuda_scalar_from!(u64, U64);
+impl_cuda_scalar_from!(@bits f4e2m1fn, F4E2M1FN);
+impl_cuda_scalar_from!(@bits f6e2m3fn, F6E2M3FN);
+impl_cuda_scalar_from!(@bits f6e3m2fn, F6E3M2FN);
+impl_cuda_scalar_from!(@bits f8e3m4, F8E3M4);
+impl_cuda_scalar_from!(@bits f8e4m3, F8E4M3);
+impl_cuda_scalar_from!(@bits f8e4m3fn, F8E4M3FN);
+impl_cuda_scalar_from!(@bits f8e4m3fnuz, F8E4M3FNUZ);
+impl_cuda_scalar_from!(@bits f8e4m3b11fnuz, F8E4M3B11FNUZ);
+impl_cuda_scalar_from!(@bits f8e5m2, F8E5M2);
+impl_cuda_scalar_from!(@bits f8e5m2fnuz, F8E5M2FNUZ);
+impl_cuda_scalar_from!(@bits f8e5m3fnu, F8E5M3FNU);
+impl_cuda_scalar_from!(@bits f8e8m0fnu, F8E8M0FNU);
+impl_cuda_scalar_from!(@bits bf16, BF16);
+impl_cuda_scalar_from!(@bits f16, F16);
+impl_cuda_scalar_from!(f32, F32);
+impl_cuda_scalar_from!(f64, F64);
+
 /// Borrowed, explicitly created CUDA stream supplied by an external runtime.
 ///
-/// Null/default, legacy-default, and per-thread-default stream handles are unsupported.
+/// Null, legacy default, and per-thread default stream handles are unsupported.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CudaStream<'o> {
     /// Non-null CUDA stream handle.
@@ -235,7 +456,7 @@ impl<'o> CudaStream<'o> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidArgument`] for a null, legacy-default, or per-thread-default stream.
+    /// Returns [`Error::InvalidArgument`] for a null, legacy default, or per-thread default stream.
     ///
     /// # Safety
     ///
@@ -267,6 +488,7 @@ impl<'o> CudaStream<'o> {
 /// This frame owns the host argument storage through enqueue. After [`launch`](crate::CudaKernelLauncher::launch)
 /// returns, callers retain the external allocations through device completion and arrange synchronization before
 /// reading results or releasing allocations.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct CudaKernelLaunch<'o> {
     /// Externally owned CUDA stream on which the launch must be enqueued.
     stream: CudaStream<'o>,
@@ -281,18 +503,18 @@ impl<'o> CudaKernelLaunch<'o> {
         Self { stream, arguments: arguments.into() }
     }
 
+    /// Returns the externally owned CUDA stream stored in this launch frame.
+    pub const fn stream(&self) -> CudaStream<'o> {
+        self.stream
+    }
+
     /// Returns the per-execution kernel arguments.
     pub fn arguments(&self) -> &[CudaKernelArgument<'o>] {
         self.arguments.as_ref()
     }
 
-    /// Returns the externally owned CUDA stream stored in this launch frame.
-    pub(super) fn stream(&self) -> CudaStream<'o> {
-        self.stream
-    }
-
-    /// Checks the number and types of the frame's arguments against the artifact ABI.
-    pub(super) fn validate(&self, artifact: &CudaKernelArtifact) -> Result<(), Error> {
+    /// Validates the number, types, and bit encodings of the frame's arguments against the artifact ABI.
+    pub(crate) fn validate(&self, artifact: &CudaKernelArtifact) -> Result<(), Error> {
         let expected = artifact.abi().parameters();
         if expected.len() != self.arguments.len() {
             return Err(Error::invalid_argument(format!(
@@ -306,12 +528,112 @@ impl<'o> CudaKernelLaunch<'o> {
             let actual = argument.r#type();
             if *expected != actual {
                 return Err(Error::invalid_argument(format!(
-                    "CUDA kernel `{}` parameter {index} expects `{expected:?}` but received `{actual:?}`",
+                    "CUDA kernel `{}` parameter {index} expects `{expected}` but received `{actual}`",
                     artifact.symbol(),
                 )));
             }
+            if let CudaKernelArgument::Scalar(value) = argument {
+                value.validate()?;
+            }
         }
         Ok(())
+    }
+}
+
+/// Validated `serde` codec rejecting non-zero upper padding bits on 4-bit [`CudaScalarValue::F4E2M1FN`] storage bytes.
+#[cfg(any(feature = "cutile", feature = "xla"))]
+mod f4e2m1fn_bits {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::CudaScalarValue;
+
+    /// Serializes a validated 4-bit `f4e2m1fn` storage byte.
+    pub(super) fn serialize<S: Serializer>(bits: &u8, serializer: S) -> Result<S::Ok, S::Error> {
+        CudaScalarValue::F4E2M1FN(*bits).validate().map_err(serde::ser::Error::custom)?;
+        bits.serialize(serializer)
+    }
+
+    /// Deserializes and validates a 4-bit `f4e2m1fn` storage byte.
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
+        let bits = u8::deserialize(deserializer)?;
+        CudaScalarValue::F4E2M1FN(bits).validate().map_err(serde::de::Error::custom)?;
+        Ok(bits)
+    }
+}
+
+/// Validated `serde` codec rejecting non-zero upper padding bits on 6-bit [`CudaScalarValue::F6E2M3FN`] storage bytes.
+#[cfg(any(feature = "cutile", feature = "xla"))]
+mod f6e2m3fn_bits {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::CudaScalarValue;
+
+    /// Serializes a validated 6-bit `f6e2m3fn` storage byte.
+    pub(super) fn serialize<S: Serializer>(bits: &u8, serializer: S) -> Result<S::Ok, S::Error> {
+        CudaScalarValue::F6E2M3FN(*bits).validate().map_err(serde::ser::Error::custom)?;
+        bits.serialize(serializer)
+    }
+
+    /// Deserializes and validates a 6-bit `f6e2m3fn` storage byte.
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
+        let bits = u8::deserialize(deserializer)?;
+        CudaScalarValue::F6E2M3FN(bits).validate().map_err(serde::de::Error::custom)?;
+        Ok(bits)
+    }
+}
+
+/// Validated `serde` codec rejecting non-zero upper padding bits on 6-bit [`CudaScalarValue::F6E3M2FN`] storage bytes.
+#[cfg(any(feature = "cutile", feature = "xla"))]
+mod f6e3m2fn_bits {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::CudaScalarValue;
+
+    /// Serializes a validated 6-bit `f6e3m2fn` storage byte.
+    pub(super) fn serialize<S: Serializer>(bits: &u8, serializer: S) -> Result<S::Ok, S::Error> {
+        CudaScalarValue::F6E3M2FN(*bits).validate().map_err(serde::ser::Error::custom)?;
+        bits.serialize(serializer)
+    }
+
+    /// Deserializes and validates a 6-bit `f6e3m2fn` storage byte.
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
+        let bits = u8::deserialize(deserializer)?;
+        CudaScalarValue::F6E3M2FN(bits).validate().map_err(serde::de::Error::custom)?;
+        Ok(bits)
+    }
+}
+
+/// Bit-exact `serde` codec encoding `f32` values as `u32` bit patterns so non-finite payloads and signed zeros
+/// roundtrip losslessly across formats such as JSON.
+#[cfg(any(feature = "cutile", feature = "xla"))]
+mod f32_bits {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    /// Serializes `value` through its exact IEEE 754 `u32` bit pattern.
+    pub(super) fn serialize<S: Serializer>(value: &f32, serializer: S) -> Result<S::Ok, S::Error> {
+        value.to_bits().serialize(serializer)
+    }
+
+    /// Deserializes an `f32` from its exact IEEE 754 `u32` bit pattern.
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f32, D::Error> {
+        u32::deserialize(deserializer).map(f32::from_bits)
+    }
+}
+
+/// Bit-exact `serde` codec encoding `f64` values as `u64` bit patterns so non-finite payloads and signed zeros
+/// roundtrip losslessly across formats such as JSON.
+#[cfg(any(feature = "cutile", feature = "xla"))]
+mod f64_bits {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    /// Serializes `value` through its exact IEEE 754 `u64` bit pattern.
+    pub(super) fn serialize<S: Serializer>(value: &f64, serializer: S) -> Result<S::Ok, S::Error> {
+        value.to_bits().serialize(serializer)
+    }
+
+    /// Deserializes an `f64` from its exact IEEE 754 `u64` bit pattern.
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
+        u64::deserialize(deserializer).map(f64::from_bits)
     }
 }
 
@@ -333,6 +655,7 @@ mod tests {
     #[test]
     fn test_cuda_scalar_value_type() {
         for (value, expected) in [
+            (CudaScalarValue::Bool(true), CudaScalarType::Bool),
             (CudaScalarValue::I8(1), CudaScalarType::I8),
             (CudaScalarValue::I16(1), CudaScalarType::I16),
             (CudaScalarValue::I32(1), CudaScalarType::I32),
@@ -351,6 +674,7 @@ mod tests {
             (CudaScalarValue::F8E4M3B11FNUZ(1), CudaScalarType::F8E4M3B11FNUZ),
             (CudaScalarValue::F8E5M2(1), CudaScalarType::F8E5M2),
             (CudaScalarValue::F8E5M2FNUZ(1), CudaScalarType::F8E5M2FNUZ),
+            (CudaScalarValue::F8E5M3FNU(1), CudaScalarType::F8E5M3FNU),
             (CudaScalarValue::F8E8M0FNU(1), CudaScalarType::F8E8M0FNU),
             (CudaScalarValue::BF16(1), CudaScalarType::BF16),
             (CudaScalarValue::F16(1), CudaScalarType::F16),
@@ -362,10 +686,145 @@ mod tests {
     }
 
     #[test]
+    fn test_cuda_scalar_value_validate() {
+        assert_eq!(CudaScalarValue::F4E2M1FN(0x0f).validate(), Ok(()));
+        assert_eq!(CudaScalarValue::F6E2M3FN(0x3f).validate(), Ok(()));
+        assert_eq!(CudaScalarValue::F6E3M2FN(0x3f).validate(), Ok(()));
+        assert!(matches!(
+            CudaScalarValue::F4E2M1FN(0x10).validate(),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA `f4e2m1fn` scalar storage byte `0x10` has non-zero upper padding bits",
+        ));
+        assert!(matches!(
+            CudaScalarValue::F6E2M3FN(0x40).validate(),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA `f6e2m3fn` scalar storage byte `0x40` has non-zero upper padding bits",
+        ));
+        assert!(matches!(
+            CudaScalarValue::F6E3M2FN(0x80).validate(),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA `f6e3m2fn` scalar storage byte `0x80` has non-zero upper padding bits",
+        ));
+    }
+
+    #[test]
+    fn test_cuda_scalar_value_from_equality_and_hash() {
+        assert_eq!(CudaScalarValue::from(true), CudaScalarValue::Bool(true));
+        assert_eq!(CudaScalarValue::from(-5i8), CudaScalarValue::I8(-5));
+        assert_eq!(CudaScalarValue::from(-5i16), CudaScalarValue::I16(-5));
+        assert_eq!(CudaScalarValue::from(-5i32), CudaScalarValue::I32(-5));
+        assert_eq!(CudaScalarValue::from(-5i64), CudaScalarValue::I64(-5));
+        assert_eq!(CudaScalarValue::from(5u8), CudaScalarValue::U8(5));
+        assert_eq!(CudaScalarValue::from(5u16), CudaScalarValue::U16(5));
+        assert_eq!(CudaScalarValue::from(5u32), CudaScalarValue::U32(5));
+        assert_eq!(CudaScalarValue::from(5u64), CudaScalarValue::U64(5));
+        assert_eq!(CudaScalarValue::from(1.5f32), CudaScalarValue::F32(1.5));
+        assert_eq!(CudaScalarValue::from(1.5f64), CudaScalarValue::F64(1.5));
+        #[cfg(any(feature = "cutile", feature = "xla"))]
+        {
+            assert_eq!(CudaScalarValue::from(f4e2m1fn::from_bits(0x0f).unwrap()), CudaScalarValue::F4E2M1FN(0x0f));
+            assert_eq!(CudaScalarValue::from(f6e2m3fn::from_bits(0x3f).unwrap()), CudaScalarValue::F6E2M3FN(0x3f));
+            assert_eq!(CudaScalarValue::from(f6e3m2fn::from_bits(0x3f).unwrap()), CudaScalarValue::F6E3M2FN(0x3f));
+            assert_eq!(CudaScalarValue::from(f8e3m4::from_bits(0x42)), CudaScalarValue::F8E3M4(0x42));
+            assert_eq!(CudaScalarValue::from(f8e4m3::from_bits(0x42)), CudaScalarValue::F8E4M3(0x42));
+            assert_eq!(CudaScalarValue::from(f8e4m3fn::from_bits(0x42)), CudaScalarValue::F8E4M3FN(0x42));
+            assert_eq!(CudaScalarValue::from(f8e4m3fnuz::from_bits(0x42)), CudaScalarValue::F8E4M3FNUZ(0x42));
+            assert_eq!(CudaScalarValue::from(f8e4m3b11fnuz::from_bits(0x42)), CudaScalarValue::F8E4M3B11FNUZ(0x42));
+            assert_eq!(CudaScalarValue::from(f8e5m2::from_bits(0x42)), CudaScalarValue::F8E5M2(0x42));
+            assert_eq!(CudaScalarValue::from(f8e5m2fnuz::from_bits(0x42)), CudaScalarValue::F8E5M2FNUZ(0x42));
+            assert_eq!(CudaScalarValue::from(f8e5m3fnu::from_bits(0x42)), CudaScalarValue::F8E5M3FNU(0x42));
+            assert_eq!(CudaScalarValue::from(f8e8m0fnu::from_bits(0x42)), CudaScalarValue::F8E8M0FNU(0x42));
+            assert_eq!(CudaScalarValue::from(bf16::from_bits(0x3f80)), CudaScalarValue::BF16(0x3f80));
+            assert_eq!(CudaScalarValue::from(f16::from_bits(0x3c00)), CudaScalarValue::F16(0x3c00));
+        }
+
+        // Bit-exact comparison makes NaN values reflexive and distinguishes `-0.0` from `+0.0`.
+        let nan_f32 = CudaScalarValue::F32(f32::from_bits(0x7fc0_0001));
+        let other_nan_f32 = CudaScalarValue::F32(f32::from_bits(0x7fc0_0002));
+        let nan_f64 = CudaScalarValue::F64(f64::from_bits(0x7ff8_0000_0000_0001));
+        assert_eq!(nan_f32, nan_f32);
+        assert_ne!(nan_f32, other_nan_f32);
+        assert_eq!(nan_f64, nan_f64);
+        assert_ne!(CudaScalarValue::F32(-0.0), CudaScalarValue::F32(0.0));
+        assert_ne!(CudaScalarValue::F64(-0.0), CudaScalarValue::F64(0.0));
+        assert_ne!(CudaScalarValue::U8(1), CudaScalarValue::F8E4M3FN(1));
+
+        let map = HashMap::from([(nan_f32, "f32_nan"), (CudaScalarValue::F32(-0.0), "neg_zero")]);
+        assert_eq!(map.get(&nan_f32), Some(&"f32_nan"));
+        assert_eq!(map.get(&other_nan_f32), None);
+        assert_eq!(map.get(&CudaScalarValue::F32(0.0)), None);
+        assert_eq!(map.get(&CudaScalarValue::F32(-0.0)), Some(&"neg_zero"));
+    }
+
+    #[cfg(any(feature = "cutile", feature = "xla"))]
+    #[test]
+    fn test_cuda_scalar_value_serde() {
+        for value in [
+            CudaScalarValue::Bool(true),
+            CudaScalarValue::I8(-8),
+            CudaScalarValue::I16(-16),
+            CudaScalarValue::I32(-42),
+            CudaScalarValue::I64(-64),
+            CudaScalarValue::U8(8),
+            CudaScalarValue::U16(16),
+            CudaScalarValue::U32(32),
+            CudaScalarValue::U64(64),
+            CudaScalarValue::F4E2M1FN(0x0f),
+            CudaScalarValue::F6E2M3FN(0x3a),
+            CudaScalarValue::F6E3M2FN(0x3b),
+            CudaScalarValue::F8E3M4(0x71),
+            CudaScalarValue::F8E4M3(0x72),
+            CudaScalarValue::F8E4M3FN(0x73),
+            CudaScalarValue::F8E4M3FNUZ(0x74),
+            CudaScalarValue::F8E4M3B11FNUZ(0x75),
+            CudaScalarValue::F8E5M2(0x76),
+            CudaScalarValue::F8E5M2FNUZ(0x77),
+            CudaScalarValue::F8E5M3FNU(0xfe),
+            CudaScalarValue::F8E8M0FNU(0x78),
+            CudaScalarValue::BF16(0x7fc1),
+            CudaScalarValue::F16(0x7e01),
+            CudaScalarValue::F32(-0.0),
+            CudaScalarValue::F32(f32::INFINITY),
+            CudaScalarValue::F32(f32::from_bits(0x7fc1_2345)),
+            CudaScalarValue::F64(-0.0),
+            CudaScalarValue::F64(f64::NEG_INFINITY),
+            CudaScalarValue::F64(f64::from_bits(0x7ff8_1234_5678_9abc)),
+        ] {
+            let json = serde_json::to_string(&value).unwrap();
+            assert_eq!(serde_json::from_str::<CudaScalarValue>(&json).unwrap(), value);
+        }
+        for (invalid, expected) in [
+            (
+                CudaScalarValue::F4E2M1FN(0x10),
+                "CUDA `f4e2m1fn` scalar storage byte `0x10` has non-zero upper padding bits",
+            ),
+            (
+                CudaScalarValue::F6E2M3FN(0x40),
+                "CUDA `f6e2m3fn` scalar storage byte `0x40` has non-zero upper padding bits",
+            ),
+            (
+                CudaScalarValue::F6E3M2FN(0x80),
+                "CUDA `f6e3m2fn` scalar storage byte `0x80` has non-zero upper padding bits",
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&invalid).unwrap_err().to_string(), expected);
+        }
+        for (json, expected) in [
+            ("{\"F4E2M1FN\":16}", "CUDA `f4e2m1fn` scalar storage byte `0x10` has non-zero upper padding bits"),
+            ("{\"F6E2M3FN\":64}", "CUDA `f6e2m3fn` scalar storage byte `0x40` has non-zero upper padding bits"),
+            ("{\"F6E3M2FN\":128}", "CUDA `f6e3m2fn` scalar storage byte `0x80` has non-zero upper padding bits"),
+        ] {
+            assert!(serde_json::from_str::<CudaScalarValue>(json).unwrap_err().to_string().contains(expected));
+            let mut deserializer = serde_json::Deserializer::from_str(json);
+            assert!(CudaScalarValue::deserialize(&mut deserializer).unwrap_err().to_string().contains(expected));
+        }
+    }
+
+    #[test]
     fn test_cuda_device_pointer_from_c_api() {
         let mut allocation = 0u64;
         let address = (&mut allocation as *mut u64).cast();
-        // Construction only wraps the address. This test inspects it on the host.
+        // Construction only wraps the address and this test inspects it on the host.
         let pointer = unsafe { CudaDevicePointer::from_c_api(address) }.unwrap();
         assert_eq!(unsafe { pointer.to_c_api() }, address);
         assert!(matches!(
@@ -383,7 +842,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cuda_device_pointer_equality_hash_debug() {
+    fn test_cuda_device_pointer_equality_hash_and_debug() {
         let pointer = CudaDevicePointer { pointer: NonNull::<u64>::dangling().cast(), owner: PhantomData };
         let other = CudaDevicePointer { pointer: NonNull::<u128>::dangling().cast(), owner: PhantomData };
         assert_eq!(pointer, pointer);
@@ -405,17 +864,12 @@ mod tests {
             CudaKernelArgument::Scalar(CudaScalarValue::I32(-1)).r#type(),
             CudaKernelParameterType::Scalar(CudaScalarType::I32),
         );
-        let argument = CudaKernelArgument::Scalar(CudaScalarValue::I32(-1));
-        assert_eq!(argument, argument);
-        assert_ne!(argument, CudaKernelArgument::Scalar(CudaScalarValue::I32(1)));
-        assert_eq!(format!("{argument:?}"), "Scalar(I32(-1))");
     }
 
     #[test]
     fn test_cuda_kernel_argument_parameter_pointer() {
-        // Read exactly the bytes the driver copies. Check alignment and membership of the actual frame to catch
-        // pointers to temporaries, discriminants, and truncated or numerically converted values.
-        fn check<T: Copy + std::fmt::Debug + PartialEq>(argument: CudaKernelArgument, expected: T) {
+        // Read the exact bytes copied by the driver and verify alignment and membership within the launch frame.
+        fn check_argument<T: Copy + std::fmt::Debug + PartialEq>(argument: CudaKernelArgument, expected: T) {
             let launch = CudaKernelLaunch::new(test_stream(), [argument]);
             let argument = &launch.arguments()[0];
             let value = argument.parameter_pointer().cast::<T>();
@@ -426,19 +880,27 @@ mod tests {
         }
 
         let address = NonNull::<u64>::dangling().cast();
-        check(
+        check_argument(
             CudaKernelArgument::DevicePointer(CudaDevicePointer { pointer: address, owner: PhantomData }),
             address.as_ptr(),
         );
-        check(CudaKernelArgument::Scalar(CudaScalarValue::I8(-7)), -7i8);
-        check(CudaKernelArgument::Scalar(CudaScalarValue::I16(-513)), -513i16);
-        check(CudaKernelArgument::Scalar(CudaScalarValue::I32(i32::MIN)), i32::MIN);
-        check(CudaKernelArgument::Scalar(CudaScalarValue::I64(i64::MIN)), i64::MIN);
+        check_argument(CudaKernelArgument::Scalar(CudaScalarValue::Bool(false)), 0u8);
+        check_argument(CudaKernelArgument::Scalar(CudaScalarValue::Bool(true)), 1u8);
+        check_argument(CudaKernelArgument::Scalar(CudaScalarValue::I8(-7)), -7i8);
+        check_argument(CudaKernelArgument::Scalar(CudaScalarValue::I16(-513)), -513i16);
+        check_argument(CudaKernelArgument::Scalar(CudaScalarValue::I32(i32::MIN)), i32::MIN);
+        check_argument(CudaKernelArgument::Scalar(CudaScalarValue::I64(i64::MIN)), i64::MIN);
+        check_argument(CudaKernelArgument::Scalar(CudaScalarValue::U8(0x81)), 0x81u8);
+        check_argument(CudaKernelArgument::Scalar(CudaScalarValue::U16(0x8102)), 0x8102u16);
+        check_argument(CudaKernelArgument::Scalar(CudaScalarValue::U32(0x8123_4567)), 0x8123_4567u32);
+        check_argument(
+            CudaKernelArgument::Scalar(CudaScalarValue::U64(0x8123_4567_89ab_cdef)),
+            0x8123_4567_89ab_cdefu64,
+        );
+        check_argument(CudaKernelArgument::Scalar(CudaScalarValue::F4E2M1FN(0x0d)), 0x0du8);
+        check_argument(CudaKernelArgument::Scalar(CudaScalarValue::F6E2M3FN(0x35)), 0x35u8);
+        check_argument(CudaKernelArgument::Scalar(CudaScalarValue::F6E3M2FN(0x35)), 0x35u8);
         for value in [
-            CudaScalarValue::U8(0x81),
-            CudaScalarValue::F4E2M1FN(0x81),
-            CudaScalarValue::F6E2M3FN(0x81),
-            CudaScalarValue::F6E3M2FN(0x81),
             CudaScalarValue::F8E3M4(0x81),
             CudaScalarValue::F8E4M3(0x81),
             CudaScalarValue::F8E4M3FN(0x81),
@@ -446,20 +908,67 @@ mod tests {
             CudaScalarValue::F8E4M3B11FNUZ(0x81),
             CudaScalarValue::F8E5M2(0x81),
             CudaScalarValue::F8E5M2FNUZ(0x81),
+            CudaScalarValue::F8E5M3FNU(0x81),
             CudaScalarValue::F8E8M0FNU(0x81),
         ] {
-            check(CudaKernelArgument::Scalar(value), 0x81u8);
+            check_argument(CudaKernelArgument::Scalar(value), 0x81u8);
         }
-        check(CudaKernelArgument::Scalar(CudaScalarValue::U16(0x8102)), 0x8102u16);
-        check(CudaKernelArgument::Scalar(CudaScalarValue::U32(0x81234567)), 0x81234567u32);
-        check(CudaKernelArgument::Scalar(CudaScalarValue::U64(0x8123456789abcdef)), 0x8123456789abcdefu64);
-        check(CudaKernelArgument::Scalar(CudaScalarValue::BF16(0x7fc1)), 0x7fc1u16);
-        check(CudaKernelArgument::Scalar(CudaScalarValue::F16(0x7e01)), 0x7e01u16);
-        check(CudaKernelArgument::Scalar(CudaScalarValue::F32(f32::from_bits(0x7fc12345))), 0x7fc12345u32);
-        check(
-            CudaKernelArgument::Scalar(CudaScalarValue::F64(f64::from_bits(0x7ff8123456789abc))),
-            0x7ff8123456789abcu64,
+        check_argument(CudaKernelArgument::Scalar(CudaScalarValue::BF16(0x7fc1)), 0x7fc1u16);
+        check_argument(CudaKernelArgument::Scalar(CudaScalarValue::F16(0x7e01)), 0x7e01u16);
+        check_argument(CudaKernelArgument::Scalar(CudaScalarValue::F32(f32::from_bits(0x7fc1_2345))), 0x7fc1_2345u32);
+        check_argument(
+            CudaKernelArgument::Scalar(CudaScalarValue::F64(f64::from_bits(0x7ff8_1234_5678_9abc))),
+            0x7ff8_1234_5678_9abcu64,
         );
+    }
+
+    #[test]
+    fn test_cuda_kernel_argument_from() {
+        let pointer = CudaDevicePointer { pointer: NonNull::<u64>::dangling().cast(), owner: PhantomData };
+        assert_eq!(CudaKernelArgument::from(pointer), CudaKernelArgument::DevicePointer(pointer));
+        assert_eq!(
+            CudaKernelArgument::from(CudaScalarValue::U8(9)),
+            CudaKernelArgument::Scalar(CudaScalarValue::U8(9)),
+        );
+        assert_eq!(CudaKernelArgument::from(true), CudaKernelArgument::Scalar(CudaScalarValue::Bool(true)));
+        assert_eq!(CudaKernelArgument::from(-8i8), CudaKernelArgument::Scalar(CudaScalarValue::I8(-8)));
+        assert_eq!(CudaKernelArgument::from(-16i16), CudaKernelArgument::Scalar(CudaScalarValue::I16(-16)));
+        assert_eq!(CudaKernelArgument::from(42i32), CudaKernelArgument::Scalar(CudaScalarValue::I32(42)));
+        assert_eq!(CudaKernelArgument::from(-64i64), CudaKernelArgument::Scalar(CudaScalarValue::I64(-64)));
+        assert_eq!(CudaKernelArgument::from(8u8), CudaKernelArgument::Scalar(CudaScalarValue::U8(8)));
+        assert_eq!(CudaKernelArgument::from(16u16), CudaKernelArgument::Scalar(CudaScalarValue::U16(16)));
+        assert_eq!(CudaKernelArgument::from(32u32), CudaKernelArgument::Scalar(CudaScalarValue::U32(32)));
+        assert_eq!(CudaKernelArgument::from(64u64), CudaKernelArgument::Scalar(CudaScalarValue::U64(64)));
+        let nan_f32 = f32::from_bits(0x7fc1_2345);
+        let nan_f64 = f64::from_bits(0x7ff8_1234_5678_9abc);
+        assert_eq!(CudaKernelArgument::from(nan_f32), CudaKernelArgument::Scalar(CudaScalarValue::F32(nan_f32)));
+        assert_eq!(CudaKernelArgument::from(nan_f64), CudaKernelArgument::Scalar(CudaScalarValue::F64(nan_f64)));
+        #[cfg(any(feature = "cutile", feature = "xla"))]
+        {
+            assert_eq!(
+                CudaKernelArgument::from(f8e4m3fn::from_bits(0x42)),
+                CudaKernelArgument::Scalar(CudaScalarValue::F8E4M3FN(0x42)),
+            );
+            assert_eq!(
+                CudaKernelArgument::from(bf16::from_bits(0x3f80)),
+                CudaKernelArgument::Scalar(CudaScalarValue::BF16(0x3f80)),
+            );
+            assert_eq!(
+                CudaKernelArgument::from(f16::from_bits(0x3c00)),
+                CudaKernelArgument::Scalar(CudaScalarValue::F16(0x3c00)),
+            );
+        }
+    }
+
+    #[test]
+    fn test_cuda_kernel_argument_equality_hash_and_debug() {
+        let argument = CudaKernelArgument::Scalar(CudaScalarValue::I32(-1));
+        let nan_argument = CudaKernelArgument::from(f32::from_bits(0x7fc0_0001));
+        assert_eq!(argument, argument);
+        assert_eq!(nan_argument, nan_argument);
+        assert_ne!(argument, CudaKernelArgument::Scalar(CudaScalarValue::I32(1)));
+        assert_eq!(HashMap::from([(nan_argument, 7)]).get(&nan_argument), Some(&7));
+        assert_eq!(format!("{argument:?}"), "Scalar(I32(-1))");
     }
 
     #[test]
@@ -486,7 +995,7 @@ mod tests {
     }
 
     #[test]
-    fn test_cuda_stream_equality_hash_debug() {
+    fn test_cuda_stream_equality_hash_and_debug() {
         let stream = test_stream();
         let other = CudaStream { handle: NonNull::<u128>::dangling().cast(), owner: PhantomData };
         assert_eq!(stream, stream);
@@ -502,18 +1011,21 @@ mod tests {
 
     #[test]
     fn test_cuda_kernel_launch_new() {
-        let arguments = vec![CudaKernelArgument::Scalar(CudaScalarValue::I32(-7))];
+        let arguments = vec![CudaKernelArgument::from(-7i32)];
         let launch = CudaKernelLaunch::new(test_stream(), arguments.clone());
         assert_eq!(launch.stream(), test_stream());
         assert_eq!(launch.arguments.as_ref(), arguments);
     }
 
     #[test]
+    fn test_cuda_kernel_launch_stream() {
+        let launch = CudaKernelLaunch::new(test_stream(), Vec::new());
+        assert_eq!(launch.stream(), test_stream());
+    }
+
+    #[test]
     fn test_cuda_kernel_launch_arguments() {
-        let arguments = vec![
-            CudaKernelArgument::Scalar(CudaScalarValue::U32(7)),
-            CudaKernelArgument::Scalar(CudaScalarValue::F64(1.5)),
-        ];
+        let arguments = vec![CudaKernelArgument::from(7u32), CudaKernelArgument::from(1.5f64)];
         assert_eq!(CudaKernelLaunch::new(test_stream(), arguments.clone()).arguments(), arguments);
         assert_eq!(CudaKernelLaunch::new(test_stream(), Vec::new()).arguments(), &[]);
     }
@@ -521,9 +1033,9 @@ mod tests {
     #[test]
     fn test_cuda_kernel_launch_validate() {
         let artifact = test_artifact(vec![CudaKernelParameterType::Scalar(CudaScalarType::I32)]);
-        let launch = CudaKernelLaunch::new(test_stream(), vec![CudaKernelArgument::Scalar(CudaScalarValue::I32(-1))]);
+        let launch = CudaKernelLaunch::new(test_stream(), vec![CudaKernelArgument::from(-1i32)]);
         assert_eq!(launch.validate(&artifact), Ok(()));
-        assert_eq!(CudaKernelLaunch::new(test_stream(), Vec::new()).validate(&test_artifact(Vec::new())), Ok(()),);
+        assert_eq!(CudaKernelLaunch::new(test_stream(), Vec::new()).validate(&test_artifact(Vec::new())), Ok(()));
     }
 
     #[test]
@@ -539,11 +1051,11 @@ mod tests {
     #[test]
     fn test_cuda_kernel_launch_validate_parameter_type() {
         let artifact = test_artifact(vec![CudaKernelParameterType::Scalar(CudaScalarType::I32)]);
-        let launch = CudaKernelLaunch::new(test_stream(), vec![CudaKernelArgument::Scalar(CudaScalarValue::U32(1))]);
+        let launch = CudaKernelLaunch::new(test_stream(), vec![CudaKernelArgument::from(1u32)]);
         assert!(matches!(
             launch.validate(&artifact),
             Err(Error::InvalidArgument { message, .. })
-                if message == "CUDA kernel `test_kernel` parameter 0 expects `Scalar(I32)` but received `Scalar(U32)`",
+                if message == "CUDA kernel `test_kernel` parameter 0 expects `i32` but received `u32`",
         ));
         let artifact = test_artifact(vec![CudaKernelParameterType::Scalar(CudaScalarType::F16)]);
         let launch =
@@ -551,7 +1063,33 @@ mod tests {
         assert!(matches!(
             launch.validate(&artifact),
             Err(Error::InvalidArgument { message, .. })
-                if message == "CUDA kernel `test_kernel` parameter 0 expects `Scalar(F16)` but received `Scalar(BF16)`",
+                if message == "CUDA kernel `test_kernel` parameter 0 expects `f16` but received `bf16`",
         ));
+    }
+
+    #[test]
+    fn test_cuda_kernel_launch_validate_scalar_bits() {
+        let artifact = test_artifact(vec![CudaKernelParameterType::Scalar(CudaScalarType::F4E2M1FN)]);
+        let launch =
+            CudaKernelLaunch::new(test_stream(), vec![CudaKernelArgument::Scalar(CudaScalarValue::F4E2M1FN(0x10))]);
+        assert!(matches!(
+            launch.validate(&artifact),
+            Err(Error::InvalidArgument { message, .. })
+                if message == "CUDA `f4e2m1fn` scalar storage byte `0x10` has non-zero upper padding bits",
+        ));
+    }
+
+    #[test]
+    fn test_cuda_kernel_launch_clone_equality_hash_and_debug() {
+        let launch = CudaKernelLaunch::new(test_stream(), [CudaKernelArgument::from(f32::NAN)]);
+        let cloned = launch.clone();
+        let other = CudaKernelLaunch::new(test_stream(), [CudaKernelArgument::from(1.0f32)]);
+        assert_eq!(launch, cloned);
+        assert_ne!(launch, other);
+        assert_eq!(HashMap::from([(launch.clone(), 9)]).get(&cloned), Some(&9));
+        assert_eq!(
+            format!("{other:?}"),
+            format!("CudaKernelLaunch {{ stream: {:?}, arguments: [Scalar(F32(1.0))] }}", test_stream()),
+        );
     }
 }
