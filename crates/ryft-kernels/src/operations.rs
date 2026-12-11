@@ -483,8 +483,6 @@ where
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 impl<Extension> KernelReferenceOperation for KernelOperation<Extension>
 where
     Extension: ReferenceAccessOperation<Type = ArrayIrType, Transform = ArrayReferenceTransform>,
@@ -501,8 +499,10 @@ where
             | Self::MaskedLoad(_)
             | Self::MaskedStore(_) => None,
             Self::MaskedSwap(_) => Some(0),
-            // Unknown extension swaps retain their declared read-write effects until explicitly recognized.
-            Self::MaskedAtomicAddUpdate(_) | Self::WindowMask(_) | Self::Extension(_) => None,
+            Self::MaskedAtomicAddUpdate(_) | Self::WindowMask(_) | Self::Extension(_) => {
+                // Unknown extension swaps retain their declared read-write effects until explicitly recognized.
+                None
+            }
         }
     }
 }
@@ -516,7 +516,7 @@ impl<Extension: Operation<Type = ArrayIrType>> OperationProjection<DimensionType
 }
 
 /// Implements an operation provider on [`KernelOperation`] by delegating to [`ArrayIrOperation`].
-macro_rules! kernel_operation_provider {
+macro_rules! impl_operation_provider_for_kernel_operation {
     // Delegates provider selection and validation to the embedded array IR family and wraps the result in `Portable`.
     ($request:ty $(,)?) => {
         impl<Extension: Operation<Type = ArrayIrType>> OperationProvider<ArrayIrType, $request>
@@ -535,12 +535,14 @@ macro_rules! kernel_operation_provider {
     };
 }
 
-kernel_operation_provider!(ZeroOperation<ArrayIrType>);
-kernel_operation_provider!(OneOperation<ArrayIrType>);
-kernel_operation_provider!(AddOperation<ArrayIrType>);
+impl_operation_provider_for_kernel_operation!(ZeroOperation<ArrayIrType>);
+impl_operation_provider_for_kernel_operation!(OneOperation<ArrayIrType>);
+impl_operation_provider_for_kernel_operation!(AddOperation<ArrayIrType>);
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Implements the lift of one canonical payload into the portable variant of the kernel operation family.
-macro_rules! kernel_operation_from {
+macro_rules! impl_from_for_kernel_operation {
     // Lifts the payload through its existing array IR conversion, which preserves its normalization.
     ($operation:ty $(,)?) => {
         impl<Extension: Operation<Type = ArrayIrType>> From<$operation> for KernelOperation<Extension> {
@@ -552,73 +554,73 @@ macro_rules! kernel_operation_from {
     };
 }
 
-kernel_operation_from!(ZeroOperation<ArrayType>);
-kernel_operation_from!(ZeroLikeOperation<ArrayIrType>);
-kernel_operation_from!(OneOperation<ArrayType>);
-kernel_operation_from!(OneLikeOperation<ArrayIrType>);
-kernel_operation_from!(FillLikeOperation<ArrayIrType>);
-kernel_operation_from!(IotaOperation<ArrayType>);
-kernel_operation_from!(IotaLikeOperation<ArrayIrType>);
-kernel_operation_from!(ArrayOperation<Array>);
-kernel_operation_from!(AddOperation<ArrayType>);
-kernel_operation_from!(PadOperation<ArrayType>);
-kernel_operation_from!(ConcatenateOperation<ArrayType>);
-kernel_operation_from!(DimensionOperation<DimensionValue>);
-kernel_operation_from!(ConstantOperation<DimensionValue>);
-kernel_operation_from!(DimensionMaxOperation);
-kernel_operation_from!(DimensionMinOperation);
-kernel_operation_from!(DimensionAddOperation);
-kernel_operation_from!(DimensionSubOperation);
-kernel_operation_from!(SaturatingSubOperation<DimensionType>);
-kernel_operation_from!(DimensionMulOperation);
-kernel_operation_from!(DimensionDivOperation);
-kernel_operation_from!(DimensionRemOperation);
-kernel_operation_from!(DimensionPowOperation);
-kernel_operation_from!(DimensionSizeOperation);
-kernel_operation_from!(DimensionFromScalarOperation);
-kernel_operation_from!(DimensionToScalarOperation);
-kernel_operation_from!(ReferenceNewOperation<ArrayType, ArrayIrType>);
-kernel_operation_from!(ReferenceReadOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>);
-kernel_operation_from!(ReferenceWriteOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>);
-kernel_operation_from!(ReferenceSwapOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>);
-kernel_operation_from!(ReferenceAddUpdateOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>);
-kernel_operation_from!(ReferenceAtomicAddUpdateOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>);
-kernel_operation_from!(ReferenceFreezeOperation<ArrayType, ArrayIrType>);
-kernel_operation_from!(ParallelVaryOperation);
-kernel_operation_from!(ParallelCastOperation);
-kernel_operation_from!(ParallelAllGatherOperation);
-kernel_operation_from!(ParallelSumScatterOperation);
-kernel_operation_from!(ParallelPermuteOperation);
-kernel_operation_from!(ParallelBroadcastOperation);
-kernel_operation_from!(ParallelAllToAllOperation);
-kernel_operation_from!(ParallelRaggedAllToAllOperation);
-kernel_operation_from!(CompareOperation<ArrayIrType>);
-kernel_operation_from!(SelectOperation<ArrayIrType>);
-kernel_operation_from!(DynamicReshapeOperation);
-kernel_operation_from!(DynamicBroadcastOperation);
-kernel_operation_from!(PadOperation<ArrayIrType>);
-kernel_operation_from!(ConcatenateOperation<ArrayIrType>);
-kernel_operation_from!(DynamicSliceOperation<ArrayIrType>);
-kernel_operation_from!(ShardMapOperation);
-kernel_operation_from!(ConditionOperation<ArrayIrType>);
-kernel_operation_from!(WhileOperation<ArrayIrType>);
-kernel_operation_from!(ScanOperation<ArrayIrType>);
-kernel_operation_from!(StopGradientOperation<ArrayIrType>);
-kernel_operation_from!(TagOperation<ArrayIrType>);
-kernel_operation_from!(RematerializeOperation<ArrayIrType>);
-kernel_operation_from!(LinearCallOperation<ArrayIrType>);
-kernel_operation_from!(CallOperation<ArrayIrType>);
-kernel_operation_from!(RngBitGeneratorOperation<ArrayIrType>);
-kernel_operation_from!(PrintOperation<ArrayIrType>);
-kernel_operation_from!(AssertOperation<ArrayIrType>);
-kernel_operation_from!(CastOperation<ArrayIrType>);
-kernel_operation_from!(CustomCallOperation);
-kernel_operation_from!(CompositeOperation<ArrayIrValue<Array>, ArrayIrOperation<Array>>);
-kernel_operation_from!(CompositeTransposeOperation<ArrayIrValue<Array>, ArrayIrOperation<Array>>);
-kernel_operation_from!(
+impl_from_for_kernel_operation!(ZeroOperation<ArrayType>);
+impl_from_for_kernel_operation!(ZeroLikeOperation<ArrayIrType>);
+impl_from_for_kernel_operation!(OneOperation<ArrayType>);
+impl_from_for_kernel_operation!(OneLikeOperation<ArrayIrType>);
+impl_from_for_kernel_operation!(FillLikeOperation<ArrayIrType>);
+impl_from_for_kernel_operation!(IotaOperation<ArrayType>);
+impl_from_for_kernel_operation!(IotaLikeOperation<ArrayIrType>);
+impl_from_for_kernel_operation!(ArrayOperation<Array>);
+impl_from_for_kernel_operation!(AddOperation<ArrayType>);
+impl_from_for_kernel_operation!(PadOperation<ArrayType>);
+impl_from_for_kernel_operation!(ConcatenateOperation<ArrayType>);
+impl_from_for_kernel_operation!(DimensionOperation<DimensionValue>);
+impl_from_for_kernel_operation!(ConstantOperation<DimensionValue>);
+impl_from_for_kernel_operation!(DimensionMaxOperation);
+impl_from_for_kernel_operation!(DimensionMinOperation);
+impl_from_for_kernel_operation!(DimensionAddOperation);
+impl_from_for_kernel_operation!(DimensionSubOperation);
+impl_from_for_kernel_operation!(SaturatingSubOperation<DimensionType>);
+impl_from_for_kernel_operation!(DimensionMulOperation);
+impl_from_for_kernel_operation!(DimensionDivOperation);
+impl_from_for_kernel_operation!(DimensionRemOperation);
+impl_from_for_kernel_operation!(DimensionPowOperation);
+impl_from_for_kernel_operation!(DimensionSizeOperation);
+impl_from_for_kernel_operation!(DimensionFromScalarOperation);
+impl_from_for_kernel_operation!(DimensionToScalarOperation);
+impl_from_for_kernel_operation!(ReferenceNewOperation<ArrayType, ArrayIrType>);
+impl_from_for_kernel_operation!(ReferenceReadOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>);
+impl_from_for_kernel_operation!(ReferenceWriteOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>);
+impl_from_for_kernel_operation!(ReferenceSwapOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>);
+impl_from_for_kernel_operation!(ReferenceAddUpdateOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>);
+impl_from_for_kernel_operation!(ReferenceAtomicAddUpdateOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>);
+impl_from_for_kernel_operation!(ReferenceFreezeOperation<ArrayType, ArrayIrType>);
+impl_from_for_kernel_operation!(ParallelVaryOperation);
+impl_from_for_kernel_operation!(ParallelCastOperation);
+impl_from_for_kernel_operation!(ParallelAllGatherOperation);
+impl_from_for_kernel_operation!(ParallelSumScatterOperation);
+impl_from_for_kernel_operation!(ParallelPermuteOperation);
+impl_from_for_kernel_operation!(ParallelBroadcastOperation);
+impl_from_for_kernel_operation!(ParallelAllToAllOperation);
+impl_from_for_kernel_operation!(ParallelRaggedAllToAllOperation);
+impl_from_for_kernel_operation!(CompareOperation<ArrayIrType>);
+impl_from_for_kernel_operation!(SelectOperation<ArrayIrType>);
+impl_from_for_kernel_operation!(DynamicReshapeOperation);
+impl_from_for_kernel_operation!(DynamicBroadcastOperation);
+impl_from_for_kernel_operation!(PadOperation<ArrayIrType>);
+impl_from_for_kernel_operation!(ConcatenateOperation<ArrayIrType>);
+impl_from_for_kernel_operation!(DynamicSliceOperation<ArrayIrType>);
+impl_from_for_kernel_operation!(ShardMapOperation);
+impl_from_for_kernel_operation!(ConditionOperation<ArrayIrType>);
+impl_from_for_kernel_operation!(WhileOperation<ArrayIrType>);
+impl_from_for_kernel_operation!(ScanOperation<ArrayIrType>);
+impl_from_for_kernel_operation!(StopGradientOperation<ArrayIrType>);
+impl_from_for_kernel_operation!(TagOperation<ArrayIrType>);
+impl_from_for_kernel_operation!(RematerializeOperation<ArrayIrType>);
+impl_from_for_kernel_operation!(LinearCallOperation<ArrayIrType>);
+impl_from_for_kernel_operation!(CallOperation<ArrayIrType>);
+impl_from_for_kernel_operation!(RngBitGeneratorOperation<ArrayIrType>);
+impl_from_for_kernel_operation!(PrintOperation<ArrayIrType>);
+impl_from_for_kernel_operation!(AssertOperation<ArrayIrType>);
+impl_from_for_kernel_operation!(CastOperation<ArrayIrType>);
+impl_from_for_kernel_operation!(CustomCallOperation);
+impl_from_for_kernel_operation!(CompositeOperation<ArrayIrValue<Array>, ArrayIrOperation<Array>>);
+impl_from_for_kernel_operation!(CompositeTransposeOperation<ArrayIrValue<Array>, ArrayIrOperation<Array>>);
+impl_from_for_kernel_operation!(
     CompositeOperation<ArrayIrValue<Array>, ArrayIrOperation<Array>, LiftedCustomRules<Array, ArrayOperation<Array>>>,
 );
-kernel_operation_from!(
+impl_from_for_kernel_operation!(
     CompositeTransposeOperation<
         ArrayIrValue<Array>,
         ArrayIrOperation<Array>,
