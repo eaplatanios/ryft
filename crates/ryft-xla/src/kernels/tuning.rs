@@ -514,7 +514,7 @@ impl KernelTuner {
         let Some(cache) = &self.cache else {
             return Ok(None);
         };
-        let Some(bytes) = cache.get_auxiliary("kernel-tuning-v2", &request.identity)? else {
+        let Some(bytes) = cache.get_auxiliary("kernel-tuning-v1", &request.identity)? else {
             return Ok(None);
         };
         if bytes.len() > MAXIMUM_RECORD_BYTES {
@@ -600,7 +600,7 @@ impl KernelTuner {
         }
         validate_tuning_progress(cancelled, started, maximum_time)?;
         if let Some(cache) = &self.cache {
-            cache.put_auxiliary("kernel-tuning-v2", &request.identity, &bytes)?;
+            cache.put_auxiliary("kernel-tuning-v1", &request.identity, &bytes)?;
         }
         Ok(result)
     }
@@ -2095,7 +2095,7 @@ mod tests {
         let mut stale = result.clone();
         stale.record.version = 2;
         cache
-            .put_auxiliary("kernel-tuning-v2", &request.identity, &serde_json::to_vec(&stale.record).unwrap())
+            .put_auxiliary("kernel-tuning-v1", &request.identity, &serde_json::to_vec(&stale.record).unwrap())
             .unwrap();
         assert!(matches!(
             tuner.load(&request),
@@ -2106,7 +2106,7 @@ mod tests {
         let mut wrong_digest = result.clone();
         wrong_digest.record.identity_digest = "0".repeat(64);
         cache
-            .put_auxiliary("kernel-tuning-v2", &request.identity, &serde_json::to_vec(&wrong_digest.record).unwrap())
+            .put_auxiliary("kernel-tuning-v1", &request.identity, &serde_json::to_vec(&wrong_digest.record).unwrap())
             .unwrap();
         assert!(matches!(
             tuner.load(&request),
@@ -2119,17 +2119,17 @@ mod tests {
             vec![vec![request.budget.maximum_time; request.budget.repeats]; request.candidates.len()];
         stale.record.best_candidate = 0;
         cache
-            .put_auxiliary("kernel-tuning-v2", &request.identity, &serde_json::to_vec(&stale.record).unwrap())
+            .put_auxiliary("kernel-tuning-v1", &request.identity, &serde_json::to_vec(&stale.record).unwrap())
             .unwrap();
         assert!(matches!(
             tuner.load(&request),
             Err(KernelTuningError::Invalid { message })
                 if message == "stale or inconsistent measurement record",
         ));
-        cache.put_auxiliary("kernel-tuning-v2", &request.identity, b"corrupt").unwrap();
+        cache.put_auxiliary("kernel-tuning-v1", &request.identity, b"corrupt").unwrap();
         assert!(matches!(tuner.load(&request), Err(KernelTuningError::Payload(error)) if error.is_syntax()));
         cache
-            .put_auxiliary("kernel-tuning-v2", &request.identity, &vec![b' '; MAXIMUM_RECORD_BYTES + 1])
+            .put_auxiliary("kernel-tuning-v1", &request.identity, &vec![b' '; MAXIMUM_RECORD_BYTES + 1])
             .unwrap();
         assert!(matches!(
             tuner.load(&request),

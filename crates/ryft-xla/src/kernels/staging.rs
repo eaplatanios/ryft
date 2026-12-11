@@ -506,7 +506,7 @@ where
             let input_types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
             call.infer_output_types(&input_types, &driver.region_interfaces())?;
             let prefetch_count = call.prefetch_types().len();
-            if prefetch_count != 0 && inputs[inputs.len() - prefetch_count..].iter().any(|input| input.is_known()) {
+            if prefetch_count != 0 && inputs[inputs.len() - prefetch_count..].iter().all(|input| input.is_known()) {
                 return Err(ProgramError::UnsupportedOperation {
                     message: "scalar prefetched inputs of XLA kernels must be specialized on the host before partial \
                               evaluation"
@@ -1311,7 +1311,7 @@ pub(crate) fn select_kernels(
     /// encountered.
     fn collect_executable_regions(
         program: &FlatProgram<Session>,
-        target_platform: Option<&str>,
+        target_platform: &str,
         lowering_rules: &LoweringRules,
     ) -> (HashMap<RegionId, BTreeMap<String, LogicalMesh>>, bool, bool) {
         // A selected call owns its entire body. Do not separately select descendants that its compiler consumes.
@@ -1351,17 +1351,9 @@ pub(crate) fn select_kernels(
                     }
                     _ => {}
                 }
-                let custom_scan =
-                    lowering_rules.get(operation.name()).is_some() && matches!(operation, Operation::Scan(_));
-                let omitted = if target_platform.is_some() {
-                    !custom_scan
-                        && operation.omits_regions(target_platform, lowering_rules, || {
-                            region.instruction_boundary_types(instruction)
-                        })
-                } else {
-                    !custom_scan && matches!(operation, Operation::Scan(scan) if scan.has_zero_iterations())
-                };
-                if omitted {
+                if operation.omits_regions(Some(target_platform), lowering_rules, || {
+                    region.instruction_boundary_types(instruction)
+                }) {
                     continue;
                 }
                 let mut child_axes = bound_axes.clone();
@@ -1387,13 +1379,13 @@ pub(crate) fn select_kernels(
     /// a region is reachable on multiple platforms and OR-ing kernel discovery flags across all platforms.
     fn collect_executable_regions_for_platforms(
         program: &FlatProgram<Session>,
-        target_platforms: &[Option<&str>],
+        target_platforms: &[String],
         lowering_rules: &LoweringRules,
     ) -> (HashMap<RegionId, BTreeMap<String, LogicalMesh>>, bool, bool) {
         let mut executable_regions: HashMap<RegionId, BTreeMap<String, LogicalMesh>> = HashMap::new();
         let mut has_kernel = false;
         let mut has_unselected_kernel = false;
-        for &target_platform in target_platforms {
+        for target_platform in target_platforms {
             let (platform_regions, platform_has_kernel, platform_has_unselected_kernel) =
                 collect_executable_regions(program, target_platform, lowering_rules);
             has_kernel |= platform_has_kernel;
@@ -1413,7 +1405,7 @@ pub(crate) fn select_kernels(
 
     let platforms = target_platforms.iter().map(|platform| Some(platform.as_str())).collect::<Vec<_>>();
     let (executable_regions, has_kernel, has_unselected_kernel) =
-        collect_executable_regions_for_platforms(program, &platforms, lowering_rules);
+        collect_executable_regions_for_platforms(program, target_platforms, lowering_rules);
     if !has_kernel && !has_unselected_kernel {
         return Ok(None);
     }
@@ -3121,8 +3113,8 @@ mod tests {
             .trim_end(),
         );
 
-        // Even when only one of multiple scalar prefetch inputs is known, partial evaluation rejects it because XLA
-        // cannot specialize partial prefetch values without host specialization.
+        // The host can specialize the scalar prefetch inputs only when all of them are known, so partial evaluation
+        // rejects only that case and residualizes a call whose prefetch inputs are partly known.
         let mut two_prefetch_mapping =
             CoreProgramBuilder::<ArrayIrValue<CoreArray>, ArrayIrOperation<CoreArray>>::new();
         two_prefetch_mapping
@@ -3155,19 +3147,73 @@ mod tests {
             two_prefetch_program
                 .partially_evaluate_in_context(
                     &outer,
-                    &[PartialValue::Known(known.clone()), PartialValue::Unknown(scalar.clone().into())],
+                    &[PartialValue::Known(known.clone()), PartialValue::Known(known.clone())],
                 )
                 .unwrap_err(),
             expected_error,
         );
+        let residual = two_prefetch_program
+            .partially_evaluate_in_context(
+                &outer,
+                &[PartialValue::Known(known.clone()), PartialValue::Unknown(scalar.clone().into())],
+            )
+            .unwrap();
         assert_eq!(
-            two_prefetch_program
-                .partially_evaluate_in_context(
-                    &outer,
-                    &[PartialValue::Unknown(scalar.into()), PartialValue::Known(known)],
-                )
-                .unwrap_err(),
-            expected_error,
+            residual.program().to_string(),
+            indoc! {"
+                lambda %0:i32[], %1:i32[] .
+                let %2:i32[] = kernel_call [
+                    grid=[],
+                    prefetch_0=i32[],
+                    prefetch_1=i32[],
+                    identities=[0, 1],
+                    identity_0_bounds=[0, 4),
+                    identity_1_bounds=[0, 4),
+                    parameter_0=write-only i32[] [] InBounds,
+                    mapping_0={
+                        lambda %0:dimension<first ∈ [0, 4)>, %1:dimension<second ∈ [0, 4)> .
+                        in ()
+                    },
+                ] %1 %0 [
+                    body={
+                        lambda %0:ref<i32[]>, %1:i32[], %2:i32[] .
+                        let () = reference_write %0 %1
+                        in ()
+                    },
+                ]
+                in (%2)
+            "}
+            .trim_end(),
+        );
+        let residual = two_prefetch_program
+            .partially_evaluate_in_context(&outer, &[PartialValue::Unknown(scalar.into()), PartialValue::Known(known)])
+            .unwrap();
+        assert_eq!(
+            residual.program().to_string(),
+            indoc! {"
+                lambda %0:i32[], %1:i32[] .
+                let %2:i32[] = kernel_call [
+                    grid=[],
+                    prefetch_0=i32[],
+                    prefetch_1=i32[],
+                    identities=[0, 1],
+                    identity_0_bounds=[0, 4),
+                    identity_1_bounds=[0, 4),
+                    parameter_0=write-only i32[] [] InBounds,
+                    mapping_0={
+                        lambda %0:dimension<first ∈ [0, 4)>, %1:dimension<second ∈ [0, 4)> .
+                        in ()
+                    },
+                ] %0 %1 [
+                    body={
+                        lambda %0:ref<i32[]>, %1:i32[], %2:i32[] .
+                        let () = reference_write %0 %1
+                        in ()
+                    },
+                ]
+                in (%2)
+            "}
+            .trim_end(),
         );
     }
 

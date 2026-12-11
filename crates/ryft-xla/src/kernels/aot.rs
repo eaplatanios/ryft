@@ -268,7 +268,10 @@ impl KernelAotBundle {
 
         let start = Instant::now();
         let program = kernel_program(definition, sharded_input_types.clone()).map_err(Error::from)?;
-        let lowered = session.lower_function_program(&program, 0, &options)?;
+        // The mesh of `options` is the mesh that the kernel is compiled for, so a named mesh commits the outputs.
+        let lowered = session
+            .lower_program_invocation(&program, 0, &options, None, true)?
+            .with_target_identity(session.target()?)?;
         let stable_hlo = lowered.stable_hlo();
         // The printed module is already a lower bound on the encoded JSON section. An embedded binary image
         // can fit its runtime contract and exceed this limit after MLIR escapes its bytes.

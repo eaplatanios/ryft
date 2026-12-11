@@ -3918,13 +3918,10 @@ impl<'a> RegionReadAnalysis<'a> {
                 let region = region.with_id(id).unwrap();
                 for instruction in region.instructions() {
                     let operation = instruction.operation();
-                    let custom_scan = lowering_rules.get(operation.name()).is_some()
-                        && operation.projected_payload::<ScanOperation<Type>>().is_some();
                     if (calls == CallTraversal::Skip && operation.projected_payload::<CallOperation<Type>>().is_some())
-                        || (!custom_scan
-                            && operation.omits_regions(target_platform, lowering_rules, || {
-                                region.instruction_boundary_types(instruction)
-                            }))
+                        || operation.omits_regions(target_platform, lowering_rules, || {
+                            region.instruction_boundary_types(instruction)
+                        })
                     {
                         continue;
                     }

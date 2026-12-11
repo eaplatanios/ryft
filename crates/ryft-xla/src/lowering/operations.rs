@@ -179,10 +179,11 @@ pub trait ProgramLoweringOperation:
 {
     /// Returns whether lowering skips the bodies of this operation's attached regions on `target_platform`. A scan with
     /// zero iterations omits its body on every platform, though lowering still reads the body interface to type the
-    /// results. A call of a named composite omits its body when a backend implementation replaces it for its key and
-    /// boundary types, which is the selection that the lowering of the call makes as well. Only that lookup evaluates
-    /// `boundary_types`, which returns the input types followed by the output types. Staged lowering and eager dispatch
-    /// use this decision to skip captures and placements in omitted regions.
+    /// results. A scan that has a lowering rule in `rules` omits nothing, because that rule may enter the body even
+    /// when the built-in scan lowering would skip it. A call of a named composite omits its body when a backend
+    /// implementation replaces it for its key and boundary types, which is the selection that the lowering of the call
+    /// makes as well. Only that lookup evaluates `boundary_types`, which returns the input types followed by the output
+    /// types. Staged lowering and eager dispatch use this decision to skip captures and placements in omitted regions.
     fn omits_regions(
         &self,
         target_platform: Option<&str>,
@@ -190,7 +191,7 @@ pub trait ProgramLoweringOperation:
         boundary_types: impl FnOnce() -> (Vec<Type>, Vec<Type>),
     ) -> bool {
         if self.projected_payload::<ScanOperation<Type>>().is_some_and(ScanOperation::has_zero_iterations) {
-            return true;
+            return rules.get(self.name()).is_none();
         }
 
         let Some(key) = self.composite_key() else {
@@ -216,6 +217,7 @@ impl<O: LowerableOperation<Type = Type> + OperationPayloadProjection + NamedComp
 pub(crate) mod tests {
     use std::any::{Any, TypeId};
     use std::collections::HashMap;
+    use std::sync::Arc;
 
     use indoc::indoc;
     use pretty_assertions::assert_eq;
@@ -230,6 +232,7 @@ pub(crate) mod tests {
 
     use crate::lowering::contexts::NamedCompositionKey;
     use crate::lowering::programs::{LoweringOptions, ProgramLoweringExtension};
+    use crate::lowering::rules::tests::DefaultLoweringRule;
     use crate::lowering::tests::test_vector_type;
     use crate::{Constant, Operation};
 
@@ -563,5 +566,9 @@ pub(crate) mod tests {
             LoweringRules::builtin(),
             boundary_types
         ));
+
+        // A lowering rule registered for the scan may enter the body of a scan with zero iterations.
+        let rules = LoweringRules::default().with_rule(SCAN_OPERATION_NAME.to_string(), Arc::new(DefaultLoweringRule));
+        assert!(!Operation::<Constant>::Scan(ScanOperation::new(1, 0)).omits_regions(None, &rules, boundary_types));
     }
 }

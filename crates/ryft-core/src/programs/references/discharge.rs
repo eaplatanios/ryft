@@ -155,7 +155,7 @@ use crate::contexts::{Context, Domain, StagingContext};
 use crate::macros::check_count;
 use crate::parameters::{Parameterized, Placeholder};
 use crate::programs::ProgramError;
-use crate::programs::atoms::AtomId;
+use crate::programs::atoms::{Atom, AtomId};
 use crate::programs::effects::ReferenceAccessMode;
 use crate::programs::instructions::InstructionId;
 use crate::programs::operations::Operation;
@@ -3582,6 +3582,73 @@ impl<C: Domain, P: ReferenceDischargePolicy<C>> ReferenceDischargeContext<C, P> 
 
         Ok(Some(outputs.into_iter().map(ReferenceDischargeValue::Value).collect()))
     }
+
+    /// Checks that the skipped `region`, which is attached to `operation` at `region_index`, keeps its meaning when a
+    /// rule copies it verbatim. Discharge neither inspects nor rebuilds a skipped body, so the body must be isolated
+    /// from every reference of its caller. This means that the application supplies no reference input, the region
+    /// returns no reference, and no constant in its closure names a captured reference of this context. A region that
+    /// binds a fresh capture scope from its leading inputs names no capture of this context, whether it is the skipped
+    /// region or one nested in it. Every rule helper that copies a skipped region applies this one check.
+    ///
+    /// # Parameters
+    ///
+    ///   - `operation`: [`Operation`] the region is attached to.
+    ///   - `region_index`: Position of the region among that operation's attached regions.
+    ///   - `region`: Skipped [`Region`](crate::Region) that the rule is about to copy.
+    ///   - `inputs`: Carriers that the application supplies to the region.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProgramError::UnsupportedOperation`] when the skipped region is not isolated from its caller.
+    fn validate_skipped_region<O: Operation>(
+        &self,
+        operation: &O,
+        region_index: usize,
+        region: RegionRef<'_, C::Constant, C::Operation>,
+        inputs: &[ReferenceDischargeValue<C, P>],
+    ) -> Result<(), ProgramError> {
+        // Constants resolve in the capture scope of their own region, so the scan follows only the regions that inherit
+        // the scope of this context.
+        let mut names_capture = false;
+        let mut visited = vec![false; region.arena().len()];
+        let mut pending =
+            Vec::from_iter(operation.region_capture_input_count(region_index).is_none().then(|| region.id()));
+        while let Some(id) = pending.pop()
+            && !names_capture
+        {
+            if std::mem::replace(&mut visited[id.index()], true) {
+                continue;
+            }
+
+            let nested = region.with_id(id)?;
+            names_capture = nested
+                .atoms()
+                .iter()
+                .any(|atom| matches!(atom, Atom::Constant(constant) if self.captures().resolve(constant).is_some()));
+
+            for instruction in nested.instructions() {
+                let inherited = instruction.regions().iter().enumerate().filter_map(|(index, id)| {
+                    instruction.operation().region_capture_input_count(index).is_none().then_some(*id)
+                });
+                pending.extend(inherited);
+            }
+        }
+
+        if names_capture
+            || inputs.iter().any(|input| matches!(input, ReferenceDischargeValue::Reference(_)))
+            || region.output_types().iter().any(Type::is_reference)
+        {
+            return Err(ProgramError::UnsupportedOperation {
+                message: format!(
+                    "cannot skip region {} of `{}` with reference inputs, outputs, or captured references",
+                    region_index,
+                    operation.name(),
+                ),
+            });
+        }
+
+        Ok(())
+    }
 }
 
 impl<C: Clone + Domain, P: ReferenceDischargePolicy<C>> Clone for ReferenceDischargeContext<C, P> {
@@ -4045,37 +4112,23 @@ where
     ///   - `capture_count`: Number of inputs in the lifted capture prefix.
     ///   - `targets`: Reference targets to discharge, enumerated from this same capture-lifted program through
     ///     [`reference_discharge_targets`](Self::reference_discharge_targets). Every other allocation is preserved.
+    ///   - `skipped_regions`: Nested regions whose bodies discharge copies verbatim instead of rewriting them (e.g.,
+    ///     fallback bodies of replaced named composites or zero-iteration scan bodies that backend lowering omits).
+    ///     A selected internal target must remain reachable from the entry without passing through a skipped region,
+    ///     and a skipped body must be isolated from the references of its caller, which means that it takes no
+    ///     reference input, returns no reference, and names no captured reference. Only the rules that can copy a
+    ///     region honor the request (i.e., the three rule helpers of [`ReferenceDischargeContext`] and the `scan`
+    ///     rule for a scan with zero iterations), and every other rule rewrites its regions as usual.
     ///
     /// # Errors
     ///
     /// Returns the same errors as [`partially_discharge_references`](Self::partially_discharge_references). It also
     /// returns [`ProgramError::MalformedProgram`] when a capture constant's reference type disagrees with the external
-    /// reference bound at its capture position.
+    /// reference bound at its capture position, when `skipped_regions` names the entry region or a region outside
+    /// this program, or when a selected internal target is only reachable through a skipped region. It returns
+    /// [`ProgramError::UnsupportedOperation`] when a skipped body is not isolated from the references of its caller.
     #[inline]
     pub fn partially_discharge_references_in_capture_lifted_program<P: ReferenceDischargePolicy<TracingContext<V, O>>>(
-        self,
-        capture_count: usize,
-        targets: &[ReferenceDischargeTarget],
-    ) -> Result<PartialReferenceDischargeResult<V, O>, ProgramError>
-    where
-        V: CaptureConstant,
-        V::Type: From<P::Referent> + From<ReferenceType<P::Referent>> + ReferenceDischargeableType<Policy = P>,
-        O: ReferenceDischargeableOperation<TracingContext<V, O>, P>,
-        for<'t> &'t ReferenceType<P::Referent>: TryFrom<&'t V::Type>,
-    {
-        self.partially_discharge_references_in_capture_lifted_program_with_policy::<P>(capture_count, targets)
-    }
-
-    /// Same as [`Self::partially_discharge_references_in_capture_lifted_program`], but also skips discharging the
-    /// bodies of `skipped_regions` (e.g., fallback bodies of replaced named composites or zero-iteration scan bodies
-    /// that backend lowering omits). Every target in `targets` and every region in `skipped_regions` is validated
-    /// against `self` and `capture_count`. A selected internal target must remain reachable from the entry without
-    /// passing through a skipped region. A positionally forwarded skipped body must retain its original value-only
-    /// boundary without depending on a reference in an enclosing capture scope.
-    #[inline]
-    pub fn partially_discharge_references_in_capture_lifted_program_with_skipped_regions<
-        P: ReferenceDischargePolicy<TracingContext<V, O>>,
-    >(
         self,
         capture_count: usize,
         targets: &[ReferenceDischargeTarget],
@@ -4087,9 +4140,11 @@ where
         O: ReferenceDischargeableOperation<TracingContext<V, O>, P>,
         for<'t> &'t ReferenceType<P::Referent>: TryFrom<&'t V::Type>,
     {
-        let targets = ReferenceDischargeTargets::from_targets(&self, capture_count, targets)?
-            .with_skipped_regions(&self, skipped_regions)?;
-        self.discharge_references_helper::<P>(capture_count, targets)
+        self.partially_discharge_references_in_capture_lifted_program_with_policy::<P>(
+            capture_count,
+            targets,
+            skipped_regions,
+        )
     }
 
     /// Same as [`Self::partially_discharge_references_in_capture_lifted_program`], but with an explicit reference
@@ -4103,6 +4158,7 @@ where
         self,
         capture_count: usize,
         targets: &[ReferenceDischargeTarget],
+        skipped_regions: &[RegionId],
     ) -> Result<PartialReferenceDischargeResult<V, O>, ProgramError>
     where
         V: CaptureConstant,
@@ -4110,7 +4166,8 @@ where
         O: ReferenceDischargeableOperation<TracingContext<V, O>, P>,
         for<'t> &'t ReferenceType<P::Referent>: TryFrom<&'t V::Type>,
     {
-        let targets = ReferenceDischargeTargets::from_targets(&self, capture_count, targets)?;
+        let targets = ReferenceDischargeTargets::from_targets(&self, capture_count, targets)?
+            .with_skipped_regions(&self, skipped_regions)?;
         self.discharge_references_helper::<P>(capture_count, targets)
     }
 
@@ -4391,6 +4448,12 @@ impl<C: Domain, P: ReferenceDischargePolicy<C>> ReferenceDischargeContext<C, P> 
                 });
             }
 
+            for (index, region) in driver.regions().enumerate() {
+                if self.skips_region(region.id()) {
+                    self.validate_skipped_region(operation, index, region, inputs)?;
+                }
+            }
+
             if driver
                 .regions()
                 .filter(|region| !self.skips_region(region.id()))
@@ -4466,6 +4529,7 @@ impl<C: Domain, P: ReferenceDischargePolicy<C>> ReferenceDischargeContext<C, P> 
         for index in 0..driver.region_count() {
             let region = driver.region(index)?;
             if self.skips_region(region.id()) {
+                self.validate_skipped_region(operation, index, region, inputs)?;
                 continue;
             }
 
@@ -4621,20 +4685,9 @@ impl<C: Domain, P: ReferenceDischargePolicy<C>> ReferenceDischargeContext<C, P> 
             check_count!("input", region.input_ids(), forwarded.len(), ProgramError);
 
             let region_summary = if self.skips_region(region.id()) {
-                // A skipped body cannot be inspected to infer the identity or final state of a caller reference.
-                // A fresh capture scope binds only the forwarded inputs, so value inputs isolate the body completely.
-                if forwarded_allocations.iter().any(Option::is_some)
-                    || region.output_types().iter().any(Type::is_reference)
-                    || (operation.region_capture_input_count(index).is_none()
-                        && self.captures().allocations().iter().any(Option::is_some))
-                {
-                    return Err(ProgramError::UnsupportedOperation {
-                        message: format!(
-                            "cannot skip region {index} of `{name}` with reference inputs, outputs, \
-                             or inherited captures",
-                        ),
-                    });
-                }
+                // A skipped body is not summarized, so it cannot report the identity or final state of a caller
+                // reference. It must be isolated from every caller reference instead.
+                self.validate_skipped_region(operation, index, region, forwarded)?;
                 ReferenceDischargeRegionSummary {
                     output_allocations: vec![None; region.output_ids().len()],
                     ..Default::default()
@@ -10600,7 +10653,7 @@ mod tests {
         // Selecting nothing preserves the capture as a reference and explicitly threads it into the nested region.
         let closed = closed_list_program_with_nested_reference_capture();
         let lifted = closed.to_program_with_lifted_captures().unwrap();
-        let discharged = lifted.partially_discharge_references_in_capture_lifted_program(1, &[]).unwrap();
+        let discharged = lifted.partially_discharge_references_in_capture_lifted_program(1, &[], &[]).unwrap();
 
         assert_eq!(discharged.capture_count(), 1);
         assert_eq!(discharged.output_count(), 1);
@@ -10948,6 +11001,94 @@ mod tests {
     }
 
     #[test]
+    fn test_reference_discharge_context_validate_skipped_region() {
+        // The first callee reads a captured reference and the second one only doubles its value input.
+        let mut builder = ProgramBuilder::<ListIrValue, ListOperation>::new();
+        let captured = builder.add_constant(ListIrValue::Reference(ReferenceType::new(ListType { length: 2 })));
+        let output = builder.add_instruction(ListOperation::Read(None), Vec::new(), vec![captured], None).unwrap()[0];
+        let capturing = builder
+            .build::<Vec<ListIrValue>, Vec<ListIrValue>>(vec![output], Vec::new(), vec![Placeholder])
+            .unwrap();
+        let mut builder = ProgramBuilder::<ListIrValue, ListOperation>::new();
+        let input = builder.add_input(ListIrType::List(ListType { length: 2 }));
+        let doubled = builder.add_instruction(ListOperation::Add, Vec::new(), vec![input, input], None).unwrap()[0];
+        let isolated = builder
+            .build::<Vec<ListIrValue>, Vec<ListIrValue>>(vec![doubled], vec![Placeholder], vec![Placeholder])
+            .unwrap();
+
+        let context_skipping = |region: RegionId| {
+            let context = ListDischargeContext::new_with_targets(
+                ListDestination::new(),
+                ReferenceDischargeTargets { targets: None, skipped_regions: Some(Rc::new(BTreeSet::from([region]))) },
+            );
+            let reference = context
+                .bind_discharged(ReferenceType::new(ListType { length: 2 }), ListIrValue::List(vec![1, 2]))
+                .unwrap();
+            let captures = ReferenceDischargeCaptureScope::new(vec![None, None, Some(reference.allocation_id())]);
+            (context.with_captures(captures), reference)
+        };
+
+        // Every rule helper rejects a skipped region that names a captured reference, because the verbatim copy would
+        // keep naming a capture that discharge rewrites as state.
+        let regions = AttachedRegions::from([capturing]);
+        let driver = RecursiveReferenceDischargeDriver::new(&regions, None);
+        let (context, reference) = context_skipping(driver.region(0).unwrap().id());
+        let error = Err(ProgramError::UnsupportedOperation {
+            message: "cannot skip region 0 of `list.call` with reference inputs, outputs, or captured references"
+                .to_string(),
+        });
+        assert_eq!(context.discharge_reference_free_operation(&ListOperation::Call, &driver, &[]), error);
+        assert_eq!(context.discharge_local_reference_operation(&ListOperation::Call, &driver, &[]), error);
+        assert_eq!(
+            context.discharge_positional_region_operation(&ListOperation::Call, &driver, &[], 0, |_, _| Ok(
+                ListOperation::Call
+            )),
+            error,
+        );
+        assert_eq!(context.read(&reference), Ok(ListIrValue::List(vec![1, 2])));
+
+        // Every rule helper copies a skipped region that is isolated from the references of its caller, even though the
+        // capture scope of the application holds a reference.
+        let regions = AttachedRegions::from([isolated]);
+        let driver = RecursiveReferenceDischargeDriver::new(&regions, None);
+        let (context, reference) = context_skipping(driver.region(0).unwrap().id());
+        let inputs = [ReferenceDischargeValue::Value(ListIrValue::List(vec![3, 4]))];
+        let outputs = Ok(vec![ReferenceDischargeValue::Value(ListIrValue::List(vec![6, 8]))]);
+        assert_eq!(context.discharge_reference_free_operation(&ListOperation::Call, &driver, &inputs), outputs);
+        assert_eq!(context.discharge_local_reference_operation(&ListOperation::Call, &driver, &inputs), outputs);
+        assert_eq!(
+            context.discharge_positional_region_operation(&ListOperation::Call, &driver, &inputs, 0, |_, _| Ok(
+                ListOperation::Call
+            )),
+            outputs,
+        );
+        assert_eq!(context.is_mutated(reference.allocation_id()), Ok(false));
+
+        // A nested region that binds a fresh capture scope resolves its constants in that scope, so a constant in it
+        // that names the position of the captured reference of the application does not name that reference.
+        let mut builder = ProgramBuilder::<ListIrValue, ListOperation>::new();
+        let input = builder.add_input(ListIrType::List(ListType { length: 2 }));
+        builder.add_constant(ListIrValue::Reference(ReferenceType::new(ListType { length: 2 })));
+        let doubled = builder.add_instruction(ListOperation::Add, Vec::new(), vec![input, input], None).unwrap()[0];
+        let scoped = builder
+            .build::<Vec<ListIrValue>, Vec<ListIrValue>>(vec![doubled], vec![Placeholder], vec![Placeholder])
+            .unwrap();
+        let mut builder = ProgramBuilder::<ListIrValue, ListOperation>::new();
+        let input = builder.add_input(ListIrType::List(ListType { length: 2 }));
+        let scoped = builder.import_region(scoped.entry_region_ref());
+        let operation =
+            ListOperation::ScopedCall { capture_count: Some(0), allowed: None, identity: false, dormant: false };
+        let output = builder.add_instruction(operation, vec![scoped], vec![input], None).unwrap()[0];
+        let nesting = builder
+            .build::<Vec<ListIrValue>, Vec<ListIrValue>>(vec![output], vec![Placeholder], vec![Placeholder])
+            .unwrap();
+        let regions = AttachedRegions::from([nesting]);
+        let driver = RecursiveReferenceDischargeDriver::new(&regions, None);
+        let (context, _) = context_skipping(driver.region(0).unwrap().id());
+        assert_eq!(context.discharge_reference_free_operation(&ListOperation::Call, &driver, &inputs), outputs);
+    }
+
+    #[test]
     fn test_discharge_local_reference_operation_validates_region_count() {
         let mut builder = ProgramBuilder::<ListIrValue, ListOperation>::new();
         let input = builder.add_input(ListIrType::List(ListType { length: 2 }));
@@ -11247,7 +11388,7 @@ mod tests {
         assert!(matches!(
             numeric_program
                 .clone()
-                .partially_discharge_references_in_capture_lifted_program_with_skipped_regions(
+                .partially_discharge_references_in_capture_lifted_program(
                     0,
                     &wrong_target,
                     &[],
@@ -11260,14 +11401,14 @@ mod tests {
         assert!(matches!(
             numeric_program
                 .clone()
-                .partially_discharge_references_in_capture_lifted_program_with_skipped_regions(0, &[], &[entry]),
+                .partially_discharge_references_in_capture_lifted_program(0, &[], &[entry]),
             Err(ProgramError::MalformedProgram(message)) if message.contains("not a nested region of this program"),
         ));
         let out_of_range = RegionId::new(numeric_program.regions().len());
         assert!(matches!(
             numeric_program
                 .clone()
-                .partially_discharge_references_in_capture_lifted_program_with_skipped_regions(
+                .partially_discharge_references_in_capture_lifted_program(
                     0,
                     &[],
                     &[out_of_range],
@@ -11279,7 +11420,7 @@ mod tests {
         let internal_targets = numeric_program.reference_discharge_targets(0).unwrap();
         assert_eq!(internal_targets.len(), 1);
         assert!(matches!(
-            numeric_program.partially_discharge_references_in_capture_lifted_program_with_skipped_regions(
+            numeric_program.partially_discharge_references_in_capture_lifted_program(
                 0,
                 &internal_targets,
                 &[callee_region],
@@ -11293,9 +11434,9 @@ mod tests {
         let targets = program.reference_discharge_targets(0).unwrap();
         let callee = program.instructions()[1].regions()[0];
         assert!(matches!(
-            program.partially_discharge_references_in_capture_lifted_program_with_skipped_regions(0, &targets, &[callee]),
+            program.partially_discharge_references_in_capture_lifted_program(0, &targets, &[callee]),
             Err(ProgramError::UnsupportedOperation { message })
-                if message == "cannot skip region 0 of `list.call` with reference inputs, outputs, or inherited captures",
+                if message == "cannot skip region 0 of `list.call` with reference inputs, outputs, or captured references",
         ));
     }
 
@@ -11349,11 +11490,7 @@ mod tests {
                     output_index: 0,
                 }],
             );
-            let result = program.partially_discharge_references_in_capture_lifted_program_with_skipped_regions(
-                0,
-                &targets,
-                &imported[..1],
-            );
+            let result = program.partially_discharge_references_in_capture_lifted_program(0, &targets, &imported[..1]);
             if has_live_call {
                 let result = result.unwrap();
                 let program = result.program();

@@ -254,19 +254,6 @@ impl Session {
             .with_target_identity(self.target()?)
     }
 
-    /// Lowers a standalone function program to StableHLO with `function_mesh = true` so a named mesh commits public
-    /// outputs just as [`CompilationDomain::lower`] does while supporting zero-input kernel programs.
-    #[inline]
-    pub(crate) fn lower_function_program(
-        &self,
-        program: &FlatProgram<Session>,
-        capture_count: usize,
-        options: &CompilationOptions,
-    ) -> Result<LoweredProgram, Error> {
-        self.lower_program_invocation(program, capture_count, options, None, true)?
-            .with_target_identity(self.target()?)
-    }
-
     /// Compiles a lowering through this session's client after resolving its runtime requirements, then derives the
     /// reusable execution metadata. A lowering without a target identity is rejected before anything is compiled.
     pub(crate) fn compile_program(&self, program: &LoweredProgram) -> Result<CompiledProgram, Error> {
@@ -482,7 +469,7 @@ impl Session {
     ///   - `function_mesh`: Whether the mesh of `options` is the mesh that the function of the program is compiled for
     ///     and runs on, rather than the devices of the inputs of an eager application, in which case a named mesh
     ///     commits the public outputs.
-    fn lower_program_invocation(
+    pub(crate) fn lower_program_invocation(
         &self,
         program: &FlatProgram<Session>,
         capture_count: usize,
@@ -597,12 +584,11 @@ impl Session {
             .map(RegionId::new)
             .filter(|region_id| !emitted_regions.contains(region_id))
             .collect::<Vec<_>>();
-        let discharged =
-            program.clone().partially_discharge_references_in_capture_lifted_program_with_skipped_regions(
-                capture_count,
-                &targets,
-                &skipped_regions,
-            )?;
+        let discharged = program.clone().partially_discharge_references_in_capture_lifted_program(
+            capture_count,
+            &targets,
+            &skipped_regions,
+        )?;
 
         // The backend verifier remains independent from core discharge and runs before boundary projection, partitioner
         // selection, or StableHLO construction. The reference scan runs first so a malformed artifact containing both a

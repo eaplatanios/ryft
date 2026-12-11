@@ -112,12 +112,11 @@ use ryft_core::{
     DimensionFromScalar, DimensionOperation, DimensionSize, DimensionType, DimensionValue, DiskCache, Domain,
     DomainTracer, EagerContext, EffectClass, EmptyRegionDriver, FlatProgram, ImportingContext, InputRegionProvenance,
     InterpretableOperation, LogicalMesh, MeshAxis, MeshAxisType, MeshContext, NamedAxes, NamedAxis,
-    NamedCompositeOperation, NestedTracingContext, Operation as CoreOperation, OperationPayloadProjection,
-    OperationProvider, Placeholder, Placement, ProcessIndex, ProgramBuilder, ProgramError, Provenance, ProvenanceScope,
-    Region, RegionDriver, RegionKey, RegionPlacementRequests, RegionRef, RegionRole, RequestedPlacement, ScanOperation,
-    Sharding, SpecializationCache, SpecializationCacheEntry, SpecializationCacheStatistics, TracingContext, Transform,
-    TransformArtifact, Type as CoreType, TypeError, Typed, TypedProgram, ValueProjection, Zero, ZeroOperation,
-    decode_logical_bytes,
+    NamedCompositeOperation, NestedTracingContext, Operation as CoreOperation, OperationProvider, Placeholder,
+    Placement, ProcessIndex, ProgramBuilder, ProgramError, Provenance, ProvenanceScope, Region, RegionDriver,
+    RegionKey, RegionPlacementRequests, RegionRef, RegionRole, RequestedPlacement, Sharding, SpecializationCache,
+    SpecializationCacheEntry, SpecializationCacheStatistics, TracingContext, Transform, TransformArtifact,
+    Type as CoreType, TypeError, Typed, TypedProgram, ValueProjection, Zero, ZeroOperation, decode_logical_bytes,
 };
 use ryft_kernels::KernelOperation;
 use ryft_pjrt::{Client, ClientOptions, Error as PjrtError, MemoryStatistics, Plugin};
@@ -1597,14 +1596,9 @@ impl Context for Session {
 
                         for instruction in region.instructions() {
                             let child_operation = instruction.operation();
-                            let custom_scan = self.lowering_rules().get(child_operation.name()).is_some()
-                                && child_operation.projected_payload::<ScanOperation<Type>>().is_some();
-
-                            if !custom_scan
-                                && child_operation.omits_regions(target_platform, self.lowering_rules(), || {
-                                    region.instruction_boundary_types(instruction)
-                                })
-                            {
+                            if child_operation.omits_regions(target_platform, self.lowering_rules(), || {
+                                region.instruction_boundary_types(instruction)
+                            }) {
                                 continue;
                             }
 

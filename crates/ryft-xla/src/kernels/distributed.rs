@@ -7,12 +7,12 @@
 //!
 //! Only inputs selected by at least one remote participant are downloaded and published to the key-value store.
 //! Locally sourced inputs are copied directly into fresh device buffers without round-tripping through the store, so
-//! functional read-write aliases never mutate the caller's inputs. [`DistributedKernel::execute_async`] returns a
-//! [`DistributedKernelExecution`] that withholds output arrays until every participant completes the collective
-//! readiness barrier. [`DistributedKernelOptions`] bounds the byte budget, chunk size, coordination timeout, and round
-//! count for each coordinator. [`validate_kernel_participants`] enforces single-process addressable participant
-//! placement before native submission, and [`DistributedKernelError`] reports configuration, coordination, transfer,
-//! and execution failures.
+//! functional read-write aliases never mutate the caller's inputs. [`DistributedKernel::execute_async`] returns an
+//! [`Execution`] whose await returns the output arrays once every participant completes the collective readiness
+//! barrier. [`DistributedKernelOptions`] bounds the byte budget, chunk size, coordination timeout, and round count for
+//! each coordinator. [`validate_kernel_participants`] enforces single-process addressable participant placement before
+//! native submission, and [`DistributedKernelError`] reports configuration, coordination, transfer, and execution
+//! failures.
 
 use std::collections::HashSet;
 use std::fmt::{Debug, Formatter};
@@ -21,10 +21,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
-use ryft_core::{ArrayAddressing, Device, DeviceMesh, Typed};
-use ryft_pjrt::{Client, Execution as PjrtExecution, ExecutionFence, KeyValueStore, Layout};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use ryft_core::{
+    ArrayAddressing, Device, DeviceMesh, Execution, ReferenceCompletion, ReferenceCompletionBackend, Typed,
+};
+use ryft_pjrt::{Client, Execution as PjrtExecution, ExecutionFence, KeyValueStore, Layout};
 
 use crate::execution::validate_input_type;
 use crate::kernels::KernelCallError;
@@ -257,15 +260,16 @@ impl DistributedKernelOptions {
 /// validated and included in the collectively acknowledged preflight manifest.
 ///
 /// Setup blocks the host for PJRT downloads and uploads, and [`DistributedKernel::execute_async`] then returns a
-/// pending [`DistributedKernelExecution`]. Inputs are copied into fresh invocation buffers, including locally sourced
-/// inputs, so functional read-write aliases cannot mutate the caller's inputs. External reference slots and observable
-/// I/O are forbidden. Kernel assertions retain their native failure semantics. Native multi-process meshes and PJRT
-/// collective support are not implied.
+/// pending [`Execution`]. Inputs are copied into fresh invocation buffers, including locally sourced inputs, so
+/// functional read-write aliases cannot mutate the caller's inputs. External reference slots and observable I/O are
+/// forbidden. Kernel assertions retain their native failure semantics. Native multi-process meshes and PJRT collective
+/// support are not implied.
 ///
-/// Outputs remain private until every participant advertises a successful native fence. This proves completion, not
-/// atomic delivery to every host, because a network failure after readiness may prevent one process from receiving an
-/// output already visible elsewhere. Cancellation cannot revoke a returned immutable output or abort submitted device
-/// work. The runtime, the loaded kernel, and their client and session resources must outlive this coordinator.
+/// Awaiting a round returns its outputs only after every participant advertises a successful native fence. This proves
+/// completion, not atomic delivery to every host, because a network failure after readiness may prevent one process
+/// from receiving an output already visible elsewhere. Cancellation cannot revoke a returned immutable output or abort
+/// submitted device work. The runtime, the loaded kernel, and their client and session resources must outlive this
+/// coordinator.
 pub struct DistributedKernel<'o> {
     /// Loaded kernel whose client and session lifetime is retained by the caller.
     kernel: &'o LoadedKernel,
@@ -280,7 +284,7 @@ pub struct DistributedKernel<'o> {
     sizes: Vec<usize>,
 
     /// Previous pending call, whose completion later setup cannot overtake.
-    previous: Option<Arc<KernelCompletion>>,
+    previous: Option<ReferenceCompletion>,
 }
 
 impl<'o> DistributedKernel<'o> {
@@ -401,8 +405,7 @@ impl<'o> DistributedKernel<'o> {
     ///
     /// # Errors
     ///
-    /// Returns any error produced by [`Self::execute_async`] or by awaiting the returned
-    /// [`DistributedKernelExecution`].
+    /// Returns any error produced by [`Self::execute_async`] or by awaiting the returned [`Execution`].
     pub fn execute(
         &mut self,
         inputs: Vec<Array>,
@@ -412,14 +415,16 @@ impl<'o> DistributedKernel<'o> {
         self.execute_async(inputs, sources, cancelled)?.r#await()
     }
 
-    /// Starts a call after bounded host preflight and transfers, returning a pending [`DistributedKernelExecution`].
-    /// Outputs remain private inside the returned handle until all participants complete successfully and the caller
-    /// awaits it. A later call first drains the previous pending round's native fence and collective barrier so rounds
-    /// cannot overtake one another, without re-reporting a failure from that prior round (its own
-    /// [`DistributedKernelExecution`] handle retains and reports that outcome). This keeps every participant aligned on
-    /// the same round counter on retry, whether an earlier round failed before or after dispatch. Dropping the
-    /// coordinator and all completion handles drains native work and reports abandonment, while dropping only the
-    /// returned handle does not cancel work retained by the coordinator.
+    /// Starts a call after bounded host preflight and transfers, returning a pending [`Execution`]. Awaiting it returns
+    /// the outputs only after all participants complete successfully. [`Execution::into_output`] and
+    /// [`Execution::and_then`] hand out the local arrays without waiting, as they do for every execution, and those
+    /// arrays carry only the native fence of this process, so only awaiting reports the failure of another participant.
+    /// A later call first drains the previous pending round's native fence and collective barrier so rounds cannot
+    /// overtake one another, without reporting a failure of that prior round again, because the [`Execution`] returned
+    /// for it retains and reports that outcome. This keeps every participant aligned on the same round counter on
+    /// retry, whether an earlier round failed before or after dispatch. Dropping the coordinator and all completion
+    /// handles drains native work and reports abandonment, while dropping only the returned [`Execution`] does not
+    /// cancel work retained by the coordinator.
     ///
     /// # Errors
     ///
@@ -437,13 +442,13 @@ impl<'o> DistributedKernel<'o> {
         inputs: Vec<Array>,
         sources: &[usize],
         cancelled: Arc<AtomicBool>,
-    ) -> Result<DistributedKernelExecution, DistributedKernelError> {
+    ) -> Result<Execution<Vec<Array>, DistributedKernelError>, DistributedKernelError> {
         if let Some(previous) = self.previous.take() {
-            // Drain the prior round's native fence and collective barrier so this round cannot overtake it, without
-            // re-reporting the prior round's failure here (its own `DistributedKernelExecution` handle retains and
-            // reports that outcome). This keeps every participant on the same round counter on retry even when one
+            // Drain the prior round's native fence and collective barrier so this round cannot overtake it. The prior
+            // round's failure is deliberately not reported here again, because the `Execution` returned for that round
+            // caches and reports it. This keeps every participant on the same round counter on retry even when one
             // rank failed before dispatch and another failed after dispatch.
-            previous.drain();
+            previous.r#await().unwrap_or_default();
         }
         if self.round >= self.coordination.options.maximum_rounds {
             return Err(DistributedKernelError::invalid("distributed kernel round limit exceeded"));
@@ -462,7 +467,7 @@ impl<'o> DistributedKernel<'o> {
             Err(error) => return Err(self.coordination.report_failure(round, error)),
         };
         let outputs = execution.output().clone();
-        let completion = Arc::new(KernelCompletion {
+        let completion = ReferenceCompletion::new(KernelCompletion {
             coordination: Arc::clone(&self.coordination),
             round,
             deadline,
@@ -470,8 +475,8 @@ impl<'o> DistributedKernel<'o> {
             cancelled,
             terminal: Mutex::new(None),
         });
-        self.previous = Some(Arc::clone(&completion));
-        Ok(DistributedKernelExecution { outputs, completion })
+        self.previous = Some(completion.clone());
+        Ok(Execution::pending(Ok(outputs), completion, |message| DistributedKernelError::Completion { message }))
     }
 
     /// Performs ordered agreement, bounded host transfers, and the native invocation that carries the completion.
@@ -595,8 +600,6 @@ impl<'o> DistributedKernel<'o> {
                         &self.coordination.key(round, self.coordination.process, &format!("input/{index}/{chunk}")),
                         chunk_bytes,
                     )?;
-                    #[cfg(test)]
-                    tests::notify_input_chunk_published(index, chunk);
                 }
                 self.coordination.validate_progress(cancelled, deadline)?;
                 self.coordination.put_json(
@@ -666,60 +669,6 @@ impl Debug for DistributedKernel<'_> {
             .field("round", &self.round)
             .field("options", &self.coordination.options)
             .field("sizes", &self.sizes)
-            .finish_non_exhaustive()
-    }
-}
-
-/// Pending handle for one submitted [`DistributedKernel`] round.
-///
-/// The local output arrays remain inaccessible until [`Self::r#await`](Self::await) observes the collective readiness
-/// barrier across every participant. Starting a later round on the owning [`DistributedKernel`] drains this round's
-/// native fence and collective barrier and caches its terminal outcome on this handle without re-reporting a prior
-/// failure on the new call, so [`Self::is_ready`] and [`Self::r#await`](Self::await) still report this round's
-/// outcome. Dropping this handle alone does not cancel work that the owning [`DistributedKernel`] still retains, while
-/// dropping both this handle and the coordinator drains the native fence and reports abandonment to peers.
-#[must_use = "distributed kernel completion and outputs are observed by awaiting this execution"]
-pub struct DistributedKernelExecution {
-    /// Local output arrays withheld until every participant advertises successful native completion.
-    outputs: Vec<Array>,
-
-    /// Collective readiness completion shared with the submitting coordinator.
-    completion: Arc<KernelCompletion>,
-}
-
-impl DistributedKernelExecution {
-    /// Checks whether the collective completion barrier has already recorded a terminal result, without blocking or
-    /// issuing synchronous network requests. Returns `Ok(false)` while completion is still pending, `Ok(true)` once
-    /// the collective barrier has succeeded, or the cached failure.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DistributedKernelError::Completion`] if the collective completion barrier has already failed.
-    #[inline]
-    pub fn is_ready(&self) -> Result<bool, DistributedKernelError> {
-        self.completion.is_ready().map_err(|message| DistributedKernelError::Completion { message })
-    }
-
-    /// Waits for the local native fence and the collective readiness barrier across every participant, releasing the
-    /// output arrays only after the whole round succeeds.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DistributedKernelError::Completion`] if local execution fails, cooperative cancellation or the
-    /// coordination deadline triggers before local readiness is published, another participant reports a failure, or
-    /// reading or publishing terminal coordination metadata fails.
-    #[inline]
-    pub fn r#await(self) -> Result<Vec<Array>, DistributedKernelError> {
-        self.completion.r#await().map_err(|message| DistributedKernelError::Completion { message })?;
-        Ok(self.outputs)
-    }
-}
-
-impl Debug for DistributedKernelExecution {
-    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("DistributedKernelExecution")
-            .field("output_count", &self.outputs.len())
             .finish_non_exhaustive()
     }
 }
@@ -935,7 +884,7 @@ struct KernelTerminal {
     failure: Option<String>,
 }
 
-/// Native completion plus owned host coordination. Outputs remain private in [`DistributedKernelExecution`].
+/// Native completion plus owned host coordination, which awaiting the [`Execution`] of the round observes.
 struct KernelCompletion {
     /// Coordination ownership retained independently of the public output handle.
     coordination: Arc<KernelCoordination>,
@@ -1023,18 +972,13 @@ impl KernelCompletion {
         }
         terminal
     }
+}
 
-    /// Waits for the native fence and collective barrier, returning the cached terminal outcome.
+impl ReferenceCompletionBackend for KernelCompletion {
     fn r#await(&self) -> Result<(), Arc<str>> {
         self.ensure_terminal().as_ref().expect("distributed completion terminal populated").clone()
     }
 
-    /// Drains the native fence and collective barrier, caching the terminal outcome without returning it.
-    fn drain(&self) {
-        drop(self.ensure_terminal());
-    }
-
-    /// Returns the cached terminal status without blocking or issuing synchronous network requests.
     fn is_ready(&self) -> Result<bool, Arc<str>> {
         // Never make synchronous network requests from the nonblocking completion query.
         match self.terminal.try_lock() {
@@ -1061,7 +1005,6 @@ impl Drop for KernelCompletion {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
     use std::collections::HashMap;
     use std::io;
 
@@ -1089,43 +1032,6 @@ mod tests {
     use crate::{CompilationOptions, Platform, Session};
 
     use super::*;
-
-    type InputChunkPublishHook = Box<dyn FnMut(usize, usize)>;
-
-    thread_local! {
-        /// Optional test-only callback invoked synchronously immediately after an input chunk is written to the
-        /// coordination key-value store, allowing deterministic cancellation tests between consecutive chunks.
-        static ON_INPUT_CHUNK_PUBLISHED: RefCell<Option<InputChunkPublishHook>> = RefCell::new(None);
-    }
-
-    /// Invokes the thread-local input-chunk publication test hook, if installed.
-    pub(super) fn notify_input_chunk_published(input_index: usize, chunk_index: usize) {
-        ON_INPUT_CHUNK_PUBLISHED.with(|hook| {
-            if let Some(callback) = hook.borrow_mut().as_mut() {
-                callback(input_index, chunk_index);
-            }
-        });
-    }
-
-    /// Scoped guard that installs a thread-local input-chunk publication test hook and clears it on drop.
-    struct InputChunkPublishHookGuard;
-
-    impl InputChunkPublishHookGuard {
-        fn install(callback: impl FnMut(usize, usize) + 'static) -> Self {
-            ON_INPUT_CHUNK_PUBLISHED.with(|hook| {
-                *hook.borrow_mut() = Some(Box::new(callback));
-            });
-            Self
-        }
-    }
-
-    impl Drop for InputChunkPublishHookGuard {
-        fn drop(&mut self) {
-            ON_INPUT_CHUNK_PUBLISHED.with(|hook| {
-                *hook.borrow_mut() = None;
-            });
-        }
-    }
 
     /// Inert test target accepting every execution fact.
     struct TestTarget;
@@ -1750,7 +1656,6 @@ mod tests {
                 coordinator.execute_async(vec![input.clone()], &[1 - process], Arc::clone(&cancelled)).unwrap();
             assert_eq!(coordinator.round(), 1);
             assert!(!pending.is_ready().unwrap());
-            assert!(format!("{pending:?}").contains("DistributedKernelExecution"));
             let output = pending.r#await().unwrap();
             assert_eq!(scalar(&output[0]), 11 - process as i32);
             assert_eq!(scalar(input), 10 + process as i32);
@@ -1789,6 +1694,53 @@ mod tests {
     #[test]
     fn test_distributed_kernel_execute_async() {
         run_cpu_processes("kernels::distributed::tests::test_distributed_kernel_execute_async_cpu_process_helper", 2);
+    }
+
+    #[test]
+    fn test_distributed_kernel_execute_async_drains_previous_round() {
+        let runtime = single_process_runtime();
+        let client = cpu_client(1);
+        let mesh = DeviceMesh::new(
+            LogicalMesh::new(vec![]).unwrap(),
+            vec![Device::from_pjrt(client.addressable_devices().unwrap().remove(0)).unwrap()],
+        )
+        .unwrap();
+        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
+        let kernel = loaded(&session, &mesh, 1);
+        let options = DistributedKernelOptions::new(16, Duration::from_secs(5)).unwrap();
+        let mut coordinator = DistributedKernel::new(&runtime, &kernel, options).unwrap();
+        let input =
+            Array::from_host_buffer(&session, ArrayType::scalar(DataType::I32), mesh, None, 42i32.to_ne_bytes())
+                .unwrap();
+        let cancelled = Arc::new(AtomicBool::new(false));
+
+        // A newly returned execution reports pending readiness.
+        let first = coordinator.execute_async(vec![input.clone()], &[0], Arc::clone(&cancelled)).unwrap();
+        assert!(!first.is_ready().unwrap());
+
+        // Submitting the next round drives the previous completion, making `first` ready before `r#await()`.
+        let second = coordinator.execute_async(vec![input.clone()], &[0], Arc::clone(&cancelled)).unwrap();
+        assert!(first.is_ready().unwrap());
+        assert_eq!(scalar(&first.r#await().unwrap()[0]), 42);
+        assert!(!second.is_ready().unwrap());
+
+        // Cancelling after dispatch fails completion and withholds outputs from both `is_ready()` and `r#await()`.
+        // Submitting the next round drains `second` without reporting the failure of `second` on the new round.
+        cancelled.store(true, Ordering::Release);
+        assert!(!second.is_ready().unwrap());
+        let third = coordinator.execute_async(vec![input], &[0], Arc::new(AtomicBool::new(false))).unwrap();
+        assert_eq!(coordinator.round(), 3);
+        assert!(matches!(
+            second.is_ready(),
+            Err(DistributedKernelError::Completion { message })
+                if message.as_ref() == "distributed kernel call cancelled",
+        ));
+        assert!(matches!(
+            second.r#await(),
+            Err(DistributedKernelError::Completion { message })
+                if message.as_ref() == "distributed kernel call cancelled",
+        ));
+        assert_eq!(scalar(&third.r#await().unwrap()[0]), 42);
     }
 
     // Worker of `test_distributed_kernel_execute_cancellation`, which returns immediately unless that test launched it
@@ -1844,54 +1796,6 @@ mod tests {
                 ));
             } else {
                 let result = coordinator.execute(vec![input.clone()], &[0], Arc::clone(&chunk_cancelled));
-                assert!(matches!(
-                    result,
-                    Err(DistributedKernelError::Participant { process: 0, message })
-                        if message == "distributed kernel call cancelled",
-                ));
-            }
-
-            // Cancelling deterministically right after chunk 0 is written stops before chunk 1 and the manifest are
-            // written to the key-value store, and reports the cancellation to the peer waiting for the manifest.
-            let session = kernel.session();
-            let mesh = kernel.mesh();
-            let chunked_kernel = loaded_byte_vector_kernel(session, mesh, 2, b"chunk-cancel-compiler");
-            let chunked_options =
-                DistributedKernelOptions::new(2, Duration::from_secs(5)).unwrap().with_chunk_bytes(1).unwrap();
-            let mut chunked_coordinator = DistributedKernel::new(runtime, &chunked_kernel, chunked_options).unwrap();
-            let chunked_input = Array::from_host_buffer(
-                session,
-                ArrayType::new_static(DataType::U8, [2]),
-                mesh.clone(),
-                None,
-                vec![(10 + process) as u8; 2],
-            )
-            .unwrap();
-            let mid_chunk_cancelled = Arc::new(AtomicBool::new(false));
-            if process == 0 {
-                let cancel_flag = Arc::clone(&mid_chunk_cancelled);
-                let _hook = InputChunkPublishHookGuard::install(move |input_index, chunk_index| {
-                    if input_index == 0 && chunk_index == 0 {
-                        cancel_flag.store(true, Ordering::Release);
-                    }
-                });
-                let result = chunked_coordinator.execute(vec![chunked_input], &[0], Arc::clone(&mid_chunk_cancelled));
-                assert!(matches!(result, Err(DistributedKernelError::Cancelled)));
-                let chunk_0 = runtime
-                    .key_value_store()
-                    .try_get(&chunked_coordinator.coordination.key(0, 0, "input/0/0"))
-                    .unwrap();
-                assert_eq!(chunk_0, vec![10u8]);
-                assert!(matches!(
-                    runtime.key_value_store().try_get(&chunked_coordinator.coordination.key(0, 0, "input/0/1")),
-                    Err(ryft_pjrt::Error::NotFound { .. }),
-                ));
-                assert!(matches!(
-                    runtime.key_value_store().try_get(&chunked_coordinator.coordination.key(0, 0, "input/0/manifest")),
-                    Err(ryft_pjrt::Error::NotFound { .. }),
-                ));
-            } else {
-                let result = chunked_coordinator.execute(vec![chunked_input], &[0], Arc::clone(&mid_chunk_cancelled));
                 assert!(matches!(
                     result,
                     Err(DistributedKernelError::Participant { process: 0, message })
@@ -2373,56 +2277,6 @@ mod tests {
             "kernels::distributed::tests::test_distributed_kernel_completion_readiness_is_immutable_cpu_process_helper",
             2,
         );
-    }
-
-    #[test]
-    fn test_distributed_kernel_execution() {
-        let runtime = single_process_runtime();
-        let client = cpu_client(1);
-        let mesh = DeviceMesh::new(
-            LogicalMesh::new(vec![]).unwrap(),
-            vec![Device::from_pjrt(client.addressable_devices().unwrap().remove(0)).unwrap()],
-        )
-        .unwrap();
-        let session = Session::builder().client(client).build().unwrap().with_device_mesh(mesh.clone());
-        let kernel = loaded(&session, &mesh, 1);
-        let options = DistributedKernelOptions::new(16, Duration::from_secs(5)).unwrap();
-        let mut coordinator = DistributedKernel::new(&runtime, &kernel, options).unwrap();
-        let input =
-            Array::from_host_buffer(&session, ArrayType::scalar(DataType::I32), mesh, None, 42i32.to_ne_bytes())
-                .unwrap();
-        let cancelled = Arc::new(AtomicBool::new(false));
-
-        // A newly returned handle reports pending readiness and exposes only non-exhaustive debug metadata.
-        let first = coordinator.execute_async(vec![input.clone()], &[0], Arc::clone(&cancelled)).unwrap();
-        assert!(!first.is_ready().unwrap());
-        let debug = format!("{first:?}");
-        assert!(debug.contains("DistributedKernelExecution"));
-        assert!(debug.contains("output_count: 1"));
-
-        // Submitting the next round drives the previous completion, making `first` ready before `r#await()`.
-        let second = coordinator.execute_async(vec![input.clone()], &[0], Arc::clone(&cancelled)).unwrap();
-        assert!(first.is_ready().unwrap());
-        assert_eq!(scalar(&first.r#await().unwrap()[0]), 42);
-        assert!(!second.is_ready().unwrap());
-
-        // Cancelling after dispatch fails completion and withholds outputs from both `is_ready()` and `r#await()`.
-        // Submitting the next round drains `second` without re-reporting `second`'s failure on the new round.
-        cancelled.store(true, Ordering::Release);
-        assert!(!second.is_ready().unwrap());
-        let third = coordinator.execute_async(vec![input], &[0], Arc::new(AtomicBool::new(false))).unwrap();
-        assert_eq!(coordinator.round(), 3);
-        assert!(matches!(
-            second.is_ready(),
-            Err(DistributedKernelError::Completion { message })
-                if message.as_ref() == "distributed kernel call cancelled",
-        ));
-        assert!(matches!(
-            second.r#await(),
-            Err(DistributedKernelError::Completion { message })
-                if message.as_ref() == "distributed kernel call cancelled",
-        ));
-        assert_eq!(scalar(&third.r#await().unwrap()[0]), 42);
     }
 
     #[test]

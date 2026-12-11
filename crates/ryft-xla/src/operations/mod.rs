@@ -2348,7 +2348,7 @@ mod tests {
         // The partial discharge entry point that handles captures resolves the body's capture constant even when its
         // allocation is preserved. The scan retains its reference access and gains a carry of reference type that binds
         // the rebuilt body's capture without turning it into state.
-        let preserved = program.clone().partially_discharge_references_in_capture_lifted_program(1, &[]).unwrap();
+        let preserved = program.clone().partially_discharge_references_in_capture_lifted_program(1, &[], &[]).unwrap();
         assert!(preserved.external_reference_bindings().is_empty());
         assert!(preserved.program().entry_region_ref().contains_references_in_closure());
         let Operation::Scan(scan) = preserved.program().entry_region_ref().instructions()[0].operation() else {
@@ -2362,7 +2362,7 @@ mod tests {
         let selected = ReferenceDischargeResult::try_from(
             program
                 .clone()
-                .partially_discharge_references_in_capture_lifted_program(1, targets.as_slice())
+                .partially_discharge_references_in_capture_lifted_program(1, targets.as_slice(), &[])
                 .unwrap(),
         )
         .unwrap();

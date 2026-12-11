@@ -2573,7 +2573,7 @@ mod tests {
     use crate::operations::composites::operations::tests::{
         ArrayContext, ConvertedProgram, IrDefinition, IrTracer, ir_custom_rule_program,
     };
-    use crate::operations::composites::rules::{CustomRuleRegistration, LiftedCustomRules};
+    use crate::operations::composites::rules::{CustomRuleRegistration, LiftedCustomRules, NamedComposite};
     use crate::operations::composites::tests::{
         MemberDefinition, RuleCounters, TestContext, TestDefinition, TestRegistration, call_jvp, cube_definition,
         cube_program, custom_rule_program, member_cube_definition, named_cube_definition, ownership_probe,
@@ -4456,6 +4456,74 @@ mod tests {
             .trim_end(),
         );
         assert_eq!(counters.counts(), (1, 0, 0));
+    }
+
+    #[test]
+    fn test_composite_key() {
+        // Returns the key of the composite call that is the only instruction of each program below.
+        let key = |program: &ConvertedProgram| match program.instructions()[0].operation() {
+            ArrayIrOperation::Composite(operation) => operation.key().cloned(),
+            operation => panic!("expected a composite call but found `{operation}`"),
+        };
+
+        // The primal `f(x) = 2x` keeps local reference state.
+        let primal = {
+            let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+            let x = builder.add_input(ArrayType::scalar(DataType::F32).into());
+            let state = builder.add_instruction(ReferenceNewOperation::new(), Vec::new(), vec![x], None).unwrap()[0];
+            builder
+                .add_instruction(ReferenceAddUpdateOperation::new(), Vec::new(), vec![state, x], None)
+                .unwrap();
+            let output =
+                builder.add_instruction(ReferenceReadOperation::new(), Vec::new(), vec![state], None).unwrap()[0];
+            builder
+                .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
+                    vec![output],
+                    vec![Placeholder],
+                    vec![Placeholder],
+                )
+                .unwrap()
+        };
+
+        // A call of a definition with a named composite has the key of that named composite.
+        let composite_key = CompositeKey::new("ryft.tests.composite_key", 1);
+        let named = CustomRuleRegistration::new(
+            IrDefinition::new("doubled").with_reference_discharge().with_named_composite(NamedComposite::new(
+                composite_key.clone(),
+                |input_types: &[ArrayIrType]| Ok(input_types.to_vec()),
+                |inputs: &[IrTracer]| {
+                    let state = inputs[0].reference_new()?;
+                    state.add_update(&inputs[0])?;
+                    Ok(vec![state.read()?])
+                },
+            )),
+        );
+        let program = ir_custom_rule_program(&named, 0, primal.clone());
+        assert_eq!(key(&program), Some(composite_key.clone()));
+
+        // Reference discharge removes only the local reference state of the call and keeps its boundary and semantics,
+        // so the discharged call keeps its key and a backend may still replace it by that key.
+        let discharged = program.discharge_references(0).unwrap().into_program_without_external_references().unwrap();
+        assert_eq!(
+            discharged.to_string(),
+            indoc! {"
+                lambda %0:f32[] .
+                let %1:f32[] = composite [key=\"ryft.tests.composite_key.v1\", discharged=true] %0 [
+                    primal={
+                        lambda %0:f32[] .
+                        let %1:f32[] = add %0 %0
+                        in (%1)
+                    },
+                ]
+                in (%1)
+            "}
+            .trim_end(),
+        );
+        assert_eq!(key(&discharged), Some(composite_key));
+
+        // A call of a definition without a named composite has no key.
+        let unnamed = CustomRuleRegistration::new(IrDefinition::new("doubled").with_reference_discharge());
+        assert_eq!(key(&ir_custom_rule_program(&unnamed, 0, primal)), None);
     }
 
     #[test]

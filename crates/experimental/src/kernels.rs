@@ -964,8 +964,11 @@ fn execute_aot_case(
                 "semantic_digest": report.semantic_digest(),
                 "configuration_digest": report.configuration_digest(),
                 "execution_digest": hex::encode(Sha256::digest(facts.configuration_key().unwrap())),
-                "environment": format!("{backend}; {environment}; host={}/{}; fixed-f32-add-64; ordinary-cache; iterations={iterations}",
-                    std::env::consts::OS, std::env::consts::ARCH),
+                "environment": format!(
+                    "{backend}; {environment}; host={}/{}; fixed-f32-add-64; ordinary-cache; iterations={iterations}",
+                    std::env::consts::OS,
+                    std::env::consts::ARCH,
+                ),
                 "methodology": concat!(
                     "one completed warmup; per-process upper median of host completion/readback/oracle samples; ",
                     "one lowering and compile-or-cache sample per process",
@@ -2474,6 +2477,41 @@ mod cutile {
             vec![Array::vector(vec![0i32, 1, -1, i32::MIN, i32::MAX]).unwrap()],
             Array::vector(vec![false, true, true, true, true]).unwrap(),
         ));
+        let f16_fp8_inputs = [0.0f32, 464.0, 465.0, 61440.0, -61440.0, f32::INFINITY, f32::NAN]
+            .into_iter()
+            .map(f16::from_f32)
+            .collect::<Vec<_>>();
+        cases.push(operation_case(
+            "f16_to_f8e5m2_overflow",
+            ArrayOperation::ConvertElementType(ConvertElementTypeOperation::new(DataType::F8E5M2, false)),
+            vec![Array::vector(f16_fp8_inputs.clone()).unwrap()],
+            Array::vector(f16_fp8_inputs.iter().map(|&value| f8e5m2::from_f32(value.to_f32()).unwrap()).collect())
+                .unwrap(),
+        ));
+        let bf16_fp8_inputs = [0.0f32, 464.0, 468.0, -468.0, f32::NEG_INFINITY, f32::NAN]
+            .into_iter()
+            .map(bf16::from_f32)
+            .collect::<Vec<_>>();
+        cases.push(operation_case(
+            "bf16_to_f8e4m3fn_overflow",
+            ArrayOperation::ConvertElementType(ConvertElementTypeOperation::new(DataType::F8E4M3FN, false)),
+            vec![Array::vector(bf16_fp8_inputs.clone()).unwrap()],
+            Array::vector(bf16_fp8_inputs.iter().map(|&value| f8e4m3fn::from_f32(value.to_f32()).unwrap()).collect())
+                .unwrap(),
+        ));
+        let atomic_inputs = (0..384).map(|index| (index % 13) as f32 - 6.0).collect::<Vec<_>>();
+        let atomic_expected = 10.0f32 + atomic_inputs.iter().sum::<f32>();
+        cases.push(KernelCase {
+            name: "parallel_sum_atomic_f32",
+            definition: parallel_sum::definition(
+                &ArrayType::new_static(DataType::F32, [384]),
+                &ArrayType::scalar(DataType::F32),
+            )
+            .unwrap(),
+            inputs: vec![Array::vector(atomic_inputs).unwrap(), Array::scalar(10.0f32).unwrap()],
+            expected: Array::scalar(atomic_expected).unwrap(),
+            comparison: Comparison::ExactBits,
+        });
         cases
     }
 

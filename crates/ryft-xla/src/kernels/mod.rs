@@ -106,7 +106,8 @@
 //! [`DistributedKernel::execute_async`] blocks for preflight and host transfers before submission, then returns an
 //! execution handle that retains the runtime and native fence. Awaiting the handle drives the distributed readiness
 //! barrier. Readiness queries report cached terminal results. [`DistributedKernel::execute`] submits and awaits the
-//! same path. Outputs stay private until all participants advertise successful native completion. A network failure
+//! same path. Awaiting returns the outputs only after all participants advertise successful native completion, while
+//! taking them from the handle without awaiting does not report the failure of another participant. A network failure
 //! after readiness can still prevent a participant from receiving its outputs.
 //!
 //! Use a trusted runtime service and cooperative participants. The key-value store allocates returned values before
@@ -145,8 +146,7 @@ pub mod tuning;
 
 pub use aot::{KernelAotBundle, KernelAotError, KernelCompilationReport, LoadedKernel};
 pub use distributed::{
-    DistributedKernel, DistributedKernelError, DistributedKernelExecution, DistributedKernelOptions,
-    validate_kernel_participants,
+    DistributedKernel, DistributedKernelError, DistributedKernelOptions, validate_kernel_participants,
 };
 pub use staging::{
     KernelCompilerBinding, KernelDeviceFacts, KernelExecutionFacts, KernelExtension, KernelOperation, KernelTarget,
