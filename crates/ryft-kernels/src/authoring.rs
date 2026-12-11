@@ -2069,13 +2069,13 @@ mod tests {
     }
 
     impl KernelExtension for DummyExtension {
-        fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
-            Ok(KernelExtensionMemorySemantics::Synchronous)
-        }
-
         fn semantic_key(&self, identity: &mut dyn FnMut(&DimensionVariable) -> usize) -> Result<Vec<u8>, TypeError> {
             let _ = identity;
             Ok(b"dummy\0".to_vec())
+        }
+
+        fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
+            Ok(KernelExtensionMemorySemantics::Synchronous)
         }
     }
 

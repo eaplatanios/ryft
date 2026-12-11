@@ -390,28 +390,6 @@ impl ReferenceAccessOperation for TmemOperation {
 }
 
 impl KernelExtension for TmemOperation {
-    fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
-        Ok(match self {
-            Self::AllocateScales { .. } | Self::Allocate { .. } => {
-                KernelExtensionMemorySemantics::Allocation { output_index: 0 }
-            }
-            Self::CopyScales | Self::MmaBlockScaled { .. } | Self::MmaNvfp4 { .. } | Self::Mma { .. } => {
-                KernelExtensionMemorySemantics::Asynchronous {
-                    completion_output_index: 0,
-                    protocol: TMEM_COMPLETION_PROTOCOL,
-                }
-            }
-            Self::Commit => {
-                KernelExtensionMemorySemantics::Commit { completion_input_index: 0, protocol: TMEM_COMPLETION_PROTOCOL }
-            }
-            Self::Wait => {
-                KernelExtensionMemorySemantics::Wait { completion_input_index: 0, protocol: TMEM_COMPLETION_PROTOCOL }
-            }
-            Self::Load => KernelExtensionMemorySemantics::Synchronous,
-            Self::Release => KernelExtensionMemorySemantics::Release { input_index: 0 },
-        })
-    }
-
     fn semantic_key(&self, _identity: &mut dyn FnMut(&DimensionVariable) -> usize) -> Result<Vec<u8>, TypeError> {
         let mut key = b"ryft-mosaic.gpu.tmem.v2\0".to_vec();
         match self {
@@ -440,6 +418,28 @@ impl KernelExtension for TmemOperation {
             Self::Release => key.push(5),
         }
         Ok(key)
+    }
+
+    fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
+        Ok(match self {
+            Self::AllocateScales { .. } | Self::Allocate { .. } => {
+                KernelExtensionMemorySemantics::Allocation { output_index: 0 }
+            }
+            Self::CopyScales | Self::MmaBlockScaled { .. } | Self::MmaNvfp4 { .. } | Self::Mma { .. } => {
+                KernelExtensionMemorySemantics::Asynchronous {
+                    completion_output_index: 0,
+                    protocol: TMEM_COMPLETION_PROTOCOL,
+                }
+            }
+            Self::Commit => {
+                KernelExtensionMemorySemantics::Commit { completion_input_index: 0, protocol: TMEM_COMPLETION_PROTOCOL }
+            }
+            Self::Wait => {
+                KernelExtensionMemorySemantics::Wait { completion_input_index: 0, protocol: TMEM_COMPLETION_PROTOCOL }
+            }
+            Self::Load => KernelExtensionMemorySemantics::Synchronous,
+            Self::Release => KernelExtensionMemorySemantics::Release { input_index: 0 },
+        })
     }
 }
 

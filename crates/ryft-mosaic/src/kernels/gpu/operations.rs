@@ -251,20 +251,6 @@ impl ReferenceAccessOperation for GpuOperation {
 }
 
 impl KernelExtension for GpuOperation {
-    fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
-        match self {
-            Self::Tmem(operation) => operation.memory_semantics(),
-            _ => Ok(KernelExtensionMemorySemantics::Synchronous),
-        }
-    }
-
-    fn replay_cost(&self) -> Option<usize> {
-        match self {
-            Self::Tmem(operation) => operation.replay_cost(),
-            _ => None,
-        }
-    }
-
     fn semantic_key(&self, identity: &mut dyn FnMut(&DimensionVariable) -> usize) -> Result<Vec<u8>, TypeError> {
         match self {
             Self::Tmem(operation) => operation.semantic_key(identity),
@@ -279,6 +265,20 @@ impl KernelExtension for GpuOperation {
                 key.push(u8::from(*tensor_scale));
                 Ok(key)
             }
+        }
+    }
+
+    fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
+        match self {
+            Self::Tmem(operation) => operation.memory_semantics(),
+            _ => Ok(KernelExtensionMemorySemantics::Synchronous),
+        }
+    }
+
+    fn replay_cost(&self) -> Option<usize> {
+        match self {
+            Self::Tmem(operation) => operation.replay_cost(),
+            _ => None,
         }
     }
 }

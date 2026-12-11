@@ -176,8 +176,6 @@ impl Display for KernelExtensionCompletionProtocol {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Family of extra operations that a kernel body may use in addition to the portable ones. Every target shares the
 /// portable operations of [`KernelOperation`]. An adapter (i.e., the code that compiles kernels for one specific
 /// target) implements this trait when its target has instructions that the portable operations cannot express, such
@@ -191,13 +189,13 @@ impl Display for KernelExtensionCompletionProtocol {
 ///
 ///   - The [`Operation`] and [`ReferenceAccessOperation`] supertraits give the name of the operation, the types of its
 ///     outputs, and the references that it reads and writes.
+///   - [`semantic_key`](Self::semantic_key) encodes the operation exactly, so that two kernels have the same identity
+///     only when their extension operations are the same.
 ///   - [`memory_semantics`](Self::memory_semantics) says when those reads and writes take effect (e.g., immediately, or
 ///     only once a later wait completes) and whether the operation allocates or releases memory. The verifier uses it
 ///     to check that memory is initialized before it is read and that asynchronous work is completed.
 ///   - [`replay_cost`](Self::replay_cost) bounds the work of interpreting the operation on the host, which
 ///     [`KernelDefinition::interpret_interleavings`] needs in order to explore execution orders.
-///   - [`semantic_key`](Self::semantic_key) encodes the operation exactly, so that two kernels have the same identity
-///     only when their extension operations are the same.
 ///
 /// The defaults of these functions are conservative. An operation that does not override one of them is rejected by
 /// whatever needs that description, instead of being assumed safe. An extension whose kernels should also run in the
@@ -215,6 +213,29 @@ impl Display for KernelExtensionCompletionProtocol {
 pub trait KernelExtension:
     'static + ReferenceAccessOperation<Type = ArrayIrType, Transform = ArrayReferenceTransform>
 {
+    /// Returns an exact, versioned encoding of this operation's semantic payload. The encoding must include
+    /// an unambiguous owner namespace and schema version, every instruction mode and semantic option, and exact
+    /// floating-point bits. It must not depend on diagnostic formatting or addresses. Inputs, results, regions, and
+    /// their types are encoded by the enclosing kernel. An implementation encodes every type identity that it stores
+    /// as the index that `identity` returns for it, and never by its nominal name. The enclosing kernel numbers the
+    /// identities of the whole kernel through that function in order of occurrence and records their bounds, so equal
+    /// identities receive equal indices, including identities that appear nowhere else in the kernel. Unsupported
+    /// payloads fail explicitly, and implementing this function does not enable source deserialization.
+    ///
+    /// # Parameters
+    ///
+    ///   - `identity`: Assigns a zero-based canonical index within the enclosing kernel to each [`DimensionVariable`]
+    ///     that this operation's payload references.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`TypeError`] when this extension operation provides no exact semantic identity encoding for its
+    /// payload.
+    fn semantic_key(&self, identity: &mut dyn FnMut(&DimensionVariable) -> usize) -> Result<Vec<u8>, TypeError> {
+        let _ = identity;
+        Err(TypeError::invalid(format!("kernel extension `{}` has no exact semantic identity contract", self.name())))
+    }
+
     /// Returns the checked initialization timing and lifetime contract for this operation. The verifier checks
     /// consistency with canonical effects, output referents, and completion token types. Nested extension regions are
     /// not admitted by this contract. Unimplemented classifications fail conservatively.
@@ -240,34 +261,10 @@ pub trait KernelExtension:
     fn replay_cost(&self) -> Option<usize> {
         None
     }
-
-    /// Returns an exact, versioned encoding of this operation's semantic payload. The encoding must include
-    /// an unambiguous owner namespace and schema version, every instruction mode and semantic option, and exact
-    /// floating-point bits. It must not depend on diagnostic formatting or addresses. Inputs, results, regions, and
-    /// their types are encoded by the enclosing kernel. An implementation encodes every type identity that it stores
-    /// as the index that `identity` returns for it, and never by its nominal name. The enclosing kernel numbers the
-    /// identities of the whole kernel through that function in order of occurrence and records their bounds, so equal
-    /// identities receive equal indices, including identities that appear nowhere else in the kernel. Unsupported
-    /// payloads fail explicitly, and implementing this function does not enable source deserialization.
-    ///
-    /// # Parameters
-    ///
-    ///   - `identity`: Assigns a zero-based canonical index within the enclosing kernel to each [`DimensionVariable`]
-    ///     that this operation's payload references.
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`TypeError`] when this extension operation provides no exact semantic identity encoding for its
-    /// payload.
-    fn semantic_key(&self, identity: &mut dyn FnMut(&DimensionVariable) -> usize) -> Result<Vec<u8>, TypeError> {
-        let _ = identity;
-        Err(TypeError::invalid(format!("kernel extension `{}` has no exact semantic identity contract", self.name())))
-    }
 }
 
-/// Empty extension family for kernels containing only portable operations.
-///
-/// This enum has no values, so a portable kernel cannot contain an unknown or unchecked target payload.
+/// Empty extension family for kernels containing only portable operations. This enum has no values, so a portable
+/// kernel cannot contain an unknown or unchecked target payload.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum NoKernelExtension {}
 
@@ -333,12 +330,12 @@ impl<C: Domain<Type = ArrayIrType>> InterpretableOperation<C> for NoKernelExtens
 }
 
 impl KernelExtension for NoKernelExtension {
-    fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
+    fn semantic_key(&self, identity: &mut dyn FnMut(&DimensionVariable) -> usize) -> Result<Vec<u8>, TypeError> {
+        let _ = identity;
         match *self {}
     }
 
-    fn semantic_key(&self, identity: &mut dyn FnMut(&DimensionVariable) -> usize) -> Result<Vec<u8>, TypeError> {
-        let _ = identity;
+    fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
         match *self {}
     }
 }
@@ -351,8 +348,8 @@ impl KernelExtension for NoKernelExtension {
 ///
 /// The [`Operation`] contract, reference access layout, interpretation, payload projection, collective and lockstep
 /// contracts, guard provider, and payload conversions are derived through `#[derive(Operation)]`, which treats
-/// [`Portable`](Self::Portable) as a nested operation family of the same type universe (i.e., `#[ryft(family)]`), so
-/// that payload projection and guard provision delegate through it.
+/// [`Portable`](Self::Portable) as a nested operation family of the same type universe (i.e., `#[ryft(family)]`),
+/// so that payload projection and guard provision delegate through it.
 ///
 /// Partial evaluation delegates portable operations to their array IR rules, folding or residualizing portable
 /// [`CallOperation`]s whole while sharing their callee regions through [`AttachedRegions::Callees`] and clearing their
@@ -362,6 +359,7 @@ impl KernelExtension for NoKernelExtension {
 /// reference discharge passes [`Call`](Self::Call) through with pure outer value inputs and its local body references
 /// intact, and rejects all other kernel operations outside their owning call.
 // Keep `Portable` inline so that pattern matching across kernel passes and backends stays direct and allocation-free.
+// This is what results in the need for `#[allow(clippy::large_enum_variant)]` here.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Operation)]
 #[ryft(
@@ -371,45 +369,19 @@ impl KernelExtension for NoKernelExtension {
     dispatch(access(ArrayReferenceTransform)),
 )]
 pub enum KernelOperation<Extension: Operation<Type = ArrayIrType> = NoKernelExtension> {
-    /// An operation from the existing array, dimension, and reference family.
     #[ryft(family, collective, lockstep)]
     Portable(ArrayIrOperation<Array>),
-
-    /// A functional call whose attached region owns its kernel reference windows.
     Call(KernelCallOperation),
-
-    /// Allocates logically uninitialized storage inside a kernel call.
     Scratch(ScratchOperation),
-
-    /// Reads a dynamically selected reference tile with explicit padding.
     TileLoad(TileLoadOperation),
-
-    /// Writes a dynamically selected reference tile.
     TileStore(TileStoreOperation),
-
-    /// Starts an asynchronous reference copy inside a kernel call.
     AsyncCopy(AsyncCopyOperation),
-
-    /// Completes a pending asynchronous copy inside a kernel call.
     Wait(WaitOperation),
-
-    /// Reads only selected elements from an already valid reference view.
     MaskedLoad(MaskedLoadOperation),
-
-    /// Writes only selected elements of an already valid reference view.
     MaskedStore(MaskedStoreOperation),
-
-    /// Replaces selected elements and returns their old values with explicit fallback elsewhere.
     MaskedSwap(MaskedSwapOperation),
-
-    /// Atomically adds into selected elements of an already valid reference view.
     MaskedAtomicAddUpdate(MaskedAtomicAddUpdateOperation),
-
-    /// Returns which elements of a reference are valid for the current grid point inside a kernel call, without
-    /// accessing its storage.
     WindowMask(WindowMaskOperation),
-
-    /// A typed exact operation whose semantics and supported targets belong to its adapter.
     Extension(Extension),
 }
 
@@ -453,6 +425,8 @@ impl<Extension: Operation<Type = ArrayIrType>> KernelOperation<Extension> {
     }
 }
 
+// TODO(eaplatanios): Review from here onwards.
+
 impl<Extension: Operation<Type = ArrayIrType>, C, P> ReferenceDischargeableOperation<C, P>
     for KernelOperation<Extension>
 where
@@ -471,7 +445,9 @@ where
                 self.name(),
             )));
         };
+
         self.validate_region_count(driver.region_count())?;
+
         let value_inputs = inputs
             .iter()
             .enumerate()
@@ -481,6 +457,7 @@ where
             .collect::<Result<Vec<_>, _>>()?;
         let body = driver.region(0)?.to_program();
         let outputs = context.parent().bind(Self::Call(call.clone()), vec![body], &value_inputs)?;
+
         Ok(outputs.into_iter().map(ReferenceDischargeValue::Value).collect())
     }
 }
@@ -968,6 +945,7 @@ impl<Extension: KernelExtension> SemanticKeyOperation<ArrayIrValue<Array>> for K
 
 /// Checked wire representation of [`KernelOperation`] payloads.
 // Keep `Portable` inline to mirror `KernelOperation` and avoid per-instruction heap allocation on decode.
+// This is what results in the need for `#[allow(clippy::large_enum_variant)]` here.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1359,6 +1337,25 @@ pub(crate) mod tests {
     }
 
     impl KernelExtension for TestExtension {
+        fn semantic_key(&self, identity: &mut dyn FnMut(&DimensionVariable) -> usize) -> Result<Vec<u8>, TypeError> {
+            match self {
+                Self::HiddenKey { key: payload, exact: true } => {
+                    let mut key = b"test.hidden_key_extension\0v1\0".to_vec();
+                    key.extend_from_slice(&payload.to_le_bytes());
+                    Ok(key)
+                }
+                Self::Dimension(variable) => {
+                    let mut key = b"test.dimension\0v1\0".to_vec();
+                    key.extend_from_slice(&identity(variable).to_le_bytes());
+                    Ok(key)
+                }
+                _ => Err(TypeError::invalid(format!(
+                    "kernel extension `{}` has no exact semantic identity contract",
+                    self.name(),
+                ))),
+            }
+        }
+
         fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
             let protocol = |strict: bool| {
                 if strict {
@@ -1399,25 +1396,6 @@ pub(crate) mod tests {
                 // The binding of the extension and of the `sub` that its rule binds.
                 Self::Rebinding => Some(2),
                 _ => None,
-            }
-        }
-
-        fn semantic_key(&self, identity: &mut dyn FnMut(&DimensionVariable) -> usize) -> Result<Vec<u8>, TypeError> {
-            match self {
-                Self::HiddenKey { key: payload, exact: true } => {
-                    let mut key = b"test.hidden_key_extension\0v1\0".to_vec();
-                    key.extend_from_slice(&payload.to_le_bytes());
-                    Ok(key)
-                }
-                Self::Dimension(variable) => {
-                    let mut key = b"test.dimension\0v1\0".to_vec();
-                    key.extend_from_slice(&identity(variable).to_le_bytes());
-                    Ok(key)
-                }
-                _ => Err(TypeError::invalid(format!(
-                    "kernel extension `{}` has no exact semantic identity contract",
-                    self.name(),
-                ))),
             }
         }
     }
@@ -1560,6 +1538,17 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_kernel_extension_semantic_key() {
+        assert_eq!(
+            DefaultExtension.semantic_key(&mut |_| 0),
+            Err(TypeError::invalid("kernel extension `default_extension` has no exact semantic identity contract")),
+        );
+        let mut expected = b"test.hidden_key_extension\0v1\0".to_vec();
+        expected.extend_from_slice(&7u32.to_le_bytes());
+        assert_eq!(TestExtension::HiddenKey { key: 7, exact: true }.semantic_key(&mut |_| 0), Ok(expected));
+    }
+
+    #[test]
     fn test_kernel_extension_memory_semantics() {
         assert_eq!(
             DefaultExtension.memory_semantics(),
@@ -1598,17 +1587,6 @@ pub(crate) mod tests {
         assert_eq!(DefaultExtension.replay_cost(), None);
         assert_eq!(TestExtension::Synchronous.replay_cost(), None);
         assert_eq!(TestExtension::Rebinding.replay_cost(), Some(2));
-    }
-
-    #[test]
-    fn test_kernel_extension_semantic_key() {
-        assert_eq!(
-            DefaultExtension.semantic_key(&mut |_| 0),
-            Err(TypeError::invalid("kernel extension `default_extension` has no exact semantic identity contract")),
-        );
-        let mut expected = b"test.hidden_key_extension\0v1\0".to_vec();
-        expected.extend_from_slice(&7u32.to_le_bytes());
-        assert_eq!(TestExtension::HiddenKey { key: 7, exact: true }.semantic_key(&mut |_| 0), Ok(expected));
     }
 
     #[test]
