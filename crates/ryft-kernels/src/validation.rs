@@ -383,8 +383,6 @@ impl<V: Value<Type = ArrayIrType>, O: KernelReferenceOperation> RegionRefKernelV
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Checks swap declarations and reference uses that have no access effect (e.g., a window mask). Returns the
 /// [`KernelSwapLowering`] of every swap in the active computation regions. The generic analysis already checks
 /// the lifetimes of declared accesses and resolves all reference atoms to roots.
@@ -431,22 +429,19 @@ fn validate_reference_uses<V: Value<Type = ArrayIrType>, O: KernelReferenceOpera
                 swap_lowerings.insert(id, lowering);
             }
 
-            let use_after_consume = |root, consumer, consumer_operation| {
-                ReferenceViewAnalysisError::Analysis(ReferenceAnalysisError::UseAfterConsume {
-                    operation: operation.name(),
-                    instruction: id,
-                    root,
-                    consumer,
-                    consumer_operation,
-                })
-            };
-
             if !consumed.is_empty() {
                 for &atom in instruction.inputs() {
                     if let Some(root) = generic.root_of(ValueId::new(region_id, atom))
-                        && let Some(&(consumer, name)) = consumed.get(&root)
+                        && let Some(&(consumer, consumer_operation)) = consumed.get(&root)
                     {
-                        return Err(use_after_consume(root, consumer, name).into());
+                        let error = ReferenceAnalysisError::UseAfterConsume {
+                            operation: operation.name(),
+                            instruction: id,
+                            root,
+                            consumer,
+                            consumer_operation,
+                        };
+                        return Err(ReferenceViewAnalysisError::Analysis(error).into());
                     }
                 }
             }
@@ -462,8 +457,16 @@ fn validate_reference_uses<V: Value<Type = ArrayIrType>, O: KernelReferenceOpera
                 if instruction.inputs().iter().enumerate().any(|(other_index, &atom)| {
                     other_index != input_index && generic.root_of(ValueId::new(region_id, atom)) == Some(root)
                 }) {
-                    return Err(use_after_consume(root, id, operation.name()).into());
+                    let error = ReferenceAnalysisError::UseAfterConsume {
+                        operation: operation.name(),
+                        instruction: id,
+                        root,
+                        consumer: id,
+                        consumer_operation: operation.name(),
+                    };
+                    return Err(ReferenceViewAnalysisError::Analysis(error).into());
                 }
+
                 consumed.insert(root, (id, operation.name()));
             }
 
@@ -473,9 +476,11 @@ fn validate_reference_uses<V: Value<Type = ArrayIrType>, O: KernelReferenceOpera
                 }
             }
         }
+
         // Visit the children of this region in instruction order, then in attachment order within an instruction.
         pending[first_child..].reverse();
     }
+
     Ok(swap_lowerings)
 }
 
@@ -490,7 +495,8 @@ fn validate_swap_output<V: Value<Type = ArrayIrType>, O: KernelReferenceOperatio
     let instruction = &region.instructions()[id.index()];
     let message = if !effects.reference_accesses().eq([(0, ReferenceAccessMode::ReadWrite)]) {
         format!(
-            "swap output {output_index} requires a single `{}` reference access at input 0",
+            "swap output {} requires a single `{}` reference access at input 0",
+            output_index,
             ReferenceAccessMode::ReadWrite,
         )
     } else if let Some(&output) = instruction.outputs().get(output_index) {
@@ -506,7 +512,8 @@ fn validate_swap_output<V: Value<Type = ArrayIrType>, O: KernelReferenceOperatio
         format!("swap output {output_index} has type `{actual}` but the selected reference value has type `{expected}`")
     } else {
         format!(
-            "swap output {output_index} is out of range for an application with {} outputs",
+            "swap output {} is out of range for an application with {} outputs",
+            output_index,
             instruction.outputs().len(),
         )
     };
@@ -559,6 +566,7 @@ fn disallowed_access<V: Value<Type = ArrayIrType>, O: KernelReferenceOperation>(
         .unwrap();
     let instruction = access.instruction();
     let containing = region.with_id(instruction.region()).unwrap();
+
     KernelValidationError::DisallowedAccess {
         input_index,
         access: KernelParameterAccess::ReadOnly,
@@ -574,6 +582,7 @@ mod tests {
     use std::collections::HashMap;
 
     use pretty_assertions::assert_eq;
+
     use ryft_core::{
         Array, ArrayIrOperation, ArrayIrValue, ArrayReferenceTransform, ArrayReferenceTransformIndex, ArraySliceAxis,
         ArrayType, CallOperation, CaptureReference, ConditionOperation, DataType, EffectClasses, InputRegionProvenance,
