@@ -114,10 +114,11 @@ impl<A: Value<Type = ArrayType>> ArrayReference<A> {
         self.root.id()
     }
 
-    /// Returns a [`WeakReference`] to this handle's root allocation that does not keep its stored array alive.
+    /// Returns a [`WeakReference`] for a root handle, or [`None`] for a view. The weak handle does not keep the stored
+    /// array alive.
     #[inline]
-    pub fn downgrade(&self) -> WeakReference<A> {
-        self.root.downgrade()
+    pub fn downgrade(&self) -> Option<WeakReference<A>> {
+        self.path.is_root().then(|| self.root.downgrade())
     }
 
     /// Returns the [`ArrayReferenceTransformPath`]that select this handle's elements from its shared root allocation.

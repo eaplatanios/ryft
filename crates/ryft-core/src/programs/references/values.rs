@@ -643,9 +643,9 @@ struct ReferenceHandle<V: Value> {
     handle_to_storage: TypeIdentityRenaming<<V::Type as Type>::Identity>,
 }
 
-/// Weak reference to a [`Reference`]'s shared allocation, retaining its [`ReferenceId`] and allowing scope cleanup to
-/// freeze any surviving handles without keeping the stored value alive once all strong [`Reference`] handles have been
-/// dropped.
+/// Weak reference to a [`Reference`]'s shared allocation, retaining its [`ReferenceId`] and allowing root scope
+/// cleanup to freeze any surviving handles without keeping the stored value alive once all strong [`Reference`]
+/// handles have been dropped.
 pub struct WeakReference<V: Value> {
     /// Process-local [`ReferenceId`] of the referenced allocation.
     id: ReferenceId,
@@ -680,7 +680,12 @@ impl<V: Value> WeakReference<V> {
         };
         match holder.lock_ready_state(true) {
             Ok(mut state) => {
-                *state = ReferenceState::Frozen;
+                let previous = std::mem::replace(&mut *state, ReferenceState::Frozen);
+
+                // The stored value's destructor may access the same allocation.
+                drop(state);
+                drop(previous);
+
                 Ok(true)
             }
             Err(ReferenceError::Frozen) => Ok(false),
@@ -2103,11 +2108,12 @@ impl<
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
+    use std::cell::{Cell, OnceCell};
     use std::collections::HashMap;
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
     use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::rc::Rc;
     use std::sync::mpsc::{TryRecvError, channel};
     use std::sync::{Arc, Condvar, Mutex, Weak};
     use std::thread;
@@ -2117,7 +2123,8 @@ mod tests {
 
     use crate::arrays::{
         Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayReference, ArrayReferenceTransform,
-        ArrayReferenceTransformIndex, ArrayType, DataType, Dimension, DimensionBounds, DimensionVariable, Shape,
+        ArrayReferenceTransformIndex, ArraySliceAxis, ArrayType, DataType, Dimension, DimensionBounds,
+        DimensionVariable, Shape,
     };
     use crate::captures::CaptureReference;
     use crate::contexts::{EagerContext, StagingContext};
@@ -2243,19 +2250,27 @@ mod tests {
     }
 
     #[test]
-    fn test_reference_downgrade() {
-        let reference = ArrayReference::new(Array::scalar(1.0f32).unwrap());
-        let weak = reference.downgrade();
+    fn test_array_reference_downgrade() {
+        let reference = ArrayReference::new(Array::vector(vec![1.0f32, 2.0]).unwrap());
+        let view = reference
+            .with_transform(ArrayReferenceTransform::Slice { axes: vec![ArraySliceAxis::new(0, 1, 1)] })
+            .unwrap();
+        assert!(view.downgrade().is_none());
+        assert_eq!(reference.read(), Ok(Array::vector(vec![1.0f32, 2.0]).unwrap()));
+
+        let weak = reference.downgrade().unwrap();
         assert_eq!(weak.id(), reference.id());
         assert!(weak.is_alive());
         assert!(format!("{weak:?}").contains("is_alive: true"));
         let cloned_weak = weak.clone();
         assert_eq!(cloned_weak.id(), reference.id());
 
-        // Freezing through `WeakReference` invalidates surviving aliases and is idempotent.
+        // Freezing through the weak handle invalidates surviving aliases and is idempotent.
         assert_eq!(weak.freeze(), Ok(true));
         assert_eq!(weak.freeze(), Ok(false));
         assert_eq!(reference.read(), Err(ProgramError::custom(ReferenceError::Frozen)));
+        assert_eq!(view.read(), Err(ProgramError::custom(ReferenceError::Frozen)));
+        drop(view);
         drop(reference);
         assert!(!weak.is_alive());
         assert_eq!(weak.freeze(), Ok(false));
@@ -2808,6 +2823,58 @@ mod tests {
             reference.rename_type_identities(&renaming),
             Err(TypeError::invalid("type identities `source` and `second` are both renamed to `target`")),
         );
+    }
+
+    #[test]
+    fn test_weak_reference_freeze_drops_value_outside_state_lock() {
+        #[derive(Clone, Debug, Parameter)]
+        struct InspectOnDrop {
+            holder: Rc<OnceCell<Weak<ReferenceHolder<Self>>>>,
+            observed_frozen: Rc<Cell<bool>>,
+        }
+
+        impl Display for InspectOnDrop {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("inspect on drop")
+            }
+        }
+
+        impl Typed for InspectOnDrop {
+            type Type = ArrayType;
+
+            fn r#type(&self) -> Cow<'_, ArrayType> {
+                Cow::Owned(ArrayType::scalar(DataType::F32))
+            }
+        }
+
+        impl Value for InspectOnDrop {
+            type Dispatch = ValueDirectDispatch;
+            type Domain = EagerContext<Self>;
+
+            fn domain(&self) -> Self::Domain {
+                EagerContext::new()
+            }
+        }
+
+        impl Drop for InspectOnDrop {
+            fn drop(&mut self) {
+                let holder = self.holder.get().and_then(Weak::upgrade).unwrap();
+                // Use a nonblocking lock so the regression fails immediately if reentering would deadlock.
+                let frozen = holder.state.try_lock().is_ok_and(|state| matches!(*state, ReferenceState::Frozen));
+                self.observed_frozen.set(frozen);
+            }
+        }
+
+        let holder = Rc::new(OnceCell::new());
+        let observed_frozen = Rc::new(Cell::new(false));
+        let reference =
+            Reference::new(InspectOnDrop { holder: holder.clone(), observed_frozen: observed_frozen.clone() }).unwrap();
+        let weak = reference.downgrade();
+        holder.set(weak.holder.clone()).unwrap();
+
+        assert_eq!(weak.freeze(), Ok(true));
+        assert!(observed_frozen.get());
+        assert!(matches!(reference.lock(), Err(ReferenceError::Frozen)));
     }
 
     #[test]

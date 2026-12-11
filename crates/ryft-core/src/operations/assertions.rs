@@ -5844,7 +5844,7 @@ mod tests {
         );
         let batch_guard = GuardOperation::new("entry", vec![dynamic.clone()]);
         let batch_extent_type =
-            ArrayIrType::Dimension(DimensionType::new("b", DimensionBounds::positive(Some(2)).unwrap()));
+            ArrayIrType::Dimension(DimensionType::new("b", DimensionBounds::positive(Some(8)).unwrap()));
         let (_, batched_program) = TracingContext::<ArrayIrValue<Array>, DelegatingFamily>::trace(
             |(batch_extent, value)| {
                 let batch_context =
@@ -5862,7 +5862,7 @@ mod tests {
         assert_eq!(
             batched_program.to_string(),
             indoc! {r#"
-                lambda %0:dimension<1>, %1:f32[n] .
+                lambda %0:dimension<b in [1, 8)>, %1:f32[n] .
                 let %2:f32[n] = guard [boundary="entry", declared_types=[f32[n]]] %1
                 in (%2)"#},
         );

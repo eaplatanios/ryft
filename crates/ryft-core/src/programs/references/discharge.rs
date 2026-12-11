@@ -306,8 +306,9 @@ impl ReferenceDischargeTargets {
     ///
     /// # Errors
     ///
-    /// Returns [`ProgramError::MalformedProgram`] if any region in `regions` is out of range for `program`, names its
-    /// entry region, or contains a selected internal discharge target.
+    /// Returns [`ProgramError::MalformedProgram`] if any region in `regions` is out of range for `program` or names
+    /// its entry region, or if a selected internal discharge target has no path from the entry through unskipped
+    /// regions.
     pub(crate) fn with_skipped_regions<
         V: Value,
         O: Operation<Type = V::Type>,
@@ -331,11 +332,33 @@ impl ReferenceDischargeTargets {
             skipped.insert(region_id);
         }
 
-        if let Some(selected) = &self.targets {
+        if !skipped.is_empty()
+            && let Some(selected) = &self.targets
+        {
+            // A skipped body hides its descendants along that path. A shared descendant can still be rewritten
+            // when another path reaches it without entering a skipped body.
+            let mut reachable = vec![false; region_count];
+            let mut pending = vec![entry];
+            while let Some(region) = pending.pop() {
+                if skipped.contains(&region) || std::mem::replace(&mut reachable[region.index()], true) {
+                    continue;
+                }
+
+                for instruction in program.regions().get(region).unwrap().instructions() {
+                    pending.extend(instruction.regions().iter().copied());
+                }
+            }
+
             for target in selected.iter() {
                 if let ReferenceDischargeTarget::Internal { instruction, .. } = target
-                    && skipped.contains(&instruction.region())
+                    && !reachable[instruction.region().index()]
                 {
+                    if !skipped.contains(&instruction.region()) {
+                        return Err(ProgramError::MalformedProgram(format!(
+                            "reference discharge target {target} is only reachable through skipped regions",
+                        )));
+                    }
+
                     return Err(ProgramError::MalformedProgram(format!(
                         "reference discharge target {} lies inside skipped region {}",
                         target,
@@ -4046,7 +4069,8 @@ where
     /// Same as [`Self::partially_discharge_references_in_capture_lifted_program`], but also skips discharging the
     /// bodies of `skipped_regions` (e.g., fallback bodies of replaced named composites or zero-iteration scan bodies
     /// that backend lowering omits). Every target in `targets` and every region in `skipped_regions` is validated
-    /// against `self` and `capture_count`.
+    /// against `self` and `capture_count`. A selected internal target must remain reachable from the entry without
+    /// passing through a skipped region.
     #[inline]
     pub fn partially_discharge_references_in_capture_lifted_program_with_skipped_regions<
         P: ReferenceDischargePolicy<TracingContext<V, O>>,
@@ -4698,8 +4722,9 @@ mod tests {
     use crate::interpretation::{InterpretableOperation, InterpretationDriver};
     use crate::macros::impl_guardless_operation;
     use crate::operations::{
-        Add, AddOperation, ConditionOperation, ReferenceAddUpdateOperation, ReferenceFreezeOperation,
-        ReferenceNewOperation, ReferenceReadOperation, ReferenceSwapOperation, ReferenceWriteOperation,
+        Add, AddOperation, CallOperation, CompositeOperation, ConditionOperation, CustomRuleDefinition,
+        CustomRuleRegistration, ReferenceAddUpdateOperation, ReferenceFreezeOperation, ReferenceNewOperation,
+        ReferenceReadOperation, ReferenceSwapOperation, ReferenceWriteOperation,
     };
     use crate::parameters::{Parameter, Placeholder};
     use crate::programs::ProgramError;
@@ -11222,5 +11247,74 @@ mod tests {
             ),
             Err(ProgramError::MalformedProgram(message)) if message.contains("lies inside skipped region"),
         ));
+    }
+
+    #[test]
+    fn test_partially_discharge_references_with_skipped_regions_checks_paths_to_nested_targets() {
+        type Capture = CaptureReference<ArrayIrType>;
+        type Op = ArrayIrOperation<Array>;
+        let scalar = ArrayIrType::from(ArrayType::scalar(DataType::F32));
+
+        let mut builder = ProgramBuilder::<Capture, Op>::new();
+        let input = builder.add_input(scalar.clone());
+        let reference = builder.add_instruction(ReferenceNewOperation::new(), vec![], vec![input], None).unwrap()[0];
+        let output = builder.add_instruction(ReferenceReadOperation::new(), vec![], vec![reference], None).unwrap()[0];
+        let callee = builder
+            .build::<Vec<Capture>, Vec<Capture>>(vec![output], vec![Placeholder], vec![Placeholder])
+            .unwrap();
+
+        let mut builder = ProgramBuilder::<Capture, Op>::new();
+        let input = builder.add_input(scalar.clone());
+        let callee_id = builder.import_region(callee.entry_region_ref());
+        let output = builder.add_instruction(CallOperation::new(0), vec![callee_id], vec![input], None).unwrap()[0];
+        let fallback = builder
+            .build::<Vec<Capture>, Vec<Capture>>(vec![output], vec![Placeholder], vec![Placeholder])
+            .unwrap();
+
+        let definition = CustomRuleRegistration::new(CustomRuleDefinition::<ArrayIrValue<Array>, Op>::new("fallback"));
+        for has_live_call in [false, true] {
+            let mut builder = ProgramBuilder::<Capture, Op>::new();
+            let input = builder.add_input(scalar.clone());
+            let regions = [fallback.entry_region_ref(), fallback.region_ref(callee_id).unwrap()];
+            let imported = builder.import_regions(&regions).unwrap();
+            let composite = CompositeOperation::new(definition.reference());
+            let output = builder.add_instruction(composite, vec![imported[0]], vec![input], None).unwrap()[0];
+            let mut outputs = vec![output];
+            if has_live_call {
+                outputs.extend(
+                    builder.add_instruction(CallOperation::new(0), vec![imported[1]], vec![input], None).unwrap(),
+                );
+            }
+            let output_count = outputs.len();
+            let program = builder
+                .build::<Vec<Capture>, Vec<Capture>>(outputs, vec![Placeholder], vec![Placeholder; output_count])
+                .unwrap();
+            let targets = program.reference_discharge_targets(0).unwrap();
+            assert_eq!(
+                targets,
+                vec![ReferenceDischargeTarget::Internal {
+                    instruction: InstructionId::new(imported[1], 0),
+                    output_index: 0,
+                }],
+            );
+            let result = program.partially_discharge_references_in_capture_lifted_program_with_skipped_regions(
+                0,
+                &targets,
+                &imported[..1],
+            );
+            if has_live_call {
+                let result = result.unwrap();
+                let program = result.program();
+                let [composite, call] = program.instructions() else { panic!("expected both calls") };
+                assert!(program.region_ref(composite.regions()[0]).unwrap().contains_references_in_closure());
+                assert!(!program.region_ref(call.regions()[0]).unwrap().contains_references_in_closure());
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(ProgramError::MalformedProgram(message))
+                        if message == format!("reference discharge target {} is only reachable through skipped regions", targets[0]),
+                ));
+            }
+        }
     }
 }
