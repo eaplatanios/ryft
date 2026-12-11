@@ -951,6 +951,15 @@ impl SplatValue {
     ) -> Result<ValueRef<'b, 'c, 't>, Error> {
         let context = block.context();
         let data_type = array_type.data_type();
+
+        // XLA aborts when compiling a computed empty FP6 array, including a splat introduced by reference discharge.
+        if matches!(data_type, DataType::F6E2M3FN | DataType::F6E3M2FN) && array_type.element_count()? == Some(0) {
+            return Err(Error::Lowering(LoweringError::UnsupportedDataType {
+                data_type,
+                context: "an empty splat".to_owned(),
+            }));
+        }
+
         let real_type = match data_type {
             DataType::C64 => DataType::F32,
             DataType::C128 => DataType::F64,

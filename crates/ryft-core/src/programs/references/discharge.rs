@@ -4070,7 +4070,8 @@ where
     /// bodies of `skipped_regions` (e.g., fallback bodies of replaced named composites or zero-iteration scan bodies
     /// that backend lowering omits). Every target in `targets` and every region in `skipped_regions` is validated
     /// against `self` and `capture_count`. A selected internal target must remain reachable from the entry without
-    /// passing through a skipped region.
+    /// passing through a skipped region. A positionally forwarded skipped body must retain its original value-only
+    /// boundary without depending on a reference in an enclosing capture scope.
     #[inline]
     pub fn partially_discharge_references_in_capture_lifted_program_with_skipped_regions<
         P: ReferenceDischargePolicy<TracingContext<V, O>>,
@@ -4531,7 +4532,8 @@ impl<C: Domain, P: ReferenceDischargePolicy<C>> ReferenceDischargeContext<C, P> 
     /// reference state is confined to individual regions and their interfaces need no additional state inputs or
     /// outputs, [`discharge_local_reference_operation`](Self::discharge_local_reference_operation) can rebuild them
     /// independently without requiring positional forwarding. This function additionally supports references crossing
-    /// the regions' boundaries by explicitly threading their state through a shared positional interface.
+    /// the regions' boundaries by explicitly threading their state through a shared positional interface. Skipped
+    /// regions are copied verbatim when that interface is value-only and the region cannot inherit caller references.
     ///
     /// All attached regions receive one shared boundary, which is widened as follows:
     ///
@@ -4572,7 +4574,8 @@ impl<C: Domain, P: ReferenceDischargePolicy<C>> ReferenceDischargeContext<C, P> 
     /// when a leading input is a reference, when an attached region's boundary does not forward the remaining inputs
     /// positionally, when a region closure reaches an allocation that never entered the boundary or consumes one, when
     /// a region returns an allocation its caller never threaded, when the attached regions disagree on which outputs
-    /// denote references, or when a region mutates an allocation the widening did not predict.
+    /// denote references, or when a region mutates an allocation the widening did not predict. Returns
+    /// [`ProgramError::UnsupportedOperation`] when a skipped region would require threading reference state.
     pub fn discharge_positional_region_operation<
         O: Operation<Type = C::Type>,
         D: ReferenceDischargeDriver<C, P>,
@@ -4614,8 +4617,32 @@ impl<C: Domain, P: ReferenceDischargePolicy<C>> ReferenceDischargeContext<C, P> 
         let mut summary: Option<ReferenceDischargeRegionSummary> = None;
         for index in 0..region_count {
             let region = driver.region(index)?;
+
             check_count!("input", region.input_ids(), forwarded.len(), ProgramError);
-            let region_summary = self.region_summary(operation, index, region, forwarded_allocations.as_slice())?;
+
+            let region_summary = if self.skips_region(region.id()) {
+                // A skipped body cannot be inspected to infer the identity or final state of a caller reference.
+                // A fresh capture scope binds only the forwarded inputs, so value inputs isolate the body completely.
+                if forwarded_allocations.iter().any(Option::is_some)
+                    || region.output_types().iter().any(Type::is_reference)
+                    || (operation.region_capture_input_count(index).is_none()
+                        && self.captures().allocations().iter().any(Option::is_some))
+                {
+                    return Err(ProgramError::UnsupportedOperation {
+                        message: format!(
+                            "cannot skip region {index} of `{name}` with reference inputs, outputs, \
+                             or inherited captures",
+                        ),
+                    });
+                }
+                ReferenceDischargeRegionSummary {
+                    output_allocations: vec![None; region.output_ids().len()],
+                    ..Default::default()
+                }
+            } else {
+                self.region_summary(operation, index, region, forwarded_allocations.as_slice())?
+            };
+
             match &mut summary {
                 Some(summary) => summary.merge(&region_summary),
                 None => summary = Some(region_summary),
@@ -4644,8 +4671,19 @@ impl<C: Domain, P: ReferenceDischargePolicy<C>> ReferenceDischargeContext<C, P> 
         let source_output_count = driver.region(0)?.output_ids().len();
         let mut regions = Vec::with_capacity(region_count);
         for index in 0..region_count {
-            // Every region receives the same state positions, so a rebuilt condition's branches keep agreeing with each
-            // other. Only the capture prefix is read per region, because it is the operation's own per-region
+            let region = driver.region(index)?;
+            if self.skips_region(region.id()) {
+                if !entering.is_empty() || !leaving.is_empty() {
+                    return Err(ProgramError::UnsupportedOperation {
+                        message: format!("cannot widen skipped region {index} of `{name}` to thread reference state"),
+                    });
+                }
+                regions.push(region.to_program());
+                continue;
+            }
+
+            // Every region receives the same state positions, so a rebuilt condition's branches keep agreeing with
+            // each other. Only the capture prefix is read per region, because it is the operation's own per-region
             // declaration.
             let boundary = ReferenceDischargeRegionBoundary::new(
                 operation,
@@ -4654,7 +4692,8 @@ impl<C: Domain, P: ReferenceDischargePolicy<C>> ReferenceDischargeContext<C, P> 
                 ReferenceDischargeRegionBoundaryInsertion::new(entering.to_vec(), forwarded.len()),
                 [ReferenceDischargeRegionBoundaryInsertion::new(leaving.clone(), source_output_count).into()],
             );
-            let result = driver.rebuild_region(self, driver.region(index)?, &boundary)?;
+
+            let result = driver.rebuild_region(self, region, &boundary)?;
             result.validate_predicted_mutations(widening.published(), name)?;
             result.validate_predicted_output_allocations(summary.output_allocations(), name)?;
             regions.push(result.into_program());
@@ -11247,6 +11286,17 @@ mod tests {
             ),
             Err(ProgramError::MalformedProgram(message)) if message.contains("lies inside skipped region"),
         ));
+
+        // A selected reference passed into a call must cross its boundary as state. Keeping that callee verbatim
+        // would give it a value where its body expects a reference.
+        let program = summary_region_with_local_reference(ListOperation::Call, ListOperation::Read(None), false);
+        let targets = program.reference_discharge_targets(0).unwrap();
+        let callee = program.instructions()[1].regions()[0];
+        assert!(matches!(
+            program.partially_discharge_references_in_capture_lifted_program_with_skipped_regions(0, &targets, &[callee]),
+            Err(ProgramError::UnsupportedOperation { message })
+                if message == "cannot skip region 0 of `list.call` with reference inputs, outputs, or inherited captures",
+        ));
     }
 
     #[test]
@@ -11272,13 +11322,15 @@ mod tests {
             .unwrap();
 
         let definition = CustomRuleRegistration::new(CustomRuleDefinition::<ArrayIrValue<Array>, Op>::new("fallback"));
-        for has_live_call in [false, true] {
+        let composite = Op::from(CompositeOperation::new(definition.reference()));
+        for (skipped_operation, has_live_call) in
+            [(composite.clone(), false), (composite, true), (Op::from(CallOperation::new(0)), true)]
+        {
             let mut builder = ProgramBuilder::<Capture, Op>::new();
             let input = builder.add_input(scalar.clone());
             let regions = [fallback.entry_region_ref(), fallback.region_ref(callee_id).unwrap()];
             let imported = builder.import_regions(&regions).unwrap();
-            let composite = CompositeOperation::new(definition.reference());
-            let output = builder.add_instruction(composite, vec![imported[0]], vec![input], None).unwrap()[0];
+            let output = builder.add_instruction(skipped_operation, vec![imported[0]], vec![input], None).unwrap()[0];
             let mut outputs = vec![output];
             if has_live_call {
                 outputs.extend(
@@ -11305,8 +11357,8 @@ mod tests {
             if has_live_call {
                 let result = result.unwrap();
                 let program = result.program();
-                let [composite, call] = program.instructions() else { panic!("expected both calls") };
-                assert!(program.region_ref(composite.regions()[0]).unwrap().contains_references_in_closure());
+                let [skipped, call] = program.instructions() else { panic!("expected both calls") };
+                assert!(program.region_ref(skipped.regions()[0]).unwrap().contains_references_in_closure());
                 assert!(!program.region_ref(call.regions()[0]).unwrap().contains_references_in_closure());
             } else {
                 assert!(matches!(

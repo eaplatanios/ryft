@@ -494,30 +494,33 @@ impl<V: Value> Reference<V> {
 
     /// Resolves the pending value for `generation` using its backend completion result. If `state` is still `Pending`
     /// at `generation`, a successful result makes its value and read leases `Ready`, while a failed result replaces it
-    /// with terminal `Poisoned` state carrying the backend failure reason. If the state is no longer pending at that
-    /// generation, this function leaves it unchanged and returns `false`. This prevents a stale completion from
-    /// overwriting newer reference state.
+    /// with terminal `Poisoned` state carrying the backend failure reason and drops the failed value after unlocking.
+    /// A stale completion leaves newer reference state unchanged.
     fn apply_pending_completion(
-        state: &mut ReferenceState<V>,
+        mut state: MutexGuard<'_, ReferenceState<V>>,
         generation: ReferenceGeneration,
         result: Result<(), Arc<str>>,
-    ) -> bool {
-        if !matches!(state, ReferenceState::Pending { generation: current, .. } if *current == generation) {
-            return false;
+    ) {
+        if !matches!(&*state, ReferenceState::Pending { generation: current, .. } if *current == generation) {
+            return;
         }
+
         match result {
             Ok(()) => {
                 // The placeholder is unobservable. The state mutex is held and `*state` is rewritten immediately
                 // in both directions below, so no other thread can see the transient `Frozen`.
-                let previous = std::mem::replace(state, ReferenceState::Frozen);
+                let previous = std::mem::replace(&mut *state, ReferenceState::Frozen);
                 let ReferenceState::Pending { value, generation, read_leases, .. } = previous else {
                     unreachable!("completion generation was validated as pending")
                 };
                 *state = ReferenceState::Ready { value, generation, read_leases };
             }
-            Err(reason) => *state = ReferenceState::Poisoned(reason),
+            Err(reason) => {
+                let previous = std::mem::replace(&mut *state, ReferenceState::Poisoned(reason));
+                drop(state);
+                drop(previous);
+            }
         }
-        true
     }
 
     /// Validates a handle-local replacement value and converts it to the shared storage representation. The input must
@@ -776,8 +779,7 @@ impl<V: Value> ReferenceHolder<V> {
 
             if let Some((generation, completion)) = pending {
                 let result = completion.r#await();
-                let mut state = self.lock_state()?;
-                Reference::apply_pending_completion(&mut state, generation, result);
+                Reference::apply_pending_completion(self.lock_state()?, generation, result);
             } else {
                 for lease in read_leases {
                     match lease.r#await() {
@@ -2830,7 +2832,7 @@ mod tests {
         #[derive(Clone, Debug, Parameter)]
         struct InspectOnDrop {
             holder: Rc<OnceCell<Weak<ReferenceHolder<Self>>>>,
-            observed_frozen: Rc<Cell<bool>>,
+            observed_terminal_state: Rc<Cell<bool>>,
         }
 
         impl Display for InspectOnDrop {
@@ -2860,21 +2862,36 @@ mod tests {
             fn drop(&mut self) {
                 let holder = self.holder.get().and_then(Weak::upgrade).unwrap();
                 // Use a nonblocking lock so the regression fails immediately if reentering would deadlock.
-                let frozen = holder.state.try_lock().is_ok_and(|state| matches!(*state, ReferenceState::Frozen));
-                self.observed_frozen.set(frozen);
+                let terminal = holder
+                    .state
+                    .try_lock()
+                    .is_ok_and(|state| matches!(*state, ReferenceState::Frozen | ReferenceState::Poisoned(_)));
+                self.observed_terminal_state.set(terminal);
             }
         }
 
-        let holder = Rc::new(OnceCell::new());
-        let observed_frozen = Rc::new(Cell::new(false));
-        let reference =
-            Reference::new(InspectOnDrop { holder: holder.clone(), observed_frozen: observed_frozen.clone() }).unwrap();
-        let weak = reference.downgrade();
-        holder.set(weak.holder.clone()).unwrap();
+        for failed_write in [false, true] {
+            let holder = Rc::new(OnceCell::new());
+            let observed_terminal_state = Rc::new(Cell::new(false));
+            let reference = Reference::new(InspectOnDrop {
+                holder: holder.clone(),
+                observed_terminal_state: observed_terminal_state.clone(),
+            })
+            .unwrap();
+            let weak = reference.downgrade();
+            holder.set(weak.holder.clone()).unwrap();
 
-        assert_eq!(weak.freeze(), Ok(true));
-        assert!(observed_frozen.get());
-        assert!(matches!(reference.lock(), Err(ReferenceError::Frozen)));
+            if failed_write {
+                let replacement = InspectOnDrop { holder, observed_terminal_state: observed_terminal_state.clone() };
+                let completion = ReferenceCompletion::ready(Err("write failed".into()));
+                drop(commit_pending_replacement(reference.lock().unwrap(), completion, replacement).unwrap());
+                assert_eq!(weak.freeze(), Err(ReferenceError::ExecutionPoisoned { reason: "write failed".into() }));
+            } else {
+                assert_eq!(weak.freeze(), Ok(true));
+                assert!(matches!(reference.lock(), Err(ReferenceError::Frozen)));
+            }
+            assert!(observed_terminal_state.get());
+        }
     }
 
     #[test]

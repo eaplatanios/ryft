@@ -756,7 +756,7 @@ mod tests {
         DeviceMesh, DimensionBounds, DimensionSizeOperation, DimensionType, DimensionValue, DimensionVariable,
         EffectClass, Error as CoreError, LogicalMesh, MeshAxis, MeshAxisType, Mul, MulOperation, NegOperation,
         OneLikeOperation, OneOperation, Placeholder, PrintOperation, ProgramBatchingOutputAxesPolicy, ProgramBuilder,
-        RandomAlgorithm, ReferenceAddUpdateOperation, ReferenceFreezeOperation, ReferenceNewOperation,
+        RandomAlgorithm, ReferenceAddUpdateOperation, ReferenceFreezeOperation, ReferenceNewOperation, ReferenceRead,
         ReferenceReadOperation, ReferenceType, RngBitGeneratorOperation, ScanOptions, ShardMapBoundary,
         ShardMapOperation, Sharding, ShardingDimension, StaticShape, TracingContext, TransposedProgramCotangent,
         TypeError, ValueProjection, WhileOperation, ZeroOperation, batch, scan,
@@ -1636,6 +1636,58 @@ mod tests {
                 }
             "},
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_scan_operation_lower_zero_length_low_precision_stacks() -> Result<(), Error> {
+        let client = cpu_client(1);
+        let session = Session::builder().client(client).build()?;
+        let options = CompilationOptions::new(domain_mesh(client, "x", 1));
+        let vector = ArrayType::new_static(DataType::F64, [3]);
+        for data_type in [DataType::F8E8M0FNU, DataType::F6E2M3FN, DataType::F6E3M2FN] {
+            for reference_carry in [false, true] {
+                let input_type = if reference_carry {
+                    Type::Reference(ReferenceType::new(vector.clone()))
+                } else {
+                    Type::Array(vector.clone())
+                };
+                let (_, program) = TracingContext::<Constant, Operation>::trace(
+                    |input| {
+                        let (carry, stack) = scan(
+                            |_, carry, ()| {
+                                let value = if reference_carry { carry.read()? } else { carry.clone() };
+                                Ok((carry, value.convert_element_type(data_type)?))
+                            },
+                            input,
+                            (),
+                            ScanOptions::new().with_iteration_count(0usize),
+                        )?;
+                        let value = if reference_carry { carry.read()? } else { carry };
+                        Ok((value, stack))
+                    },
+                    input_type,
+                )?;
+                let lowered = session.lower_program(&program.into_flat_program(), 0, &options);
+                if data_type == DataType::F8E8M0FNU {
+                    assert_eq!(
+                        lowered?.invocation().output_types(),
+                        &[vector.clone(), ArrayType::new_static(data_type, [0, 3])]
+                    );
+                } else {
+                    let expected = if reference_carry {
+                        "an empty splat"
+                    } else {
+                        "the empty stacked output of a `scan` with zero iterations"
+                    };
+                    assert!(matches!(
+                        lowered,
+                        Err(Error::Lowering(LoweringError::UnsupportedDataType { data_type: actual, context }))
+                            if actual == data_type && context == expected,
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 

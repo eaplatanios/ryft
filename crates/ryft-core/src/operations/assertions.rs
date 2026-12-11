@@ -5862,7 +5862,7 @@ mod tests {
         assert_eq!(
             batched_program.to_string(),
             indoc! {r#"
-                lambda %0:dimension<b in [1, 8)>, %1:f32[n] .
+                lambda %0:dimension<b ∈ [1, 8)>, %1:f32[n] .
                 let %2:f32[n] = guard [boundary="entry", declared_types=[f32[n]]] %1
                 in (%2)"#},
         );

@@ -72,6 +72,7 @@ use crate::operations::collectives::parallel_vary::{
     ManualVariationAlignment, ParallelVaryOperation, manual_variation_axes, vary_over_missing_manual_axes,
 };
 use crate::operations::constants::fill::Fill;
+use crate::operations::constants::one::DynamicOne;
 use crate::operations::constants::zero::{DynamicZero, Zero};
 use crate::operations::control_flow::{
     ControlFlowType, ResidualStorageOperation, canonicalize_loop_carry_batch_axes, common_control_flow_signature,
@@ -623,7 +624,12 @@ where
         _body_input_types: &[Self::Type],
         _inputs: &[Self::Value],
     ) -> Result<Self::Value, ProgramError> {
-        self.zero(output_type)
+        if output_type.data_type() == DataType::F8E8M0FNU {
+            // This format has no zero. No element of an empty stack observes the fill value.
+            self.fill(output_type, 1i64)
+        } else {
+            self.zero(output_type)
+        }
     }
 
     fn read_iteration(stack: &Self::Value, iteration: usize) -> Result<Self::Value, ProgramError> {
@@ -757,7 +763,8 @@ impl<O: Operation<Type = ArrayIrType>> ScanInterpretationDomain for EagerContext
             })
             .collect::<Result<Vec<_>, _>>()?;
         let output_type = output_type.clone().with_shape(Shape::new(dimensions));
-        Ok(ArrayIrValue::Array(EagerContext::<Array, ArrayOperation<Array>>::new().zero(&output_type)?))
+        let context = EagerContext::<Array, ArrayOperation<Array>>::new();
+        Ok(ArrayIrValue::Array(context.empty_stack(&output_type, &[], &[])?))
     }
 
     #[inline]
@@ -1738,7 +1745,8 @@ impl<T: ScanType> RegionDataFlowRule for ScanOperation<T> {
 
 impl<
     C: Context<Type = ArrayIrType, Operation: From<DimensionSizeOperation> + From<ScanOperation<ArrayIrType>>>
-        + DynamicZero<C::Value>,
+        + DynamicZero<C::Value>
+        + DynamicOne<C::Value>,
     P: ReferenceDischargePolicy<C, Referent = ArrayType>,
 > ReferenceDischargeableOperation<C, P> for ScanOperation<ArrayIrType>
 {
@@ -1830,7 +1838,7 @@ impl<
         }
 
         if should_elide {
-            // Keep the inferred dimension identities even when their bounds pin zero. Dynamic zeros consume the
+            // Keep the inferred dimension identities even when their bounds pin zero. The constructors consume the
             // corresponding runtime extents, so this shortcut preserves the public region signature.
             let boundary_values =
                 inputs.iter().map(|input| context.boundary_value(input)).collect::<Result<Vec<_>, _>>()?;
@@ -1925,8 +1933,15 @@ impl<
                             Ok(dimensions.remove(0))
                         })
                         .collect::<Result<Vec<_>, _>>()?;
-                    outputs
-                        .push(ReferenceDischargeValue::Value(context.parent().dynamic_zero(output_type, &dimensions)?));
+
+                    // The stack has no elements, so its fill only needs to be representable in the output format.
+                    let empty = if output_type.data_type() == DataType::F8E8M0FNU {
+                        context.parent().dynamic_one(output_type, &dimensions)?
+                    } else {
+                        context.parent().dynamic_zero(output_type, &dimensions)?
+                    };
+
+                    outputs.push(ReferenceDischargeValue::Value(empty));
                 }
                 return Ok(outputs);
             }
@@ -6189,6 +6204,17 @@ mod tests {
                 ArrayType::new_static(DataType::F64, [2]).into(),
                 ArrayType::new_static(DataType::F64, [3, 2]).into(),
             ]),
+        );
+    }
+
+    #[test]
+    fn test_scan_interpretation_domain_empty_stack() {
+        let stack_type = ArrayType::new_static(DataType::F8E8M0FNU, [0, 3]);
+        let expected = Array::new(stack_type.clone(), Vec::new()).unwrap();
+        assert_eq!(TestEagerContext::new().empty_stack(&stack_type, &[], &[]), Ok(expected.clone()));
+        assert_eq!(
+            TestIrEagerContext::new().empty_stack(&stack_type.into(), &[], &[]),
+            Ok(TestIrValue::Array(expected))
         );
     }
 
