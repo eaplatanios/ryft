@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt::{Display, Formatter};
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use ryft_core::{AnalyzableCompilationDomain, ExecutableFunction, Parameterized};
 use ryft_pjrt::Value as PjrtValue;
@@ -12,7 +12,7 @@ use crate::compilation::programs::CompiledProgram;
 use crate::{Error, Session, Type};
 
 /// Typed value of a PJRT cost analysis property that is specific to a plugin.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum AnalysisValue {
     /// Boolean property.
@@ -45,7 +45,7 @@ impl From<&PjrtValue> for AnalysisValue {
 }
 
 /// Executable and allocator memory statistics reported by PJRT.
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryAnalysis {
     /// Bytes occupied by generated code in device memory.
     device_generated_code_size_in_bytes: usize,
@@ -194,7 +194,7 @@ impl MemoryAnalysis {
 /// [`AnalyzableCompilationDomain::analyze`] on a [`Session`] caches both successful analyses and failures on the
 /// corresponding [`CompiledProgram`], so repeated inspection does not issue new backend queries. Optimized compiler
 /// representations are inspected separately through [`CompiledProgram::optimized`].
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CompilationAnalysis {
     /// Estimated floating-point operation count from the plugin cost analysis, when available.
     floating_point_operations: Option<f64>,

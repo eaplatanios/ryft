@@ -49,17 +49,17 @@ pub enum Error {
     #[error(transparent)]
     Kernel(#[from] KernelError),
 
-    #[error("{0}")]
+    #[error(transparent)]
     KernelCall(#[from] KernelCallError),
 
-    #[error("{0}")]
+    #[error(transparent)]
     KernelTuning(#[from] KernelTuningError),
 
-    #[error("{0}")]
-    KernelAot(#[source] Box<KernelAotError>),
+    #[error(transparent)]
+    KernelAot(Box<KernelAotError>),
 
-    #[error("{0}")]
-    DistributedKernel(#[source] Box<DistributedKernelError>),
+    #[error(transparent)]
+    DistributedKernel(Box<DistributedKernelError>),
 
     #[error(transparent)]
     Execution(#[from] ExecutionError),

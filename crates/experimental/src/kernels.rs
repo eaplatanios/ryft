@@ -885,7 +885,7 @@ fn execute_aot_case(
     )
     .unwrap();
     assert!(bundle.stable_hlo().contains("ryft.kernel.semantic"));
-    assert_eq!(bundle.report()["semantic_digest"].as_str().unwrap().len(), 64);
+    assert_eq!(bundle.report().semantic_digest().len(), 64);
     let report = bundle.report().clone();
     let bytes = bundle.to_bytes().unwrap();
     drop(bundle);
@@ -913,11 +913,11 @@ fn execute_aot_case(
         .unwrap_or(128);
     assert!((1..=8192).contains(&iterations), "AOT stress iterations must be within `1..=8192`");
     // One completed warmup drains uploads and first-invocation setup before recorded latency samples.
-    loaded.call(inputs.clone()).unwrap().block_until_ready().unwrap();
+    loaded.execute(inputs.clone()).unwrap();
     let mut samples = Vec::with_capacity(iterations);
     for _ in 0..iterations {
         let start = std::time::Instant::now();
-        let outputs = loaded.call(inputs.clone()).unwrap().block_until_ready().unwrap();
+        let outputs = loaded.execute(inputs.clone()).unwrap();
         let output = outputs[0]
             .device_shard(device.id().unwrap())
             .unwrap()
@@ -932,8 +932,8 @@ fn execute_aot_case(
     }
     if let Some(directory) = std::env::var_os("RYFT_KERNEL_PROFILE_DIRECTORY") {
         let facts = KernelExecutionFacts::from_target(runtime.target().unwrap(), &mesh).unwrap();
-        let lowering: std::time::Duration = serde_json::from_value(report["lowering_duration"].clone()).unwrap();
-        let compilation: std::time::Duration = serde_json::from_value(report["compilation_duration"].clone()).unwrap();
+        let lowering = report.lowering_duration();
+        let compilation = report.compilation_duration();
         let mut executable = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
         let executable_bytes = executable.metadata().unwrap().len();
         let mut executable_digest = Sha256::new();
@@ -961,8 +961,8 @@ fn execute_aot_case(
         let profile = serde_json::json!({
             "schema": 1,
             "identity": {
-                "semantic_digest": report["semantic_digest"],
-                "configuration_digest": report["configuration_digest"],
+                "semantic_digest": report.semantic_digest(),
+                "configuration_digest": report.configuration_digest(),
                 "execution_digest": hex::encode(Sha256::digest(facts.configuration_key().unwrap())),
                 "environment": format!("{backend}; {environment}; host={}/{}; fixed-f32-add-64; ordinary-cache; iterations={iterations}",
                     std::env::consts::OS, std::env::consts::ARCH),
@@ -1011,7 +1011,7 @@ fn execute_aot_case(
         for (sources, expected) in
             [([1 - process, process], 31.0f32), ([process, process], 30.0 + 2.0 * process as f32)]
         {
-            let pending = distributed.call_async(inputs.clone(), &sources, Arc::clone(&cancelled)).unwrap();
+            let pending = distributed.execute_async(inputs.clone(), &sources, Arc::clone(&cancelled)).unwrap();
             let outputs = pending.r#await().unwrap();
             let actual = outputs[0]
                 .device_shard(device.id().unwrap())
@@ -3514,17 +3514,7 @@ mod adapters {
             ),
             ("gather_block", [lowers(), lowers(), lowers()]),
             ("reverse_blocks", [lowers(), lowers(), lowers()]),
-            (
-                "parallel_sum",
-                [
-                    mosaic_unsupported("reference_atomic_add_update"),
-                    lowers(),
-                    cutile_unsupported(
-                        "reference_atomic_add_update",
-                        "operation is outside the portable cuTile subset",
-                    ),
-                ],
-            ),
+            ("parallel_sum", [mosaic_unsupported("reference_atomic_add_update"), lowers(), lowers()]),
             ("leading_columns", [lowers(), lowers(), lowers()]),
             (
                 "nonpositive_exp_sum",

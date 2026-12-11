@@ -1898,8 +1898,13 @@ impl<T: Type> Operation for GuardOperation<T> {
     }
 }
 
-impl<C: Context<Type: ReferenceMemberType, Operation: From<GuardOperation<C::Type>>>, P: ReferenceDischargePolicy<C>>
-    ReferenceDischargeableOperation<C, P> for GuardOperation<C::Type>
+impl<
+    C: Context<
+            Type: ReferenceMemberType,
+            Operation: OperationProvider<C::Type, GuardOperation<C::Type>, Operation = C::Operation>,
+        >,
+    P: ReferenceDischargePolicy<C>,
+> ReferenceDischargeableOperation<C, P> for GuardOperation<C::Type>
 {
     fn discharge_references<D: ReferenceDischargeDriver<C, P>>(
         &self,
@@ -1941,7 +1946,12 @@ impl<C: Context<Type: ReferenceMemberType, Operation: From<GuardOperation<C::Typ
                 },
             }
         }
-        let outputs = context.parent().bind(Self { declared_types, ..self.clone() }, Vec::new(), &values)?;
+        let types = values.iter().map(Typed::r#type).collect::<Vec<_>>();
+        let operation = C::Operation::provide(
+            Self { declared_types, ..self.clone() },
+            &types.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+        )?;
+        let outputs = context.parent().bind(operation, Vec::new(), &values)?;
         check_count!("output", outputs, kept_outputs.len(), ProgramError);
         Ok(outputs
             .into_iter()
@@ -2007,8 +2017,11 @@ impl<C: Context<Operation: From<GuardOperation<C::Type>>>> PartiallyEvaluatableO
     }
 }
 
-impl<T: Type, C: Context<Type = T, Operation: From<GuardOperation<T>>>, P: BatchingPolicy<C>> BatchableOperation<C, P>
-    for GuardOperation<T>
+impl<
+    T: Type,
+    C: Context<Type = T, Operation: OperationProvider<T, GuardOperation<T>, Operation = C::Operation>>,
+    P: BatchingPolicy<C>,
+> BatchableOperation<C, P> for GuardOperation<T>
 {
     fn batch<D: BatchingDriver<C, P>>(
         &self,
@@ -2044,8 +2057,12 @@ impl<T: Type, C: Context<Type = T, Operation: From<GuardOperation<T>>>, P: Batch
             })
             .collect::<Result<Vec<_>, _>>()?;
         let values = inputs.iter().map(|input| P::value(input).clone()).collect::<Vec<_>>();
-
-        let outputs = context.parent().bind(Self { declared_types, ..self.clone() }, Vec::new(), &values)?;
+        let types = values.iter().map(Typed::r#type).collect::<Vec<_>>();
+        let operation = C::Operation::provide(
+            Self { declared_types, ..self.clone() },
+            &types.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+        )?;
+        let outputs = context.parent().bind(operation, Vec::new(), &values)?;
         let inputs = self
             .declared_types
             .iter()
@@ -2280,8 +2297,9 @@ mod tests {
     use ryft_macros::Operation;
 
     use crate::arrays::{
-        ArrayIrOperation, ArrayOperation, ArrayReference, DimensionBounds, DimensionError, Layout, LogicalMesh,
-        MeshAxis, MeshAxisType, Shape, Sharding, ShardingDimension, StridedLayout,
+        ArrayIrBatch, ArrayIrBatchingPolicy, ArrayIrOperation, ArrayOperation, ArrayReference, ArrayReferenceDischarge,
+        DimensionBounds, DimensionError, Layout, LogicalMesh, MeshAxis, MeshAxisType, Shape, Sharding,
+        ShardingDimension, StridedLayout,
     };
     use crate::axes::NamedAxis;
     use crate::batching::{
@@ -5773,5 +5791,48 @@ mod tests {
             Family::provide(guard.clone(), &[&r#type]),
             Ok(Family::Checked(actual)) if actual == guard,
         ));
+
+        // A family that delegates guard provision through `#[ryft(family)]` without implementing `From<GuardOperation>`
+        // still supports guard reference discharge and batching.
+        #[derive(Clone, Debug, PartialEq, Operation)]
+        #[ryft(type(ArrayIrType), constant(ArrayIrValue<Array>))]
+        enum DelegatingFamily {
+            #[ryft(family)]
+            Inner(ArrayIrOperation<Array>),
+        }
+
+        impl OperationProjection<ArrayType> for DelegatingFamily {
+            type Projected = ArrayOperation<Array>;
+        }
+
+        impl From<ArrayOperation<Array>> for DelegatingFamily {
+            fn from(operation: ArrayOperation<Array>) -> Self {
+                Self::Inner(operation.into())
+            }
+        }
+
+        let dynamic = ArrayIrType::from(ArrayType::new(
+            DataType::F32,
+            Shape::new(vec![
+                DimensionType::new("n", DimensionBounds::positive(Some(8)).unwrap()).simplified_dimension(),
+            ]),
+        ));
+        let delegated_guard = GuardOperation::new("entry", vec![dynamic.clone()]);
+        let tracing = TracingContext::<ArrayIrValue<Array>, DelegatingFamily>::new();
+        let discharge_context = ReferenceDischargeContext::<_, ArrayReferenceDischarge>::new(tracing.clone());
+        let input = tracing.input(dynamic.clone());
+        assert_eq!(
+            delegated_guard
+                .discharge_references(&discharge_context, &EmptyRegionDriver, &[ReferenceDischargeValue::Value(input)])
+                .unwrap()
+                .len(),
+            1,
+        );
+        let batch_tracing = TracingContext::<ArrayIrValue<Array>, DelegatingFamily>::new();
+        let batch_extent = batch_tracing
+            .input(ArrayIrType::Dimension(DimensionType::new("b", DimensionBounds::positive(Some(2)).unwrap())));
+        let batch_context = BatchingContext::<_, ArrayIrBatchingPolicy>::new(batch_tracing.clone(), batch_extent);
+        let batched_input = ArrayIrBatch::new(batch_tracing.input(dynamic), BatchAxis::replicated()).unwrap();
+        assert_eq!(delegated_guard.batch(&batch_context, &EmptyRegionDriver, &[batched_input]).unwrap().len(), 1,);
     }
 }

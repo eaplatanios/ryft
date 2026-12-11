@@ -11,9 +11,9 @@
 //! `ryft-xla` knows nothing about CUDA kernels. Everything that is specific to them comes from `ryft-cuda` (i.e., the
 //! compiler, the adapter that turns its output into an XLA custom call, and the runtime that launches the kernel).
 //!
-//! The GPU run requires compute capability 12.1 (i.e., `sm_121`, as on the DGX Spark), the pinned CUDA 13.4 PJRT
-//! plugin, and the pinned `tileiras` with the `ptxas` and `libnvvm` of its installation. Set `RYFT_CUTILE_TILEIRAS`
-//! to the path of that `tileiras`.
+//! The GPU run requires a supported NVIDIA GPU target (i.e., `sm_80` through `sm_121`, such as `sm_121` on the DGX
+//! Spark), a CUDA 12.0 or newer PJRT plugin, and `tileiras` (CUDA 13.3 or newer) with the `ptxas` and `libnvvm` of its
+//! installation. Set `RYFT_CUTILE_TILEIRAS` to the path of that `tileiras`.
 //!
 //! ```sh
 //! RYFT_CUTILE_TILEIRAS=/path/to/tileiras cargo run -p ryft --features cutile,cuda-13 --example cutile_kernel

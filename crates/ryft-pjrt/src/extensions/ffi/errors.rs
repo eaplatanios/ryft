@@ -11,7 +11,7 @@ use crate::macros::invoke_xla_ffi_api_void_fn;
 /// Each variant includes a `backtrace` field that captures the call stack at the point where the error was created,
 /// which is useful for debugging. Note that it is represented as a [`String`] and not as a [`Backtrace`] because using
 /// the latter is only currently supported in unstable Rust.
-#[derive(Error, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
 pub enum FfiError {
     #[error("the loaded XLA FFI API version is not supported by ryft; {message}")]
     ApiVersionMismatch { message: String, backtrace: String },
@@ -235,13 +235,19 @@ impl FfiError {
         }
     }
 
-    /// Returns the message that is stored in this [`FfiError`] as a [`std::ffi::CString`].
+    /// Returns the message that is stored in this [`FfiError`] as a [`std::ffi::CString`], escaping any interior NUL
+    /// bytes so C FFI error creation never panics or truncates diagnostic context.
     pub(crate) fn message(&self) -> std::ffi::CString {
-        match self {
-            Self::ApiVersionMismatch { message, .. } => {
-                let message = format!("plugin version mismatch; {message}");
-                std::ffi::CString::new(message.as_str()).unwrap()
+        let sanitize = |message: &str| {
+            if message.as_bytes().contains(&0) {
+                std::ffi::CString::new(message.replace('\0', "\\0")).unwrap()
+            } else {
+                std::ffi::CString::new(message).unwrap()
             }
+        };
+
+        match self {
+            Self::ApiVersionMismatch { message, .. } => sanitize(&format!("plugin version mismatch; {message}")),
             Self::Cancelled { message, .. }
             | Self::Unknown { message, .. }
             | Self::InvalidArgument { message, .. }
@@ -257,7 +263,7 @@ impl FfiError {
             | Self::Internal { message, .. }
             | Self::Unavailable { message, .. }
             | Self::DataLoss { message, .. }
-            | Self::Unauthenticated { message, .. } => std::ffi::CString::new(message.as_str()).unwrap(),
+            | Self::Unauthenticated { message, .. } => sanitize(message),
         }
     }
 }
@@ -424,6 +430,11 @@ mod tests {
         assert_eq!(errors[14].message().to_str().unwrap(), "unavailable");
         assert_eq!(errors[15].message().to_str().unwrap(), "data loss");
         assert_eq!(errors[16].message().to_str().unwrap(), "unauthenticated");
+        assert_eq!(FfiError::invalid_argument("bad\0name").message().to_str().unwrap(), "bad\\0name");
+        assert_eq!(
+            FfiError::api_version_mismatch("bad\0version").message().to_str().unwrap(),
+            "plugin version mismatch; bad\\0version",
+        );
     }
 
     #[test]
