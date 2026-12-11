@@ -82,11 +82,11 @@ use thiserror::Error;
 use ryft_core::macros::check_count;
 use ryft_core::programs::serialization::deserialize_bounded_records;
 use ryft_core::{
-    Array, ArrayIrType, ArrayIrValue, ArrayReferenceTransform, ArrayType, DataType, EagerContext, EffectClass,
+    Array, ArrayIrType, ArrayIrValue, ArrayReferenceTransform, ArrayType, Context, DataType, EagerContext, EffectClass,
     EffectClasses, Effects, InterpretableOperation, InterpretationDriver, MAX_DIMENSION_EXTENT, MeshAxisType,
-    Operation, OperationFormatter, Pad, ProgramError, ReferenceAccessDescriptor, ReferenceAccessMode,
-    ReferenceAccessOperation, ReferenceEffect, ReferenceTransform, RegionInterface, Sharding, ShardingDimension, Slice,
-    TypeError, Typed, UnreducedKind, infer_reference_view_type,
+    Operation, OperationFormatter, Pad, PartiallyEvaluatableOperation, ProgramError, ReferenceAccessDescriptor,
+    ReferenceAccessMode, ReferenceAccessOperation, ReferenceEffect, ReferenceTransform, RegionInterface, Sharding,
+    ShardingDimension, Slice, TypeError, Typed, UnreducedKind, infer_reference_view_type,
 };
 
 use crate::mappings::BoundaryPolicy;
@@ -571,6 +571,11 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
     }
 }
 
+impl<C: Context<Type = ArrayIrType, Operation: From<TileLoadOperation>>> PartiallyEvaluatableOperation<C>
+    for TileLoadOperation
+{
+}
+
 /// Canonical operation name for [`TileStoreOperation`].
 pub const TILE_STORE_OPERATION_NAME: &str = "tile_store";
 
@@ -1050,6 +1055,11 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
     }
 }
 
+impl<C: Context<Type = ArrayIrType, Operation: From<TileStoreOperation>>> PartiallyEvaluatableOperation<C>
+    for TileStoreOperation
+{
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -1059,7 +1069,7 @@ mod tests {
 
     use ryft_core::{
         AddOperation, ArrayIrOperation, ArrayOperation, ArrayReference, ArrayReferenceTransformIndex, ArraySliceAxis,
-        BroadcastOperation, ConcatenateOperation, Context, Dimension, DimensionBounds, DimensionError, DimensionType,
+        BroadcastOperation, ConcatenateOperation, Dimension, DimensionBounds, DimensionError, DimensionType,
         DimensionValue, DotOperation, GatherDimensionNumbers, GatherMode, GatherOperation, InstructionId, Layout,
         LogicalMesh, Memory, MeshAxis, Placeholder, ProgramBuilder, ReferenceReadOperation, ReferenceRoot,
         ReferenceType, ReferenceWriteOperation, ScatterDimensionNumbers, ScatterMode, ScatterOperation,

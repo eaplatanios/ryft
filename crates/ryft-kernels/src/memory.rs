@@ -46,8 +46,9 @@
 //! Scratch storage, window validity, and asynchronous copies depend on the kernel invocation that owns them
 //! (i.e., its region scope, grid point, and pending copies). [`ScratchOperation`], [`WindowMaskOperation`],
 //! [`AsyncCopyOperation`], and [`WaitOperation`] must therefore run inside a kernel call. Ordinary interpretation of
-//! these operations fails with [`KernelMemoryError::RequiresKernelInvocation`]. The masked accesses also have an
-//! ordinary eager interpretation over [`ArrayReference`]s.
+//! these operations fails with [`KernelMemoryError::RequiresKernelInvocation`], so partial evaluation keeps them
+//! residual even when every input is known. Masked accesses have an ordinary eager interpretation over
+//! [`ArrayReference`]s and follow the active [`ReferencePlacement`](ryft_core::ReferencePlacement).
 
 use std::borrow::Cow;
 use std::fmt::Display;
@@ -62,10 +63,11 @@ use ryft_core::programs::serialization::{
 };
 use ryft_core::{
     Add, Array, ArrayAddressing, ArrayIrType, ArrayIrValue, ArrayReference, ArrayReferenceTransform, ArrayType,
-    DataType, DimensionVariable, Domain, EagerContext, EffectClasses, Effects, InterpretableOperation,
-    InterpretationDriver, Operation, OperationFormatter, ProgramError, ReferenceAccessDescriptor, ReferenceAccessMode,
-    ReferenceAccessOperation, ReferenceEffect, ReferenceTransform, ReferenceType, RegionInterface, SerializedArrayType,
-    ShardingDimension, Type, TypeError, TypeIdentityRenaming, Typed, infer_reference_view_type,
+    Context, DataType, DimensionVariable, Domain, EagerContext, EffectClasses, Effects, InterpretableOperation,
+    InterpretationDriver, Operation, OperationFormatter, PartialEvaluationContext, PartialEvaluationDriver,
+    PartialEvaluationValue, PartiallyEvaluatableOperation, ProgramError, ReferenceAccessDescriptor,
+    ReferenceAccessMode, ReferenceAccessOperation, ReferenceEffect, ReferenceTransform, ReferenceType, RegionInterface,
+    SerializedArrayType, ShardingDimension, Type, TypeError, TypeIdentityRenaming, Typed, infer_reference_view_type,
 };
 
 /// Errors encountered when declaring or accessing kernel memory.
@@ -82,6 +84,37 @@ pub enum KernelMemoryError {
 
     #[error(transparent)]
     Program(#[from] ProgramError),
+}
+
+/// Defines the interpretation and partial evaluation rules for an operation that needs a running kernel.
+macro_rules! impl_requires_kernel_invocation {
+    // Only the enclosing kernel can supply the invocation state, even when all inputs are known.
+    ($operation:ty $(,)?) => {
+        impl<C: Domain<Type = ArrayIrType>> InterpretableOperation<C> for $operation {
+            fn interpret<D: InterpretationDriver<C>>(
+                &self,
+                context: &C,
+                driver: &D,
+                inputs: &[C::Value],
+            ) -> Result<Vec<C::Value>, ProgramError> {
+                let _ = (context, driver, inputs);
+                Err(ProgramError::custom(KernelMemoryError::RequiresKernelInvocation { operation: self.name() }))
+            }
+        }
+
+        impl<C: Context<Type = ArrayIrType, Operation: From<$operation>>> PartiallyEvaluatableOperation<C>
+            for $operation
+        {
+            fn partially_evaluate<D: PartialEvaluationDriver<C>>(
+                &self,
+                context: &PartialEvaluationContext<C>,
+                driver: &D,
+                inputs: &[PartialEvaluationValue<C::Value>],
+            ) -> Result<Vec<PartialEvaluationValue<C::Value>>, ProgramError> {
+                context.residualize(self.clone(), driver.region_programs(), inputs)
+            }
+        }
+    };
 }
 
 /// Canonical operation name for [`ScratchOperation`].
@@ -243,17 +276,7 @@ impl ReferenceAccessOperation for ScratchOperation {
     }
 }
 
-impl<C: Domain<Type = ArrayIrType>> InterpretableOperation<C> for ScratchOperation {
-    fn interpret<D: InterpretationDriver<C>>(
-        &self,
-        context: &C,
-        driver: &D,
-        inputs: &[C::Value],
-    ) -> Result<Vec<C::Value>, ProgramError> {
-        let _ = (context, driver, inputs);
-        Err(ProgramError::custom(KernelMemoryError::RequiresKernelInvocation { operation: self.name() }))
-    }
-}
+impl_requires_kernel_invocation!(ScratchOperation);
 
 /// Wire representation of [`ScratchOperation`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -414,6 +437,11 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
     }
 }
 
+impl<C: Context<Type = ArrayIrType, Operation: From<MaskedLoadOperation>>> PartiallyEvaluatableOperation<C>
+    for MaskedLoadOperation
+{
+}
+
 /// Canonical operation name for [`MaskedStoreOperation`].
 pub const MASKED_STORE_OPERATION_NAME: &str = "masked_store";
 
@@ -559,6 +587,11 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
 
         Ok(output.into_iter().map(ArrayIrValue::Array).collect())
     }
+}
+
+impl<C: Context<Type = ArrayIrType, Operation: From<MaskedStoreOperation>>> PartiallyEvaluatableOperation<C>
+    for MaskedStoreOperation
+{
 }
 
 /// Canonical operation name for [`MaskedSwapOperation`].
@@ -718,6 +751,11 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
 
         Ok(output.into_iter().map(ArrayIrValue::Array).collect())
     }
+}
+
+impl<C: Context<Type = ArrayIrType, Operation: From<MaskedSwapOperation>>> PartiallyEvaluatableOperation<C>
+    for MaskedSwapOperation
+{
 }
 
 /// Canonical operation name for [`MaskedAtomicAddUpdateOperation`].
@@ -894,6 +932,11 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
     }
 }
 
+impl<C: Context<Type = ArrayIrType, Operation: From<MaskedAtomicAddUpdateOperation>>> PartiallyEvaluatableOperation<C>
+    for MaskedAtomicAddUpdateOperation
+{
+}
+
 /// Canonical operation name for [`WindowMaskOperation`].
 pub const WINDOW_MASK_OPERATION_NAME: &str = "window_mask";
 
@@ -1049,17 +1092,7 @@ impl ReferenceAccessOperation for WindowMaskOperation {
     }
 }
 
-impl<C: Domain<Type = ArrayIrType>> InterpretableOperation<C> for WindowMaskOperation {
-    fn interpret<D: InterpretationDriver<C>>(
-        &self,
-        context: &C,
-        driver: &D,
-        inputs: &[C::Value],
-    ) -> Result<Vec<C::Value>, ProgramError> {
-        let _ = (context, driver, inputs);
-        Err(ProgramError::custom(KernelMemoryError::RequiresKernelInvocation { operation: self.name() }))
-    }
-}
+impl_requires_kernel_invocation!(WindowMaskOperation);
 
 /// Canonical operation name for [`AsyncCopyOperation`].
 pub const ASYNC_COPY_OPERATION_NAME: &str = "async_copy";
@@ -1259,17 +1292,7 @@ impl ReferenceAccessOperation for AsyncCopyOperation {
     }
 }
 
-impl<C: Domain<Type = ArrayIrType>> InterpretableOperation<C> for AsyncCopyOperation {
-    fn interpret<D: InterpretationDriver<C>>(
-        &self,
-        context: &C,
-        driver: &D,
-        inputs: &[C::Value],
-    ) -> Result<Vec<C::Value>, ProgramError> {
-        let _ = (context, driver, inputs);
-        Err(ProgramError::custom(KernelMemoryError::RequiresKernelInvocation { operation: self.name() }))
-    }
-}
+impl_requires_kernel_invocation!(AsyncCopyOperation);
 
 /// Canonical operation name for [`WaitOperation`].
 pub const WAIT_OPERATION_NAME: &str = "wait";
@@ -1363,17 +1386,7 @@ impl ReferenceAccessOperation for WaitOperation {
     }
 }
 
-impl<C: Domain<Type = ArrayIrType>> InterpretableOperation<C> for WaitOperation {
-    fn interpret<D: InterpretationDriver<C>>(
-        &self,
-        context: &C,
-        driver: &D,
-        inputs: &[C::Value],
-    ) -> Result<Vec<C::Value>, ProgramError> {
-        let _ = (context, driver, inputs);
-        Err(ProgramError::custom(KernelMemoryError::RequiresKernelInvocation { operation: self.name() }))
-    }
-}
+impl_requires_kernel_invocation!(WaitOperation);
 
 /// Validates that the selected referent has a physical element data type, that the mask is a Boolean array with the
 /// shape, memory placement, and compatible sharding of the selected referent, and that every value input has the exact
@@ -1557,7 +1570,7 @@ mod tests {
 
     use ryft_core::programs::serialization::{MAXIMUM_SERIALIZED_RECORDS, SerializableOperation};
     use ryft_core::{
-        ArrayReferenceTransformIndex, ArraySliceAxis, Context, Dimension, DimensionBounds, Layout, LogicalMesh, Memory,
+        ArrayReferenceTransformIndex, ArraySliceAxis, Dimension, DimensionBounds, Layout, LogicalMesh, Memory,
         MeshAxis, MeshAxisType, ReferenceError, Shape, Sharding, StridedLayout, UnreducedKind,
         check_operation_type_inference,
     };

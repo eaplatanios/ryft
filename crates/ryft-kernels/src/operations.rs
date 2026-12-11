@@ -425,8 +425,6 @@ impl<Extension: Operation<Type = ArrayIrType>> KernelOperation<Extension> {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 impl<Extension: Operation<Type = ArrayIrType>, C, P> ReferenceDischargeableOperation<C, P>
     for KernelOperation<Extension>
 where
@@ -439,6 +437,9 @@ where
         driver: &D,
         inputs: &[ReferenceDischargeValue<C, P>],
     ) -> Result<Vec<ReferenceDischargeValue<C, P>>, ProgramError> {
+        // The caller passes values into the kernel and gets values back. The kernel manages its own references,
+        // so we reject reference inputs and rebuild the call with its body unchanged. Individual operations inside
+        // the body must be handled by the kernel that owns them.
         let Self::Call(call) = self else {
             return Err(ProgramError::MalformedProgram(format!(
                 "kernel operation `{}` requires owner reference discharge",
@@ -461,6 +462,8 @@ where
         Ok(outputs.into_iter().map(ReferenceDischargeValue::Value).collect())
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 impl<Extension: KernelExtension, C> PartiallyEvaluatableOperation<C> for KernelOperation<Extension>
 where
@@ -1050,15 +1053,16 @@ pub(crate) mod tests {
     use ryft_core::macros::check_count;
     use ryft_core::{
         ADD_OPERATION_NAME, Add, ArrayIrOperations, ArrayReference, ArrayReferenceDischarge,
-        ArrayReferenceTransformIndex, AssertionError, CONDITION_OPERATION_NAME, Compare, CompositeJvpRule, Condition,
-        DIMENSION_DIV_OPERATION_NAME, DataType, Device, DeviceMesh, Dimension, DimensionBounds, DimensionError,
-        EagerContext, EffectClass, EffectClasses, Effects, EmptyRegionDriver, ErasedOperation, GuardOperation,
-        LogicalMesh, MeshAxis, MeshAxisType, NegOperation, NoReferenceTransform, NothingSavable, OperationFoldOutput,
-        OperationPayloadProjection, PartialEvaluation, PartialEvaluationOutput, PartialValue, PartitionedProgram,
-        Placeholder, Program, ProgramBuilder, REFERENCE_SWAP_OPERATION_NAME, RecursiveReferenceDischargeDriver,
-        ReferenceAccessMode, ReferenceEffect, ReferencePlacement, ReferenceRead, ReferenceSwap, ReferenceType,
-        ReferenceWrite, RegionDataFlow, RegionDriver, ResidualPolicyReference, Select, Shape, ShardMapBoundary,
-        Sharding, StagingContext, SubOperation, Tracer, TypeIdentityRenaming,
+        ArrayReferenceTransformIndex, AssertionError, CALL_OPERATION_NAME, CONDITION_OPERATION_NAME, Compare,
+        CompositeJvpRule, Condition, DIMENSION_DIV_OPERATION_NAME, DataType, Device, DeviceMesh, Dimension,
+        DimensionBounds, DimensionError, EagerContext, EffectClass, EffectClasses, Effects, EmptyRegionDriver,
+        ErasedOperation, EverythingSavable, GuardOperation, LogicalMesh, MeshAxis, MeshAxisType, NegOperation,
+        NoReferenceTransform, NothingSavable, OperationFoldOutput, OperationPayloadProjection, PartialEvaluation,
+        PartialEvaluationOutput, PartialValue, PartitionedProgram, PlaceOperation, Placeholder, Program,
+        ProgramBuilder, REFERENCE_SWAP_OPERATION_NAME, RecursiveReferenceDischargeDriver, ReferenceAccessMode,
+        ReferenceEffect, ReferencePlacement, ReferenceRead, ReferenceSwap, ReferenceType, ReferenceWrite,
+        RegionDataFlow, RegionDriver, ResidualPolicyReference, Select, Shape, ShardMapBoundary, Sharding,
+        StagingContext, SubOperation, Tracer, TypeIdentityRenaming,
     };
 
     use crate::authoring::{MappingExpression, ParameterWindow, mapped_call};
@@ -3422,6 +3426,97 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_kernel_operation_partial_evaluation_reference_placement() {
+        let evaluate = |placement| {
+            let context = PartialEvaluationContext::new(EagerContext::<ArrayIrValue<Array>, KernelOperation>::new())
+                .with_reference_placement(placement);
+            let reference = ArrayReference::new(Array::vector(vec![1i32, 2]).unwrap());
+            let source = PartialEvaluationValue::known_input(ArrayIrValue::Reference(reference.clone()));
+            let store = KernelOperation::MaskedStore(MaskedStoreOperation::new());
+            let values =
+                PartialEvaluationValue::known_input(ArrayIrValue::Array(Array::vector(vec![3i32, 4]).unwrap()));
+            let mask =
+                PartialEvaluationValue::known_input(ArrayIrValue::Array(Array::vector(vec![false, true]).unwrap()));
+            store.partially_evaluate(&context, &EmptyRegionDriver, &[source.clone(), values, mask]).unwrap();
+
+            let load = KernelOperation::TileLoad(TileLoadOperation::new(vec![2], BoundaryPolicy::Masked).unwrap());
+            let start =
+                PartialEvaluationValue::known_input(ArrayIrValue::Dimension(DimensionValue::constant(0).unwrap()));
+            let fill = PartialEvaluationValue::known_input(ArrayIrValue::Array(Array::scalar(-1i32).unwrap()));
+            let outputs = load.partially_evaluate(&context, &EmptyRegionDriver, &[source, start, fill]).unwrap();
+            (reference, context.into_evaluation(outputs).unwrap())
+        };
+        let expected = Array::vector(vec![1i32, 4]).unwrap();
+        let (reference, executed) = evaluate(ReferencePlacement::Execute);
+        assert_eq!(reference.read(), Ok(expected.clone()));
+        assert_eq!(executed.outputs(), &[PartialEvaluationOutput::Known(ArrayIrValue::Array(expected.clone()))]);
+        assert_eq!(
+            executed.program().to_string(),
+            indoc! {"
+                lambda  .
+                in ()"},
+        );
+
+        let (reference, staged) = evaluate(ReferencePlacement::Stage);
+        assert_eq!(reference.read(), Ok(Array::vector(vec![1i32, 2]).unwrap()));
+        assert_eq!(
+            staged.program().to_string(),
+            indoc! {"
+                lambda %0:ref<i32[2]>, %1:i32[2], %2:bool[2], %3:dimension<0>, %4:i32[] .
+                let () = masked_store %0 %1 %2
+                    %5:i32[2] = tile_load [block_shape=[2], boundary=Masked, requires_runtime_assertion=true] %0 %3 %4
+                in (%5)"},
+        );
+        assert_eq!(staged.interpret(&EagerContext::new(), &[]), Ok(vec![ArrayIrValue::Array(expected.clone())]));
+        assert_eq!(reference.read(), Ok(expected));
+    }
+
+    #[test]
+    fn test_kernel_operation_partial_evaluation_projected_placement() {
+        let input = ArrayIrValue::Array(Array::vector(vec![1i32, 2]).unwrap());
+        let (_, program) = TracingContext::<ArrayIrValue<Array>, KernelOperation>::trace(
+            |inputs: Vec<KernelTracer>| {
+                let copy = ArrayOperation::Place(PlaceOperation::new(None, None).with_may_alias(false));
+                let alias = ArrayOperation::Place(PlaceOperation::new(None, None));
+                let mut outputs = inputs[0].context().bind(copy, vec![], &inputs)?;
+                outputs.extend(inputs[0].context().bind(alias, vec![], &inputs)?);
+                Ok(outputs)
+            },
+            vec![input.r#type().into_owned()],
+        )
+        .unwrap();
+        let evaluation = program.partially_evaluate(&[PartialValue::Known(input.clone())]).unwrap();
+        assert_eq!(evaluation.outputs(), &[PartialEvaluationOutput::Unknown(0), PartialEvaluationOutput::Known(input)]);
+        assert_eq!(
+            evaluation.program().to_string(),
+            indoc! {"
+                lambda %0:i32[2] .
+                let %1:i32[2] = place [may_alias=false] %0
+                in (%1)"},
+        );
+    }
+
+    #[test]
+    fn test_kernel_operation_partial_evaluation_invalid_portable_boundaries() {
+        let context = PartialEvaluationContext::new(EagerContext::<ArrayIrValue<Array>, KernelOperation>::new());
+        let guard = KernelOperation::Portable(ArrayIrOperation::Guard(GuardOperation::new(
+            "entry",
+            vec![ArrayType::scalar(DataType::I32).into()],
+        )));
+        assert_eq!(
+            guard.partially_evaluate(&context, &EmptyRegionDriver, &[]).err(),
+            Some(ProgramError::Type(TypeError::invalid("expected 1 input but got 0"))),
+        );
+        let call = KernelOperation::Portable(ArrayIrOperation::Call(CallOperation::new(0)));
+        assert_eq!(
+            call.partially_evaluate(&context, &EmptyRegionDriver, &[]).err(),
+            Some(ProgramError::MalformedProgram(format!(
+                "operation `{CALL_OPERATION_NAME}` declares 1 region slots but 0 regions were attached",
+            ))),
+        );
+    }
+
+    #[test]
     fn test_kernel_operation_partial_evaluation_portable_boundaries() {
         let scalar = ArrayIrType::Array(ArrayType::scalar(DataType::F32));
 
@@ -3758,6 +3853,29 @@ pub(crate) mod tests {
         };
         let double_program = build_unary(KernelOperation::from(ArrayOperation::Add(AddOperation::new())), 2);
         let negate_program = build_unary(KernelOperation::from(ArrayOperation::Neg(NegOperation::new())), 1);
+
+        // A portable call stays whole even when its callee contains work the residual policy would save.
+        let (_, callee) = TracingContext::<ArrayIrValue<Array>, KernelOperation>::trace(
+            |inputs: Vec<KernelTracer>| {
+                let doubled = inputs[0].add(&inputs[0])?;
+                Ok(vec![doubled.add(&inputs[0])?])
+            },
+            vec![scalar.clone()],
+        )
+        .unwrap();
+        let saving = PartialEvaluationContext::new(parent.clone())
+            .with_residual_policy(&ResidualPolicyReference::new(EverythingSavable));
+        let call = KernelOperation::Portable(ArrayIrOperation::Call(CallOperation::new(0)));
+        assert!(
+            call.split_on_residual_demand(
+                &saving,
+                &RegionsDriver { regions: &[callee] },
+                std::slice::from_ref(&known_input),
+                &[true],
+            )
+            .unwrap()
+            .is_none(),
+        );
 
         // `Condition` splits on residual demand when its predicate is symbolic rather than constant.
         let known_predicate =
