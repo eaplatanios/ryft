@@ -147,7 +147,11 @@ impl KernelExtensionCompletionProtocol {
         Self { requires_commit: true, ..self }
     }
 
-    /// Returns the name of this protocol.
+    /// Returns the name of this protocol, which is what identifies it. An asynchronous operation tags the completion
+    /// token that it returns with its protocol, and a commit or a wait only accepts a token whose protocol has the same
+    /// name as its own (and the same commit requirement). The name is therefore what stops the commits and waits of one
+    /// adapter from completing the tokens of another, which is why it starts with the namespace of the adapter that
+    /// owns the protocol (e.g., `mosaic_gpu.tmem`). It is also the text that this protocol is displayed as.
     pub const fn name(&self) -> &'static str {
         self.name
     }
@@ -174,17 +178,46 @@ impl Display for KernelExtensionCompletionProtocol {
 
 // TODO(eaplatanios): Review from here onwards.
 
-/// Kernel semantics that an adapter owns, over the canonical array and reference universe. Implementations are trusted
-/// semantic contracts, not target admission. A compiler must still validate the exact architecture, instruction
-/// capabilities, and resource requirements before compiling an extension. Extensions are `'static` so that kernel
-/// interpretation can attach regions of any lifetime to the extended kernel operations through [`AttachedRegions`].
+/// Family of extra operations that a kernel body may use in addition to the portable ones. Every target shares the
+/// portable operations of [`KernelOperation`]. An adapter (i.e., the code that compiles kernels for one specific
+/// target) implements this trait when its target has instructions that the portable operations cannot express, such
+/// as the tensor memory and tensor core instructions of recent NVIDIA GPUs. The implementing type is typically an enum
+/// with one variant per such instruction, and a kernel body uses its operations through [`KernelOperation::Extension`].
+/// A kernel that only uses portable operations needs no implementation, because [`NoKernelExtension`], which has no
+/// operations at all, is the default extension.
+///
+/// This crate verifies, interprets, and identifies kernels without knowing anything about the target, so an
+/// implementation has to describe each of its operations to it:
+///
+///   - The [`Operation`] and [`ReferenceAccessOperation`] supertraits give the name of the operation, the types of its
+///     outputs, and the references that it reads and writes.
+///   - [`memory_semantics`](Self::memory_semantics) says when those reads and writes take effect (e.g., immediately, or
+///     only once a later wait completes) and whether the operation allocates or releases memory. The verifier uses it
+///     to check that memory is initialized before it is read and that asynchronous work is completed.
+///   - [`replay_cost`](Self::replay_cost) bounds the work of interpreting the operation on the host, which
+///     [`KernelDefinition::interpret_interleavings`] needs in order to explore execution orders.
+///   - [`semantic_key`](Self::semantic_key) encodes the operation exactly, so that two kernels have the same identity
+///     only when their extension operations are the same.
+///
+/// The defaults of these functions are conservative. An operation that does not override one of them is rejected by
+/// whatever needs that description, instead of being assumed safe. An extension whose kernels should also run in the
+/// host interpreter additionally implements [`InterpretableOperation`].
+///
+/// An implementation states what its operations mean and is trusted to state it correctly. It does not state that a
+/// particular device supports them, so a compiler must still validate the exact architecture, instruction capabilities,
+/// and resource requirements before compiling an extension operation.
+///
+/// No function of this trait needs the `'static` bound. It is here for the host interpreter, which binds operations
+/// through [`Context::bind`] together with [`AttachedRegions`] that are borrowed for an arbitrary lifetime. The
+/// extension must outlive that lifetime, and the compiler cannot conclude that from the bounds of [`Context::bind`]
+/// when the operation type is a [`KernelOperation`] over a generic extension. A `'static` extension outlives every
+/// lifetime, and extensions are plain data that own their payload, so the bound costs implementations nothing.
 pub trait KernelExtension:
     'static + ReferenceAccessOperation<Type = ArrayIrType, Transform = ArrayReferenceTransform>
 {
-    /// Returns the checked initialization timing and lifetime contract for this operation.
-    ///
-    /// The verifier checks consistency with canonical effects, output referents, and completion token types. Nested
-    /// extension regions are not admitted by this contract. Unimplemented classifications fail conservatively.
+    /// Returns the checked initialization timing and lifetime contract for this operation. The verifier checks
+    /// consistency with canonical effects, output referents, and completion token types. Nested extension regions are
+    /// not admitted by this contract. Unimplemented classifications fail conservatively.
     ///
     /// # Errors
     ///
@@ -194,10 +227,8 @@ pub trait KernelExtension:
         Err(TypeError::invalid(format!("kernel extension `{}` has no initialization contract", self.name())))
     }
 
-    /// Returns an upper bound on the number of host replay steps that any binding of this operation takes, or [`None`]
-    /// when no bound is known.
-    ///
-    /// A replay step is an operation binding or a region entry, as counted by
+    /// Returns an upper bound on the number of host replay steps that any binding of this operation takes,
+    /// or [`None`] when no bound is known. A replay step is an operation binding or a region entry, as counted by
     /// [`KernelDefinition::interpret_with_options`]. The bound covers the binding of this operation and every binding
     /// and region entry that its interpretation rule performs through its interpretation driver, including those of
     /// the operations that it binds, so it is at least 1. It also covers a binding that fails after its rule bound
@@ -210,16 +241,14 @@ pub trait KernelExtension:
         None
     }
 
-    /// Returns an exact, versioned encoding of this operation's semantic payload.
-    ///
-    /// The encoding must include an unambiguous owner namespace and schema version, every instruction mode and
-    /// semantic option, and exact floating-point bits. It must not depend on diagnostic formatting or addresses.
-    /// Inputs, results, regions, and their types are encoded by the enclosing kernel. An implementation encodes every
-    /// type identity that it stores as the index that `identity` returns for it, and never by its nominal name. The
-    /// enclosing kernel numbers the identities of the whole kernel through that function in order of occurrence and
-    /// records their bounds, so equal identities receive equal indices, including identities that appear nowhere
-    /// else in the kernel. Unsupported payloads fail explicitly, and implementing this function does not enable
-    /// source deserialization.
+    /// Returns an exact, versioned encoding of this operation's semantic payload. The encoding must include
+    /// an unambiguous owner namespace and schema version, every instruction mode and semantic option, and exact
+    /// floating-point bits. It must not depend on diagnostic formatting or addresses. Inputs, results, regions, and
+    /// their types are encoded by the enclosing kernel. An implementation encodes every type identity that it stores
+    /// as the index that `identity` returns for it, and never by its nominal name. The enclosing kernel numbers the
+    /// identities of the whole kernel through that function in order of occurrence and records their bounds, so equal
+    /// identities receive equal indices, including identities that appear nowhere else in the kernel. Unsupported
+    /// payloads fail explicitly, and implementing this function does not enable source deserialization.
     ///
     /// # Parameters
     ///
