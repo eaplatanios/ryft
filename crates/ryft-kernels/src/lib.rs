@@ -30,13 +30,13 @@
 //!
 //! A kernel is authored either with the [`kernel`](ryft_macros::kernel) attribute macro or with
 //! [`KernelDefinition::trace`], which traces a closure over the body inputs of an explicitly constructed
-//! [`KernelCallOperation`]. Both paths validate the traced body into a [`KernelDefinition`], which
-//! [`validate_kernel_body`] checks against the declared parameter accesses. [`VerifiedKernel::new`] then verifies
-//! that the definition initializes every result completely, accesses only valid windows, and has no conflicting
-//! writes. A definition can be interpreted on the host through [`KernelDefinition::interpret`], which performs
-//! the same verification first, or compiled by passing its [`VerifiedKernel`] to [`VerifiedKernel::compile`] with
-//! a [`KernelCompiler`]. Compiler options never rewrite the definition, so different compilers can compile the same
-//! verified definition.
+//! [`KernelCallOperation`]. Both paths construct a [`KernelDefinition`] after checking the traced body
+//! against the declared parameter accesses with [`RegionRefKernelValidationExtension::validate_kernel_body`].
+//! [`VerifiedKernel::new`] then verifies that the definition initializes every result completely, accesses
+//! only valid windows, and has no conflicting writes. A definition can be interpreted on the host through
+//! [`KernelDefinition::interpret`], which performs the same verification first, or compiled by passing its
+//! [`VerifiedKernel`] to [`VerifiedKernel::compile`] with a [`KernelCompiler`]. Compiler options never rewrite the
+//! definition, so different compilers can compile the same verified definition.
 //!
 //! ```rust
 //! # use ryft_core::{Array, ArrayType, DataType};
@@ -309,14 +309,14 @@ pub use memory::{
 };
 pub use operations::{
     KernelExtension, KernelExtensionCompletionProtocol, KernelExtensionMemorySemantics, KernelOperation,
-    KernelOperationKey, NoKernelExtension, SerializedKernelOperation,
+    KernelOperationKey, KernelReferenceOperation, NoKernelExtension, SerializedKernelOperation,
 };
 pub use scheduling::{KernelInterleaving, KernelSchedulingError};
 pub use serialization::{KERNEL_KEY_VERSION, KERNEL_SOURCE_VERSION, KernelSerializationError, KernelSource};
 pub use transforms::{KernelTransformError, PreparedKernelBatch, prepare_batched_inputs};
 pub use validation::{
-    KernelBoundaryContract, KernelParameterAccess, KernelParameterSummary, KernelReferenceOperation,
-    KernelReferenceSummary, KernelSwapLowering, KernelValidationError, validate_kernel_body,
+    KernelBoundaryContract, KernelParameterAccess, KernelParameterSummary, KernelReferenceSummary, KernelSwapLowering,
+    KernelValidationError, RegionRefKernelValidationExtension,
 };
 
 /// Macro support re-exports used by the code that [`kernel`](ryft_macros::kernel) generates, which are not public API.

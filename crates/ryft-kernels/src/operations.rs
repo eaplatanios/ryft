@@ -6,7 +6,9 @@
 //! [`TileLoadOperation`], [`TileStoreOperation`], [`AsyncCopyOperation`], [`WaitOperation`], [`MaskedLoadOperation`],
 //! [`MaskedStoreOperation`], [`MaskedSwapOperation`], [`MaskedAtomicAddUpdateOperation`], and [`WindowMaskOperation`]).
 //! Every variant uses [`ArrayIrType`] and retains the [`Effects`](ryft_core::Effects), reference identities, region
-//! contracts, and diagnostics of its payload.
+//! contracts, and diagnostics of its payload. Through [`KernelReferenceOperation`], [`ArrayIrOperation`] identifies
+//! the old value output of [`ReferenceSwapOperation`], and [`KernelOperation`] also recognizes [`MaskedSwapOperation`].
+//! This lets validation classify swaps with unused results as stores.
 //!
 //! # Extensions
 //!
@@ -53,8 +55,8 @@ use ryft_core::{
     ReferenceDischargeableOperation, ReferenceFreezeOperation, ReferenceNewOperation, ReferenceReadOperation,
     ReferenceSwapOperation, ReferenceWriteOperation, RegionInterface, RematerializeOperation, RngBitGeneratorOperation,
     SaturatingSubOperation, ScanOperation, SelectOperation, SemanticKeyEncoder, SemanticKeyOperation,
-    SerializedArrayIrOperation, ShardMapOperation, StopGradientOperation, TagOperation, TypeError, WhileOperation,
-    ZeroLikeOperation, ZeroOperation,
+    SerializedArrayIrOperation, ShardMapOperation, StopGradientOperation, TagOperation, TypeError, Value,
+    WhileOperation, ZeroLikeOperation, ZeroOperation,
 };
 use ryft_macros::Operation;
 
@@ -64,7 +66,6 @@ use crate::memory::{
     AsyncCopyOperation, MaskedAtomicAddUpdateOperation, MaskedLoadOperation, MaskedStoreOperation, MaskedSwapOperation,
     ScratchOperation, SerializedScratchOperation, WaitOperation, WindowMaskOperation,
 };
-use crate::validation::KernelReferenceOperation;
 
 /// Initialization and lifetime behavior not implied by ordinary reference effects. Access modes, aliases, and allocated
 /// referents come exclusively from canonical operation effects and types. This descriptor specifies when those accesses
@@ -338,6 +339,29 @@ impl KernelExtension for NoKernelExtension {
 
     fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
         match *self {}
+    }
+}
+
+/// Identifies the swaps for which a kernel may omit a read when the previous value is unused. A swap declares
+/// exactly one [`ReferenceAccessMode::ReadWrite`](ryft_core::ReferenceAccessMode::ReadWrite) access at input `0`.
+/// Its designated output must return the previous value of the selected view. Validation checks that the output
+/// exists and has the view's type. The implementation guarantees that the output has this meaning and that omitting
+/// the read is safe when it is unused. Ordinary read-write operations and unrecognized extensions return [`None`].
+pub trait KernelReferenceOperation:
+    ReferenceAccessOperation<Type = ArrayIrType, Transform = ArrayReferenceTransform>
+{
+    /// Returns the index of the old value output of a swap, which allows dead results to be classified as
+    /// [`KernelSwapLowering::Store`](crate::KernelSwapLowering::Store).
+    #[inline]
+    fn swap_output_index(&self) -> Option<usize> {
+        None
+    }
+}
+
+impl<V: Value<Type = ArrayType>> KernelReferenceOperation for ArrayIrOperation<V> {
+    #[inline]
+    fn swap_output_index(&self) -> Option<usize> {
+        matches!(self, Self::ReferenceSwap(_)).then_some(0)
     }
 }
 
@@ -815,8 +839,6 @@ pub(crate) fn is_completion_compatible(
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 #[cfg(test)]
 pub(crate) mod tests {
     use std::borrow::Cow;
@@ -1169,7 +1191,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Minimal extension relying on every default function of [`KernelExtension`].
+    /// Minimal extension relying on the defaults of [`KernelExtension`] and [`KernelReferenceOperation`].
     #[derive(Clone, Debug)]
     struct DefaultExtension;
 
@@ -1216,6 +1238,8 @@ pub(crate) mod tests {
     }
 
     impl KernelExtension for DefaultExtension {}
+
+    impl KernelReferenceOperation for DefaultExtension {}
 
     /// Drives residual splits through the attached programs. Inlining a region would lose its boundary during replay.
     struct ResidualDemandDriver<'o> {
@@ -1565,6 +1589,15 @@ pub(crate) mod tests {
     fn test_no_kernel_extension() {
         assert_portable_extension::<EagerContext<ArrayIrValue<Array>, KernelOperation>, NoKernelExtension>();
         assert_eq!(size_of::<NoKernelExtension>(), 0);
+    }
+
+    #[test]
+    fn test_kernel_reference_operation_swap_output_index() {
+        assert_eq!(DefaultExtension.swap_output_index(), None);
+        let swap = ArrayIrOperation::<Array>::from(ReferenceSwapOperation::new());
+        let read = ArrayIrOperation::<Array>::from(ReferenceReadOperation::new());
+        assert_eq!(swap.swap_output_index(), Some(0));
+        assert_eq!(read.swap_output_index(), None);
     }
 
     #[test]

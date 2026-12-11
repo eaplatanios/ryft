@@ -515,11 +515,13 @@ impl<C: Context> PartialEvaluationContext<C> {
         }
     }
 
-    /// Returns whether the provided effects may execute in the known-side context at this point. Reference placement
-    /// and input knowledge impose additional constraints in [`Self::fold_or_residualize`].
+    /// Returns whether the provided effects may execute in the known-side context at this point. A retained binding
+    /// error prevents subsequent work from folding so that a later failure cannot hide it. Reference placement and
+    /// input knowledge impose additional constraints in [`Self::fold_or_residualize`].
     #[inline]
     pub fn can_fold_effects(&self, effects: EffectClasses) -> bool {
-        (self.state.allow_effect_folding || effects.is_empty())
+        self.state.error.borrow().is_none()
+            && (self.state.allow_effect_folding || effects.is_empty())
             && (!effects.contains_ordered_class() || !self.state.defer_ordered_effects.get())
     }
 
@@ -2377,7 +2379,7 @@ mod tests {
     use crate::interpretation::{InterpretableOperation, InterpretationDriver};
     use crate::macros::impl_guardless_operation;
     use crate::operations::{
-        AddOperation, CallOperation, ConditionOperation, CustomCallOperation, DimensionAddOperation,
+        AddOperation, AssertOperation, CallOperation, ConditionOperation, CustomCallOperation, DimensionAddOperation,
         DimensionSizeOperation, DimensionSubOperation, LinearCallOperation, MulOperation, NegOperation, PlaceOperation,
         PrintOperation, ReferenceAddUpdateOperation, ReferenceNewOperation, ReferenceReadOperation,
         ReferenceSwapOperation, ReferenceWriteOperation, RematerializeOperation, SubOperation, WhileOperation, Zero,
@@ -2850,6 +2852,23 @@ mod tests {
             staging.known_value(outer.input(n.into())).materialization(),
             PartialValueMaterialization::Undecided,
         );
+    }
+
+    #[test]
+    fn test_partial_evaluation_context_can_fold_effects() {
+        let context = PartialEvaluationContext::new(EagerContext::<TestValue, TestOperation>::new());
+        let assertion = EffectClasses::single(EffectClass::OrderedAssertion);
+        assert!(context.can_fold_effects(assertion));
+        let restricted = context.clone().with_allow_effect_folding(false);
+        assert!(!restricted.can_fold_effects(assertion));
+        assert!(restricted.can_fold_effects(EffectClasses::NONE));
+
+        // A failed bind retains the error even when it produces no poisoned output to pass to the next rule.
+        let predicate = context.lift(TestValue::Array(Array::scalar(false).unwrap())).unwrap();
+        let outputs = context.bind(AssertOperation::<ArrayIrType>::new("first"), vec![], &[predicate]).unwrap();
+        assert!(outputs.is_empty());
+        assert!(!context.can_fold_effects(assertion));
+        assert!(!context.can_fold_effects(EffectClasses::NONE));
     }
 
     #[test]

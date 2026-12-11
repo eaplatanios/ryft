@@ -156,12 +156,10 @@ use crate::mappings::BoundaryPolicy;
 use crate::memory::{KernelMemoryError, MaskedStoreOperation, WINDOW_MASK_OPERATION_NAME};
 use crate::operations::{
     KernelExtension, KernelExtensionCompletionProtocol, KernelExtensionMemorySemantics, KernelOperation,
-    is_completion_compatible,
+    KernelReferenceOperation, is_completion_compatible,
 };
 use crate::scheduling::KernelSchedulingError;
-use crate::validation::{
-    KernelParameterAccess, KernelParameterSummary, KernelReferenceOperation, KernelReferenceSummary, KernelSwapLowering,
-};
+use crate::validation::{KernelParameterAccess, KernelParameterSummary, KernelReferenceSummary, KernelSwapLowering};
 
 // TODO(eaplatanios): Review this module.
 

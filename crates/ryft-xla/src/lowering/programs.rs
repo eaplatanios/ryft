@@ -4626,7 +4626,7 @@ mod tests {
         Sin, StopGradient, StridedLayout, Tag, TiledLayout, TransferToMemory, Transpose, TypeError, Typed,
         ValueProjection, ZeroLike, differentiate_in_parent_at, shard_map,
     };
-    use ryft_kernels::{KernelBoundaryContract, KernelParameterAccess, validate_kernel_body};
+    use ryft_kernels::{KernelBoundaryContract, KernelParameterAccess, RegionRefKernelValidationExtension};
     use ryft_pjrt::{
         BufferType, Client, ClientOptions, CpuClientOptions, ExecutionDeviceInputs, ExecutionInput,
         Program as PjrtProgram, load_cpu_plugin,
@@ -5281,7 +5281,7 @@ mod tests {
         // The program is a valid kernel body with a read-only reference input, which ordinary XLA lowering still
         // rejects.
         let contract = KernelBoundaryContract::new(vec![Some(KernelParameterAccess::ReadOnly)]);
-        validate_kernel_body(program.entry_region_ref(), &contract).unwrap();
+        program.entry_region_ref().validate_kernel_body(&contract).unwrap();
         assert_eq!(
             program
                 .to_mlir(
