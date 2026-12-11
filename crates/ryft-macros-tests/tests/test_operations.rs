@@ -18,14 +18,15 @@ use ryft::{
     ErasedOperation, GuardOperation, InputRegionProvenance, InterpretableOperation, InterpretationDriver, MaybeZero,
     MemberDifferentiableOperation, MemberOperation, MemberTransposableOperation, NegOperation, Operation,
     OperationBoundaryPruning, OperationFoldOutput, OperationPayloadProjection, OperationProjection, OperationProvider,
-    OutputRegionProvenance, ParallelPermuteOperation, ParallelVaryOperation, PartialEvaluationInput,
-    PartialEvaluationOutput, PartialValue, Placeholder, ProgramBuilder, ProgramError, ReferenceAccessDescriptor,
+    OutputRegionProvenance, ParallelPermuteOperation, ParallelVaryOperation, PartialEvaluationContext,
+    PartialEvaluationDriver, PartialEvaluationInput, PartialEvaluationOutput, PartialEvaluationValue, PartialValue,
+    PartiallyEvaluatableOperation, Placeholder, ProgramBuilder, ProgramError, ReferenceAccessDescriptor,
     ReferenceAccessMode, ReferenceAccessOperation, ReferenceAccessOperation as Access, ReferenceDischargeContext,
     ReferenceDischargeValue, ReferenceDischargeableOperation, ReferenceFreezeOperation, ReferenceTransform,
     ReferenceType, RegionDataFlow, RegionDataFlowBoundary, RegionDataFlowRule, RegionDataFlowSources, RegionInterface,
-    RegionLiveness, RegionRole, RegionSlot, Shape, StagingContext, TagOperation, Tracer, TracingContext,
-    TransposableOperation, TranspositionContext, TranspositionDriver, Type, TypeError, TypeIdentityRenaming, Typed,
-    Value, ZeroOperation, check_count,
+    RegionLiveness, RegionRole, RegionSlot, ResidualDemandSplit, Shape, StagingContext, TagOperation, Tracer,
+    TracingContext, TransposableOperation, TranspositionContext, TranspositionDriver, Type, TypeError,
+    TypeIdentityRenaming, Typed, Value, ZeroOperation, check_count,
 };
 
 /// Payload that overrides every optional [`Operation`] method with a distinctive answer, so that generated forwarding
@@ -1386,8 +1387,7 @@ fn test_operation_partially_evaluate() {
         &[PartialEvaluationOutput::Known(ArrayIrValue::Array(Array::scalar(6f32).unwrap()))]
     );
 
-    // Family variants also take the family's canonical fold-or-residualize path, because the partial evaluation rule of
-    // the nested family belongs to programs over that family.
+    // An unannotated nested family also uses the enclosing family's canonical fold-or-residualize path.
     let mut builder = ProgramBuilder::<ArrayIrValue<Array>, NestedFamily>::new();
     let a = builder.add_input(ArrayIrType::from(ArrayType::scalar(DataType::F32)));
     let add = NestedFamily::from(ArrayIrOperation::from(ArrayOperation::from(AddOperation::new())));
@@ -1405,6 +1405,90 @@ fn test_operation_partially_evaluate() {
     assert_eq!(
         evaluation.outputs(),
         &[PartialEvaluationOutput::Known(ArrayIrValue::Array(Array::scalar(6f32).unwrap()))]
+    );
+    let context = PartialEvaluationContext::new(EagerContext::<ArrayIrValue<Array>, NestedFamily>::new());
+    let input = PartialEvaluationValue::known_input(ArrayIrValue::Array(Array::scalar(3f32).unwrap()));
+    let add = NestedFamily::from(ArrayIrOperation::from(ArrayOperation::from(AddOperation::new())));
+    assert!(
+        add.split_on_residual_demand(&context, &EmptyRegionDriver, &[input.clone(), input], &[true])
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn test_operation_partially_evaluate_overrides() {
+    /// The same extension payload can opt into a custom rule or keep the default on a different variant.
+    #[derive(Clone, Debug, Operation)]
+    #[ryft(type(ArrayType), constant(Array), dispatch(partial_evaluation))]
+    enum Family<Extension: Operation<Type = ArrayType>> {
+        #[ryft(family, partial_evaluation = residualize, split_on_residual_demand = split)]
+        Nested(ArrayFamily<Array>),
+        #[ryft(partial_evaluation = residualize)]
+        Deferred(Extension),
+        Ordinary(Extension),
+    }
+
+    /// Keeps the complete application in the residual program even when every input is known.
+    fn residualize<O: Operation, C: Context<Type = O::Type>, D: PartialEvaluationDriver<C>>(
+        payload: &O,
+        operation: &C::Operation,
+        context: &PartialEvaluationContext<C>,
+        driver: &D,
+        inputs: &[PartialEvaluationValue<C::Value>],
+    ) -> Result<Vec<PartialEvaluationValue<C::Value>>, ProgramError> {
+        assert_eq!(payload.name(), operation.name());
+        context.residualize(operation.clone(), driver.region_programs(), inputs)
+    }
+
+    /// A tag forwards its known input and replays the tag in the enclosing family when demanded.
+    fn split<O, C, D>(
+        payload: &ArrayFamily<Array>,
+        context: &PartialEvaluationContext<C>,
+        driver: &D,
+        inputs: &[PartialEvaluationValue<C::Value>],
+        demanded_outputs: &[bool],
+    ) -> Result<Option<ResidualDemandSplit<C::Value>>, ProgramError>
+    where
+        O: Operation<Type = ArrayType>
+            + From<ArrayFamily<Array>>
+            + OperationProvider<ArrayType, GuardOperation<ArrayType>, Operation = O>
+            + PartiallyEvaluatableOperation<TracingContext<Array, O>>,
+        C: Context<Type = ArrayType, Constant = Array, Operation = O>,
+        D: PartialEvaluationDriver<C>,
+    {
+        if !matches!(payload, ArrayFamily::Tag(_)) || demanded_outputs != [true] {
+            return Ok(None);
+        }
+        let replayed = context.residualize(payload.clone(), driver.region_programs(), inputs)?;
+        Ok(Some(ResidualDemandSplit::new(inputs.to_vec(), replayed)?))
+    }
+
+    // The extension has no partial evaluation rule. Only its unannotated variant folds into the parent.
+    let parent = TracingContext::<Array, Family<InterleavedOperation>>::new();
+    let input = PartialEvaluationValue::known_input(parent.input(ArrayType::scalar(DataType::F32)));
+    let context = PartialEvaluationContext::new(parent);
+    let pair = [input.clone(), input.clone()];
+    let ordinary = Family::Ordinary(InterleavedOperation);
+    assert!(ordinary.partially_evaluate(&context, &EmptyRegionDriver, &pair).unwrap()[0].is_known());
+    let deferred = Family::Deferred(InterleavedOperation);
+    assert!(deferred.split_on_residual_demand(&context, &EmptyRegionDriver, &pair, &[true]).unwrap().is_none());
+    let mut outputs = deferred.partially_evaluate(&context, &EmptyRegionDriver, &pair).unwrap();
+    let nested = Family::<InterleavedOperation>::Nested(ArrayFamily::Tag(TagOperation::new("nested")));
+    outputs.extend(nested.partially_evaluate(&context, &EmptyRegionDriver, std::slice::from_ref(&input)).unwrap());
+    let replay = Family::<InterleavedOperation>::Nested(ArrayFamily::Tag(TagOperation::new("replay")));
+    let split = replay.split_on_residual_demand(&context, &EmptyRegionDriver, &[input], &[true]).unwrap().unwrap();
+    assert!(split.known_outputs()[0].is_known());
+    outputs.extend(split.into_parts().1);
+    let evaluation = context.into_evaluation(outputs).unwrap();
+    assert_eq!(
+        evaluation.program().to_string(),
+        indoc! {"
+            lambda %0:f32[] .
+            let %1:f32[] = interleaved %0 %0
+                %2:f32[] = tag [key=nested] %0
+                %3:f32[] = tag [key=replay] %0
+            in (%1, %2, %3)"},
     );
 }
 

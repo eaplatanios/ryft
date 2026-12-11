@@ -462,16 +462,16 @@ where
 /// # Deriving Partially Evaluatable Operation Enums
 ///
 /// The `#[derive(Operation)]` macro generates a [`PartiallyEvaluatableOperation`] implementation for operation enums
-/// that select `#[ryft(dispatch(partial_evaluation))]`. Native variants forward to their payload's rule. The generated
-/// per-payload predicates transport that rule's value and context requirements to the enum's use site. Mixed and
-/// structural member variants instead use the enclosing enum's canonical fold-or-residualize path because member-side
-/// partial values cannot represent values belonging to other members of the heterogeneous universe. This preserves
-/// correct folding and residualization without a second projected partial-value protocol, including for payloads that
-/// require fresh storage (refer to [`Operation::requires_fresh_storage`]), which that path keeps residual under a
-/// context that does not allow copies to fold. A projected member can select a rule over the enclosing universe
-/// with `#[ryft(partial_evaluation = path)]`. Variants that declare `#[ryft(family)]` use the default path, because
-/// the rule of a nested family belongs to programs over that family. Refer to the documentation of [`Operation`]
-/// for the full derive contract.
+/// that select `#[ryft(dispatch(partial_evaluation))]`. Ordinary native variants forward both functions to the payload,
+/// and the generated predicates carry the payload's value and context requirements to the enum's use site. Member
+/// variants, nested families, and bare generic extensions default to [`PartialEvaluationContext::fold_or_residualize`]
+/// on the enclosing operation and keep it whole on residual demand. This respects [`Operation::requires_fresh_storage`]
+/// without requiring the payload to handle partial values or regions from another family.
+///
+/// A projected member, nested family, or bare generic extension can select a rule over the enclosing family with
+/// `#[ryft(partial_evaluation = path)]`. A nested family with such a rule can also provide a separate rule for
+/// [`Self::split_on_residual_demand`] with `#[ryft(split_on_residual_demand = path)]`. Refer to the documentation
+/// of [`Operation`] for the function signatures and the full derive contract.
 pub trait PartiallyEvaluatableOperation<C: Context>: Clone + Into<C::Operation> {
     /// Partially evaluates this [`PartiallyEvaluatableOperation`] for the provided [`PartialEvaluationValue`]s. Unless
     /// overridden, this function will default to calling [`PartialEvaluationContext::fold_or_residualize`] which uses

@@ -292,17 +292,19 @@ impl<'f, 'a> OperationFormatter<'f, 'a> {
 ///     destination context's constant type free, unlike the interpretation and partial evaluation implementations,
 ///     which pin it: no discharge rule reads a constant, and pinning it would exclude a capture-lifted program, whose
 ///     constants name its caller's captures rather than carrying the family's values.
-///   - `partial_evaluation` delegates native variants to the payload's own
-///     [`PartiallyEvaluatableOperation`](crate::PartiallyEvaluatableOperation) rule, and the generated per-payload
-///     predicates transport that rule's value and context requirements to the enum's use site. Bare generic extension,
-///     [family](#nested-families), and member variants instead use the enclosing operation's canonical
-///     fold-or-residualize path, which also consults their [`Operation::fold`] rules without a second partial-value
-///     protocol, because the partial evaluation rule of a member or nested family belongs to programs over that family.
-///     That path still keeps an application with known inputs residual when the payload requires fresh storage under
-///     a context that does not allow copies to fold (refer to [`Operation::requires_fresh_storage`]). A projected
-///     member can select a custom rule with `#[ryft(partial_evaluation = path)]`. The function receives the borrowed
-///     payload, the cloned containing operation, the partial evaluation context, the driver, and the inputs, in that
-///     order. It returns partial evaluation values in the containing family's type universe.
+///   - `partial_evaluation` delegates ordinary native variants to the payload's own
+///     [`PartiallyEvaluatableOperation`](crate::PartiallyEvaluatableOperation) rules for partial evaluation and
+///     splitting on residual demand. The generated predicates carry the payload's value and context requirements to
+///     the enum's use site. Bare generic extensions, [nested families](#nested-families), and member variants default
+///     to folding or residualizing the enclosing operation as a whole. This path consults [`Operation::fold`] and
+///     respects [`Operation::requires_fresh_storage`] even when all inputs are known. It requires no partial evaluation
+///     implementation on the payload, whose own rules may apply only to programs over another family. A projected
+///     member, nested family, or bare generic extension can select a rule for the enclosing family with
+///     `#[ryft(partial_evaluation = path)]`. The function receives the borrowed payload, the enclosing operation, the
+///     partial evaluation context, the driver, and the inputs, in that order. Projected members receive an owned clone
+///     of the enclosing operation. Nested families and bare generic extensions borrow it so they can delegate to
+///     individual payloads without cloning the whole enum. The function returns the result of
+///     [`partially_evaluate`](crate::PartiallyEvaluatableOperation::partially_evaluate) in the enclosing context.
 ///   - `batching` delegates native variants to the payload's own [`BatchableOperation`](crate::BatchableOperation)
 ///     implementation and dispatches mixed variants in either role to the payload's parent-universe
 ///     [`MemberBatchableOperation`](crate::MemberBatchableOperation) implementation. Projected variants use the policy
@@ -413,7 +415,12 @@ impl<'f, 'a> OperationFormatter<'f, 'a> {
 ///     like a projected member variant, so that payloads held anywhere inside the nested family are recognized and
 ///     constructed. Construction tries the enum's own native variants first, so a native variant takes precedence
 ///     over a nested family that holds the same payload type.
-///   - The `partial_evaluation` dispatcher uses the canonical fold-or-residualize path for the variant.
+///   - The `partial_evaluation` dispatcher folds or residualizes the complete operation unless the variant selects a
+///     [custom rule](#dispatchers) with `#[ryft(partial_evaluation = path)]`. A nested family that selects such a rule
+///     may also specify `#[ryft(split_on_residual_demand = path)]`. The split function receives the borrowed payload,
+///     the partial evaluation context, the driver, the inputs, and the demanded outputs, in that order. It returns
+///     the result of [`split_on_residual_demand`](crate::PartiallyEvaluatableOperation::split_on_residual_demand)
+///     in the enclosing context. Without a split rule the dispatcher returns `Ok(None)` to keep the application whole.
 ///
 /// ### Suppressing The Owned Conversion
 ///

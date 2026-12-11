@@ -47,4 +47,17 @@ enum BadFamilyOperation<Extension> {
     GenericFamily(Extension),
 }
 
+#[derive(ryft::Operation)]
+#[ryft(type(ArrayType), constant(Array), dispatch(partial_evaluation))]
+enum BadPartialEvaluationOperation<Extension> {
+    #[ryft(partial_evaluation = rule)]
+    Native(ZeroOperation<ArrayType>),
+    #[ryft(family, split_on_residual_demand = split)]
+    MissingRule(ZeroOperation<ArrayType>),
+    #[ryft(partial_evaluation = rule, split_on_residual_demand = split)]
+    Extension(Extension),
+    #[ryft(family, partial_evaluation = rule, split_on_residual_demand = first, split_on_residual_demand = second)]
+    DuplicateSplit(ZeroOperation<ArrayType>),
+}
+
 fn main() {}

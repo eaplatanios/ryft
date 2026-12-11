@@ -48,14 +48,18 @@ use crate::operations::{
     TrigonometricOperations, UpdateSliceOperation, WhileOperation, XorOperation, ZeroLikeOperation, ZeroOperation,
     decode_dimension_arithmetic, encode_dimension_arithmetic, encode_dimension_arithmetic_key,
 };
-use crate::partial::{PartialEvaluationContext, PartialEvaluationDriver, PartialEvaluationValue};
+use crate::partial::{
+    PartialEvaluationContext, PartialEvaluationDriver, PartialEvaluationValue, PartiallyEvaluatableOperation,
+    ResidualDemandSplit,
+};
 use crate::programs::serialization::{
     SerializableOperation, SerializationDecoder, SerializationEncoder, SerializationError,
 };
 use crate::programs::{
-    Operation, OperationProjection, ProgramError, SemanticKeyEncoder, SemanticKeyOperation, TypeError, Value,
-    ValueProjection,
+    AttachedRegions, Operation, OperationProjection, OperationProvider, ProgramError, RegionRef, SemanticKeyEncoder,
+    SemanticKeyOperation, TypeError, Typed, Value, ValueProjection,
 };
+use crate::tracing::TracingContext;
 
 /// [`Operation`] family for ordinary staged [`Program`](crate::Program)s over [`Array`]s.
 #[derive(Clone, Debug, Operation)]
@@ -1406,6 +1410,138 @@ pub enum ArrayIrOperation<A: Value<Type = ArrayType>> {
     LiftedCompositeTranspose(
         CompositeTransposeOperation<ArrayIrValue<A>, ArrayIrOperation<A>, LiftedCustomRules<A, ArrayOperation<A>>>,
     ),
+}
+
+impl<A: Value<Type = ArrayType>> ArrayIrOperation<A> {
+    /// Partially evaluates an array IR operation embedded in another operation family. Select this rule with
+    /// `#[ryft(family, partial_evaluation = ArrayIrOperation::partially_evaluate_in_family)]` on the variant that holds
+    /// this family. `operation` is the complete enclosing operation, so every residual instruction and every attached
+    /// region stays in the enclosing family.
+    ///
+    /// Shape and control flow rules run in the enclosing context. A [call](Self::Call) folds or residualizes as a whole
+    /// even when only some inputs are known. This preserves the shared callee without requiring the enclosing family to
+    /// construct the guards and split calls of the standalone array IR rule. A composite likewise retains its shared
+    /// regions and its original rule source.
+    ///
+    /// # Errors
+    ///
+    /// Returns the validation, folding, or residualization error of the selected rule.
+    pub fn partially_evaluate_in_family<C, D>(
+        &self,
+        operation: &C::Operation,
+        context: &PartialEvaluationContext<C>,
+        driver: &D,
+        inputs: &[PartialEvaluationValue<C::Value>],
+    ) -> Result<Vec<PartialEvaluationValue<C::Value>>, ProgramError>
+    where
+        C: Context<Type = ArrayIrType, Constant = ArrayIrValue<A>, Operation: From<CallOperation<ArrayIrType>>>,
+        D: PartialEvaluationDriver<C>,
+        CompareOperation<ArrayIrType>: PartiallyEvaluatableOperation<C>,
+        DynamicReshapeOperation: PartiallyEvaluatableOperation<C>,
+        DynamicBroadcastOperation: PartiallyEvaluatableOperation<C>,
+        PadOperation<ArrayIrType>: PartiallyEvaluatableOperation<C>,
+        ConcatenateOperation<ArrayIrType>: PartiallyEvaluatableOperation<C>,
+        DynamicSliceOperation<ArrayIrType>: PartiallyEvaluatableOperation<C>,
+        ShardMapOperation: PartiallyEvaluatableOperation<C>,
+        ConditionOperation<ArrayIrType>: PartiallyEvaluatableOperation<C>,
+        WhileOperation<ArrayIrType>: PartiallyEvaluatableOperation<C>,
+        ScanOperation<ArrayIrType>: PartiallyEvaluatableOperation<C>,
+        RematerializeOperation<ArrayIrType>: PartiallyEvaluatableOperation<C>,
+        AssertOperation<ArrayIrType>: PartiallyEvaluatableOperation<C>,
+        CastOperation<ArrayIrType>: PartiallyEvaluatableOperation<C>,
+    {
+        match self {
+            Self::Array(member) => member.partially_evaluate_member(operation.clone(), context, driver, inputs),
+            Self::Compare(payload) => payload.partially_evaluate(context, driver, inputs),
+            Self::Reshape(payload) => payload.partially_evaluate(context, driver, inputs),
+            Self::Broadcast(payload) => payload.partially_evaluate(context, driver, inputs),
+            Self::Pad(payload) => payload.partially_evaluate(context, driver, inputs),
+            Self::Concatenate(payload) => payload.partially_evaluate(context, driver, inputs),
+            Self::DynamicSlice(payload) => payload.partially_evaluate(context, driver, inputs),
+            Self::ShardMap(payload) => payload.partially_evaluate(context, driver, inputs),
+            Self::Condition(payload) => payload.partially_evaluate(context, driver, inputs),
+            Self::While(payload) => payload.partially_evaluate(context, driver, inputs),
+            Self::Scan(payload) => payload.partially_evaluate(context, driver, inputs),
+            Self::Rematerialize(payload) => payload.partially_evaluate(context, driver, inputs),
+            Self::Call(call) => {
+                if let Some(error) = context.error() {
+                    return Err(error);
+                }
+                call.validate_region_count(driver.region_count())?;
+                call.fold_or_residualize(context, driver, inputs)
+            }
+            Self::Assert(payload) => payload.partially_evaluate(context, driver, inputs),
+            Self::Guard(guard) => {
+                // The enclosing family may provide guards through this variant without a direct guard conversion.
+                guard.infer_output_types(
+                    &inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>(),
+                    &driver.region_interfaces(),
+                )?;
+                context.fold_or_residualize(operation.clone(), Vec::new(), inputs, None)
+            }
+            Self::Cast(payload) => payload.partially_evaluate(context, driver, inputs),
+            Self::Composite(_) | Self::LiftedComposite(_) => {
+                let callees = driver.regions().map(RegionRef::to_shared_program).collect::<Vec<_>>();
+                context.fold_or_residualize(operation.clone(), AttachedRegions::Callees(&callees), inputs, None)
+            }
+            Self::Zero(_)
+            | Self::One(_)
+            | Self::Iota(_)
+            | Self::Dimension(_)
+            | Self::DimensionSize(_)
+            | Self::DimensionFromScalar(_)
+            | Self::DimensionToScalar(_)
+            | Self::ReferenceNew(_)
+            | Self::ReferenceRead(_)
+            | Self::ReferenceWrite(_)
+            | Self::ReferenceSwap(_)
+            | Self::ReferenceAddUpdate(_)
+            | Self::ReferenceAtomicAddUpdate(_)
+            | Self::ReferenceFreeze(_)
+            | Self::ParallelAllGather(_)
+            | Self::ParallelSumScatter(_)
+            | Self::ParallelAllToAll(_)
+            | Self::ParallelRaggedAllToAll(_)
+            | Self::LinearCall(_)
+            | Self::RngBitGenerator(_)
+            | Self::CustomCall(_)
+            | Self::CompositeTranspose(_)
+            | Self::LiftedCompositeTranspose(_) => {
+                context.fold_or_residualize(operation.clone(), driver.region_programs(), inputs, None)
+            }
+        }
+    }
+
+    /// Splits a [condition](Self::Condition) or [scan](Self::Scan) embedded in an
+    /// enclosing family when the residual program demands its outputs. Select this rule with
+    /// `split_on_residual_demand = ArrayIrOperation::split_on_residual_demand_in_family` alongside
+    /// [`Self::partially_evaluate_in_family`]. All other applications, including calls, stay whole.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error from partitioning the regions or staging the known and replayed operations.
+    pub fn split_on_residual_demand_in_family<O, C, D>(
+        &self,
+        context: &PartialEvaluationContext<C>,
+        driver: &D,
+        inputs: &[PartialEvaluationValue<C::Value>],
+        demanded_outputs: &[bool],
+    ) -> Result<Option<ResidualDemandSplit<C::Value>>, ProgramError>
+    where
+        O: Operation<Type = ArrayIrType>
+            + OperationProvider<ArrayIrType, GuardOperation<ArrayIrType>, Operation = O>
+            + PartiallyEvaluatableOperation<TracingContext<ArrayIrValue<A>, O>>,
+        C: Context<Type = ArrayIrType, Constant = ArrayIrValue<A>, Operation = O>,
+        D: PartialEvaluationDriver<C>,
+        ConditionOperation<ArrayIrType>: PartiallyEvaluatableOperation<C>,
+        ScanOperation<ArrayIrType>: PartiallyEvaluatableOperation<C>,
+    {
+        match self {
+            Self::Condition(condition) => condition.split_on_residual_demand(context, driver, inputs, demanded_outputs),
+            Self::Scan(scan) => scan.split_on_residual_demand(context, driver, inputs, demanded_outputs),
+            _ => Ok(None),
+        }
+    }
 }
 
 /// Value-level capability bundle that groups every operation Ryft supports on array IR values, so that generic array

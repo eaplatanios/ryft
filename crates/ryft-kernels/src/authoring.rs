@@ -620,18 +620,19 @@ impl<V: Value<Type = ArrayIrType>, R: Typed + KernelReferenceTarget<V>> KernelRe
 ///
 /// Every non-negative tile index is accepted, whether it is a dimension (e.g., a grid coordinate) or an integer scalar
 /// array (e.g., a loop index), and a tile that lies entirely beyond `source` contains only `other`. Every index at or
-/// beyond the number of tiles that cover an axis selects such a tile, so an index that its type does not bound by that
-/// number is first clamped to it, with a [`DimensionMinOperation`] for a dimension and with a [`CompareOperation`] and
-/// a [`SelectOperation`] for a scalar whose domain exceeds that limit. Every tile of a physically empty `source`
-/// contains only `other`, and a tile without elements is empty at every index, so the indices of both are clamped to
-/// zero. The padding value `other` is converted through [`KernelFill`] to the element type of `source` and takes its
-/// memory placement and rank-0 sharding metadata. The clamp preserves the result. It also keeps the multiplication by
-/// the tile extent from overflowing and bounds the element starts so that the window limit provably fits the canonical
-/// dimension width, whenever the limit of the first tile beyond `source` (i.e., its start plus the tile extent) fits
-/// that width. It does not for a source that is not empty and reaches within one tile of that width, which no backend
-/// can materialize, or for a tile that is longer than half that width. In those cases the multiplication or the tile
-/// load keeps its runtime check, which reports an index that the clamp could not bound. Scalar indices then enter the
-/// dimension universe through a [`DimensionFromScalarOperation`] refined by
+/// beyond the number of tiles that cover an axis selects such a tile, so indices are clamped to that number before
+/// multiplication. Dimensions and unsigned scalars whose full range fits a dimension use [`DimensionMinOperation`].
+/// Other scalars use [`CompareOperation`] and [`SelectOperation`] before conversion to a dimension. Every tile of a
+/// physically empty `source` contains only `other`, and a tile without elements is empty at every index, so the indices
+/// of both are clamped to zero. The padding value `other` is converted through [`KernelFill`] to the element type of
+/// `source` and takes its memory placement and rank-0 sharding metadata. The clamp preserves the result. It bounds the
+/// product of the index and tile extent so the window limit provably fits the canonical dimension width whenever the
+/// limit of the first tile beyond `source` (i.e., its start plus the tile extent) fits that width. It does not for a
+/// non-empty source that reaches within one tile of that width, which no backend can materialize, or for a tile longer
+/// than half that width. In those cases the multiplication or the tile load keeps its runtime check, which reports an
+/// index that the clamp could not bound.
+///
+/// Scalar indices enter the dimension universe through a [`DimensionFromScalarOperation`] refined by
 /// [`DimensionFromScalarOperation::with_input_types`], which rejects negative values. The tile load is refined with
 /// [`TileLoadOperation::with_input_types`], so it declares no ordered assertion whenever the bounded element starts
 /// prove its windows valid.
@@ -1658,25 +1659,22 @@ where
         let limit = if empty { 0 } else { referent_dimensions[axis].div_ceil(block_shape[axis]) };
 
         let dimension = match index.r#type().as_ref() {
-            ArrayIrType::Dimension(r#type) if r#type.maximum_extent().is_some_and(|maximum| maximum <= limit) => {
-                index.clone()
-            }
-            ArrayIrType::Dimension(r#type) => {
-                let limit = DimensionValue::constant(limit)?;
-                let operation = DimensionMinOperation::new(r#type, limit.r#type().as_ref())?;
-                let limit = context.lift(ArrayIrValue::Dimension(limit))?;
-                bind_one(context, ArrayIrOperation::from(operation), vec![], &[index.clone(), limit])?
-            }
+            ArrayIrType::Dimension(_) => index.clone(),
             ArrayIrType::Array(r#type) if r#type.rank() == 0 && r#type.data_type().is_integer() => {
-                // Clamping is needed only when the index type can represent a value strictly above `limit`. An
-                // unsigned index type whose maximum value is at most `limit` already lies in `[0, limit + 1)`, and a
-                // signed index type whose maximum value is at most `limit` has only non-negative values in that range
-                // while negative values are rejected by `dimension_from_scalar`. The staged limit takes the complete
-                // index type so that the comparison and the selection see inputs with the same placement.
-                let magnitude_bits = r#type.data_type().bit_width() - usize::from(r#type.data_type().is_signed());
+                // Decode unsigned indices over their entire range when it fits a dimension. The conversion is then
+                // provably infallible from its input type alone, even when the tile count is much smaller. Clamp the
+                // resulting dimension below. Wider integers need the scalar clamp, and signed indices still require
+                // the conversion to reject negative values.
+                let data_type = r#type.data_type();
+                let magnitude_bits = data_type.bit_width() - usize::from(data_type.is_signed());
                 let maximum_index = (1u128 << magnitude_bits) - 1;
-                let index = if (limit as u128) < maximum_index {
-                    let typed_limit = Array::scalar(limit as u64)?.converted_to(r#type.data_type())?;
+                let scalar_limit = if data_type.is_unsigned() && maximum_index <= MAX_DIMENSION_EXTENT as u128 {
+                    limit.max(maximum_index as usize)
+                } else {
+                    limit
+                };
+                let index = if (scalar_limit as u128) < maximum_index {
+                    let typed_limit = Array::scalar(scalar_limit as u64)?.converted_to(data_type)?;
                     let typed_limit = Array::from_logical_bytes(r#type.clone(), &typed_limit.logical_bytes())?;
                     let typed_limit = context.lift(ArrayIrValue::Array(typed_limit))?;
                     let below = bind_one(
@@ -1693,7 +1691,7 @@ where
                     index.clone()
                 };
 
-                let bounds = DimensionBounds::new(0, limit.checked_add(1))?;
+                let bounds = DimensionBounds::new(0, scalar_limit.checked_add(1))?;
                 let variable = DimensionVariable::new(format!("tile_index_{axis}"), bounds);
                 let index_type = index.r#type().into_owned();
                 let operation = DimensionFromScalarOperation::new(variable.into())
@@ -1705,6 +1703,16 @@ where
             }
         };
 
+        let dimension_type = dimension.r#type();
+        let ArrayIrType::Dimension(dimension_type) = dimension_type.as_ref() else { unreachable!() };
+        let dimension = if dimension_type.maximum_extent().is_some_and(|maximum| maximum <= limit) {
+            dimension
+        } else {
+            let limit = DimensionValue::constant(limit)?;
+            let operation = DimensionMinOperation::new(dimension_type, limit.r#type().as_ref())?;
+            let limit = context.lift(ArrayIrValue::Dimension(limit))?;
+            bind_one(context, ArrayIrOperation::from(operation), vec![], &[dimension, limit])?
+        };
         let scale_value = DimensionValue::constant(block_shape[axis])?;
         let dimension_type = dimension.r#type();
         let ArrayIrType::Dimension(dimension_type) = dimension_type.as_ref() else { unreachable!() };
@@ -3659,6 +3667,28 @@ mod tests {
                 in (%6)"
             },
         );
+
+        // An indirect page index covers the full `u32` range even for a small page pool. Clamping the dimension
+        // keeps the conversion infallible without losing the tight bound on the element start.
+        let page = program(ArrayIrType::Array(ArrayType::scalar(DataType::U32)), 3);
+        assert_eq!(page.effects().classes(), EffectClasses::single(EffectClass::OrderedState));
+        assert_eq!(
+            page.to_string(),
+            indoc! {"
+                lambda %0:ref<i32[3]>, %1:u32[] .
+                let %2:dimension<tile_index_0 ∈ [0, 4294967296)> = \
+                    dimension_from_scalar [bounds=[0, 4294967296), requires_runtime_assertion=false] %1
+                    %3:dimension<2> = const 2
+                    %4:dimension<min(tile_index_0, 2) ∈ [0, 3)> = dimension_min %2 %3
+                    %5:dimension<2> = const 2
+                    %6:dimension<min(tile_index_0, 2) * 2 ∈ [0, 5)> = dimension_mul %4 %5
+                    %7:i32[] = const -1
+                    %8:i32[2] = tile_load [block_shape=[2], boundary=Masked] %0 %6 %7
+                in (%8)"
+            },
+        );
+        assert_eq!(load(&page, vec![3, 5, 7], ArrayIrValue::Array(Array::scalar(1u32).unwrap())), tile([7, -1]));
+        assert_eq!(load(&page, vec![3, 5, 7], ArrayIrValue::Array(Array::scalar(u32::MAX).unwrap())), tile([-1, -1]));
 
         // A signed `i8` index into a source with `i8::MAX` tiles (i.e., `limit == 127` at extent 254) likewise stages
         // no upper bound comparison or selection while keeping the non-negativity check on `dimension_from_scalar`.

@@ -976,7 +976,7 @@ impl KernelCallOperation {
     /// Returns the effect classes of the mapping programs together with those of converting each scalar prefetched
     /// value to a dimension. These cover every failure that [`Self::specialize_prefetch`] can raise, and
     /// [`Self::effect_classes`] adds grid and window checks to them.
-    pub(crate) fn mapping_program_effects(&self) -> EffectClasses {
+    fn mapping_program_effects(&self) -> EffectClasses {
         let initial = if self.prefetch_types.is_empty() {
             EffectClasses::NONE
         } else {

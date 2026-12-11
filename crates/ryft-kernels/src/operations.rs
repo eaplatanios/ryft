@@ -36,31 +36,29 @@ use ryft_core::programs::serialization::{
 };
 use ryft_core::{
     AddOperation, Array, ArrayIrOperation, ArrayIrOperationKey, ArrayIrType, ArrayIrValue, ArrayOperation,
-    ArrayReferenceTransform, ArrayType, AssertOperation, AttachedRegions, CallOperation, CastOperation,
-    CompareOperation, CompositeOperation, CompositeTransposeOperation, ConcatenateOperation, ConditionOperation,
-    ConstantOperation, Context, CustomCallOperation, DimensionAddOperation, DimensionDivOperation,
-    DimensionFromScalarOperation, DimensionMaxOperation, DimensionMinOperation, DimensionMulOperation,
-    DimensionOperation, DimensionPowOperation, DimensionRemOperation, DimensionSizeOperation, DimensionSubOperation,
-    DimensionToScalarOperation, DimensionType, DimensionValue, DimensionVariable, Domain, DynamicBroadcastOperation,
-    DynamicReshapeOperation, DynamicSliceOperation, FillLikeOperation, InterpretableOperation, InterpretationDriver,
-    IotaLikeOperation, IotaOperation, LiftedCustomRules, LinearCallOperation, MAX_DIMENSION_EXTENT, OneLikeOperation,
-    OneOperation, Operation, OperationProjection, OperationProvider, PadOperation, ParallelAllGatherOperation,
+    ArrayReferenceTransform, ArrayType, AssertOperation, CallOperation, CastOperation, CompareOperation,
+    CompositeOperation, CompositeTransposeOperation, ConcatenateOperation, ConditionOperation, ConstantOperation,
+    Context, CustomCallOperation, DimensionAddOperation, DimensionDivOperation, DimensionFromScalarOperation,
+    DimensionMaxOperation, DimensionMinOperation, DimensionMulOperation, DimensionOperation, DimensionPowOperation,
+    DimensionRemOperation, DimensionSizeOperation, DimensionSubOperation, DimensionToScalarOperation, DimensionType,
+    DimensionValue, DimensionVariable, Domain, DynamicBroadcastOperation, DynamicReshapeOperation,
+    DynamicSliceOperation, FillLikeOperation, InterpretableOperation, InterpretationDriver, IotaLikeOperation,
+    IotaOperation, LiftedCustomRules, LinearCallOperation, MAX_DIMENSION_EXTENT, OneLikeOperation, OneOperation,
+    Operation, OperationProjection, OperationProvider, PadOperation, ParallelAllGatherOperation,
     ParallelAllToAllOperation, ParallelBroadcastOperation, ParallelCastOperation, ParallelPermuteOperation,
     ParallelRaggedAllToAllOperation, ParallelSumScatterOperation, ParallelVaryOperation, PartialEvaluationContext,
-    PartialEvaluationDriver, PartialEvaluationValue, PartiallyEvaluatableOperation, PrintOperation, ProgramError,
-    ReferenceAccessDescriptor, ReferenceAccessOperation, ReferenceAddUpdateOperation,
-    ReferenceAtomicAddUpdateOperation, ReferenceDischargeContext, ReferenceDischargeDriver, ReferenceDischargePolicy,
-    ReferenceDischargeValue, ReferenceDischargeableOperation, ReferenceFreezeOperation, ReferenceNewOperation,
-    ReferenceReadOperation, ReferenceSwapOperation, ReferenceWriteOperation, RegionInterface, RegionRef,
-    RematerializeOperation, ResidualDemandSplit, RngBitGeneratorOperation, SaturatingSubOperation, ScanOperation,
-    SelectOperation, SemanticKeyEncoder, SemanticKeyOperation, SerializedArrayIrOperation, ShardMapOperation,
-    StopGradientOperation, TagOperation, TracingContext, TypeError, Typed, WhileOperation, ZeroLikeOperation,
-    ZeroOperation,
+    PartialEvaluationDriver, PartialEvaluationValue, PrintOperation, ProgramError, ReferenceAccessDescriptor,
+    ReferenceAccessOperation, ReferenceAddUpdateOperation, ReferenceAtomicAddUpdateOperation,
+    ReferenceDischargeContext, ReferenceDischargeDriver, ReferenceDischargePolicy, ReferenceDischargeValue,
+    ReferenceDischargeableOperation, ReferenceFreezeOperation, ReferenceNewOperation, ReferenceReadOperation,
+    ReferenceSwapOperation, ReferenceWriteOperation, RegionInterface, RematerializeOperation, RngBitGeneratorOperation,
+    SaturatingSubOperation, ScanOperation, SelectOperation, SemanticKeyEncoder, SemanticKeyOperation,
+    SerializedArrayIrOperation, ShardMapOperation, StopGradientOperation, TagOperation, TypeError, WhileOperation,
+    ZeroLikeOperation, ZeroOperation,
 };
 use ryft_macros::Operation;
 
-use crate::authoring::validate_kernel_call;
-use crate::calls::{KernelCallOperation, KernelCallOperationKey, KernelDefinition};
+use crate::calls::{KernelCallOperation, KernelCallOperationKey};
 use crate::indexing::{TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, TileLoadOperation, TileStoreOperation};
 use crate::memory::{
     AsyncCopyOperation, MaskedAtomicAddUpdateOperation, MaskedLoadOperation, MaskedStoreOperation, MaskedSwapOperation,
@@ -195,7 +193,8 @@ impl Display for KernelExtensionCompletionProtocol {
 ///     only once a later wait completes) and whether the operation allocates or releases memory. The verifier uses it
 ///     to check that memory is initialized before it is read and that asynchronous work is completed.
 ///   - [`replay_cost`](Self::replay_cost) bounds the work of interpreting the operation on the host, which
-///     [`KernelDefinition::interpret_interleavings`] needs in order to explore execution orders.
+///     [`KernelDefinition::interpret_interleavings`](crate::KernelDefinition::interpret_interleavings) needs in order
+///     to explore execution orders.
 ///
 /// The defaults of these functions are conservative. An operation that does not override one of them is rejected by
 /// whatever needs that description, instead of being assumed safe. An extension whose kernels should also run in the
@@ -206,10 +205,11 @@ impl Display for KernelExtensionCompletionProtocol {
 /// and resource requirements before compiling an extension operation.
 ///
 /// No function of this trait needs the `'static` bound. It is here for the host interpreter, which binds operations
-/// through [`Context::bind`] together with [`AttachedRegions`] that are borrowed for an arbitrary lifetime. The
-/// extension must outlive that lifetime, and the compiler cannot conclude that from the bounds of [`Context::bind`]
-/// when the operation type is a [`KernelOperation`] over a generic extension. A `'static` extension outlives every
-/// lifetime, and extensions are plain data that own their payload, so the bound costs implementations nothing.
+/// through [`Context::bind`] together with [`AttachedRegions`](ryft_core::AttachedRegions) that are borrowed for an
+/// arbitrary lifetime. The extension must outlive that lifetime, and the compiler cannot conclude that from the bounds
+/// of [`Context::bind`] when the operation type is a [`KernelOperation`] over a generic extension. A `'static` extension
+/// outlives every lifetime, and extensions are plain data that own their payload, so the bound costs implementations
+/// nothing.
 pub trait KernelExtension:
     'static + ReferenceAccessOperation<Type = ArrayIrType, Transform = ArrayReferenceTransform>
 {
@@ -250,14 +250,15 @@ pub trait KernelExtension:
 
     /// Returns an upper bound on the number of host replay steps that any binding of this operation takes,
     /// or [`None`] when no bound is known. A replay step is an operation binding or a region entry, as counted by
-    /// [`KernelDefinition::interpret_with_options`]. The bound covers the binding of this operation and every binding
-    /// and region entry that its interpretation rule performs through its interpretation driver, including those of
-    /// the operations that it binds, so it is at least 1. It also covers a binding that fails after its rule bound
-    /// further operations (e.g., to produce a diagnostic), because otherwise such an order would exhaust its planned
-    /// budget and report a step limit instead of its own error. It must not depend on the inputs of the binding,
-    /// because [`KernelDefinition::interpret_interleavings`] plans the replay cost of every order from it before any
-    /// order runs. The default is [`None`], with which the explorer rejects the operation before exploration, because
-    /// an interpretation rule may bind any number of further operations.
+    /// [`KernelDefinition::interpret_with_options`](crate::KernelDefinition::interpret_with_options). The bound covers
+    /// the binding of this operation and every binding and region entry that its interpretation rule performs through
+    /// its interpretation driver, including those of the operations that it binds, so it is at least 1. It also covers
+    /// a binding that fails after its rule bound further operations (e.g., to produce a diagnostic), because otherwise
+    /// such an order would exhaust its planned budget and report a step limit instead of its own error. It must not
+    /// depend on the inputs of the binding, because
+    /// [`KernelDefinition::interpret_interleavings`](crate::KernelDefinition::interpret_interleavings) plans the replay
+    /// cost of every order from it before any order runs. The default is [`None`], with which the explorer rejects the
+    /// operation before exploration, because an interpretation rule may bind any number of further operations.
     fn replay_cost(&self) -> Option<usize> {
         None
     }
@@ -346,18 +347,18 @@ impl KernelExtension for NoKernelExtension {
 /// diagnostics. The extension has no implicit conversion into portable operations and no fallback interpretation.
 /// Construct an extension explicitly with [`KernelOperation::Extension`]. Backend selection is not stored here.
 ///
-/// The [`Operation`] contract, reference access layout, interpretation, payload projection, collective and lockstep
-/// contracts, guard provider, and payload conversions are derived through `#[derive(Operation)]`, which treats
-/// [`Portable`](Self::Portable) as a nested operation family of the same type universe (i.e., `#[ryft(family)]`),
+/// `#[derive(Operation)]` implements the [`Operation`] contract, reference access layout, interpretation, partial
+/// evaluation, payload projection, collective and lockstep contracts, guard provider, and payload conversions.
+/// The `#[ryft(family)]` marker on [`Portable`](Self::Portable) declares a nested family of the same type universe,
 /// so that payload projection and guard provision delegate through it.
 ///
-/// Partial evaluation delegates portable operations to their array IR rules, folding or residualizing portable
-/// [`CallOperation`]s whole while sharing their callee regions through [`AttachedRegions::Callees`] and clearing their
-/// function meshes under staged parents, and specializes concrete scalar prefetch inputs that do not vary across manual
-/// mesh axes on kernel calls. It keeps target extensions and operations that must run inside a kernel call residual,
-/// and it folds or residualizes direct kernel memory operations according to the active reference placement. Outer
-/// reference discharge passes [`Call`](Self::Call) through with pure outer value inputs and its local body references
-/// intact, and rejects all other kernel operations outside their owning call.
+/// Partial evaluation uses [`ArrayIrOperation::partially_evaluate_in_family`] for portable operations.
+/// Portable [`CallOperation`]s stay whole and share their callees, and staged parents clear their function meshes.
+/// [`KernelCallOperation`] specializes eligible scalar prefetch inputs. Target extensions and operations that require
+/// a kernel invocation remain residual, while direct memory accesses follow the active reference placement.
+///
+/// Outer reference discharge passes [`Call`](Self::Call) through with pure outer value inputs and its local body
+/// references intact, and rejects all other kernel operations outside their owning call.
 // Keep `Portable` inline so that pattern matching across kernel passes and backends stays direct and allocation-free.
 // This is what results in the need for `#[allow(clippy::large_enum_variant)]` here.
 #[allow(clippy::large_enum_variant)]
@@ -366,10 +367,16 @@ impl KernelExtension for NoKernelExtension {
     crate = "ryft_core",
     type(ArrayIrType),
     constant(ArrayIrValue<Array>),
-    dispatch(access(ArrayReferenceTransform)),
+    dispatch(access(ArrayReferenceTransform), partial_evaluation),
 )]
 pub enum KernelOperation<Extension: Operation<Type = ArrayIrType> = NoKernelExtension> {
-    #[ryft(family, collective, lockstep)]
+    #[ryft(
+        family,
+        collective,
+        lockstep,
+        partial_evaluation = ArrayIrOperation::partially_evaluate_in_family,
+        split_on_residual_demand = ArrayIrOperation::split_on_residual_demand_in_family,
+    )]
     Portable(ArrayIrOperation<Array>),
     Call(KernelCallOperation),
     Scratch(ScratchOperation),
@@ -382,6 +389,7 @@ pub enum KernelOperation<Extension: Operation<Type = ArrayIrType> = NoKernelExte
     MaskedSwap(MaskedSwapOperation),
     MaskedAtomicAddUpdate(MaskedAtomicAddUpdateOperation),
     WindowMask(WindowMaskOperation),
+    #[ryft(partial_evaluation = Self::residualize_extension)]
     Extension(Extension),
 }
 
@@ -422,6 +430,18 @@ impl<Extension: Operation<Type = ArrayIrType>> KernelOperation<Extension> {
             Self::WindowMask(operation) => KernelOperation::WindowMask(operation),
             Self::Extension(operation) => KernelOperation::Extension(map(operation)?),
         })
+    }
+
+    /// Keeps a target operation inside its owning kernel even when all inputs are known.
+    fn residualize_extension<C: Context<Type = ArrayIrType, Operation = Self>, D: PartialEvaluationDriver<C>>(
+        extension: &Extension,
+        operation: &Self,
+        context: &PartialEvaluationContext<C>,
+        driver: &D,
+        inputs: &[PartialEvaluationValue<C::Value>],
+    ) -> Result<Vec<PartialEvaluationValue<C::Value>>, ProgramError> {
+        let _ = extension;
+        context.residualize(operation.clone(), driver.region_programs(), inputs)
     }
 }
 
@@ -464,215 +484,6 @@ where
 }
 
 // TODO(eaplatanios): Review from here onwards.
-
-impl<Extension: KernelExtension, C> PartiallyEvaluatableOperation<C> for KernelOperation<Extension>
-where
-    C: Context<Type = ArrayIrType, Constant = ArrayIrValue<Array>, Operation = Self>,
-{
-    fn partially_evaluate<D: PartialEvaluationDriver<C>>(
-        &self,
-        context: &PartialEvaluationContext<C>,
-        driver: &D,
-        inputs: &[PartialEvaluationValue<C::Value>],
-    ) -> Result<Vec<PartialEvaluationValue<C::Value>>, ProgramError> {
-        match self {
-            Self::Portable(operation) => match operation {
-                ArrayIrOperation::Zero(_) | ArrayIrOperation::One(_) | ArrayIrOperation::Iota(_) => {
-                    context.fold_or_residualize(self.clone(), driver.region_programs(), inputs, None)
-                }
-                ArrayIrOperation::Array(operation) => {
-                    operation.partially_evaluate_member(self.clone(), context, driver, inputs)
-                }
-                ArrayIrOperation::Dimension(_)
-                | ArrayIrOperation::DimensionSize(_)
-                | ArrayIrOperation::DimensionFromScalar(_)
-                | ArrayIrOperation::DimensionToScalar(_)
-                | ArrayIrOperation::ReferenceNew(_)
-                | ArrayIrOperation::ReferenceRead(_)
-                | ArrayIrOperation::ReferenceWrite(_)
-                | ArrayIrOperation::ReferenceSwap(_)
-                | ArrayIrOperation::ReferenceAddUpdate(_)
-                | ArrayIrOperation::ReferenceAtomicAddUpdate(_)
-                | ArrayIrOperation::ReferenceFreeze(_)
-                | ArrayIrOperation::ParallelAllGather(_)
-                | ArrayIrOperation::ParallelSumScatter(_)
-                | ArrayIrOperation::ParallelAllToAll(_)
-                | ArrayIrOperation::ParallelRaggedAllToAll(_) => {
-                    context.fold_or_residualize(self.clone(), driver.region_programs(), inputs, None)
-                }
-                ArrayIrOperation::Compare(operation) => operation.partially_evaluate(context, driver, inputs),
-                ArrayIrOperation::Reshape(operation) => operation.partially_evaluate(context, driver, inputs),
-                ArrayIrOperation::Broadcast(operation) => operation.partially_evaluate(context, driver, inputs),
-                ArrayIrOperation::Pad(operation) => operation.partially_evaluate(context, driver, inputs),
-                ArrayIrOperation::Concatenate(operation) => operation.partially_evaluate(context, driver, inputs),
-                ArrayIrOperation::DynamicSlice(operation) => operation.partially_evaluate(context, driver, inputs),
-                ArrayIrOperation::ShardMap(operation) => operation.partially_evaluate(context, driver, inputs),
-                ArrayIrOperation::Condition(operation) => operation.partially_evaluate(context, driver, inputs),
-                ArrayIrOperation::While(operation) => operation.partially_evaluate(context, driver, inputs),
-                ArrayIrOperation::Scan(operation) => operation.partially_evaluate(context, driver, inputs),
-                ArrayIrOperation::Rematerialize(operation) => operation.partially_evaluate(context, driver, inputs),
-                ArrayIrOperation::LinearCall(_) => {
-                    context.fold_or_residualize(self.clone(), driver.region_programs(), inputs, None)
-                }
-                ArrayIrOperation::Call(operation) => {
-                    let callees = driver.regions().map(RegionRef::to_shared_program).collect::<Vec<_>>();
-                    let operation =
-                        if context.parent().is_eager() { operation.clone() } else { operation.without_function_mesh() };
-                    context.fold_or_residualize(
-                        Self::Portable(ArrayIrOperation::Call(operation)),
-                        AttachedRegions::Callees(&callees),
-                        inputs,
-                        None,
-                    )
-                }
-                ArrayIrOperation::RngBitGenerator(_) => {
-                    context.fold_or_residualize(self.clone(), driver.region_programs(), inputs, None)
-                }
-                ArrayIrOperation::Assert(operation) => operation.partially_evaluate(context, driver, inputs),
-                ArrayIrOperation::Guard(operation) => {
-                    operation.infer_output_types(
-                        &inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>(),
-                        &driver.region_interfaces(),
-                    )?;
-                    context.fold_or_residualize(self.clone(), Vec::new(), inputs, None)
-                }
-                ArrayIrOperation::Cast(operation) => operation.partially_evaluate(context, driver, inputs),
-                ArrayIrOperation::CustomCall(_) => {
-                    context.fold_or_residualize(self.clone(), driver.region_programs(), inputs, None)
-                }
-                ArrayIrOperation::Composite(_) => {
-                    let callees = driver.regions().map(RegionRef::to_shared_program).collect::<Vec<_>>();
-                    context.fold_or_residualize(self.clone(), AttachedRegions::Callees(&callees), inputs, None)
-                }
-                ArrayIrOperation::CompositeTranspose(_) => {
-                    context.fold_or_residualize(self.clone(), driver.region_programs(), inputs, None)
-                }
-                ArrayIrOperation::LiftedComposite(_) => {
-                    let callees = driver.regions().map(RegionRef::to_shared_program).collect::<Vec<_>>();
-                    context.fold_or_residualize(self.clone(), AttachedRegions::Callees(&callees), inputs, None)
-                }
-                ArrayIrOperation::LiftedCompositeTranspose(_) => {
-                    context.fold_or_residualize(self.clone(), driver.region_programs(), inputs, None)
-                }
-            },
-            Self::Call(call) => {
-                // The inputs are validated against the original call signature first, because the trailing scalar
-                // prefetch values are split off by position.
-                let input_types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
-                let output_types = call.infer_output_types(&input_types, &driver.region_interfaces())?;
-
-                // Only concrete scalar prefetch values that do not vary across manual mesh axes specialize the call.
-                // Ordinary data inputs remain residual, even when known, because static transforms must never execute
-                // the mutations of a kernel. Specialization executes the prefetch conversions and the mapping
-                // arithmetic over constants now, so it folds their assertions exactly as the default rule folds a
-                // known operation. When the context cannot fold those effects (e.g., because an earlier ordered effect
-                // is residual), the original call keeps its prefetched inputs, so that a failure is reported in
-                // program order when the residual program runs.
-                if !call.prefetch_types().is_empty() && context.can_fold_effects(call.mapping_program_effects()) {
-                    let remaining = inputs.len() - call.prefetch_types().len();
-                    let prefetch_does_not_vary_manually = input_types[remaining..].iter().all(|input_type| {
-                        matches!(
-                            input_type,
-                            ArrayIrType::Array(array_type)
-                                if array_type
-                                    .sharding()
-                                    .is_none_or(|sharding| sharding.varying_manual_axes().is_empty()),
-                        )
-                    });
-                    if prefetch_does_not_vary_manually {
-                        let values = inputs[remaining..]
-                            .iter()
-                            .map(|input| match context.parent().resolve(input.as_known()?).into_constant()? {
-                                ArrayIrValue::Array(array) => Some(array),
-                                _ => None,
-                            })
-                            .collect::<Option<Vec<_>>>();
-                        if let Some(values) = values {
-                            // The signature check above admits a prefetched value whose type is its physical prefetch
-                            // type up to a sharding, so the value specializes the call as an element of that physical
-                            // type.
-                            let values = values
-                                .iter()
-                                .zip(call.prefetch_types())
-                                .map(|(value, r#type)| {
-                                    Array::from_logical_bytes(r#type.clone(), &value.logical_bytes())
-                                })
-                                .collect::<Result<Vec<_>, _>>()?;
-                            let definition = KernelDefinition::new(call.clone(), driver.region(0)?.to_program())
-                                .map_err(ProgramError::custom)?;
-                            match definition.specialize_prefetch(&values) {
-                                Ok(definition) => {
-                                    // The placement of a prefetched value can contribute to the placement of the
-                                    // results (e.g., variation along a manual mesh axis), which the specialized call
-                                    // no longer receives. The original call then remains residual, so that its results
-                                    // keep the types inferred from all of its inputs. The original call also remains
-                                    // when the specialized definition fails qualification, because the specialized call
-                                    // drops the prefetch conversions and with them the assertion that keeps that
-                                    // failure observable when the results are unused. Every specialized call that
-                                    // staging accepts replaces the original one. That includes a call whose
-                                    // qualification exceeds the default budget and a launch with a dynamic grid,
-                                    // because each declares its own assertion for the qualification that its consumer
-                                    // still performs.
-                                    if definition
-                                        .operation()
-                                        .output_types_for(&input_types[..remaining])
-                                        .is_ok_and(|specialized| specialized == output_types)
-                                        && validate_kernel_call(&definition).is_ok()
-                                    {
-                                        return context.residualize(
-                                            Self::Call(definition.operation().clone()),
-                                            vec![definition.body().clone()],
-                                            &inputs[..remaining],
-                                        );
-                                    }
-                                }
-                                Err(error) if context.parent().is_eager() => {
-                                    return Err(ProgramError::custom(error));
-                                }
-                                // Under a staging parent, leave the unspecialized call residual so runtime assertions
-                                // in untaken branches remain staged instead of aborting partitioning at trace time.
-                                Err(_) => {}
-                            }
-                        }
-                    }
-                }
-                context.residualize(self.clone(), driver.region_programs(), inputs)
-            }
-            Self::Scratch(_) => context.residualize(self.clone(), driver.region_programs(), inputs),
-            Self::TileLoad(_) | Self::TileStore(_) => {
-                context.fold_or_residualize(self.clone(), driver.region_programs(), inputs, None)
-            }
-            Self::AsyncCopy(_) | Self::Wait(_) => context.residualize(self.clone(), driver.region_programs(), inputs),
-            Self::MaskedLoad(_) | Self::MaskedStore(_) | Self::MaskedSwap(_) | Self::MaskedAtomicAddUpdate(_) => {
-                context.fold_or_residualize(self.clone(), driver.region_programs(), inputs, None)
-            }
-            Self::WindowMask(_) | Self::Extension(_) => {
-                context.residualize(self.clone(), driver.region_programs(), inputs)
-            }
-        }
-    }
-
-    fn split_on_residual_demand<D: PartialEvaluationDriver<C>>(
-        &self,
-        context: &PartialEvaluationContext<C>,
-        driver: &D,
-        inputs: &[PartialEvaluationValue<C::Value>],
-        demanded_outputs: &[bool],
-    ) -> Result<Option<ResidualDemandSplit<C::Value>>, ProgramError>
-    where
-        C::Operation: PartiallyEvaluatableOperation<TracingContext<C::Constant, C::Operation>>,
-    {
-        match self {
-            Self::Portable(ArrayIrOperation::Condition(operation)) => {
-                operation.split_on_residual_demand(context, driver, inputs, demanded_outputs)
-            }
-            Self::Portable(ArrayIrOperation::Scan(operation)) => {
-                operation.split_on_residual_demand(context, driver, inputs, demanded_outputs)
-            }
-            _ => Ok(None),
-        }
-    }
-}
 
 impl<Extension> KernelReferenceOperation for KernelOperation<Extension>
 where
@@ -1050,28 +861,25 @@ pub(crate) mod tests {
 
     use indoc::indoc;
     use pretty_assertions::assert_eq;
-    use ryft_core::macros::check_count;
+    use ryft_core::macros::{check_count, check_operation_partial_evaluation};
     use ryft_core::{
         ADD_OPERATION_NAME, Add, ArrayIrOperations, ArrayReference, ArrayReferenceDischarge,
-        ArrayReferenceTransformIndex, AssertionError, CALL_OPERATION_NAME, CONDITION_OPERATION_NAME, Compare,
-        CompositeJvpRule, Condition, DIMENSION_DIV_OPERATION_NAME, DataType, Device, DeviceMesh, Dimension,
-        DimensionBounds, DimensionError, EagerContext, EffectClass, EffectClasses, Effects, EmptyRegionDriver,
-        ErasedOperation, EverythingSavable, GuardOperation, LogicalMesh, MeshAxis, MeshAxisType, NegOperation,
-        NoReferenceTransform, NothingSavable, OperationFoldOutput, OperationPayloadProjection, PartialEvaluation,
-        PartialEvaluationOutput, PartialValue, PartitionedProgram, PlaceOperation, Placeholder, Program,
-        ProgramBuilder, REFERENCE_SWAP_OPERATION_NAME, RecursiveReferenceDischargeDriver, ReferenceAccessMode,
-        ReferenceEffect, ReferencePlacement, ReferenceRead, ReferenceSwap, ReferenceType, ReferenceWrite,
-        RegionDataFlow, RegionDriver, ResidualPolicyReference, Select, Shape, ShardMapBoundary, Sharding,
-        StagingContext, SubOperation, Tracer, TypeIdentityRenaming,
+        ArrayReferenceTransformIndex, AssertionError, AttachedRegions, CALL_OPERATION_NAME, CONDITION_OPERATION_NAME,
+        Compare, CompositeJvpRule, Condition, DataType, Device, DeviceMesh, Dimension, DimensionBounds, EagerContext,
+        EffectClass, EffectClasses, Effects, EmptyRegionDriver, ErasedOperation, EverythingSavable, GuardOperation,
+        LogicalMesh, MeshAxis, MeshAxisType, NegOperation, NoReferenceTransform, NothingSavable, OperationFoldOutput,
+        OperationPayloadProjection, PartialEvaluation, PartialEvaluationOutput, PartialValue,
+        PartiallyEvaluatableOperation, PartitionedProgram, PlaceOperation, Placeholder, Program, ProgramBuilder,
+        REFERENCE_SWAP_OPERATION_NAME, RecursiveReferenceDischargeDriver, ReferenceAccessMode, ReferenceEffect,
+        ReferencePlacement, ReferenceRead, ReferenceSwap, ReferenceType, ReferenceWrite, RegionDataFlow, RegionDriver,
+        RegionRef, ResidualPolicyReference, Select, Shape, ShardMapBoundary, Sharding, StagingContext, SubOperation,
+        Tracer, TracingContext, TypeIdentityRenaming, Typed,
     };
 
-    use crate::authoring::{MappingExpression, ParameterWindow, mapped_call};
-    use crate::calls::{KERNEL_CALL_OPERATION_NAME, KernelError, KernelParameter, KernelTracer};
-    use crate::compilation::VerifiedKernel;
-    use crate::grids::{Grid, GridAxis};
-    use crate::initialization::KernelInitializationError;
-    use crate::interpretation::DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS;
-    use crate::mappings::{BlockMapping, BlockMappingError, BoundaryPolicy};
+    use crate::authoring::{ParameterWindow, mapped_call};
+    use crate::calls::{KERNEL_CALL_OPERATION_NAME, KernelDefinition, KernelTracer};
+    use crate::grids::Grid;
+    use crate::mappings::BoundaryPolicy;
     use crate::memory::{SCRATCH_OPERATION_NAME, WAIT_OPERATION_NAME};
     use crate::validation::KernelParameterAccess;
 
@@ -2427,899 +2235,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_kernel_operation_partial_evaluation() {
-        let mut mapping = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
-        mapping.add_input(DimensionType::new("offset", DimensionBounds::non_negative(Some(4)).unwrap()).into());
-        let call = KernelCallOperation::new_with_prefetch(
-            Grid::new(vec![]).unwrap(),
-            vec![
-                KernelParameter::new(
-                    ArrayType::scalar(DataType::I32),
-                    KernelParameterAccess::WriteOnly,
-                    BlockMapping::new(
-                        mapping.build(vec![], vec![Placeholder], vec![]).unwrap(),
-                        vec![],
-                        BoundaryPolicy::InBounds,
-                    )
-                    .unwrap(),
-                )
-                .unwrap(),
-            ],
-            vec![ArrayType::scalar(DataType::I32)],
-        )
-        .unwrap();
-        let definition: KernelDefinition =
-            KernelDefinition::trace_with_prefetch(call, |(references, _, values)| references[0].write(&values[0]))
-                .unwrap();
-        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
-        let input = builder.add_input(ArrayType::scalar(DataType::I32).into());
-        let region = builder.import_region(definition.body().entry_region_ref());
-        let outputs = builder
-            .add_instruction(KernelOperation::Call(definition.operation().clone()), vec![region], vec![input], None)
-            .unwrap()
-            .to_vec();
-        let program = builder
-            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(outputs, vec![Placeholder], vec![Placeholder])
-            .unwrap();
-        let value = ArrayIrValue::Array(Array::scalar(2i32).unwrap());
-        let evaluation = program.partially_evaluate(&[PartialValue::Known(value.clone())]).unwrap();
-        assert_eq!(evaluation.outputs(), &[PartialEvaluationOutput::Unknown(0)]);
-        assert_eq!(
-            evaluation.program().to_string(),
-            indoc! {"
-                lambda  .
-                let %0:i32[] = kernel_call [
-                    grid=[],
-                    parameter_0=write-only i32[] [] InBounds,
-                    mapping_0={
-                        lambda  .
-                        in ()
-                    },
-                ] [
-                    body={
-                        lambda %0:ref<i32[]> .
-                        let %1:i32[] = const 2
-                            () = reference_write %0 %1
-                        in ()
-                    },
-                ]
-                in (%0)"},
-        );
-        assert_eq!(evaluation.interpret(&EagerContext::new(), &[]).unwrap(), vec![value]);
-        let unknown = program
-            .partially_evaluate(&[PartialValue::Unknown(ArrayType::scalar(DataType::I32).into())])
-            .unwrap();
-        assert_eq!(
-            unknown.program().to_string(),
-            indoc! {"
-                lambda %0:i32[] .
-                let %1:i32[] = kernel_call [
-                    grid=[],
-                    prefetch_0=i32[],
-                    identities=[0],
-                    identity_0_bounds=[0, 4),
-                    parameter_0=write-only i32[] [] InBounds,
-                    mapping_0={
-                        lambda %0:dimension<offset ∈ [0, 4)> .
-                        in ()
-                    },
-                ] %0 [
-                    body={
-                        lambda %0:ref<i32[]>, %1:i32[] .
-                        let () = reference_write %0 %1
-                        in ()
-                    },
-                ]
-                in (%1)"},
-        );
-    }
-
-    #[test]
-    fn test_kernel_operation_partial_evaluation_mapping_failures() {
-        // A read-only call with no results whose mapping computes `0 / d` for the prefetched `d`.
-        let call = mapped_call(
-            Grid::new(vec![]).unwrap(),
-            vec![(
-                ArrayType::new_static(DataType::I32, vec![4]),
-                KernelParameterAccess::ReadOnly,
-                ParameterWindow::ElementStarts {
-                    block_shape: vec![1],
-                    boundary: BoundaryPolicy::InBounds,
-                    starts: vec![MappingExpression::Constant(0) / MappingExpression::Prefetch(0)],
-                },
-            )],
-            vec![ArrayType::scalar(DataType::I32)],
-        )
-        .unwrap();
-        let definition: KernelDefinition = KernelDefinition::trace_with_prefetch(call, |_| Ok(())).unwrap();
-        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
-        let input = builder.add_input(ArrayType::new_static(DataType::I32, vec![4]).into());
-        let prefetch = builder.add_input(ArrayType::scalar(DataType::I32).into());
-        let region = builder.import_region(definition.body().entry_region_ref());
-        builder
-            .add_instruction(
-                KernelOperation::Call(definition.operation().clone()),
-                vec![region],
-                vec![input, prefetch],
-                None,
-            )
-            .unwrap();
-        let program = builder
-            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], vec![Placeholder; 2], vec![])
-            .unwrap();
-        let data = PartialValue::Unknown(ArrayType::new_static(DataType::I32, vec![4]).into());
-
-        // An unknown prefetched value residualizes the call, which retains its assertion although it has no results.
-        let unknown = program
-            .partially_evaluate(&[data.clone(), PartialValue::Unknown(ArrayType::scalar(DataType::I32).into())])
-            .unwrap();
-        assert_eq!(
-            unknown.program().to_string(),
-            indoc! {"
-                lambda %0:i32[4], %1:i32[] .
-                let () = kernel_call [
-                    grid=[],
-                    prefetch_0=i32[],
-                    identities=[0],
-                    identity_0_bounds=[0, ∞),
-                    parameter_0=read-only i32[4] [1] InBounds,
-                    mapping_0={
-                        lambda %0:dimension<prefetch_0 ∈ [0, ∞)> .
-                        let %1:dimension<0> = const 0
-                            %2:dimension<0> = dimension_div [requires_runtime_assertion=true] %1 %0
-                        in (%2)
-                    },
-                ] %0 %1 [
-                    body={
-                        lambda %0:ref<i32[1]>, %1:i32[] .
-                        in ()
-                    },
-                ]
-                in ()"},
-        );
-
-        // Under an eager parent, a known zero fails specialization exactly as interpretation does.
-        let zero = ArrayIrValue::Array(Array::scalar(0i32).unwrap());
-        let violation = ProgramError::custom(DimensionError::RequirementViolation {
-            message: format!("`{DIMENSION_DIV_OPERATION_NAME}` requires right > 0; got left=0, right=0"),
-        });
-        assert_eq!(
-            program.partially_evaluate(&[data.clone(), PartialValue::Known(zero.clone())]).err(),
-            Some(ProgramError::custom(KernelError::Mapping(BlockMappingError::Program(violation.clone())))),
-        );
-
-        // Under a staging parent, a known zero that fails prefetch specialization keeps the unspecialized call
-        // residual instead of aborting partitioning at trace time, so untaken branches retain their runtime assertion.
-        let staging = TracingContext::<ArrayIrValue<Array>, KernelOperation>::new();
-        let staged_zero = staging.lift(zero).unwrap();
-        let staged_data = PartialValue::Unknown(ArrayType::new_static(DataType::I32, vec![4]).into());
-        let staged_evaluation = program
-            .partially_evaluate_in_context(&staging, &[staged_data, PartialValue::Known(staged_zero)])
-            .unwrap();
-        assert_eq!(
-            staged_evaluation.program().to_string(),
-            indoc! {"
-                lambda %0:i32[4], %1:i32[] .
-                let () = kernel_call [
-                    grid=[],
-                    prefetch_0=i32[],
-                    identities=[0],
-                    identity_0_bounds=[0, ∞),
-                    parameter_0=read-only i32[4] [1] InBounds,
-                    mapping_0={
-                        lambda %0:dimension<prefetch_0 ∈ [0, ∞)> .
-                        let %1:dimension<0> = const 0
-                            %2:dimension<0> = dimension_div [requires_runtime_assertion=true] %1 %0
-                        in (%2)
-                    },
-                ] %0 %1 [
-                    body={
-                        lambda %0:ref<i32[1]>, %1:i32[] .
-                        in ()
-                    },
-                ]
-                in ()"},
-        );
-        assert_eq!(
-            staged_evaluation.program().interpret(vec![
-                ArrayIrValue::Array(Array::vector(vec![1i32, 2, 3, 4]).unwrap()),
-                ArrayIrValue::Array(Array::scalar(0i32).unwrap()),
-            ]),
-            Err(ProgramError::custom(KernelError::Mapping(BlockMappingError::Program(violation)))),
-        );
-
-        // A known valid value specializes the mapping to a constant start, so the pure call is eliminated.
-        let two = ArrayIrValue::Array(Array::scalar(2i32).unwrap());
-        let known = program.partially_evaluate(&[data, PartialValue::Known(two)]).unwrap();
-        assert_eq!(
-            known.program().to_string(),
-            indoc! {"
-                lambda %0:i32[4] .
-                in ()"},
-        );
-    }
-
-    #[test]
-    fn test_kernel_operation_partial_evaluation_unqualified_specialization() {
-        // A rank-0 call whose write-only output the body never writes. Its unspecialized scalar prefetch defers
-        // qualification to the launch, and the prefetch conversion keeps an assertion on the call.
-        let call = mapped_call(
-            Grid::new(vec![]).unwrap(),
-            vec![(
-                ArrayType::new_static(DataType::I32, vec![4]),
-                KernelParameterAccess::WriteOnly,
-                ParameterWindow::WholeArray,
-            )],
-            vec![ArrayType::scalar(DataType::I32)],
-        )
-        .unwrap();
-        let definition: KernelDefinition = KernelDefinition::trace_with_prefetch(call, |_| Ok(())).unwrap();
-        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
-        let prefetch = builder.add_input(ArrayType::scalar(DataType::I32).into());
-        let region = builder.import_region(definition.body().entry_region_ref());
-        builder
-            .add_instruction(KernelOperation::Call(definition.operation().clone()), vec![region], vec![prefetch], None)
-            .unwrap();
-        let program = builder
-            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], vec![Placeholder], vec![])
-            .unwrap();
-
-        // The specialized definition fails qualification, so the original call remains with its assertion and the
-        // residual program still reports the failure although the result is unused.
-        let two = ArrayIrValue::Array(Array::scalar(2i32).unwrap());
-        let evaluation = program.partially_evaluate(&[PartialValue::Known(two)]).unwrap();
-        assert_eq!(
-            evaluation.program().to_string(),
-            indoc! {"
-                lambda %0:i32[] .
-                let %1:i32[4] = kernel_call [
-                    grid=[],
-                    prefetch_0=i32[],
-                    identities=[0],
-                    identity_0_bounds=[0, ∞),
-                    parameter_0=write-only i32[4] [4] InBounds,
-                    mapping_0={
-                        lambda %0:dimension<prefetch_0 ∈ [0, ∞)> .
-                        let %1:dimension<0> = const 0
-                        in (%1)
-                    },
-                ] %0 [
-                    body={
-                        lambda %0:ref<i32[4]>, %1:i32[] .
-                        in ()
-                    },
-                ]
-                in ()"},
-        );
-        assert_eq!(
-            evaluation.interpret(&EagerContext::new(), &[]),
-            Err(ProgramError::custom(KernelInitializationError::IncompleteBody { parameter: 0 })),
-        );
-
-        // A call over one more parallel grid point than the default qualification budget, whose write-only output
-        // window starts at the grid coordinate plus the prefetched value. That mapping is not a tiling, so qualifying
-        // the specialized definition has to enumerate the grid, which the default budget does not allow, while a
-        // sufficient budget finds that the body never writes the output.
-        let programs = DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS + 1;
-        let call = mapped_call(
-            Grid::new(vec![GridAxis::parallel(programs)]).unwrap(),
-            vec![(
-                ArrayType::new_static(DataType::I32, vec![programs + 1]),
-                KernelParameterAccess::WriteOnly,
-                ParameterWindow::ElementStarts {
-                    block_shape: vec![1],
-                    boundary: BoundaryPolicy::InBounds,
-                    starts: vec![MappingExpression::GridCoordinate(0) + MappingExpression::Prefetch(0)],
-                },
-            )],
-            vec![ArrayType::scalar(DataType::I32)],
-        )
-        .unwrap();
-        let definition: KernelDefinition = KernelDefinition::trace_with_prefetch(call, |_| Ok(())).unwrap();
-        let specialized = definition.specialize_prefetch(&[Array::scalar(1i32).unwrap()]).unwrap();
-        assert_eq!(
-            VerifiedKernel::new(&specialized, DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS).err(),
-            Some(KernelInitializationError::QualificationLimit {
-                programs,
-                maximum: DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS,
-            }),
-        );
-        assert_eq!(
-            VerifiedKernel::new(&specialized, programs).err(),
-            Some(KernelInitializationError::IncompleteBody { parameter: 0 }),
-        );
-        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
-        let prefetch = builder.add_input(ArrayType::scalar(DataType::I32).into());
-        let region = builder.import_region(definition.body().entry_region_ref());
-        builder
-            .add_instruction(KernelOperation::Call(definition.operation().clone()), vec![region], vec![prefetch], None)
-            .unwrap();
-        let program = builder
-            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], vec![Placeholder], vec![])
-            .unwrap();
-
-        // The specialized definition is not decided within the default budget, so the specialized call replaces the
-        // original one and declares an assertion of its own. The residual program therefore still qualifies the launch
-        // although the result is unused, and the sufficient budget above finds the failure of that call.
-        let one = ArrayIrValue::Array(Array::scalar(1i32).unwrap());
-        let evaluation = program.partially_evaluate(&[PartialValue::Known(one)]).unwrap();
-        assert_eq!(
-            evaluation.program().to_string(),
-            indoc! {"
-                lambda  .
-                let %0:i32[10002] = kernel_call [
-                    grid=[10001:parallel],
-                    identities=[0, 1, 2],
-                    identity_0_bounds=[0, 10001),
-                    identity_1_bounds=[0, 10001),
-                    identity_2_bounds=[1, 10002),
-                    parameter_0=write-only i32[10002] [1] InBounds,
-                    mapping_0={
-                        lambda %0:dimension<grid_axis_0 ∈ [0, 10001)> .
-                        let %1:dimension<1> = const 1
-                            %2:dimension<grid_axis_0 + 1 ∈ [1, 10002)> = dimension_add %0 %1
-                        in (%2)
-                    },
-                ] [
-                    body={
-                        lambda %0:ref<i32[1]>, %1:dimension<program_0 ∈ [0, 10001)> .
-                        in ()
-                    },
-                ]
-                in ()"},
-        );
-        assert_eq!(
-            evaluation.interpret(&EagerContext::new(), &[]),
-            Err(ProgramError::custom(KernelInitializationError::QualificationLimit {
-                programs,
-                maximum: DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS,
-            })),
-        );
-    }
-
-    #[test]
-    fn test_kernel_operation_partial_evaluation_preserves_failure_order() {
-        // An assertion precedes a read-only call whose mapping computes `0 / d` for the prefetched `d`.
-        let call = mapped_call(
-            Grid::new(vec![]).unwrap(),
-            vec![(
-                ArrayType::new_static(DataType::I32, vec![4]),
-                KernelParameterAccess::ReadOnly,
-                ParameterWindow::ElementStarts {
-                    block_shape: vec![1],
-                    boundary: BoundaryPolicy::InBounds,
-                    starts: vec![MappingExpression::Constant(0) / MappingExpression::Prefetch(0)],
-                },
-            )],
-            vec![ArrayType::scalar(DataType::I32)],
-        )
-        .unwrap();
-        let definition: KernelDefinition = KernelDefinition::trace_with_prefetch(call, |_| Ok(())).unwrap();
-        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
-        let condition = builder.add_input(ArrayType::scalar(DataType::Boolean).into());
-        let input = builder.add_input(ArrayType::new_static(DataType::I32, vec![4]).into());
-        let prefetch = builder.add_input(ArrayType::scalar(DataType::I32).into());
-        let assertion = KernelOperation::Portable(ArrayIrOperation::Assert(AssertOperation::new("first")));
-        builder.add_instruction(assertion, vec![], vec![condition], None).unwrap();
-        let region = builder.import_region(definition.body().entry_region_ref());
-        builder
-            .add_instruction(
-                KernelOperation::Call(definition.operation().clone()),
-                vec![region],
-                vec![input, prefetch],
-                None,
-            )
-            .unwrap();
-        let program = builder
-            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], vec![Placeholder; 3], vec![])
-            .unwrap();
-        let data = Array::vector(vec![1i32, 2, 3, 4]).unwrap();
-        let zero = Array::scalar(0i32).unwrap();
-        let first = AssertionError::Failed { message: "first".to_owned(), observations: vec![] };
-        assert!(matches!(
-            program.interpret(vec![
-                ArrayIrValue::Array(Array::scalar(false).unwrap()),
-                ArrayIrValue::Array(data.clone()),
-                ArrayIrValue::Array(zero.clone()),
-            ]),
-            Err(error) if error.downcast_custom::<AssertionError>() == Some(&first),
-        ));
-
-        // A residual assertion keeps the known zero from being specialized ahead of it, so the original call and its
-        // prefetched input remain residual and the assertion still fails first.
-        let evaluation = program
-            .partially_evaluate(&[
-                PartialValue::Unknown(ArrayType::scalar(DataType::Boolean).into()),
-                PartialValue::Unknown(ArrayType::new_static(DataType::I32, vec![4]).into()),
-                PartialValue::Known(ArrayIrValue::Array(zero)),
-            ])
-            .unwrap();
-        assert_eq!(
-            evaluation.program().to_string(),
-            indoc! {r#"
-                lambda %0:bool[], %1:i32[4], %2:i32[] .
-                let () = assert [message="first", labels=[]] %0
-                    () = kernel_call [
-                        grid=[],
-                        prefetch_0=i32[],
-                        identities=[0],
-                        identity_0_bounds=[0, ∞),
-                        parameter_0=read-only i32[4] [1] InBounds,
-                        mapping_0={
-                            lambda %0:dimension<prefetch_0 ∈ [0, ∞)> .
-                            let %1:dimension<0> = const 0
-                                %2:dimension<0> = dimension_div [requires_runtime_assertion=true] %1 %0
-                            in (%2)
-                        },
-                    ] %1 %2 [
-                        body={
-                            lambda %0:ref<i32[1]>, %1:i32[] .
-                            in ()
-                        },
-                    ]
-                in ()"#},
-        );
-        let condition = |value: bool| ArrayIrValue::Array(Array::scalar(value).unwrap());
-        assert!(matches!(
-            evaluation.interpret(&EagerContext::new(), &[condition(false), ArrayIrValue::Array(data.clone())]),
-            Err(error) if error.downcast_custom::<AssertionError>() == Some(&first),
-        ));
-        let violation = ProgramError::custom(DimensionError::RequirementViolation {
-            message: format!("`{DIMENSION_DIV_OPERATION_NAME}` requires right > 0; got left=0, right=0"),
-        });
-        assert_eq!(
-            evaluation.interpret(&EagerContext::new(), &[condition(true), ArrayIrValue::Array(data)]),
-            Err(ProgramError::custom(KernelError::Mapping(BlockMappingError::Program(violation)))),
-        );
-    }
-
-    #[test]
-    fn test_kernel_operation_partial_evaluation_inputs() {
-        /// Region driver that exposes the body of one kernel call and supports no recursive partial evaluation.
-        struct CallBodyDriver<'o> {
-            /// Kernel definition whose entry body region this driver exposes.
-            definition: &'o KernelDefinition,
-        }
-
-        impl RegionDriver<ArrayIrValue<Array>, KernelOperation> for CallBodyDriver<'_> {
-            fn regions<'r>(&'r self) -> impl Iterator<Item = RegionRef<'r, ArrayIrValue<Array>, KernelOperation>>
-            where
-                ArrayIrValue<Array>: 'r,
-                KernelOperation: 'r,
-            {
-                std::iter::once(self.definition.body().entry_region_ref())
-            }
-        }
-
-        impl PartialEvaluationDriver<EagerContext<ArrayIrValue<Array>, KernelOperation>> for CallBodyDriver<'_> {
-            fn partially_evaluate_region(
-                &self,
-                context: &PartialEvaluationContext<EagerContext<ArrayIrValue<Array>, KernelOperation>>,
-                index: usize,
-                inputs: Vec<PartialEvaluationValue<ArrayIrValue<Array>>>,
-            ) -> Result<Vec<PartialEvaluationValue<ArrayIrValue<Array>>>, ProgramError> {
-                let _ = (context, index, inputs);
-                panic!("a kernel call never partially evaluates its body")
-            }
-
-            fn partially_evaluate_program(
-                &self,
-                context: &PartialEvaluationContext<EagerContext<ArrayIrValue<Array>, KernelOperation>>,
-                region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation>,
-                knowledge: &[PartialValue<ArrayIrValue<Array>>],
-            ) -> Result<PartialEvaluation<EagerContext<ArrayIrValue<Array>, KernelOperation>>, ProgramError>
-            {
-                let _ = (context, region, knowledge);
-                panic!("a kernel call never partially evaluates its body")
-            }
-
-            fn partition_program(
-                &self,
-                context: &PartialEvaluationContext<EagerContext<ArrayIrValue<Array>, KernelOperation>>,
-                region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation>,
-                input_known: &[bool],
-            ) -> Result<PartitionedProgram<ArrayIrValue<Array>, KernelOperation>, ProgramError> {
-                let _ = (context, region, input_known);
-                panic!("a kernel call never partitions its body")
-            }
-        }
-
-        // A call that copies the element of its `i32[4]` data input at the prefetched start into its `i32[1]` result,
-        // whose logical inputs are therefore `[i32[4], i32[]]`.
-        let data_type = ArrayType::new_static(DataType::I32, vec![4]);
-        let prefetch_type = ArrayType::scalar(DataType::I32);
-        let call = mapped_call(
-            Grid::new(vec![]).unwrap(),
-            vec![
-                (
-                    data_type.clone(),
-                    KernelParameterAccess::ReadOnly,
-                    ParameterWindow::ElementStarts {
-                        block_shape: vec![1],
-                        boundary: BoundaryPolicy::InBounds,
-                        starts: vec![MappingExpression::Prefetch(0)],
-                    },
-                ),
-                (
-                    ArrayType::new_static(DataType::I32, vec![1]),
-                    KernelParameterAccess::WriteOnly,
-                    ParameterWindow::WholeArray,
-                ),
-            ],
-            vec![prefetch_type.clone()],
-        )
-        .unwrap();
-        let definition: KernelDefinition = KernelDefinition::trace_with_prefetch(call, |(references, _, _)| {
-            let value = references[0].read()?;
-            references[1].write(&value)
-        })
-        .unwrap();
-        let driver = CallBodyDriver { definition: &definition };
-        let operation = KernelOperation::Call(definition.operation().clone());
-        let data = ArrayIrValue::Array(Array::vector(vec![5i32, 6, 7, 8]).unwrap());
-        let two = ArrayIrValue::Array(Array::scalar(2i32).unwrap());
-        let evaluate = |inputs: &[Option<ArrayIrValue<Array>>], types: &[ArrayType]| {
-            let context = PartialEvaluationContext::new(EagerContext::<ArrayIrValue<Array>, KernelOperation>::new());
-            let inputs = inputs
-                .iter()
-                .zip(types)
-                .enumerate()
-                .map(|(index, (input, r#type))| match input {
-                    Some(value) => PartialEvaluationValue::known_input(value.clone()),
-                    None => context.unknown_input(r#type.clone().into(), index),
-                })
-                .collect::<Vec<_>>();
-            let outputs = operation.partially_evaluate(&context, &driver, &inputs)?;
-            context.into_evaluation(outputs)
-        };
-        let mismatch = ProgramError::Type(TypeError::invalid(format!(
-            "`{KERNEL_CALL_OPERATION_NAME}` input types do not match its logical signature",
-        )));
-
-        // Inputs that do not match the original signature are rejected before the prefetch values are split off,
-        // whether the trailing input is known or not.
-        let i64_two = ArrayIrValue::Array(Array::scalar(2i64).unwrap());
-        let i64_type = ArrayType::scalar(DataType::I64);
-        assert_eq!(evaluate(&[], &[]).map(|_| ()), Err(mismatch.clone()));
-        let prefetch_types = std::slice::from_ref(&prefetch_type);
-        assert_eq!(evaluate(&[Some(two.clone())], prefetch_types).map(|_| ()), Err(mismatch.clone()));
-        assert_eq!(evaluate(&[None], prefetch_types).map(|_| ()), Err(mismatch.clone()));
-        assert_eq!(
-            evaluate(&[Some(data.clone())], std::slice::from_ref(&data_type)).map(|_| ()),
-            Err(mismatch.clone()),
-        );
-        assert_eq!(
-            evaluate(&[None, None, Some(two.clone())], &[data_type.clone(), data_type.clone(), prefetch_type.clone()])
-                .map(|_| ()),
-            Err(mismatch.clone()),
-        );
-        assert_eq!(
-            evaluate(&[None, Some(i64_two)], &[data_type.clone(), i64_type.clone()]).map(|_| ()),
-            Err(mismatch.clone()),
-        );
-        assert_eq!(evaluate(&[None, None], &[data_type.clone(), i64_type]).map(|_| ()), Err(mismatch.clone()));
-        assert_eq!(
-            evaluate(&[Some(two.clone()), None], &[prefetch_type.clone(), data_type.clone()]).map(|_| ()),
-            Err(mismatch),
-        );
-
-        // A known prefetch value specializes the call, whose residual takes only the data input, known or not.
-        let expected = vec![ArrayIrValue::Array(Array::vector(vec![7i32]).unwrap())];
-        let specialized = indoc! {"
-            lambda %0:i32[4] .
-            let %1:i32[1] = kernel_call [
-                grid=[],
-                parameter_0=read-only i32[4] [1] InBounds,
-                mapping_0={
-                    lambda  .
-                    let %0:dimension<2> = const 2
-                    in (%0)
-                },
-                parameter_1=write-only i32[1] [1] InBounds,
-                mapping_1={
-                    lambda  .
-                    let %0:dimension<0> = const 0
-                    in (%0)
-                },
-            ] %0 [
-                body={
-                    lambda %0:ref<i32[1]>, %1:ref<i32[1]> .
-                    let %2:i32[1] = reference_read %0
-                        () = reference_write %1 %2
-                    in ()
-                },
-            ]
-            in (%1)"};
-        let evaluation = evaluate(&[None, Some(two.clone())], &[data_type.clone(), prefetch_type.clone()]).unwrap();
-        assert_eq!(evaluation.program().to_string(), specialized);
-        assert_eq!(evaluation.interpret(&EagerContext::new(), std::slice::from_ref(&data)), Ok(expected.clone()));
-        let evaluation =
-            evaluate(&[Some(data.clone()), Some(two.clone())], &[data_type.clone(), prefetch_type.clone()]).unwrap();
-        assert_eq!(evaluation.program().to_string(), specialized);
-        assert_eq!(evaluation.interpret(&EagerContext::new(), &[]), Ok(expected.clone()));
-
-        // An unknown prefetch value leaves the original call and its complete input list residual. The known data input
-        // becomes a residual program input after the unknown prefetch value.
-        let evaluation = evaluate(&[Some(data.clone()), None], &[data_type.clone(), prefetch_type.clone()]).unwrap();
-        assert_eq!(
-            evaluation.program().to_string(),
-            indoc! {"
-                lambda %0:i32[], %1:i32[4] .
-                let %2:i32[1] = kernel_call [
-                    grid=[],
-                    prefetch_0=i32[],
-                    identities=[0, 0],
-                    identity_0_bounds=[0, ∞),
-                    parameter_0=read-only i32[4] [1] InBounds,
-                    mapping_0={
-                        lambda %0:dimension<prefetch_0 ∈ [0, ∞)> .
-                        in (%0)
-                    },
-                    parameter_1=write-only i32[1] [1] InBounds,
-                    mapping_1={
-                        lambda %0:dimension<prefetch_0 ∈ [0, ∞)> .
-                        let %1:dimension<0> = const 0
-                        in (%1)
-                    },
-                ] %1 %0 [
-                    body={
-                        lambda %0:ref<i32[1]>, %1:ref<i32[1]>, %2:i32[] .
-                        let %3:i32[1] = reference_read %0
-                            () = reference_write %1 %3
-                        in ()
-                    },
-                ]
-                in (%2)"},
-        );
-        assert_eq!(evaluation.interpret(&EagerContext::new(), std::slice::from_ref(&two)), Ok(expected.clone()));
-        let evaluation = evaluate(&[None, None], &[data_type, prefetch_type]).unwrap();
-        assert_eq!(evaluation.interpret(&EagerContext::new(), &[data, two]), Ok(expected));
-    }
-
-    #[test]
-    fn test_kernel_operation_partial_evaluation_prefetch_placement() {
-        // A call that copies its scalar prefetch into its write-only result.
-        let mut mapping = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
-        mapping.add_input(DimensionType::new("offset", DimensionBounds::non_negative(Some(4)).unwrap()).into());
-        let mapping = BlockMapping::new(
-            mapping.build(vec![], vec![Placeholder], vec![]).unwrap(),
-            vec![],
-            BoundaryPolicy::InBounds,
-        )
-        .unwrap();
-        let call = KernelCallOperation::new_with_prefetch(
-            Grid::new(vec![]).unwrap(),
-            vec![
-                KernelParameter::new(ArrayType::scalar(DataType::I32), KernelParameterAccess::WriteOnly, mapping)
-                    .unwrap(),
-            ],
-            vec![ArrayType::scalar(DataType::I32)],
-        )
-        .unwrap();
-        let definition: KernelDefinition =
-            KernelDefinition::trace_with_prefetch(call, |(references, _, values)| references[0].write(&values[0]))
-                .unwrap();
-        let program = |input_type: ArrayType| {
-            let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
-            let input = builder.add_input(ArrayIrType::Array(input_type));
-            let region = builder.import_region(definition.body().entry_region_ref());
-            let outputs = builder
-                .add_instruction(KernelOperation::Call(definition.operation().clone()), vec![region], vec![input], None)
-                .unwrap()
-                .to_vec();
-            let structure = vec![Placeholder];
-            builder
-                .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(outputs, structure.clone(), structure)
-                .unwrap()
-        };
-        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
-        let bytes = Array::scalar(3i32).unwrap().logical_bytes();
-        let placed = |sharding: Sharding| {
-            let r#type = ArrayType::scalar(DataType::I32).with_sharding(Some(sharding)).unwrap();
-            (r#type.clone(), ArrayIrValue::Array(Array::from_logical_bytes(r#type, &bytes).unwrap()))
-        };
-
-        // A merely replicated prefetch value specializes like its physical value, and the result keeps the type that
-        // the original call infers from it.
-        let (replicated_type, replicated) = placed(Sharding::replicated(mesh.clone(), 0));
-        let replicated_program = program(replicated_type);
-        let expected = replicated_program.interpret(vec![replicated.clone()]).unwrap();
-        assert_eq!(expected, vec![ArrayIrValue::Array(Array::scalar(3i32).unwrap())]);
-        let evaluation = replicated_program.partially_evaluate(&[PartialValue::Known(replicated)]).unwrap();
-        assert_eq!(
-            evaluation.program().to_string(),
-            indoc! {"
-                lambda  .
-                let %0:i32[] = kernel_call [
-                    grid=[],
-                    parameter_0=write-only i32[] [] InBounds,
-                    mapping_0={
-                        lambda  .
-                        in ()
-                    },
-                ] [
-                    body={
-                        lambda %0:ref<i32[]> .
-                        let %1:i32[] = const 3
-                            () = reference_write %0 %1
-                        in ()
-                    },
-                ]
-                in (%0)"},
-        );
-        assert_eq!(evaluation.interpret(&EagerContext::new(), &[]), Ok(expected));
-
-        // A prefetch value that varies along `x` makes the result vary along `x`, which the specialized call could not
-        // express, so the original call remains residual with its prefetched input.
-        let varying_sharding = Sharding::replicated(mesh, 0).with_varying_manual_axes(["x"]).unwrap();
-        let (varying_type, varying) = placed(varying_sharding.clone());
-        let varying_program = program(varying_type.clone());
-        let expected = varying_program.interpret(vec![varying.clone()]).unwrap();
-        let evaluation = varying_program.partially_evaluate(&[PartialValue::Known(varying.clone())]).unwrap();
-        assert_eq!(
-            evaluation.program().to_string(),
-            indoc! {"
-                lambda %0:i32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] .
-                let %1:i32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = kernel_call [
-                    grid=[],
-                    prefetch_0=i32[],
-                    identities=[0],
-                    identity_0_bounds=[0, 4),
-                    parameter_0=write-only i32[] [] InBounds,
-                    mapping_0={
-                        lambda %0:dimension<offset ∈ [0, 4)> .
-                        in ()
-                    },
-                ] %0 [
-                    body={
-                        lambda %0:ref<i32[]>, %1:i32[] .
-                        let () = reference_write %0 %1
-                        in ()
-                    },
-                ]
-                in (%1)"},
-        );
-        assert_eq!(evaluation.interpret(&EagerContext::new(), &[]), Ok(expected));
-
-        // Even when the call has zero outputs, so specialized and original output type lists are both empty, a
-        // prefetch input that varies along a manual axis must never be specialized into an invariant constant.
-        let zero_output_call = mapped_call(
-            Grid::new(vec![]).unwrap(),
-            vec![(
-                ArrayType::new_static(DataType::I32, vec![4]),
-                KernelParameterAccess::ReadOnly,
-                ParameterWindow::ElementStarts {
-                    block_shape: vec![1],
-                    boundary: BoundaryPolicy::InBounds,
-                    starts: vec![MappingExpression::Prefetch(0)],
-                },
-            )],
-            vec![ArrayType::scalar(DataType::I32)],
-        )
-        .unwrap();
-        let zero_output_definition: KernelDefinition =
-            KernelDefinition::trace_with_prefetch(zero_output_call, |_| Ok(())).unwrap();
-        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
-        let data_input = builder.add_input(ArrayType::new_static(DataType::I32, vec![4]).into());
-        let prefetch_input = builder.add_input(ArrayIrType::Array(varying_type.clone()));
-        let region = builder.import_region(zero_output_definition.body().entry_region_ref());
-        builder
-            .add_instruction(
-                KernelOperation::Call(zero_output_definition.operation().clone()),
-                vec![region],
-                vec![data_input, prefetch_input],
-                None,
-            )
-            .unwrap();
-        let zero_output_program = builder
-            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(vec![], vec![Placeholder; 2], vec![])
-            .unwrap();
-        let zero_output_evaluation = zero_output_program
-            .partially_evaluate(&[
-                PartialValue::Unknown(ArrayType::new_static(DataType::I32, vec![4]).into()),
-                PartialValue::Known(varying.clone()),
-            ])
-            .unwrap();
-        assert_eq!(
-            zero_output_evaluation.program().to_string(),
-            indoc! {"
-                lambda %0:i32[4], %1:i32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] .
-                let () = kernel_call [
-                    grid=[],
-                    prefetch_0=i32[],
-                    identities=[0],
-                    identity_0_bounds=[0, ∞),
-                    parameter_0=read-only i32[4] [1] InBounds,
-                    mapping_0={
-                        lambda %0:dimension<prefetch_0 ∈ [0, ∞)> .
-                        in (%0)
-                    },
-                ] %0 %1 [
-                    body={
-                        lambda %0:ref<i32[1]>, %1:i32[] .
-                        in ()
-                    },
-                ]
-                in ()"},
-        );
-
-        // Likewise, when another data input already carries the same `varying_manual` axes, so removing the prefetch
-        // input leaves the output sharding unchanged, the prefetch input that varies along that manual axis must still
-        // remain residual instead of being baked into one host constant across devices.
-        let shared_variation_call = mapped_call(
-            Grid::new(vec![]).unwrap(),
-            vec![
-                (ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray),
-                (ArrayType::scalar(DataType::I32), KernelParameterAccess::WriteOnly, ParameterWindow::WholeArray),
-            ],
-            vec![ArrayType::scalar(DataType::I32)],
-        )
-        .unwrap();
-        let shared_variation_definition: KernelDefinition =
-            KernelDefinition::trace_with_prefetch(shared_variation_call, |(references, _, values)| {
-                let data = references[0].read()?;
-                references[1].write(&data.add(&values[0])?)
-            })
-            .unwrap();
-        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
-        let data_input = builder.add_input(ArrayIrType::Array(varying_type.clone()));
-        let prefetch_input = builder.add_input(ArrayIrType::Array(varying_type.clone()));
-        let region = builder.import_region(shared_variation_definition.body().entry_region_ref());
-        let outputs = builder
-            .add_instruction(
-                KernelOperation::Call(shared_variation_definition.operation().clone()),
-                vec![region],
-                vec![data_input, prefetch_input],
-                None,
-            )
-            .unwrap()
-            .to_vec();
-        let shared_variation_program = builder
-            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
-                outputs,
-                vec![Placeholder; 2],
-                vec![Placeholder],
-            )
-            .unwrap();
-        let shared_variation_evaluation = shared_variation_program
-            .partially_evaluate(&[
-                PartialValue::Unknown(ArrayIrType::Array(varying_type)),
-                PartialValue::Known(varying),
-            ])
-            .unwrap();
-        let expected_program = indoc! {"
-            lambda %0:i32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}], \
-                %1:i32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] .
-            let %2:i32[][sharding={mesh<['x'=2:manual]>, [], varying_manual={'x'}}] = kernel_call [
-                grid=[],
-                prefetch_0=i32[],
-                identities=[0, 0],
-                identity_0_bounds=[0, ∞),
-                parameter_0=read-only i32[] [] InBounds,
-                mapping_0={
-                    lambda %0:dimension<prefetch_0 ∈ [0, ∞)> .
-                    in ()
-                },
-                parameter_1=write-only i32[] [] InBounds,
-                mapping_1={
-                    lambda %0:dimension<prefetch_0 ∈ [0, ∞)> .
-                    in ()
-                },
-            ] %0 %1 [
-                body={
-                    lambda %0:ref<i32[]>, %1:ref<i32[]>, %2:i32[] .
-                    let %3:i32[] = reference_read %0
-                        %4:i32[] = add %3 %2
-                        () = reference_write %1 %4
-                    in ()
-                },
-            ]
-            in (%2)"
-        };
-        assert_eq!(shared_variation_evaluation.program().to_string(), expected_program);
-    }
-
-    #[test]
     fn test_kernel_operation_partial_evaluation_condition_known_predicate() {
         let (_, program) = TracingContext::<ArrayIrValue<Array>, KernelOperation>::trace(
             |inputs: Vec<KernelTracer>| {
@@ -3426,6 +2341,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_kernel_operation_partial_evaluation_known_extension() {
+        // This extension is pure and has an eager interpretation, so only its family rule prevents folding.
+        let context =
+            PartialEvaluationContext::new(EagerContext::<ArrayIrValue<Array>, KernelOperation<TestExtension>>::new());
+        let input = PartialEvaluationValue::known_input(ArrayIrValue::Array(Array::scalar(3i32).unwrap()));
+        let outputs = KernelOperation::Extension(TestExtension::Rebinding)
+            .partially_evaluate(&context, &EmptyRegionDriver, &[input])
+            .unwrap();
+        let evaluation = context.into_evaluation(outputs).unwrap();
+        assert_eq!(evaluation.outputs(), &[PartialEvaluationOutput::Unknown(0)]);
+        assert_eq!(
+            evaluation.program().to_string(),
+            indoc! {"
+                lambda %0:i32[] .
+                let %1:i32[] = test_rebinding %0
+                in (%1)"},
+        );
+    }
+
+    #[test]
     fn test_kernel_operation_partial_evaluation_reference_placement() {
         let evaluate = |placement| {
             let context = PartialEvaluationContext::new(EagerContext::<ArrayIrValue<Array>, KernelOperation>::new())
@@ -3497,6 +2432,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn test_kernel_operation_partial_evaluation_dynamic_broadcast() {
+        // A known extent proves the broadcast is an identity even though the array remains unknown.
+        let input = ArrayIrValue::Array(Array::vector(vec![1i32, 2, 3]).unwrap());
+        let extent = ArrayIrValue::Dimension(DimensionValue::constant(3).unwrap());
+        check_operation_partial_evaluation!(
+            backend = (ArrayIrValue<Array>, KernelOperation),
+            operation = DynamicBroadcastOperation::new(vec![0]),
+            cases = [{
+                inputs = [(@unknown(type = input.r#type().into_owned(), replay = input.clone())), (@known, extent)],
+                outputs = [(@residual, input)],
+                residual_instructions = 0,
+            }],
+        );
+    }
+
+    #[test]
     fn test_kernel_operation_partial_evaluation_invalid_portable_boundaries() {
         let context = PartialEvaluationContext::new(EagerContext::<ArrayIrValue<Array>, KernelOperation>::new());
         let guard = KernelOperation::Portable(ArrayIrOperation::Guard(GuardOperation::new(
@@ -3513,6 +2464,20 @@ pub(crate) mod tests {
             Some(ProgramError::MalformedProgram(format!(
                 "operation `{CALL_OPERATION_NAME}` declares 1 region slots but 0 regions were attached",
             ))),
+        );
+
+        // A failure retained by the context takes precedence over a subsequent call's missing callee.
+        let predicate = context.lift(ArrayIrValue::Array(Array::scalar(false).unwrap())).unwrap();
+        assert!(
+            context
+                .bind(AssertOperation::<ArrayIrType>::new("earlier"), vec![], &[predicate])
+                .unwrap()
+                .is_empty()
+        );
+        let error = call.partially_evaluate(&context, &EmptyRegionDriver, &[]).unwrap_err();
+        assert_eq!(
+            error.downcast_custom::<AssertionError>(),
+            Some(&AssertionError::Failed { message: "earlier".to_owned(), observations: vec![] }),
         );
     }
 
@@ -3607,6 +2572,10 @@ pub(crate) mod tests {
             call_evaluation.interpret(&EagerContext::new(), &[ArrayIrValue::Array(Array::scalar(4.0f32).unwrap())]),
             Ok(vec![ArrayIrValue::Array(Array::scalar(10.0f32).unwrap())]),
         );
+        let shared = caller_program.region_ref(callee_region).unwrap().to_shared_program();
+        let residual = call_evaluation.program();
+        let residual_callee = residual.region_ref(residual.instructions()[0].regions()[0]).unwrap();
+        assert!(Arc::ptr_eq(residual_callee.interned_callee().unwrap(), &shared));
 
         let device_mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![Device::new(0, 0)]).unwrap();
         let mut meshed_caller_builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
@@ -3757,6 +2726,10 @@ pub(crate) mod tests {
         let composite_unknown =
             composite_program.partially_evaluate(std::slice::from_ref(&PartialValue::Unknown(scalar))).unwrap();
         assert_eq!(composite_unknown.program().to_string(), composite_program.to_string());
+        let shared = composite_program.region_ref(composite_region).unwrap().to_shared_program();
+        let residual = composite_unknown.program();
+        let residual_primal = residual.region_ref(residual.instructions()[0].regions()[0]).unwrap();
+        assert!(Arc::ptr_eq(residual_primal.interned_callee().unwrap(), &shared));
     }
 
     #[test]

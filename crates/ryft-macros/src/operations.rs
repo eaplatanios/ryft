@@ -27,6 +27,7 @@ const COLLECTIVE_ATTRIBUTE: Symbol = Symbol::new("collective");
 const COMPOSITE_ATTRIBUTE: Symbol = Symbol::new("composite");
 const LOCKSTEP_ATTRIBUTE: Symbol = Symbol::new("lockstep");
 const FAMILY_ATTRIBUTE: Symbol = Symbol::new("family");
+const SPLIT_ON_RESIDUAL_DEMAND_ATTRIBUTE: Symbol = Symbol::new("split_on_residual_demand");
 const SKIP_FROM_ATTRIBUTE: Symbol = Symbol::new("skip_from");
 const STRUCTURAL_ROLE: Symbol = Symbol::new("structural");
 
@@ -940,8 +941,9 @@ impl OperationCodeGenerator {
     /// family payload belongs to programs over its own family and cannot consume the partial values of the enclosing
     /// family without a separate parent-boundary contract. That path still keeps an application whose payload requires
     /// fresh storage residual under a context that does not allow copies to fold, because the enum forwards
-    /// `Operation::requires_fresh_storage` to its payloads. An explicitly configured projected member can instead
-    /// call a rule that receives the complete application in the enclosing universe.
+    /// `Operation::requires_fresh_storage` to its payloads. Projected members, nested families, and bare generic
+    /// extensions may override this path with a rule that receives the complete application in the enclosing universe.
+    /// A nested family with such a rule may also supply a rule for splitting on residual demand.
     fn generate_partial_evaluation_dispatcher(&self) -> TokenStream {
         let ryft = &self.ryft_crate;
         let operation_type = &self.operation_type;
@@ -949,27 +951,39 @@ impl OperationCodeGenerator {
         let self_type = &self.program_self_type;
         let value_type: syn::Type =
             syn::parse_quote!(#ryft::PartialEvaluationValue<<__Context as #ryft::Domain>::Value>);
+
         let delegates = |variant: &OperationVariant| {
             !variant.is_generic_extension
                 && !variant.is_family
                 && matches!(variant.class, OperationVariantClass::FamilyNative)
         };
+
         let mut generics = self.program_generics.clone();
         generics.params.push(syn::parse_quote!(__Context));
         let where_clause = generics.make_where_clause();
         where_clause.predicates.push(syn::parse_quote! {
             __Context: #ryft::Context<Type = #operation_type, Constant = #constant_type, Operation = #self_type>
         });
+
         where_clause
             .predicates
             .extend(self.variants.iter().filter(|variant| delegates(variant)).map(|variant| -> syn::WherePredicate {
             let payload_type = &variant.program_payload_type;
             syn::parse_quote_spanned!(variant.span => #payload_type: #ryft::PartiallyEvaluatableOperation<__Context>)
         }));
+
         let arms = self.variants.iter().map(|variant| {
             if let Some(rule) = &variant.partial_evaluation {
                 let receiver = variant.receiver();
-                variant.arm(quote! { #rule(#receiver, self.clone(), context, driver, inputs) })
+
+                // Projected member rules take ownership of the enclosing operation. A nested family can delegate
+                // to a payload rule without ever materializing the enclosing operation, so pass it by reference.
+                let enclosing = if matches!(variant.class, OperationVariantClass::ProjectedMember { .. }) {
+                    quote!(self.clone())
+                } else {
+                    quote!(self)
+                };
+                variant.arm(quote! { #rule(#receiver, #enclosing, context, driver, inputs) })
             } else if delegates(variant) {
                 let payload_type = &variant.program_payload_type;
                 let receiver = variant.receiver();
@@ -987,12 +1001,14 @@ impl OperationCodeGenerator {
             }
         });
 
-        // Splits on residual demand follow the same delegation as partial evaluation, and every other variant keeps
-        // its applications whole. The bound of the trait function is repeated here, so that the dispatcher states it
-        // on the function rather than on the implementation (which would make the enum's partial evaluation depend on
-        // itself).
+        // Only native payloads and nested families with an explicit split rule can split on residual demand. Keep
+        // the recursive bound on the function, because placing it on the implementation would make the enum's partial
+        // evaluation depend on itself.
         let split_arms = self.variants.iter().map(|variant| {
-            if delegates(variant) {
+            if let Some(rule) = &variant.split_on_residual_demand {
+                let receiver = variant.receiver();
+                variant.arm(quote! { #rule(#receiver, context, driver, inputs, demanded_outputs) })
+            } else if delegates(variant) {
                 let payload_type = &variant.program_payload_type;
                 let receiver = variant.receiver();
                 variant.arm(quote! {
@@ -1003,7 +1019,9 @@ impl OperationCodeGenerator {
                 variant.wildcard_arm(quote!(::std::result::Result::Ok(::std::option::Option::None)))
             }
         });
+
         let (impl_generics, _, where_clause) = generics.split_for_impl();
+
         quote! {
             #[automatically_derived]
             impl #impl_generics #ryft::PartiallyEvaluatableOperation<__Context> for #self_type #where_clause {
@@ -2217,8 +2235,6 @@ impl OperationParser {
     ///   - `generics`: [`syn::Generics`] of the enum, which are used to detect bare generic extension payloads.
     ///   - `variant`: [`syn::Variant`] from which to extract an [`OperationVariant`].
     fn extract_variant(&mut self, generics: &syn::Generics, variant: &syn::Variant) -> Option<OperationVariant> {
-        let (class, generate_from, is_collective, is_composite, is_lockstep, is_family, partial_evaluation) =
-            self.extract_variant_attributes(variant);
         let field = match &variant.fields {
             syn::Fields::Unnamed(fields) if fields.unnamed.len() == 1 => &fields.unnamed[0],
             _ => {
@@ -2244,13 +2260,6 @@ impl OperationParser {
             .ty
             .ident()
             .is_some_and(|ident| generics.type_params().any(|parameter| parameter.ident == *ident));
-        if is_family && is_generic_extension {
-            self.add_error(
-                &variant.ident,
-                "the `family` operation variant attribute requires a concrete payload family, but this variant holds \
-                 a bare generic payload",
-            );
-        }
 
         // Boxed payloads (i.e., type paths whose final segment is `Box` with exactly one type argument, like `Box<T>`
         // or `std::boxed::Box<T>`) dispatch to the boxed type.
@@ -2266,106 +2275,91 @@ impl OperationParser {
             (field.ty.clone(), false)
         };
 
-        Some(OperationVariant {
+        let mut operation = OperationVariant {
             ident: variant.ident.clone(),
             span: field.ty.span(),
-            class,
+            class: OperationVariantClass::FamilyNative,
             program_payload_type: payload_type.clone(),
             payload_type,
             is_boxed,
             is_generic_extension,
-            generate_from,
-            is_collective,
-            is_composite,
-            is_lockstep,
-            is_family,
-            partial_evaluation,
-        })
-    }
+            generate_from: true,
+            is_collective: false,
+            is_composite: false,
+            is_lockstep: false,
+            is_family: false,
+            partial_evaluation: None,
+            split_on_residual_demand: None,
+        };
 
-    /// Extracts the [`OperationVariantClass`], the conversion policy, and the collective, lockstep, and family markers
-    /// declared for the provided [`syn::Variant`] through its `#[ryft(...)]` attributes. Variants without a class
-    /// marker are family-native. The conversion policy is `false` when the variant declares `#[ryft(skip_from)]`, which
-    /// suppresses only its generated `From<Payload>` implementation so that a handwritten normalizing conversion can be
-    /// used instead. Its borrowed `TryFrom` projection is still generated. The collective marker is `true` when the
-    /// variant declares `#[ryft(collective)]`, which makes the generated `CollectiveOperation` implementation delegate
-    /// to its payload, the composite marker is `true` when it declares `#[ryft(composite)]`, which does the same for
-    /// the generated `NamedCompositeOperation` implementation, and the lockstep marker is `true` when it declares
-    /// `#[ryft(lockstep)]`, which does the same for the generated `LockstepOperation` implementation. The family marker
-    /// is `true` when the variant declares `#[ryft(family)]` (refer to [`OperationVariant::is_family`]), which only
-    /// family-native variants may declare. A projected variant may specify a custom parent-universe partial evaluation
-    /// rule by path.
-    fn extract_variant_attributes(
-        &mut self,
-        variant: &syn::Variant,
-    ) -> (OperationVariantClass, bool, bool, bool, bool, bool, Option<syn::Path>) {
-        let mut class = None::<OperationVariantClass>;
-        let mut generate_from = true;
-        let mut is_collective = false;
-        let mut is_composite = false;
-        let mut is_lockstep = false;
-        let mut is_family = false;
-        let mut partial_evaluation = None;
         variant.attrs.iter().filter(|attr| attr.path() == &RYFT_ATTRIBUTE).for_each(|attr| {
             attr.parse_nested_meta(|meta| match &meta.path {
-                path if path == &SKIP_FROM_ATTRIBUTE && !generate_from => {
+                path if path == &SKIP_FROM_ATTRIBUTE && !operation.generate_from => {
                     Err(meta.error("duplicate ryft operation variant attribute `skip_from`"))
                 }
                 path if path == &SKIP_FROM_ATTRIBUTE => {
-                    generate_from = false;
+                    operation.generate_from = false;
                     Ok(())
                 }
-                path if path == &COLLECTIVE_ATTRIBUTE && is_collective => {
+                path if path == &COLLECTIVE_ATTRIBUTE && operation.is_collective => {
                     Err(meta.error("duplicate ryft operation variant attribute `collective`"))
                 }
                 path if path == &COLLECTIVE_ATTRIBUTE => {
-                    is_collective = true;
+                    operation.is_collective = true;
                     Ok(())
                 }
-                path if path == &COMPOSITE_ATTRIBUTE && is_composite => {
+                path if path == &COMPOSITE_ATTRIBUTE && operation.is_composite => {
                     Err(meta.error("duplicate ryft operation variant attribute `composite`"))
                 }
                 path if path == &COMPOSITE_ATTRIBUTE => {
-                    is_composite = true;
+                    operation.is_composite = true;
                     Ok(())
                 }
-                path if path == &LOCKSTEP_ATTRIBUTE && is_lockstep => {
+                path if path == &LOCKSTEP_ATTRIBUTE && operation.is_lockstep => {
                     Err(meta.error("duplicate ryft operation variant attribute `lockstep`"))
                 }
                 path if path == &LOCKSTEP_ATTRIBUTE => {
-                    is_lockstep = true;
+                    operation.is_lockstep = true;
                     Ok(())
                 }
-                path if path == &FAMILY_ATTRIBUTE && is_family => {
+                path if path == &FAMILY_ATTRIBUTE && operation.is_family => {
                     Err(meta.error("duplicate ryft operation variant attribute `family`"))
                 }
                 path if path == &FAMILY_ATTRIBUTE => {
-                    is_family = true;
+                    operation.is_family = true;
                     Ok(())
                 }
-                path if path == &PARTIAL_EVALUATION_DISPATCHER => {
-                    if partial_evaluation.is_some() {
-                        return Err(meta.error("duplicate ryft operation variant attribute `partial_evaluation`"));
+                path if path == &PARTIAL_EVALUATION_DISPATCHER || path == &SPLIT_ON_RESIDUAL_DEMAND_ATTRIBUTE => {
+                    let rule = if path == &PARTIAL_EVALUATION_DISPATCHER {
+                        &mut operation.partial_evaluation
+                    } else {
+                        &mut operation.split_on_residual_demand
+                    };
+                    if rule.is_some() {
+                        return Err(meta.error(format_args!(
+                            "duplicate ryft operation variant attribute `{}`",
+                            path.to_compact_string(),
+                        )));
                     }
-                    partial_evaluation = Some(meta.value()?.parse::<syn::Path>()?);
+                    *rule = Some(meta.value()?.parse::<syn::Path>()?);
                     Ok(())
                 }
                 path if path == &PROJECTED_ATTRIBUTE || path == &MIXED_ATTRIBUTE => {
                     let candidate = OperationVariantClass::parse(&meta, &self.members)?;
-                    match &class {
-                        Some(existing) if std::mem::discriminant(existing) == std::mem::discriminant(&candidate) => {
+                    match &operation.class {
+                        OperationVariantClass::FamilyNative => {
+                            operation.class = candidate;
+                            Ok(())
+                        }
+                        existing if std::mem::discriminant(existing) == std::mem::discriminant(&candidate) => {
                             Err(meta
                                 .error(format_args!("duplicate ryft operation variant class `{}`", candidate.name())))
                         }
-                        Some(existing) => Err(meta.error(format_args!(
+                        existing => Err(meta.error(format_args!(
                             "contradictory ryft operation variant classes `{}` and `{}`",
                             existing.name(),
                             candidate.name(),
                         ))),
-                        None => {
-                            class = Some(candidate);
-                            Ok(())
-                        }
                     }
                 }
                 path if path == &STRUCTURAL_ROLE => Err(meta.error(
@@ -2374,34 +2368,60 @@ impl OperationParser {
                 )),
                 _ => Err(meta.error(format_args!(
                     "invalid operation variant `#[ryft(...)]` attribute `{}`; only `projected`, `mixed`, `family`, \
-                     `collective`, `composite`, `lockstep`, `partial_evaluation`, and `skip_from` are supported here",
+                     `collective`, `composite`, `lockstep`, `partial_evaluation`, `split_on_residual_demand`, and \
+                     `skip_from` are supported here",
                     meta.path.to_compact_string(),
                 ))),
             })
             .unwrap_or_else(|error| self.errors.push(error));
         });
 
-        // A family payload belongs to the primary operation type, and so it cannot also be a member payload.
-        if is_family && let Some(class) = &class {
+        // Validate combinations after parsing all attributes so their order does not matter. A bare generic
+        // extension can select a partial evaluation rule even though it cannot declare itself a nested family.
+        if operation.is_family {
+            if !matches!(operation.class, OperationVariantClass::FamilyNative) {
+                self.add_error(
+                    &variant.ident,
+                    format_args!(
+                        "contradictory ryft operation variant attributes `family` and `{}`",
+                        operation.class.name(),
+                    ),
+                );
+            }
+
+            if operation.is_generic_extension {
+                self.add_error(
+                    &variant.ident,
+                    "the `family` operation variant attribute requires a concrete payload family, but this variant \
+                     holds a bare generic payload",
+                );
+            }
+        }
+
+        let supports_rule = match operation.class {
+            OperationVariantClass::FamilyNative => operation.is_family || operation.is_generic_extension,
+            OperationVariantClass::ProjectedMember { .. } => true,
+            OperationVariantClass::MixedMember { .. } => false,
+        };
+
+        if operation.partial_evaluation.is_some() && !supports_rule {
             self.add_error(
                 &variant.ident,
-                format_args!("contradictory ryft operation variant attributes `family` and `{}`", class.name()),
+                "`partial_evaluation` requires a projected member, a nested family, or a bare generic extension \
+                 variant",
             );
         }
 
-        if partial_evaluation.is_some() && !matches!(class, Some(OperationVariantClass::ProjectedMember { .. })) {
-            self.add_error(&variant.ident, "`partial_evaluation` requires a projected member variant");
+        if operation.split_on_residual_demand.is_some()
+            && (!operation.is_family || operation.partial_evaluation.is_none())
+        {
+            self.add_error(
+                &variant.ident,
+                "`split_on_residual_demand` requires a nested family variant with a `partial_evaluation` rule",
+            );
         }
 
-        (
-            class.unwrap_or(OperationVariantClass::FamilyNative),
-            generate_from,
-            is_collective,
-            is_composite,
-            is_lockstep,
-            is_family,
-            partial_evaluation,
-        )
+        Some(operation)
     }
 
     /// Checks that the provided [`OperationVariant`]s can be told apart by the generated payload conversions and
@@ -2719,12 +2739,15 @@ struct OperationVariant {
     /// primary operation type (e.g., an embedded `ArrayIrOperation`), which is the case when the variant declares
     /// `#[ryft(family)]`. Such a variant is family-native, except that the generated `OperationPayloadProjection`
     /// implementation delegates to the payload family in both directions and the generated partial evaluation
-    /// dispatcher uses the canonical fold-or-residualize path of the complete enum, because the partial evaluation
-    /// rule of the payload family belongs to programs over that family.
+    /// dispatcher defaults to folding or residualizing the complete enum, because the partial evaluation rule
+    /// of the payload family belongs to programs over that family.
     is_family: bool,
 
-    /// Rule that partially evaluates an opted-in projected member in the enclosing universe.
+    /// Rule for evaluating a projected member, a nested family, or a generic extension in the enclosing family.
     partial_evaluation: Option<syn::Path>,
+
+    /// Rule for splitting a nested family on residual demand in the enclosing family.
+    split_on_residual_demand: Option<syn::Path>,
 }
 
 impl OperationVariant {
@@ -3358,43 +3381,57 @@ mod tests {
     }
 
     #[test]
-    fn test_operation_parser_extract_variant_attributes() {
+    fn test_operation_parser_extract_variant_with_attributes() {
         let mut parser = OperationParser::new();
-        let variant: syn::Variant = syn::parse_quote!(Zero(ZeroOperation<DataType>));
-        assert!(matches!(
-            parser.extract_variant_attributes(&variant),
-            (OperationVariantClass::FamilyNative, true, false, false, false, false, None),
-        ));
-        let variant: syn::Variant = syn::parse_quote! {
+        let generics: syn::Generics = syn::parse_quote!(<Extension>);
+        let zero = parser.extract_variant(&generics, &syn::parse_quote!(Zero(ZeroOperation<DataType>))).unwrap();
+        assert!(matches!(zero.class, OperationVariantClass::FamilyNative));
+        assert!(zero.generate_from);
+        assert!(!zero.is_collective && !zero.is_composite && !zero.is_lockstep && !zero.is_family);
+        assert_eq!(zero.partial_evaluation, None);
+        assert_eq!(zero.split_on_residual_demand, None);
+
+        let variant = syn::parse_quote! {
             #[ryft(skip_from)]
             #[ryft(mixed(ArrayType, structural), collective)]
             Zero(ZeroOperation<ArrayType>)
         };
-        assert!(matches!(
-            parser.extract_variant_attributes(&variant),
-            (OperationVariantClass::MixedMember { structural: true, .. }, false, true, false, false, false, None),
-        ));
-        let variant: syn::Variant = syn::parse_quote!(#[ryft(lockstep)] While(WhileOperation<ArrayIrType>));
-        assert!(matches!(
-            parser.extract_variant_attributes(&variant),
-            (OperationVariantClass::FamilyNative, true, false, false, true, false, None),
-        ));
-        let variant: syn::Variant = syn::parse_quote!(#[ryft(family, collective)] Portable(ArrayIrOperation<Array>));
-        assert!(matches!(
-            parser.extract_variant_attributes(&variant),
-            (OperationVariantClass::FamilyNative, true, true, false, false, true, None),
-        ));
-        let variant: syn::Variant = syn::parse_quote!(#[ryft(composite)] Composite(CompositeOperation<V, Self>));
-        assert!(matches!(
-            parser.extract_variant_attributes(&variant),
-            (OperationVariantClass::FamilyNative, true, false, true, false, false, None),
-        ));
-        let variant: syn::Variant = syn::parse_quote! {
+        let mixed = parser.extract_variant(&generics, &variant).unwrap();
+        assert!(matches!(mixed.class, OperationVariantClass::MixedMember { structural: true, .. }));
+        assert!(!mixed.generate_from);
+        assert!(mixed.is_collective);
+
+        let variant = syn::parse_quote!(#[ryft(lockstep)] While(WhileOperation<ArrayIrType>));
+        assert!(parser.extract_variant(&generics, &variant).unwrap().is_lockstep);
+        let variant = syn::parse_quote!(#[ryft(composite)] Composite(CompositeOperation<V, Self>));
+        assert!(parser.extract_variant(&generics, &variant).unwrap().is_composite);
+
+        let variant = syn::parse_quote! {
             #[ryft(projected(ArrayType), partial_evaluation = Rules::partially_evaluate)]
             Array(ArrayOperation<A>)
         };
-        let (_, _, _, _, _, _, rule) = parser.extract_variant_attributes(&variant);
-        assert_eq!(rule, Some(syn::parse_quote!(Rules::partially_evaluate)));
+        let member = parser.extract_variant(&generics, &variant).unwrap();
+        assert_eq!(member.partial_evaluation, Some(syn::parse_quote!(Rules::partially_evaluate)));
+        assert_eq!(member.split_on_residual_demand, None);
+
+        // The attributes can be declared in either order and across separate lists.
+        let variant = syn::parse_quote! {
+            #[ryft(split_on_residual_demand = Rules::split, collective)]
+            #[ryft(partial_evaluation = Rules::partially_evaluate, family)]
+            Portable(ArrayIrOperation<Array>)
+        };
+        let portable = parser.extract_variant(&generics, &variant).unwrap();
+        assert!(portable.is_family && portable.is_collective);
+        assert_eq!(portable.partial_evaluation, Some(syn::parse_quote!(Rules::partially_evaluate)));
+        assert_eq!(portable.split_on_residual_demand, Some(syn::parse_quote!(Rules::split)));
+
+        let variant = syn::parse_quote!(
+            #[ryft(partial_evaluation = residualize)]
+            Extension(Extension)
+        );
+        let extension = parser.extract_variant(&generics, &variant).unwrap();
+        assert!(extension.is_generic_extension);
+        assert_eq!(extension.partial_evaluation, Some(syn::parse_quote!(residualize)));
         assert_eq!(errors(&parser), Vec::<String>::new());
 
         // Test using invalid variant attributes.
@@ -3404,7 +3441,31 @@ mod tests {
             (quote!(#[ryft(composite, composite)]), "duplicate ryft operation variant attribute `composite`"),
             (quote!(#[ryft(lockstep, lockstep)]), "duplicate ryft operation variant attribute `lockstep`"),
             (quote!(#[ryft(family, family)]), "duplicate ryft operation variant attribute `family`"),
-            (quote!(#[ryft(partial_evaluation = rule)]), "`partial_evaluation` requires a projected member variant"),
+            (
+                quote!(#[ryft(partial_evaluation = rule)]),
+                "`partial_evaluation` requires a projected member, a nested family, or a bare generic extension \
+                 variant",
+            ),
+            (
+                quote!(#[ryft(mixed(ArrayType), partial_evaluation = rule)]),
+                "`partial_evaluation` requires a projected member, a nested family, or a bare generic extension \
+                 variant",
+            ),
+            (
+                quote!(#[ryft(family, split_on_residual_demand = split)]),
+                "`split_on_residual_demand` requires a nested family variant with a `partial_evaluation` rule",
+            ),
+            (
+                quote!(#[ryft(projected(ArrayType), partial_evaluation = rule, split_on_residual_demand = split)]),
+                "`split_on_residual_demand` requires a nested family variant with a `partial_evaluation` rule",
+            ),
+            (
+                quote! {
+                    #[ryft(family, partial_evaluation = rule)]
+                    #[ryft(split_on_residual_demand = first, split_on_residual_demand = second)]
+                },
+                "duplicate ryft operation variant attribute `split_on_residual_demand`",
+            ),
             (
                 quote!(#[ryft(projected(ArrayType), partial_evaluation = first, partial_evaluation = second)]),
                 "duplicate ryft operation variant attribute `partial_evaluation`",
@@ -3432,11 +3493,14 @@ mod tests {
             (
                 quote!(#[ryft(transpose = custom)]),
                 "invalid operation variant `#[ryft(...)]` attribute `transpose`; only `projected`, `mixed`, `family`, \
-                 `collective`, `composite`, `lockstep`, `partial_evaluation`, and `skip_from` are supported here",
+                 `collective`, `composite`, `lockstep`, `partial_evaluation`, `split_on_residual_demand`, and \
+                 `skip_from` are supported here",
             ),
         ] {
             let mut parser = OperationParser::new();
-            parser.extract_variant_attributes(&syn::parse_quote!(#attribute Zero(ZeroOperation<DataType>)));
+            parser
+                .extract_variant(&generics, &syn::parse_quote!(#attribute Zero(ZeroOperation<DataType>)))
+                .unwrap();
             assert_eq!(errors(&parser), vec![error]);
         }
     }
@@ -4440,8 +4504,8 @@ mod tests {
 
     #[test]
     fn test_operation_code_generator_generate_partial_evaluation_dispatcher() {
-        // Family-native variants delegate to their payloads, while member, family, and generic extension variants use
-        // the canonical fold-or-residualize path of the complete enum.
+        // Only the native variant requires a payload rule. A custom rule receives the enclosing operation and
+        // a split rule receives the requested outputs, including when the nested family is boxed.
         let operation = code_generator(quote! {
             #[ryft(type(ArrayIrType), constant(ArrayIrValue<A>), dispatch(partial_evaluation))]
             enum Operation<A: Value<Type = ArrayType>, Extension> {
@@ -4450,7 +4514,11 @@ mod tests {
                 Array(ArrayOperation<A>),
                 #[ryft(family)]
                 Portable(ArrayIrOperation<A>),
+                #[ryft(family, partial_evaluation = Rules::evaluate, split_on_residual_demand = Rules::split)]
+                Custom(Box<CustomFamily>),
                 Extension(Extension),
+                #[ryft(partial_evaluation = residualize)]
+                Residual(Extension),
             }
         });
         assert_eq!(
@@ -4463,6 +4531,7 @@ mod tests {
                     AddOperation<ArrayIrType>: ryft::Operation<Type = ArrayIrType>,
                     ArrayOperation<A>: ryft::Operation<Type = ArrayType>,
                     ArrayIrOperation<A>: ryft::Operation<Type = ArrayIrType>,
+                    CustomFamily: ryft::Operation<Type = ArrayIrType>,
                     Extension: ryft::Operation<Type = ArrayIrType>,
                     ArrayType: ryft::Type<Identity = <ArrayIrType as ryft::Type>::Identity>,
                     ArrayIrType: ::std::convert::From<ArrayType>,
@@ -4503,6 +4572,9 @@ mod tests {
                                     ::std::option::Option::None,
                                 )
                             },
+                            Self::Custom(operation) => {
+                                Rules::evaluate(&**operation, self, context, driver, inputs)
+                            },
                             Self::Extension(..) => {
                                 context.fold_or_residualize(
                                     self.clone(),
@@ -4510,6 +4582,9 @@ mod tests {
                                     inputs,
                                     ::std::option::Option::None,
                                 )
+                            },
+                            Self::Residual(operation) => {
+                                residualize(operation, self, context, driver, inputs)
                             },
                         }
                     }
@@ -4547,7 +4622,13 @@ mod tests {
                             Self::Portable(..) => {
                                 ::std::result::Result::Ok(::std::option::Option::None)
                             },
+                            Self::Custom(operation) => {
+                                Rules::split(&**operation, context, driver, inputs, demanded_outputs)
+                            },
                             Self::Extension(..) => {
+                                ::std::result::Result::Ok(::std::option::Option::None)
+                            },
+                            Self::Residual(..) => {
                                 ::std::result::Result::Ok(::std::option::Option::None)
                             },
                         }

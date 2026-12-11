@@ -1,4 +1,4 @@
-error: invalid operation variant `#[ryft(...)]` attribute `family_member`; only `projected`, `mixed`, `family`, `collective`, `composite`, `lockstep`, `partial_evaluation`, and `skip_from` are supported here
+error: invalid operation variant `#[ryft(...)]` attribute `family_member`; only `projected`, `mixed`, `family`, `collective`, `composite`, `lockstep`, `partial_evaluation`, `split_on_residual_demand`, and `skip_from` are supported here
  --> tests/operations/error_variants.rs:6:12
   |
 6 |     #[ryft(family_member(ArrayType))]
@@ -81,3 +81,27 @@ error: the `family` operation variant attribute requires a concrete payload fami
    |
 47 |     GenericFamily(Extension),
    |     ^^^^^^^^^^^^^
+
+error: `partial_evaluation` requires a projected member, a nested family, or a bare generic extension variant
+  --> tests/operations/error_variants.rs:54:5
+   |
+54 |     Native(ZeroOperation<ArrayType>),
+   |     ^^^^^^
+
+error: `split_on_residual_demand` requires a nested family variant with a `partial_evaluation` rule
+  --> tests/operations/error_variants.rs:56:5
+   |
+56 |     MissingRule(ZeroOperation<ArrayType>),
+   |     ^^^^^^^^^^^
+
+error: `split_on_residual_demand` requires a nested family variant with a `partial_evaluation` rule
+  --> tests/operations/error_variants.rs:58:5
+   |
+58 |     Extension(Extension),
+   |     ^^^^^^^^^
+
+error: duplicate ryft operation variant attribute `split_on_residual_demand`
+  --> tests/operations/error_variants.rs:59:81
+   |
+59 |     #[ryft(family, partial_evaluation = rule, split_on_residual_demand = first, split_on_residual_demand = second)]
+   |                                                                                 ^^^^^^^^^^^^^^^^^^^^^^^^

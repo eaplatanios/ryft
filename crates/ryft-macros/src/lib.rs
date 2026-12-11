@@ -53,6 +53,8 @@ pub fn derive_parameterized(input: TokenStream) -> TokenStream {
 /// #[ryft(projected(U [, structural]))]      // Every input and output of the instruction belongs to `U`.
 /// #[ryft(mixed(U [, structural]))]          // The instruction crosses member universes, and `U` may be defaulted.
 /// #[ryft(family)]                           // The payload is a nested operation family of the same type.
+/// #[ryft(partial_evaluation = path)]        // Rule for a projected member, nested family, or generic extension.
+/// #[ryft(split_on_residual_demand = path)]  // Optional split rule for a nested family with a partial evaluation rule.
 /// #[ryft(collective)]                       // `CollectiveOperation` delegates to the payload of the variant.
 /// #[ryft(composite)]                        // `NamedCompositeOperation` delegates to the payload of the variant.
 /// #[ryft(lockstep)]                         // `LockstepOperation` delegates to the payload of the variant.

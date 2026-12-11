@@ -1142,22 +1142,14 @@ impl CallOperation<ArrayIrType> {
     /// Folds or residualizes this call as a whole (refer to [`PartialEvaluationContext::fold_or_residualize`]). The
     /// callee is bound as a shared program (refer to [`RegionRef::to_shared_program`]), so that repeated calls of one
     /// callee keep sharing one region in the known-side context and in the residual program.
-    fn fold_or_residualize<V, C, D>(
+    pub(crate) fn fold_or_residualize<C, D>(
         &self,
         context: &PartialEvaluationContext<C>,
         driver: &D,
         inputs: &[PartialEvaluationValue<C::Value>],
     ) -> Result<Vec<PartialEvaluationValue<C::Value>>, ProgramError>
     where
-        V: 'static + Value<Type = ArrayIrType> + ValueProjection<ArrayType, Projected: Value<Type = ArrayType>>,
-        C: Context<
-                Type = ArrayIrType,
-                Constant = V,
-                Operation: 'static
-                               + From<CallOperation<ArrayIrType>>
-                               + From<GuardOperation<ArrayIrType>>
-                               + OperationPayloadProjection,
-            >,
+        C: Context<Type = ArrayIrType, Operation: From<Self>>,
         D: PartialEvaluationDriver<C>,
     {
         // A call that folds into an eager known side (e.g., the primal call of an eager linearization) is applied
