@@ -254,11 +254,12 @@ pub use programs::{
     SemanticKeyOperation, SerializedProvenance, TakenReferenceGuard, Transform, TransformArtifact, TransformCache,
     Type, TypeError, TypeIdentity, TypeIdentityClass, TypeIdentityKind, TypeIdentityPosition, TypeIdentityRenaming,
     TypeIdentitySignature, TypeRefinements, Typed, TypedProgram, ValidatedPendingReplacementTransaction, Value,
-    ValueDirectDispatch, ValueDispatch, ValueDomainDispatch, ValueId, ValueProjection, batch_reference_transforms,
-    fold_projected_operation, infer_projected_operation_output_types, infer_projected_operation_region_input_types,
-    infer_reference_view_type, prune_projected_operation_boundary, rewrite_reference_access_transforms,
-    type_identities_needing_runtime_checks, validate_projected_operation_region_interfaces,
-    validate_reference_boundary, validated_reference_access_descriptors,
+    ValueDirectDispatch, ValueDispatch, ValueDomainDispatch, ValueId, ValueProjection, WeakReference,
+    batch_reference_transforms, fold_projected_operation, infer_projected_operation_output_types,
+    infer_projected_operation_region_input_types, infer_reference_view_type, prune_projected_operation_boundary,
+    rewrite_reference_access_transforms, type_identities_needing_runtime_checks,
+    validate_projected_operation_region_interfaces, validate_reference_boundary,
+    validated_reference_access_descriptors,
 };
 pub use specialization::{
     ReentrantSpecializationError, SpecializationCache, SpecializationCacheEntry, SpecializationCacheError,

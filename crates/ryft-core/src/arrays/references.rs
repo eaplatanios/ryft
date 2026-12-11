@@ -31,7 +31,7 @@ use crate::programs::{
     ReadyOrPendingReferenceGuard, Reference, ReferenceAccessDescriptor, ReferenceAccessMode, ReferenceAccessOperation,
     ReferenceAccumulationPolicy, ReferenceDischargePolicy, ReferenceDischargeableType, ReferenceError, ReferenceId,
     ReferenceTransform, ReferenceTransformPath, ReferenceType, ReferenceView, ReferenceViewAnalysis,
-    ReferenceViewOverlap, Type, TypeError, TypeIdentityRenaming, Typed, Value, ValueId,
+    ReferenceViewOverlap, Type, TypeError, TypeIdentityRenaming, Typed, Value, ValueId, WeakReference,
 };
 
 /// Error produced by an invalid eager array-reference view operation.
@@ -112,6 +112,12 @@ impl<A: Value<Type = ArrayType>> ArrayReference<A> {
     #[inline]
     pub fn id(&self) -> ReferenceId {
         self.root.id()
+    }
+
+    /// Returns a [`WeakReference`] to this handle's root allocation that does not keep its stored array alive.
+    #[inline]
+    pub fn downgrade(&self) -> WeakReference<A> {
+        self.root.downgrade()
     }
 
     /// Returns the [`ArrayReferenceTransformPath`]that select this handle's elements from its shared root allocation.

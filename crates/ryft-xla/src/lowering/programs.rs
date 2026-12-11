@@ -2676,17 +2676,17 @@ pub(crate) trait ProgramLoweringAnalysisExtension: Sized {
     /// [`ProgramError::MalformedProgram`] when the family cannot hold a `call` that it holds without its mesh.
     fn pruned_for_lowering(&self, target_platform: Option<&str>, rules: &LoweringRules) -> Result<Self, ProgramError>;
 
-    /// Returns whether an instruction in a region that lowering emits declares ordered state. XLA cannot represent
-    /// state in any such region, including state omitted from the effect summary of the enclosing operation. This
-    /// checks the regions returned by [`RegionLoweringExtension::emitted_regions`] without a target platform, skipping
-    /// dormant rules and bodies of scans that admit no iteration.
-    fn contains_unresolved_state(&self) -> bool;
+    /// Returns whether an instruction in a region that lowering emits for `target_platform` under `rules` declares
+    /// ordered state. XLA cannot represent state in any such region, including state omitted from the effect summary
+    /// of the enclosing operation. This checks the regions returned by [`RegionLoweringExtension::emitted_regions`],
+    /// skipping dormant rules, replaced composite bodies, and bodies of scans that admit no iteration.
+    fn contains_unresolved_state(&self, target_platform: Option<&str>, rules: &LoweringRules) -> bool;
 
-    /// Returns whether a region that lowering emits contains a reference-typed atom or an instruction
-    /// that declares a [`ReferenceEffect`](ryft_core::ReferenceEffect). This checks the same regions as
-    /// [`Self::contains_unresolved_state`]. Passing through a reference or forwarding a reference capture
+    /// Returns whether a region that lowering emits for `target_platform` under `rules` contains a reference-typed
+    /// atom or an instruction that declares a [`ReferenceEffect`](ryft_core::ReferenceEffect). This checks the same
+    /// regions as [`Self::contains_unresolved_state`]. Passing through a reference or forwarding a reference capture
     /// can leave reference values in those regions even when no instruction declares ordered state.
-    fn contains_unresolved_references(&self) -> bool;
+    fn contains_unresolved_references(&self, target_platform: Option<&str>, rules: &LoweringRules) -> bool;
 
     /// Returns whether this program requests the placement of a value explicitly in any of the regions that lowering
     /// emits, through a `place` with a target, a `constrain_sharding`, or a `call` whose callee names devices (i.e.,
@@ -2892,30 +2892,26 @@ where
     }
 
     #[inline]
-    fn contains_unresolved_state(&self) -> bool {
-        self.entry_region_ref()
-            .emitted_regions(None, LoweringRules::builtin(), CallTraversal::Enter)
-            .any(|region| {
-                region
-                    .instructions()
-                    .iter()
-                    .any(|instruction| instruction.operation().effects().classes().contains(EffectClass::OrderedState))
-            })
+    fn contains_unresolved_state(&self, target_platform: Option<&str>, rules: &LoweringRules) -> bool {
+        self.entry_region_ref().emitted_regions(target_platform, rules, CallTraversal::Enter).any(|region| {
+            region
+                .instructions()
+                .iter()
+                .any(|instruction| instruction.operation().effects().classes().contains(EffectClass::OrderedState))
+        })
     }
 
     #[inline]
-    fn contains_unresolved_references(&self) -> bool {
+    fn contains_unresolved_references(&self, target_platform: Option<&str>, rules: &LoweringRules) -> bool {
         // Checking declarations as well as atom types catches an incomplete discharge that retyped every atom but
         // left a reference operation behind.
-        self.entry_region_ref()
-            .emitted_regions(None, LoweringRules::builtin(), CallTraversal::Enter)
-            .any(|region| {
-                region.atoms().iter().any(|atom| atom.r#type().is_reference())
-                    || region
-                        .instructions()
-                        .iter()
-                        .any(|instruction| instruction.operation().effects().has_reference_effects())
-            })
+        self.entry_region_ref().emitted_regions(target_platform, rules, CallTraversal::Enter).any(|region| {
+            region.atoms().iter().any(|atom| atom.r#type().is_reference())
+                || region
+                    .instructions()
+                    .iter()
+                    .any(|instruction| instruction.operation().effects().has_reference_effects())
+        })
     }
 
     #[inline]
@@ -3139,11 +3135,17 @@ where
 
         // XLA has no references or ordered state, so both must have been discharged from the program. References are
         // checked first, because a program with both gets the more precise diagnostic that way.
-        if variants.iter().any(|(_, program)| program.contains_unresolved_references()) {
+        if variants
+            .iter()
+            .any(|(platform, program)| program.contains_unresolved_references(*platform, &options.lowering_rules))
+        {
             return Err(Error::Lowering(LoweringError::UnresolvedReference { construct: "program".to_string() }));
         }
 
-        if variants.iter().any(|(_, program)| program.contains_unresolved_state()) {
+        if variants
+            .iter()
+            .any(|(platform, program)| program.contains_unresolved_state(*platform, &options.lowering_rules))
+        {
             return Err(Error::Lowering(LoweringError::UnresolvedState { construct: "program".to_string() }));
         }
 
@@ -4638,6 +4640,7 @@ mod tests {
         add_call, dynamic_dimension, neg_branch, shard_map_module, test_manual_mesh, test_matrix_type, test_sharding,
         test_vector_type, unproject_plain_program,
     };
+    use crate::operations::composites::tests::SquareLoweringRule;
     use crate::sessions::tests::{domain_mesh, f32_scalar, read_first_shard, replicated_scalar_type, two_device_mesh};
     use crate::tests::{
         PrintCaptureExecution, cpu_client, peer_devices, replicated_array, session_with_remote_devices,
@@ -8194,10 +8197,46 @@ mod tests {
         // State in the dormant transpose region of a `linear_call` is never lowered, unlike state in its forward
         // region, and neither is state in the body of a scan that admits no iteration, unlike state in one that
         // iterates.
-        assert!(!linear_call_program(&stateful(false), &stateful(true)).contains_unresolved_state());
-        assert!(linear_call_program(&stateful(true), &stateful(false)).contains_unresolved_state());
-        assert!(!stateful_scan_program(0).contains_unresolved_state());
-        assert!(stateful_scan_program(1).contains_unresolved_state());
+        assert!(
+            !linear_call_program(&stateful(false), &stateful(true))
+                .contains_unresolved_state(None, LoweringRules::builtin()),
+        );
+        assert!(
+            linear_call_program(&stateful(true), &stateful(false))
+                .contains_unresolved_state(None, LoweringRules::builtin()),
+        );
+        assert!(!stateful_scan_program(0).contains_unresolved_state(None, LoweringRules::builtin()));
+        assert!(stateful_scan_program(1).contains_unresolved_state(None, LoweringRules::builtin()));
+
+        // A named composite replaced for the target platform omits its stateful body on that platform while remaining
+        // detected on other platforms.
+        let composite_name = "ryft.tests.unresolved_state_composite";
+        let named = NamedComposite::new(
+            CompositeKey::new(composite_name.to_string(), 1),
+            |types: &[Type]| Ok(types.to_vec()),
+            |inputs| Ok(vec![inputs[0].clone()]),
+        );
+        let registration =
+            CustomRuleRegistration::new(CustomRuleDefinition::new("stateful").with_named_composite(named));
+        let body = stateful(true);
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let input = builder.add_input(ArrayType::scalar(DataType::F32).into());
+        let body_region = builder.import_region(body.entry_region_ref());
+        let output = builder
+            .add_instruction(
+                Operation::Composite(CompositeOperation::new(registration.reference())),
+                vec![body_region],
+                vec![input, input],
+                None,
+            )
+            .unwrap()[0];
+        let program = builder
+            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
+            .unwrap();
+        let rules = LoweringRules::default()
+            .with_named_composite_rule(composite_name.to_string(), Arc::new(SquareLoweringRule { platform: "cpu" }));
+        assert!(!program.contains_unresolved_state(Some("cpu"), &rules));
+        assert!(program.contains_unresolved_state(Some("cuda"), &rules));
     }
 
     #[test]
@@ -8207,10 +8246,46 @@ mod tests {
 
         // References in the dormant transpose region of a `linear_call` are never lowered, unlike references in its
         // forward region, and neither are references in the body of a scan that admits no iteration.
-        assert!(!linear_call_program(&stateful(false), &stateful(true)).contains_unresolved_references());
-        assert!(linear_call_program(&stateful(true), &stateful(false)).contains_unresolved_references());
-        assert!(!stateful_scan_program(0).contains_unresolved_references());
-        assert!(stateful_scan_program(1).contains_unresolved_references());
+        assert!(
+            !linear_call_program(&stateful(false), &stateful(true))
+                .contains_unresolved_references(None, LoweringRules::builtin()),
+        );
+        assert!(
+            linear_call_program(&stateful(true), &stateful(false))
+                .contains_unresolved_references(None, LoweringRules::builtin()),
+        );
+        assert!(!stateful_scan_program(0).contains_unresolved_references(None, LoweringRules::builtin()));
+        assert!(stateful_scan_program(1).contains_unresolved_references(None, LoweringRules::builtin()));
+
+        // A named composite replaced for the target platform omits its reference-bearing body on that platform while
+        // remaining detected on other platforms.
+        let composite_name = "ryft.tests.unresolved_references_composite";
+        let named = NamedComposite::new(
+            CompositeKey::new(composite_name.to_string(), 1),
+            |types: &[Type]| Ok(types.to_vec()),
+            |inputs| Ok(vec![inputs[0].clone()]),
+        );
+        let registration =
+            CustomRuleRegistration::new(CustomRuleDefinition::new("references").with_named_composite(named));
+        let body = stateful(true);
+        let mut builder = ProgramBuilder::<Constant, Operation>::new();
+        let input = builder.add_input(ArrayType::scalar(DataType::F32).into());
+        let body_region = builder.import_region(body.entry_region_ref());
+        let output = builder
+            .add_instruction(
+                Operation::Composite(CompositeOperation::new(registration.reference())),
+                vec![body_region],
+                vec![input, input],
+                None,
+            )
+            .unwrap()[0];
+        let program = builder
+            .build::<Vec<Constant>, Vec<Constant>>(vec![output], vec![Placeholder], vec![Placeholder])
+            .unwrap();
+        let rules = LoweringRules::default()
+            .with_named_composite_rule(composite_name.to_string(), Arc::new(SquareLoweringRule { platform: "cpu" }));
+        assert!(!program.contains_unresolved_references(Some("cpu"), &rules));
+        assert!(program.contains_unresolved_references(Some("cuda"), &rules));
     }
 
     #[test]
@@ -8222,8 +8297,8 @@ mod tests {
         let program = builder
             .build::<Vec<Constant>, Vec<Constant>>(vec![reference], vec![Placeholder], vec![Placeholder])
             .unwrap();
-        assert!(program.contains_unresolved_references());
-        assert!(!program.contains_unresolved_state());
+        assert!(program.contains_unresolved_references(None, LoweringRules::builtin()));
+        assert!(!program.contains_unresolved_state(None, LoweringRules::builtin()));
     }
 
     #[test]

@@ -470,7 +470,8 @@ mod reversible_f64 {
     }
 }
 
-/// Reversible `serde` codec for `Option<f64>` fields that distinguishes `None` (`null`) from non-finite `Some(f64)`.
+/// Reversible `serde` codec for `Option<f64>` fields that distinguishes `None` (i.e., JSON `null`)
+/// from non-finite `Some(f64)`.
 mod reversible_option_f64 {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -580,6 +581,28 @@ mod tests {
         assert_eq!(decoded_non_finite.properties().get("neg_inf"), Some(&AnalysisValue::Float(f64::NEG_INFINITY)));
         assert!(
             matches!(decoded_non_finite.properties().get("nan"), Some(AnalysisValue::Float(value)) if value.is_nan())
+        );
+
+        // `None` (`null`) round-trips distinctly from non-finite `Some(...)` values, and unrecognized strings fail.
+        let empty = CompilationAnalysis {
+            floating_point_operations: None,
+            transcendental_operations: None,
+            bytes_accessed: None,
+            memory: None,
+            generated_code_size_in_bytes: None,
+            replica_count: None,
+            partition_count: None,
+            executable_fingerprint: None,
+            compilation_duration: None,
+            properties: BTreeMap::new(),
+        };
+        let encoded_empty = serde_json::to_vec(&empty).unwrap();
+        assert_eq!(serde_json::from_slice::<CompilationAnalysis>(&encoded_empty).unwrap(), empty);
+        assert!(
+            serde_json::from_str::<CompilationAnalysis>(r#"{"floating_point_operations":"invalid"}"#)
+                .unwrap_err()
+                .to_string()
+                .contains("invalid floating-point analysis value `invalid`"),
         );
     }
 

@@ -266,13 +266,15 @@ impl<V: Typed<Type: DifferentiableType + Eq + Hash> + Parameter, O, S: CustomRul
     }
 
     /// Returns the semantic identity of this call if it is a call of a [`NamedComposite`](crate::NamedComposite) whose
-    /// primal region is still the definition's body, and [`None`] otherwise. Batching, pruning, and reference discharge
-    /// rewrite the region of a call into another computation, so such calls keep the rules of their definition but no
-    /// longer call the definition itself, and backends must not replace them by its key.
+    /// boundary and semantics are still those of the definition, and [`None`] otherwise. Batching and pruning rewrite
+    /// the computation or boundary of a call, so such calls keep the rules of their definition but no longer call the
+    /// definition itself, and backends must not replace them by its key. Reference discharge only eliminates strictly
+    /// local reference state (external reference inputs and captured caller allocations are rejected) and preserves
+    /// both the boundary and semantics of the definition, so discharged calls retain their key.
     #[inline]
     pub fn key(&self) -> Option<&CompositeKey> {
         match &self.rules {
-            CompositeRules::Retained { rules, batching: None, discharged: false, kept_outputs: None } => rules.key(),
+            CompositeRules::Retained { rules, batching: None, kept_outputs: None, .. } => rules.key(),
             _ => None,
         }
     }

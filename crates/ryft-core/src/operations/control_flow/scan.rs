@@ -1801,28 +1801,35 @@ impl<
                 carried_inputs.push(position);
             }
         }
-        let summary = context.region_summary(self, 0, source_body, &body_allocations)?;
+
         let iteration_count = match validate_scan_iteration_count(&self.iteration_count, &input_types, carry_count)? {
             Some(extent) => Dimension::Static(extent),
             None => self.iteration_count.clone(),
         };
 
         // No reference access executes for zero iterations, including accesses through declared carries or captures.
-        // Elide bodies whose whole-root states would otherwise lower an unreachable index into an empty axis.
-        let mut has_empty_root = false;
-        for allocation in summary.reached_allocations() {
-            let reference = context.allocation_reference(allocation)?;
-            has_empty_root |= context.is_allocation_discharged(allocation)?
-                && reference
-                    .r#type()
-                    .referent()
-                    .shape()
-                    .dimensions()
-                    .iter()
-                    .any(|dimension| dimension.bounds().extent() == Some(0));
+        // Elide bodies whose whole-root states would otherwise lower an unreachable index into an empty axis, as well
+        // as zero-iteration bodies that the caller explicitly marked as skipped (e.g., omitted by backend lowering).
+        let is_zero_iterations = iteration_count.bounds().extent() == Some(0);
+        let mut summary = None;
+        let mut should_elide = is_zero_iterations && context.skips_region(source_body.id());
+        if is_zero_iterations && !should_elide {
+            let computed = context.region_summary(self, 0, source_body, &body_allocations)?;
+            for allocation in computed.reached_allocations() {
+                let reference = context.allocation_reference(allocation)?;
+                should_elide |= context.is_allocation_discharged(allocation)?
+                    && reference
+                        .r#type()
+                        .referent()
+                        .shape()
+                        .dimensions()
+                        .iter()
+                        .any(|dimension| dimension.bounds().extent() == Some(0));
+            }
+            summary = Some(computed);
         }
 
-        if iteration_count.bounds().extent() == Some(0) && has_empty_root {
+        if should_elide {
             // Keep the inferred dimension identities even when their bounds pin zero. Dynamic zeros consume the
             // corresponding runtime extents, so this shortcut preserves the public region signature.
             let boundary_values =
@@ -1924,6 +1931,11 @@ impl<
                 return Ok(outputs);
             }
         }
+
+        let summary = match summary {
+            Some(summary) => summary,
+            None => context.region_summary(self, 0, source_body, &body_allocations)?,
+        };
 
         let carried_allocations =
             carried_inputs.iter().map(|&position| body_allocations[position].unwrap()).collect::<Vec<_>>();

@@ -199,6 +199,12 @@ impl<V: Value> Reference<V> {
         self.handle.holder.id
     }
 
+    /// Returns a [`WeakReference`] to this [`Reference`]'s allocation that does not keep its stored value alive.
+    #[inline]
+    pub fn downgrade(&self) -> WeakReference<V> {
+        WeakReference { id: self.id(), holder: Arc::downgrade(&self.handle.holder) }
+    }
+
     /// Returns `true` if this handle uses the reference allocation's original type identities, and `false` otherwise.
     /// When this function returns `true`, values cross between the handle-local representation and shared reference
     /// state without type-identity renaming. A handle with renamed type identities still refers to the same reference
@@ -353,7 +359,7 @@ impl<V: Value> Reference<V> {
     /// mutex poisoning.
     #[inline]
     pub fn lock(&self) -> Result<ReadyOrPendingReferenceGuard<'_, V>, ReferenceError> {
-        let state = self.lock_holder_state()?;
+        let state = self.lock_state()?;
         match &*state {
             ReferenceState::Ready { .. } | ReferenceState::Pending { .. } => {
                 Ok(ReadyOrPendingReferenceGuard { guard: ReferenceGuard { reference: self, state } })
@@ -367,7 +373,7 @@ impl<V: Value> Reference<V> {
     }
 
     /// Acquires the [`Reference`] in `Ready` state after reconciling work that prevents the requested value access.
-    /// Each iteration acquires the raw mutex through [`Self::lock_holder_state`]. A `Pending` value causes this
+    /// Each iteration acquires the raw mutex through [`Self::lock_state`]. A `Pending` value causes this
     /// function to release the mutex, await its cumulative completion, reacquire the mutex, and apply the result only
     /// if that generation is still current. When read leases must also finish, the function prunes completed leases,
     /// releases the mutex while awaiting the remaining leases, and retries. It never awaits backend work while holding
@@ -387,55 +393,13 @@ impl<V: Value> Reference<V> {
     /// # Errors
     ///
     /// Returns the lifecycle error represented by `Frozen` or `Poisoned`, propagates unexpected mutex poisoning from
-    /// [`Self::lock_holder_state`], and reports a failed pending completion as [`ReferenceError::ExecutionPoisoned`].
+    /// [`Self::lock_state`], and reports a failed pending completion as [`ReferenceError::ExecutionPoisoned`].
     /// The internal `Taken` state cannot be observed because its owning typestate retains the mutex.
     fn lock_ready_state(
         &self,
         wait_for_read_leases: bool,
     ) -> Result<MutexGuard<'_, ReferenceState<V>>, ReferenceError> {
-        loop {
-            let mut state = self.lock_holder_state()?;
-            let wait = match &mut *state {
-                ReferenceState::Ready { read_leases, .. } if wait_for_read_leases => {
-                    read_leases.retain(|lease| matches!(lease.is_ready(), Ok(false)));
-                    (!read_leases.is_empty()).then(|| (None, read_leases.clone()))
-                }
-                ReferenceState::Ready { .. } => return Ok(state),
-                ReferenceState::Pending { generation, completion, .. } => {
-                    Some((Some((*generation, completion.clone())), Vec::new()))
-                }
-                ReferenceState::Frozen => return Err(ReferenceError::Frozen),
-                ReferenceState::Poisoned(reason) => {
-                    return Err(ReferenceError::ExecutionPoisoned { reason: reason.to_string() });
-                }
-                ReferenceState::Taken { .. } => {
-                    unreachable!("the typestate owning a taken reference retains its state mutex")
-                }
-            };
-
-            let Some((pending, read_leases)) = wait else {
-                return Ok(state);
-            };
-
-            // `wait` owns cloned completion tokens, so it no longer borrows the protected state. Release the
-            // non-reentrant mutex before awaiting backend work: holding it would block unrelated reference access,
-            // and the pending-completion path below must reacquire this same mutex to apply the result conditionally.
-            drop(state);
-
-            if let Some((generation, completion)) = pending {
-                let result = completion.r#await();
-                let mut state = self.lock_holder_state()?;
-                Self::apply_pending_completion(&mut state, generation, result);
-            } else {
-                for lease in read_leases {
-                    match lease.r#await() {
-                        Ok(()) | Err(_) => {
-                            // A completed read lease is safe to release regardless of its owning execution result.
-                        }
-                    }
-                }
-            }
-        }
+        self.handle.holder.lock_ready_state(wait_for_read_leases)
     }
 
     /// Acquires the raw lifecycle-state mutex without interpreting the current [`ReferenceState`]. This is the common
@@ -449,19 +413,8 @@ impl<V: Value> Reference<V> {
     ///
     /// Returns [`ReferenceError::Poisoned`] when the mutex was poisoned while the lifecycle state was not explicitly
     /// `Poisoned`.
-    fn lock_holder_state(&self) -> Result<MutexGuard<'_, ReferenceState<V>>, ReferenceError> {
-        match self.handle.holder.state.lock() {
-            Ok(state) => Ok(state),
-            Err(poisoned) => {
-                let state = poisoned.into_inner();
-                if matches!(*state, ReferenceState::Poisoned(_)) {
-                    self.handle.holder.state.clear_poison();
-                    Ok(state)
-                } else {
-                    Err(ReferenceError::Poisoned)
-                }
-            }
-        }
+    fn lock_state(&self) -> Result<MutexGuard<'_, ReferenceState<V>>, ReferenceError> {
+        self.handle.holder.lock_state()
     }
 
     /// Creates an alias of this [`Reference`] whose referent type uses the provided [`TypeIdentityRenaming`]. The
@@ -690,6 +643,69 @@ struct ReferenceHandle<V: Value> {
     handle_to_storage: TypeIdentityRenaming<<V::Type as Type>::Identity>,
 }
 
+/// Weak reference to a [`Reference`]'s shared allocation, retaining its [`ReferenceId`] and allowing scope cleanup to
+/// freeze any surviving handles without keeping the stored value alive once all strong [`Reference`] handles have been
+/// dropped.
+pub struct WeakReference<V: Value> {
+    /// Process-local [`ReferenceId`] of the referenced allocation.
+    id: ReferenceId,
+
+    /// Weak handle to the shared [`ReferenceHolder`].
+    holder: Weak<ReferenceHolder<V>>,
+}
+
+impl<V: Value> WeakReference<V> {
+    /// Returns the process-local [`ReferenceId`] of the referenced allocation.
+    #[inline]
+    pub fn id(&self) -> ReferenceId {
+        self.id
+    }
+
+    /// Returns `true` if at least one strong [`Reference`] handle to this allocation is still alive.
+    #[inline]
+    pub fn is_alive(&self) -> bool {
+        self.holder.strong_count() > 0
+    }
+
+    /// Freezes the referenced allocation if any strong [`Reference`] handle remains alive, dropping the stored value
+    /// without reconstructing or cloning it, and returns whether a live ready allocation was frozen.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReferenceError::ExecutionPoisoned`] after a submitted mutation fails or [`ReferenceError::Poisoned`]
+    /// after unexpected mutex poisoning.
+    pub fn freeze(&self) -> Result<bool, ReferenceError> {
+        let Some(holder) = self.holder.upgrade() else {
+            return Ok(false);
+        };
+        match holder.lock_ready_state(true) {
+            Ok(mut state) => {
+                *state = ReferenceState::Frozen;
+                Ok(true)
+            }
+            Err(ReferenceError::Frozen) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl<V: Value> Clone for WeakReference<V> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self { id: self.id, holder: self.holder.clone() }
+    }
+}
+
+impl<V: Value> Debug for WeakReference<V> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("WeakReference")
+            .field("id", &self.id)
+            .field("is_alive", &self.is_alive())
+            .finish()
+    }
+}
+
 /// Allocation shared by every handle in one [`Reference`] alias family.
 struct ReferenceHolder<V: Value> {
     /// Stable process-local identity retained independently of the allocation's lifetime.
@@ -702,6 +718,70 @@ struct ReferenceHolder<V: Value> {
 
     /// Synchronized value and lifecycle state.
     state: Mutex<ReferenceState<V>>,
+}
+
+impl<V: Value> ReferenceHolder<V> {
+    /// Acquires the raw lifecycle-state mutex without interpreting the current [`ReferenceState`], recovering mutex
+    /// poisoning only when [`TakenReferenceGuard::drop`] already recorded explicit terminal `Poisoned` state.
+    fn lock_state(&self) -> Result<MutexGuard<'_, ReferenceState<V>>, ReferenceError> {
+        match self.state.lock() {
+            Ok(state) => Ok(state),
+            Err(poisoned) => {
+                let state = poisoned.into_inner();
+                if matches!(*state, ReferenceState::Poisoned(_)) {
+                    self.state.clear_poison();
+                    Ok(state)
+                } else {
+                    Err(ReferenceError::Poisoned)
+                }
+            }
+        }
+    }
+
+    /// Acquires the allocation in `Ready` state after reconciling pending work and optional active read leases.
+    fn lock_ready_state(
+        &self,
+        wait_for_read_leases: bool,
+    ) -> Result<MutexGuard<'_, ReferenceState<V>>, ReferenceError> {
+        loop {
+            let mut state = self.lock_state()?;
+            let wait = match &mut *state {
+                ReferenceState::Ready { read_leases, .. } if wait_for_read_leases => {
+                    read_leases.retain(|lease| matches!(lease.is_ready(), Ok(false)));
+                    (!read_leases.is_empty()).then(|| (None, read_leases.clone()))
+                }
+                ReferenceState::Ready { .. } => return Ok(state),
+                ReferenceState::Pending { generation, completion, .. } => {
+                    Some((Some((*generation, completion.clone())), Vec::new()))
+                }
+                ReferenceState::Frozen => return Err(ReferenceError::Frozen),
+                ReferenceState::Poisoned(reason) => {
+                    return Err(ReferenceError::ExecutionPoisoned { reason: reason.to_string() });
+                }
+                ReferenceState::Taken { .. } => {
+                    unreachable!("the typestate owning a taken reference retains its state mutex")
+                }
+            };
+
+            let Some((pending, read_leases)) = wait else {
+                return Ok(state);
+            };
+
+            drop(state);
+
+            if let Some((generation, completion)) = pending {
+                let result = completion.r#await();
+                let mut state = self.lock_state()?;
+                Reference::apply_pending_completion(&mut state, generation, result);
+            } else {
+                for lease in read_leases {
+                    match lease.r#await() {
+                        Ok(()) | Err(_) => {}
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Value and lifecycle state shared by one [`Reference`] alias family.
@@ -2160,6 +2240,25 @@ mod tests {
         let first = ArrayReference::new(Array::scalar(1.0_f32).unwrap()).id();
         let second = ArrayReference::new(Array::scalar(2.0_f32).unwrap()).id();
         assert!(first < second);
+    }
+
+    #[test]
+    fn test_reference_downgrade() {
+        let reference = ArrayReference::new(Array::scalar(1.0f32).unwrap());
+        let weak = reference.downgrade();
+        assert_eq!(weak.id(), reference.id());
+        assert!(weak.is_alive());
+        assert!(format!("{weak:?}").contains("is_alive: true"));
+        let cloned_weak = weak.clone();
+        assert_eq!(cloned_weak.id(), reference.id());
+
+        // Freezing through `WeakReference` invalidates surviving aliases and is idempotent.
+        assert_eq!(weak.freeze(), Ok(true));
+        assert_eq!(weak.freeze(), Ok(false));
+        assert_eq!(reference.read(), Err(ProgramError::custom(ReferenceError::Frozen)));
+        drop(reference);
+        assert!(!weak.is_alive());
+        assert_eq!(weak.freeze(), Ok(false));
     }
 
     #[test]

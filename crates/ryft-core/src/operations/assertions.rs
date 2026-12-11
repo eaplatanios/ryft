@@ -1898,13 +1898,10 @@ impl<T: Type> Operation for GuardOperation<T> {
     }
 }
 
-impl<
-    C: Context<
-            Type: ReferenceMemberType,
-            Operation: OperationProvider<C::Type, GuardOperation<C::Type>, Operation = C::Operation>,
-        >,
-    P: ReferenceDischargePolicy<C>,
-> ReferenceDischargeableOperation<C, P> for GuardOperation<C::Type>
+impl<C: Context<Type: ReferenceMemberType>, P: ReferenceDischargePolicy<C>> ReferenceDischargeableOperation<C, P>
+    for GuardOperation<C::Type>
+where
+    C::Operation: OperationProvider<C::Type, GuardOperation<C::Type>, Operation = C::Operation>,
 {
     fn discharge_references<D: ReferenceDischargeDriver<C, P>>(
         &self,
@@ -2017,11 +2014,9 @@ impl<C: Context<Operation: From<GuardOperation<C::Type>>>> PartiallyEvaluatableO
     }
 }
 
-impl<
-    T: Type,
-    C: Context<Type = T, Operation: OperationProvider<T, GuardOperation<T>, Operation = C::Operation>>,
-    P: BatchingPolicy<C>,
-> BatchableOperation<C, P> for GuardOperation<T>
+impl<T: Type, C: Context<Type = T>, P: BatchingPolicy<C>> BatchableOperation<C, P> for GuardOperation<T>
+where
+    C::Operation: OperationProvider<T, GuardOperation<T>, Operation = C::Operation>,
 {
     fn batch<D: BatchingDriver<C, P>>(
         &self,
@@ -5811,28 +5806,65 @@ mod tests {
             }
         }
 
-        let dynamic = ArrayIrType::from(ArrayType::new(
+        let dynamic_array = ArrayType::new(
             DataType::F32,
             Shape::new(vec![
                 DimensionType::new("n", DimensionBounds::positive(Some(8)).unwrap()).simplified_dimension(),
             ]),
-        ));
-        let delegated_guard = GuardOperation::new("entry", vec![dynamic.clone()]);
-        let tracing = TracingContext::<ArrayIrValue<Array>, DelegatingFamily>::new();
-        let discharge_context = ReferenceDischargeContext::<_, ArrayReferenceDischarge>::new(tracing.clone());
-        let input = tracing.input(dynamic.clone());
-        assert_eq!(
-            delegated_guard
-                .discharge_references(&discharge_context, &EmptyRegionDriver, &[ReferenceDischargeValue::Value(input)])
-                .unwrap()
-                .len(),
-            1,
         );
-        let batch_tracing = TracingContext::<ArrayIrValue<Array>, DelegatingFamily>::new();
-        let batch_extent = batch_tracing
-            .input(ArrayIrType::Dimension(DimensionType::new("b", DimensionBounds::positive(Some(2)).unwrap())));
-        let batch_context = BatchingContext::<_, ArrayIrBatchingPolicy>::new(batch_tracing.clone(), batch_extent);
-        let batched_input = ArrayIrBatch::new(batch_tracing.input(dynamic), BatchAxis::replicated()).unwrap();
-        assert_eq!(delegated_guard.batch(&batch_context, &EmptyRegionDriver, &[batched_input]).unwrap().len(), 1,);
+        let dynamic = ArrayIrType::from(dynamic_array.clone());
+        let delegated_guard = GuardOperation::new(
+            "entry",
+            vec![ArrayIrType::Reference(ReferenceType::new(dynamic_array.clone())), dynamic.clone()],
+        );
+        let (discharged_output_types, discharged_program) =
+            TracingContext::<ArrayIrValue<Array>, DelegatingFamily>::trace(
+                |(initial, value)| {
+                    let discharge_context =
+                        ReferenceDischargeContext::<_, ArrayReferenceDischarge>::new(initial.context().clone());
+                    let reference =
+                        discharge_context.bind_discharged(ReferenceType::new(dynamic_array.clone()), initial)?;
+                    let outputs = delegated_guard.discharge_references(
+                        &discharge_context,
+                        &EmptyRegionDriver,
+                        &[ReferenceDischargeValue::from(reference), ReferenceDischargeValue::Value(value)],
+                    )?;
+                    Ok(vec![outputs[0].clone().try_as_value("discharged guard output")?.clone()])
+                },
+                (dynamic.clone(), dynamic.clone()),
+            )
+            .unwrap();
+        assert_eq!(discharged_output_types, vec![dynamic.clone()]);
+        assert_eq!(
+            discharged_program.to_string(),
+            indoc! {r#"
+                lambda %0:f32[n], %1:f32[n] .
+                let %2:f32[n], %3:f32[n] = guard [boundary="entry", declared_types=[f32[n], f32[n]], reference_anchor_inputs=[0]] %0 %1
+                in (%3)"#},
+        );
+        let batch_guard = GuardOperation::new("entry", vec![dynamic.clone()]);
+        let batch_extent_type =
+            ArrayIrType::Dimension(DimensionType::new("b", DimensionBounds::positive(Some(2)).unwrap()));
+        let (_, batched_program) = TracingContext::<ArrayIrValue<Array>, DelegatingFamily>::trace(
+            |(batch_extent, value)| {
+                let batch_context =
+                    BatchingContext::<_, ArrayIrBatchingPolicy>::new(batch_extent.context().clone(), batch_extent);
+                let batched_input = ArrayIrBatch::new(value, BatchAxis::replicated()).unwrap();
+                let outputs = batch_guard
+                    .batch(&batch_context, &EmptyRegionDriver, &[batched_input])
+                    .map_err(|error| ProgramError::InvalidArgument { message: error.to_string() })?;
+                assert_eq!(outputs[0].batch_axis(), BatchAxis::replicated());
+                Ok(vec![outputs[0].value().clone()])
+            },
+            (batch_extent_type, dynamic),
+        )
+        .unwrap();
+        assert_eq!(
+            batched_program.to_string(),
+            indoc! {r#"
+                lambda %0:dimension<1>, %1:f32[n] .
+                let %2:f32[n] = guard [boundary="entry", declared_types=[f32[n]]] %1
+                in (%2)"#},
+        );
     }
 }

@@ -53,11 +53,11 @@ pub use errors::Error;
 pub use execution::{ExecutionArguments, ExecutionError};
 pub use export::{ExportError, ExportOptions, ExportedFunction};
 pub use kernels::{
-    CompiledKernel, DistributedKernel, DistributedKernelError, DistributedKernelOptions, KernelAotBundle,
-    KernelAotError, KernelCallError, KernelCompilationReport, KernelCompilerBinding, KernelCustomCallAdapter,
-    KernelDeviceFacts, KernelExecutionFacts, KernelExtension, KernelOperation, KernelTarget, KernelTuner,
-    KernelTuningBudget, KernelTuningError, KernelTuningRequest, KernelTuningResult, KernelTuningRunner, LoadedKernel,
-    SessionKernelTuningRunner, dense_memory_layouts, handle_ffi_call, kernel_runtime_data, stage_kernel,
+    CompiledKernel, DistributedKernel, DistributedKernelError, DistributedKernelExecution, DistributedKernelOptions,
+    KernelAotBundle, KernelAotError, KernelCallError, KernelCompilationReport, KernelCompilerBinding,
+    KernelCustomCallAdapter, KernelDeviceFacts, KernelExecutionFacts, KernelExtension, KernelOperation, KernelTarget,
+    KernelTuner, KernelTuningBudget, KernelTuningError, KernelTuningRequest, KernelTuningResult, KernelTuningRunner,
+    LoadedKernel, SessionKernelTuningRunner, dense_memory_layouts, handle_ffi_call, kernel_runtime_data, stage_kernel,
     stage_kernel_with_fallback, stage_kernel_with_jvp, stage_kernel_with_rules, stage_kernel_with_vjp,
     validate_custom_call_identity, validate_kernel_buffer, validate_kernel_participants,
 };

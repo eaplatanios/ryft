@@ -8,8 +8,8 @@ use ryft_core::{
     CompilationDomain, Device, DeviceMesh, Dimension, DimensionFromScalarOperation, DimensionVariable, DispatchInputs,
     DispatchKeyDifference, Execution, ExternalReferenceBinding, FlatProgram, LogicalMesh, Operation as CoreOperation,
     OperationPayloadProjection, PLACE_OPERATION_NAME, Parameterized, PlaceOperation, PlacementRequest, ProgramError,
-    SHARD_MAP_OPERATION_NAME, Sharding, ShardingDimension, ShardingError, StagedProgram, Type as CoreType, TypeError,
-    Typed, TypedProgram,
+    ReferenceDischargeTarget, RegionId, SHARD_MAP_OPERATION_NAME, Sharding, ShardingDimension, ShardingError,
+    StagedProgram, Type as CoreType, TypeError, Typed, TypedProgram,
 };
 use ryft_pjrt::Program as PjrtProgram;
 use ryft_pjrt::protos::{CompilationOptions as PjrtCompilationOptions, OpShardingType, OptionOverride, OptionValue};
@@ -519,10 +519,11 @@ impl Session {
         // ordinary reference discharge and effect gates. Existing lowering, caching, and runtime lifecycle then apply.
         let kernel_compiler_binding =
             options.kernel_compiler_binding().or_else(|| self.compilation_options().kernel_compiler_binding());
-        let selected = select_kernels(program, kernel_compiler_binding, self.lowering_rules(), || {
-            let target = self.target().map_err(|error| KernelCallError::Invalid { message: error.to_string() })?;
-            KernelExecutionFacts::from_target(target, options.mesh())
-        })?;
+        let selected =
+            select_kernels(program, kernel_compiler_binding, target_platforms, self.lowering_rules(), || {
+                let target = self.target().map_err(|error| KernelCallError::Invalid { message: error.to_string() })?;
+                KernelExecutionFacts::from_target(target, options.mesh())
+            })?;
         let program = selected.as_ref().unwrap_or(program);
 
         if capture_count > program.input_count() {
@@ -536,9 +537,19 @@ impl Session {
             .into());
         }
 
+        let has_unresolved_references = |program: &FlatProgram<Session>| {
+            if target_platforms.is_empty() {
+                program.contains_unresolved_references(None, self.lowering_rules())
+            } else {
+                target_platforms.iter().any(|platform| {
+                    program.contains_unresolved_references(Some(platform.as_str()), self.lowering_rules())
+                })
+            }
+        };
+
         // Avoid cloning the dominant reference-free program path. Discharge returns such a program untouched with an
         // empty external state list, so the same metadata can cross the lowering boundary by borrow instead.
-        if !program.contains_unresolved_references() {
+        if !has_unresolved_references(program) {
             return self.lower_reference_free_program(
                 program,
                 capture_count,
@@ -550,15 +561,53 @@ impl Session {
             );
         }
 
-        // Discharge the exact lifted program so capture references of attached regions resolve against the same lexical
-        // capture prefixes used during staging. Programs that actually contain references are cloned because discharge
-        // consumes and rewrites them; the reference-free identity path above remains borrowed.
-        let discharged = program.clone().discharge_references_in_capture_lifted_program(capture_count)?;
+        // Discharge every reference target in the regions emitted for `target_platforms`, skipping bodies that lowering
+        // omits on every requested platform (e.g., fallback bodies of replaced named composites). The backend verifier
+        // below then enforces that every region emitted for `target_platforms` is completely free of references.
+        let mut emitted_regions = HashSet::new();
+        if target_platforms.is_empty() {
+            emitted_regions.extend(
+                program
+                    .entry_region_ref()
+                    .emitted_regions(None, self.lowering_rules(), CallTraversal::Enter)
+                    .map(|region| region.id()),
+            );
+        } else {
+            for platform in target_platforms {
+                emitted_regions.extend(
+                    program
+                        .entry_region_ref()
+                        .emitted_regions(Some(platform.as_str()), self.lowering_rules(), CallTraversal::Enter)
+                        .map(|region| region.id()),
+                );
+            }
+        }
+
+        let targets = program
+            .reference_discharge_targets(capture_count)?
+            .into_iter()
+            .filter(|target| match target {
+                ReferenceDischargeTarget::External(_) => true,
+                ReferenceDischargeTarget::Internal { instruction, .. } => {
+                    emitted_regions.contains(&instruction.region())
+                }
+            })
+            .collect::<Vec<_>>();
+        let skipped_regions = (0..program.regions().len())
+            .map(RegionId::new)
+            .filter(|region_id| !emitted_regions.contains(region_id))
+            .collect::<Vec<_>>();
+        let discharged =
+            program.clone().partially_discharge_references_in_capture_lifted_program_with_skipped_regions(
+                capture_count,
+                &targets,
+                &skipped_regions,
+            )?;
 
         // The backend verifier remains independent from core discharge and runs before boundary projection, partitioner
         // selection, or StableHLO construction. The reference scan runs first so a malformed artifact containing both a
         // reference and ordered state receives the more precise reference diagnostic.
-        if discharged.program().contains_unresolved_references() {
+        if has_unresolved_references(discharged.program()) {
             return Err(ProgramError::UnsupportedOperation {
                 message: "discharged program still contains references, which XLA lowering cannot represent"
                     .to_string(),
@@ -592,7 +641,14 @@ impl Session {
         target_platforms: &[String],
         function_mesh: bool,
     ) -> Result<LoweredProgram, Error> {
-        if program.contains_unresolved_state() {
+        let has_unresolved_state = if target_platforms.is_empty() {
+            program.contains_unresolved_state(None, self.lowering_rules())
+        } else {
+            target_platforms
+                .iter()
+                .any(|platform| program.contains_unresolved_state(Some(platform.as_str()), self.lowering_rules()))
+        };
+        if has_unresolved_state {
             return Err(ProgramError::UnsupportedOperation {
                 message: "program still contains ordered state, which XLA lowering cannot represent".to_string(),
             }

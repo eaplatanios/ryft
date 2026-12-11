@@ -238,7 +238,7 @@ pub use values::{
     ReferenceBoundaryError, ReferenceBoundaryPosition, ReferenceCompletion, ReferenceCompletionBackend,
     ReferenceGeneration, ReferenceId, ReferenceIdentity, ReferenceObservation, ReferenceReplacementPreparation,
     ReferenceReplacementTransaction, ReferenceView, TakenReferenceGuard, ValidatedPendingReplacementTransaction,
-    validate_reference_boundary,
+    WeakReference, validate_reference_boundary,
 };
 
 pub(crate) use analysis::LocalReferenceLifecycles;

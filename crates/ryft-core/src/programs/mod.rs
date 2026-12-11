@@ -155,7 +155,7 @@ pub use references::{
     ReferenceReplacementTransaction, ReferenceRoot, ReferenceSource, ReferenceTransform, ReferenceTransformIdentity,
     ReferenceTransformPath, ReferenceTransitiveAccess, ReferenceType, ReferenceTypeRefinements, ReferenceView,
     ReferenceViewAnalysis, ReferenceViewAnalysisError, ReferenceViewOverlap, TakenReferenceGuard,
-    ValidatedPendingReplacementTransaction, batch_reference_transforms, infer_reference_view_type,
+    ValidatedPendingReplacementTransaction, WeakReference, batch_reference_transforms, infer_reference_view_type,
     rewrite_reference_access_transforms, validate_reference_boundary, validated_reference_access_descriptors,
 };
 pub use regions::{

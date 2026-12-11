@@ -217,12 +217,16 @@ impl Display for ReferenceDischargeTarget {
 pub struct ReferenceDischargeTargets {
     /// Selected targets, or [`None`] when every target is selected.
     targets: Option<Rc<BTreeSet<ReferenceDischargeTarget>>>,
+
+    /// Regions whose bodies discharge copies verbatim without inspecting or rebuilding them (e.g., fallback bodies of
+    /// named composites that a backend lowering rule replaces on every requested target platform).
+    skipped_regions: Option<Rc<BTreeSet<RegionId>>>,
 }
 
 impl ReferenceDischargeTargets {
     /// Returns the [`ReferenceDischargeTargets`] that full discharge runs under, which select every reference.
     pub const fn everything() -> Self {
-        Self { targets: None }
+        Self { targets: None, skipped_regions: None }
     }
 
     /// Validates `targets` against `program` and returns a selection that discharges exactly those targets. Every
@@ -293,13 +297,69 @@ impl ReferenceDischargeTargets {
             }
         }
 
-        Ok(Self { targets: Some(Rc::new(selected)) })
+        Ok(Self { targets: Some(Rc::new(selected)), skipped_regions: None })
+    }
+
+    /// Marks `regions` as skipped during reference discharge so operations that rebuild local regions (e.g.,
+    /// [`CompositeOperation`](crate::CompositeOperation)) copy those regions verbatim without inspecting or discharging
+    /// their bodies, and zero-iteration [`ScanOperation`](crate::ScanOperation) elides its skipped body.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProgramError::MalformedProgram`] if any region in `regions` is out of range for `program`, names its
+    /// entry region, or contains a selected internal discharge target.
+    pub(crate) fn with_skipped_regions<
+        V: Value,
+        O: Operation<Type = V::Type>,
+        Input: Parameterized<V>,
+        Output: Parameterized<V>,
+    >(
+        mut self,
+        program: &Program<V, O, Input, Output>,
+        regions: &[RegionId],
+    ) -> Result<Self, ProgramError> {
+        let entry = program.entry_region_ref().id();
+        let region_count = program.regions().len();
+        let mut skipped = BTreeSet::new();
+        for &region_id in regions {
+            if region_id.index() >= region_count || region_id == entry {
+                return Err(ProgramError::MalformedProgram(format!(
+                    "reference discharge skipped regions include {region_id} which is not a nested region of this \
+                     program",
+                )));
+            }
+            skipped.insert(region_id);
+        }
+
+        if let Some(selected) = &self.targets {
+            for target in selected.iter() {
+                if let ReferenceDischargeTarget::Internal { instruction, .. } = target
+                    && skipped.contains(&instruction.region())
+                {
+                    return Err(ProgramError::MalformedProgram(format!(
+                        "reference discharge target {} lies inside skipped region {}",
+                        target,
+                        instruction.region(),
+                    )));
+                }
+            }
+        }
+
+        self.skipped_regions = (!skipped.is_empty()).then(|| Rc::new(skipped));
+
+        Ok(self)
     }
 
     /// Returns `true` if `target` is selected for discharge by this [`ReferenceDischargeTargets`] set.
     #[inline]
     pub fn selects(&self, target: ReferenceDischargeTarget) -> bool {
         self.targets.as_ref().is_none_or(|targets| targets.contains(&target))
+    }
+
+    /// Returns `true` if `region_id` is marked as skipped by this [`ReferenceDischargeTargets`] set.
+    #[inline]
+    pub fn skips_region(&self, region_id: RegionId) -> bool {
+        self.skipped_regions.as_ref().is_some_and(|regions| regions.contains(&region_id))
     }
 }
 
@@ -2640,6 +2700,12 @@ impl<C: Domain, P: ReferenceDischargePolicy<C>> ReferenceDischargeContext<C, P> 
         self.targets.selects(ReferenceDischargeTarget::External(source))
     }
 
+    /// Returns whether `region_id` is marked as skipped so its body is copied verbatim without discharging it.
+    #[inline]
+    pub fn skips_region(&self, region_id: RegionId) -> bool {
+        self.targets.skips_region(region_id)
+    }
+
     /// Returns the complete current immutable state of one live discharged allocation. Operation rules normally use
     /// [`read`](Self::read) to observe the portion selected by a reference value. Structured operation implementations
     /// use this function when they must thread the allocation's complete state across a destination boundary.
@@ -3977,6 +4043,30 @@ where
         self.partially_discharge_references_in_capture_lifted_program_with_policy::<P>(capture_count, targets)
     }
 
+    /// Same as [`Self::partially_discharge_references_in_capture_lifted_program`], but also skips discharging the
+    /// bodies of `skipped_regions` (e.g., fallback bodies of replaced named composites or zero-iteration scan bodies
+    /// that backend lowering omits). Every target in `targets` and every region in `skipped_regions` is validated
+    /// against `self` and `capture_count`.
+    #[inline]
+    pub fn partially_discharge_references_in_capture_lifted_program_with_skipped_regions<
+        P: ReferenceDischargePolicy<TracingContext<V, O>>,
+    >(
+        self,
+        capture_count: usize,
+        targets: &[ReferenceDischargeTarget],
+        skipped_regions: &[RegionId],
+    ) -> Result<PartialReferenceDischargeResult<V, O>, ProgramError>
+    where
+        V: CaptureConstant,
+        V::Type: From<P::Referent> + From<ReferenceType<P::Referent>> + ReferenceDischargeableType<Policy = P>,
+        O: ReferenceDischargeableOperation<TracingContext<V, O>, P>,
+        for<'t> &'t ReferenceType<P::Referent>: TryFrom<&'t V::Type>,
+    {
+        let targets = ReferenceDischargeTargets::from_targets(&self, capture_count, targets)?
+            .with_skipped_regions(&self, skipped_regions)?;
+        self.discharge_references_helper::<P>(capture_count, targets)
+    }
+
     /// Same as [`Self::partially_discharge_references_in_capture_lifted_program`], but with an explicit reference
     /// discharge policy `P` instead of the type family's default [`ReferenceDischargeableType::Policy`]. A downstream
     /// operation family that supplies its own reference transforms over an existing type universe discharges through
@@ -4263,7 +4353,10 @@ impl<C: Domain, P: ReferenceDischargePolicy<C>> ReferenceDischargeContext<C, P> 
     {
         if driver.region_count() != 0 {
             let touches_references = inputs.iter().any(|input| matches!(input, ReferenceDischargeValue::Reference(_)))
-                || driver.regions().any(RegionRef::contains_references_in_closure);
+                || driver
+                    .regions()
+                    .filter(|region| !self.skips_region(region.id()))
+                    .any(RegionRef::contains_references_in_closure);
             if touches_references {
                 return Err(ProgramError::UnsupportedOperation {
                     message: format!(
@@ -4272,10 +4365,16 @@ impl<C: Domain, P: ReferenceDischargePolicy<C>> ReferenceDischargeContext<C, P> 
                     ),
                 });
             }
-            if driver.regions().any(RegionRef::defers_reference_discharge_in_closure) {
+
+            if driver
+                .regions()
+                .filter(|region| !self.skips_region(region.id()))
+                .any(RegionRef::defers_reference_discharge_in_closure)
+            {
                 return self.discharge_local_reference_operation(operation, driver, inputs);
             }
         }
+
         let regions = driver.region_programs();
         let values = inputs
             .iter()
@@ -4340,7 +4439,12 @@ impl<C: Domain, P: ReferenceDischargePolicy<C>> ReferenceDischargeContext<C, P> 
         // no caller allocation can be threaded into them. So, they are rejected here, under the input diagnostic,
         // instead of failing the region rebuild with an internal boundary error.
         for index in 0..driver.region_count() {
-            if let Some(position) = driver.region(index)?.input_types().iter().position(Type::is_reference) {
+            let region = driver.region(index)?;
+            if self.skips_region(region.id()) {
+                continue;
+            }
+
+            if let Some(position) = region.input_types().iter().position(Type::is_reference) {
                 return Err(ProgramError::UnsupportedOperation {
                     message: format!(
                         "`{name}` does not thread external references through discharge, but input {position} of \
@@ -4350,9 +4454,15 @@ impl<C: Domain, P: ReferenceDischargePolicy<C>> ReferenceDischargeContext<C, P> 
                 });
             }
         }
+
         let mut regions = Vec::with_capacity(driver.region_count());
         for index in 0..driver.region_count() {
             let region = driver.region(index)?;
+            if self.skips_region(region.id()) {
+                regions.push(region.to_program());
+                continue;
+            }
+
             let declared_input_allocations = vec![None; region.input_ids().len()];
             let summary = self.region_summary(operation, index, region, declared_input_allocations.as_slice())?;
             if let Some(allocation) = summary.reached_allocations().next() {
@@ -4363,6 +4473,7 @@ impl<C: Domain, P: ReferenceDischargePolicy<C>> ReferenceDischargeContext<C, P> 
                     ),
                 });
             }
+
             let boundary = ReferenceDischargeRegionBoundary::new(
                 operation,
                 index,
@@ -4370,12 +4481,17 @@ impl<C: Domain, P: ReferenceDischargePolicy<C>> ReferenceDischargeContext<C, P> 
                 ReferenceDischargeRegionBoundaryInsertion::new(Vec::new(), region.input_ids().len()),
                 [ReferenceDischargeRegionBoundaryInsertion::new(Vec::new(), region.output_ids().len())],
             );
+
             let result = driver.rebuild_region(self, driver.region(index)?, &boundary)?;
+
             result.validate_predicted_mutations(&[], name)?;
+
             regions.push(result.into_program());
         }
+
         let boundary_values = inputs.iter().map(|input| self.boundary_value(input)).collect::<Result<Vec<_>, _>>()?;
         let outputs = self.parent().bind(operation.clone(), regions, boundary_values.as_slice())?;
+
         Ok(outputs.into_iter().map(ReferenceDischargeValue::Value).collect())
     }
 
@@ -11037,5 +11153,74 @@ mod tests {
             discharged.program().interpret(vec![ListIrValue::List(vec![1, 2]), ListIrValue::List(vec![7, 8])]),
             Ok(vec![ListIrValue::List(vec![1, 2]), ListIrValue::List(vec![7, 8])]),
         );
+    }
+
+    #[test]
+    fn test_partially_discharge_references_with_skipped_regions_validates_targets_and_regions() {
+        let list_type = ListIrType::List(ListType { length: 2 });
+        let mut callee_builder = ProgramBuilder::<ListCapture, ListOperation>::new();
+        let callee_input = callee_builder.add_input(list_type.clone());
+        let callee_reference = callee_builder
+            .add_instruction(ListOperation::ReferenceNew, Vec::new(), vec![callee_input], None)
+            .unwrap()[0];
+        let callee_read = callee_builder
+            .add_instruction(ListOperation::Read(None), Vec::new(), vec![callee_reference], None)
+            .unwrap()[0];
+        let callee = callee_builder
+            .build::<Vec<ListCapture>, Vec<ListCapture>>(vec![callee_read], vec![Placeholder], vec![Placeholder])
+            .unwrap();
+
+        let mut builder = ProgramBuilder::<ListCapture, ListOperation>::new();
+        let input = builder.add_input(list_type);
+        let callee_region = builder.import_region(callee.entry_region_ref());
+        let output = builder.add_instruction(ListOperation::Call, vec![callee_region], vec![input], None).unwrap()[0];
+        let numeric_program = builder
+            .build::<Vec<ListCapture>, Vec<ListCapture>>(vec![output], vec![Placeholder], vec![Placeholder])
+            .unwrap();
+
+        // A target naming a non-reference input (such as one validated against a different program) is rejected.
+        let wrong_target = [ReferenceDischargeTarget::External(ReferenceSource::Input { index: 0 })];
+        assert!(matches!(
+            numeric_program
+                .clone()
+                .partially_discharge_references_in_capture_lifted_program_with_skipped_regions(
+                    0,
+                    &wrong_target,
+                    &[],
+                ),
+            Err(ProgramError::MalformedProgram(message)) if message.contains("not selectable in this program"),
+        ));
+
+        // Skipping the entry region or an out-of-range region is rejected.
+        let entry = numeric_program.entry_region_ref().id();
+        assert!(matches!(
+            numeric_program
+                .clone()
+                .partially_discharge_references_in_capture_lifted_program_with_skipped_regions(0, &[], &[entry]),
+            Err(ProgramError::MalformedProgram(message)) if message.contains("not a nested region of this program"),
+        ));
+        let out_of_range = RegionId::new(numeric_program.regions().len());
+        assert!(matches!(
+            numeric_program
+                .clone()
+                .partially_discharge_references_in_capture_lifted_program_with_skipped_regions(
+                    0,
+                    &[],
+                    &[out_of_range],
+                ),
+            Err(ProgramError::MalformedProgram(message)) if message.contains("not a nested region of this program"),
+        ));
+
+        // Selecting an internal target inside a skipped region is rejected.
+        let internal_targets = numeric_program.reference_discharge_targets(0).unwrap();
+        assert_eq!(internal_targets.len(), 1);
+        assert!(matches!(
+            numeric_program.partially_discharge_references_in_capture_lifted_program_with_skipped_regions(
+                0,
+                &internal_targets,
+                &[callee_region],
+            ),
+            Err(ProgramError::MalformedProgram(message)) if message.contains("lies inside skipped region"),
+        ));
     }
 }
