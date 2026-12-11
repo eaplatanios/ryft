@@ -176,7 +176,7 @@ use crate::mappings::{AffineWindowAxis, BlockMapping, BlockMappingError, BlockWi
 use crate::memory::{KernelMemoryError, WAIT_OPERATION_NAME};
 use crate::operations::{
     KernelExtension, KernelExtensionCompletionProtocol, KernelExtensionMemorySemantics, KernelOperation,
-    admits_completion,
+    is_completion_compatible,
 };
 use crate::validation::{KernelParameterAccess, KernelReferenceSummary, KernelSwapLowering};
 
@@ -1438,7 +1438,7 @@ impl<'o> Initialization<'o> {
     ) -> Result<(), KernelInitializationError> {
         let pending =
             self.pending_copies.get_mut(&token).ok_or(KernelInitializationError::InvalidCopyToken { value })?;
-        if !admits_completion(pending.protocol, pending.committed, protocol, commit) {
+        if !is_completion_compatible(pending.protocol, pending.committed, protocol, commit) {
             return Err(KernelInitializationError::IncompatibleCompletion { instruction: instruction_id, token });
         }
         if commit {

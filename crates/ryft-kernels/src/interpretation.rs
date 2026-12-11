@@ -156,7 +156,7 @@ use crate::mappings::BoundaryPolicy;
 use crate::memory::{KernelMemoryError, MaskedStoreOperation, WINDOW_MASK_OPERATION_NAME};
 use crate::operations::{
     KernelExtension, KernelExtensionCompletionProtocol, KernelExtensionMemorySemantics, KernelOperation,
-    admits_completion,
+    is_completion_compatible,
 };
 use crate::scheduling::KernelSchedulingError;
 use crate::validation::{
@@ -1671,7 +1671,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
             .ok_or_else(|| ProgramError::custom(KernelInterpretationError::UnknownCopyToken { token: token.id() }))?;
 
         if pending.region_scope != self.state.region_scope.get()
-            || !admits_completion(pending.protocol, pending.committed, protocol, commit)
+            || !is_completion_compatible(pending.protocol, pending.committed, protocol, commit)
         {
             return Err(ProgramError::custom(KernelInterpretationError::IncompatibleCompletion {
                 operation,

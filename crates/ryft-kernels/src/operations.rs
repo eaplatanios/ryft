@@ -539,8 +539,6 @@ impl_operation_provider_for_kernel_operation!(ZeroOperation<ArrayIrType>);
 impl_operation_provider_for_kernel_operation!(OneOperation<ArrayIrType>);
 impl_operation_provider_for_kernel_operation!(AddOperation<ArrayIrType>);
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Implements the lift of one canonical payload into the portable variant of the kernel operation family.
 macro_rules! impl_from_for_kernel_operation {
     // Lifts the payload through its existing array IR conversion, which preserves its normalization.
@@ -558,13 +556,11 @@ impl_from_for_kernel_operation!(ZeroOperation<ArrayType>);
 impl_from_for_kernel_operation!(ZeroLikeOperation<ArrayIrType>);
 impl_from_for_kernel_operation!(OneOperation<ArrayType>);
 impl_from_for_kernel_operation!(OneLikeOperation<ArrayIrType>);
-impl_from_for_kernel_operation!(FillLikeOperation<ArrayIrType>);
 impl_from_for_kernel_operation!(IotaOperation<ArrayType>);
+impl_from_for_kernel_operation!(FillLikeOperation<ArrayIrType>);
 impl_from_for_kernel_operation!(IotaLikeOperation<ArrayIrType>);
 impl_from_for_kernel_operation!(ArrayOperation<Array>);
 impl_from_for_kernel_operation!(AddOperation<ArrayType>);
-impl_from_for_kernel_operation!(PadOperation<ArrayType>);
-impl_from_for_kernel_operation!(ConcatenateOperation<ArrayType>);
 impl_from_for_kernel_operation!(DimensionOperation<DimensionValue>);
 impl_from_for_kernel_operation!(ConstantOperation<DimensionValue>);
 impl_from_for_kernel_operation!(DimensionMaxOperation);
@@ -598,7 +594,9 @@ impl_from_for_kernel_operation!(CompareOperation<ArrayIrType>);
 impl_from_for_kernel_operation!(SelectOperation<ArrayIrType>);
 impl_from_for_kernel_operation!(DynamicReshapeOperation);
 impl_from_for_kernel_operation!(DynamicBroadcastOperation);
+impl_from_for_kernel_operation!(PadOperation<ArrayType>);
 impl_from_for_kernel_operation!(PadOperation<ArrayIrType>);
+impl_from_for_kernel_operation!(ConcatenateOperation<ArrayType>);
 impl_from_for_kernel_operation!(ConcatenateOperation<ArrayIrType>);
 impl_from_for_kernel_operation!(DynamicSliceOperation<ArrayIrType>);
 impl_from_for_kernel_operation!(ShardMapOperation);
@@ -766,37 +764,16 @@ impl<Extension: KernelExtension> SemanticKeyOperation<ArrayIrValue<Array>> for K
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum SerializedKernelOperation {
-    /// [`KernelOperation::Portable`], holding its [`SerializedArrayIrOperation`] payload.
     Portable(SerializedArrayIrOperation),
-
-    /// [`ScratchOperation`].
     Scratch(SerializedScratchOperation),
-
-    /// [`TileLoadOperation`], whose source transforms are stored on the enclosing instruction.
     TileLoad(TileLoadOperation),
-
-    /// [`TileStoreOperation`], whose destination transforms are stored on the enclosing instruction.
     TileStore(TileStoreOperation),
-
-    /// [`AsyncCopyOperation`], whose source and destination access paths are stored on the enclosing instruction.
     AsyncCopy,
-
-    /// [`WaitOperation`], whose consumed token access path is stored on the enclosing instruction.
     Wait,
-
-    /// [`MaskedLoadOperation`], whose access path is stored on the enclosing instruction.
     MaskedLoad,
-
-    /// [`MaskedStoreOperation`], whose access path is stored on the enclosing instruction.
     MaskedStore,
-
-    /// [`MaskedSwapOperation`], whose access path is stored on the enclosing instruction.
     MaskedSwap,
-
-    /// [`MaskedAtomicAddUpdateOperation`], whose access path is stored on the enclosing instruction.
     MaskedAtomicAddUpdate,
-
-    /// [`WindowMaskOperation`].
     WindowMask(WindowMaskOperation),
 }
 
@@ -818,12 +795,12 @@ pub enum KernelOperationKey {
     Extension(Vec<u8>),
 }
 
-/// Returns whether a commit, when `commit` is `true`, or a wait, when `commit` is `false`, that follows the
-/// `completion` protocol may complete a pending token that follows the `producer` protocol now, where `committed`
-/// records whether a commit has already observed the token. [`None`] denotes the protocol of the portable
-/// [`AsyncCopyOperation`] and [`WaitOperation`], which has no commit.
+/// Returns whether a commit (i.e., `commit` is `true`) or wait (i.e., `commit` is `false`) may observe a pending token.
+/// The `completion` protocol must match the `producer` protocol. When the protocol requires a commit, only a commit is
+/// allowed before `committed` becomes `true`, and only a wait is allowed afterwards. [`None`] denotes the portable
+/// [`AsyncCopyOperation`] and [`WaitOperation`] protocol, which allows only a wait on an uncommitted token.
 #[inline]
-pub(crate) const fn admits_completion(
+pub(crate) fn is_completion_compatible(
     producer: Option<KernelExtensionCompletionProtocol>,
     committed: bool,
     completion: Option<KernelExtensionCompletionProtocol>,
@@ -832,26 +809,13 @@ pub(crate) const fn admits_completion(
     match (producer, completion) {
         (None, None) => !committed && !commit,
         (Some(producer), Some(completion)) => {
-            if producer.requires_commit != completion.requires_commit {
-                return false;
-            }
-            let left = producer.name.as_bytes();
-            let right = completion.name.as_bytes();
-            if left.len() != right.len() {
-                return false;
-            }
-            let mut index = 0;
-            while index < left.len() {
-                if left[index] != right[index] {
-                    return false;
-                }
-                index += 1;
-            }
-            !producer.requires_commit || committed != commit
+            producer == completion && (!producer.requires_commit() || committed != commit)
         }
         _ => false,
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -3387,37 +3351,31 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_admits_completion() {
-        const PORTABLE_WAIT: bool = admits_completion(None, false, None, false);
-        const PORTABLE_COMMITTED_WAIT: bool = admits_completion(None, true, None, false);
-        const PORTABLE_COMMIT: bool = admits_completion(None, false, None, true);
-        const PORTABLE_COMMITTED_COMMIT: bool = admits_completion(None, true, None, true);
-        const {
-            assert!(PORTABLE_WAIT);
-            assert!(!PORTABLE_COMMITTED_WAIT);
-            assert!(!PORTABLE_COMMIT);
-            assert!(!PORTABLE_COMMITTED_COMMIT);
-        }
+    fn test_is_completion_compatible() {
+        assert!(is_completion_compatible(None, false, None, false));
+        assert!(!is_completion_compatible(None, true, None, false));
+        assert!(!is_completion_compatible(None, false, None, true));
+        assert!(!is_completion_compatible(None, true, None, true));
 
         let default = KernelExtensionCompletionProtocol::default();
         let relaxed = KernelExtensionCompletionProtocol::new("mosaic_gpu.tmem");
         let strict = relaxed.with_required_commit();
 
-        assert!(!admits_completion(None, false, Some(default), false));
-        assert!(!admits_completion(None, false, Some(default), true));
-        assert!(!admits_completion(Some(default), false, None, false));
-        assert!(!admits_completion(Some(default), false, None, true));
+        assert!(!is_completion_compatible(None, false, Some(default), false));
+        assert!(!is_completion_compatible(None, false, Some(default), true));
+        assert!(!is_completion_compatible(Some(default), false, None, false));
+        assert!(!is_completion_compatible(Some(default), false, None, true));
 
-        assert!(admits_completion(Some(relaxed), false, Some(relaxed), true));
-        assert!(admits_completion(Some(relaxed), true, Some(relaxed), true));
-        assert!(admits_completion(Some(relaxed), false, Some(relaxed), false));
-        assert!(admits_completion(Some(relaxed), true, Some(relaxed), false));
+        assert!(is_completion_compatible(Some(relaxed), false, Some(relaxed), true));
+        assert!(is_completion_compatible(Some(relaxed), true, Some(relaxed), true));
+        assert!(is_completion_compatible(Some(relaxed), false, Some(relaxed), false));
+        assert!(is_completion_compatible(Some(relaxed), true, Some(relaxed), false));
 
-        assert!(!admits_completion(Some(relaxed), false, Some(strict), false));
-        assert!(!admits_completion(Some(relaxed), false, Some(default), false));
-        assert!(admits_completion(Some(strict), false, Some(strict), true));
-        assert!(!admits_completion(Some(strict), true, Some(strict), true));
-        assert!(!admits_completion(Some(strict), false, Some(strict), false));
-        assert!(admits_completion(Some(strict), true, Some(strict), false));
+        assert!(!is_completion_compatible(Some(relaxed), false, Some(strict), false));
+        assert!(!is_completion_compatible(Some(relaxed), false, Some(default), false));
+        assert!(is_completion_compatible(Some(strict), false, Some(strict), true));
+        assert!(!is_completion_compatible(Some(strict), true, Some(strict), true));
+        assert!(!is_completion_compatible(Some(strict), false, Some(strict), false));
+        assert!(is_completion_compatible(Some(strict), true, Some(strict), false));
     }
 }
