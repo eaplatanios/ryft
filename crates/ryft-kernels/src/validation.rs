@@ -41,19 +41,21 @@
 //!
 //! [`ScratchOperation`](crate::ScratchOperation) allocates logically uninitialized storage. A valid
 //! access declaration alone cannot establish that a read sees initialized data. The separate initialization check,
-//! [`validate_kernel_initialization`](crate::validate_kernel_initialization), checks reads of scratch storage
+//! [`RegionRefKernelValidationExtension::validate_kernel_initialization`], checks reads of scratch storage
 //! and write-only outputs, complete initialization of outputs, and the coverage and overlap of grid windows.
 //!
 //! # Entry Points
 //!
 //!   - [`KernelDefinition::new`](crate::KernelDefinition::new) validates every kernel body before retaining it.
 //!     The call operation derives the contract from its parameters through
-//!     [`KernelCallOperation::boundary_contract`](crate::KernelCallOperation::boundary_contract) and validates
+//!     [`KernelCallOperation::boundary_contract`] and validates
 //!     the attached body through its internal `validate_body` function. The definition keeps the resulting
 //!     [`KernelReferenceSummary`].
 //!   - [`RegionRefKernelValidationExtension::validate_kernel_body`] validates a body region against an explicit
 //!     [`KernelBoundaryContract`] and returns its [`KernelReferenceSummary`], whose [`KernelParameterSummary`]
 //!     entries report the access modes observed on each reference input.
+//!   - [`RegionRefKernelValidationExtension::validate_kernel_initialization`] also checks initialization, completion
+//!     protocols, output coverage and races for a concrete [`KernelCallOperation`].
 //!   - [`KernelReferenceOperation`] identifies the old value output of swaps in an operation family.
 
 use std::collections::btree_map::Entry;
@@ -65,12 +67,14 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use ryft_core::{
-    ArrayIrType, ArrayReferenceAnalysis, ArrayReferenceTransformPath, AtomId, Effects, InstructionId,
-    ReferenceAccessMode, ReferenceAnalysis, ReferenceAnalysisError, ReferenceMemberType, ReferenceRoot,
+    Array, ArrayIrType, ArrayIrValue, ArrayReferenceAnalysis, ArrayReferenceTransformPath, AtomId, Effects,
+    InstructionId, ReferenceAccessMode, ReferenceAnalysis, ReferenceAnalysisError, ReferenceMemberType, ReferenceRoot,
     ReferenceViewAnalysisError, RegionRef, RegionRole, Typed, Value, ValueId,
 };
 
-use crate::operations::KernelReferenceOperation;
+use crate::calls::KernelCallOperation;
+use crate::initialization::{KernelInitializationError, validated_kernel_references};
+use crate::operations::{KernelExtension, KernelOperation, KernelReferenceOperation};
 
 /// Failure to validate a kernel body against its [`KernelBoundaryContract`]. [`Self::Analysis`] wraps errors from
 /// reference analysis, view validation, and kernel checks on reference uses and swap declarations. Boxing
@@ -120,7 +124,7 @@ pub enum KernelParameterAccess {
 
     /// The input starts uninitialized and publishes its final value, and the body may perform every non-consuming
     /// access on it. An access that reads it must follow a definite write of the elements that it reads, which
-    /// [`validate_kernel_initialization`](crate::validate_kernel_initialization) checks.
+    /// [`RegionRefKernelValidationExtension::validate_kernel_initialization`] checks.
     WriteOnly,
 
     /// The input contains its entering value and publishes its final value, and the body may perform every
@@ -302,7 +306,9 @@ impl KernelReferenceSummary {
     }
 }
 
-/// Validates a [`RegionRef`] as a kernel body when its operation family implements [`KernelReferenceOperation`].
+/// Validates a [`RegionRef`] against a kernel boundary or, for a concrete kernel body, its entire launch.
+/// Boundary validation accepts any [`KernelReferenceOperation`] family. Initialization also needs the memory
+/// semantics of each [`KernelOperation`] and the concrete constants of the body.
 pub trait RegionRefKernelValidationExtension: Sized {
     /// Validates this region as a kernel body against the given [`KernelBoundaryContract`] and returns its
     /// [`KernelReferenceSummary`].
@@ -314,9 +320,8 @@ pub trait RegionRefKernelValidationExtension: Sized {
     ///
     /// Next, the contract must declare an access for every reference input and only those inputs. The body may return
     /// ordinary values but no references. Finally, reads are the only accesses permitted on read-only inputs. Both
-    /// write-only and read-write inputs admit every non-consuming access.
-    /// [`validate_kernel_initialization`](crate::validate_kernel_initialization) separately checks that each read of a
-    /// write-only input follows a definite write of the elements it reads.
+    /// write-only and read-write inputs admit every non-consuming access. [`Self::validate_kernel_initialization`]
+    /// separately checks that each read of a write-only input follows a definite write of the elements it reads.
     ///
     /// # Errors
     ///
@@ -327,6 +332,38 @@ pub trait RegionRefKernelValidationExtension: Sized {
         self,
         contract: &KernelBoundaryContract,
     ) -> Result<KernelReferenceSummary, KernelValidationError>;
+
+    /// Validates this body and the launch described by `call` before allocation or execution.
+    /// This check uses the attached region as given, so diagnostics refer to its instructions.
+    /// A [`KernelDefinition`](crate::KernelDefinition) already holds a simplified body.
+    ///
+    /// Read-only and read-write parameters start initialized. Each write-only parameter must be initialized before
+    /// a read and complete when the body returns. A sequential step may inherit the complete window written by its
+    /// predecessor. The launch must cover the full output, and unordered grid points may overlap on mutable storage
+    /// only for exclusively atomic accumulation. See [`initialization`](crate::initialization) for the rules for masked
+    /// windows, control flow, asynchronous copies and empty launches.
+    ///
+    /// `maximum_programs` limits the number of grid points to enumerate and, separately, the number of combinations of
+    /// first and later steps to check when there is more than one. A zero budget still admits a single body analysis
+    /// and launches whose windows can be qualified without enumeration. The budget does not affect the semantic key
+    /// of a kernel.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`KernelInitializationError`] if the body violates its signature, reference boundary or memory
+    /// protocols, if the launch needs specialization or exceeds the qualification budget, or if initialization,
+    /// bounds, output coverage or race freedom cannot be proved.
+    #[inline]
+    fn validate_kernel_initialization<'r, Extension: KernelExtension>(
+        self,
+        call: &KernelCallOperation,
+        maximum_programs: usize,
+    ) -> Result<(), KernelInitializationError>
+    where
+        Self: Into<RegionRef<'r, ArrayIrValue<Array>, KernelOperation<Extension>>>,
+    {
+        validated_kernel_references(self.into(), call, maximum_programs).map(|_| ())
+    }
 }
 
 impl<V: Value<Type = ArrayIrType>, O: KernelReferenceOperation> RegionRefKernelValidationExtension
@@ -584,8 +621,8 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use ryft_core::{
-        Array, ArrayIrOperation, ArrayIrValue, ArrayReferenceTransform, ArrayReferenceTransformIndex, ArraySliceAxis,
-        ArrayType, CallOperation, CaptureReference, ConditionOperation, DataType, EffectClasses, InputRegionProvenance,
+        ArrayIrOperation, ArrayReferenceTransform, ArrayReferenceTransformIndex, ArraySliceAxis, ArrayType,
+        CallOperation, CaptureReference, ConditionOperation, DataType, EffectClasses, InputRegionProvenance,
         NothingSavable, Operation, Placeholder, Program, ProgramBuilder, ProgramError, REFERENCE_FREEZE_OPERATION_NAME,
         REFERENCE_SWAP_OPERATION_NAME, REFERENCE_WRITE_OPERATION_NAME, ReferenceAccessDescriptor,
         ReferenceAccessOperation, ReferenceAddUpdateOperation, ReferenceAtomicAddUpdateOperation, ReferenceEffect,
@@ -595,10 +632,9 @@ mod tests {
     };
 
     use crate::authoring::whole_array_parameter;
-    use crate::calls::KernelCallOperation;
+    use crate::calls::KernelError;
     use crate::grids::Grid;
     use crate::memory::{ScratchOperation, WINDOW_MASK_OPERATION_NAME, WindowMaskOperation};
-    use crate::operations::KernelOperation;
 
     use super::*;
 
@@ -2097,6 +2133,35 @@ mod tests {
                 operation: REFERENCE_WRITE_OPERATION_NAME,
                 instruction: leaf_write,
             }),
+        );
+    }
+
+    #[test]
+    fn test_region_ref_validate_kernel_initialization() {
+        let output = whole_array_parameter(ArrayType::scalar(DataType::I32), KernelParameterAccess::WriteOnly).unwrap();
+        let mut builder = ProgramBuilder::<TestValue, KernelOperation>::new();
+        let reference = builder.add_input(output.body_type());
+        let zero = builder.add_constant(TestValue::Array(Array::scalar(0i32).unwrap()));
+        builder
+            .add_instruction(ReferenceWriteOperation::new(), vec![], vec![reference, zero], None)
+            .unwrap();
+        let body = build(builder, vec![]);
+        let region = body.entry_region_ref();
+        let call = KernelCallOperation::new(Grid::empty(), vec![output.clone()]).unwrap();
+        assert_eq!(region.validate_kernel_initialization(&call, 0), Ok(()));
+
+        // The same region must satisfy the access declarations of each call that attaches it.
+        let read_only =
+            KernelCallOperation::new(Grid::empty(), vec![output.with_access(KernelParameterAccess::ReadOnly)]).unwrap();
+        assert_eq!(
+            region.validate_kernel_initialization(&read_only, 0),
+            Err(KernelInitializationError::Call(KernelError::Validation(KernelValidationError::DisallowedAccess {
+                input_index: 0,
+                access: KernelParameterAccess::ReadOnly,
+                mode: ReferenceAccessMode::Write,
+                operation: REFERENCE_WRITE_OPERATION_NAME,
+                instruction: InstructionId::new(region.id(), 0),
+            }))),
         );
     }
 }

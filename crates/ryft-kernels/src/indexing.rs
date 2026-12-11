@@ -1079,10 +1079,10 @@ mod tests {
     use crate::authoring::{tiled_call, whole_array_parameter};
     use crate::calls::{KernelCallOperation, KernelDefinition};
     use crate::grids::Grid;
-    use crate::initialization::{KernelInitializationError, validate_kernel_initialization};
+    use crate::initialization::KernelInitializationError;
     use crate::mappings::BlockMappingError;
     use crate::operations::KernelOperation;
-    use crate::validation::KernelParameterAccess;
+    use crate::validation::{KernelParameterAccess, RegionRefKernelValidationExtension};
 
     use super::*;
 
@@ -2790,7 +2790,7 @@ mod tests {
         let definition = advanced_index_definition(KernelParameterAccess::WriteOnly);
         let body = definition.body().entry_region_ref();
         assert_eq!(
-            validate_kernel_initialization(body, definition.operation(), 1),
+            body.validate_kernel_initialization(definition.operation(), 1),
             Err(KernelInitializationError::UninitializedRead {
                 instruction: InstructionId::new(body.id(), 0),
                 root: ReferenceRoot::RegionInput { region: body.id(), input_index: 0 },

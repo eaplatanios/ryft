@@ -212,14 +212,14 @@
 //!
 //! # Qualification and Execution Bounds
 //!
-//! Verification (i.e., [`VerifiedKernel::new`], [`validate_kernel_initialization`], and the qualification that every
-//! host interpretation performs first) takes a `maximum_programs` argument, which bounds the work of enumerating grid
-//! points and of analyzing the cases of carried axes, and is not part of the identity of a kernel. After prefetch
-//! specialization, a parameter is qualified without enumeration at every budget when [`BlockMapping::tiling_axes`]
-//! recognizes its mapping and each grid coordinate supplies at most one block axis, or when the parameter is not
-//! write-only, its mapping starts are each affine in at most one input (i.e., built from `Constant`, `Add`, and `Mul`
-//! without dead instructions), and its non-atomic mutations leave at most one varying grid axis unseparated, which must
-//! then be sequential. For example, diagonal element starts `(i, i)` with blocks of one element yield
+//! [`RegionRefKernelValidationExtension::validate_kernel_initialization`] checks the body and launch before
+//! [`VerifiedKernel::new`] admits a definition. Host interpretation performs the same checks. The `maximum_programs`
+//! argument limits grid enumeration and the number of carry axis cases, and is independent of kernel identity. After
+//! prefetch specialization, a parameter qualifies at any budget if [`BlockMapping::tiling_axes`] recognizes its mapping
+//! and each grid coordinate supplies at most one block axis, or when the parameter is not write-only, its mapping
+//! starts are each affine in at most one input (i.e., built from `Constant`, `Add`, and `Mul` without dead
+//! instructions), and its non-atomic mutations leave at most one varying grid axis unseparated, which must then be
+//! sequential. For example, diagonal element starts `(i, i)` with blocks of one element yield
 //! `Some(vec![Some(0), Some(0)])`. That mapping qualifies without enumeration on a read-only input at every budget,
 //! whereas it requires enumeration on a write-only output because both block axes use coordinate `i`. When any
 //! parameter requires enumeration, exceeding `maximum_programs` raises
@@ -294,7 +294,7 @@ pub use grids::{Grid, GridAxis, GridError, GridExecution, GridPoints};
 pub use indexing::{
     TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, TileLoadOperation, TileLoadWindowError, TileStoreOperation,
 };
-pub use initialization::{KernelInitializationError, validate_kernel_initialization};
+pub use initialization::KernelInitializationError;
 pub use interpretation::{
     DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS, DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_STEPS, KernelDebugOptions,
     KernelInterpretationError, KernelTraceAccess, KernelTraceEntry,

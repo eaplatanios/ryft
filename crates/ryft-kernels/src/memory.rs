@@ -953,10 +953,9 @@ pub const WINDOW_MASK_OPERATION_NAME: &str = "window_mask";
 /// reference access. It is therefore legal before anything is written to a write-only output, it never conflicts with
 /// a pending [`AsyncCopyOperation`], and it is not an unmasked access of a padded window. Its output is the canonical
 /// mask of a [`MaskedStoreOperation`] that initializes a whole masked window, which is the Triton idiom
-/// `tl.store(pointer, value, mask=in_bounds_mask)`. The initialization analysis of
-/// [`validate_kernel_initialization`](crate::validate_kernel_initialization) credits such a store as a definite write
-/// of the whole reference. This operation must run inside a kernel call, because window validity depends on the grid
-/// point.
+/// `tl.store(pointer, value, mask=in_bounds_mask)`. The [initialization analysis](crate::initialization) credits
+/// such a store as a definite write of the whole reference. This operation must run inside a kernel call because
+/// window validity depends on the grid point.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WindowMaskOperation {

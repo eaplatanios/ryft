@@ -47,14 +47,14 @@
 //! Each recognized output identifies a mapping input or a constant zero start. Before prefetch specialization, that
 //! input can supply either a grid coordinate or a prefetched value. After specialization, only grid coordinates remain
 //! as inputs. Several block axes may use the same input. For example, diagonal element starts `(i, i)` with blocks of
-//! one element give `Some(vec![Some(0), Some(0)])`, although the windows cover only the diagonal.
-//! [`validate_kernel_initialization`](crate::validate_kernel_initialization) qualifies any parameter without
-//! enumerating the grid when its mapping is recognized and each selected grid coordinate occurs once, or when the
-//! parameter is not write-only and its mapping starts are each affine in at most one input (i.e., built from
-//! `Constant`, `Add`, and `Mul` without dead instructions), provided any non-atomic mutations of non-empty windows
-//! leave at most one varying grid axis unseparated and that axis is sequential. A varying grid axis is separated when
-//! some block axis advances along it by at least its block extent. Otherwise, it evaluates the mapping at every grid
-//! point, subject to the `maximum_programs` bound.
+//! one element give `Some(vec![Some(0), Some(0)])`, although the windows cover only the diagonal. The
+//! [initialization analysis](crate::initialization) qualifies a parameter without enumerating the grid when its mapping
+//! is recognized and each selected grid coordinate occurs once, or when the parameter is not write-only and its mapping
+//! starts are each affine in at most one input (i.e., built from `Constant`, `Add`, and `Mul` without dead
+//! instructions), provided any non-atomic mutations of non-empty windows leave at most one varying grid axis
+//! unseparated and that axis is sequential. A varying grid axis is separated when some block axis advances along
+//! it by at least its block extent. Otherwise, it evaluates the mapping at every grid point, subject to the
+//! `maximum_programs` bound.
 //!
 //! # Specialization and Identity
 //!

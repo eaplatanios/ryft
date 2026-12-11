@@ -24,8 +24,8 @@
 //! other coordinates. Two grid points are therefore ordered only when they agree on every parallel coordinate and all
 //! of their differing sequential coordinates move in the same direction. Points that move in opposite directions along
 //! two sequential axes are incomparable, because serial host replay alone does not establish a semantic order
-//! between them. [`validate_kernel_initialization`](crate::validate_kernel_initialization) uses this partial order
-//! and requires the mutable windows of every two unordered programs to be disjoint.
+//! between them. The [initialization analysis](crate::initialization) uses this partial order to reject overlapping
+//! mutable windows of unordered programs unless all accesses to the parameter are atomic accumulations.
 //!
 //! # Enumeration and Specialization
 //!
