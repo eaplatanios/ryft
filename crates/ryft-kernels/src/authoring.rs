@@ -3672,12 +3672,14 @@ mod tests {
         // keeps the conversion infallible without losing the tight bound on the element start.
         let page = program(ArrayIrType::Array(ArrayType::scalar(DataType::U32)), 3);
         assert_eq!(page.effects().classes(), EffectClasses::single(EffectClass::OrderedState));
+        // On a 32-bit host the exclusive upper bound of the full index domain cannot fit in a `usize`.
+        let upper = if usize::BITS == 32 { "∞" } else { "4294967296" };
         assert_eq!(
             page.to_string(),
-            indoc! {"
+            formatdoc! {"
                 lambda %0:ref<i32[3]>, %1:u32[] .
-                let %2:dimension<tile_index_0 ∈ [0, 4294967296)> = \
-                    dimension_from_scalar [bounds=[0, 4294967296), requires_runtime_assertion=false] %1
+                let %2:dimension<tile_index_0 ∈ [0, {upper})> = \
+                    dimension_from_scalar [bounds=[0, {upper}), requires_runtime_assertion=false] %1
                     %3:dimension<2> = const 2
                     %4:dimension<min(tile_index_0, 2) ∈ [0, 3)> = dimension_min %2 %3
                     %5:dimension<2> = const 2
@@ -3762,8 +3764,8 @@ mod tests {
             })),
         );
 
-        // Scalar indices are clamped by a comparison and a selection, and an index whose type already bounds it by the
-        // number of tiles is used directly. The element starts of every index kind are bounded.
+        // Signed scalar indices are clamped by a comparison and a selection when their type can exceed the number of
+        // tiles. The element starts of every index kind are bounded.
         assert_eq!(
             scalar_index.to_string(),
             indoc! {"
