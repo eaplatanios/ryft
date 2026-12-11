@@ -145,7 +145,8 @@ pub mod tuning;
 
 pub use aot::{KernelAotBundle, KernelAotError, KernelCompilationReport, LoadedKernel};
 pub use distributed::{
-    DistributedKernel, DistributedKernelError, DistributedKernelOptions, validate_kernel_participants,
+    DistributedKernel, DistributedKernelError, DistributedKernelExecution, DistributedKernelOptions,
+    validate_kernel_participants,
 };
 pub use staging::{
     KernelCompilerBinding, KernelDeviceFacts, KernelExecutionFacts, KernelExtension, KernelOperation, KernelTarget,
@@ -259,8 +260,6 @@ const KERNEL_CONFIGURATION_ATTRIBUTE: &str = "ryft.kernel.configuration";
 /// Custom call attribute recording the serialized provenance of a Ryft kernel.
 const KERNEL_PROVENANCE_ATTRIBUTE: &str = "ryft.kernel.provenance";
 
-// TODO(eaplatanios): Review from here onwards.
-
 /// Validates a kernel compiler's typed output and converts it into an XLA custom call.
 ///
 /// Implementations are trusted integration code, so they must validate the output's version, physical argument map,
@@ -278,7 +277,7 @@ pub trait KernelCustomCallAdapter<Output, Extension: Operation<Type = Type> = No
     /// Returns deterministic bytes covering target names, physical mappings, payload schemas, and plugin ABI facts.
     fn configuration_key(&self) -> Result<Vec<u8>, KernelCallError>;
 
-    /// Validates the typed output and builds its complete target call, including payload attributes.
+    /// Validates the typed output and builds the complete [`CustomCallOperation`] for the provided [`VerifiedKernel`].
     fn custom_call(
         &self,
         kernel: &VerifiedKernel<'_, Extension>,
@@ -291,10 +290,12 @@ where
     Extension: Operation<Type = Type>,
     A: KernelCustomCallAdapter<Output, Extension>,
 {
+    #[inline]
     fn configuration_key(&self) -> Result<Vec<u8>, KernelCallError> {
         self.as_ref().configuration_key()
     }
 
+    #[inline]
     fn custom_call(
         &self,
         kernel: &VerifiedKernel<'_, Extension>,
@@ -303,6 +304,8 @@ where
         self.as_ref().custom_call(kernel, output)
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Verified source definition and the canonical custom call built from its compiler output.
 ///
@@ -611,13 +614,21 @@ pub unsafe fn handle_ffi_call(
     let outcome = match catch_unwind(AssertUnwindSafe(|| callback(&frame))) {
         Ok(result) => result,
         Err(payload) => {
-            let message = if let Some(message) = payload.downcast_ref::<&str>() {
-                format!("kernel FFI handler panicked: {message}")
-            } else if let Some(message) = payload.downcast_ref::<String>() {
-                format!("kernel FFI handler panicked: {message}")
-            } else {
-                "kernel FFI handler panicked".to_owned()
-            };
+            let message = catch_unwind(AssertUnwindSafe(move || {
+                let message = if let Some(message) = payload.downcast_ref::<&str>() {
+                    format!("kernel FFI handler panicked: {message}")
+                } else if let Some(message) = payload.downcast_ref::<String>() {
+                    format!("kernel FFI handler panicked: {message}")
+                } else {
+                    "kernel FFI handler panicked".to_owned()
+                };
+                drop(payload);
+                message
+            }))
+            .unwrap_or_else(|nested_payload| {
+                std::mem::forget(nested_payload);
+                "kernel FFI handler panicked while dropping panic payload".to_owned()
+            });
             Err(FfiError::internal(message))
         }
     };
@@ -1988,12 +1999,22 @@ pub(crate) mod tests {
             Ok(Some(FfiError::InvalidArgument { message, .. })) if message == "fixture",
         ));
 
-        // `&str`, `String`, and non-string panics inside the callback are caught and converted into
-        // `FfiError::Internal`.
+        /// Custom panic payload whose destructor panics to exercise nested unwind containment in `handle_ffi_call`.
+        struct PanickingDropPayload;
+
+        impl Drop for PanickingDropPayload {
+            fn drop(&mut self) {
+                panic!("drop boom");
+            }
+        }
+
+        // `&str`, `String`, non-string, and drop-panicking payloads inside the callback are caught and converted into
+        // `FfiError::Internal` without unwinding across `extern "C"`.
         for (panic_case, expected_message) in [
             (0usize, "kernel FFI handler panicked: boom"),
             (1usize, "kernel FFI handler panicked: owned boom"),
             (2usize, "kernel FFI handler panicked"),
+            (3usize, "kernel FFI handler panicked while dropping panic payload"),
         ] {
             let mut frame = empty_ffi_frame();
             // SAFETY: The frame and API remain live and the panic is contained inside `handle_ffi_call`.
@@ -2001,7 +2022,8 @@ pub(crate) mod tests {
                 handle_ffi_call(&mut frame, FfiTypeId::UNKNOWN, |_| match panic_case {
                     0 => panic!("boom"),
                     1 => panic!("{}", "owned boom".to_owned()),
-                    _ => std::panic::panic_any(42usize),
+                    2 => std::panic::panic_any(42usize),
+                    _ => std::panic::panic_any(PanickingDropPayload),
                 })
             };
             let api = unsafe { FfiCallFrame::from_c_api(&mut frame) }.unwrap().api().unwrap();
