@@ -24,7 +24,8 @@ impl KernelCustomCallAdapter<CompiledKernel> for TritonCustomCallAdapter {
     fn configuration_key(&self) -> Result<Vec<u8>, KernelCallError> {
         // The legacy label is part of persisted compiler binding identities.
         Ok(format!(
-            "Triton embedding 1; compiler schema {COMPILER_SCHEMA_VERSION}; cuda envelope 1 with binary image and effective input layouts; \
+            "Triton embedding 1; compiler schema {COMPILER_SCHEMA_VERSION}; \
+             cuda envelope 1 with binary image and effective input and output layouts; \
              rocm envelope 1; static global pointers"
         )
         .into_bytes())
@@ -47,19 +48,18 @@ impl KernelCustomCallAdapter<CompiledKernel> for TritonCustomCallAdapter {
                 message: "triton parameter types differ from the logical kernel boundary".into(),
             });
         }
-        let operation = match output.artifact() {
-            Artifact::Cuda(artifact) => {
-                CudaKernelCustomCallAdapter::new(CUDA_KERNEL_CUSTOM_CALL_TARGET.into(), (0..types.len()).collect())
-                    .with_row_major_layouts(true)
-                    .with_assertions(
-                        kernel.definition().body().effects().classes().contains(EffectClass::OrderedAssertion),
-                    )
-                    .custom_call(kernel, artifact)?
-            }
-            Artifact::Rocm(artifact) => {
-                RocmKernelCustomCallAdapter::new(ROCM_KERNEL_CUSTOM_CALL_TARGET.into()).custom_call(kernel, artifact)?
-            }
-        };
+        let operation =
+            match output.artifact() {
+                Artifact::Cuda(artifact) => CudaKernelCustomCallAdapter::new(
+                    CUDA_KERNEL_CUSTOM_CALL_TARGET,
+                    (0..types.len()).collect::<Vec<_>>(),
+                )
+                .with_row_major_layouts(true)
+                .with_assertions(kernel.definition().body().effects().classes().contains(EffectClass::OrderedAssertion))
+                .custom_call(kernel, artifact)?,
+                Artifact::Rocm(artifact) => RocmKernelCustomCallAdapter::new(ROCM_KERNEL_CUSTOM_CALL_TARGET.into())
+                    .custom_call(kernel, artifact)?,
+            };
         Ok(operation
             .with_attribute("ryft.triton.schema", i64::from(COMPILER_SCHEMA_VERSION))
             .with_attribute("ryft.triton.configuration", hex::encode(Sha256::digest(output.configuration_key()))))
@@ -337,7 +337,8 @@ mod tests {
     fn test_triton_custom_call_adapter_configuration_key() {
         assert_eq!(
             String::from_utf8(TritonCustomCallAdapter.configuration_key().unwrap()).unwrap(),
-            "Triton embedding 1; compiler schema 1; cuda envelope 1 with binary image and effective input layouts; \
+            "Triton embedding 1; compiler schema 1; \
+             cuda envelope 1 with binary image and effective input and output layouts; \
              rocm envelope 1; static global pointers"
         );
     }
@@ -458,7 +459,7 @@ mod tests {
             &facts,
             b"vector-256",
             vec![KernelSchedule::default()],
-            budget.clone(),
+            budget,
         )
         .unwrap();
         let fresh = KernelTuningRequest::new(

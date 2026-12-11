@@ -297,16 +297,18 @@ impl From<Error> for ProgramError {
             Error::Lowering(error) => Self::custom(error),
             Error::Compilation(error) => Self::custom(error),
             Error::Kernel(error) => Self::custom(error),
+            error @ (Error::KernelCall(_)
+            | Error::KernelTuning(_)
+            | Error::KernelAot(_)
+            | Error::DistributedKernel(_)) => {
+                // Retain the XLA error and its equality semantics across the program boundary.
+                Self::custom(error)
+            }
             Error::Execution(error) => Self::custom(error),
             Error::Export(error) => Self::custom(error),
             Error::Runtime(error) => Self::custom(error),
             Error::Session(error) => Self::custom(error),
-            error @ (Error::KernelCall(_)
-            | Error::KernelTuning(_)
-            | Error::KernelAot(_)
-            | Error::DistributedKernel(_)
-            | Error::Io(_)
-            | Error::Custom(_)) => {
+            error @ (Error::Io(_) | Error::Custom(_)) => {
                 // Retain the XLA error and its equality semantics across the program boundary.
                 Self::custom(error)
             }

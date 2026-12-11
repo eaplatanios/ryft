@@ -254,6 +254,19 @@ impl Session {
             .with_target_identity(self.target()?)
     }
 
+    /// Lowers a standalone function program to StableHLO with `function_mesh = true` so a named mesh commits public
+    /// outputs just as [`CompilationDomain::lower`] does while supporting zero-input kernel programs.
+    #[inline]
+    pub(crate) fn lower_function_program(
+        &self,
+        program: &FlatProgram<Session>,
+        capture_count: usize,
+        options: &CompilationOptions,
+    ) -> Result<LoweredProgram, Error> {
+        self.lower_program_invocation(program, capture_count, options, None, true)?
+            .with_target_identity(self.target()?)
+    }
+
     /// Compiles a lowering through this session's client after resolving its runtime requirements, then derives the
     /// reusable execution metadata. A lowering without a target identity is rejected before anything is compiled.
     pub(crate) fn compile_program(&self, program: &LoweredProgram) -> Result<CompiledProgram, Error> {
@@ -506,7 +519,7 @@ impl Session {
         // ordinary reference discharge and effect gates. Existing lowering, caching, and runtime lifecycle then apply.
         let kernel_compiler_binding =
             options.kernel_compiler_binding().or_else(|| self.compilation_options().kernel_compiler_binding());
-        let selected = select_kernels(program, kernel_compiler_binding, || {
+        let selected = select_kernels(program, kernel_compiler_binding, self.lowering_rules(), || {
             let target = self.target().map_err(|error| KernelCallError::Invalid { message: error.to_string() })?;
             KernelExecutionFacts::from_target(target, options.mesh())
         })?;

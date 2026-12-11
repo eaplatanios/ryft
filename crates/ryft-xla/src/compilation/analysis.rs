@@ -25,6 +25,7 @@ pub enum AnalysisValue {
     IntegerList(Vec<i64>),
 
     /// Floating-point property.
+    #[serde(with = "reversible_f64")]
     Float(f64),
 
     /// String property.
@@ -197,12 +198,15 @@ impl MemoryAnalysis {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CompilationAnalysis {
     /// Estimated floating-point operation count from the plugin cost analysis, when available.
+    #[serde(with = "reversible_option_f64")]
     floating_point_operations: Option<f64>,
 
     /// Estimated transcendental operation count from the plugin cost analysis, when available.
+    #[serde(with = "reversible_option_f64")]
     transcendental_operations: Option<f64>,
 
     /// Estimated number of bytes accessed according to the plugin cost analysis, when available.
+    #[serde(with = "reversible_option_f64")]
     bytes_accessed: Option<f64>,
 
     /// Executable memory statistics, when supported by the plugin.
@@ -429,6 +433,64 @@ fn optional_pjrt_analysis<T>(result: Result<T, ryft_pjrt::Error>) -> Result<Opti
     }
 }
 
+/// Reversible `serde` codec for `f64` values that preserves finite JSON numbers while encoding `NaN` and `+-Infinity`
+/// as canonical strings instead of lossy JSON `null`.
+mod reversible_f64 {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(value: &f64, serializer: S) -> Result<S::Ok, S::Error> {
+        if value.is_finite() {
+            value.serialize(serializer)
+        } else if value.is_nan() {
+            "NaN".serialize(serializer)
+        } else if value.is_sign_negative() {
+            "-Infinity".serialize(serializer)
+        } else {
+            "Infinity".serialize(serializer)
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum OwnedEncodedFloat {
+            Finite(f64),
+            Special(String),
+        }
+
+        match OwnedEncodedFloat::deserialize(deserializer)? {
+            OwnedEncodedFloat::Finite(value) => Ok(value),
+            OwnedEncodedFloat::Special(text) => match text.as_str() {
+                "Infinity" | "inf" => Ok(f64::INFINITY),
+                "-Infinity" | "-inf" => Ok(f64::NEG_INFINITY),
+                "NaN" | "nan" => Ok(f64::NAN),
+                _ => Err(serde::de::Error::custom(format!("invalid floating-point analysis value `{text}`"))),
+            },
+        }
+    }
+}
+
+/// Reversible `serde` codec for `Option<f64>` fields that distinguishes `None` (`null`) from non-finite `Some(f64)`.
+mod reversible_option_f64 {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize)]
+    #[serde(transparent)]
+    struct WrappedRef<'o>(#[serde(with = "super::reversible_f64")] &'o f64);
+
+    #[derive(Deserialize)]
+    #[serde(transparent)]
+    struct WrappedOwned(#[serde(with = "super::reversible_f64")] f64);
+
+    pub(super) fn serialize<S: Serializer>(value: &Option<f64>, serializer: S) -> Result<S::Ok, S::Error> {
+        value.as_ref().map(WrappedRef).serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<f64>, D::Error> {
+        Ok(Option::<WrappedOwned>::deserialize(deserializer)?.map(|WrappedOwned(value)| value))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -453,6 +515,71 @@ mod tests {
         assert_eq!(
             AnalysisValue::from(&PjrtValue::String("fingerprint".to_string())),
             AnalysisValue::String("fingerprint".to_string()),
+        );
+    }
+
+    #[test]
+    fn test_compilation_analysis_serde_roundtrip() {
+        let analysis = CompilationAnalysis {
+            floating_point_operations: Some(12.5),
+            transcendental_operations: Some(3.0),
+            bytes_accessed: Some(64.0),
+            memory: Some(MemoryAnalysis {
+                device_generated_code_size_in_bytes: 1,
+                device_input_size_in_bytes: 2,
+                device_output_size_in_bytes: 3,
+                device_alias_size_in_bytes: 4,
+                device_temporary_size_in_bytes: 5,
+                device_peak_memory_in_bytes: 6,
+                device_total_memory_in_bytes: 7,
+                device_total_allocation_bytes: 8,
+                device_indefinite_allocations: 9,
+                device_peak_unpadded_heap_bytes: 10,
+                host_generated_code_size_in_bytes: 11,
+                host_input_size_in_bytes: 12,
+                host_output_size_in_bytes: 13,
+                host_alias_size_in_bytes: 14,
+                host_temporary_size_in_bytes: 15,
+            }),
+            generated_code_size_in_bytes: Some(64),
+            replica_count: Some(1),
+            partition_count: Some(2),
+            executable_fingerprint: Some("fingerprint".to_string()),
+            compilation_duration: Some(Duration::from_millis(25)),
+            properties: BTreeMap::from([
+                ("boolean".to_string(), AnalysisValue::Boolean(true)),
+                ("integer".to_string(), AnalysisValue::Integer(-7)),
+                ("integer_list".to_string(), AnalysisValue::IntegerList(vec![1, 2, 3])),
+                ("float".to_string(), AnalysisValue::Float(1.5)),
+                ("string".to_string(), AnalysisValue::String("ok".to_string())),
+            ]),
+        };
+        let encoded = serde_json::to_vec(&analysis).unwrap();
+        let decoded: CompilationAnalysis = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded, analysis);
+
+        // Non-finite PJRT cost properties round-trip reversibly across JSON without collapsing `Some(...)` into `None`
+        // or failing `AnalysisValue::Float` deserialization.
+        let non_finite = CompilationAnalysis {
+            floating_point_operations: Some(f64::INFINITY),
+            transcendental_operations: Some(f64::NEG_INFINITY),
+            bytes_accessed: Some(f64::NAN),
+            properties: BTreeMap::from([
+                ("inf".to_string(), AnalysisValue::Float(f64::INFINITY)),
+                ("neg_inf".to_string(), AnalysisValue::Float(f64::NEG_INFINITY)),
+                ("nan".to_string(), AnalysisValue::Float(f64::NAN)),
+            ]),
+            ..analysis
+        };
+        let encoded_non_finite = serde_json::to_vec(&non_finite).unwrap();
+        let decoded_non_finite: CompilationAnalysis = serde_json::from_slice(&encoded_non_finite).unwrap();
+        assert_eq!(decoded_non_finite.floating_point_operations(), Some(f64::INFINITY));
+        assert_eq!(decoded_non_finite.transcendental_operations(), Some(f64::NEG_INFINITY));
+        assert!(decoded_non_finite.bytes_accessed().is_some_and(f64::is_nan));
+        assert_eq!(decoded_non_finite.properties().get("inf"), Some(&AnalysisValue::Float(f64::INFINITY)));
+        assert_eq!(decoded_non_finite.properties().get("neg_inf"), Some(&AnalysisValue::Float(f64::NEG_INFINITY)));
+        assert!(
+            matches!(decoded_non_finite.properties().get("nan"), Some(AnalysisValue::Float(value)) if value.is_nan())
         );
     }
 

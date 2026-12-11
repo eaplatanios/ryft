@@ -1742,9 +1742,9 @@ mod cutile {
         AddOperation, ArrayIrOperation, ArrayIrType, ArrayOperation, CompareOperation, ComparisonDirection,
         CompilationCacheDomain, CompilationTracer, ConstantOperation, ConvertElementTypeOperation, Device, DeviceMesh,
         DimensionBounds, DimensionFromScalarOperation, DimensionToScalarOperation, DimensionType, DotOperation,
-        LogicalMesh, MaxOperation, MeshAxis, MeshAxisType, MinOperation, ProjectedValue, ReduceOperation,
-        ReductionKind, ShardMapOptions, Sharding, ShardingDimension, StagedFunction as CoreStagedFunction, Typed, bf16,
-        f16, shard_map,
+        LogicalMesh, LogisticOperation, MaxOperation, MeshAxis, MeshAxisType, MinOperation, PowOperation,
+        ProjectedValue, ReduceOperation, ReductionKind, ShardMapOptions, Sharding, ShardingDimension,
+        StagedFunction as CoreStagedFunction, Typed, bf16, f8e4m3fn, f8e5m2, f16, shard_map,
     };
     use ryft_cuda::kernels::cutile::{CompiledKernel, Compiler, Options as CuTileOptions, Target};
     use ryft_cuda::xla::CuTileCustomCallAdapter;
@@ -2407,6 +2407,73 @@ mod cutile {
             expected: Array::from_elements(ArrayType::new_static(DataType::F32, [32, 32]), &[128f32; 32 * 32]).unwrap(),
             comparison: Comparison::ExactBits,
         });
+        let fp8_e4m3_inputs = vec![
+            0.0f32,
+            -0.0,
+            448.0,
+            464.0,
+            -464.0,
+            465.0,
+            -465.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::from_bits(0x7fc0_0000),
+            f32::from_bits(0xffc0_0000),
+            1.5,
+        ];
+        let fp8_e4m3_expected =
+            fp8_e4m3_inputs.iter().map(|&value| f8e4m3fn::from_f32(value).unwrap()).collect::<Vec<_>>();
+        cases.push(operation_case(
+            "f32_to_f8e4m3fn_overflow",
+            ArrayOperation::ConvertElementType(ConvertElementTypeOperation::new(DataType::F8E4M3FN, false)),
+            vec![Array::vector(fp8_e4m3_inputs).unwrap()],
+            Array::vector(fp8_e4m3_expected).unwrap(),
+        ));
+        let fp8_e5m2_inputs = vec![
+            0.0f32,
+            -0.0,
+            57344.0,
+            61439.0,
+            61440.0,
+            -61440.0,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::from_bits(0x7fc0_0000),
+            f32::from_bits(0xffc0_0000),
+            1.5,
+            -2.5,
+        ];
+        let fp8_e5m2_expected =
+            fp8_e5m2_inputs.iter().map(|&value| f8e5m2::from_f32(value).unwrap()).collect::<Vec<_>>();
+        cases.push(operation_case(
+            "f32_to_f8e5m2_overflow",
+            ArrayOperation::ConvertElementType(ConvertElementTypeOperation::new(DataType::F8E5M2, false)),
+            vec![Array::vector(fp8_e5m2_inputs).unwrap()],
+            Array::vector(fp8_e5m2_expected).unwrap(),
+        ));
+        let pow_bases = vec![-2.0f32, -2.0, -2.0, 0.0, -0.0, -0.0, 2.0, -4.0];
+        let pow_exponents = vec![2.0f32, 3.0, 0.5, 0.0, 2.0, 3.0, -2.0, -2.0];
+        let pow_expected = vec![4.0f32, -8.0, f32::NAN, 1.0, 0.0, -0.0, 0.25, 0.0625];
+        let mut pow_case = operation_case(
+            "pow_f32_special",
+            ArrayOperation::Pow(PowOperation::new()),
+            vec![Array::vector(pow_bases).unwrap(), Array::vector(pow_exponents).unwrap()],
+            Array::vector(pow_expected).unwrap(),
+        );
+        pow_case.comparison = Comparison::F32Reduction;
+        cases.push(pow_case);
+        cases.push(operation_case(
+            "logistic_f32_vector",
+            ArrayOperation::Logistic(LogisticOperation::new()),
+            vec![Array::vector(vec![-110.0f32, 0.0, 100.0, f32::INFINITY]).unwrap()],
+            Array::vector(vec![0.0f32, 0.5, 1.0, 1.0]).unwrap(),
+        ));
+        cases.push(operation_case(
+            "i32_to_boolean_vector",
+            ArrayOperation::ConvertElementType(ConvertElementTypeOperation::new(DataType::Boolean, false)),
+            vec![Array::vector(vec![0i32, 1, -1, i32::MIN, i32::MAX]).unwrap()],
+            Array::vector(vec![false, true, true, true, true]).unwrap(),
+        ));
         cases
     }
 
