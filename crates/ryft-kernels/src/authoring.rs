@@ -1999,7 +1999,7 @@ mod tests {
         TiledLayout, TracingContext, TypedProgram, ValueProjection, bf16,
     };
 
-    use crate::operations::{KernelExtensionMemory, NoKernelExtension};
+    use crate::operations::{KernelExtensionMemorySemantics, NoKernelExtension};
 
     use super::*;
 
@@ -2069,8 +2069,8 @@ mod tests {
     }
 
     impl KernelExtension for DummyExtension {
-        fn memory_semantics(&self) -> Result<KernelExtensionMemory, TypeError> {
-            Ok(KernelExtensionMemory::Synchronous)
+        fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
+            Ok(KernelExtensionMemorySemantics::Synchronous)
         }
 
         fn semantic_key(&self, identity: &mut dyn FnMut(&DimensionVariable) -> usize) -> Result<Vec<u8>, TypeError> {

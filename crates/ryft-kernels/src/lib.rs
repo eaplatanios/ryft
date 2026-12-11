@@ -207,8 +207,8 @@
 //! [`masked_load`], [`masked_store`], [`masked_swap`], [`masked_atomic_accumulate`], [`window_mask`], [`accumulate`],
 //! [`scratch`], [`async_copy`], and [`wait`] stage over both root references and
 //! [`ReferenceView`](ryft_core::ReferenceView)s. A [`KernelExtension`] adds operations specific to a target whose
-//! semantics an adapter owns, including the [`KernelCompletionProtocol`] that the tokens of its asynchronous operations
-//! follow.
+//! semantics an adapter owns. Its asynchronous producers, commits, and waits each declare their
+//! [`KernelExtensionCompletionProtocol`] in their [`KernelExtensionMemorySemantics`].
 //!
 //! # Qualification and Execution Bounds
 //!
@@ -308,8 +308,8 @@ pub use memory::{
     WINDOW_MASK_OPERATION_NAME, WaitOperation, WindowMaskOperation,
 };
 pub use operations::{
-    KernelCompletionProtocol, KernelExtension, KernelExtensionMemory, KernelOperation, KernelOperationKey,
-    NoKernelExtension, SerializedKernelOperation,
+    KernelExtension, KernelExtensionCompletionProtocol, KernelExtensionMemorySemantics, KernelOperation,
+    KernelOperationKey, NoKernelExtension, SerializedKernelOperation,
 };
 pub use scheduling::{KernelInterleaving, KernelSchedulingError};
 pub use serialization::{KERNEL_KEY_VERSION, KERNEL_SOURCE_VERSION, KernelSerializationError, KernelSource};

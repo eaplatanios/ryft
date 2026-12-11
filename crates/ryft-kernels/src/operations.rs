@@ -4,18 +4,18 @@
 //! family embeds the portable [`ArrayIrOperation`] family without copying its primitive variants or redefining their
 //! semantics, and adds the operations that this crate owns (i.e., [`KernelCallOperation`], [`ScratchOperation`],
 //! [`TileLoadOperation`], [`TileStoreOperation`], [`AsyncCopyOperation`], [`WaitOperation`], [`MaskedLoadOperation`],
-//! [`MaskedStoreOperation`], [`MaskedSwapOperation`], [`MaskedAtomicAddUpdateOperation`], and
-//! [`WindowMaskOperation`]). Every variant uses [`ArrayIrType`] and retains the [`Effects`](ryft_core::Effects),
-//! reference identities, region contracts, and diagnostics of its payload.
+//! [`MaskedStoreOperation`], [`MaskedSwapOperation`], [`MaskedAtomicAddUpdateOperation`], and [`WindowMaskOperation`]).
+//! Every variant uses [`ArrayIrType`] and retains the [`Effects`](ryft_core::Effects), reference identities, region
+//! contracts, and diagnostics of its payload.
 //!
 //! # Extensions
 //!
-//! Adapters supply one typed extension family for their target-specific operations by implementing
-//! [`KernelExtension`]. Its [`KernelExtensionMemory`] classification specifies when the reference accesses of an
-//! extension operation complete, and its semantic key identifies the operation exactly. [`NoKernelExtension`] makes the
-//! extension branch uninhabited for portable kernels, and [`KernelOperation::map_extension`] converts only the
-//! extension payload when a kernel moves to another execution integration. Membership in an operation family alone is
-//! not target admission, because kernel validation and compiler capability checks still determine which operations a
+//! Adapters supply one typed extension family for their target-specific operations by implementing [`KernelExtension`].
+//! Its [`KernelExtensionMemorySemantics`] classification specifies when the reference accesses of an extension
+//! operation complete, and its semantic key identifies the operation exactly. [`NoKernelExtension`] makes the extension
+//! branch uninhabited for portable kernels, and [`KernelOperation::map_extension`] converts only the extension payload
+//! when a kernel moves to another execution integration. Membership in an operation family alone is not target
+//! admission, because kernel validation and compiler capability checks still determine which operations a
 //! particular kernel may contain.
 //!
 //! # Conversions and Projections
@@ -27,6 +27,8 @@
 //! collective or have a lockstep rule, and an extension payload is never consulted.
 
 use std::fmt::{Display, Formatter};
+
+use serde::{Deserialize, Serialize};
 
 use ryft_core::programs::serialization::{
     SerializableOperation, SerializableReferenceTransform, SerializationDecoder, SerializationEncoder,
@@ -56,7 +58,6 @@ use ryft_core::{
     ZeroOperation,
 };
 use ryft_macros::Operation;
-use serde::{Deserialize, Serialize};
 
 use crate::authoring::validate_kernel_call;
 use crate::calls::{KernelCallOperation, KernelCallOperationKey, KernelDefinition};
@@ -67,14 +68,11 @@ use crate::memory::{
 };
 use crate::validation::KernelReferenceOperation;
 
-// TODO(eaplatanios): Review this module.
-
-/// Initialization and lifetime behavior not implied by ordinary reference effects.
-///
-/// Access modes, aliases, and allocated referents come exclusively from canonical operation effects and types.
-/// This descriptor specifies when those accesses complete, and it does not declare an independent memory model.
+/// Initialization and lifetime behavior not implied by ordinary reference effects. Access modes, aliases, and allocated
+/// referents come exclusively from canonical operation effects and types. This descriptor specifies when those accesses
+/// complete, and it does not declare an independent memory model.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum KernelExtensionMemory {
+pub enum KernelExtensionMemorySemantics {
     /// All declared accesses complete synchronously, and reference views retain their canonical alias semantics.
     Synchronous,
 
@@ -88,21 +86,28 @@ pub enum KernelExtensionMemory {
     Asynchronous {
         /// Index of the output that holds the new completion reference.
         completion_output_index: usize,
+
+        /// Protocol followed by the new completion token.
+        protocol: KernelExtensionCompletionProtocol,
     },
 
-    /// Observes a pending completion reference of its [`KernelExtension::completion_protocol`] without completing its
-    /// accesses or publishing writes. Hardware group counts and commit ordering beyond what that protocol requires
-    /// remain the responsibility of the adapter.
+    /// Observes a pending completion token of the declared protocol. The token and its writes remain pending until
+    /// the wait. The adapter enforces hardware group counts and any additional commit ordering.
     Commit {
         /// Index of the input that holds the observed completion reference.
         completion_input_index: usize,
+
+        /// Protocol accepted by this commit.
+        protocol: KernelExtensionCompletionProtocol,
     },
 
-    /// Consumes a pending completion reference of its [`KernelExtension::completion_protocol`] and publishes its
-    /// deferred writes.
+    /// Consumes a pending completion token of the declared protocol and publishes its deferred writes.
     Wait {
         /// Index of the input that holds the consumed completion reference.
         completion_input_index: usize,
+
+        /// Protocol accepted by this wait.
+        protocol: KernelExtensionCompletionProtocol,
     },
 
     /// Consumes a local allocation after all outstanding accesses complete.
@@ -112,15 +117,17 @@ pub enum KernelExtensionMemory {
     },
 }
 
-/// Completion protocol that the token of an asynchronous extension operation follows from the operation that
-/// produced it to the wait that consumes it, as returned by [`KernelExtension::completion_protocol`].
+/// Protocol that an asynchronous kernel extension operation assigns to its completion token through
+/// [`KernelExtensionMemorySemantics::Asynchronous`]. A [commit](KernelExtensionMemorySemantics::Commit) or
+/// [wait](KernelExtensionMemorySemantics::Wait) accepts the token when its protocol has the same name and commit
+/// requirement. The verifier and the host interpreter both enforce this agreement. A protocol created with
+/// [`with_required_commit`](Self::with_required_commit) requires exactly one commit before the wait.
 ///
-/// Two protocols are compatible exactly when they are equal (i.e., when they have the same name and the same commit
-/// requirement). The [`Default`] protocol is named `extension` and allows tokens to be committed any number of times,
-/// including none, before their wait. The portable [`AsyncCopyOperation`] and [`WaitOperation`] follow their own
-/// protocol, which is not a value of this type, so no extension protocol is compatible with it.
+/// Use a name scoped to the adapter (e.g., `mosaic_gpu.tmem`) for its own protocol. Selecting [`Default`] explicitly
+/// opts into the shared `extension` protocol, which allows any number of commits before a wait, including zero.
+/// Portable [`AsyncCopyOperation`] tokens can only be consumed by the portable [`WaitOperation`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub struct KernelCompletionProtocol {
+pub struct KernelExtensionCompletionProtocol {
     /// Name of the protocol, which includes the owner namespace of the extension (e.g., `mosaic_gpu.tmem`).
     name: &'static str,
 
@@ -128,53 +135,49 @@ pub struct KernelCompletionProtocol {
     requires_commit: bool,
 }
 
-impl KernelCompletionProtocol {
-    /// Creates a protocol named `name` whose tokens may be committed any number of times, including none, before
-    /// their wait.
-    #[inline]
+impl KernelExtensionCompletionProtocol {
+    /// Creates a protocol named `name` whose tokens may be committed any number of times, including none,
+    /// before their wait.
     pub const fn new(name: &'static str) -> Self {
         Self { name, requires_commit: false }
     }
 
     /// Returns this protocol with the requirement that exactly one commit precede the wait of each token.
-    #[inline]
     pub const fn with_required_commit(self) -> Self {
         Self { requires_commit: true, ..self }
     }
 
     /// Returns the name of this protocol.
-    #[inline]
     pub const fn name(&self) -> &'static str {
         self.name
     }
 
     /// Returns whether exactly one commit must precede the wait of each token of this protocol.
-    #[inline]
     pub const fn requires_commit(&self) -> bool {
         self.requires_commit
     }
 }
 
-impl Default for KernelCompletionProtocol {
+impl Default for KernelExtensionCompletionProtocol {
     #[inline]
     fn default() -> Self {
         Self::new("extension")
     }
 }
 
-impl Display for KernelCompletionProtocol {
+impl Display for KernelExtensionCompletionProtocol {
     #[inline]
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(self.name)
     }
 }
 
-/// Kernel semantics that an adapter owns, over the canonical array and reference universe.
-///
-/// Implementations are trusted semantic contracts, not target admission. A compiler must still validate the exact
-/// architecture, instruction capabilities, and resource requirements before compiling an extension. Extensions are
-/// `'static` so that kernel interpretation can attach regions of any lifetime to the extended kernel operations
-/// through [`AttachedRegions`].
+// TODO(eaplatanios): Review from here onwards.
+
+/// Kernel semantics that an adapter owns, over the canonical array and reference universe. Implementations are trusted
+/// semantic contracts, not target admission. A compiler must still validate the exact architecture, instruction
+/// capabilities, and resource requirements before compiling an extension. Extensions are `'static` so that kernel
+/// interpretation can attach regions of any lifetime to the extended kernel operations through [`AttachedRegions`].
 pub trait KernelExtension:
     'static + ReferenceAccessOperation<Type = ArrayIrType, Transform = ArrayReferenceTransform>
 {
@@ -187,28 +190,8 @@ pub trait KernelExtension:
     ///
     /// Returns a [`TypeError`] when this extension operation declares no initialization contract or cannot classify
     /// its memory semantics.
-    fn memory_semantics(&self) -> Result<KernelExtensionMemory, TypeError> {
+    fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
         Err(TypeError::invalid(format!("kernel extension `{}` has no initialization contract", self.name())))
-    }
-
-    /// Returns the completion protocol of the token that this operation produces, commits, or waits on.
-    ///
-    /// The verifier and the host interpreter consult this function only for operations whose
-    /// [`Self::memory_semantics`] is [`KernelExtensionMemory::Asynchronous`], [`KernelExtensionMemory::Commit`], or
-    /// [`KernelExtensionMemory::Wait`]. A token carries the protocol of the asynchronous operation that produced it,
-    /// and a commit or a wait accepts only a token whose protocol equals its own. It therefore never clears the
-    /// reservations or publishes the deferred writes of an operation whose protocol it does not implement. When the
-    /// protocol requires a commit, exactly one commit must precede the wait. Tokens of the portable
-    /// [`AsyncCopyOperation`] follow a protocol that no extension can name, so an extension commit or wait never
-    /// completes a portable copy and a [`WaitOperation`] never completes an extension token.
-    ///
-    /// The default is [`KernelCompletionProtocol::default`] for every operation of the extension family, which admits
-    /// any number of commits, including none. That pairs every extension producer with every extension commit or wait
-    /// by default while rejecting pairings with portable copies, whose deferred state an extension operation cannot
-    /// complete. An extension that has more than one asynchronous protocol, or a protocol that requires a commit, must
-    /// override this function for all of its asynchronous, commit, and wait operations.
-    fn completion_protocol(&self) -> KernelCompletionProtocol {
-        KernelCompletionProtocol::default()
     }
 
     /// Returns an upper bound on the number of host replay steps that any binding of this operation takes, or [`None`]
@@ -321,7 +304,7 @@ impl<C: Domain<Type = ArrayIrType>> InterpretableOperation<C> for NoKernelExtens
 }
 
 impl KernelExtension for NoKernelExtension {
-    fn memory_semantics(&self) -> Result<KernelExtensionMemory, TypeError> {
+    fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
         match *self {}
     }
 
@@ -1018,9 +1001,9 @@ pub enum KernelOperationKey {
 /// [`AsyncCopyOperation`] and [`WaitOperation`], which has no commit.
 #[inline]
 pub(crate) const fn admits_completion(
-    producer: Option<KernelCompletionProtocol>,
+    producer: Option<KernelExtensionCompletionProtocol>,
     committed: bool,
-    completion: Option<KernelCompletionProtocol>,
+    completion: Option<KernelExtensionCompletionProtocol>,
     commit: bool,
 ) -> bool {
     match (producer, completion) {
@@ -1135,7 +1118,7 @@ pub(crate) mod tests {
         /// Its host interpreter writes the first source into the destination when it is issued, which no other
         /// instruction can observe before the wait, because the destination stays reserved until then. When `strict`
         /// is set, its completion follows a protocol that requires exactly one commit before the wait, and otherwise
-        /// it follows the default protocol of [`KernelExtension::completion_protocol`].
+        /// it follows [`KernelExtensionCompletionProtocol::default`].
         Update {
             /// Whether completion tokens follow the strict protocol that requires a commit.
             strict: bool,
@@ -1347,34 +1330,39 @@ pub(crate) mod tests {
     }
 
     impl KernelExtension for TestExtension {
-        fn memory_semantics(&self) -> Result<KernelExtensionMemory, TypeError> {
+        fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
+            let protocol = |strict: bool| {
+                if strict {
+                    KernelExtensionCompletionProtocol::new("test.strict").with_required_commit()
+                } else {
+                    KernelExtensionCompletionProtocol::default()
+                }
+            };
             Ok(match self {
-                Self::Rebinding => KernelExtensionMemory::Synchronous,
+                Self::Rebinding => KernelExtensionMemorySemantics::Synchronous,
                 Self::HiddenKey { .. } => {
                     return Err(TypeError::invalid(format!(
                         "kernel extension `{}` has no initialization contract",
                         self.name(),
                     )));
                 }
-                Self::Dimension(_) => KernelExtensionMemory::Synchronous,
-                Self::Allocate(_) => KernelExtensionMemory::Allocation { output_index: 0 },
+                Self::Dimension(_) => KernelExtensionMemorySemantics::Synchronous,
+                Self::Allocate(_) => KernelExtensionMemorySemantics::Allocation { output_index: 0 },
                 Self::MisclassifiedAllocation | Self::Synchronous | Self::CopyInto { .. } => {
-                    KernelExtensionMemory::Synchronous
+                    KernelExtensionMemorySemantics::Synchronous
                 }
-                Self::Update { .. } => KernelExtensionMemory::Asynchronous { completion_output_index: 0 },
-                Self::Commit { .. } => KernelExtensionMemory::Commit { completion_input_index: 0 },
-                Self::Wait { .. } => KernelExtensionMemory::Wait { completion_input_index: 0 },
-                Self::Release => KernelExtensionMemory::Release { input_index: 0 },
+                Self::Update { strict } => KernelExtensionMemorySemantics::Asynchronous {
+                    completion_output_index: 0,
+                    protocol: protocol(*strict),
+                },
+                Self::Commit { strict } => {
+                    KernelExtensionMemorySemantics::Commit { completion_input_index: 0, protocol: protocol(*strict) }
+                }
+                Self::Wait { strict } => {
+                    KernelExtensionMemorySemantics::Wait { completion_input_index: 0, protocol: protocol(*strict) }
+                }
+                Self::Release => KernelExtensionMemorySemantics::Release { input_index: 0 },
             })
-        }
-
-        fn completion_protocol(&self) -> KernelCompletionProtocol {
-            match self {
-                Self::Update { strict: true } | Self::Commit { strict: true } | Self::Wait { strict: true } => {
-                    KernelCompletionProtocol::new("test.strict").with_required_commit()
-                }
-                _ => KernelCompletionProtocol::default(),
-            }
         }
 
         fn replay_cost(&self) -> Option<usize> {
@@ -1454,20 +1442,24 @@ pub(crate) mod tests {
     impl KernelExtension for DefaultExtension {}
 
     #[test]
-    fn test_kernel_extension_memory() {
-        let synchronous = KernelExtensionMemory::Synchronous;
-        let allocation = KernelExtensionMemory::Allocation { output_index: 0 };
-        let other_allocation = KernelExtensionMemory::Allocation { output_index: 1 };
-        let asynchronous = KernelExtensionMemory::Asynchronous { completion_output_index: 0 };
-        let commit = KernelExtensionMemory::Commit { completion_input_index: 0 };
-        let wait = KernelExtensionMemory::Wait { completion_input_index: 0 };
-        let release = KernelExtensionMemory::Release { input_index: 0 };
+    fn test_kernel_extension_memory_semantics_equality_and_hashing() {
+        let synchronous = KernelExtensionMemorySemantics::Synchronous;
+        let allocation = KernelExtensionMemorySemantics::Allocation { output_index: 0 };
+        let other_allocation = KernelExtensionMemorySemantics::Allocation { output_index: 1 };
+        let protocol = KernelExtensionCompletionProtocol::new("test.memory");
+        let asynchronous = KernelExtensionMemorySemantics::Asynchronous { completion_output_index: 0, protocol };
+        let commit = KernelExtensionMemorySemantics::Commit { completion_input_index: 0, protocol };
+        let wait = KernelExtensionMemorySemantics::Wait { completion_input_index: 0, protocol };
+        let release = KernelExtensionMemorySemantics::Release { input_index: 0 };
 
         let copied = allocation;
         assert_eq!(copied, allocation);
         assert_ne!(allocation, other_allocation);
         assert_ne!(synchronous, allocation);
-        assert_eq!(format!("{asynchronous:?}"), "Asynchronous { completion_output_index: 0 }");
+        assert_eq!(
+            format!("{asynchronous:?}"),
+            format!("Asynchronous {{ completion_output_index: 0, protocol: {protocol:?} }}")
+        );
 
         let semantics =
             HashMap::from([(synchronous, 0), (allocation, 1), (asynchronous, 2), (commit, 3), (wait, 4), (release, 5)]);
@@ -1481,22 +1473,22 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_kernel_completion_protocol() {
-        let relaxed = KernelCompletionProtocol::new("mosaic_gpu.tmem");
+    fn test_kernel_extension_completion_protocol() {
+        let relaxed = KernelExtensionCompletionProtocol::new("mosaic_gpu.tmem");
         let strict = relaxed.with_required_commit();
-        let default = KernelCompletionProtocol::default();
+        let default = KernelExtensionCompletionProtocol::default();
 
-        assert_eq!(default, KernelCompletionProtocol::new("extension"));
+        assert_eq!(default, KernelExtensionCompletionProtocol::new("extension"));
         assert_eq!(default.to_string(), "extension");
         assert_eq!(relaxed.to_string(), "mosaic_gpu.tmem");
         assert_eq!(strict.to_string(), "mosaic_gpu.tmem");
         assert_eq!(
             format!("{relaxed:?}"),
-            "KernelCompletionProtocol { name: \"mosaic_gpu.tmem\", requires_commit: false }",
+            "KernelExtensionCompletionProtocol { name: \"mosaic_gpu.tmem\", requires_commit: false }",
         );
 
         let copied = relaxed;
-        assert_eq!(copied, KernelCompletionProtocol::new("mosaic_gpu.tmem"));
+        assert_eq!(copied, KernelExtensionCompletionProtocol::new("mosaic_gpu.tmem"));
         assert_ne!(relaxed, strict);
         assert_ne!(relaxed, default);
         let protocols = HashMap::from([(relaxed, "relaxed"), (strict, "strict"), (default, "default")]);
@@ -1506,31 +1498,32 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_kernel_completion_protocol_new() {
-        const PROTOCOL: KernelCompletionProtocol = KernelCompletionProtocol::new("mosaic_gpu.tmem");
+    fn test_kernel_extension_completion_protocol_new() {
+        const PROTOCOL: KernelExtensionCompletionProtocol = KernelExtensionCompletionProtocol::new("mosaic_gpu.tmem");
         assert_eq!(PROTOCOL.name(), "mosaic_gpu.tmem");
         assert!(!PROTOCOL.requires_commit());
     }
 
     #[test]
-    fn test_kernel_completion_protocol_with_required_commit() {
-        const PROTOCOL: KernelCompletionProtocol =
-            KernelCompletionProtocol::new("mosaic_gpu.tmem").with_required_commit();
+    fn test_kernel_extension_completion_protocol_with_required_commit() {
+        const PROTOCOL: KernelExtensionCompletionProtocol =
+            KernelExtensionCompletionProtocol::new("mosaic_gpu.tmem").with_required_commit();
         assert_eq!(PROTOCOL.name(), "mosaic_gpu.tmem");
         assert!(PROTOCOL.requires_commit());
     }
 
     #[test]
-    fn test_kernel_completion_protocol_name() {
-        const CUSTOM: &str = KernelCompletionProtocol::new("mosaic_gpu.tmem").name();
+    fn test_kernel_extension_completion_protocol_name() {
+        const CUSTOM: &str = KernelExtensionCompletionProtocol::new("mosaic_gpu.tmem").name();
         assert_eq!(CUSTOM, "mosaic_gpu.tmem");
-        assert_eq!(KernelCompletionProtocol::default().name(), "extension");
+        assert_eq!(KernelExtensionCompletionProtocol::default().name(), "extension");
     }
 
     #[test]
-    fn test_kernel_completion_protocol_requires_commit() {
-        const RELAXED: bool = KernelCompletionProtocol::new("mosaic_gpu.tmem").requires_commit();
-        const STRICT: bool = KernelCompletionProtocol::new("mosaic_gpu.tmem").with_required_commit().requires_commit();
+    fn test_kernel_extension_completion_protocol_requires_commit() {
+        const RELAXED: bool = KernelExtensionCompletionProtocol::new("mosaic_gpu.tmem").requires_commit();
+        const STRICT: bool =
+            KernelExtensionCompletionProtocol::new("mosaic_gpu.tmem").with_required_commit().requires_commit();
         const {
             assert!(!RELAXED);
             assert!(STRICT);
@@ -1543,33 +1536,31 @@ pub(crate) mod tests {
             DefaultExtension.memory_semantics(),
             Err(TypeError::invalid("kernel extension `default_extension` has no initialization contract")),
         );
-        assert_eq!(TestExtension::Synchronous.memory_semantics(), Ok(KernelExtensionMemory::Synchronous));
+        assert_eq!(TestExtension::Synchronous.memory_semantics(), Ok(KernelExtensionMemorySemantics::Synchronous));
         assert_eq!(
             TestExtension::Allocate(ArrayType::scalar(DataType::I32)).memory_semantics(),
-            Ok(KernelExtensionMemory::Allocation { output_index: 0 }),
+            Ok(KernelExtensionMemorySemantics::Allocation { output_index: 0 }),
         );
+        for (strict, protocol) in [
+            (false, KernelExtensionCompletionProtocol::default()),
+            (true, KernelExtensionCompletionProtocol::new("test.strict").with_required_commit()),
+        ] {
+            assert_eq!(
+                TestExtension::Update { strict }.memory_semantics(),
+                Ok(KernelExtensionMemorySemantics::Asynchronous { completion_output_index: 0, protocol }),
+            );
+            assert_eq!(
+                TestExtension::Commit { strict }.memory_semantics(),
+                Ok(KernelExtensionMemorySemantics::Commit { completion_input_index: 0, protocol }),
+            );
+            assert_eq!(
+                TestExtension::Wait { strict }.memory_semantics(),
+                Ok(KernelExtensionMemorySemantics::Wait { completion_input_index: 0, protocol }),
+            );
+        }
         assert_eq!(
-            TestExtension::Update { strict: false }.memory_semantics(),
-            Ok(KernelExtensionMemory::Asynchronous { completion_output_index: 0 }),
-        );
-        assert_eq!(
-            TestExtension::Commit { strict: false }.memory_semantics(),
-            Ok(KernelExtensionMemory::Commit { completion_input_index: 0 }),
-        );
-        assert_eq!(
-            TestExtension::Wait { strict: false }.memory_semantics(),
-            Ok(KernelExtensionMemory::Wait { completion_input_index: 0 }),
-        );
-        assert_eq!(TestExtension::Release.memory_semantics(), Ok(KernelExtensionMemory::Release { input_index: 0 }));
-    }
-
-    #[test]
-    fn test_kernel_extension_completion_protocol() {
-        assert_eq!(DefaultExtension.completion_protocol(), KernelCompletionProtocol::default());
-        assert_eq!(TestExtension::Update { strict: false }.completion_protocol(), KernelCompletionProtocol::default());
-        assert_eq!(
-            TestExtension::Update { strict: true }.completion_protocol(),
-            KernelCompletionProtocol::new("test.strict").with_required_commit(),
+            TestExtension::Release.memory_semantics(),
+            Ok(KernelExtensionMemorySemantics::Release { input_index: 0 })
         );
     }
 
@@ -4308,8 +4299,8 @@ pub(crate) mod tests {
             assert!(!PORTABLE_COMMITTED_COMMIT);
         }
 
-        let default = KernelCompletionProtocol::default();
-        let relaxed = KernelCompletionProtocol::new("mosaic_gpu.tmem");
+        let default = KernelExtensionCompletionProtocol::default();
+        let relaxed = KernelExtensionCompletionProtocol::new("mosaic_gpu.tmem");
         let strict = relaxed.with_required_commit();
 
         assert!(!admits_completion(None, false, Some(default), false));

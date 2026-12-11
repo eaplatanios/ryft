@@ -9,7 +9,11 @@ use ryft_core::{
     OperationFormatter, ProgramError, ReferenceAccessDescriptor, ReferenceAccessMode, ReferenceAccessOperation,
     ReferenceEffect, ReferenceType, RegionInterface, TypeError,
 };
-use ryft_kernels::{KernelCompletionProtocol, KernelExtension, KernelExtensionMemory};
+use ryft_kernels::{KernelExtension, KernelExtensionCompletionProtocol, KernelExtensionMemorySemantics};
+
+/// Tensor memory completion tokens require exactly one commit before their wait.
+const TMEM_COMPLETION_PROTOCOL: KernelExtensionCompletionProtocol =
+    KernelExtensionCompletionProtocol::new("mosaic_gpu.tmem").with_required_commit();
 
 // TODO(eaplatanios): Review this module.
 
@@ -386,34 +390,26 @@ impl ReferenceAccessOperation for TmemOperation {
 }
 
 impl KernelExtension for TmemOperation {
-    fn memory_semantics(&self) -> Result<KernelExtensionMemory, TypeError> {
+    fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
         Ok(match self {
             Self::AllocateScales { .. } | Self::Allocate { .. } => {
-                KernelExtensionMemory::Allocation { output_index: 0 }
+                KernelExtensionMemorySemantics::Allocation { output_index: 0 }
             }
             Self::CopyScales | Self::MmaBlockScaled { .. } | Self::MmaNvfp4 { .. } | Self::Mma { .. } => {
-                KernelExtensionMemory::Asynchronous { completion_output_index: 0 }
+                KernelExtensionMemorySemantics::Asynchronous {
+                    completion_output_index: 0,
+                    protocol: TMEM_COMPLETION_PROTOCOL,
+                }
             }
-            Self::Commit => KernelExtensionMemory::Commit { completion_input_index: 0 },
-            Self::Wait => KernelExtensionMemory::Wait { completion_input_index: 0 },
-            Self::Load => KernelExtensionMemory::Synchronous,
-            Self::Release => KernelExtensionMemory::Release { input_index: 0 },
+            Self::Commit => {
+                KernelExtensionMemorySemantics::Commit { completion_input_index: 0, protocol: TMEM_COMPLETION_PROTOCOL }
+            }
+            Self::Wait => {
+                KernelExtensionMemorySemantics::Wait { completion_input_index: 0, protocol: TMEM_COMPLETION_PROTOCOL }
+            }
+            Self::Load => KernelExtensionMemorySemantics::Synchronous,
+            Self::Release => KernelExtensionMemorySemantics::Release { input_index: 0 },
         })
-    }
-
-    /// Every tensor memory completion token is committed exactly once to its completion barrier before its wait.
-    fn completion_protocol(&self) -> KernelCompletionProtocol {
-        match self {
-            Self::CopyScales
-            | Self::MmaBlockScaled { .. }
-            | Self::MmaNvfp4 { .. }
-            | Self::Mma { .. }
-            | Self::Commit
-            | Self::Wait => KernelCompletionProtocol::new("mosaic_gpu.tmem").with_required_commit(),
-            Self::AllocateScales { .. } | Self::Allocate { .. } | Self::Load | Self::Release => {
-                KernelCompletionProtocol::default()
-            }
-        }
     }
 
     fn semantic_key(&self, _identity: &mut dyn FnMut(&DimensionVariable) -> usize) -> Result<Vec<u8>, TypeError> {
@@ -528,7 +524,10 @@ mod tests {
         );
         assert_eq!(
             TmemOperation::CopyScales.memory_semantics(),
-            Ok(KernelExtensionMemory::Asynchronous { completion_output_index: 0 })
+            Ok(KernelExtensionMemorySemantics::Asynchronous {
+                completion_output_index: 0,
+                protocol: TMEM_COMPLETION_PROTOCOL
+            })
         );
         assert_eq!(
             TmemOperation::MmaBlockScaled { accumulate: false }.effects().reference_effects(),
@@ -619,24 +618,25 @@ mod tests {
 
     #[test]
     fn test_tmem_operation_memory_semantics() {
-        assert_eq!(
-            TmemOperation::Allocate { rows: 128, columns: 64 }.memory_semantics(),
-            Ok(KernelExtensionMemory::Allocation { output_index: 0 })
-        );
-        assert_eq!(
-            TmemOperation::Mma { accumulate: true }.memory_semantics(),
-            Ok(KernelExtensionMemory::Asynchronous { completion_output_index: 0 })
-        );
-        assert_eq!(
-            TmemOperation::Commit.memory_semantics(),
-            Ok(KernelExtensionMemory::Commit { completion_input_index: 0 })
-        );
-        assert_eq!(
-            TmemOperation::Wait.memory_semantics(),
-            Ok(KernelExtensionMemory::Wait { completion_input_index: 0 })
-        );
-        assert_eq!(TmemOperation::Load.memory_semantics(), Ok(KernelExtensionMemory::Synchronous));
-        assert_eq!(TmemOperation::Release.memory_semantics(), Ok(KernelExtensionMemory::Release { input_index: 0 }));
+        let protocol = KernelExtensionCompletionProtocol::new("mosaic_gpu.tmem").with_required_commit();
+        let allocation = KernelExtensionMemorySemantics::Allocation { output_index: 0 };
+        let asynchronous = KernelExtensionMemorySemantics::Asynchronous { completion_output_index: 0, protocol };
+        for (operation, expected) in [
+            (TmemOperation::AllocateScales { rows: 128, blocks: 1, data_type: DataType::F8E8M0FNU }, allocation),
+            (TmemOperation::CopyScales, asynchronous),
+            (TmemOperation::MmaBlockScaled { accumulate: false }, asynchronous),
+            (TmemOperation::MmaNvfp4 { accumulate: false }, asynchronous),
+            (TmemOperation::Allocate { rows: 128, columns: 64 }, allocation),
+            (TmemOperation::Mma { accumulate: true }, asynchronous),
+            (TmemOperation::Commit, KernelExtensionMemorySemantics::Commit { completion_input_index: 0, protocol }),
+            (TmemOperation::Wait, KernelExtensionMemorySemantics::Wait { completion_input_index: 0, protocol }),
+            (TmemOperation::Load, KernelExtensionMemorySemantics::Synchronous),
+            (TmemOperation::Release, KernelExtensionMemorySemantics::Release { input_index: 0 }),
+        ] {
+            assert_eq!(operation.memory_semantics(), Ok(expected));
+            assert_eq!(GpuOperation::Tmem(operation).memory_semantics(), Ok(expected));
+        }
+        assert_eq!(GpuOperation::Tmem(TmemOperation::Commit).replay_cost(), None);
         assert_eq!(
             TmemOperation::Mma { accumulate: true }.effects().reference_effects(),
             &[
@@ -654,25 +654,7 @@ mod tests {
     }
 
     #[test]
-    fn test_tmem_operation_completion_protocol() {
-        // Tensor memory tokens follow a protocol that requires exactly one commit before the wait, so their own
-        // commit and wait complete them, while the portable wait cannot complete them and their commit and wait
-        // cannot complete a portable copy.
-        let protocol = KernelCompletionProtocol::new("mosaic_gpu.tmem").with_required_commit();
-        for operation in [
-            TmemOperation::CopyScales,
-            TmemOperation::MmaBlockScaled { accumulate: false },
-            TmemOperation::MmaNvfp4 { accumulate: false },
-            TmemOperation::Mma { accumulate: true },
-            TmemOperation::Commit,
-            TmemOperation::Wait,
-        ] {
-            assert_eq!(operation.completion_protocol(), protocol);
-            assert_eq!(GpuOperation::Tmem(operation).completion_protocol(), protocol);
-        }
-        assert_eq!(GpuOperation::Tmem(TmemOperation::Load).completion_protocol(), KernelCompletionProtocol::default());
-        assert_eq!(GpuOperation::Tmem(TmemOperation::Commit).replay_cost(), None);
-
+    fn test_tmem_operation_memory_semantics_validates_completion_sequences() {
         // Starts either a tensor memory scale copy or a portable copy into scratch storage, and then applies each of
         // `completions` to its token.
         let definition = |scales: bool, completions: &[TmemOperation], portable_wait: bool| {

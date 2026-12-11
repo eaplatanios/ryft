@@ -8,7 +8,7 @@ use ryft_core::{
     EffectClasses, Effects, Operation, OperationFormatter, ProgramError, ReferenceAccessDescriptor,
     ReferenceAccessOperation, RegionInterface, TypeError,
 };
-use ryft_kernels::{KernelCompletionProtocol, KernelExtension, KernelExtensionMemory, NoKernelExtension};
+use ryft_kernels::{KernelExtension, KernelExtensionMemorySemantics, NoKernelExtension};
 
 use crate::kernels::gpu::tmem::TmemOperation;
 
@@ -251,17 +251,10 @@ impl ReferenceAccessOperation for GpuOperation {
 }
 
 impl KernelExtension for GpuOperation {
-    fn memory_semantics(&self) -> Result<KernelExtensionMemory, TypeError> {
+    fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
         match self {
             Self::Tmem(operation) => operation.memory_semantics(),
-            _ => Ok(KernelExtensionMemory::Synchronous),
-        }
-    }
-
-    fn completion_protocol(&self) -> KernelCompletionProtocol {
-        match self {
-            Self::Tmem(operation) => operation.completion_protocol(),
-            _ => KernelCompletionProtocol::default(),
+            _ => Ok(KernelExtensionMemorySemantics::Synchronous),
         }
     }
 
@@ -301,7 +294,7 @@ mod tests {
         assert_eq!(GpuOperation::Wgmma.name(), "mosaic_gpu.wgmma");
         assert_eq!(GpuOperation::Wgmma.to_string(), "mosaic_gpu.wgmma");
         assert_eq!(format!("{:?}", GpuOperation::Wgmma), "Wgmma");
-        assert_eq!(GpuOperation::Wgmma.memory_semantics(), Ok(KernelExtensionMemory::Synchronous));
+        assert_eq!(GpuOperation::Wgmma.memory_semantics(), Ok(KernelExtensionMemorySemantics::Synchronous));
         assert_eq!(
             GpuOperation::Wgmma.semantic_key(&mut |_| 0),
             Ok(b"ryft-mosaic.gpu.operations.v1\0wgmma\0".to_vec())
@@ -378,6 +371,6 @@ mod tests {
         assert_eq!(operation.semantic_key(&mut |_| 0), Ok(b"ryft-mosaic.gpu.operations.v1\0nvfp4\0\0".to_vec()));
         assert_eq!(scaled.semantic_key(&mut |_| 0), Ok(b"ryft-mosaic.gpu.operations.v1\0nvfp4\0\x01".to_vec()));
         assert_ne!(operation.to_string(), scaled.to_string());
-        assert_eq!(operation.memory_semantics(), Ok(KernelExtensionMemory::Synchronous));
+        assert_eq!(operation.memory_semantics(), Ok(KernelExtensionMemorySemantics::Synchronous));
     }
 }

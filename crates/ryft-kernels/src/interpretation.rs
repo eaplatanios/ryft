@@ -25,10 +25,10 @@
 //! [`DataType::F8E8M0FNU`]), so allocation never requires a numeric zero. Qualification rejects every read that does
 //! not follow a definite write, and runtime element initialization tracking enforces the same invariant dynamically
 //! across write-only roots, [`ScratchOperation`](crate::memory::ScratchOperation) allocations, and
-//! [`KernelExtensionMemory::Allocation`] outputs, failing with [`KernelInterpretationError::UninitializedRead`] if an
-//! uninitialized element is ever read (e.g., through a dynamically bound rule operation). The padding of a masked
-//! window is never read or published, and a carried window reloads only the valid elements that the previous step
-//! published.
+//! [`KernelExtensionMemorySemantics::Allocation`] outputs, failing with
+//! [`KernelInterpretationError::UninitializedRead`] if an uninitialized element is ever read (e.g., through a
+//! dynamically bound rule operation). The padding of a masked window is never read or published, and a carried window
+//! reloads only the valid elements that the previous step published.
 //!
 //! # Grid Point Replay
 //!
@@ -62,8 +62,8 @@
 //! its destination. A wait on an unknown or consumed token fails with [`KernelInterpretationError::UnknownCopyToken`],
 //! and a region or grid point that exits with pending copies started in its scope fails with
 //! [`KernelInterpretationError::PendingCopies`] before any of its windows are published. The token of an asynchronous
-//! extension operation must be a fresh storage root reference and is pending under the
-//! [`KernelExtension::completion_protocol`] of that operation, together with its declared access reservations, until
+//! extension operation must be a fresh storage root reference and is pending under the protocol declared in
+//! [`KernelExtensionMemorySemantics::Asynchronous`], together with its declared access reservations, until
 //! an extension wait of the same protocol in the same region consumes it, while the interpretation rules of the
 //! extension perform its data movement. Retiring reservations are lifted before an extension wait runs its rule so
 //! deferred writes bound through its driver succeed, and are restored if that rule fails. A commit or wait that does
@@ -155,7 +155,8 @@ use crate::initialization::{
 use crate::mappings::BoundaryPolicy;
 use crate::memory::{KernelMemoryError, MaskedStoreOperation, WINDOW_MASK_OPERATION_NAME};
 use crate::operations::{
-    KernelCompletionProtocol, KernelExtension, KernelExtensionMemory, KernelOperation, admits_completion,
+    KernelExtension, KernelExtensionCompletionProtocol, KernelExtensionMemorySemantics, KernelOperation,
+    admits_completion,
 };
 use crate::scheduling::KernelSchedulingError;
 use crate::validation::{
@@ -1655,7 +1656,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
         &self,
         operation: &'static str,
         token: &ArrayReference<Array>,
-        protocol: Option<KernelCompletionProtocol>,
+        protocol: Option<KernelExtensionCompletionProtocol>,
         commit: bool,
     ) -> Result<(), ProgramError> {
         if !token.is_storage_root() {
@@ -1691,7 +1692,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
         &self,
         operation: &'static str,
         token: &ArrayReference<Array>,
-        protocol: Option<KernelCompletionProtocol>,
+        protocol: Option<KernelExtensionCompletionProtocol>,
         commit: bool,
     ) -> Result<Option<PendingCopy>, ProgramError> {
         self.validate_completion(operation, token, protocol, commit)?;
@@ -2045,7 +2046,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                     &input_types,
                     &expected_output_types,
                 )?;
-                if !matches!(semantics, KernelExtensionMemory::Release { .. }) {
+                if !matches!(semantics, KernelExtensionMemorySemantics::Release { .. }) {
                     self.validate_parameter_accesses(operation, reported_name, selected_references)?;
                     self.validate_unmasked_window_accesses(operation, reported_name, selected_references)?;
                 }
@@ -2096,7 +2097,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                 };
 
                 match semantics {
-                    KernelExtensionMemory::Synchronous => {
+                    KernelExtensionMemorySemantics::Synchronous => {
                         if self.state.scheduled {
                             for (input_index, mode) in operation.effects().reference_accesses() {
                                 if mode == ReferenceAccessMode::AtomicAccumulate
@@ -2153,7 +2154,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                         }
                         Ok(outputs)
                     }
-                    KernelExtensionMemory::Allocation { output_index } => {
+                    KernelExtensionMemorySemantics::Allocation { output_index } => {
                         self.validate_reservations(operation, reported_name, inputs, selected_references, None, None)?;
                         let live_inputs = snapshot_live_inputs(None)?;
                         let outputs = operation.interpret(&self.eager, &driver, inputs)?;
@@ -2204,7 +2205,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                         ));
                         Ok(outputs)
                     }
-                    KernelExtensionMemory::Asynchronous { completion_output_index } => {
+                    KernelExtensionMemorySemantics::Asynchronous { completion_output_index, protocol } => {
                         if self.state.scheduled {
                             for (input_index, mode) in operation.effects().reference_accesses() {
                                 let reference = &selected_references[&input_index];
@@ -2283,7 +2284,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                         self.state.pending_copies.borrow_mut().insert(
                             token_id,
                             PendingCopy {
-                                protocol: Some(extension.completion_protocol()),
+                                protocol: Some(protocol),
                                 committed: false,
                                 region_scope: self.state.region_scope.get(),
                                 reservations,
@@ -2292,7 +2293,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                         );
                         Ok(outputs)
                     }
-                    KernelExtensionMemory::Commit { completion_input_index } => {
+                    KernelExtensionMemorySemantics::Commit { completion_input_index, protocol } => {
                         let token = completion(completion_input_index)?;
                         if selected_references.get(&completion_input_index).is_some_and(|view| !view.is_storage_root())
                         {
@@ -2308,7 +2309,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                             Some(completion_input_index),
                             None,
                         )?;
-                        self.validate_completion(reported_name, token, Some(extension.completion_protocol()), true)?;
+                        self.validate_completion(reported_name, token, Some(protocol), true)?;
 
                         let live_inputs = snapshot_live_inputs(Some(completion_input_index))?;
                         let outputs = operation.interpret(&self.eager, &driver, inputs)?;
@@ -2319,10 +2320,10 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                             )));
                         }
                         validate_unconsumed_inputs(live_inputs)?;
-                        self.complete(reported_name, token, Some(extension.completion_protocol()), true)?;
+                        self.complete(reported_name, token, Some(protocol), true)?;
                         Ok(outputs)
                     }
-                    KernelExtensionMemory::Wait { completion_input_index } => {
+                    KernelExtensionMemorySemantics::Wait { completion_input_index, protocol } => {
                         let token = completion(completion_input_index)?;
                         if selected_references.get(&completion_input_index).is_some_and(|view| !view.is_storage_root())
                         {
@@ -2338,10 +2339,9 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                             Some(completion_input_index),
                             None,
                         )?;
-                        self.validate_completion(reported_name, token, Some(extension.completion_protocol()), false)?;
+                        self.validate_completion(reported_name, token, Some(protocol), false)?;
                         let live_inputs = snapshot_live_inputs(Some(completion_input_index))?;
-                        let pending =
-                            self.complete(reported_name, token, Some(extension.completion_protocol()), false)?.unwrap();
+                        let pending = self.complete(reported_name, token, Some(protocol), false)?.unwrap();
 
                         let outputs = match operation.interpret(&self.eager, &driver, inputs).and_then(|outputs| {
                             let outputs = validate_extension_outputs(reported_name, outputs, &expected_output_types)?;
@@ -2367,7 +2367,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                         }
                         Ok(outputs)
                     }
-                    KernelExtensionMemory::Release { input_index } => {
+                    KernelExtensionMemorySemantics::Release { input_index } => {
                         let Some(ArrayIrValue::Reference(allocation)) = inputs.get(input_index) else {
                             return Err(ProgramError::MalformedProgram(format!(
                                 "`{reported_name}` has no released reference input {input_index}",
@@ -2482,8 +2482,8 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
     }
 
     /// Reclaims initialization bookkeeping for local [`ScratchOperation`](crate::memory::ScratchOperation) and
-    /// [`KernelExtensionMemory::Allocation`] storage allocated in `exited_scope` that does not escape into a live
-    /// enclosing scope, freezing any surviving handles without holding strong references to backing arrays during
+    /// [`KernelExtensionMemorySemantics::Allocation`] storage allocated in `exited_scope` that does not escape into a
+    /// live enclosing scope, freezing any surviving handles without holding strong references to backing arrays during
     /// replay. Portable scratch roots also leave `seen_roots`, whereas extension allocation identities remain recorded
     /// so extensions cannot reuse an earlier [`ReferenceId`] across loop iterations or grid points.
     fn release_region_allocations(
@@ -2718,19 +2718,20 @@ struct QualifiedKernelContextState {
     validity: BTreeMap<ReferenceId, ArrayReference<Array>>,
 
     /// Root identities and runtime [`ParameterRootAccess`] allowances of the kernel parameter references bound for
-    /// this grid point, which operations may never consume, including through [`KernelExtensionMemory::Release`], may
-    /// never mutate when read-only or statically unmutated, and may mutate only atomically when statically
-    /// atomic-only.
+    /// this grid point, which operations may never consume, including through
+    /// [`KernelExtensionMemorySemantics::Release`], may never mutate when read-only or statically unmutated, and may
+    /// mutate only atomically when statically atomic-only.
     parameter_roots: BTreeMap<ReferenceId, ParameterRootAccess>,
 
     /// Storage root identities observed as parameter roots, parameter windows, operation reference inputs, or
-    /// allocated reference outputs across this invocation, which [`KernelExtensionMemory::Allocation`] and
-    /// [`KernelExtensionMemory::Asynchronous`] outputs may never reuse.
+    /// allocated reference outputs across this invocation, which [`KernelExtensionMemorySemantics::Allocation`] and
+    /// [`KernelExtensionMemorySemantics::Asynchronous`] outputs may never reuse.
     seen_roots: Rc<RefCell<BTreeSet<ReferenceId>>>,
 
     /// Element initialization bitmaps for write-only parameter roots, masked write-only tiles,
-    /// [`ScratchOperation`](crate::memory::ScratchOperation) allocations, and [`KernelExtensionMemory::Allocation`]
-    /// outputs, shared across grid points so sequential carry windows preserve published initialization.
+    /// [`ScratchOperation`](crate::memory::ScratchOperation) allocations, and
+    /// [`KernelExtensionMemorySemantics::Allocation`] outputs, shared across grid points so sequential carry windows
+    /// preserve published initialization.
     uninitialized: Rc<RefCell<BTreeMap<ReferenceId, (ArrayAddressing, Vec<bool>)>>>,
 
     /// Validated summary of the attached body, which classifies every swap as a store or an exchange.
@@ -2747,8 +2748,8 @@ struct QualifiedKernelContextState {
     /// Last region scope identifier assigned so nested and sibling regions each receive a distinct scope.
     next_region_scope: Cell<usize>,
 
-    /// Local [`ScratchOperation`](crate::memory::ScratchOperation) and [`KernelExtensionMemory::Allocation`] weak
-    /// handles paired with their owning `region_scope` and whether `seen_roots` may reclaim the identity on exit.
+    /// Local [`ScratchOperation`](crate::memory::ScratchOperation) and [`KernelExtensionMemorySemantics::Allocation`]
+    /// weak handles paired with their owning `region_scope` and whether `seen_roots` may reclaim the identity on exit.
     region_allocations: RefCell<Vec<(usize, WeakReference<Array>, bool)>>,
 
     /// Logical grid point coordinate being replayed for diagnostics and trace filtering.
@@ -2826,7 +2827,7 @@ impl ParameterRootAccess {
 /// One pending completion token, whose portable copy leaves its destination unchanged until the matching wait succeeds.
 struct PendingCopy {
     /// Completion protocol of the producer, which is [`None`] for a portable async copy.
-    protocol: Option<KernelCompletionProtocol>,
+    protocol: Option<KernelExtensionCompletionProtocol>,
 
     /// Whether a commit has observed the token.
     committed: bool,
@@ -3079,7 +3080,7 @@ fn validate_live_reference(base: &ArrayReference<Array>, selected: &ArrayReferen
 fn validate_extension_declarations<Extension: KernelExtension>(
     name: &'static str,
     extension: &Extension,
-    semantics: KernelExtensionMemory,
+    semantics: KernelExtensionMemorySemantics,
     input_types: &[ArrayIrType],
     expected_output_types: &[ArrayIrType],
 ) -> Result<(), ProgramError> {
@@ -3091,7 +3092,7 @@ fn validate_extension_declarations<Extension: KernelExtension>(
     let invalid = |message: &str| ProgramError::MalformedProgram(format!("extension `{name}` {message}"));
 
     match semantics {
-        KernelExtensionMemory::Synchronous => {
+        KernelExtensionMemorySemantics::Synchronous => {
             if !allocations.is_empty() || accesses.iter().any(|(_, mode)| *mode == ReferenceAccessMode::Consume) {
                 return Err(invalid("cannot allocate or consume references with synchronous memory semantics"));
             }
@@ -3125,7 +3126,7 @@ fn validate_extension_declarations<Extension: KernelExtension>(
                 }
             }
         }
-        KernelExtensionMemory::Allocation { output_index } => {
+        KernelExtensionMemorySemantics::Allocation { output_index } => {
             if allocations != [output_index] || !accesses.is_empty() || aliases {
                 return Err(invalid("allocation must declare only its allocated output with no accesses or aliases"));
             }
@@ -3143,7 +3144,7 @@ fn validate_extension_declarations<Extension: KernelExtension>(
                 )));
             }
         }
-        KernelExtensionMemory::Asynchronous { completion_output_index } => {
+        KernelExtensionMemorySemantics::Asynchronous { completion_output_index, .. } => {
             if allocations != [completion_output_index]
                 || accesses.iter().any(|(_, mode)| *mode == ReferenceAccessMode::Consume)
                 || aliases
@@ -3162,7 +3163,7 @@ fn validate_extension_declarations<Extension: KernelExtension>(
                 )));
             }
         }
-        KernelExtensionMemory::Commit { completion_input_index } => {
+        KernelExtensionMemorySemantics::Commit { completion_input_index, .. } => {
             if !allocations.is_empty() || accesses != [(completion_input_index, ReferenceAccessMode::Read)] || aliases {
                 return Err(invalid("commit must read only its declared completion reference with no aliases"));
             }
@@ -3181,12 +3182,12 @@ fn validate_extension_declarations<Extension: KernelExtension>(
                 )));
             }
         }
-        KernelExtensionMemory::Wait { completion_input_index: input_index }
-        | KernelExtensionMemory::Release { input_index } => {
+        KernelExtensionMemorySemantics::Wait { completion_input_index: input_index, .. }
+        | KernelExtensionMemorySemantics::Release { input_index } => {
             if !allocations.is_empty() || accesses != [(input_index, ReferenceAccessMode::Consume)] || aliases {
                 return Err(invalid("wait or release must consume only its declared reference with no aliases"));
             }
-            if matches!(semantics, KernelExtensionMemory::Wait { .. })
+            if matches!(semantics, KernelExtensionMemorySemantics::Wait { .. })
                 && !matches!(
                     input_types.get(input_index),
                     Some(ArrayIrType::Reference(reference))
@@ -6466,8 +6467,8 @@ mod tests {
         }
 
         impl KernelExtension for MalformedExtension {
-            fn memory_semantics(&self) -> Result<KernelExtensionMemory, TypeError> {
-                Ok(KernelExtensionMemory::Synchronous)
+            fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
+                Ok(KernelExtensionMemorySemantics::Synchronous)
             }
         }
 
@@ -6562,8 +6563,8 @@ mod tests {
         }
 
         impl KernelExtension for PrivateSwapExtension {
-            fn memory_semantics(&self) -> Result<KernelExtensionMemory, TypeError> {
-                Ok(KernelExtensionMemory::Synchronous)
+            fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
+                Ok(KernelExtensionMemorySemantics::Synchronous)
             }
         }
 
@@ -6783,8 +6784,8 @@ mod tests {
         }
 
         impl KernelExtension for LeakingCopyExtension {
-            fn memory_semantics(&self) -> Result<KernelExtensionMemory, TypeError> {
-                Ok(KernelExtensionMemory::Synchronous)
+            fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
+                Ok(KernelExtensionMemorySemantics::Synchronous)
             }
 
             fn replay_cost(&self) -> Option<usize> {
@@ -7239,8 +7240,8 @@ mod tests {
         }
 
         impl KernelExtension for ScheduledScratchExtension {
-            fn memory_semantics(&self) -> Result<KernelExtensionMemory, TypeError> {
-                Ok(KernelExtensionMemory::Synchronous)
+            fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
+                Ok(KernelExtensionMemorySemantics::Synchronous)
             }
 
             fn replay_cost(&self) -> Option<usize> {
@@ -7914,17 +7915,24 @@ mod tests {
         }
 
         impl KernelExtension for AllocationExtension {
-            fn memory_semantics(&self) -> Result<KernelExtensionMemory, TypeError> {
+            fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
+                let protocol = KernelExtensionCompletionProtocol::new("test.allocation");
                 Ok(match self {
                     Self::Allocate(_) | Self::AllocationWithoutEffect => {
-                        KernelExtensionMemory::Allocation { output_index: 0 }
+                        KernelExtensionMemorySemantics::Allocation { output_index: 0 }
                     }
-                    Self::Release { .. } | Self::ReleaseReadAccess => KernelExtensionMemory::Release { input_index: 0 },
+                    Self::Release { .. } | Self::ReleaseReadAccess => {
+                        KernelExtensionMemorySemantics::Release { input_index: 0 }
+                    }
                     Self::WithNestedRegion | Self::SynchronousConsume | Self::SynchronousTokenAlias => {
-                        KernelExtensionMemory::Synchronous
+                        KernelExtensionMemorySemantics::Synchronous
                     }
-                    Self::AsynchronousConsume => KernelExtensionMemory::Asynchronous { completion_output_index: 0 },
-                    Self::TransformedCommit(_) => KernelExtensionMemory::Commit { completion_input_index: 0 },
+                    Self::AsynchronousConsume => {
+                        KernelExtensionMemorySemantics::Asynchronous { completion_output_index: 0, protocol }
+                    }
+                    Self::TransformedCommit(_) => {
+                        KernelExtensionMemorySemantics::Commit { completion_input_index: 0, protocol }
+                    }
                 })
             }
         }
@@ -8905,8 +8913,8 @@ mod tests {
         }
 
         impl KernelExtension for LeakedCopyExtension {
-            fn memory_semantics(&self) -> Result<KernelExtensionMemory, TypeError> {
-                Ok(KernelExtensionMemory::Synchronous)
+            fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
+                Ok(KernelExtensionMemorySemantics::Synchronous)
             }
         }
 
@@ -9403,19 +9411,20 @@ mod tests {
         }
 
         impl KernelExtension for InvariantExtension {
-            fn memory_semantics(&self) -> Result<KernelExtensionMemory, TypeError> {
+            fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
+                let protocol = KernelExtensionCompletionProtocol::new("test.invariants").with_required_commit();
                 Ok(match self {
-                    Self::Synchronous { .. } => KernelExtensionMemory::Synchronous,
-                    Self::Allocation { .. } => KernelExtensionMemory::Allocation { output_index: 0 },
-                    Self::Asynchronous { .. } => KernelExtensionMemory::Asynchronous { completion_output_index: 0 },
-                    Self::Commit { .. } => KernelExtensionMemory::Commit { completion_input_index: 0 },
-                    Self::Wait { .. } => KernelExtensionMemory::Wait { completion_input_index: 0 },
-                    Self::Release { .. } => KernelExtensionMemory::Release { input_index: 0 },
+                    Self::Synchronous { .. } => KernelExtensionMemorySemantics::Synchronous,
+                    Self::Allocation { .. } => KernelExtensionMemorySemantics::Allocation { output_index: 0 },
+                    Self::Asynchronous { .. } => {
+                        KernelExtensionMemorySemantics::Asynchronous { completion_output_index: 0, protocol }
+                    }
+                    Self::Commit { .. } => {
+                        KernelExtensionMemorySemantics::Commit { completion_input_index: 0, protocol }
+                    }
+                    Self::Wait { .. } => KernelExtensionMemorySemantics::Wait { completion_input_index: 0, protocol },
+                    Self::Release { .. } => KernelExtensionMemorySemantics::Release { input_index: 0 },
                 })
-            }
-
-            fn completion_protocol(&self) -> KernelCompletionProtocol {
-                KernelCompletionProtocol::new("test.invariants").with_required_commit()
             }
 
             fn replay_cost(&self) -> Option<usize> {
@@ -10645,8 +10654,8 @@ mod tests {
         }
 
         impl KernelExtension for DynamicMutationExtension {
-            fn memory_semantics(&self) -> Result<KernelExtensionMemory, TypeError> {
-                Ok(KernelExtensionMemory::Synchronous)
+            fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
+                Ok(KernelExtensionMemorySemantics::Synchronous)
             }
 
             fn replay_cost(&self) -> Option<usize> {
@@ -11222,7 +11231,8 @@ mod tests {
         }
 
         impl KernelExtension for AliasTestExtension {
-            fn memory_semantics(&self) -> Result<KernelExtensionMemory, TypeError> {
+            fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
+                let protocol = KernelExtensionCompletionProtocol::new("test.alias");
                 Ok(match self {
                     Self::ValidAlias
                     | Self::MismatchedRootAlias
@@ -11232,18 +11242,22 @@ mod tests {
                     | Self::AliasNonReferenceOutput
                     | Self::AliasZeroReferent
                     | Self::AliasShapeMismatch
-                    | Self::UnaccountedSynchronousOutput => KernelExtensionMemory::Synchronous,
+                    | Self::UnaccountedSynchronousOutput => KernelExtensionMemorySemantics::Synchronous,
                     Self::ValidAllocate | Self::AllocationNonReferenceOutput | Self::AllocationInvalidReferent(_) => {
-                        KernelExtensionMemory::Allocation { output_index: 0 }
+                        KernelExtensionMemorySemantics::Allocation { output_index: 0 }
                     }
                     Self::AsynchronousInvalidOutput(_) => {
-                        KernelExtensionMemory::Asynchronous { completion_output_index: 0 }
+                        KernelExtensionMemorySemantics::Asynchronous { completion_output_index: 0, protocol }
                     }
                     Self::UnaccountedCommitOutput
                     | Self::CommitNonTokenInput
                     | Self::CommitInvalidEffect
-                    | Self::CommitWithAlias => KernelExtensionMemory::Commit { completion_input_index: 0 },
-                    Self::WaitNonTokenInput => KernelExtensionMemory::Wait { completion_input_index: 0 },
+                    | Self::CommitWithAlias => {
+                        KernelExtensionMemorySemantics::Commit { completion_input_index: 0, protocol }
+                    }
+                    Self::WaitNonTokenInput => {
+                        KernelExtensionMemorySemantics::Wait { completion_input_index: 0, protocol }
+                    }
                 })
             }
         }
@@ -11587,8 +11601,8 @@ mod tests {
         }
 
         impl KernelExtension for ReplayCostExtension {
-            fn memory_semantics(&self) -> Result<KernelExtensionMemory, TypeError> {
-                Ok(KernelExtensionMemory::Synchronous)
+            fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
+                Ok(KernelExtensionMemorySemantics::Synchronous)
             }
 
             fn replay_cost(&self) -> Option<usize> {

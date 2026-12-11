@@ -40,10 +40,9 @@ use ryft_core::{
 };
 use ryft_kernels::{
     DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS, KernelCall, KernelCallFamily, KernelCallOperation, KernelCompiler,
-    KernelCompletionProtocol, KernelDefinition, KernelError, KernelExtension as PortableKernelExtension,
-    KernelExtensionMemory, KernelInitializationError, KernelOperation as PortableKernelOperation,
-    KernelParameterAccess, KernelSchedule, KernelTransformError, NoKernelExtension, VerifiedKernel,
-    prepare_batched_inputs, validate_kernel_call,
+    KernelDefinition, KernelError, KernelExtension as PortableKernelExtension, KernelExtensionMemorySemantics,
+    KernelInitializationError, KernelOperation as PortableKernelOperation, KernelParameterAccess, KernelSchedule,
+    KernelTransformError, NoKernelExtension, VerifiedKernel, prepare_batched_inputs, validate_kernel_call,
 };
 use ryft_mlir::ValueRef;
 use ryft_pjrt::{Value as PjrtValue, Version as PjrtVersion};
@@ -173,12 +172,8 @@ impl PortableKernelExtension for KernelExtension {
         self.0.erased_semantic_key(identity)
     }
 
-    fn memory_semantics(&self) -> Result<KernelExtensionMemory, TypeError> {
+    fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
         self.0.erased_memory_semantics()
-    }
-
-    fn completion_protocol(&self) -> KernelCompletionProtocol {
-        self.0.erased_completion_protocol()
     }
 
     fn replay_cost(&self) -> Option<usize> {
@@ -1555,10 +1550,7 @@ trait ErasedKernelExtension: 'static + Debug + Send + Sync {
     fn erased_semantic_key(&self, identity: &mut dyn FnMut(&DimensionVariable) -> usize) -> Result<Vec<u8>, TypeError>;
 
     /// Forwards [`PortableKernelExtension::memory_semantics`].
-    fn erased_memory_semantics(&self) -> Result<KernelExtensionMemory, TypeError>;
-
-    /// Forwards [`PortableKernelExtension::completion_protocol`].
-    fn erased_completion_protocol(&self) -> KernelCompletionProtocol;
+    fn erased_memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError>;
 
     /// Forwards [`PortableKernelExtension::replay_cost`].
     fn erased_replay_cost(&self) -> Option<usize>;
@@ -1693,12 +1685,8 @@ where
         self.semantic_key(identity)
     }
 
-    fn erased_memory_semantics(&self) -> Result<KernelExtensionMemory, TypeError> {
+    fn erased_memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
         self.memory_semantics()
-    }
-
-    fn erased_completion_protocol(&self) -> KernelCompletionProtocol {
-        self.completion_protocol()
     }
 
     fn erased_replay_cost(&self) -> Option<usize> {
@@ -2289,8 +2277,8 @@ mod tests {
     }
 
     impl<const FAMILY: usize> PortableKernelExtension for FixtureExtension<FAMILY> {
-        fn memory_semantics(&self) -> Result<KernelExtensionMemory, TypeError> {
-            Ok(KernelExtensionMemory::Synchronous)
+        fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
+            Ok(KernelExtensionMemorySemantics::Synchronous)
         }
 
         fn semantic_key(&self, identity: &mut dyn FnMut(&DimensionVariable) -> usize) -> Result<Vec<u8>, TypeError> {
@@ -2776,8 +2764,7 @@ mod tests {
                 if message == "fixture extension has no reference inputs",
         ));
         assert_eq!(extension.semantic_key(&mut |_| 0), inner.semantic_key(&mut |_| 0));
-        assert_eq!(extension.memory_semantics(), Ok(KernelExtensionMemory::Synchronous));
-        assert_eq!(extension.completion_protocol(), inner.completion_protocol());
+        assert_eq!(extension.memory_semantics(), Ok(KernelExtensionMemorySemantics::Synchronous));
         assert_eq!(extension.replay_cost(), inner.replay_cost());
     }
 

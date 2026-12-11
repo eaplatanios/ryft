@@ -39,7 +39,7 @@
 //!     including one whose rule binds diagnostic operations and then fails, because an order that exhausts its steps
 //!     reports the step limit instead of its own execution error. An extension operation is one step of an
 //!     interleaving, so the operations that its rule binds run without interruption.
-//!   - Extension operations with [`KernelExtensionMemory::Asynchronous`] may not access atomic-only
+//!   - Extension operations with [`KernelExtensionMemorySemantics::Asynchronous`] may not access atomic-only
 //!     [`KernelParameterAccess::ReadWrite`] kernel parameters (i.e., mutated parameters whose accesses are exclusively
 //!     [`ReferenceAccessMode::AtomicAccumulate`]). Among mutated parameters, qualification waives parallel window
 //!     disjointness only for those parameters. Unlike portable asynchronous copies, an extension's interpretation rule
@@ -84,7 +84,7 @@ use crate::grids::{Grid, GridExecution};
 use crate::initialization::{KernelInitializationError, validated_kernel_references};
 use crate::interpretation::{KernelDebugOptions, KernelInterpretationError, KernelTraceEntry, ScheduledReplay};
 use crate::mappings::BoundaryPolicy;
-use crate::operations::{KernelExtension, KernelExtensionMemory, KernelOperation};
+use crate::operations::{KernelExtension, KernelExtensionMemorySemantics, KernelOperation};
 use crate::validation::KernelParameterAccess;
 
 // TODO(eaplatanios): Review this module.
@@ -364,7 +364,7 @@ where
                         }
                         Some(cost) => cost,
                     };
-                    if matches!(extension.memory_semantics(), Ok(KernelExtensionMemory::Asynchronous { .. })) {
+                    if matches!(extension.memory_semantics(), Ok(KernelExtensionMemorySemantics::Asynchronous { .. })) {
                         for (input, _) in instruction.operation().effects().reference_accesses() {
                             let value = ValueId::new(body.id(), instruction.inputs()[input]);
                             if let Some(ReferenceRoot::RegionInput { region, input_index }) =
@@ -759,6 +759,7 @@ mod tests {
     use crate::grids::GridAxis;
     use crate::mappings::BlockMapping;
     use crate::memory::{AsyncCopyOperation, MaskedAtomicAddUpdateOperation, ScratchOperation, WaitOperation};
+    use crate::operations::KernelExtensionCompletionProtocol;
     use crate::operations::tests::TestExtension;
 
     use super::*;
@@ -1359,8 +1360,8 @@ mod tests {
         }
 
         impl KernelExtension for DynamicVectorAtomicExtension {
-            fn memory_semantics(&self) -> Result<KernelExtensionMemory, TypeError> {
-                Ok(KernelExtensionMemory::Synchronous)
+            fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
+                Ok(KernelExtensionMemorySemantics::Synchronous)
             }
 
             fn replay_cost(&self) -> Option<usize> {
@@ -1532,13 +1533,14 @@ mod tests {
         }
 
         impl KernelExtension for AsyncParameterExtension {
-            fn memory_semantics(&self) -> Result<KernelExtensionMemory, TypeError> {
+            fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
+                let protocol = KernelExtensionCompletionProtocol::new("test.async_parameter");
                 Ok(match self {
                     Self::Copy | Self::AtomicStart => {
-                        KernelExtensionMemory::Asynchronous { completion_output_index: 0 }
+                        KernelExtensionMemorySemantics::Asynchronous { completion_output_index: 0, protocol }
                     }
-                    Self::DynamicAtomic => KernelExtensionMemory::Synchronous,
-                    Self::Wait => KernelExtensionMemory::Wait { completion_input_index: 0 },
+                    Self::DynamicAtomic => KernelExtensionMemorySemantics::Synchronous,
+                    Self::Wait => KernelExtensionMemorySemantics::Wait { completion_input_index: 0, protocol },
                 })
             }
 
@@ -1807,8 +1809,8 @@ mod tests {
         }
 
         impl KernelExtension for ZeroCostExtension {
-            fn memory_semantics(&self) -> Result<KernelExtensionMemory, TypeError> {
-                Ok(KernelExtensionMemory::Synchronous)
+            fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
+                Ok(KernelExtensionMemorySemantics::Synchronous)
             }
 
             fn replay_cost(&self) -> Option<usize> {
@@ -1998,8 +2000,8 @@ mod tests {
         }
 
         impl KernelExtension for DiagnosingExtension {
-            fn memory_semantics(&self) -> Result<KernelExtensionMemory, TypeError> {
-                Ok(KernelExtensionMemory::Synchronous)
+            fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
+                Ok(KernelExtensionMemorySemantics::Synchronous)
             }
 
             fn replay_cost(&self) -> Option<usize> {
@@ -2153,8 +2155,8 @@ mod tests {
         }
 
         impl KernelExtension for UnboundedExtension {
-            fn memory_semantics(&self) -> Result<KernelExtensionMemory, TypeError> {
-                Ok(KernelExtensionMemory::Synchronous)
+            fn memory_semantics(&self) -> Result<KernelExtensionMemorySemantics, TypeError> {
+                Ok(KernelExtensionMemorySemantics::Synchronous)
             }
 
             fn replay_cost(&self) -> Option<usize> {

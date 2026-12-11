@@ -389,6 +389,11 @@ mod tests {
         assert_eq!(extension, XlaKernelExtension::new(GpuOperation::Wgmma));
         assert_eq!(GpuOperation::try_from(extension), Ok(GpuOperation::Wgmma));
 
+        for operation in [TmemOperation::CopyScales, TmemOperation::Commit, TmemOperation::Wait] {
+            let erased = XlaKernelExtension::from(GpuOperation::Tmem(operation));
+            assert_eq!(erased.memory_semantics(), operation.memory_semantics());
+        }
+
         // A carrier of another extension family is rejected rather than reinterpreted.
         assert!(matches!(
             GpuOperation::try_from(XlaKernelExtension::new(TmemOperation::Commit)),
