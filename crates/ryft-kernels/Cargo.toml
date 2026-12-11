@@ -17,7 +17,6 @@ include = [
 authors.workspace = true
 edition.workspace = true
 repository.workspace = true
-documentation.workspace = true
 categories.workspace = true
 license.workspace = true
 

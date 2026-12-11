@@ -16,11 +16,12 @@ execution belong to the adapter crates and the XLA integration. The `ryft` crate
 
 ## Example
 
-The `#[kernel]` macro turns an annotated function into a callable that interprets host arrays and a `definition`
-function that returns the inspectable `KernelDefinition`. The following kernel adds two vectors of 5 elements in tiles
-of 2 elements, so its grid has 3 programs and the last tile extends past the end of both vectors. Its loads fill the
-missing element with the padding value, and the masked output publishes only the element that lies inside the output.
-Crates that use the `ryft` facade write `#[ryft::kernel(...)]` without the `crate` argument.
+The `#[kernel]` macro turns an annotated function into a callable that accepts any `KernelCall` value (e.g., host
+`Array`s, staged kernel tracers, and arrays and tracers in `ryft-xla`) and a `definition` function that returns the
+inspectable `KernelDefinition`. The following kernel adds two vectors of 5 elements in tiles of 2 elements, so its grid
+has 3 programs and the last tile extends past the end of both vectors. Its loads fill the missing element with the
+padding value, and the masked output publishes only the element that lies inside the output. Crates that use the `ryft`
+facade write `#[ryft::kernel(...)]` without the `crate` argument.
 
 ```rust
 use ryft_core::{Array, ArrayType, DataType, Dimension};
@@ -56,18 +57,21 @@ documentation contains that example and a description of the supported subset of
 Host interpretation (i.e., the generated callable for host `Array`s and `KernelDefinition::interpret`) first verifies
 that the kernel initializes every result, accesses only valid windows, and has no conflicting writes, and it then
 replays the body once per grid point. After prefetch specialization, verification proves the windows of a parameter from
-its mapping where it can (e.g., for a tiling in which every block axis follows its own grid axis), and otherwise it
-evaluates the mapping at every grid point (e.g., for the diagonal element starts `(i, i)` of a write-only output).
-`VerifiedKernel::new` documents the exact conditions. The `maximum_programs` argument bounds that enumeration. It also
-bounds the number of cases in which verification analyzes the body when sequential grid axes carry a window, which are
-the combinations of the first step and a later step of every such axis (e.g., a launch that carries a window along one
-sequential axis needs a budget of two, however long that axis is). `KernelDefinition::interpret_with_limits` and
-`KernelDefinition::interpret_with_trace` also cap grid points and replay steps, and
-`KernelDefinition::interpret_interleavings` explores the instruction orders of small kernels within explicit bounds.
+its mapping where it can (e.g., for a tiling in which every block axis follows its own grid axis, or for a parameter
+that is not write-only whose starts are each affine in at most one input and whose non-atomic mutations leave at most
+one varying grid axis unseparated, which must then be sequential), and otherwise it evaluates the mapping at every grid
+point (e.g., for the diagonal element starts `(i, i)` of a write-only output). `VerifiedKernel::new` documents the exact
+conditions. The `maximum_programs` argument bounds that enumeration. It also bounds the number of cases in which
+verification analyzes the body when sequential grid axes carry a window, which are the combinations of the first step
+and a later step of every such axis (e.g., a launch that carries a window along one sequential axis needs a budget of
+two, however long that axis is). `KernelDefinition::interpret_with_options` and `KernelDefinition::interpret_with_trace`
+also cap grid points and replay steps, and `KernelDefinition::interpret_interleavings` and
+`KernelDefinition::interpret_random_interleavings` explore the instruction orders of small kernels within explicit
+bounds.
 
-Values staged by `ryft-xla` do not implement `KernelCall`, so a kernel enters an XLA program through its definition.
-`ryft_xla::kernels::stage_kernel` binds the call together with its body into the enclosing program, and the
-compilation options of the XLA session select the compiler adapter. Its `stage_kernel_with_jvp`,
+Generated `#[kernel]` callables also accept arrays and traced values in `ryft-xla` directly, and `call_kernel_in` stages
+zero-input kernels, where the compilation options of the XLA session select the compiler adapter.
+`ryft_xla::stage_kernel` additionally stages an explicit `KernelDefinition` directly, and its `stage_kernel_with_jvp`,
 `stage_kernel_with_vjp`, `stage_kernel_with_rules`, and `stage_kernel_with_fallback` variants attach explicit
 derivative rules or a pure fallback program, because kernel calls have no implicit differentiation rule.
 

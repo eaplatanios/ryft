@@ -91,8 +91,8 @@ use ryft_core::{
 
 use crate::mappings::BoundaryPolicy;
 
-/// Failure to prove that a [`TileLoadOperation`] can run without a runtime window check.
-#[derive(Clone, Debug, PartialEq, Eq, Error)]
+/// Failure to prove that a [`TileLoadOperation`] or [`TileStoreOperation`] can run without a runtime window check.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
 pub enum TileLoadWindowError {
     #[error(transparent)]
     Type(#[from] TypeError),
@@ -688,6 +688,30 @@ impl TileStoreOperation {
         self.requires_runtime_assertion
     }
 
+    /// Validates that the input types at this instruction prove every window valid under the boundary policy.
+    /// Backends that cannot signal runtime window errors use this function before lowering a tile store.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TileLoadWindowError::Type`] when the input signature is invalid and
+    /// [`TileLoadWindowError::Unproven`] when a valid signature still requires a runtime window check.
+    pub fn validate_total_windows(&self, input_types: &[ArrayIrType]) -> Result<(), TileLoadWindowError> {
+        if !self.clone().with_input_types(input_types)?.requires_runtime_assertion() {
+            return Ok(());
+        }
+
+        let reason = match self.boundary_policy {
+            BoundaryPolicy::InBounds => {
+                "in-bounds tile stores require start bounds that prove the window lies inside the destination view"
+            }
+            BoundaryPolicy::Masked => {
+                "tile store start bounds must prove that the window limit fits the canonical dimension width"
+            }
+        };
+
+        Err(TileLoadWindowError::Unproven { reason })
+    }
+
     /// Returns the type of the destination view that the transforms select, for a validated input signature.
     fn destination_type(&self, input_types: &[ArrayIrType]) -> Result<ArrayType, TypeError> {
         let ArrayIrType::Reference(reference) = &input_types[0] else {
@@ -1028,6 +1052,8 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use indoc::indoc;
     use pretty_assertions::assert_eq;
 
@@ -1180,6 +1206,20 @@ mod tests {
             .unwrap();
         let body = builder.build(vec![], vec![Placeholder; inputs.len()], vec![]).unwrap();
         KernelDefinition::new(call, body).unwrap()
+    }
+
+    #[test]
+    fn test_tile_load_window_error() {
+        let type_error = TileLoadWindowError::from(TypeError::invalid("invalid tile signature"));
+        assert_eq!(type_error.to_string(), "invalid tile signature");
+        assert_eq!(type_error.clone(), type_error);
+        let unproven = TileLoadWindowError::Unproven { reason: "start bounds are unbounded" };
+        assert_eq!(unproven.to_string(), "start bounds are unbounded");
+        assert_ne!(type_error, unproven);
+
+        let entries = HashMap::from([(type_error.clone(), "type"), (unproven.clone(), "unproven")]);
+        assert_eq!(entries.get(&type_error), Some(&"type"));
+        assert_eq!(entries.get(&unproven), Some(&"unproven"));
     }
 
     #[test]
@@ -2156,6 +2196,38 @@ mod tests {
                 .with_input_types(&[destination, start(Some(4)), tile])
                 .map(|operation| operation.requires_runtime_assertion()),
             Ok(true),
+        );
+    }
+
+    #[test]
+    fn test_tile_store_operation_validate_total_windows() {
+        let destination = ArrayIrType::Reference(ReferenceType::new(ArrayType::new_static(DataType::F32, [4])));
+        let tile = ArrayIrType::Array(ArrayType::new_static(DataType::F32, [2]));
+        let start = |upper: Option<usize>| {
+            ArrayIrType::Dimension(DimensionType::new("start", DimensionBounds::non_negative(upper).unwrap()))
+        };
+
+        let in_bounds = TileStoreOperation::new(vec![2], BoundaryPolicy::InBounds).unwrap();
+        assert_eq!(in_bounds.validate_total_windows(&[destination.clone(), start(Some(3)), tile.clone()]), Ok(()));
+        assert_eq!(
+            in_bounds.validate_total_windows(&[destination.clone(), start(Some(4)), tile.clone()]),
+            Err(TileLoadWindowError::Unproven {
+                reason: "in-bounds tile stores require start bounds that prove the window lies inside the destination \
+                         view",
+            }),
+        );
+
+        let masked = TileStoreOperation::new(vec![2], BoundaryPolicy::Masked).unwrap();
+        assert_eq!(masked.validate_total_windows(&[destination.clone(), start(Some(8)), tile.clone()]), Ok(()));
+        assert_eq!(
+            masked.validate_total_windows(&[destination, start(None), tile]),
+            Err(TileLoadWindowError::Unproven {
+                reason: "tile store start bounds must prove that the window limit fits the canonical dimension width",
+            }),
+        );
+        assert_eq!(
+            masked.validate_total_windows(&[]),
+            Err(TileLoadWindowError::Type(TypeError::invalid("expected 3 inputs but got 0"))),
         );
     }
 

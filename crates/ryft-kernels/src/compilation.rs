@@ -17,12 +17,15 @@
 //! # Adapter Contract
 //!
 //! [`KernelCompiler::admit`] checks semantic support, target compatibility, the compiler installation, and the
-//! legality of the options, and it must run before any artifact lookup or compilation. Its rejections distinguish
-//! unsupported contracts, missing installations, and incompatible versions through the variants of
-//! [`KernelCompilationError`]. [`KernelCompiler::configuration_key`] returns deterministic bytes that cover every
-//! choice that depends on the compiler, target, options, or schedule. Execution integrations combine this key with
-//! the [`semantic_key`](KernelDefinition::semantic_key) of the definition before reusing compiled work.
-//! [`KernelCompiler::compile`] compiles an admitted kernel into an output that the adapter owns,
+//! legality of the options, and it must run before any artifact lookup or compilation. Shared admission checks can
+//! report [`KernelAdmissionError`] and attribute it to an adapter through
+//! [`KernelAdmissionError::into_compilation_error`], while adapter rejections distinguish unsupported contracts,
+//! missing installations, incompatible versions, and tool failures through the variants of [`KernelCompilationError`].
+//! [`KernelCompiler::configuration_key`] returns deterministic bytes that cover every choice that depends on the
+//! compiler, target, options, or schedule, and adapters can include a compile-time source digest from
+//! [`lowering_sources_sha256`] so lowering changes invalidate cached artifacts automatically. Execution integrations
+//! combine this key with the [`semantic_key`](KernelDefinition::semantic_key) of the definition before reusing
+//! compiled work. [`KernelCompiler::compile`] compiles an admitted kernel into an output that the adapter owns,
 //! [`KernelCompiler::admit_and_compile`] runs admission and compilation in a single pass so adapters can reuse lowered
 //! plans without lowering twice, and [`VerifiedKernel::compile`] delegates to [`KernelCompiler::admit_and_compile`]
 //! without fallback to another compiler.
@@ -37,6 +40,7 @@
 use std::num::NonZeroUsize;
 
 use ryft_core::{ArrayIrType, EffectClasses, Effects, EffectsSummary, Operation};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::calls::KernelDefinition;
@@ -79,7 +83,7 @@ pub enum KernelCompilationError<E: std::error::Error> {
 }
 
 /// Admission failures shared by compiler adapters. Tool invocation failures retain their adapter-specific error.
-#[derive(Clone, Debug, PartialEq, Eq, Error)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
 pub enum KernelAdmissionError {
     #[error("unsupported kernel operation `{operation}`: {reason}")]
     Unsupported { operation: &'static str, reason: String },
@@ -93,6 +97,12 @@ pub enum KernelAdmissionError {
 
 impl KernelAdmissionError {
     /// Attributes this admission failure to the adapter and capability that implement the compiler contract.
+    ///
+    /// # Parameters
+    ///
+    ///   - `owner`: Name of the compiler adapter reporting the failure.
+    ///   - `capability`: Missing compiler or target capability when this error is [`Self::Unsupported`].
+    #[inline]
     pub fn into_compilation_error<E: std::error::Error>(
         self,
         owner: &str,
@@ -119,7 +129,8 @@ impl KernelAdmissionError {
 /// options. Portable [`Layout`](ryft_core::Layout) and [`Memory`](ryft_core::Memory) constraints use the existing
 /// [`ArrayType`](ryft_core::ArrayType) metadata, including scratch types, so no parallel placement or layout
 /// descriptor is introduced. Those type constraints retain their ordinary meaning when hints are erased.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KernelSchedule {
     /// Requested number of overlapping pipeline stages.
     pipeline_stages: Option<NonZeroUsize>,
@@ -206,19 +217,24 @@ pub struct VerifiedKernel<'o, Extension: Operation<Type = ArrayIrType> = NoKerne
 
 impl<'o, Extension: KernelExtension> VerifiedKernel<'o, Extension> {
     /// Verifies initialization, accesses, bounds, output coverage, and the disjointness of mutable windows before
-    /// admission. Qualification requires scalar prefetch values to have been specialized. It skips grid enumeration
-    /// when [`BlockMapping::tiling_axes`](crate::mappings::BlockMapping::tiling_axes) recognizes a parameter's mapping
-    /// with distinct grid coordinates across block axes, and when the grid exceeds `maximum_programs` it also skips
-    /// enumeration for non-write-only parameters with single-input affine starts (`Constant`, `Add`, and `Mul` without
-    /// dead instructions) whose non-atomic mutations leave at most one varying grid axis unseparated and require any
-    /// such unseparated axis to be sequential. Every other parameter is evaluated at every grid point (e.g., diagonal
-    /// element starts `(i, i)` on a write-only output). The `maximum_programs` bound applies to this enumeration and to
-    /// the first-or-later cases that the body is analyzed in when sequential grid axes carry a window, which are the
-    /// combinations of a first and a later case of every such axis (refer to
-    /// [launch qualification](crate::initialization)). Verification returns
+    /// admission. Qualification requires scalar prefetch values to have been specialized. At every budget, it skips
+    /// grid enumeration when [`BlockMapping::tiling_axes`](crate::mappings::BlockMapping::tiling_axes) recognizes a
+    /// parameter's mapping with distinct grid coordinates across block axes, and for read-only or read-write
+    /// parameters with affine starts over a single input (i.e., built from `Constant`, `Add`, and `Mul` without dead
+    /// instructions) whose non-atomic mutations leave at most one varying grid axis unseparated and require any such
+    /// unseparated axis to be sequential. Every other parameter is evaluated at every grid point (e.g., diagonal
+    /// element starts `(i, i)` on a write-only output). The `maximum_programs` bound applies to this enumeration and
+    /// to the combinations of first and later cases that the body is analyzed in when sequential grid axes carry a
+    /// window (refer to [launch qualification](crate::initialization)). Verification returns
     /// [`KernelInitializationError::QualificationLimit`] when enumeration would exceed the bound, and also when a
     /// launch has more than one such case and more cases than the bound, even when no parameter is enumerated. The
     /// bound is excluded from semantic and compiler identity.
+    ///
+    /// # Parameters
+    ///
+    ///   - `definition`: Immutable [`KernelDefinition`] whose body and launch metadata are verified.
+    ///   - `maximum_programs`: Maximum number of grid points or carry axis case combinations that qualification may
+    ///     enumerate before returning [`KernelInitializationError::QualificationLimit`].
     ///
     /// # Errors
     ///
@@ -246,6 +262,7 @@ impl<'o, Extension: Operation<Type = ArrayIrType>> VerifiedKernel<'o, Extension>
     /// discharges the staging budget check. The call still declares any checks of the mapping program, grid, or
     /// windows that its types do not prove total. An adapter replacing the call must preserve these checks or reject
     /// them, independently of any assertion in the body.
+    #[inline]
     pub fn boundary_effects(&self) -> EffectClasses {
         self.definition.operation().effect_classes(true)
     }
@@ -255,8 +272,9 @@ impl<'o, Extension: Operation<Type = ArrayIrType>> VerifiedKernel<'o, Extension>
     /// [`KernelDefinition::effects`] without the assertion that the call declares only because static qualification
     /// may run out of the staging budget (refer to [`KernelCallOperation`](crate::calls::KernelCallOperation)). This
     /// verification completed that qualification, so no failure remains behind that assertion. The assertions of the
-    /// mappings, the scalar prefetch conversions, the launch-time grid and window checks, and the body are observable
+    /// mappings, the scalar prefetch conversions, the grid and window checks at launch, and the body are observable
     /// at every launch and remain.
+    #[inline]
     pub fn effects(&self) -> EffectsSummary {
         Effects::explicit(self.boundary_effects()).summary().union(self.definition.body().effects())
     }
@@ -281,6 +299,8 @@ impl<'o, Extension: Operation<Type = ArrayIrType>> VerifiedKernel<'o, Extension>
     }
 }
 
+// Implement `Copy` and `Clone` manually because `VerifiedKernel` holds only an immutable reference and should remain
+// copyable even when `Extension` does not implement `Copy` or `Clone`.
 impl<Extension: Operation<Type = ArrayIrType>> Copy for VerifiedKernel<'_, Extension> {}
 
 impl<Extension: Operation<Type = ArrayIrType>> Clone for VerifiedKernel<'_, Extension> {
@@ -380,21 +400,33 @@ pub trait KernelCompiler<Extension: Operation<Type = ArrayIrType> = NoKernelExte
 /// Computes the 64-byte lowercase hexadecimal SHA-256 digest of a compiler adapter's ordered Rust `sources` at compile
 /// time.
 ///
-/// Each entry is normalized to LF line endings, truncated immediately before its first inline `#[cfg(test)]` or
-/// `#[cfg(all(test, unix))]` module attribute, and preceded by its normalized 64-bit little-endian byte length.
-/// Evaluating this function in a `const` initializer over `include_str!(...)` inputs tracks file dependencies in
-/// `rustc` without a build script, embeds only the 64-byte digest in `.rodata`, and avoids invalidating persisted
-/// ahead-of-time bundles or tuning records on unit-test or line-ending changes.
+/// Each entry is normalized to LF line endings, truncated immediately before its first `#[cfg(test)]` or
+/// `#[cfg(all(test, ...))]` module attribute at column zero that decorates a `mod` item, and preceded by its
+/// normalized 64-bit little-endian byte length. Evaluating this function in a `const` initializer over
+/// `include_str!(...)` inputs tracks file dependencies in `rustc` without a build script, embeds only the 64-byte
+/// digest in `.rodata`, and avoids invalidating persisted ahead-of-time bundles or tuning records on unit test or line
+/// ending changes.
+///
+/// # Parameters
+///
+///   - `sources`: Ordered Rust source files whose production prefix contributes to the adapter's lowering identity.
 pub const fn lowering_sources_sha256(sources: &[&str]) -> [u8; 64] {
     /// Streaming compile-time SHA-256 state.
     struct Sha256State {
+        /// Running 256-bit digest words in big-endian word order.
         state: [u32; 8],
+
+        /// Uncompressed trailing input bytes awaiting a full 64-byte block.
         buffer: [u8; 64],
-        buffer_len: usize,
+
+        /// Number of valid leading bytes currently stored in `buffer`.
+        buffer_length: usize,
+
+        /// Total number of message bytes fed into the state so far.
         total_bytes: u64,
     }
 
-    const K: [u32; 64] = [
+    const ROUND_CONSTANTS: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
         0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
         0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8,
@@ -405,15 +437,21 @@ pub const fn lowering_sources_sha256(sources: &[&str]) -> [u8; 64] {
         0xc67178f2,
     ];
 
+    /// Compresses the 64-byte `block` slice starting at `offset` into `state`.
+    ///
+    /// Note that `rustc` counts every `const fn` call and loop back edge toward its `long_running_const_eval` step
+    /// budget, so rotations, big-endian decoding, and modular 32-bit additions are expanded inline via `u64`
+    /// arithmetic and 8-way unrolled loops rather than calling `u32::rotate_right`, `u32::from_be_bytes`, or
+    /// `u32::wrapping_add`.
     const fn compress(mut state: [u32; 8], block: &[u8], offset: usize) -> [u32; 8] {
-        // Rotates a 32-bit word right without calling `u32::rotate_right` in CTFE.
-        macro_rules! rotr {
+        // Rotates a 32-bit word right without incurring a `u32::rotate_right` CTFE call.
+        macro_rules! rotate_right {
             ($value:expr, $shift:expr) => {
                 ($value >> $shift) | ($value << (32 - $shift))
             };
         }
-        // Decodes one big-endian 32-bit word from `block` at `offset`.
-        macro_rules! word {
+        // Decodes one big-endian 32-bit word from `block` at `offset` without calling `u32::from_be_bytes`.
+        macro_rules! message_word {
             ($slot:expr) => {{
                 let base = offset + ($slot) * 4;
                 ((block[base] as u32) << 24)
@@ -422,85 +460,91 @@ pub const fn lowering_sources_sha256(sources: &[&str]) -> [u8; 64] {
                     | (block[base + 3] as u32)
             }};
         }
-        // Expands one SHA-256 message-schedule word in `words`.
-        macro_rules! extend {
+        // Expands one SHA-256 message schedule word in `words`.
+        macro_rules! extend_schedule {
             ($words:ident, $index:expr) => {{
-                let w15 = $words[$index - 15];
-                let w2 = $words[$index - 2];
-                let s0 = rotr!(w15, 7) ^ rotr!(w15, 18) ^ (w15 >> 3);
-                let s1 = rotr!(w2, 17) ^ rotr!(w2, 19) ^ (w2 >> 10);
+                let previous_15 = $words[$index - 15];
+                let previous_2 = $words[$index - 2];
+                let sigma_0 = rotate_right!(previous_15, 7) ^ rotate_right!(previous_15, 18) ^ (previous_15 >> 3);
+                let sigma_1 = rotate_right!(previous_2, 17) ^ rotate_right!(previous_2, 19) ^ (previous_2 >> 10);
                 $words[$index] =
-                    ($words[$index - 16] as u64 + s0 as u64 + $words[$index - 7] as u64 + s1 as u64) as u32;
+                    ($words[$index - 16] as u64 + sigma_0 as u64 + $words[$index - 7] as u64 + sigma_1 as u64) as u32;
             }};
         }
         // Executes one SHA-256 compression round in place over rotated state registers.
-        macro_rules! round {
-            ($a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $words:ident, $index:expr) => {{
-                let s1 = rotr!($e, 6) ^ rotr!($e, 11) ^ rotr!($e, 25);
-                let ch = ($e & $f) ^ ((!$e) & $g);
-                let temp1 = $h as u64 + s1 as u64 + ch as u64 + K[$index] as u64 + $words[$index] as u64;
-                let s0 = rotr!($a, 2) ^ rotr!($a, 13) ^ rotr!($a, 22);
-                let maj = ($a & $b) ^ ($a & $c) ^ ($b & $c);
-                $d = ($d as u64 + temp1) as u32;
-                $h = (temp1 + s0 as u64 + maj as u64) as u32;
+        macro_rules! compress_round {
+            (
+                $a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $words:ident,
+                $index:expr
+            ) => {{
+                let sum_1 = rotate_right!($e, 6) ^ rotate_right!($e, 11) ^ rotate_right!($e, 25);
+                let choose = ($e & $f) ^ ((!$e) & $g);
+                let first_sum =
+                    $h as u64 + sum_1 as u64 + choose as u64 + ROUND_CONSTANTS[$index] as u64 + $words[$index] as u64;
+                let sum_0 = rotate_right!($a, 2) ^ rotate_right!($a, 13) ^ rotate_right!($a, 22);
+                let majority = ($a & $b) ^ ($a & $c) ^ ($b & $c);
+                $d = ($d as u64 + first_sum) as u32;
+                $h = (first_sum + sum_0 as u64 + majority as u64) as u32;
             }};
         }
 
         let mut words = [0u32; 64];
-        words[0] = word!(0);
-        words[1] = word!(1);
-        words[2] = word!(2);
-        words[3] = word!(3);
-        words[4] = word!(4);
-        words[5] = word!(5);
-        words[6] = word!(6);
-        words[7] = word!(7);
-        words[8] = word!(8);
-        words[9] = word!(9);
-        words[10] = word!(10);
-        words[11] = word!(11);
-        words[12] = word!(12);
-        words[13] = word!(13);
-        words[14] = word!(14);
-        words[15] = word!(15);
+        words[0] = message_word!(0);
+        words[1] = message_word!(1);
+        words[2] = message_word!(2);
+        words[3] = message_word!(3);
+        words[4] = message_word!(4);
+        words[5] = message_word!(5);
+        words[6] = message_word!(6);
+        words[7] = message_word!(7);
+        words[8] = message_word!(8);
+        words[9] = message_word!(9);
+        words[10] = message_word!(10);
+        words[11] = message_word!(11);
+        words[12] = message_word!(12);
+        words[13] = message_word!(13);
+        words[14] = message_word!(14);
+        words[15] = message_word!(15);
 
         let mut index = 16;
         while index < 64 {
-            extend!(words, index);
-            extend!(words, index + 1);
-            extend!(words, index + 2);
-            extend!(words, index + 3);
-            extend!(words, index + 4);
-            extend!(words, index + 5);
-            extend!(words, index + 6);
-            extend!(words, index + 7);
+            extend_schedule!(words, index);
+            extend_schedule!(words, index + 1);
+            extend_schedule!(words, index + 2);
+            extend_schedule!(words, index + 3);
+            extend_schedule!(words, index + 4);
+            extend_schedule!(words, index + 5);
+            extend_schedule!(words, index + 6);
+            extend_schedule!(words, index + 7);
             index += 8;
         }
 
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
         index = 0;
         while index < 64 {
-            round!(a, b, c, d, e, f, g, h, words, index);
-            round!(h, a, b, c, d, e, f, g, words, index + 1);
-            round!(g, h, a, b, c, d, e, f, words, index + 2);
-            round!(f, g, h, a, b, c, d, e, words, index + 3);
-            round!(e, f, g, h, a, b, c, d, words, index + 4);
-            round!(d, e, f, g, h, a, b, c, words, index + 5);
-            round!(c, d, e, f, g, h, a, b, words, index + 6);
-            round!(b, c, d, e, f, g, h, a, words, index + 7);
+            compress_round!(a, b, c, d, e, f, g, h, words, index);
+            compress_round!(h, a, b, c, d, e, f, g, words, index + 1);
+            compress_round!(g, h, a, b, c, d, e, f, words, index + 2);
+            compress_round!(f, g, h, a, b, c, d, e, words, index + 3);
+            compress_round!(e, f, g, h, a, b, c, d, words, index + 4);
+            compress_round!(d, e, f, g, h, a, b, c, words, index + 5);
+            compress_round!(c, d, e, f, g, h, a, b, words, index + 6);
+            compress_round!(b, c, d, e, f, g, h, a, words, index + 7);
             index += 8;
         }
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-        state[4] = state[4].wrapping_add(e);
-        state[5] = state[5].wrapping_add(f);
-        state[6] = state[6].wrapping_add(g);
-        state[7] = state[7].wrapping_add(h);
+
+        state[0] = (state[0] as u64 + a as u64) as u32;
+        state[1] = (state[1] as u64 + b as u64) as u32;
+        state[2] = (state[2] as u64 + c as u64) as u32;
+        state[3] = (state[3] as u64 + d as u64) as u32;
+        state[4] = (state[4] as u64 + e as u64) as u32;
+        state[5] = (state[5] as u64 + f as u64) as u32;
+        state[6] = (state[6] as u64 + g as u64) as u32;
+        state[7] = (state[7] as u64 + h as u64) as u32;
         state
     }
 
+    /// Returns whether `bytes` starting at `offset` begins with `pattern`.
     const fn starts_with(bytes: &[u8], offset: usize, pattern: &[u8]) -> bool {
         if bytes.len() < offset + pattern.len() {
             return false;
@@ -515,47 +559,102 @@ pub const fn lowering_sources_sha256(sources: &[&str]) -> [u8; 64] {
         true
     }
 
-    const fn push_byte(mut hasher: Sha256State, byte: u8) -> Sha256State {
-        hasher.buffer[hasher.buffer_len] = byte;
-        hasher.buffer_len += 1;
-        hasher.total_bytes += 1;
-        if hasher.buffer_len == 64 {
-            hasher.state = compress(hasher.state, &hasher.buffer, 0);
-            hasher.buffer_len = 0;
+    /// Returns whether `bytes[line_start..]` begins a `#[cfg(test)]` or `#[cfg(all(test, ...))]` line at column zero
+    /// that, after any subsequent `#[...]` attribute lines or `//` comment lines at column zero, decorates a `mod`
+    /// item.
+    const fn starts_test_module(bytes: &[u8], line_start: usize) -> bool {
+        let mut cursor = if starts_with(bytes, line_start, b"#[cfg(test)]\n") {
+            line_start + b"#[cfg(test)]\n".len()
+        } else if starts_with(bytes, line_start, b"#[cfg(test)]\r\n") {
+            line_start + b"#[cfg(test)]\r\n".len()
+        } else if starts_with(bytes, line_start, b"#[cfg(all(test,") {
+            let mut line_end = line_start + b"#[cfg(all(test,".len();
+            while line_end < bytes.len() && bytes[line_end] != b'\n' && bytes[line_end] != b'\r' {
+                line_end += 1;
+            }
+            if line_end < line_start + b"#[cfg(all(test,))]".len() || !starts_with(bytes, line_end - 3, b"))]") {
+                return false;
+            }
+            if line_end < bytes.len() && bytes[line_end] == b'\n' {
+                line_end + 1
+            } else if line_end + 1 < bytes.len() && bytes[line_end] == b'\r' && bytes[line_end + 1] == b'\n' {
+                line_end + 2
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        };
+
+        while cursor < bytes.len() {
+            if starts_with(bytes, cursor, b"#[") {
+                let mut line_end = cursor + 2;
+                while line_end < bytes.len() && bytes[line_end] != b'\n' && bytes[line_end] != b'\r' {
+                    line_end += 1;
+                }
+                if line_end < cursor + 3 || bytes[line_end - 1] != b']' {
+                    return false;
+                }
+                if line_end < bytes.len() && bytes[line_end] == b'\n' {
+                    cursor = line_end + 1;
+                } else if line_end + 1 < bytes.len() && bytes[line_end] == b'\r' && bytes[line_end + 1] == b'\n' {
+                    cursor = line_end + 2;
+                } else {
+                    return false;
+                }
+            } else if starts_with(bytes, cursor, b"//") {
+                while cursor < bytes.len() && bytes[cursor] != b'\n' {
+                    cursor += 1;
+                }
+                if cursor == bytes.len() {
+                    return false;
+                }
+                cursor += 1;
+            } else {
+                break;
+            }
         }
-        hasher
+
+        starts_with(bytes, cursor, b"mod ")
+            || starts_with(bytes, cursor, b"pub mod ")
+            || starts_with(bytes, cursor, b"pub(crate) mod ")
+            || starts_with(bytes, cursor, b"pub(super) mod ")
     }
 
-    const fn push_slice(mut hasher: Sha256State, bytes: &[u8], limit: usize) -> Sha256State {
-        let mut offset = 0;
-        if hasher.buffer_len > 0 {
-            while offset < limit && hasher.buffer_len < 64 {
-                hasher.buffer[hasher.buffer_len] = bytes[offset];
-                hasher.buffer_len += 1;
+    /// Appends `bytes[start..end]` to `hasher`, compressing full 64-byte blocks directly.
+    const fn push_subslice(mut hasher: Sha256State, bytes: &[u8], start: usize, end: usize) -> Sha256State {
+        if start >= end {
+            return hasher;
+        }
+        let mut offset = start;
+        if hasher.buffer_length > 0 {
+            while offset < end && hasher.buffer_length < 64 {
+                hasher.buffer[hasher.buffer_length] = bytes[offset];
+                hasher.buffer_length += 1;
                 offset += 1;
             }
-            if hasher.buffer_len == 64 {
+            if hasher.buffer_length == 64 {
                 hasher.state = compress(hasher.state, &hasher.buffer, 0);
-                hasher.buffer_len = 0;
+                hasher.buffer_length = 0;
             }
         }
-        while offset + 64 <= limit {
+        while offset + 64 <= end {
             hasher.state = compress(hasher.state, bytes, offset);
             offset += 64;
         }
-        while offset < limit {
-            hasher.buffer[hasher.buffer_len] = bytes[offset];
-            hasher.buffer_len += 1;
+        while offset < end {
+            hasher.buffer[hasher.buffer_length] = bytes[offset];
+            hasher.buffer_length += 1;
             offset += 1;
         }
-        hasher.total_bytes += limit as u64;
+        hasher.total_bytes += (end - start) as u64;
         hasher
     }
 
     let mut hasher = Sha256State {
         state: [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19],
         buffer: [0u8; 64],
-        buffer_len: 0,
+        buffer_length: 0,
         total_bytes: 0,
     };
 
@@ -564,93 +663,122 @@ pub const fn lowering_sources_sha256(sources: &[&str]) -> [u8; 64] {
         let bytes = sources[source_index].as_bytes();
         let mut end = bytes.len();
         let mut crlf_count = 0usize;
-        let mut index = 0;
-        while index + 8 <= bytes.len() {
-            let word = ((bytes[index] as u64) << 56)
-                | ((bytes[index + 1] as u64) << 48)
-                | ((bytes[index + 2] as u64) << 40)
-                | ((bytes[index + 3] as u64) << 32)
-                | ((bytes[index + 4] as u64) << 24)
-                | ((bytes[index + 5] as u64) << 16)
-                | ((bytes[index + 6] as u64) << 8)
-                | (bytes[index + 7] as u64);
-            let lf = word ^ 0x0a0a_0a0a_0a0a_0a0a;
-            let cr = word ^ 0x0d0d_0d0d_0d0d_0d0d;
-            let has_lf_or_cr = ((lf.wrapping_sub(0x0101_0101_0101_0101) & !lf)
-                | (cr.wrapping_sub(0x0101_0101_0101_0101) & !cr))
-                & 0x8080_8080_8080_8080
-                != 0;
-            if !has_lf_or_cr {
-                index += 8;
-                continue;
+        if bytes.len() >= 12 && bytes[0] == b'#' && starts_test_module(bytes, 0) {
+            end = 0;
+        } else {
+            let mut index = 0;
+            while index + 8 <= bytes.len() {
+                let word = ((bytes[index] as u64) << 56)
+                    | ((bytes[index + 1] as u64) << 48)
+                    | ((bytes[index + 2] as u64) << 40)
+                    | ((bytes[index + 3] as u64) << 32)
+                    | ((bytes[index + 4] as u64) << 24)
+                    | ((bytes[index + 5] as u64) << 16)
+                    | ((bytes[index + 6] as u64) << 8)
+                    | (bytes[index + 7] as u64);
+                let line_feed = word ^ 0x0a0a_0a0a_0a0a_0a0a;
+                let carriage_return = word ^ 0x0d0d_0d0d_0d0d_0d0d;
+                let has_newline = ((line_feed.wrapping_sub(0x0101_0101_0101_0101) & !line_feed)
+                    | (carriage_return.wrapping_sub(0x0101_0101_0101_0101) & !carriage_return))
+                    & 0x8080_8080_8080_8080
+                    != 0;
+                if !has_newline {
+                    index += 8;
+                    continue;
+                }
+                let stop = index + 8;
+                while index < stop {
+                    if bytes[index] == b'\r' && index + 1 < bytes.len() && bytes[index + 1] == b'\n' {
+                        crlf_count += 1;
+                    }
+                    if bytes[index] == b'\n'
+                        && index + 1 < bytes.len()
+                        && bytes[index + 1] == b'#'
+                        && starts_test_module(bytes, index + 1)
+                    {
+                        end = index + 1;
+                        index = bytes.len();
+                        break;
+                    }
+                    index += 1;
+                }
             }
-            let stop = index + 8;
-            while index < stop {
+            while index < bytes.len() {
                 if bytes[index] == b'\r' && index + 1 < bytes.len() && bytes[index + 1] == b'\n' {
                     crlf_count += 1;
                 }
                 if bytes[index] == b'\n'
-                    && (starts_with(bytes, index + 1, b"#[cfg(test)]\n")
-                        || starts_with(bytes, index + 1, b"#[cfg(test)]\r\n")
-                        || starts_with(bytes, index + 1, b"#[cfg(all(test, unix))]\n")
-                        || starts_with(bytes, index + 1, b"#[cfg(all(test, unix))]\r\n"))
+                    && index + 1 < bytes.len()
+                    && bytes[index + 1] == b'#'
+                    && starts_test_module(bytes, index + 1)
                 {
                     end = index + 1;
-                    index = bytes.len();
                     break;
                 }
                 index += 1;
             }
         }
-        while index < bytes.len() {
-            if bytes[index] == b'\r' && index + 1 < bytes.len() && bytes[index + 1] == b'\n' {
-                crlf_count += 1;
-            }
-            if bytes[index] == b'\n'
-                && (starts_with(bytes, index + 1, b"#[cfg(test)]\n")
-                    || starts_with(bytes, index + 1, b"#[cfg(test)]\r\n")
-                    || starts_with(bytes, index + 1, b"#[cfg(all(test, unix))]\n")
-                    || starts_with(bytes, index + 1, b"#[cfg(all(test, unix))]\r\n"))
-            {
-                end = index + 1;
-                break;
-            }
-            index += 1;
-        }
 
-        let normalized_len = (end - crlf_count) as u64;
-        let length_bytes = normalized_len.to_le_bytes();
-        hasher = push_slice(hasher, &length_bytes, 8);
+        let normalized_length = (end - crlf_count) as u64;
+        let length_bytes = normalized_length.to_le_bytes();
+        hasher = push_subslice(hasher, &length_bytes, 0, 8);
         if crlf_count == 0 {
-            hasher = push_slice(hasher, bytes, end);
+            hasher = push_subslice(hasher, bytes, 0, end);
         } else {
-            let mut pos = 0;
-            while pos < end {
-                if bytes[pos] == b'\r' && pos + 1 < end && bytes[pos + 1] == b'\n' {
-                    pos += 1;
+            let mut slice_start = 0;
+            let mut position = 0;
+            while position + 8 <= end {
+                let word = ((bytes[position] as u64) << 56)
+                    | ((bytes[position + 1] as u64) << 48)
+                    | ((bytes[position + 2] as u64) << 40)
+                    | ((bytes[position + 3] as u64) << 32)
+                    | ((bytes[position + 4] as u64) << 24)
+                    | ((bytes[position + 5] as u64) << 16)
+                    | ((bytes[position + 6] as u64) << 8)
+                    | (bytes[position + 7] as u64);
+                let carriage_return = word ^ 0x0d0d_0d0d_0d0d_0d0d;
+                let has_carriage_return = (carriage_return.wrapping_sub(0x0101_0101_0101_0101) & !carriage_return)
+                    & 0x8080_8080_8080_8080
+                    != 0;
+                if !has_carriage_return {
+                    position += 8;
                     continue;
                 }
-                hasher = push_byte(hasher, bytes[pos]);
-                pos += 1;
+                let stop = position + 8;
+                while position < stop {
+                    if bytes[position] == b'\r' && position + 1 < end && bytes[position + 1] == b'\n' {
+                        hasher = push_subslice(hasher, bytes, slice_start, position);
+                        slice_start = position + 1;
+                    }
+                    position += 1;
+                }
             }
+            while position < end {
+                if bytes[position] == b'\r' && position + 1 < end && bytes[position + 1] == b'\n' {
+                    hasher = push_subslice(hasher, bytes, slice_start, position);
+                    slice_start = position + 1;
+                }
+                position += 1;
+            }
+            hasher = push_subslice(hasher, bytes, slice_start, end);
         }
         source_index += 1;
     }
 
     let bit_length = hasher.total_bytes * 8;
-    hasher.buffer[hasher.buffer_len] = 0x80;
-    hasher.buffer_len += 1;
-    if hasher.buffer_len > 56 {
-        while hasher.buffer_len < 64 {
-            hasher.buffer[hasher.buffer_len] = 0;
-            hasher.buffer_len += 1;
+    hasher.buffer[hasher.buffer_length] = 0x80;
+    hasher.buffer_length += 1;
+    if hasher.buffer_length > 56 {
+        while hasher.buffer_length < 64 {
+            hasher.buffer[hasher.buffer_length] = 0;
+            hasher.buffer_length += 1;
         }
         hasher.state = compress(hasher.state, &hasher.buffer, 0);
-        hasher.buffer_len = 0;
+        hasher.buffer_length = 0;
     }
-    while hasher.buffer_len < 56 {
-        hasher.buffer[hasher.buffer_len] = 0;
-        hasher.buffer_len += 1;
+    while hasher.buffer_length < 56 {
+        hasher.buffer[hasher.buffer_length] = 0;
+        hasher.buffer_length += 1;
     }
     let bit_bytes = bit_length.to_be_bytes();
     let mut index = 0;
@@ -660,7 +788,7 @@ pub const fn lowering_sources_sha256(sources: &[&str]) -> [u8; 64] {
     }
     hasher.state = compress(hasher.state, &hasher.buffer, 0);
 
-    const HEX: &[u8; 16] = b"0123456789abcdef";
+    const HEXADECIMAL_DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut output = [0u8; 64];
     let mut word_index = 0;
     while word_index < 8 {
@@ -669,8 +797,8 @@ pub const fn lowering_sources_sha256(sources: &[&str]) -> [u8; 64] {
         while byte_index < 4 {
             let byte = word_bytes[byte_index];
             let slot = (word_index * 4 + byte_index) * 2;
-            output[slot] = HEX[(byte >> 4) as usize];
-            output[slot + 1] = HEX[(byte & 0x0f) as usize];
+            output[slot] = HEXADECIMAL_DIGITS[(byte >> 4) as usize];
+            output[slot + 1] = HEXADECIMAL_DIGITS[(byte & 0x0f) as usize];
             byte_index += 1;
         }
         word_index += 1;
@@ -687,8 +815,8 @@ mod tests {
 
     use pretty_assertions::assert_eq;
     use ryft_core::{
-        Array, ArrayIrOperation, ArrayIrValue, ArrayType, DataType, EffectClass, EffectClasses, ProgramBuilder,
-        ReferenceRead, ReferenceWrite,
+        Array, ArrayIrOperation, ArrayIrValue, ArrayType, DataType, EffectClass, ProgramBuilder, ReferenceRead,
+        ReferenceWrite,
     };
 
     use crate::authoring::{MappingExpression, ParameterWindow, mapped_call};
@@ -801,7 +929,7 @@ mod tests {
             unsupported.to_string(),
             format!(
                 "kernel compiler `TestCompiler` cannot implement `{KERNEL_CALL_OPERATION_NAME}` \
-                 contract `scalar arrays`: missing array support"
+                 contract `scalar arrays`: missing array support",
             ),
         );
         let unavailable = KernelCompilationError::<Infallible>::Unavailable { message: "tool missing".to_owned() };
@@ -827,15 +955,37 @@ mod tests {
     }
 
     #[test]
+    fn test_kernel_admission_error() {
+        let unsupported = KernelAdmissionError::Unsupported {
+            operation: KERNEL_CALL_OPERATION_NAME,
+            reason: "scalar arrays".to_owned(),
+        };
+        let unavailable = KernelAdmissionError::Unavailable { message: "tool missing".to_owned() };
+        let incompatible = KernelAdmissionError::Incompatible { message: "schema 2".to_owned() };
+
+        assert_eq!(
+            unsupported.to_string(),
+            format!("unsupported kernel operation `{KERNEL_CALL_OPERATION_NAME}`: scalar arrays"),
+        );
+        assert_eq!(unavailable.to_string(), "kernel compiler is unavailable: tool missing");
+        assert_eq!(incompatible.to_string(), "kernel compiler is incompatible: schema 2");
+
+        assert_eq!(unsupported.clone(), unsupported);
+        assert_ne!(unsupported, unavailable);
+        assert_ne!(unavailable, incompatible);
+        assert_eq!(format!("{unavailable:?}"), "Unavailable { message: \"tool missing\" }");
+        let errors = HashMap::from([(unsupported.clone(), 0), (unavailable.clone(), 1), (incompatible.clone(), 2)]);
+        assert_eq!(errors.get(&unsupported), Some(&0));
+        assert_eq!(errors.get(&unavailable), Some(&1));
+        assert_eq!(errors.get(&incompatible), Some(&2));
+    }
+
+    #[test]
     fn test_kernel_admission_error_into_compilation_error() {
         let unsupported = KernelAdmissionError::Unsupported {
             operation: KERNEL_CALL_OPERATION_NAME,
             reason: "scalar arrays".to_owned(),
         };
-        assert_eq!(
-            unsupported.to_string(),
-            format!("unsupported kernel operation `{KERNEL_CALL_OPERATION_NAME}`: scalar arrays")
-        );
         assert_eq!(
             unsupported.into_compilation_error::<Infallible>("TestCompiler", "array support"),
             KernelCompilationError::Unsupported {
@@ -846,13 +996,11 @@ mod tests {
             },
         );
         let unavailable = KernelAdmissionError::Unavailable { message: "tool missing".to_owned() };
-        assert_eq!(unavailable.to_string(), "kernel compiler is unavailable: tool missing");
         assert_eq!(
             unavailable.into_compilation_error::<Infallible>("TestCompiler", "array support"),
             KernelCompilationError::Unavailable { message: "tool missing".to_owned() },
         );
         let incompatible = KernelAdmissionError::Incompatible { message: "schema 2".to_owned() };
-        assert_eq!(incompatible.to_string(), "kernel compiler is incompatible: schema 2");
         assert_eq!(
             incompatible.into_compilation_error::<Infallible>("TestCompiler", "array support"),
             KernelCompilationError::Incompatible { message: "schema 2".to_owned() },
@@ -862,18 +1010,49 @@ mod tests {
     #[test]
     fn test_kernel_schedule() {
         let default = KernelSchedule::default();
-        let scheduled = default.with_maximum_scratch_bytes(0);
+        let scheduled = default
+            .with_pipeline_stages(NonZeroUsize::new(2).unwrap())
+            .with_buffering_depth(NonZeroUsize::new(3).unwrap())
+            .with_maximum_scratch_bytes(0);
         let copied = scheduled;
         assert_eq!(copied, scheduled);
         assert_ne!(default, scheduled);
         assert_eq!(
             format!("{scheduled:?}"),
-            "KernelSchedule { pipeline_stages: None, buffering_depth: None, maximum_scratch_bytes: Some(0) }",
+            "KernelSchedule { pipeline_stages: Some(2), buffering_depth: Some(3), maximum_scratch_bytes: Some(0) }",
         );
         let keys = HashMap::from([(default, 0), (scheduled, 1)]);
         assert_eq!(keys.len(), 2);
         assert_eq!(keys.get(&default), Some(&0));
         assert_eq!(keys.get(&copied), Some(&1));
+
+        // Verify JSON serialization roundtrips, unknown field rejection, and nonzero stage/depth validation.
+        let default_json = serde_json::to_string(&default).unwrap();
+        assert_eq!(default_json, r#"{"pipeline_stages":null,"buffering_depth":null,"maximum_scratch_bytes":null}"#);
+        assert_eq!(serde_json::from_str::<KernelSchedule>(&default_json).unwrap(), default);
+
+        let scheduled_json = serde_json::to_string(&scheduled).unwrap();
+        assert_eq!(scheduled_json, r#"{"pipeline_stages":2,"buffering_depth":3,"maximum_scratch_bytes":0}"#);
+        assert_eq!(serde_json::from_str::<KernelSchedule>(&scheduled_json).unwrap(), scheduled);
+
+        assert!(
+            serde_json::from_str::<KernelSchedule>(
+                r#"{"pipeline_stages":null,"buffering_depth":null,"maximum_scratch_bytes":null,"extra":1}"#,
+            )
+            .is_err(),
+        );
+        assert!(
+            serde_json::from_str::<KernelSchedule>(
+                r#"{"pipeline_stages":0,"buffering_depth":null,"maximum_scratch_bytes":null}"#,
+            )
+            .is_err(),
+        );
+        assert!(
+            serde_json::from_str::<KernelSchedule>(
+                r#"{"pipeline_stages":null,"buffering_depth":0,"maximum_scratch_bytes":null}"#,
+            )
+            .is_err(),
+        );
     }
 
     #[test]
@@ -954,20 +1133,28 @@ mod tests {
 
     #[test]
     fn test_kernel_schedule_pipeline_stages() {
-        const STAGES: Option<NonZeroUsize> = KernelSchedule::new().pipeline_stages();
-        assert_eq!(STAGES, None);
+        const EMPTY: Option<NonZeroUsize> = KernelSchedule::new().pipeline_stages();
+        const STAGES: NonZeroUsize = NonZeroUsize::new(4).unwrap();
+        const CONFIGURED: Option<NonZeroUsize> = KernelSchedule::new().with_pipeline_stages(STAGES).pipeline_stages();
+        assert_eq!(EMPTY, None);
+        assert_eq!(CONFIGURED, Some(STAGES));
     }
 
     #[test]
     fn test_kernel_schedule_buffering_depth() {
-        const DEPTH: Option<NonZeroUsize> = KernelSchedule::new().buffering_depth();
-        assert_eq!(DEPTH, None);
+        const EMPTY: Option<NonZeroUsize> = KernelSchedule::new().buffering_depth();
+        const DEPTH: NonZeroUsize = NonZeroUsize::new(2).unwrap();
+        const CONFIGURED: Option<NonZeroUsize> = KernelSchedule::new().with_buffering_depth(DEPTH).buffering_depth();
+        assert_eq!(EMPTY, None);
+        assert_eq!(CONFIGURED, Some(DEPTH));
     }
 
     #[test]
     fn test_kernel_schedule_maximum_scratch_bytes() {
-        const SCRATCH: Option<usize> = KernelSchedule::new().maximum_scratch_bytes();
-        assert_eq!(SCRATCH, None);
+        const EMPTY: Option<usize> = KernelSchedule::new().maximum_scratch_bytes();
+        const CONFIGURED: Option<usize> = KernelSchedule::new().with_maximum_scratch_bytes(256).maximum_scratch_bytes();
+        assert_eq!(EMPTY, None);
+        assert_eq!(CONFIGURED, Some(256));
     }
 
     #[test]
@@ -980,7 +1167,7 @@ mod tests {
         assert!(std::ptr::eq(verified.definition(), &valid));
         assert!(std::ptr::eq(copied.definition(), &valid));
         assert!(std::ptr::eq(cloned.definition(), &valid));
-        assert!(format!("{verified:?}").starts_with("VerifiedKernel { definition: "));
+        assert_eq!(format!("{verified:?}"), format!("VerifiedKernel {{ definition: {valid:?} }}"));
 
         let invalid = definition(false);
         assert_eq!(
@@ -1101,6 +1288,24 @@ mod tests {
     }
 
     #[test]
+    fn test_kernel_compiler_admit() {
+        let definition = definition(true);
+        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let compiler = Compiler { events: RefCell::new(vec![]) };
+        assert_eq!(compiler.admit(&verified, &true, &1, &KernelSchedule::new()), Ok(()));
+        assert_eq!(
+            compiler.admit(&verified, &false, &1, &KernelSchedule::new()),
+            Err(KernelCompilationError::Unsupported {
+                owner: "test_compiler".to_owned(),
+                operation: KERNEL_CALL_OPERATION_NAME,
+                requested: "scalar arrays".to_owned(),
+                capability: "array support".to_owned(),
+            }),
+        );
+        assert_eq!(*compiler.events.borrow(), vec!["admit", "admit"]);
+    }
+
+    #[test]
     fn test_kernel_compiler_configuration_key() {
         let compiler = Compiler { events: RefCell::new(vec![]) };
         let baseline_schedule = KernelSchedule::new();
@@ -1117,6 +1322,19 @@ mod tests {
         assert_ne!(compiler.configuration_key(&true, &1, &scratch_limited).unwrap(), baseline);
         assert_eq!(compiler.configuration_key(&true, &1, &staged.without_pipeline_stages()).unwrap(), baseline);
         assert_eq!(*compiler.events.borrow(), Vec::<&'static str>::new());
+    }
+
+    #[test]
+    fn test_kernel_compiler_compile() {
+        let definition = definition(true);
+        let verified = VerifiedKernel::new(&definition, 1).unwrap();
+        let compiler = Compiler { events: RefCell::new(vec![]) };
+        compiler.admit(&verified, &true, &1, &KernelSchedule::new()).unwrap();
+        assert_eq!(
+            compiler.compile(&verified, &true, &1, &KernelSchedule::new()),
+            Ok(vec![ArrayIrType::Array(ArrayType::scalar(DataType::I32))]),
+        );
+        assert_eq!(*compiler.events.borrow(), vec!["admit", "compile"]);
     }
 
     #[test]
@@ -1223,25 +1441,86 @@ mod tests {
 
     #[test]
     fn test_lowering_sources_sha256() {
+        const EMPTY_SOURCES: [u8; 64] = lowering_sources_sha256(&[]);
+        assert_eq!(
+            std::str::from_utf8(&EMPTY_SOURCES).unwrap(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        );
+
+        const EMPTY_SINGLE_SOURCE: [u8; 64] = lowering_sources_sha256(&[""]);
+        assert_eq!(
+            std::str::from_utf8(&EMPTY_SINGLE_SOURCE).unwrap(),
+            "af5570f5a1810b7af78caf4bc70a660f0df51e42baf91d4de5b2328de0e83dfc",
+        );
+
         const DIGEST: [u8; 64] = lowering_sources_sha256(&["fn alpha() {}\n#[cfg(test)]\nmod tests {}\n", "beta"]);
-        const CRLF_AND_DIFF_TESTS: [u8; 64] = lowering_sources_sha256(&[
+        const CRLF_AND_DIFFERENT_TESTS: [u8; 64] = lowering_sources_sha256(&[
             "fn alpha() {}\r\n#[cfg(test)]\r\nmod tests { #[test] fn changed() {} }\r\n",
             "beta",
         ]);
         const UNIX_TEST_MARKER: [u8; 64] =
             lowering_sources_sha256(&["fn alpha() {}\n#[cfg(all(test, unix))]\nmod tests {}\n", "beta"]);
-        assert_eq!(DIGEST, CRLF_AND_DIFF_TESTS);
+        const ATTRIBUTED_TEST_MODULE: [u8; 64] = lowering_sources_sha256(&[
+            "fn alpha() {}\n#[cfg(test)]\n#[allow(dead_code)]\n// trailing module comment\npub(crate) mod tests {}\n",
+            "beta",
+        ]);
+        assert_eq!(
+            std::str::from_utf8(&DIGEST).unwrap(),
+            "50328e04cf612570ede5b3b3038e442dbcf12ecf981295c636b7657e8bcba799",
+        );
+        assert_eq!(DIGEST, CRLF_AND_DIFFERENT_TESTS);
         assert_eq!(DIGEST, UNIX_TEST_MARKER);
-        assert!(std::str::from_utf8(&DIGEST).unwrap().bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_eq!(DIGEST, ATTRIBUTED_TEST_MODULE);
         assert_ne!(DIGEST, lowering_sources_sha256(&["beta", "fn alpha() {}\n"]));
-        assert_ne!(lowering_sources_sha256(&["ab", "cd"]), lowering_sources_sha256(&["a", "bcd"]),);
+        assert_ne!(lowering_sources_sha256(&["ab", "cd"]), lowering_sources_sha256(&["a", "bcd"]));
 
-        // Multi-block input (>128 bytes) exercises multi-chunk compression and 56-byte padding boundary handling.
+        // Test modules at byte offset 0 truncate the entire file to an empty normalized slice.
+        const OFFSET_ZERO_TESTS: [u8; 64] = lowering_sources_sha256(&["#[cfg(test)]\nmod tests {}\n"]);
+        const OFFSET_ZERO_ALL_TESTS: [u8; 64] =
+            lowering_sources_sha256(&["#[cfg(all(test, unix))]\npub mod tests {}\n"]);
+        const OFFSET_ZERO_SUPER_TESTS: [u8; 64] =
+            lowering_sources_sha256(&["#[cfg(test)]\r\npub(super) mod tests;\r\n"]);
+        assert_eq!(OFFSET_ZERO_TESTS, EMPTY_SINGLE_SOURCE);
+        assert_eq!(OFFSET_ZERO_ALL_TESTS, EMPTY_SINGLE_SOURCE);
+        assert_eq!(OFFSET_ZERO_SUPER_TESTS, EMPTY_SINGLE_SOURCE);
+
+        // Non-`mod` items gated by `#[cfg(test)]` at column zero must not truncate subsequent production code.
+        let helper_first = lowering_sources_sha256(&["#[cfg(test)]\nfn helper() {}\npub fn first() {}\n"]);
+        let helper_second = lowering_sources_sha256(&["#[cfg(test)]\nfn helper() {}\npub fn second() {}\n"]);
+        assert_ne!(helper_first, EMPTY_SINGLE_SOURCE);
+        assert_ne!(helper_first, helper_second);
+        assert_eq!(
+            helper_first,
+            lowering_sources_sha256(&["#[cfg(test)]\nfn helper() {}\npub fn first() {}\n#[cfg(test)]\nmod tests {}\n"]),
+        );
+
+        // Exact SHA-256 vectors across both 55/56/57/64 total framed byte lengths and 55/56/57/64-byte source lengths.
+        for (length, expected) in [
+            (47, "ddc4cb8e0995775ffec5d70413cc7c93ef28dc8a3838a35e0865d7e672c33164"),
+            (48, "4be86d9a7232f339aae69888684d179ecfeac254fdd648dc7b50bfc9cde49b60"),
+            (49, "35c25dba6c4681dbf9d07c817bc1a08a6b99fdc16f0da891c1dfd225ca8c8711"),
+            (55, "047bb419bcb6eaf5e486a770173b6c24dc20e528ae6226a390c474546e36a268"),
+            (56, "78e11653a609385c6ece8af1dfc47d153465d38198041479cc0fd8400e554195"),
+            (57, "c5645f957c505caee5efe43bc3097fdb90b0e2ed082fa6f93dec15c0c18fc624"),
+            (64, "2cff2fae54d5818b273a284f6d3e553b27ef73bccdac4ca997fa57912f0dd7eb"),
+        ] {
+            let source = "a".repeat(length);
+            let digest = lowering_sources_sha256(&[source.as_str()]);
+            assert_eq!(std::str::from_utf8(&digest).unwrap(), expected);
+        }
+
+        // Multi-block input exceeding 128 bytes exercises multi-chunk compression and 56-byte padding boundary
+        // handling, including contiguous slice hashing across CRLF boundaries and lone carriage returns.
         let long = "x".repeat(200);
         let first = lowering_sources_sha256(&[long.as_str()]);
         let second = lowering_sources_sha256(&[&format!("{long}\n#[cfg(test)]\nmod ignored {{}}\n")]);
         assert_ne!(first, second);
         let with_newline = lowering_sources_sha256(&[&format!("{long}\n")]);
         assert_eq!(with_newline, second);
+
+        let crlf_multi_block =
+            format!("\r\n{}\r\n\r\n{}\rz\r\n#[cfg(test)]\r\nmod ignored {{}}\r\n", "x".repeat(95), "y".repeat(95));
+        let lf_multi_block = format!("\n{}\n\n{}\rz\n", "x".repeat(95), "y".repeat(95));
+        assert_eq!(lowering_sources_sha256(&[&crlf_multi_block]), lowering_sources_sha256(&[&lf_multi_block]));
     }
 }

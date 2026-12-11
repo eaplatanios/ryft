@@ -225,16 +225,18 @@ impl ReferenceAccessOperation for ScratchOperation {
     #[inline]
     fn reference_access_descriptor(
         &self,
-        _input_index: usize,
+        input_index: usize,
     ) -> Option<ReferenceAccessDescriptor<'_, ArrayReferenceTransform>> {
+        let _ = input_index;
         None
     }
 
     fn with_reference_access_transforms(
         &self,
         input_index: usize,
-        _transforms: Vec<ArrayReferenceTransform>,
+        transforms: Vec<ArrayReferenceTransform>,
     ) -> Result<Self, ProgramError> {
+        let _ = transforms;
         Err(ProgramError::UnsupportedOperation {
             message: format!("`{}` cannot replace the reference transforms at input {}", self.name(), input_index),
         })
@@ -244,10 +246,11 @@ impl ReferenceAccessOperation for ScratchOperation {
 impl<C: Domain<Type = ArrayIrType>> InterpretableOperation<C> for ScratchOperation {
     fn interpret<D: InterpretationDriver<C>>(
         &self,
-        _context: &C,
-        _driver: &D,
-        _inputs: &[C::Value],
+        context: &C,
+        driver: &D,
+        inputs: &[C::Value],
     ) -> Result<Vec<C::Value>, ProgramError> {
+        let _ = (context, driver, inputs);
         Err(ProgramError::custom(KernelMemoryError::RequiresKernelInvocation { operation: self.name() }))
     }
 }
@@ -385,10 +388,11 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
 {
     fn interpret<D: InterpretationDriver<EagerContext<ArrayIrValue<Array>, O>>>(
         &self,
-        _context: &EagerContext<ArrayIrValue<Array>, O>,
-        _driver: &D,
+        context: &EagerContext<ArrayIrValue<Array>, O>,
+        driver: &D,
         inputs: &[ArrayIrValue<Array>],
     ) -> Result<Vec<ArrayIrValue<Array>>, ProgramError> {
+        let _ = (context, driver);
         let expected_referent = validate_masked_types(
             &inputs.iter().map(|value| value.r#type().into_owned()).collect::<Vec<_>>(),
             &[],
@@ -531,10 +535,11 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
 {
     fn interpret<D: InterpretationDriver<EagerContext<ArrayIrValue<Array>, O>>>(
         &self,
-        _context: &EagerContext<ArrayIrValue<Array>, O>,
-        _driver: &D,
+        context: &EagerContext<ArrayIrValue<Array>, O>,
+        driver: &D,
         inputs: &[ArrayIrValue<Array>],
     ) -> Result<Vec<ArrayIrValue<Array>>, ProgramError> {
+        let _ = (context, driver);
         let expected_referent = validate_masked_types(
             &inputs.iter().map(|value| value.r#type().into_owned()).collect::<Vec<_>>(),
             &[],
@@ -684,10 +689,11 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
 {
     fn interpret<D: InterpretationDriver<EagerContext<ArrayIrValue<Array>, O>>>(
         &self,
-        _context: &EagerContext<ArrayIrValue<Array>, O>,
-        _driver: &D,
+        context: &EagerContext<ArrayIrValue<Array>, O>,
+        driver: &D,
         inputs: &[ArrayIrValue<Array>],
     ) -> Result<Vec<ArrayIrValue<Array>>, ProgramError> {
+        let _ = (context, driver);
         let expected_referent = validate_masked_types(
             &inputs.iter().map(|value| value.r#type().into_owned()).collect::<Vec<_>>(),
             &[],
@@ -846,10 +852,11 @@ impl<O: Operation<Type = ArrayIrType>> InterpretableOperation<EagerContext<Array
 {
     fn interpret<D: InterpretationDriver<EagerContext<ArrayIrValue<Array>, O>>>(
         &self,
-        _context: &EagerContext<ArrayIrValue<Array>, O>,
-        _driver: &D,
+        context: &EagerContext<ArrayIrValue<Array>, O>,
+        driver: &D,
         inputs: &[ArrayIrValue<Array>],
     ) -> Result<Vec<ArrayIrValue<Array>>, ProgramError> {
+        let _ = (context, driver);
         self.infer_output_types(&inputs.iter().map(|value| value.r#type().into_owned()).collect::<Vec<_>>(), &[])?;
 
         let [ArrayIrValue::Reference(reference), ArrayIrValue::Array(value), ArrayIrValue::Array(mask)] = &inputs[..3]
@@ -1023,17 +1030,19 @@ impl ReferenceAccessOperation for WindowMaskOperation {
     #[inline]
     fn reference_access_descriptor(
         &self,
-        _input_index: usize,
+        input_index: usize,
     ) -> Option<ReferenceAccessDescriptor<'_, ArrayReferenceTransform>> {
         // The reference input selects the reference whose validity is returned, but no storage is accessed through it.
+        let _ = input_index;
         None
     }
 
     fn with_reference_access_transforms(
         &self,
         input_index: usize,
-        _transforms: Vec<ArrayReferenceTransform>,
+        transforms: Vec<ArrayReferenceTransform>,
     ) -> Result<Self, ProgramError> {
+        let _ = transforms;
         Err(ProgramError::UnsupportedOperation {
             message: format!("`{}` cannot replace the reference transforms at input {}", self.name(), input_index),
         })
@@ -1043,10 +1052,11 @@ impl ReferenceAccessOperation for WindowMaskOperation {
 impl<C: Domain<Type = ArrayIrType>> InterpretableOperation<C> for WindowMaskOperation {
     fn interpret<D: InterpretationDriver<C>>(
         &self,
-        _context: &C,
-        _driver: &D,
-        _inputs: &[C::Value],
+        context: &C,
+        driver: &D,
+        inputs: &[C::Value],
     ) -> Result<Vec<C::Value>, ProgramError> {
+        let _ = (context, driver, inputs);
         Err(ProgramError::custom(KernelMemoryError::RequiresKernelInvocation { operation: self.name() }))
     }
 }
@@ -1252,10 +1262,11 @@ impl ReferenceAccessOperation for AsyncCopyOperation {
 impl<C: Domain<Type = ArrayIrType>> InterpretableOperation<C> for AsyncCopyOperation {
     fn interpret<D: InterpretationDriver<C>>(
         &self,
-        _context: &C,
-        _driver: &D,
-        _inputs: &[C::Value],
+        context: &C,
+        driver: &D,
+        inputs: &[C::Value],
     ) -> Result<Vec<C::Value>, ProgramError> {
+        let _ = (context, driver, inputs);
         Err(ProgramError::custom(KernelMemoryError::RequiresKernelInvocation { operation: self.name() }))
     }
 }
@@ -1355,10 +1366,11 @@ impl ReferenceAccessOperation for WaitOperation {
 impl<C: Domain<Type = ArrayIrType>> InterpretableOperation<C> for WaitOperation {
     fn interpret<D: InterpretationDriver<C>>(
         &self,
-        _context: &C,
-        _driver: &D,
-        _inputs: &[C::Value],
+        context: &C,
+        driver: &D,
+        inputs: &[C::Value],
     ) -> Result<Vec<C::Value>, ProgramError> {
+        let _ = (context, driver, inputs);
         Err(ProgramError::custom(KernelMemoryError::RequiresKernelInvocation { operation: self.name() }))
     }
 }
@@ -1741,6 +1753,20 @@ mod tests {
                 operation: SCRATCH_OPERATION_NAME,
             })),
         );
+    }
+
+    #[test]
+    fn test_serialized_scratch_operation() {
+        let wire = ScratchOperation::new(ArrayType::new_static(DataType::F32, [2, 4]), 16)
+            .unwrap()
+            .encode(&mut SerializationEncoder::new())
+            .unwrap();
+        let encoded = serde_json::to_string(&wire).unwrap();
+        assert_eq!(serde_json::from_str::<SerializedScratchOperation>(&encoded).unwrap(), wire);
+
+        let mut unexpected = serde_json::to_value(&wire).unwrap();
+        unexpected["extra"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<SerializedScratchOperation>(unexpected).is_err());
     }
 
     #[test]

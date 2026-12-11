@@ -111,7 +111,7 @@
 //!
 //! The following kernel adds two vectors of 5 elements in tiles of 2 elements, so its grid has 3 programs and the tile
 //! of the last program extends past the end of both vectors. Its loads fill the missing element with the padding value,
-//! and the masked output publishes only the element that lies inside the output:
+//! and the masked output publishes only the element that lies inside the output.
 //!
 //! ```rust
 //! # use ryft_core::{Array, ArrayType, DataType, Dimension};
@@ -148,7 +148,7 @@
 //! and accumulates into it at every step computes a sequentially carried reduction. A masked window is loaded with
 //! `load_or(fill)`, which fills its padding elements, and `accumulate` publishes only its valid elements. The following
 //! kernel multiplies a 3 by 3 matrix with a 3 by 2 matrix in blocks of 2 by 2 elements, so both the output blocks and
-//! the blocks of the contraction axis are partial at the edges:
+//! the blocks of the contraction axis are partial at the edges.
 //!
 //! ```rust
 //! # use ryft_core::{Array, ArrayType, DataType};
@@ -203,7 +203,7 @@
 //! construct mapping programs themselves. Within a body, [`WindowMaskOperation`] returns which elements of a window
 //! are valid, and a [`MaskedStoreOperation`] under that mask initializes a masked output window completely. The
 //! [`indexing`] and [`memory`] modules also provide dynamically positioned tile loads and stores, scratch storage,
-//! masked loads, swaps, and atomic updates, and asynchronous copies, which [`tile_load`], [`dynamic_tile_store`],
+//! masked loads, swaps, and atomic updates, and asynchronous copies, which [`tile_load`], [`tile_store`],
 //! [`masked_load`], [`masked_store`], [`masked_swap`], [`masked_atomic_accumulate`], [`window_mask`], [`accumulate`],
 //! [`scratch`], [`async_copy`], and [`wait`] stage over both root references and
 //! [`ReferenceView`](ryft_core::ReferenceView)s. A [`KernelExtension`] adds operations specific to a target whose
@@ -216,29 +216,28 @@
 //! host interpretation performs first) takes a `maximum_programs` argument, which bounds the work of enumerating grid
 //! points and of analyzing the cases of carried axes, and is not part of the identity of a kernel. After prefetch
 //! specialization, a parameter is qualified without enumeration at every budget when [`BlockMapping::tiling_axes`]
-//! recognizes its mapping and each grid coordinate supplies at most one block axis. When the grid exceeds
-//! `maximum_programs`, a read-only or read-write parameter also qualifies without enumeration when its mapping starts
-//! are each affine in at most one input (i.e., built from `Constant`, `Add`, and `Mul` without dead instructions) and
-//! its non-atomic mutations leave at most one varying grid axis unseparated, which must then be sequential. For
-//! example, diagonal element starts `(i, i)` with blocks of one element yield `Some(vec![Some(0), Some(0)])`. That
-//! mapping qualifies without enumeration on a read-only input but still requires enumeration on a write-only output,
-//! because both block axes use coordinate `i`. When any parameter requires enumeration, exceeding `maximum_programs`
-//! raises [`KernelInitializationError::QualificationLimit`]. When every parameter qualifies without enumeration, the
-//! grid may exceed `maximum_programs`. The body is also analyzed once for every combination of a first and a later case
-//! of the sequential grid axes that carry a window (refer to [`initialization`]), and a launch with more than one such
-//! case and more cases than `maximum_programs` raises the same error, whatever the size of its grid.
+//! recognizes its mapping and each grid coordinate supplies at most one block axis, or when the parameter is not
+//! write-only, its mapping starts are each affine in at most one input (i.e., built from `Constant`, `Add`, and `Mul`
+//! without dead instructions), and its non-atomic mutations leave at most one varying grid axis unseparated, which must
+//! then be sequential. For example, diagonal element starts `(i, i)` with blocks of one element yield
+//! `Some(vec![Some(0), Some(0)])`. That mapping qualifies without enumeration on a read-only input at every budget,
+//! whereas it requires enumeration on a write-only output because both block axes use coordinate `i`. When any
+//! parameter requires enumeration, exceeding `maximum_programs` raises
+//! [`KernelInitializationError::QualificationLimit`]. When every parameter qualifies without enumeration, the grid may
+//! exceed `maximum_programs`. The body is also analyzed once for every combination of a first and a later case of the
+//! sequential grid axes that carry a window (refer to [`initialization`]), and a launch with more than one such case
+//! and more cases than `maximum_programs` raises the same error, whatever the size of its grid.
 //!
 //! Execution has separate bounds. [`KernelDefinition::interpret`], which the [`kernel`](ryft_macros::kernel)
 //! callable uses for host arrays and which ordinary [`Program::interpret`](ryft_core::Program::interpret) of a
 //! [`KernelCallOperation`] uses with [`DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS`], replays every grid point
-//! without a step limit, because kernel bodies admit only bounded loops. [`KernelDefinition::interpret_with_limits`],
-//! [`KernelDefinition::interpret_with_options`], and [`KernelDefinition::interpret_with_trace`] cap the number of grid
-//! points before qualification, whether or not a parameter is enumerated, and they cap the replay steps (i.e.,
-//! operation bindings and region entries) of the whole invocation. The schedule explorers
-//! [`KernelDefinition::interpret_interleavings`] and [`KernelDefinition::interpret_random_interleavings`] apply the
-//! same cap on grid points, compute the exact replay steps of one interleaving and check them against the step cap
-//! before any interleaving runs, and either bound the exhaustive count of interleavings or sample a requested number
-//! of schedules deterministically.
+//! without a step limit, because kernel bodies admit only bounded loops. [`KernelDefinition::interpret_with_options`]
+//! and [`KernelDefinition::interpret_with_trace`] cap the number of grid points before qualification, whether or not a
+//! parameter is enumerated, and optionally cap the replay steps (i.e., operation bindings and region entries) of the
+//! whole invocation. The schedule explorers [`KernelDefinition::interpret_interleavings`] and
+//! [`KernelDefinition::interpret_random_interleavings`] apply the same cap on grid points, compute the exact replay
+//! steps of one interleaving and check them against any step cap before any interleaving runs, and either bound the
+//! exhaustive count of interleavings or sample a requested number of schedules deterministically.
 //!
 //! # Transforms, Identity, and Debugging
 //!
@@ -279,20 +278,19 @@ pub mod validation;
 
 pub use authoring::{
     KernelCall, KernelCallContext, KernelCallFamily, KernelFill, KernelReferenceTarget, MappingExpression,
-    ParameterWindow, accumulate, async_copy, call_kernel_in, compare_dimension, dot, dynamic_tile_store, for_loop,
-    full, iota, mapped_call, masked_atomic_accumulate, masked_load, masked_load_or, masked_store, masked_swap, ones,
-    reference_slice, scratch, tile_load, wait, whole_array_parameter, window_mask, zeros,
+    ParameterWindow, accumulate, async_copy, call_kernel_in, compare_dimension, dot, for_loop, full, iota, mapped_call,
+    masked_atomic_accumulate, masked_load, masked_load_or, masked_store, masked_swap, ones, reference_slice, scratch,
+    tile_load, tile_store, validate_kernel_call, wait, whole_array_parameter, window_mask, zeros,
 };
 pub use calls::{
-    KERNEL_CALL_OPERATION_NAME, KERNEL_KEY_VERSION, KernelCallOperation, KernelCallOperationKey, KernelDefinition,
-    KernelError, KernelParameter, KernelParameterAlias, KernelParameterKey, KernelTracer,
-    SerializedKernelCallOperation, SerializedKernelParameter,
+    KERNEL_CALL_OPERATION_NAME, KernelCallOperation, KernelCallOperationKey, KernelDefinition, KernelError,
+    KernelParameter, KernelTracer,
 };
 pub use compilation::{
     KernelAdmissionError, KernelCompilationError, KernelCompiler, KernelSchedule, VerifiedKernel,
     lowering_sources_sha256,
 };
-pub use grids::{Grid, GridAxis, GridError, GridExecution, GridPoints, SerializedGridAxis};
+pub use grids::{Grid, GridAxis, GridError, GridExecution, GridPoints};
 pub use indexing::{
     TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, TileLoadOperation, TileLoadWindowError, TileStoreOperation,
 };
@@ -314,8 +312,8 @@ pub use operations::{
     NoKernelExtension, SerializedKernelOperation,
 };
 pub use scheduling::{KernelInterleaving, KernelSchedulingError};
-pub use serialization::{KernelSerializationError, KernelSource};
-pub use transforms::KernelTransformError;
+pub use serialization::{KERNEL_KEY_VERSION, KERNEL_SOURCE_VERSION, KernelSerializationError, KernelSource};
+pub use transforms::{KernelTransformError, PreparedKernelBatch, prepare_batched_inputs};
 pub use validation::{
     KernelBoundaryContract, KernelParameterAccess, KernelParameterSummary, KernelReferenceOperation,
     KernelReferenceSummary, KernelSwapLowering, KernelValidationError, validate_kernel_body,
@@ -323,10 +321,13 @@ pub use validation::{
 
 /// Macro support re-exports used by the code that [`kernel`](ryft_macros::kernel) generates, which are not public API.
 /// The generated code needs the core crate at a path derived from the kernel namespace, because a procedural attribute
-/// cannot see which path its caller uses to reach other crates. Generated `definition` functions also call the checked
-/// shape metadata helpers (i.e., [`static_extent`](authoring::static_extent) and
-/// [`shape_div_ceil`](authoring::shape_div_ceil)) and the tiled kernel call constructor
-/// [`tiled_call`](authoring::tiled_call) re-exported here, which exist only for that generated code.
+/// cannot see which path its caller uses to reach other crates. Generated callables and `definition` functions also
+/// call the checked shape metadata helpers (i.e., [`static_extent`](authoring::static_extent),
+/// [`shape_div_ceil`](authoring::shape_div_ceil), and [`shape_arithmetic`](authoring::shape_arithmetic)), the tiled
+/// kernel call constructor [`tiled_call`](authoring::tiled_call), and the unsuffixed scalar literal helpers (i.e.,
+/// [`ScalarLiteral`](authoring::ScalarLiteral), [`scalar_literal_for_type`](authoring::scalar_literal_for_type), and
+/// [`scalar_literal_for_data_type`](authoring::scalar_literal_for_data_type)) re-exported here, which exist only for
+/// that generated code.
 #[doc(hidden)]
 pub mod __private {
     pub use ryft_core as core;

@@ -573,7 +573,7 @@ impl FusedIterator for GridPoints {}
 /// Wire representation of one [`GridAxis`] in a serialized [`Grid`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SerializedGridAxis {
+pub(crate) struct SerializedGridAxis {
     /// Extent of the axis.
     extent: SerializedDimension,
 

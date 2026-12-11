@@ -1,10 +1,12 @@
 //! Kernel operation families over the canonical array, dimension, and reference universe.
 //!
-//! A kernel body is an ordinary program whose instructions are [`KernelOperation`]s. This family embeds the portable
-//! [`ArrayIrOperation`] family without copying its primitive variants or redefining their semantics, and adds the
-//! operations that this crate owns (i.e., kernel calls, scratch storage, tile loads and stores, masked accesses, window
-//! masks, and asynchronous copies). Every variant uses [`ArrayIrType`] and retains the effects, reference identities,
-//! region contracts, and diagnostics of its payload.
+//! A kernel body is an ordinary [`Program`](ryft_core::Program) whose instructions are [`KernelOperation`]s. This
+//! family embeds the portable [`ArrayIrOperation`] family without copying its primitive variants or redefining their
+//! semantics, and adds the operations that this crate owns (i.e., [`KernelCallOperation`], [`ScratchOperation`],
+//! [`TileLoadOperation`], [`TileStoreOperation`], [`AsyncCopyOperation`], [`WaitOperation`], [`MaskedLoadOperation`],
+//! [`MaskedStoreOperation`], [`MaskedSwapOperation`], [`MaskedAtomicAddUpdateOperation`], and
+//! [`WindowMaskOperation`]). Every variant uses [`ArrayIrType`] and retains the [`Effects`](ryft_core::Effects),
+//! reference identities, region contracts, and diagnostics of its payload.
 //!
 //! # Extensions
 //!
@@ -18,14 +20,13 @@
 //!
 //! # Conversions and Projections
 //!
-//! Canonical payloads convert into the portable variant through `From` implementations that reuse their array IR
+//! Canonical payloads convert into the portable variant through [`From`] implementations that reuse their array IR
 //! conversions, and the payloads that this crate owns convert into their own variants. The family also implements the
-//! payload projection, collective, and lockstep contracts of `ryft-core`, in which only the portable variant can be a
+//! [payload projection](ryft_core::OperationPayloadProjection), [collective](ryft_core::CollectiveOperation), and
+//! [lockstep](ryft_core::LockstepOperation) contracts of `ryft-core`, in which only the portable variant can be a
 //! collective or have a lockstep rule, and an extension payload is never consulted.
 
 use std::fmt::{Display, Formatter};
-
-use serde::{Deserialize, Serialize};
 
 use ryft_core::programs::serialization::{
     SerializableOperation, SerializableReferenceTransform, SerializationDecoder, SerializationEncoder,
@@ -33,27 +34,33 @@ use ryft_core::programs::serialization::{
 };
 use ryft_core::{
     AddOperation, Array, ArrayIrOperation, ArrayIrOperationKey, ArrayIrType, ArrayIrValue, ArrayOperation,
-    ArrayReferenceTransform, ArrayType, AssertOperation, CastOperation, CompareOperation, ConcatenateOperation,
-    ConditionOperation, ConstantOperation, Context, CustomCallOperation, DimensionAddOperation, DimensionDivOperation,
+    ArrayReferenceTransform, ArrayType, AssertOperation, AttachedRegions, CallOperation, CastOperation,
+    CompareOperation, CompositeOperation, CompositeTransposeOperation, ConcatenateOperation, ConditionOperation,
+    ConstantOperation, Context, CustomCallOperation, DimensionAddOperation, DimensionDivOperation,
     DimensionFromScalarOperation, DimensionMaxOperation, DimensionMinOperation, DimensionMulOperation,
     DimensionOperation, DimensionPowOperation, DimensionRemOperation, DimensionSizeOperation, DimensionSubOperation,
     DimensionToScalarOperation, DimensionType, DimensionValue, DimensionVariable, Domain, DynamicBroadcastOperation,
     DynamicReshapeOperation, DynamicSliceOperation, FillLikeOperation, InterpretableOperation, InterpretationDriver,
-    IotaLikeOperation, IotaOperation, OneLikeOperation, OneOperation, Operation, OperationProjection,
-    OperationProvider, PadOperation, PartialEvaluationContext, PartialEvaluationDriver, PartialEvaluationValue,
-    PartiallyEvaluatableOperation, ProgramError, ReferenceAccessDescriptor, ReferenceAccessOperation,
-    ReferenceAddUpdateOperation, ReferenceAtomicAddUpdateOperation, ReferenceDischargeContext,
-    ReferenceDischargeDriver, ReferenceDischargePolicy, ReferenceDischargeValue, ReferenceDischargeableOperation,
-    ReferenceFreezeOperation, ReferenceNewOperation, ReferenceReadOperation, ReferenceSwapOperation,
-    ReferenceWriteOperation, RegionInterface, ResidualDemandSplit, RngBitGeneratorOperation, SaturatingSubOperation,
-    ScanOperation, SelectOperation, SemanticKeyEncoder, SemanticKeyOperation, SerializedArrayIrOperation,
-    TracingContext, TypeError, Typed, WhileOperation, ZeroLikeOperation, ZeroOperation,
+    IotaLikeOperation, IotaOperation, LiftedCustomRules, LinearCallOperation, MAX_DIMENSION_EXTENT, OneLikeOperation,
+    OneOperation, Operation, OperationProjection, OperationProvider, PadOperation, ParallelAllGatherOperation,
+    ParallelAllToAllOperation, ParallelBroadcastOperation, ParallelCastOperation, ParallelPermuteOperation,
+    ParallelRaggedAllToAllOperation, ParallelSumScatterOperation, ParallelVaryOperation, PartialEvaluationContext,
+    PartialEvaluationDriver, PartialEvaluationValue, PartiallyEvaluatableOperation, PrintOperation, ProgramError,
+    ReferenceAccessDescriptor, ReferenceAccessOperation, ReferenceAddUpdateOperation,
+    ReferenceAtomicAddUpdateOperation, ReferenceDischargeContext, ReferenceDischargeDriver, ReferenceDischargePolicy,
+    ReferenceDischargeValue, ReferenceDischargeableOperation, ReferenceFreezeOperation, ReferenceNewOperation,
+    ReferenceReadOperation, ReferenceSwapOperation, ReferenceWriteOperation, RegionInterface, RegionRef,
+    RematerializeOperation, ResidualDemandSplit, RngBitGeneratorOperation, SaturatingSubOperation, ScanOperation,
+    SelectOperation, SemanticKeyEncoder, SemanticKeyOperation, SerializedArrayIrOperation, ShardMapOperation,
+    StopGradientOperation, TagOperation, TracingContext, TypeError, Typed, WhileOperation, ZeroLikeOperation,
+    ZeroOperation,
 };
 use ryft_macros::Operation;
+use serde::{Deserialize, Serialize};
 
-use crate::authoring::verify_kernel_call;
+use crate::authoring::validate_kernel_call;
 use crate::calls::{KernelCallOperation, KernelCallOperationKey, KernelDefinition};
-use crate::indexing::{TileLoadOperation, TileStoreOperation};
+use crate::indexing::{TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, TileLoadOperation, TileStoreOperation};
 use crate::memory::{
     AsyncCopyOperation, MaskedAtomicAddUpdateOperation, MaskedLoadOperation, MaskedStoreOperation, MaskedSwapOperation,
     ScratchOperation, SerializedScratchOperation, WaitOperation, WindowMaskOperation,
@@ -124,29 +131,41 @@ pub struct KernelCompletionProtocol {
 impl KernelCompletionProtocol {
     /// Creates a protocol named `name` whose tokens may be committed any number of times, including none, before
     /// their wait.
+    #[inline]
     pub const fn new(name: &'static str) -> Self {
         Self { name, requires_commit: false }
     }
 
     /// Returns this protocol with the requirement that exactly one commit precede the wait of each token.
+    #[inline]
     pub const fn with_required_commit(self) -> Self {
         Self { requires_commit: true, ..self }
     }
 
     /// Returns the name of this protocol.
+    #[inline]
     pub const fn name(&self) -> &'static str {
         self.name
     }
 
     /// Returns whether exactly one commit must precede the wait of each token of this protocol.
+    #[inline]
     pub const fn requires_commit(&self) -> bool {
         self.requires_commit
     }
 }
 
 impl Default for KernelCompletionProtocol {
+    #[inline]
     fn default() -> Self {
         Self::new("extension")
+    }
+}
+
+impl Display for KernelCompletionProtocol {
+    #[inline]
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.name)
     }
 }
 
@@ -155,7 +174,7 @@ impl Default for KernelCompletionProtocol {
 /// Implementations are trusted semantic contracts, not target admission. A compiler must still validate the exact
 /// architecture, instruction capabilities, and resource requirements before compiling an extension. Extensions are
 /// `'static` so that kernel interpretation can attach regions of any lifetime to the extended kernel operations
-/// through [`AttachedRegions`](ryft_core::AttachedRegions).
+/// through [`AttachedRegions`].
 pub trait KernelExtension:
     'static + ReferenceAccessOperation<Type = ArrayIrType, Transform = ArrayReferenceTransform>
 {
@@ -184,11 +203,10 @@ pub trait KernelExtension:
     /// completes a portable copy and a [`WaitOperation`] never completes an extension token.
     ///
     /// The default is [`KernelCompletionProtocol::default`] for every operation of the extension family, which admits
-    /// any number of commits, including none. This keeps every pairing of an extension producer with an extension
-    /// commit or wait that was admitted before protocols existed, and it rejects only the pairings with portable
-    /// copies, whose deferred state an extension operation cannot complete. An extension that has more than one
-    /// asynchronous protocol, or a protocol that requires a commit, must override this function for all of its
-    /// asynchronous, commit, and wait operations.
+    /// any number of commits, including none. That pairs every extension producer with every extension commit or wait
+    /// by default while rejecting pairings with portable copies, whose deferred state an extension operation cannot
+    /// complete. An extension that has more than one asynchronous protocol, or a protocol that requires a commit, must
+    /// override this function for all of its asynchronous, commit, and wait operations.
     fn completion_protocol(&self) -> KernelCompletionProtocol {
         KernelCompletionProtocol::default()
     }
@@ -197,7 +215,7 @@ pub trait KernelExtension:
     /// when no bound is known.
     ///
     /// A replay step is an operation binding or a region entry, as counted by
-    /// [`KernelDefinition::interpret_with_limits`]. The bound covers the binding of this operation and every binding
+    /// [`KernelDefinition::interpret_with_options`]. The bound covers the binding of this operation and every binding
     /// and region entry that its interpretation rule performs through its interpretation driver, including those of
     /// the operations that it binds, so it is at least 1. It also covers a binding that fails after its rule bound
     /// further operations (e.g., to produce a diagnostic), because otherwise such an order would exhaust its planned
@@ -219,6 +237,11 @@ pub trait KernelExtension:
     /// records their bounds, so equal identities receive equal indices, including identities that appear nowhere
     /// else in the kernel. Unsupported payloads fail explicitly, and implementing this function does not enable
     /// source deserialization.
+    ///
+    /// # Parameters
+    ///
+    ///   - `identity`: Assigns a zero-based canonical index within the enclosing kernel to each [`DimensionVariable`]
+    ///     that this operation's payload references.
     ///
     /// # Errors
     ///
@@ -314,16 +337,18 @@ impl KernelExtension for NoKernelExtension {
 /// diagnostics. The extension has no implicit conversion into portable operations and no fallback interpretation.
 /// Construct an extension explicitly with [`KernelOperation::Extension`]. Backend selection is not stored here.
 ///
-/// The `Operation` contract, reference access layout, interpretation, payload projection, collective and lockstep
+/// The [`Operation`] contract, reference access layout, interpretation, payload projection, collective and lockstep
 /// contracts, guard provider, and payload conversions are derived through `#[derive(Operation)]`, which treats
 /// [`Portable`](Self::Portable) as a nested operation family of the same type universe (i.e., `#[ryft(family)]`), so
 /// that payload projection and guard provision delegate through it.
 ///
-/// Partial evaluation delegates portable operations to their array IR rules and specializes concrete manual-invariant
-/// scalar prefetch inputs on kernel calls. It keeps target extensions and operations that must run inside a kernel call
-/// residual. It folds or residualizes direct kernel memory operations according to the active reference placement.
-/// Outer reference discharge passes [`Call`](Self::Call) through with pure outer array inputs and its local body
-/// references intact, while rejecting bare kernel body operations outside their owning call.
+/// Partial evaluation delegates portable operations to their array IR rules, folding or residualizing portable
+/// [`CallOperation`]s whole while sharing their callee regions through [`AttachedRegions::Callees`] and clearing their
+/// function meshes under staged parents, and specializes concrete scalar prefetch inputs that do not vary across manual
+/// mesh axes on kernel calls. It keeps target extensions and operations that must run inside a kernel call residual,
+/// and it folds or residualizes direct kernel memory operations according to the active reference placement. Outer
+/// reference discharge passes [`Call`](Self::Call) through with pure outer value inputs and its local body references
+/// intact, and rejects all other kernel operations outside their owning call.
 // Keep `Portable` inline so that pattern matching across kernel passes and backends stays direct and allocation-free.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Operation)]
@@ -376,6 +401,14 @@ pub enum KernelOperation<Extension: Operation<Type = ArrayIrType> = NoKernelExte
     Extension(Extension),
 }
 
+impl KernelOperation<NoKernelExtension> {
+    /// Widens the uninhabited extension parameter of this portable kernel operation to `Extension`.
+    #[inline]
+    pub fn with_extension<Extension: Operation<Type = ArrayIrType>>(self) -> KernelOperation<Extension> {
+        self.map_extension(|extension| match extension {}).unwrap()
+    }
+}
+
 impl<Extension: Operation<Type = ArrayIrType>> KernelOperation<Extension> {
     /// Converts only the extension payload that the adapter owns, preserving every canonical portable and kernel
     /// operation unchanged. The conversion can reject an extension family unavailable to the destination execution
@@ -385,6 +418,7 @@ impl<Extension: Operation<Type = ArrayIrType>> KernelOperation<Extension> {
     ///
     /// Returns the [`ProgramError`] produced by `map` when this operation is [`Self::Extension`] and the conversion
     /// rejects its payload.
+    #[inline]
     pub fn map_extension<Other: Operation<Type = ArrayIrType>>(
         self,
         map: impl FnOnce(Extension) -> Result<Other, ProgramError>,
@@ -407,10 +441,11 @@ impl<Extension: Operation<Type = ArrayIrType>> KernelOperation<Extension> {
     }
 }
 
-impl<Extension: Operation<Type = ArrayIrType>, C: Context<Type = ArrayIrType>, P: ReferenceDischargePolicy<C>>
-    ReferenceDischargeableOperation<C, P> for KernelOperation<Extension>
+impl<Extension: Operation<Type = ArrayIrType>, C, P> ReferenceDischargeableOperation<C, P>
+    for KernelOperation<Extension>
 where
-    Self: Into<C::Operation>,
+    C: Context<Type = ArrayIrType, Operation: From<Self>>,
+    P: ReferenceDischargePolicy<C>,
 {
     fn discharge_references<D: ReferenceDischargeDriver<C, P>>(
         &self,
@@ -450,31 +485,13 @@ where
     ) -> Result<Vec<PartialEvaluationValue<C::Value>>, ProgramError> {
         match self {
             Self::Portable(operation) => match operation {
+                ArrayIrOperation::Zero(_) | ArrayIrOperation::One(_) | ArrayIrOperation::Iota(_) => {
+                    context.fold_or_residualize(self.clone(), driver.region_programs(), inputs, None)
+                }
                 ArrayIrOperation::Array(operation) => {
                     operation.partially_evaluate_member(self.clone(), context, driver, inputs)
                 }
-                ArrayIrOperation::Compare(operation) => operation.partially_evaluate(context, driver, inputs),
-                ArrayIrOperation::Reshape(operation) => operation.partially_evaluate(context, driver, inputs),
-                ArrayIrOperation::Broadcast(operation) => operation.partially_evaluate(context, driver, inputs),
-                ArrayIrOperation::Pad(operation) => operation.partially_evaluate(context, driver, inputs),
-                ArrayIrOperation::Concatenate(operation) => operation.partially_evaluate(context, driver, inputs),
-                ArrayIrOperation::DynamicSlice(operation) => operation.partially_evaluate(context, driver, inputs),
-                ArrayIrOperation::Condition(operation) => operation.partially_evaluate(context, driver, inputs),
-                ArrayIrOperation::While(operation) => operation.partially_evaluate(context, driver, inputs),
-                ArrayIrOperation::Scan(operation) => operation.partially_evaluate(context, driver, inputs),
-                ArrayIrOperation::Assert(operation) => operation.partially_evaluate(context, driver, inputs),
-                ArrayIrOperation::Guard(operation) => {
-                    operation.infer_output_types(
-                        &inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>(),
-                        &driver.region_interfaces(),
-                    )?;
-                    context.fold_or_residualize(self.clone(), Vec::new(), inputs, None)
-                }
-                ArrayIrOperation::Cast(operation) => operation.partially_evaluate(context, driver, inputs),
-                ArrayIrOperation::Zero(_)
-                | ArrayIrOperation::One(_)
-                | ArrayIrOperation::Iota(_)
-                | ArrayIrOperation::Dimension(_)
+                ArrayIrOperation::Dimension(_)
                 | ArrayIrOperation::DimensionSize(_)
                 | ArrayIrOperation::DimensionFromScalar(_)
                 | ArrayIrOperation::DimensionToScalar(_)
@@ -488,22 +505,65 @@ where
                 | ArrayIrOperation::ParallelAllGather(_)
                 | ArrayIrOperation::ParallelSumScatter(_)
                 | ArrayIrOperation::ParallelAllToAll(_)
-                | ArrayIrOperation::ParallelRaggedAllToAll(_)
-                | ArrayIrOperation::ShardMap(_)
-                | ArrayIrOperation::Rematerialize(_)
-                | ArrayIrOperation::LinearCall(_)
-                | ArrayIrOperation::Call(_)
-                | ArrayIrOperation::RngBitGenerator(_)
-                | ArrayIrOperation::CustomCall(_)
-                | ArrayIrOperation::Composite(_)
-                | ArrayIrOperation::CompositeTranspose(_)
-                | ArrayIrOperation::LiftedComposite(_)
-                | ArrayIrOperation::LiftedCompositeTranspose(_) => {
+                | ArrayIrOperation::ParallelRaggedAllToAll(_) => {
+                    context.fold_or_residualize(self.clone(), driver.region_programs(), inputs, None)
+                }
+                ArrayIrOperation::Compare(operation) => operation.partially_evaluate(context, driver, inputs),
+                ArrayIrOperation::Reshape(operation) => operation.partially_evaluate(context, driver, inputs),
+                ArrayIrOperation::Broadcast(operation) => operation.partially_evaluate(context, driver, inputs),
+                ArrayIrOperation::Pad(operation) => operation.partially_evaluate(context, driver, inputs),
+                ArrayIrOperation::Concatenate(operation) => operation.partially_evaluate(context, driver, inputs),
+                ArrayIrOperation::DynamicSlice(operation) => operation.partially_evaluate(context, driver, inputs),
+                ArrayIrOperation::ShardMap(operation) => operation.partially_evaluate(context, driver, inputs),
+                ArrayIrOperation::Condition(operation) => operation.partially_evaluate(context, driver, inputs),
+                ArrayIrOperation::While(operation) => operation.partially_evaluate(context, driver, inputs),
+                ArrayIrOperation::Scan(operation) => operation.partially_evaluate(context, driver, inputs),
+                ArrayIrOperation::Rematerialize(operation) => operation.partially_evaluate(context, driver, inputs),
+                ArrayIrOperation::LinearCall(_) => {
+                    context.fold_or_residualize(self.clone(), driver.region_programs(), inputs, None)
+                }
+                ArrayIrOperation::Call(operation) => {
+                    let callees = driver.regions().map(RegionRef::to_shared_program).collect::<Vec<_>>();
+                    let operation =
+                        if context.parent().is_eager() { operation.clone() } else { operation.without_function_mesh() };
+                    context.fold_or_residualize(
+                        Self::Portable(ArrayIrOperation::Call(operation)),
+                        AttachedRegions::Callees(&callees),
+                        inputs,
+                        None,
+                    )
+                }
+                ArrayIrOperation::RngBitGenerator(_) => {
+                    context.fold_or_residualize(self.clone(), driver.region_programs(), inputs, None)
+                }
+                ArrayIrOperation::Assert(operation) => operation.partially_evaluate(context, driver, inputs),
+                ArrayIrOperation::Guard(operation) => {
+                    operation.infer_output_types(
+                        &inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>(),
+                        &driver.region_interfaces(),
+                    )?;
+                    context.fold_or_residualize(self.clone(), Vec::new(), inputs, None)
+                }
+                ArrayIrOperation::Cast(operation) => operation.partially_evaluate(context, driver, inputs),
+                ArrayIrOperation::CustomCall(_) => {
+                    context.fold_or_residualize(self.clone(), driver.region_programs(), inputs, None)
+                }
+                ArrayIrOperation::Composite(_) => {
+                    let callees = driver.regions().map(RegionRef::to_shared_program).collect::<Vec<_>>();
+                    context.fold_or_residualize(self.clone(), AttachedRegions::Callees(&callees), inputs, None)
+                }
+                ArrayIrOperation::CompositeTranspose(_) => {
+                    context.fold_or_residualize(self.clone(), driver.region_programs(), inputs, None)
+                }
+                ArrayIrOperation::LiftedComposite(_) => {
+                    let callees = driver.regions().map(RegionRef::to_shared_program).collect::<Vec<_>>();
+                    context.fold_or_residualize(self.clone(), AttachedRegions::Callees(&callees), inputs, None)
+                }
+                ArrayIrOperation::LiftedCompositeTranspose(_) => {
                     context.fold_or_residualize(self.clone(), driver.region_programs(), inputs, None)
                 }
             },
             Self::Call(call) => {
-                let regions = driver.region_programs();
                 // The inputs are validated against the original call signature first, because the trailing scalar
                 // prefetch values are split off by position.
                 let input_types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
@@ -518,7 +578,7 @@ where
                 // program order when the residual program runs.
                 if !call.prefetch_types().is_empty() && context.can_fold_effects(call.mapping_program_effects()) {
                     let remaining = inputs.len() - call.prefetch_types().len();
-                    let prefetch_is_manual_invariant = input_types[remaining..].iter().all(|input_type| {
+                    let prefetch_does_not_vary_manually = input_types[remaining..].iter().all(|input_type| {
                         matches!(
                             input_type,
                             ArrayIrType::Array(array_type)
@@ -527,7 +587,7 @@ where
                                     .is_none_or(|sharding| sharding.varying_manual_axes().is_empty()),
                         )
                     });
-                    if prefetch_is_manual_invariant {
+                    if prefetch_does_not_vary_manually {
                         let values = inputs[remaining..]
                             .iter()
                             .map(|input| match context.parent().resolve(input.as_known()?).into_constant()? {
@@ -547,45 +607,55 @@ where
                                 })
                                 .collect::<Result<Vec<_>, _>>()?;
                             let definition = KernelDefinition::new(call.clone(), driver.region(0)?.to_program())
-                                .and_then(|definition| definition.specialize_prefetch(&values))
                                 .map_err(ProgramError::custom)?;
-
-                            // The placement of a prefetched value can contribute to the placement of the results (e.g.,
-                            // variation along a manual mesh axis), which the specialized call no longer receives. The
-                            // original call then remains residual, so that its results keep the types inferred from all
-                            // of its inputs. The original call also remains when the specialized definition fails
-                            // qualification, because the specialized call drops the prefetch conversions and with them
-                            // the assertion that keeps that failure observable when the results are unused. Every
-                            // specialized call that staging accepts replaces the original one. That includes a call
-                            // whose qualification exceeds the default budget and a launch with a dynamic grid, because
-                            // each declares its own assertion for the qualification that its consumer still performs.
-                            if definition
-                                .operation()
-                                .output_types_for(&input_types[..remaining])
-                                .is_ok_and(|specialized| specialized == output_types)
-                                && verify_kernel_call(&definition).is_ok()
-                            {
-                                return context.residualize(
-                                    Self::Call(definition.operation().clone()),
-                                    vec![definition.body().clone()],
-                                    &inputs[..remaining],
-                                );
+                            match definition.specialize_prefetch(&values) {
+                                Ok(definition) => {
+                                    // The placement of a prefetched value can contribute to the placement of the
+                                    // results (e.g., variation along a manual mesh axis), which the specialized call
+                                    // no longer receives. The original call then remains residual, so that its results
+                                    // keep the types inferred from all of its inputs. The original call also remains
+                                    // when the specialized definition fails qualification, because the specialized call
+                                    // drops the prefetch conversions and with them the assertion that keeps that
+                                    // failure observable when the results are unused. Every specialized call that
+                                    // staging accepts replaces the original one. That includes a call whose
+                                    // qualification exceeds the default budget and a launch with a dynamic grid,
+                                    // because each declares its own assertion for the qualification that its consumer
+                                    // still performs.
+                                    if definition
+                                        .operation()
+                                        .output_types_for(&input_types[..remaining])
+                                        .is_ok_and(|specialized| specialized == output_types)
+                                        && validate_kernel_call(&definition).is_ok()
+                                    {
+                                        return context.residualize(
+                                            Self::Call(definition.operation().clone()),
+                                            vec![definition.body().clone()],
+                                            &inputs[..remaining],
+                                        );
+                                    }
+                                }
+                                Err(error) if context.parent().is_eager() => {
+                                    return Err(ProgramError::custom(error));
+                                }
+                                // Under a staging parent, leave the unspecialized call residual so runtime assertions
+                                // in untaken branches remain staged instead of aborting partitioning at trace time.
+                                Err(_) => {}
                             }
                         }
                     }
                 }
-                context.residualize(self.clone(), regions, inputs)
-            }
-            Self::Scratch(_) | Self::AsyncCopy(_) | Self::Wait(_) | Self::WindowMask(_) | Self::Extension(_) => {
                 context.residualize(self.clone(), driver.region_programs(), inputs)
             }
-            Self::TileLoad(_)
-            | Self::TileStore(_)
-            | Self::MaskedLoad(_)
-            | Self::MaskedStore(_)
-            | Self::MaskedSwap(_)
-            | Self::MaskedAtomicAddUpdate(_) => {
+            Self::Scratch(_) => context.residualize(self.clone(), driver.region_programs(), inputs),
+            Self::TileLoad(_) | Self::TileStore(_) => {
                 context.fold_or_residualize(self.clone(), driver.region_programs(), inputs, None)
+            }
+            Self::AsyncCopy(_) | Self::Wait(_) => context.residualize(self.clone(), driver.region_programs(), inputs),
+            Self::MaskedLoad(_) | Self::MaskedStore(_) | Self::MaskedSwap(_) | Self::MaskedAtomicAddUpdate(_) => {
+                context.fold_or_residualize(self.clone(), driver.region_programs(), inputs, None)
+            }
+            Self::WindowMask(_) | Self::Extension(_) => {
+                context.residualize(self.clone(), driver.region_programs(), inputs)
             }
         }
     }
@@ -645,7 +715,7 @@ impl<Extension: Operation<Type = ArrayIrType>> OperationProjection<DimensionType
 /// Implements an operation provider on [`KernelOperation`] by delegating to [`ArrayIrOperation`].
 macro_rules! kernel_operation_provider {
     // Delegates provider selection and validation to the embedded array IR family and wraps the result in `Portable`.
-    ($request:ty) => {
+    ($request:ty $(,)?) => {
         impl<Extension: Operation<Type = ArrayIrType>> OperationProvider<ArrayIrType, $request>
             for KernelOperation<Extension>
         {
@@ -669,8 +739,9 @@ kernel_operation_provider!(AddOperation<ArrayIrType>);
 /// Implements the lift of one canonical payload into the portable variant of the kernel operation family.
 macro_rules! kernel_operation_from {
     // Lifts the payload through its existing array IR conversion, which preserves its normalization.
-    ($operation:ty) => {
+    ($operation:ty $(,)?) => {
         impl<Extension: Operation<Type = ArrayIrType>> From<$operation> for KernelOperation<Extension> {
+            #[inline]
             fn from(operation: $operation) -> Self {
                 Self::Portable(operation.into())
             }
@@ -686,6 +757,9 @@ kernel_operation_from!(FillLikeOperation<ArrayIrType>);
 kernel_operation_from!(IotaOperation<ArrayType>);
 kernel_operation_from!(IotaLikeOperation<ArrayIrType>);
 kernel_operation_from!(ArrayOperation<Array>);
+kernel_operation_from!(AddOperation<ArrayType>);
+kernel_operation_from!(PadOperation<ArrayType>);
+kernel_operation_from!(ConcatenateOperation<ArrayType>);
 kernel_operation_from!(DimensionOperation<DimensionValue>);
 kernel_operation_from!(ConstantOperation<DimensionValue>);
 kernel_operation_from!(DimensionMaxOperation);
@@ -707,6 +781,14 @@ kernel_operation_from!(ReferenceSwapOperation<ArrayType, ArrayIrType, ArrayRefer
 kernel_operation_from!(ReferenceAddUpdateOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>);
 kernel_operation_from!(ReferenceAtomicAddUpdateOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>);
 kernel_operation_from!(ReferenceFreezeOperation<ArrayType, ArrayIrType>);
+kernel_operation_from!(ParallelVaryOperation);
+kernel_operation_from!(ParallelCastOperation);
+kernel_operation_from!(ParallelAllGatherOperation);
+kernel_operation_from!(ParallelSumScatterOperation);
+kernel_operation_from!(ParallelPermuteOperation);
+kernel_operation_from!(ParallelBroadcastOperation);
+kernel_operation_from!(ParallelAllToAllOperation);
+kernel_operation_from!(ParallelRaggedAllToAllOperation);
 kernel_operation_from!(CompareOperation<ArrayIrType>);
 kernel_operation_from!(SelectOperation<ArrayIrType>);
 kernel_operation_from!(DynamicReshapeOperation);
@@ -714,53 +796,32 @@ kernel_operation_from!(DynamicBroadcastOperation);
 kernel_operation_from!(PadOperation<ArrayIrType>);
 kernel_operation_from!(ConcatenateOperation<ArrayIrType>);
 kernel_operation_from!(DynamicSliceOperation<ArrayIrType>);
+kernel_operation_from!(ShardMapOperation);
 kernel_operation_from!(ConditionOperation<ArrayIrType>);
 kernel_operation_from!(WhileOperation<ArrayIrType>);
 kernel_operation_from!(ScanOperation<ArrayIrType>);
+kernel_operation_from!(StopGradientOperation<ArrayIrType>);
+kernel_operation_from!(TagOperation<ArrayIrType>);
+kernel_operation_from!(RematerializeOperation<ArrayIrType>);
+kernel_operation_from!(LinearCallOperation<ArrayIrType>);
+kernel_operation_from!(CallOperation<ArrayIrType>);
 kernel_operation_from!(RngBitGeneratorOperation<ArrayIrType>);
+kernel_operation_from!(PrintOperation<ArrayIrType>);
 kernel_operation_from!(AssertOperation<ArrayIrType>);
 kernel_operation_from!(CastOperation<ArrayIrType>);
 kernel_operation_from!(CustomCallOperation);
-
-/// Checked wire representation of [`KernelOperation`] payloads.
-// Keep `Portable` inline to mirror `KernelOperation` and avoid per-instruction heap allocation on decode.
-#[allow(clippy::large_enum_variant)]
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub enum SerializedKernelOperation {
-    /// [`KernelOperation::Portable`], holding its [`SerializedArrayIrOperation`] payload.
-    Portable(SerializedArrayIrOperation),
-
-    /// [`ScratchOperation`].
-    Scratch(SerializedScratchOperation),
-
-    /// [`TileLoadOperation`], whose source transforms are stored on the enclosing instruction.
-    TileLoad(TileLoadOperation),
-
-    /// [`TileStoreOperation`], whose destination transforms are stored on the enclosing instruction.
-    TileStore(TileStoreOperation),
-
-    /// [`AsyncCopyOperation`], whose source and destination access paths are stored on the enclosing instruction.
-    AsyncCopy,
-
-    /// [`WaitOperation`], whose consumed token access path is stored on the enclosing instruction.
-    Wait,
-
-    /// [`MaskedLoadOperation`], whose access path is stored on the enclosing instruction.
-    MaskedLoad,
-
-    /// [`MaskedStoreOperation`], whose access path is stored on the enclosing instruction.
-    MaskedStore,
-
-    /// [`MaskedSwapOperation`], whose access path is stored on the enclosing instruction.
-    MaskedSwap,
-
-    /// [`MaskedAtomicAddUpdateOperation`], whose access path is stored on the enclosing instruction.
-    MaskedAtomicAddUpdate,
-
-    /// [`WindowMaskOperation`].
-    WindowMask(WindowMaskOperation),
-}
+kernel_operation_from!(CompositeOperation<ArrayIrValue<Array>, ArrayIrOperation<Array>>);
+kernel_operation_from!(CompositeTransposeOperation<ArrayIrValue<Array>, ArrayIrOperation<Array>>);
+kernel_operation_from!(
+    CompositeOperation<ArrayIrValue<Array>, ArrayIrOperation<Array>, LiftedCustomRules<Array, ArrayOperation<Array>>>,
+);
+kernel_operation_from!(
+    CompositeTransposeOperation<
+        ArrayIrValue<Array>,
+        ArrayIrOperation<Array>,
+        LiftedCustomRules<Array, ArrayOperation<Array>>,
+    >,
+);
 
 impl<Extension: KernelExtension> SerializableOperation<ArrayIrValue<Array>> for KernelOperation<Extension> {
     type Serialized = SerializedKernelOperation;
@@ -815,11 +876,21 @@ impl<Extension: KernelExtension> SerializableOperation<ArrayIrValue<Array>> for 
             SerializedKernelOperation::Scratch(wire) => Self::Scratch(ScratchOperation::decode(wire, decoder)?),
             SerializedKernelOperation::TileLoad(operation) => {
                 decoder.reserve_records(operation.block_shape().len())?;
-                Self::TileLoad(operation)
+                if operation.block_shape().iter().any(|&extent| extent > MAX_DIMENSION_EXTENT) {
+                    return Err(SerializationError::Program(ProgramError::Type(TypeError::invalid(format!(
+                        "`{TILE_LOAD_OPERATION_NAME}` block shape exceeds the canonical dimension width",
+                    )))));
+                }
+                Self::TileLoad(operation.with_transforms(Vec::new()))
             }
             SerializedKernelOperation::TileStore(operation) => {
                 decoder.reserve_records(operation.block_shape().len())?;
-                Self::TileStore(operation)
+                if operation.block_shape().iter().any(|&extent| extent > MAX_DIMENSION_EXTENT) {
+                    return Err(SerializationError::Program(ProgramError::Type(TypeError::invalid(format!(
+                        "`{TILE_STORE_OPERATION_NAME}` block shape exceeds the canonical dimension width",
+                    )))));
+                }
+                Self::TileStore(operation.with_transforms(Vec::new()))
             }
             SerializedKernelOperation::AsyncCopy => Self::AsyncCopy(AsyncCopyOperation::new()),
             SerializedKernelOperation::Wait => Self::Wait(WaitOperation::new()),
@@ -840,6 +911,89 @@ impl<Extension: KernelExtension> SerializableOperation<ArrayIrValue<Array>> for 
     }
 }
 
+impl<Extension: KernelExtension> SemanticKeyOperation<ArrayIrValue<Array>> for KernelOperation<Extension> {
+    type Key = KernelOperationKey;
+
+    fn encode_operation_key(
+        &self,
+        input_types: &[ArrayIrType],
+        encoder: &mut SemanticKeyEncoder,
+    ) -> Result<KernelOperationKey, SerializationError> {
+        Ok(match self {
+            Self::Portable(operation) => {
+                KernelOperationKey::Portable(operation.encode_operation_key(input_types, encoder)?)
+            }
+            Self::Call(operation) => KernelOperationKey::Call(Box::new(operation.encode_key(encoder)?)),
+            Self::Scratch(_)
+            | Self::TileLoad(_)
+            | Self::TileStore(_)
+            | Self::AsyncCopy(_)
+            | Self::Wait(_)
+            | Self::MaskedLoad(_)
+            | Self::MaskedStore(_)
+            | Self::MaskedSwap(_)
+            | Self::MaskedAtomicAddUpdate(_)
+            | Self::WindowMask(_) => KernelOperationKey::Wire(self.encode(input_types, encoder.encoder())?),
+            Self::Extension(operation) => {
+                let mut identity_error = None;
+                let key = operation.semantic_key(&mut |variable| match encoder.encoder().identity(variable) {
+                    Ok(index) => index,
+                    Err(error) => {
+                        if identity_error.is_none() {
+                            identity_error = Some(error);
+                        }
+                        0
+                    }
+                })?;
+                if let Some(error) = identity_error {
+                    return Err(error);
+                }
+                KernelOperationKey::Extension(key)
+            }
+        })
+    }
+}
+
+/// Checked wire representation of [`KernelOperation`] payloads.
+// Keep `Portable` inline to mirror `KernelOperation` and avoid per-instruction heap allocation on decode.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub enum SerializedKernelOperation {
+    /// [`KernelOperation::Portable`], holding its [`SerializedArrayIrOperation`] payload.
+    Portable(SerializedArrayIrOperation),
+
+    /// [`ScratchOperation`].
+    Scratch(SerializedScratchOperation),
+
+    /// [`TileLoadOperation`], whose source transforms are stored on the enclosing instruction.
+    TileLoad(TileLoadOperation),
+
+    /// [`TileStoreOperation`], whose destination transforms are stored on the enclosing instruction.
+    TileStore(TileStoreOperation),
+
+    /// [`AsyncCopyOperation`], whose source and destination access paths are stored on the enclosing instruction.
+    AsyncCopy,
+
+    /// [`WaitOperation`], whose consumed token access path is stored on the enclosing instruction.
+    Wait,
+
+    /// [`MaskedLoadOperation`], whose access path is stored on the enclosing instruction.
+    MaskedLoad,
+
+    /// [`MaskedStoreOperation`], whose access path is stored on the enclosing instruction.
+    MaskedStore,
+
+    /// [`MaskedSwapOperation`], whose access path is stored on the enclosing instruction.
+    MaskedSwap,
+
+    /// [`MaskedAtomicAddUpdateOperation`], whose access path is stored on the enclosing instruction.
+    MaskedAtomicAddUpdate,
+
+    /// [`WindowMaskOperation`].
+    WindowMask(WindowMaskOperation),
+}
+
 /// Semantic key record of [`KernelOperation`] payloads. A payload that has a wire record uses it as its key record,
 /// portable operations use the key record of their own family, and the remaining variants cover the payloads that
 /// have no wire record.
@@ -858,51 +1012,39 @@ pub enum KernelOperationKey {
     Extension(Vec<u8>),
 }
 
-impl<Extension: KernelExtension> SemanticKeyOperation<ArrayIrValue<Array>> for KernelOperation<Extension> {
-    type Key = KernelOperationKey;
-
-    fn encode_operation_key(
-        &self,
-        input_types: &[ArrayIrType],
-        encoder: &mut SemanticKeyEncoder,
-    ) -> Result<KernelOperationKey, SerializationError> {
-        Ok(match self {
-            Self::Portable(operation) => {
-                KernelOperationKey::Portable(operation.encode_operation_key(input_types, encoder)?)
-            }
-            Self::Call(operation) => KernelOperationKey::Call(Box::new(operation.encode_key(encoder)?)),
-            Self::Extension(operation) => {
-                let mut identity_error = None;
-                let key = operation.semantic_key(&mut |variable| match encoder.encoder().identity(variable) {
-                    Ok(index) => index,
-                    Err(error) => {
-                        if identity_error.is_none() {
-                            identity_error = Some(error);
-                        }
-                        0
-                    }
-                })?;
-                if let Some(error) = identity_error {
-                    return Err(error);
-                }
-                KernelOperationKey::Extension(key)
-            }
-            _ => KernelOperationKey::Wire(self.encode(input_types, encoder.encoder())?),
-        })
-    }
-}
-
 /// Returns whether a commit, when `commit` is `true`, or a wait, when `commit` is `false`, that follows the
 /// `completion` protocol may complete a pending token that follows the `producer` protocol now, where `committed`
 /// records whether a commit has already observed the token. [`None`] denotes the protocol of the portable
 /// [`AsyncCopyOperation`] and [`WaitOperation`], which has no commit.
-pub(crate) fn admits_completion(
+#[inline]
+pub(crate) const fn admits_completion(
     producer: Option<KernelCompletionProtocol>,
     committed: bool,
     completion: Option<KernelCompletionProtocol>,
     commit: bool,
 ) -> bool {
-    producer == completion && producer.is_none_or(|protocol| !protocol.requires_commit() || committed != commit)
+    match (producer, completion) {
+        (None, None) => !committed && !commit,
+        (Some(producer), Some(completion)) => {
+            if producer.requires_commit != completion.requires_commit {
+                return false;
+            }
+            let left = producer.name.as_bytes();
+            let right = completion.name.as_bytes();
+            if left.len() != right.len() {
+                return false;
+            }
+            let mut index = 0;
+            while index < left.len() {
+                if left[index] != right[index] {
+                    return false;
+                }
+                index += 1;
+            }
+            !producer.requires_commit || committed != commit
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -917,24 +1059,26 @@ pub(crate) mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::macros::check_count;
     use ryft_core::{
-        Add, AddOperation, ArrayReference, ArrayReferenceDischarge, ArrayReferenceTransformIndex, AssertOperation,
-        AssertionError, AttachedRegions, Compare, Condition, DataType, Dimension, DimensionBounds, DimensionError,
-        DimensionMulOperation, DimensionVariable, EagerContext, EffectClass, EffectClasses, Effects, EmptyRegionDriver,
-        ErasedOperation, GuardOperation, LogicalMesh, MeshAxis, MeshAxisType, NegOperation, OperationFoldOutput,
+        ADD_OPERATION_NAME, Add, ArrayIrOperations, ArrayReference, ArrayReferenceDischarge,
+        ArrayReferenceTransformIndex, AssertionError, CONDITION_OPERATION_NAME, Compare, CompositeJvpRule, Condition,
+        DIMENSION_DIV_OPERATION_NAME, DataType, Device, DeviceMesh, Dimension, DimensionBounds, DimensionError,
+        EagerContext, EffectClass, EffectClasses, Effects, EmptyRegionDriver, ErasedOperation, GuardOperation,
+        LogicalMesh, MeshAxis, MeshAxisType, NegOperation, NoReferenceTransform, NothingSavable, OperationFoldOutput,
         OperationPayloadProjection, PartialEvaluation, PartialEvaluationOutput, PartialValue, PartitionedProgram,
-        Placeholder, ProgramBuilder, RecursiveReferenceDischargeDriver, ReferenceAccessMode, ReferenceEffect,
-        ReferencePlacement, ReferenceRead, ReferenceSwap, ReferenceType, ReferenceWrite, RegionDataFlow, RegionDriver,
-        RegionRef, ScanOperation, Select, Shape, Sharding, StagingContext, SubOperation, TagOperation, Tracer,
-        TracingContext, TypeIdentityRenaming,
+        Placeholder, Program, ProgramBuilder, REFERENCE_SWAP_OPERATION_NAME, RecursiveReferenceDischargeDriver,
+        ReferenceAccessMode, ReferenceEffect, ReferencePlacement, ReferenceRead, ReferenceSwap, ReferenceType,
+        ReferenceWrite, RegionDataFlow, RegionDriver, ResidualPolicyReference, Select, Shape, ShardMapBoundary,
+        Sharding, StagingContext, SubOperation, Tracer, TypeIdentityRenaming,
     };
 
     use crate::authoring::{MappingExpression, ParameterWindow, mapped_call};
-    use crate::calls::{KernelError, KernelParameter, KernelTracer};
+    use crate::calls::{KERNEL_CALL_OPERATION_NAME, KernelError, KernelParameter, KernelTracer};
     use crate::compilation::VerifiedKernel;
     use crate::grids::{Grid, GridAxis};
     use crate::initialization::KernelInitializationError;
     use crate::interpretation::DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS;
     use crate::mappings::{BlockMapping, BlockMappingError, BoundaryPolicy};
+    use crate::memory::{SCRATCH_OPERATION_NAME, WAIT_OPERATION_NAME};
     use crate::validation::KernelParameterAccess;
 
     use super::*;
@@ -943,7 +1087,7 @@ pub(crate) mod tests {
     ///
     /// Each variant reproduces one test fixture. The trait implementations dispatch per variant, and variants that do
     /// not implement a contract fail with the same diagnostics as the corresponding [`KernelExtension`] defaults.
-    #[derive(Clone, Debug)]
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     pub(crate) enum TestExtension {
         /// Subtracts its input from itself by binding a `sub` through its interpretation driver, as higher-order rules
         /// that execute nested work on their own behalf do.
@@ -960,8 +1104,9 @@ pub(crate) mod tests {
             exact: bool,
         },
 
-        /// Carries a dimension identity in its payload, which its exact semantic key encodes by name and bounds. It
-        /// has no inputs or results and declares unordered I/O, so that simplification keeps it in a body.
+        /// Carries a dimension identity in its payload, which its exact semantic key encodes by its canonical
+        /// occurrence index. It has no inputs or results and declares unordered I/O, so that simplification keeps it in
+        /// a body.
         Dimension(DimensionVariable),
 
         /// Creates one uninitialized local reference allocation with the given referent.
@@ -992,19 +1137,19 @@ pub(crate) mod tests {
         /// is set, its completion follows a protocol that requires exactly one commit before the wait, and otherwise
         /// it follows the default protocol of [`KernelExtension::completion_protocol`].
         Update {
-            /// Whether completion tokens follow the strict commit-requiring protocol.
+            /// Whether completion tokens follow the strict protocol that requires a commit.
             strict: bool,
         },
 
         /// Observes a pending completion reference of the protocol that `strict` selects.
         Commit {
-            /// Whether this commit expects the strict commit-requiring protocol.
+            /// Whether this commit expects the strict protocol that requires a commit.
             strict: bool,
         },
 
         /// Consumes a pending completion reference of the protocol that `strict` selects.
         Wait {
-            /// Whether this wait expects the strict commit-requiring protocol.
+            /// Whether this wait expects the strict protocol that requires a commit.
             strict: bool,
         },
 
@@ -1058,11 +1203,14 @@ pub(crate) mod tests {
         fn effects(&self) -> Cow<'_, Effects> {
             let declarations = match self {
                 Self::Rebinding => return Cow::Borrowed(Effects::empty()),
-                Self::HiddenKey { .. } | Self::Dimension(_) | Self::Synchronous => {
+                Self::HiddenKey { .. } | Self::Dimension(_) => {
                     return Cow::Owned(Effects::explicit(EffectClasses::single(EffectClass::UnorderedIo)));
                 }
                 Self::Allocate(_) | Self::MisclassifiedAllocation => {
                     vec![ReferenceEffect::Allocate { output_index: 0 }]
+                }
+                Self::Synchronous => {
+                    return Cow::Owned(Effects::explicit(EffectClasses::single(EffectClass::UnorderedIo)));
                 }
                 Self::CopyInto { source_first, .. } => {
                     let source = usize::from(!*source_first);
@@ -1158,6 +1306,46 @@ pub(crate) mod tests {
         }
     }
 
+    impl InterpretableOperation<EagerContext<ArrayIrValue<Array>, KernelOperation<TestExtension>>> for TestExtension {
+        fn interpret<D: InterpretationDriver<EagerContext<ArrayIrValue<Array>, KernelOperation<TestExtension>>>>(
+            &self,
+            context: &EagerContext<ArrayIrValue<Array>, KernelOperation<TestExtension>>,
+            driver: &D,
+            inputs: &[ArrayIrValue<Array>],
+        ) -> Result<Vec<ArrayIrValue<Array>>, ProgramError> {
+            match self {
+                Self::Rebinding => {
+                    check_count!("input", inputs, 1, ProgramError);
+                    let operation =
+                        KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Sub(SubOperation::new())));
+                    driver.bind(context, operation, AttachedRegions::Empty, &[inputs[0].clone(), inputs[0].clone()])
+                }
+                Self::Update { .. } => {
+                    check_count!("input", inputs, 3, ProgramError);
+                    let (ArrayIrValue::Reference(source), ArrayIrValue::Reference(destination)) =
+                        (&inputs[0], &inputs[2])
+                    else {
+                        return Err(ProgramError::MalformedProgram("test update requires references".to_owned()));
+                    };
+                    destination.write(source.read()?)?;
+                    let token = ArrayReference::new(Array::new(ArrayType::scalar(DataType::Token), vec![])?);
+                    Ok(vec![ArrayIrValue::Reference(token)])
+                }
+                Self::Commit { .. } => Ok(vec![]),
+                Self::Wait { .. } => {
+                    let [ArrayIrValue::Reference(token)] = inputs else {
+                        return Err(ProgramError::MalformedProgram("test wait requires one reference".to_owned()));
+                    };
+                    token.freeze()?;
+                    Ok(vec![])
+                }
+                _ => {
+                    Err(ProgramError::MalformedProgram(format!("test extension `{}` has no interpreter", self.name())))
+                }
+            }
+        }
+    }
+
     impl KernelExtension for TestExtension {
         fn memory_semantics(&self) -> Result<KernelExtensionMemory, TypeError> {
             Ok(match self {
@@ -1217,88 +1405,190 @@ pub(crate) mod tests {
         }
     }
 
-    impl InterpretableOperation<EagerContext<ArrayIrValue<Array>, KernelOperation<TestExtension>>> for TestExtension {
-        fn interpret<D: InterpretationDriver<EagerContext<ArrayIrValue<Array>, KernelOperation<TestExtension>>>>(
-            &self,
-            context: &EagerContext<ArrayIrValue<Array>, KernelOperation<TestExtension>>,
-            driver: &D,
-            inputs: &[ArrayIrValue<Array>],
-        ) -> Result<Vec<ArrayIrValue<Array>>, ProgramError> {
-            match self {
-                Self::Rebinding => {
-                    check_count!("input", inputs, 1, ProgramError);
-                    let operation =
-                        KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Sub(SubOperation::new())));
-                    driver.bind(context, operation, AttachedRegions::Empty, &[inputs[0].clone(), inputs[0].clone()])
-                }
-                Self::Update { .. } => {
-                    check_count!("input", inputs, 3, ProgramError);
-                    let (ArrayIrValue::Reference(source), ArrayIrValue::Reference(destination)) =
-                        (&inputs[0], &inputs[2])
-                    else {
-                        return Err(ProgramError::MalformedProgram("test update requires references".to_owned()));
-                    };
-                    destination.write(source.read()?)?;
-                    let token = ArrayReference::new(Array::new(ArrayType::scalar(DataType::Token), vec![])?);
-                    Ok(vec![ArrayIrValue::Reference(token)])
-                }
-                Self::Commit { .. } => Ok(vec![]),
-                Self::Wait { .. } => {
-                    let [ArrayIrValue::Reference(token)] = inputs else {
-                        return Err(ProgramError::MalformedProgram("test wait requires one reference".to_owned()));
-                    };
-                    token.freeze()?;
-                    Ok(vec![])
-                }
-                _ => {
-                    Err(ProgramError::MalformedProgram(format!("test extension `{}` has no interpreter", self.name())))
-                }
-            }
+    /// Minimal extension relying on every default function of [`KernelExtension`].
+    #[derive(Clone, Debug)]
+    struct DefaultExtension;
+
+    impl Operation for DefaultExtension {
+        type Type = ArrayIrType;
+
+        fn name(&self) -> &'static str {
+            "default_extension"
         }
+
+        fn infer_output_types(
+            &self,
+            input_types: &[ArrayIrType],
+            region_interfaces: &[RegionInterface<ArrayIrType>],
+        ) -> Result<Vec<ArrayIrType>, TypeError> {
+            let _ = (input_types, region_interfaces);
+            Ok(Vec::new())
+        }
+    }
+
+    impl ReferenceAccessOperation for DefaultExtension {
+        type Transform = ArrayReferenceTransform;
+
+        fn base_input_count(&self) -> usize {
+            0
+        }
+
+        fn reference_access_descriptor(
+            &self,
+            input_index: usize,
+        ) -> Option<ReferenceAccessDescriptor<'_, ArrayReferenceTransform>> {
+            let _ = input_index;
+            None
+        }
+
+        fn with_reference_access_transforms(
+            &self,
+            input_index: usize,
+            transforms: Vec<ArrayReferenceTransform>,
+        ) -> Result<Self, ProgramError> {
+            let _ = (input_index, transforms);
+            Err(ProgramError::UnsupportedOperation { message: "extension has no reference accesses".to_owned() })
+        }
+    }
+
+    impl KernelExtension for DefaultExtension {}
+
+    #[test]
+    fn test_kernel_extension_memory() {
+        let synchronous = KernelExtensionMemory::Synchronous;
+        let allocation = KernelExtensionMemory::Allocation { output_index: 0 };
+        let other_allocation = KernelExtensionMemory::Allocation { output_index: 1 };
+        let asynchronous = KernelExtensionMemory::Asynchronous { completion_output_index: 0 };
+        let commit = KernelExtensionMemory::Commit { completion_input_index: 0 };
+        let wait = KernelExtensionMemory::Wait { completion_input_index: 0 };
+        let release = KernelExtensionMemory::Release { input_index: 0 };
+
+        let copied = allocation;
+        assert_eq!(copied, allocation);
+        assert_ne!(allocation, other_allocation);
+        assert_ne!(synchronous, allocation);
+        assert_eq!(format!("{asynchronous:?}"), "Asynchronous { completion_output_index: 0 }");
+
+        let semantics =
+            HashMap::from([(synchronous, 0), (allocation, 1), (asynchronous, 2), (commit, 3), (wait, 4), (release, 5)]);
+        assert_eq!(semantics.get(&synchronous), Some(&0));
+        assert_eq!(semantics.get(&allocation), Some(&1));
+        assert_eq!(semantics.get(&other_allocation), None);
+        assert_eq!(semantics.get(&asynchronous), Some(&2));
+        assert_eq!(semantics.get(&commit), Some(&3));
+        assert_eq!(semantics.get(&wait), Some(&4));
+        assert_eq!(semantics.get(&release), Some(&5));
     }
 
     #[test]
     fn test_kernel_completion_protocol() {
         let relaxed = KernelCompletionProtocol::new("mosaic_gpu.tmem");
-        assert_eq!(relaxed.name(), "mosaic_gpu.tmem");
-        assert!(!relaxed.requires_commit());
+        let strict = relaxed.with_required_commit();
+        let default = KernelCompletionProtocol::default();
+
+        assert_eq!(default, KernelCompletionProtocol::new("extension"));
+        assert_eq!(default.to_string(), "extension");
+        assert_eq!(relaxed.to_string(), "mosaic_gpu.tmem");
+        assert_eq!(strict.to_string(), "mosaic_gpu.tmem");
         assert_eq!(
             format!("{relaxed:?}"),
             "KernelCompletionProtocol { name: \"mosaic_gpu.tmem\", requires_commit: false }",
         );
 
-        let strict = relaxed.with_required_commit();
-        assert_eq!(strict.name(), "mosaic_gpu.tmem");
-        assert!(strict.requires_commit());
-
-        let default = KernelCompletionProtocol::default();
-        assert_eq!(default, KernelCompletionProtocol::new("extension"));
-        assert_eq!(default.name(), "extension");
-        assert!(!default.requires_commit());
-
-        assert_eq!(relaxed, KernelCompletionProtocol::new("mosaic_gpu.tmem"));
+        let copied = relaxed;
+        assert_eq!(copied, KernelCompletionProtocol::new("mosaic_gpu.tmem"));
         assert_ne!(relaxed, strict);
         assert_ne!(relaxed, default);
         let protocols = HashMap::from([(relaxed, "relaxed"), (strict, "strict"), (default, "default")]);
         assert_eq!(protocols.get(&relaxed), Some(&"relaxed"));
         assert_eq!(protocols.get(&strict), Some(&"strict"));
         assert_eq!(protocols.get(&default), Some(&"default"));
+    }
 
-        // Portable tokens (i.e., `None`) pair only with portable waits, protocols without a required commit accept
-        // commits and waits in any commit state, and protocols with a required commit require exactly one commit
-        // before the wait.
-        assert!(admits_completion(None, false, None, false));
-        assert!(!admits_completion(None, false, Some(default), false));
-        assert!(!admits_completion(Some(default), false, None, false));
-        assert!(admits_completion(Some(relaxed), false, Some(relaxed), true));
-        assert!(admits_completion(Some(relaxed), true, Some(relaxed), true));
-        assert!(admits_completion(Some(relaxed), false, Some(relaxed), false));
-        assert!(admits_completion(Some(relaxed), true, Some(relaxed), false));
-        assert!(!admits_completion(Some(relaxed), false, Some(strict), false));
-        assert!(admits_completion(Some(strict), false, Some(strict), true));
-        assert!(!admits_completion(Some(strict), true, Some(strict), true));
-        assert!(!admits_completion(Some(strict), false, Some(strict), false));
-        assert!(admits_completion(Some(strict), true, Some(strict), false));
+    #[test]
+    fn test_kernel_completion_protocol_new() {
+        const PROTOCOL: KernelCompletionProtocol = KernelCompletionProtocol::new("mosaic_gpu.tmem");
+        assert_eq!(PROTOCOL.name(), "mosaic_gpu.tmem");
+        assert!(!PROTOCOL.requires_commit());
+    }
+
+    #[test]
+    fn test_kernel_completion_protocol_with_required_commit() {
+        const PROTOCOL: KernelCompletionProtocol =
+            KernelCompletionProtocol::new("mosaic_gpu.tmem").with_required_commit();
+        assert_eq!(PROTOCOL.name(), "mosaic_gpu.tmem");
+        assert!(PROTOCOL.requires_commit());
+    }
+
+    #[test]
+    fn test_kernel_completion_protocol_name() {
+        const CUSTOM: &str = KernelCompletionProtocol::new("mosaic_gpu.tmem").name();
+        assert_eq!(CUSTOM, "mosaic_gpu.tmem");
+        assert_eq!(KernelCompletionProtocol::default().name(), "extension");
+    }
+
+    #[test]
+    fn test_kernel_completion_protocol_requires_commit() {
+        const RELAXED: bool = KernelCompletionProtocol::new("mosaic_gpu.tmem").requires_commit();
+        const STRICT: bool = KernelCompletionProtocol::new("mosaic_gpu.tmem").with_required_commit().requires_commit();
+        const {
+            assert!(!RELAXED);
+            assert!(STRICT);
+        }
+    }
+
+    #[test]
+    fn test_kernel_extension_memory_semantics() {
+        assert_eq!(
+            DefaultExtension.memory_semantics(),
+            Err(TypeError::invalid("kernel extension `default_extension` has no initialization contract")),
+        );
+        assert_eq!(TestExtension::Synchronous.memory_semantics(), Ok(KernelExtensionMemory::Synchronous));
+        assert_eq!(
+            TestExtension::Allocate(ArrayType::scalar(DataType::I32)).memory_semantics(),
+            Ok(KernelExtensionMemory::Allocation { output_index: 0 }),
+        );
+        assert_eq!(
+            TestExtension::Update { strict: false }.memory_semantics(),
+            Ok(KernelExtensionMemory::Asynchronous { completion_output_index: 0 }),
+        );
+        assert_eq!(
+            TestExtension::Commit { strict: false }.memory_semantics(),
+            Ok(KernelExtensionMemory::Commit { completion_input_index: 0 }),
+        );
+        assert_eq!(
+            TestExtension::Wait { strict: false }.memory_semantics(),
+            Ok(KernelExtensionMemory::Wait { completion_input_index: 0 }),
+        );
+        assert_eq!(TestExtension::Release.memory_semantics(), Ok(KernelExtensionMemory::Release { input_index: 0 }));
+    }
+
+    #[test]
+    fn test_kernel_extension_completion_protocol() {
+        assert_eq!(DefaultExtension.completion_protocol(), KernelCompletionProtocol::default());
+        assert_eq!(TestExtension::Update { strict: false }.completion_protocol(), KernelCompletionProtocol::default());
+        assert_eq!(
+            TestExtension::Update { strict: true }.completion_protocol(),
+            KernelCompletionProtocol::new("test.strict").with_required_commit(),
+        );
+    }
+
+    #[test]
+    fn test_kernel_extension_replay_cost() {
+        assert_eq!(DefaultExtension.replay_cost(), None);
+        assert_eq!(TestExtension::Synchronous.replay_cost(), None);
+        assert_eq!(TestExtension::Rebinding.replay_cost(), Some(2));
+    }
+
+    #[test]
+    fn test_kernel_extension_semantic_key() {
+        assert_eq!(
+            DefaultExtension.semantic_key(&mut |_| 0),
+            Err(TypeError::invalid("kernel extension `default_extension` has no exact semantic identity contract")),
+        );
+        let mut expected = b"test.hidden_key_extension\0v1\0".to_vec();
+        expected.extend_from_slice(&7u32.to_le_bytes());
+        assert_eq!(TestExtension::HiddenKey { key: 7, exact: true }.semantic_key(&mut |_| 0), Ok(expected));
     }
 
     #[test]
@@ -1308,6 +1598,8 @@ pub(crate) mod tests {
             E: Copy + Clone + std::fmt::Debug + Display + PartialEq + Eq + Hash + KernelExtension,
         >() {
         }
+
+        /// Asserts at compile time that an operation family implements [`InterpretableOperation`] in `C`.
         fn assert_interpretable<C: Domain<Type = ArrayIrType>, O: InterpretableOperation<C>>() {}
 
         assert_eq!(size_of::<NoKernelExtension>(), 0);
@@ -1318,32 +1610,63 @@ pub(crate) mod tests {
 
     #[test]
     fn test_kernel_operation() {
+        /// Asserts at compile time that a value type implements the full [`ArrayIrOperations`] capability bundle.
+        fn assert_array_ir_operations<V: ArrayIrOperations>() {}
+
+        assert_array_ir_operations::<KernelTracer>();
         let operation: KernelOperation = KernelOperation::from(ArrayOperation::Add(AddOperation::new()));
-        assert_eq!(operation.name(), "add");
+        assert_eq!(operation.name(), ADD_OPERATION_NAME);
         assert_eq!(operation.to_string(), "add");
         assert_eq!(operation.region_slots(), &[]);
     }
 
     #[test]
-    fn test_kernel_operation_map_extension() {
+    fn test_kernel_operation_with_extension() {
         let portable = KernelOperation::<NoKernelExtension>::from(ArrayOperation::Add(AddOperation::new()));
-        let mapped = portable.map_extension::<ArrayIrOperation<Array>>(|extension| match extension {}).unwrap();
-        assert!(matches!(mapped, KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Add(_)))));
+        assert_eq!(
+            portable.with_extension::<TestExtension>(),
+            KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Add(AddOperation::new()))),
+        );
+
         let tile_store = KernelOperation::<NoKernelExtension>::from(
             TileStoreOperation::new(vec![2], BoundaryPolicy::Masked).unwrap(),
         );
-        assert!(matches!(
-            tile_store.map_extension::<ArrayIrOperation<Array>>(|extension| match extension {}),
-            Ok(KernelOperation::TileStore(_)),
-        ));
+        assert_eq!(
+            tile_store.with_extension::<TestExtension>(),
+            KernelOperation::TileStore(TileStoreOperation::new(vec![2], BoundaryPolicy::Masked).unwrap()),
+        );
+
+        let wait = KernelOperation::<NoKernelExtension>::from(WaitOperation::new());
+        assert_eq!(wait.with_extension::<TestExtension>(), KernelOperation::Wait(WaitOperation::new()));
+
+        let window_mask = KernelOperation::<NoKernelExtension>::from(WindowMaskOperation::new());
+        assert_eq!(
+            window_mask.with_extension::<TestExtension>(),
+            KernelOperation::WindowMask(WindowMaskOperation::new()),
+        );
+    }
+
+    #[test]
+    fn test_kernel_operation_map_extension() {
+        let portable = KernelOperation::<NoKernelExtension>::from(ArrayOperation::Add(AddOperation::new()));
+        assert_eq!(
+            portable.map_extension::<TestExtension>(|extension| match extension {}),
+            Ok(KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Add(AddOperation::new())))),
+        );
+        let tile_store = KernelOperation::<NoKernelExtension>::from(
+            TileStoreOperation::new(vec![2], BoundaryPolicy::Masked).unwrap(),
+        );
+        assert_eq!(
+            tile_store.map_extension::<TestExtension>(|extension| match extension {}),
+            Ok(KernelOperation::TileStore(TileStoreOperation::new(vec![2], BoundaryPolicy::Masked).unwrap())),
+        );
         let atomic_add = KernelOperation::<NoKernelExtension>::from(MaskedAtomicAddUpdateOperation::new());
-        assert!(matches!(
-            atomic_add.map_extension::<ArrayIrOperation<Array>>(|extension| match extension {}),
-            Ok(KernelOperation::MaskedAtomicAddUpdate(_)),
-        ));
-        let extension =
-            KernelOperation::Extension(ArrayIrOperation::<Array>::from(ArrayOperation::Add(AddOperation::new())));
-        assert!(matches!(extension.clone().map_extension(Ok), Ok(KernelOperation::Extension(_))));
+        assert_eq!(
+            atomic_add.map_extension::<TestExtension>(|extension| match extension {}),
+            Ok(KernelOperation::MaskedAtomicAddUpdate(MaskedAtomicAddUpdateOperation::new())),
+        );
+        let extension = KernelOperation::Extension(TestExtension::Synchronous);
+        assert_eq!(extension.clone().map_extension(Ok), Ok(KernelOperation::Extension(TestExtension::Synchronous)));
         assert_eq!(
             extension.map_extension::<NoKernelExtension>(|_| {
                 Err(ProgramError::UnsupportedOperation {
@@ -1436,8 +1759,9 @@ pub(crate) mod tests {
         let interfaces = [identity_branch.interface().clone(), constant_branch.interface().clone()];
         let refined_input_types = [predicate_type.clone(), three_type.clone()];
         let mismatched_input_types = [predicate_type, four_type];
-        let mismatch =
-            TypeError::invalid("`condition` branch output type signature mismatch: expected [f64[4]] but got [f64[3]]");
+        let mismatch = TypeError::invalid(format!(
+            "`{CONDITION_OPERATION_NAME}` branch output type signature mismatch: expected [f64[4]] but got [f64[3]]",
+        ));
         assert_eq!(operation.infer_output_types(&refined_input_types, &interfaces), Ok(vec![three_type.clone()]));
         assert_eq!(bare.infer_output_types(&refined_input_types, &interfaces), Ok(vec![three_type.clone()]));
         assert_eq!(operation.infer_output_types(&mismatched_input_types, &interfaces), Err(mismatch.clone()));
@@ -1456,9 +1780,10 @@ pub(crate) mod tests {
             )
             .unwrap();
         let interfaces = [identity_branch.interface().clone(), static_identity_branch.interface().clone()];
-        let expected = Err(ProgramError::Type(TypeError::invalid(
-            "`condition` branch input type signature mismatch: expected [f64[extent]] but got [f64[3]]",
-        )));
+        let expected = Err(ProgramError::Type(TypeError::invalid(format!(
+            "`{CONDITION_OPERATION_NAME}` branch input type signature mismatch: expected [f64[extent]] but got \
+             [f64[3]]",
+        ))));
         assert_eq!(operation.validate_region_interfaces(&interfaces), expected);
         assert_eq!(bare.validate_region_interfaces(&interfaces), expected);
     }
@@ -1537,110 +1862,97 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_kernel_operation_discharge_references() {
-        let scalar = ArrayType::scalar(DataType::F32);
-        let call = mapped_call(
-            Grid::new(vec![]).unwrap(),
-            vec![
-                (scalar.clone(), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray),
-                (scalar.clone(), KernelParameterAccess::WriteOnly, ParameterWindow::WholeArray),
-            ],
-            vec![],
-        )
-        .unwrap();
-        let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
-            let value = references[0].read()?;
-            references[1].write(&value)
-        })
-        .unwrap();
-        let outer = TracingContext::<ArrayIrValue<Array>, KernelOperation>::new();
-        let discharge_context = ReferenceDischargeContext::<_, ArrayReferenceDischarge>::new(outer.clone());
+    fn test_kernel_operation_base_input_count() {
+        let add = KernelOperation::<NoKernelExtension>::from(ArrayOperation::Add(AddOperation::new()));
+        let read = KernelOperation::<NoKernelExtension>::from(ReferenceReadOperation::new());
+        let tile_store = KernelOperation::<NoKernelExtension>::from(
+            TileStoreOperation::new(vec![2], BoundaryPolicy::Masked).unwrap(),
+        );
+        let atomic_add = KernelOperation::<NoKernelExtension>::from(MaskedAtomicAddUpdateOperation::new());
+        let copy_into =
+            KernelOperation::Extension(TestExtension::CopyInto { source_first: true, transforms: [vec![], vec![]] });
+        let synchronous = KernelOperation::Extension(TestExtension::Synchronous);
 
-        // Bare kernel body operations cannot be discharged outside their owning kernel call.
-        let portable = KernelOperation::<NoKernelExtension>::from(ArrayOperation::Add(AddOperation::new()));
-        assert_eq!(
-            portable.discharge_references(&discharge_context, &EmptyRegionDriver, &[]),
-            Err(ProgramError::MalformedProgram("kernel operation `add` requires owner reference discharge".to_owned())),
+        assert_eq!(add.base_input_count(), 0);
+        assert_eq!(read.base_input_count(), 1);
+        assert_eq!(tile_store.base_input_count(), 3);
+        assert_eq!(atomic_add.base_input_count(), 3);
+        assert_eq!(copy_into.base_input_count(), 2);
+        assert_eq!(synchronous.base_input_count(), 0);
+    }
+
+    #[test]
+    fn test_kernel_operation_reference_access_descriptor() {
+        let transform = ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Static(1) };
+        let canonical =
+            ArrayIrOperation::<Array>::from(ReferenceReadOperation::new().with_transforms(vec![transform.clone()]));
+        let operation: KernelOperation = KernelOperation::from(canonical.clone());
+        assert_eq!(operation.reference_access_descriptor(0).unwrap().transforms(), std::slice::from_ref(&transform));
+        assert_eq!(operation.reference_access_descriptor(0).unwrap().bindings(), 1..1);
+        assert!(operation.reference_access_descriptor(1).is_none());
+        assert_eq!(operation.effects(), canonical.effects());
+        let source = ArrayIrType::Reference(ReferenceType::new(ArrayType::new_static(DataType::F32, [2])));
+        let target = ArrayIrType::Array(ArrayType::scalar(DataType::F32));
+        assert_eq!(operation.infer_output_types(&[source], &[]), Ok(vec![target]));
+
+        let tile_store = KernelOperation::<NoKernelExtension>::from(
+            TileStoreOperation::new(vec![2], BoundaryPolicy::Masked)
+                .unwrap()
+                .with_transforms(vec![transform.clone()]),
         );
-        let wait = KernelOperation::<NoKernelExtension>::from(WaitOperation);
+        assert_eq!(tile_store.reference_access_descriptor(0).unwrap().transforms(), std::slice::from_ref(&transform));
+        assert_eq!(tile_store.reference_access_descriptor(0).unwrap().bindings(), 3..3);
+        assert!(tile_store.reference_access_descriptor(1).is_none());
+
+        let atomic_add = KernelOperation::<NoKernelExtension>::from(
+            MaskedAtomicAddUpdateOperation::new().with_transforms(vec![transform.clone()]),
+        );
+        assert_eq!(atomic_add.reference_access_descriptor(0).unwrap().transforms(), &[transform]);
+        assert_eq!(atomic_add.reference_access_descriptor(0).unwrap().bindings(), 3..3);
+        assert!(atomic_add.reference_access_descriptor(1).is_none());
+    }
+
+    #[test]
+    fn test_kernel_operation_with_reference_access_transforms() {
+        let transform = ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Static(1) };
+        let read = KernelOperation::<NoKernelExtension>::from(ReferenceReadOperation::new());
         assert_eq!(
-            wait.discharge_references(&discharge_context, &EmptyRegionDriver, &[]),
-            Err(ProgramError::MalformedProgram(
-                "kernel operation `wait` requires owner reference discharge".to_owned(),
-            )),
+            read.with_reference_access_transforms(0, vec![transform.clone()]),
+            Ok(KernelOperation::Portable(ArrayIrOperation::ReferenceRead(
+                ReferenceReadOperation::new().with_transforms(vec![transform.clone()]),
+            ))),
         );
 
-        // A kernel call validates its attached region count and rejects reference-typed outer inputs.
-        let call_operation = KernelOperation::<NoKernelExtension>::Call(definition.operation().clone());
-        assert_eq!(
-            call_operation.discharge_references(&discharge_context, &EmptyRegionDriver, &[]),
-            Err(ProgramError::MalformedProgram(
-                "operation `kernel_call` declares 1 region slots but 0 regions were attached".to_owned(),
-            )),
+        let tile_store = KernelOperation::<NoKernelExtension>::from(
+            TileStoreOperation::new(vec![2], BoundaryPolicy::Masked)
+                .unwrap()
+                .with_transforms(vec![transform.clone()]),
         );
-        let body = [Arc::new(definition.body().clone())];
-        let attached = AttachedRegions::Callees(&body);
-        let driver = RecursiveReferenceDischargeDriver::new(&attached, None);
-        let reference = discharge_context
-            .bind_discharged(ReferenceType::new(scalar.clone()), outer.input(scalar.clone().into()))
-            .unwrap();
-        let expected_reference_error =
-            format!("reference discharge expected a value input 0 of `kernel_call` but received {reference}");
         assert_eq!(
-            call_operation.discharge_references(
-                &discharge_context,
-                &driver,
-                &[ReferenceDischargeValue::from(reference)],
-            ),
-            Err(ProgramError::MalformedProgram(expected_reference_error)),
+            tile_store.with_reference_access_transforms(0, vec![]),
+            Ok(KernelOperation::TileStore(TileStoreOperation::new(vec![2], BoundaryPolicy::Masked).unwrap())),
         );
 
-        // Pure outer value inputs pass through `discharge_references` while keeping the attached body's local
-        // references intact.
-        let outer = TracingContext::<ArrayIrValue<Array>, KernelOperation>::new();
-        let discharge_context = ReferenceDischargeContext::<_, ArrayReferenceDischarge>::new(outer.clone());
-        let input = outer.input(scalar.into());
-        let outputs = call_operation
-            .discharge_references(&discharge_context, &driver, &[ReferenceDischargeValue::Value(input)])
-            .unwrap();
-        assert_eq!(outputs.len(), 1);
-        let output = outputs[0].try_as_value("discharged kernel output").unwrap();
-        let output_atom = output.atom_id().unwrap();
-        let discharged_program = outer
-            .builder()
-            .borrow()
-            .clone()
-            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
-                vec![output_atom],
-                vec![Placeholder],
-                vec![Placeholder],
-            )
-            .unwrap();
+        let atomic_add = KernelOperation::<NoKernelExtension>::from(
+            MaskedAtomicAddUpdateOperation::new().with_transforms(vec![transform.clone()]),
+        );
         assert_eq!(
-            discharged_program.to_string(),
-            indoc! {"
-                lambda %0:f32[] .
-                let %1:f32[] = kernel_call [
-                    grid=[],
-                    parameter_0=read-only f32[] [] InBounds,
-                    mapping_0={
-                        lambda  .
-                        in ()
-                    },
-                    parameter_1=write-only f32[] [] InBounds,
-                    mapping_1={
-                        lambda  .
-                        in ()
-                    },
-                ] %0 [
-                    body={
-                        lambda %0:ref<f32[]>, %1:ref<f32[]> .
-                        let %2:f32[] = reference_read %0
-                            () = reference_write %1 %2
-                        in ()
-                    },
-                ]
-                in (%1)"},
+            atomic_add.with_reference_access_transforms(0, vec![]),
+            Ok(KernelOperation::MaskedAtomicAddUpdate(MaskedAtomicAddUpdateOperation::new())),
+        );
+
+        let copy_into =
+            KernelOperation::Extension(TestExtension::CopyInto { source_first: true, transforms: [vec![], vec![]] });
+        assert_eq!(
+            copy_into.with_reference_access_transforms(1, vec![transform.clone()]),
+            Ok(KernelOperation::Extension(TestExtension::CopyInto {
+                source_first: true,
+                transforms: [vec![], vec![transform]],
+            })),
+        );
+        assert_eq!(
+            KernelOperation::Extension(TestExtension::Rebinding).with_reference_access_transforms(0, vec![]),
+            Err(ProgramError::UnsupportedOperation { message: "test extension has no reference accesses".to_owned() }),
         );
     }
 
@@ -1683,7 +1995,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_kernel_operation_condition() {
+    fn test_kernel_operation_interpretation_condition() {
         // `condition` serves the kernel operation family that the `#[kernel]` macro lowers Rust `if` statements to,
         // tracing each branch function exactly once and selecting its result at runtime.
         let true_calls = Cell::new(0);
@@ -1744,6 +2056,372 @@ pub(crate) mod tests {
                 Ok(vec![ArrayIrValue::Array(Array::scalar(expected).unwrap())]),
             );
         }
+    }
+
+    #[test]
+    fn test_kernel_operation_interpretation_extension_rejection() {
+        /// An adapter operation whose required input is deliberately absent.
+        #[derive(Clone, Debug)]
+        struct UnavailableExtension;
+
+        impl Operation for UnavailableExtension {
+            type Type = ArrayIrType;
+
+            fn name(&self) -> &'static str {
+                "unavailable_extension"
+            }
+
+            fn infer_output_types(
+                &self,
+                input_types: &[ArrayIrType],
+                region_interfaces: &[RegionInterface<ArrayIrType>],
+            ) -> Result<Vec<ArrayIrType>, TypeError> {
+                let _ = (input_types, region_interfaces);
+                Err(TypeError::invalid("extension requires a reference input"))
+            }
+        }
+
+        impl ReferenceAccessOperation for UnavailableExtension {
+            type Transform = ArrayReferenceTransform;
+
+            fn base_input_count(&self) -> usize {
+                0
+            }
+
+            fn reference_access_descriptor(
+                &self,
+                input_index: usize,
+            ) -> Option<ReferenceAccessDescriptor<'_, ArrayReferenceTransform>> {
+                let _ = input_index;
+                None
+            }
+
+            fn with_reference_access_transforms(
+                &self,
+                input_index: usize,
+                transforms: Vec<ArrayReferenceTransform>,
+            ) -> Result<Self, ProgramError> {
+                let _ = (input_index, transforms);
+                Err(ProgramError::UnsupportedOperation { message: "extension has no reference accesses".to_owned() })
+            }
+        }
+
+        impl<C: Domain<Type = ArrayIrType>> InterpretableOperation<C> for UnavailableExtension {
+            fn interpret<D: InterpretationDriver<C>>(
+                &self,
+                context: &C,
+                driver: &D,
+                inputs: &[C::Value],
+            ) -> Result<Vec<C::Value>, ProgramError> {
+                let _ = (context, driver, inputs);
+                Err(ProgramError::MalformedProgram("extension has no registered interpreter".to_owned()))
+            }
+        }
+
+        impl KernelExtension for UnavailableExtension {}
+
+        let operation = KernelOperation::Extension(UnavailableExtension);
+        assert_eq!(operation.to_string(), "unavailable_extension");
+        assert_eq!(
+            operation.infer_output_types(&[], &[]),
+            Err(TypeError::invalid("extension requires a reference input")),
+        );
+        assert_eq!(
+            operation.interpret(&EagerContext::<ArrayIrValue<Array>, KernelOperation>::new(), &EmptyRegionDriver, &[]),
+            Err(ProgramError::MalformedProgram("extension has no registered interpreter".to_owned())),
+        );
+        assert_eq!(
+            operation.projected_payload::<ReferenceSwapOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>>(),
+            None,
+        );
+    }
+
+    #[test]
+    fn test_kernel_operation_projected_payload() {
+        // Payloads that this crate owns are exposed directly, portable payloads through the array IR family, and
+        // extension payloads not at all.
+        let wait = KernelOperation::<NoKernelExtension>::from(WaitOperation);
+        let add = KernelOperation::<NoKernelExtension>::from(ArrayOperation::Add(AddOperation::new()));
+        let extension =
+            KernelOperation::Extension(ArrayIrOperation::<Array>::from(ArrayOperation::Add(AddOperation::new())));
+        assert_eq!(wait.projected_payload::<WaitOperation>(), Some(&WaitOperation));
+        assert_eq!(wait.projected_payload::<AddOperation<ArrayType>>(), None);
+        assert_eq!(add.projected_payload::<AddOperation<ArrayType>>(), Some(&AddOperation::new()));
+        assert_eq!(add.projected_payload::<WaitOperation>(), None);
+        assert_eq!(extension.projected_payload::<AddOperation<ArrayType>>(), None);
+    }
+
+    #[test]
+    fn test_kernel_operation_from_payload() {
+        // Payloads that this crate owns construct their own variants and portable payloads construct through the array
+        // IR family, while payloads that no variant holds are returned unchanged.
+        let wait = KernelOperation::<NoKernelExtension>::from_payload(ErasedOperation::new(WaitOperation));
+        assert_eq!(wait.ok(), Some(KernelOperation::Wait(WaitOperation)));
+        let add = ErasedOperation::new(AddOperation::<ArrayType>::new());
+        let add = KernelOperation::<NoKernelExtension>::from_payload(add);
+        assert_eq!(
+            add.ok(),
+            Some(KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Add(AddOperation::new())))),
+        );
+        let payload = ErasedOperation::new(TagOperation::<ArrayIrType>::new("unsupported"));
+        assert!(matches!(
+            KernelOperation::<NoKernelExtension>::from_payload(payload),
+            Err(payload) if payload.type_name() == std::any::type_name::<TagOperation<ArrayIrType>>(),
+        ));
+    }
+
+    #[test]
+    fn test_kernel_operation_guard_provider() {
+        let extent = DimensionVariable::new("n", DimensionBounds::positive(Some(8)).unwrap());
+        let declared = ArrayIrType::Array(ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(extent)])));
+        let actual = ArrayIrType::Array(ArrayType::new_static(DataType::F32, [4]));
+        let guard = GuardOperation::new("entry", vec![declared]);
+        assert_eq!(
+            <KernelOperation as OperationProvider<ArrayIrType, GuardOperation<ArrayIrType>>>::provide(
+                guard.clone(),
+                &[&actual],
+            ),
+            Ok(KernelOperation::Portable(ArrayIrOperation::Guard(guard.clone()))),
+        );
+        assert!(matches!(
+            <KernelOperation as OperationProvider<ArrayIrType, GuardOperation<ArrayIrType>>>::provide(guard, &[]),
+            Err(ProgramError::InvalidInputCount { expected: 1, actual: 0, .. }),
+        ));
+    }
+
+    #[test]
+    fn test_kernel_operation_discharge_references() {
+        let scalar = ArrayType::scalar(DataType::F32);
+        let call = mapped_call(
+            Grid::new(vec![]).unwrap(),
+            vec![
+                (scalar.clone(), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray),
+                (scalar.clone(), KernelParameterAccess::WriteOnly, ParameterWindow::WholeArray),
+            ],
+            vec![],
+        )
+        .unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+            let value = references[0].read()?;
+            references[1].write(&value)
+        })
+        .unwrap();
+        let outer = TracingContext::<ArrayIrValue<Array>, KernelOperation>::new();
+        let discharge_context = ReferenceDischargeContext::<_, ArrayReferenceDischarge>::new(outer.clone());
+
+        // Non-call kernel operations inside a kernel body require owner reference discharge rather than outer program
+        // discharge.
+        let portable = KernelOperation::<NoKernelExtension>::from(ArrayOperation::Add(AddOperation::new()));
+        assert_eq!(
+            portable.discharge_references(&discharge_context, &EmptyRegionDriver, &[]),
+            Err(ProgramError::MalformedProgram(format!(
+                "kernel operation `{ADD_OPERATION_NAME}` requires owner reference discharge",
+            ))),
+        );
+        let scratch = KernelOperation::<NoKernelExtension>::from(ScratchOperation::new(scalar.clone(), 16).unwrap());
+        assert_eq!(
+            scratch.discharge_references(&discharge_context, &EmptyRegionDriver, &[]),
+            Err(ProgramError::MalformedProgram(format!(
+                "kernel operation `{SCRATCH_OPERATION_NAME}` requires owner reference discharge",
+            ))),
+        );
+        let tile_load = KernelOperation::<NoKernelExtension>::from(
+            TileLoadOperation::new(vec![2], BoundaryPolicy::Masked).unwrap(),
+        );
+        assert_eq!(
+            tile_load.discharge_references(&discharge_context, &EmptyRegionDriver, &[]),
+            Err(ProgramError::MalformedProgram(format!(
+                "kernel operation `{TILE_LOAD_OPERATION_NAME}` requires owner reference discharge",
+            ))),
+        );
+        let wait = KernelOperation::<NoKernelExtension>::from(WaitOperation);
+        assert_eq!(
+            wait.discharge_references(&discharge_context, &EmptyRegionDriver, &[]),
+            Err(ProgramError::MalformedProgram(format!(
+                "kernel operation `{WAIT_OPERATION_NAME}` requires owner reference discharge",
+            ))),
+        );
+
+        // A kernel call validates its attached region count and rejects outer reference inputs.
+        let call_operation = KernelOperation::<NoKernelExtension>::Call(definition.operation().clone());
+        assert_eq!(
+            call_operation.discharge_references(&discharge_context, &EmptyRegionDriver, &[]),
+            Err(ProgramError::MalformedProgram(format!(
+                "operation `{KERNEL_CALL_OPERATION_NAME}` declares 1 region slots but 0 regions were attached",
+            ))),
+        );
+        let body = [Arc::new(definition.body().clone())];
+        let attached = AttachedRegions::Callees(&body);
+        let driver = RecursiveReferenceDischargeDriver::new(&attached, None);
+        let reference = discharge_context
+            .bind_discharged(ReferenceType::new(scalar.clone()), outer.input(scalar.clone().into()))
+            .unwrap();
+        let expected_reference_error = format!(
+            "reference discharge expected a value input 0 of `{KERNEL_CALL_OPERATION_NAME}` but received {reference}",
+        );
+        assert_eq!(
+            call_operation.discharge_references(
+                &discharge_context,
+                &driver,
+                &[ReferenceDischargeValue::from(reference)],
+            ),
+            Err(ProgramError::MalformedProgram(expected_reference_error)),
+        );
+
+        // Pure outer value inputs pass through `discharge_references` while keeping the attached body's local
+        // references intact.
+        let outer = TracingContext::<ArrayIrValue<Array>, KernelOperation>::new();
+        let discharge_context = ReferenceDischargeContext::<_, ArrayReferenceDischarge>::new(outer.clone());
+        let input = outer.input(scalar.into());
+        let outputs = call_operation
+            .discharge_references(&discharge_context, &driver, &[ReferenceDischargeValue::Value(input)])
+            .unwrap();
+        assert_eq!(outputs.len(), 1);
+        let output = outputs[0].try_as_value("discharged kernel output").unwrap();
+        let output_atom = output.atom_id().unwrap();
+        let discharged_program = outer
+            .builder()
+            .borrow()
+            .clone()
+            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
+                vec![output_atom],
+                vec![Placeholder],
+                vec![Placeholder],
+            )
+            .unwrap();
+        assert_eq!(
+            discharged_program.to_string(),
+            indoc! {"
+                lambda %0:f32[] .
+                let %1:f32[] = kernel_call [
+                    grid=[],
+                    parameter_0=read-only f32[] [] InBounds,
+                    mapping_0={
+                        lambda  .
+                        in ()
+                    },
+                    parameter_1=write-only f32[] [] InBounds,
+                    mapping_1={
+                        lambda  .
+                        in ()
+                    },
+                ] %0 [
+                    body={
+                        lambda %0:ref<f32[]>, %1:ref<f32[]> .
+                        let %2:f32[] = reference_read %0
+                            () = reference_write %1 %2
+                        in ()
+                    },
+                ]
+                in (%1)"},
+        );
+    }
+
+    #[test]
+    fn test_kernel_operation_discharge_references_enclosing_family() {
+        /// Minimal enclosing operation family wrapping only [`KernelOperation`] without portable reference,
+        /// accumulation, projection, or `shard_map` support.
+        #[derive(Clone, Debug, PartialEq, Operation)]
+        #[ryft(crate = "ryft_core", type(ArrayIrType), constant(ArrayIrValue<Array>), dispatch(discharge))]
+        enum CallOnlyOperation {
+            /// Embedded kernel operation.
+            Kernel(KernelOperation),
+        }
+
+        /// Minimal reference discharge policy without accumulation or array projection requirements.
+        struct MinimalDischargePolicy;
+
+        impl<C: Context<Type = ArrayIrType>> ReferenceDischargePolicy<C> for MinimalDischargePolicy {
+            type Referent = ArrayType;
+            type Transform = NoReferenceTransform<ArrayType, ArrayIrType>;
+            type Alias = ();
+
+            fn storage_alias(referent: &ArrayType) {
+                let _ = referent;
+            }
+
+            fn read(context: &C, current: &C::Value, alias: &()) -> Result<C::Value, ProgramError> {
+                let _ = (context, alias);
+                Ok(current.clone())
+            }
+
+            fn write(
+                context: &C,
+                current: &C::Value,
+                replacement: C::Value,
+                alias: &(),
+            ) -> Result<C::Value, ProgramError> {
+                let _ = (context, current, alias);
+                Ok(replacement)
+            }
+        }
+
+        let scalar = ArrayType::scalar(DataType::F32);
+        let call = mapped_call(
+            Grid::new(vec![]).unwrap(),
+            vec![
+                (scalar.clone(), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray),
+                (scalar.clone(), KernelParameterAccess::WriteOnly, ParameterWindow::WholeArray),
+            ],
+            vec![],
+        )
+        .unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+            let value = references[0].read()?;
+            references[1].write(&value)
+        })
+        .unwrap();
+        let body = [Arc::new(
+            definition
+                .body()
+                .map_operations(|operation| Ok(CallOnlyOperation::Kernel(operation.clone())))
+                .unwrap(),
+        )];
+        let attached = AttachedRegions::Callees(&body);
+        let driver = RecursiveReferenceDischargeDriver::new(&attached, None);
+        let call_operation = KernelOperation::<NoKernelExtension>::Call(definition.operation().clone());
+
+        let (output_types, program) = TracingContext::<ArrayIrValue<Array>, CallOnlyOperation>::trace(
+            |inputs: Vec<_>| {
+                let discharge =
+                    ReferenceDischargeContext::<_, MinimalDischargePolicy>::new(inputs[0].context().clone());
+                let outputs = call_operation.discharge_references(
+                    &discharge,
+                    &driver,
+                    &[ReferenceDischargeValue::Value(inputs[0].clone())],
+                )?;
+                Ok(vec![outputs[0].clone().try_as_value("discharged kernel call output")?.clone()])
+            },
+            vec![ArrayIrType::Array(scalar.clone())],
+        )
+        .unwrap();
+        assert_eq!(output_types, vec![ArrayIrType::Array(scalar)]);
+        assert_eq!(
+            program.to_string(),
+            indoc! {"
+                lambda %0:f32[] .
+                let %1:f32[] = kernel_call [
+                    grid=[],
+                    parameter_0=read-only f32[] [] InBounds,
+                    mapping_0={
+                        lambda  .
+                        in ()
+                    },
+                    parameter_1=write-only f32[] [] InBounds,
+                    mapping_1={
+                        lambda  .
+                        in ()
+                    },
+                ] %0 [
+                    body={
+                        lambda %0:ref<f32[]>, %1:ref<f32[]> .
+                        let %2:f32[] = reference_read %0
+                            () = reference_write %1 %2
+                        in ()
+                    },
+                ]
+                in (%1)"},
+        );
     }
 
     #[test]
@@ -1898,14 +2576,54 @@ pub(crate) mod tests {
                 in ()"},
         );
 
-        // A known zero fails specialization exactly as interpretation does.
+        // Under an eager parent, a known zero fails specialization exactly as interpretation does.
         let zero = ArrayIrValue::Array(Array::scalar(0i32).unwrap());
         let violation = ProgramError::custom(DimensionError::RequirementViolation {
-            message: "`dimension_div` requires right > 0; got left=0, right=0".to_owned(),
+            message: format!("`{DIMENSION_DIV_OPERATION_NAME}` requires right > 0; got left=0, right=0"),
         });
         assert_eq!(
-            program.partially_evaluate(&[data.clone(), PartialValue::Known(zero)]).err(),
-            Some(ProgramError::custom(KernelError::Mapping(BlockMappingError::Program(violation)))),
+            program.partially_evaluate(&[data.clone(), PartialValue::Known(zero.clone())]).err(),
+            Some(ProgramError::custom(KernelError::Mapping(BlockMappingError::Program(violation.clone())))),
+        );
+
+        // Under a staging parent, a known zero that fails prefetch specialization keeps the unspecialized call
+        // residual instead of aborting partitioning at trace time, so untaken branches retain their runtime assertion.
+        let staging = TracingContext::<ArrayIrValue<Array>, KernelOperation>::new();
+        let staged_zero = staging.lift(zero).unwrap();
+        let staged_data = PartialValue::Unknown(ArrayType::new_static(DataType::I32, vec![4]).into());
+        let staged_evaluation = program
+            .partially_evaluate_in_context(&staging, &[staged_data, PartialValue::Known(staged_zero)])
+            .unwrap();
+        assert_eq!(
+            staged_evaluation.program().to_string(),
+            indoc! {"
+                lambda %0:i32[4], %1:i32[] .
+                let () = kernel_call [
+                    grid=[],
+                    prefetch_0=i32[],
+                    identities=[0],
+                    identity_0_bounds=[0, ∞),
+                    parameter_0=read-only i32[4] [1] InBounds,
+                    mapping_0={
+                        lambda %0:dimension<prefetch_0 ∈ [0, ∞)> .
+                        let %1:dimension<0> = const 0
+                            %2:dimension<0> = dimension_div [requires_runtime_assertion=true] %1 %0
+                        in (%2)
+                    },
+                ] %0 %1 [
+                    body={
+                        lambda %0:ref<i32[1]>, %1:i32[] .
+                        in ()
+                    },
+                ]
+                in ()"},
+        );
+        assert_eq!(
+            staged_evaluation.program().interpret(vec![
+                ArrayIrValue::Array(Array::vector(vec![1i32, 2, 3, 4]).unwrap()),
+                ArrayIrValue::Array(Array::scalar(0i32).unwrap()),
+            ]),
+            Err(ProgramError::custom(KernelError::Mapping(BlockMappingError::Program(violation)))),
         );
 
         // A known valid value specializes the mapping to a constant start, so the pure call is eliminated.
@@ -2145,7 +2863,7 @@ pub(crate) mod tests {
             Err(error) if error.downcast_custom::<AssertionError>() == Some(&first),
         ));
         let violation = ProgramError::custom(DimensionError::RequirementViolation {
-            message: "`dimension_div` requires right > 0; got left=0, right=0".to_owned(),
+            message: format!("`{DIMENSION_DIV_OPERATION_NAME}` requires right > 0; got left=0, right=0"),
         });
         assert_eq!(
             evaluation.interpret(&EagerContext::new(), &[condition(true), ArrayIrValue::Array(data)]),
@@ -2252,8 +2970,9 @@ pub(crate) mod tests {
             let outputs = operation.partially_evaluate(&context, &driver, &inputs)?;
             context.into_evaluation(outputs)
         };
-        let mismatch =
-            ProgramError::Type(TypeError::invalid("`kernel_call` input types do not match its logical signature"));
+        let mismatch = ProgramError::Type(TypeError::invalid(format!(
+            "`{KERNEL_CALL_OPERATION_NAME}` input types do not match its logical signature",
+        )));
 
         // Inputs that do not match the original signature are rejected before the prefetch values are split off,
         // whether the trailing input is known or not.
@@ -2268,7 +2987,7 @@ pub(crate) mod tests {
             Err(mismatch.clone()),
         );
         assert_eq!(
-            evaluate(&[None, None, Some(two.clone())], &[data_type.clone(), data_type.clone(), prefetch_type.clone()],)
+            evaluate(&[None, None, Some(two.clone())], &[data_type.clone(), data_type.clone(), prefetch_type.clone()])
                 .map(|_| ()),
             Err(mismatch.clone()),
         );
@@ -2705,47 +3424,388 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_kernel_operation_reference_access_descriptor() {
-        let transform = ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Static(1) };
-        let canonical =
-            ArrayIrOperation::<Array>::from(ReferenceReadOperation::new().with_transforms(vec![transform.clone()]));
-        let operation: KernelOperation = KernelOperation::from(canonical.clone());
-        assert_eq!(operation.base_input_count(), 1);
-        assert_eq!(operation.reference_access_descriptor(0).unwrap().transforms(), std::slice::from_ref(&transform));
-        assert_eq!(operation.reference_access_descriptor(0).unwrap().bindings(), 1..1);
-        assert!(operation.reference_access_descriptor(1).is_none());
-        assert_eq!(operation.effects(), canonical.effects());
-        let source = ArrayIrType::Reference(ReferenceType::new(ArrayType::new_static(DataType::F32, [2])));
-        let target = ArrayIrType::Array(ArrayType::scalar(DataType::F32));
-        assert_eq!(operation.infer_output_types(&[source], &[]), Ok(vec![target]));
+    fn test_kernel_operation_partial_evaluation_portable_boundaries() {
+        let scalar = ArrayIrType::Array(ArrayType::scalar(DataType::F32));
 
-        // `TileStore` and `MaskedAtomicAddUpdate` delegate their base input counts, descriptors, and transform
-        // updates through `KernelOperation`.
-        let tile_store = KernelOperation::<NoKernelExtension>::from(
-            TileStoreOperation::new(vec![2], BoundaryPolicy::Masked)
+        // `CallOperation` shares its callee region through `AttachedRegions::Callees`, folds whole when all inputs are
+        // known, residualizes whole when any input is unknown, and clears its function mesh only under staged parents.
+        let mut callee_builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+        let known_parameter = callee_builder.add_input(scalar.clone());
+        let unknown_parameter = callee_builder.add_input(scalar.clone());
+        let doubled_known = callee_builder
+            .add_instruction(
+                ArrayOperation::<Array>::Add(AddOperation::new()),
+                vec![],
+                vec![known_parameter, known_parameter],
+                None,
+            )
+            .unwrap()[0];
+        let sum = callee_builder
+            .add_instruction(
+                ArrayOperation::<Array>::Add(AddOperation::new()),
+                vec![],
+                vec![doubled_known, unknown_parameter],
+                None,
+            )
+            .unwrap()
+            .to_vec();
+        let callee = callee_builder
+            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(sum, vec![Placeholder; 2], vec![Placeholder])
+            .unwrap();
+
+        let mut caller_builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+        let caller_known = caller_builder.add_input(scalar.clone());
+        let caller_unknown = caller_builder.add_input(scalar.clone());
+        let callee_region = caller_builder.import_region(callee.entry_region_ref());
+        let caller_outputs = caller_builder
+            .add_instruction(
+                CallOperation::<ArrayIrType>::new(0),
+                vec![callee_region],
+                vec![caller_known, caller_unknown],
+                None,
+            )
+            .unwrap()
+            .to_vec();
+        let caller_program = caller_builder
+            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
+                caller_outputs,
+                vec![Placeholder; 2],
+                vec![Placeholder],
+            )
+            .unwrap();
+        let call_known = caller_program
+            .partially_evaluate(&[
+                PartialValue::Known(ArrayIrValue::Array(Array::scalar(3.0f32).unwrap())),
+                PartialValue::Known(ArrayIrValue::Array(Array::scalar(4.0f32).unwrap())),
+            ])
+            .unwrap();
+        assert_eq!(
+            call_known.program().to_string(),
+            indoc! {"
+                lambda  .
+                in ()"},
+        );
+        assert_eq!(
+            call_known.interpret(&EagerContext::new(), &[]),
+            Ok(vec![ArrayIrValue::Array(Array::scalar(10.0f32).unwrap())]),
+        );
+
+        let call_evaluation = caller_program
+            .partially_evaluate(&[
+                PartialValue::Known(ArrayIrValue::Array(Array::scalar(3.0f32).unwrap())),
+                PartialValue::Unknown(scalar.clone()),
+            ])
+            .unwrap();
+        assert_eq!(
+            call_evaluation.program().to_string(),
+            indoc! {"
+                lambda %0:f32[], %1:f32[] .
+                let %2:f32[] = call %1 %0 [
+                    callee={
+                        lambda %0:f32[], %1:f32[] .
+                        let %2:f32[] = add %0 %0
+                            %3:f32[] = add %2 %1
+                        in (%3)
+                    },
+                ]
+                in (%2)"},
+        );
+        assert_eq!(
+            call_evaluation.interpret(&EagerContext::new(), &[ArrayIrValue::Array(Array::scalar(4.0f32).unwrap())]),
+            Ok(vec![ArrayIrValue::Array(Array::scalar(10.0f32).unwrap())]),
+        );
+
+        let device_mesh = DeviceMesh::new(LogicalMesh::single_device(), vec![Device::new(0, 0)]).unwrap();
+        let mut meshed_caller_builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+        let meshed_known = meshed_caller_builder.add_input(scalar.clone());
+        let meshed_unknown = meshed_caller_builder.add_input(scalar.clone());
+        let meshed_callee_region = meshed_caller_builder.import_region(callee.entry_region_ref());
+        let meshed_outputs = meshed_caller_builder
+            .add_instruction(
+                CallOperation::<ArrayIrType>::new(0).with_function_mesh(&device_mesh),
+                vec![meshed_callee_region],
+                vec![meshed_known, meshed_unknown],
+                None,
+            )
+            .unwrap()
+            .to_vec();
+        let meshed_caller_program = meshed_caller_builder
+            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
+                meshed_outputs,
+                vec![Placeholder; 2],
+                vec![Placeholder],
+            )
+            .unwrap();
+        let eager_meshed_evaluation = meshed_caller_program
+            .partially_evaluate(&[
+                PartialValue::Known(ArrayIrValue::Array(Array::scalar(3.0f32).unwrap())),
+                PartialValue::Unknown(scalar.clone()),
+            ])
+            .unwrap();
+        let KernelOperation::Portable(ArrayIrOperation::Call(eager_call)) =
+            eager_meshed_evaluation.program().instructions()[0].operation()
+        else {
+            panic!("expected a portable call");
+        };
+        assert_eq!(eager_call.function_mesh(), Some(&device_mesh));
+
+        let staging = TracingContext::<ArrayIrValue<Array>, KernelOperation>::new();
+        let staged_known = staging.input(scalar.clone());
+        let staged_meshed_evaluation = meshed_caller_program
+            .partially_evaluate_in_context(
+                &staging,
+                &[PartialValue::Known(staged_known), PartialValue::Unknown(scalar.clone())],
+            )
+            .unwrap();
+        assert_eq!(staged_meshed_evaluation.program().to_string(), call_evaluation.program().to_string());
+        let KernelOperation::Portable(ArrayIrOperation::Call(staged_call)) =
+            staged_meshed_evaluation.program().instructions()[0].operation()
+        else {
+            panic!("expected a portable call");
+        };
+        assert_eq!(staged_call.function_mesh(), None);
+
+        // `RematerializeOperation` with `NothingSavable` recomputes known interior values on the residual side rather
+        // than saving `x + x` across the boundary.
+        let mut rematerialize_caller_builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+        let rematerialize_known = rematerialize_caller_builder.add_input(scalar.clone());
+        let rematerialize_unknown = rematerialize_caller_builder.add_input(scalar.clone());
+        let rematerialize_region = rematerialize_caller_builder.import_region(callee.entry_region_ref());
+        let rematerialize_outputs = rematerialize_caller_builder
+            .add_instruction(
+                RematerializeOperation::<ArrayIrType>::new(ResidualPolicyReference::new(NothingSavable)),
+                vec![rematerialize_region],
+                vec![rematerialize_known, rematerialize_unknown],
+                None,
+            )
+            .unwrap()
+            .to_vec();
+        let rematerialize_program = rematerialize_caller_builder
+            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
+                rematerialize_outputs,
+                vec![Placeholder; 2],
+                vec![Placeholder],
+            )
+            .unwrap();
+        let rematerialize_evaluation = rematerialize_program
+            .partially_evaluate(&[
+                PartialValue::Known(ArrayIrValue::Array(Array::scalar(3.0f32).unwrap())),
+                PartialValue::Unknown(scalar.clone()),
+            ])
+            .unwrap();
+        assert_eq!(
+            rematerialize_evaluation.program().to_string(),
+            indoc! {"
+                lambda %0:f32[], %1:f32[] .
+                let %2:f32[] = rematerialize [differentiated=true] %0 %1 [
+                    body={
+                        lambda %0:f32[], %1:f32[] .
+                        let %2:f32[] = add %1 %1
+                            %3:f32[] = add %2 %0
+                        in (%3)
+                    },
+                ]
+                in (%2)"},
+        );
+        assert_eq!(
+            rematerialize_evaluation
+                .interpret(&EagerContext::new(), &[ArrayIrValue::Array(Array::scalar(4.0f32).unwrap())]),
+            Ok(vec![ArrayIrValue::Array(Array::scalar(10.0f32).unwrap())]),
+        );
+
+        // `CompositeOperation` shares its attached primal region without losing custom rule structure when residual.
+        let mut primal_builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+        let primal_input = primal_builder.add_input(scalar.clone());
+        let primal_doubled = primal_builder
+            .add_instruction(
+                ArrayOperation::<Array>::Add(AddOperation::new()),
+                vec![],
+                vec![primal_input, primal_input],
+                None,
+            )
+            .unwrap()
+            .to_vec();
+        let primal_program = primal_builder
+            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
+                primal_doubled,
+                vec![Placeholder],
+                vec![Placeholder],
+            )
+            .unwrap();
+        let mut composite_builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+        let composite_input = composite_builder.add_input(scalar.clone());
+        let composite_region = composite_builder.import_region(primal_program.entry_region_ref());
+        let composite_outputs = composite_builder
+            .add_instruction(
+                CompositeOperation::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::from_rule_regions(
+                    CompositeJvpRule::Derived,
+                    false,
+                ),
+                vec![composite_region],
+                vec![composite_input],
+                None,
+            )
+            .unwrap()
+            .to_vec();
+        let composite_program = composite_builder
+            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
+                composite_outputs,
+                vec![Placeholder],
+                vec![Placeholder],
+            )
+            .unwrap();
+        let composite_known = composite_program
+            .partially_evaluate(&[PartialValue::Known(ArrayIrValue::Array(Array::scalar(5.0f32).unwrap()))])
+            .unwrap();
+        assert_eq!(
+            composite_known.interpret(&EagerContext::new(), &[]),
+            Ok(vec![ArrayIrValue::Array(Array::scalar(10.0f32).unwrap())]),
+        );
+        let composite_unknown =
+            composite_program.partially_evaluate(std::slice::from_ref(&PartialValue::Unknown(scalar))).unwrap();
+        assert_eq!(composite_unknown.program().to_string(), composite_program.to_string());
+    }
+
+    #[test]
+    fn test_kernel_operation_split_on_residual_demand() {
+        /// Region driver that delegates recursive partitioning and partial evaluation to the region's own entry points.
+        struct RegionsDriver<'o> {
+            /// Attached regions of the operation under test.
+            regions: &'o [Program<
+                ArrayIrValue<Array>,
+                KernelOperation,
+                Vec<ArrayIrValue<Array>>,
+                Vec<ArrayIrValue<Array>>,
+            >],
+        }
+
+        impl RegionDriver<ArrayIrValue<Array>, KernelOperation> for RegionsDriver<'_> {
+            fn regions<'r>(&'r self) -> impl Iterator<Item = RegionRef<'r, ArrayIrValue<Array>, KernelOperation>>
+            where
+                ArrayIrValue<Array>: 'r,
+                KernelOperation: 'r,
+            {
+                self.regions.iter().map(Program::entry_region_ref)
+            }
+        }
+
+        impl PartialEvaluationDriver<TracingContext<ArrayIrValue<Array>, KernelOperation>> for RegionsDriver<'_> {
+            fn partially_evaluate_region(
+                &self,
+                context: &PartialEvaluationContext<TracingContext<ArrayIrValue<Array>, KernelOperation>>,
+                index: usize,
+                inputs: Vec<PartialEvaluationValue<KernelTracer>>,
+            ) -> Result<Vec<PartialEvaluationValue<KernelTracer>>, ProgramError> {
+                let _ = (context, index, inputs);
+                panic!("residual demand splitting partitions regions rather than inlining them")
+            }
+
+            fn partially_evaluate_program(
+                &self,
+                context: &PartialEvaluationContext<TracingContext<ArrayIrValue<Array>, KernelOperation>>,
+                region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation>,
+                knowledge: &[PartialValue<KernelTracer>],
+            ) -> Result<PartialEvaluation<TracingContext<ArrayIrValue<Array>, KernelOperation>>, ProgramError>
+            {
+                region.partially_evaluate_in_context(
+                    context.parent(),
+                    knowledge,
+                    context.allow_effect_folding(),
+                    context.allow_copy_folding(),
+                )
+            }
+
+            fn partition_program(
+                &self,
+                context: &PartialEvaluationContext<TracingContext<ArrayIrValue<Array>, KernelOperation>>,
+                region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation>,
+                input_known: &[bool],
+            ) -> Result<PartitionedProgram<ArrayIrValue<Array>, KernelOperation>, ProgramError> {
+                let _ = context;
+                region.partition(input_known)
+            }
+        }
+
+        let parent = TracingContext::<ArrayIrValue<Array>, KernelOperation>::new();
+        let context = PartialEvaluationContext::new(parent.clone())
+            .with_residual_policy(&ResidualPolicyReference::new(NothingSavable));
+        let scalar = ArrayIrType::Array(ArrayType::scalar(DataType::F32));
+        let known_input = PartialEvaluationValue::known_input(parent.input(scalar.clone()));
+
+        // Regionless operations keep their applications whole.
+        let add = KernelOperation::<NoKernelExtension>::from(ArrayOperation::Add(AddOperation::new()));
+        assert!(
+            add.split_on_residual_demand(
+                &context,
+                &EmptyRegionDriver,
+                &[known_input.clone(), known_input.clone()],
+                &[true],
+            )
+            .unwrap()
+            .is_none(),
+        );
+
+        let build_unary = |operation: KernelOperation, arity: usize| {
+            let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+            let input = builder.add_input(scalar.clone());
+            let inputs = vec![input; arity];
+            let output = builder.add_instruction(operation, vec![], inputs, None).unwrap()[0];
+            builder
+                .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
+                    vec![output],
+                    vec![Placeholder],
+                    vec![Placeholder],
+                )
                 .unwrap()
-                .with_transforms(vec![transform.clone()]),
-        );
-        assert_eq!(tile_store.base_input_count(), 3);
-        assert_eq!(tile_store.reference_access_descriptor(0).unwrap().transforms(), std::slice::from_ref(&transform));
-        assert_eq!(tile_store.reference_access_descriptor(0).unwrap().bindings(), 3..3);
-        assert!(tile_store.reference_access_descriptor(1).is_none());
-        assert_eq!(
-            tile_store.with_reference_access_transforms(0, vec![]),
-            Ok(KernelOperation::TileStore(TileStoreOperation::new(vec![2], BoundaryPolicy::Masked).unwrap())),
-        );
+        };
+        let double_program = build_unary(KernelOperation::from(ArrayOperation::Add(AddOperation::new())), 2);
+        let negate_program = build_unary(KernelOperation::from(ArrayOperation::Neg(NegOperation::new())), 1);
 
-        let atomic_add = KernelOperation::<NoKernelExtension>::from(
-            MaskedAtomicAddUpdateOperation::new().with_transforms(vec![transform.clone()]),
-        );
-        assert_eq!(atomic_add.base_input_count(), 3);
-        assert_eq!(atomic_add.reference_access_descriptor(0).unwrap().transforms(), &[transform]);
-        assert_eq!(atomic_add.reference_access_descriptor(0).unwrap().bindings(), 3..3);
-        assert!(atomic_add.reference_access_descriptor(1).is_none());
-        assert_eq!(
-            atomic_add.with_reference_access_transforms(0, vec![]),
-            Ok(KernelOperation::MaskedAtomicAddUpdate(MaskedAtomicAddUpdateOperation::new())),
-        );
+        // `Condition` splits on residual demand when its predicate is symbolic rather than constant.
+        let known_predicate =
+            PartialEvaluationValue::known_input(parent.input(ArrayType::scalar(DataType::Boolean).into()));
+        let condition = KernelOperation::<NoKernelExtension>::from(ConditionOperation::<ArrayIrType>::new());
+        let condition_regions = [double_program.clone(), negate_program];
+        let condition_split = condition
+            .split_on_residual_demand(
+                &context,
+                &RegionsDriver { regions: &condition_regions },
+                &[known_predicate, known_input.clone()],
+                &[true],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(condition_split.known_outputs().len(), 1);
+        assert_eq!(condition_split.replayed_outputs().len(), 1);
+        assert!(condition_split.replayed_outputs()[0].is_unknown());
+
+        // `Scan` splits its demanded stacked outputs on residual demand.
+        let mut scan_builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation>::new();
+        scan_builder.add_input(ArrayType::scalar(DataType::I64).into());
+        let carry = scan_builder.add_input(scalar.clone());
+        let stacked = scan_builder
+            .add_instruction(ArrayOperation::<Array>::Add(AddOperation::new()), vec![], vec![carry, carry], None)
+            .unwrap()[0];
+        let scan_body = scan_builder
+            .build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
+                vec![carry, stacked],
+                vec![Placeholder; 2],
+                vec![Placeholder; 2],
+            )
+            .unwrap();
+        let scan = KernelOperation::<NoKernelExtension>::from(ScanOperation::<ArrayIrType>::new(1, 2usize));
+        let scan_split = scan
+            .split_on_residual_demand(
+                &context,
+                &RegionsDriver { regions: std::slice::from_ref(&scan_body) },
+                std::slice::from_ref(&known_input),
+                &[false, true],
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(scan_split.known_outputs().len(), 2);
+        assert_eq!(scan_split.replayed_outputs().len(), 1);
+        assert!(scan_split.replayed_outputs()[0].is_unknown());
     }
 
     #[test]
@@ -2760,56 +3820,6 @@ pub(crate) mod tests {
         assert_eq!(masked_swap.swap_output_index(), Some(0));
         assert_eq!(tile_store.swap_output_index(), None);
         assert_eq!(atomic_add.swap_output_index(), None);
-    }
-
-    #[test]
-    fn test_kernel_operation_project_payload() {
-        // Payloads that this crate owns are exposed directly, portable payloads through the array IR family, and
-        // extension payloads not at all.
-        let wait = KernelOperation::<NoKernelExtension>::from(WaitOperation);
-        let add = KernelOperation::<NoKernelExtension>::from(ArrayOperation::Add(AddOperation::new()));
-        let extension =
-            KernelOperation::Extension(ArrayIrOperation::<Array>::from(ArrayOperation::Add(AddOperation::new())));
-        assert_eq!(wait.projected_payload::<WaitOperation>(), Some(&WaitOperation));
-        assert!(wait.projected_payload::<AddOperation<ArrayType>>().is_none());
-        assert!(add.projected_payload::<AddOperation<ArrayType>>().is_some());
-        assert!(add.projected_payload::<WaitOperation>().is_none());
-        assert!(extension.projected_payload::<AddOperation<ArrayType>>().is_none());
-    }
-
-    #[test]
-    fn test_kernel_operation_from_payload() {
-        // Payloads that this crate owns construct their own variants and portable payloads construct through the array
-        // IR family, while payloads that no variant holds are returned unchanged.
-        let wait = KernelOperation::<NoKernelExtension>::from_payload(ErasedOperation::new(WaitOperation));
-        assert!(matches!(wait, Ok(KernelOperation::Wait(WaitOperation))));
-        let add = ErasedOperation::new(AddOperation::<ArrayType>::new());
-        let add = KernelOperation::<NoKernelExtension>::from_payload(add);
-        assert!(matches!(add, Ok(KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Add(_))))));
-        let payload = ErasedOperation::new(TagOperation::<ArrayIrType>::new("unsupported"));
-        assert!(matches!(
-            KernelOperation::<NoKernelExtension>::from_payload(payload),
-            Err(payload) if payload.type_name() == std::any::type_name::<TagOperation<ArrayIrType>>(),
-        ));
-    }
-
-    #[test]
-    fn test_kernel_operation_guard_provider() {
-        let extent = DimensionVariable::new("n", DimensionBounds::positive(Some(8)).unwrap());
-        let declared = ArrayIrType::Array(ArrayType::new(DataType::F32, Shape::new(vec![Dimension::Dynamic(extent)])));
-        let actual = ArrayIrType::Array(ArrayType::new_static(DataType::F32, [4]));
-        let guard = GuardOperation::new("entry", vec![declared]);
-        assert_eq!(
-            <KernelOperation as OperationProvider<ArrayIrType, GuardOperation<ArrayIrType>>>::provide(
-                guard.clone(),
-                &[&actual],
-            ),
-            Ok(KernelOperation::Portable(ArrayIrOperation::Guard(guard.clone()))),
-        );
-        assert!(matches!(
-            <KernelOperation as OperationProvider<ArrayIrType, GuardOperation<ArrayIrType>>>::provide(guard, &[]),
-            Err(ProgramError::InvalidInputCount { expected: 1, actual: 0, .. }),
-        ));
     }
 
     #[test]
@@ -2862,7 +3872,65 @@ pub(crate) mod tests {
                 AddOperation::new(),
                 &[&dimension, &scalar_ir],
             ),
-            Err(ProgramError::Type(TypeError::invalid("`add` input 0 must be an array but got type `dimension<2>`"))),
+            Err(ProgramError::Type(TypeError::invalid(format!(
+                "`{ADD_OPERATION_NAME}` input 0 must be an array but got type `dimension<2>`",
+            )))),
+        );
+    }
+
+    #[test]
+    fn test_kernel_operation_from() {
+        assert_eq!(
+            KernelOperation::<NoKernelExtension>::from(AddOperation::<ArrayType>::new()),
+            KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Add(AddOperation::new()))),
+        );
+        assert_eq!(
+            KernelOperation::<NoKernelExtension>::from(TagOperation::<ArrayIrType>::new("tile")),
+            KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Tag(TagOperation::new("tile")))),
+        );
+        assert_eq!(
+            KernelOperation::<NoKernelExtension>::from(PrintOperation::<ArrayIrType>::new("debug")),
+            KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Print(PrintOperation::new("debug")))),
+        );
+        assert_eq!(
+            KernelOperation::<NoKernelExtension>::from(StopGradientOperation::<ArrayIrType>::new()),
+            KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::StopGradient(
+                StopGradientOperation::new(),
+            ))),
+        );
+        assert_eq!(
+            KernelOperation::<NoKernelExtension>::from(ParallelVaryOperation::new("x".to_owned())),
+            KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::ParallelVary(
+                ParallelVaryOperation::new("x".to_owned()),
+            ))),
+        );
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let scalar_type = ArrayType::scalar(DataType::I32);
+        let replicated = Sharding::replicated(mesh.clone(), 0);
+        let (_, map_body) = TracingContext::<ArrayIrValue<Array>, KernelOperation>::trace(
+            |inputs: Vec<KernelTracer>| Ok(inputs),
+            vec![ArrayIrType::Array(scalar_type.clone())],
+        )
+        .unwrap();
+        let boundary =
+            ShardMapBoundary::new(mesh, vec![replicated.clone()], vec![replicated], vec!["x".to_owned()]).unwrap();
+        let shard_map =
+            ShardMapOperation::from_program(&map_body, vec![ArrayIrType::Array(scalar_type)], boundary).unwrap();
+        assert_eq!(
+            KernelOperation::<NoKernelExtension>::from(shard_map.clone()),
+            KernelOperation::Portable(ArrayIrOperation::ShardMap(shard_map)),
+        );
+        assert_eq!(
+            KernelOperation::<NoKernelExtension>::from(CallOperation::<ArrayIrType>::new(0)),
+            KernelOperation::Portable(ArrayIrOperation::Call(CallOperation::new(0))),
+        );
+        let composite = CompositeOperation::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::from_rule_regions(
+            CompositeJvpRule::Absent,
+            false,
+        );
+        assert_eq!(
+            KernelOperation::<NoKernelExtension>::from(composite.clone()),
+            KernelOperation::Portable(ArrayIrOperation::Composite(composite)),
         );
     }
 
@@ -2937,110 +4005,18 @@ pub(crate) mod tests {
         let projected = swap
             .projected_payload::<ReferenceSwapOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>>()
             .unwrap();
-        assert_eq!(projected.name(), "reference_swap");
-        assert!(matches!(swap, KernelOperation::Portable(ArrayIrOperation::ReferenceSwap(_))));
+        assert_eq!(projected.name(), REFERENCE_SWAP_OPERATION_NAME);
+        assert_eq!(swap, &KernelOperation::Portable(ArrayIrOperation::ReferenceSwap(ReferenceSwapOperation::new())));
         assert_eq!(swap.effects(), projected.effects());
     }
 
     #[test]
-    fn test_kernel_operation_extension_rejection() {
-        /// An adapter operation whose required input is deliberately absent.
-        #[derive(Clone, Debug)]
-        struct UnavailableExtension;
-
-        impl Operation for UnavailableExtension {
-            type Type = ArrayIrType;
-
-            fn name(&self) -> &'static str {
-                "unavailable_extension"
-            }
-
-            fn infer_output_types(
-                &self,
-                input_types: &[ArrayIrType],
-                region_interfaces: &[RegionInterface<ArrayIrType>],
-            ) -> Result<Vec<ArrayIrType>, TypeError> {
-                let _ = (input_types, region_interfaces);
-                Err(TypeError::invalid("extension requires a reference input"))
-            }
-        }
-
-        impl<C: Domain<Type = ArrayIrType>> InterpretableOperation<C> for UnavailableExtension {
-            fn interpret<D: InterpretationDriver<C>>(
-                &self,
-                context: &C,
-                driver: &D,
-                inputs: &[C::Value],
-            ) -> Result<Vec<C::Value>, ProgramError> {
-                let _ = (context, driver, inputs);
-                Err(ProgramError::MalformedProgram("extension has no registered interpreter".to_owned()))
-            }
-        }
-
-        impl ReferenceAccessOperation for UnavailableExtension {
-            type Transform = ArrayReferenceTransform;
-
-            fn base_input_count(&self) -> usize {
-                0
-            }
-
-            fn reference_access_descriptor(
-                &self,
-                input_index: usize,
-            ) -> Option<ReferenceAccessDescriptor<'_, ArrayReferenceTransform>> {
-                let _ = input_index;
-                None
-            }
-
-            fn with_reference_access_transforms(
-                &self,
-                input_index: usize,
-                transforms: Vec<ArrayReferenceTransform>,
-            ) -> Result<Self, ProgramError> {
-                let _ = (input_index, transforms);
-                Err(ProgramError::UnsupportedOperation { message: "extension has no reference accesses".to_owned() })
-            }
-        }
-
-        impl KernelExtension for UnavailableExtension {}
-
-        assert_eq!(
-            UnavailableExtension.semantic_key(&mut |_| 0),
-            Err(TypeError::invalid("kernel extension `unavailable_extension` has no exact semantic identity contract")),
-        );
-        assert_eq!(
-            UnavailableExtension.memory_semantics(),
-            Err(TypeError::invalid("kernel extension `unavailable_extension` has no initialization contract")),
-        );
-
-        let operation = KernelOperation::Extension(UnavailableExtension);
-        assert_eq!(operation.to_string(), "unavailable_extension");
-        assert_eq!(
-            operation.infer_output_types(&[], &[]),
-            Err(TypeError::invalid("extension requires a reference input")),
-        );
-        assert_eq!(
-            operation.interpret(&EagerContext::<ArrayIrValue<Array>, KernelOperation>::new(), &EmptyRegionDriver, &[]),
-            Err(ProgramError::MalformedProgram("extension has no registered interpreter".to_owned())),
-        );
-        assert_eq!(
-            operation.projected_payload::<ReferenceSwapOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>>(),
-            None,
-        );
-    }
-
-    #[test]
-    fn test_kernel_operation_serialization() {
+    fn test_kernel_operation_encode() {
         let call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), vec![]).unwrap();
         let nested_call = KernelOperation::<TestExtension>::Call(call);
         assert_eq!(
             nested_call.encode(&[], &mut SerializationEncoder::new()),
-            Err(SerializationError::unsupported("nested `kernel_call`")),
-        );
-        let call_key = nested_call.encode_operation_key(&[], &mut SemanticKeyEncoder::new()).unwrap();
-        assert_eq!(
-            serde_json::to_string(&call_key).unwrap(),
-            r#"{"Call":{"grid":[],"parameters":[],"coordinates":[],"prefetch":[]}}"#,
+            Err(SerializationError::unsupported(format!("nested `{KERNEL_CALL_OPERATION_NAME}`"))),
         );
 
         let extension = KernelOperation::Extension(TestExtension::HiddenKey { key: 42, exact: true });
@@ -3048,21 +4024,309 @@ pub(crate) mod tests {
             extension.encode(&[], &mut SerializationEncoder::new()),
             Err(SerializationError::unsupported("kernel extension `hidden_key_extension`")),
         );
-        let extension_key = extension.encode_operation_key(&[], &mut SemanticKeyEncoder::new()).unwrap();
-        assert!(
-            matches!(&extension_key, KernelOperationKey::Extension(key) if key.starts_with(b"test.hidden_key_extension"))
+
+        let atomic_add = KernelOperation::<NoKernelExtension>::from(MaskedAtomicAddUpdateOperation::new());
+        let wire = atomic_add.encode(&[], &mut SerializationEncoder::new()).unwrap();
+        assert_eq!(wire, SerializedKernelOperation::MaskedAtomicAddUpdate);
+        assert_eq!(serde_json::to_string(&wire).unwrap(), r#""MaskedAtomicAddUpdate""#);
+
+        // Encoding tile operations clears attached transforms because access paths belong to the enclosing instruction.
+        let transform = ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Static(1) };
+        let tile_load = KernelOperation::<NoKernelExtension>::from(
+            TileLoadOperation::new(vec![2], BoundaryPolicy::Masked)
+                .unwrap()
+                .with_transforms(vec![transform.clone()]),
+        );
+        let tile_load_wire = tile_load.encode(&[], &mut SerializationEncoder::new()).unwrap();
+        assert_eq!(
+            tile_load_wire,
+            SerializedKernelOperation::TileLoad(TileLoadOperation::new(vec![2], BoundaryPolicy::Masked).unwrap()),
+        );
+        assert_eq!(
+            serde_json::to_string(&tile_load_wire).unwrap(),
+            r#"{"TileLoad":{"block_shape":[2],"boundary_policy":"Masked","requires_runtime_assertion":true}}"#,
+        );
+
+        let tile_store = KernelOperation::<NoKernelExtension>::from(
+            TileStoreOperation::new(vec![2], BoundaryPolicy::InBounds)
+                .unwrap()
+                .with_transforms(vec![transform.clone()]),
+        );
+        assert_eq!(
+            tile_store.encode(&[], &mut SerializationEncoder::new()),
+            Ok(SerializedKernelOperation::TileStore(
+                TileStoreOperation::new(vec![2], BoundaryPolicy::InBounds).unwrap(),
+            )),
+        );
+
+        let window_mask =
+            KernelOperation::<NoKernelExtension>::from(WindowMaskOperation::new().with_transforms(vec![transform]));
+        assert!(matches!(
+            window_mask.encode(&[], &mut SerializationEncoder::new()),
+            Ok(SerializedKernelOperation::WindowMask(encoded)) if encoded.transforms().len() == 1,
+        ));
+    }
+
+    #[test]
+    fn test_kernel_operation_decode() {
+        assert_eq!(
+            KernelOperation::<NoKernelExtension>::decode(
+                SerializedKernelOperation::MaskedAtomicAddUpdate,
+                &[],
+                &SerializationDecoder::new(Vec::new()),
+            ),
+            Ok(KernelOperation::MaskedAtomicAddUpdate(MaskedAtomicAddUpdateOperation::new())),
+        );
+
+        let tile_load = TileLoadOperation::new(vec![2], BoundaryPolicy::Masked).unwrap();
+        assert_eq!(
+            KernelOperation::<NoKernelExtension>::decode(
+                SerializedKernelOperation::TileLoad(tile_load.clone()),
+                &[],
+                &SerializationDecoder::new(Vec::new()),
+            ),
+            Ok(KernelOperation::TileLoad(tile_load.clone())),
+        );
+
+        // Even an in-memory wire value carrying stale transforms clears them during decode.
+        let transform = ArrayReferenceTransform::Index { axis: 0, index: ArrayReferenceTransformIndex::Static(1) };
+        assert_eq!(
+            KernelOperation::<NoKernelExtension>::decode(
+                SerializedKernelOperation::TileLoad(tile_load.clone().with_transforms(vec![transform.clone()])),
+                &[],
+                &SerializationDecoder::new(Vec::new()),
+            ),
+            Ok(KernelOperation::TileLoad(tile_load)),
+        );
+
+        let tile_store = TileStoreOperation::new(vec![2], BoundaryPolicy::InBounds).unwrap();
+        assert_eq!(
+            KernelOperation::<NoKernelExtension>::decode(
+                SerializedKernelOperation::TileStore(tile_store.clone().with_transforms(vec![transform.clone()])),
+                &[],
+                &SerializationDecoder::new(Vec::new()),
+            ),
+            Ok(KernelOperation::TileStore(tile_store)),
+        );
+
+        let window_mask = WindowMaskOperation::new().with_transforms(vec![transform]);
+        assert_eq!(
+            KernelOperation::<NoKernelExtension>::decode(
+                SerializedKernelOperation::WindowMask(window_mask.clone()),
+                &[],
+                &SerializationDecoder::new(Vec::new()),
+            ),
+            Ok(KernelOperation::WindowMask(window_mask)),
+        );
+
+        // Deserialized tile operations whose block shapes exceed `MAX_DIMENSION_EXTENT` are rejected during decode.
+        let oversized = MAX_DIMENSION_EXTENT + 1;
+        let oversized_load_wire: SerializedKernelOperation = serde_json::from_value(serde_json::json!({
+            "TileLoad": {
+                "block_shape": [oversized],
+                "boundary_policy": "Masked",
+                "requires_runtime_assertion": true,
+            },
+        }))
+        .unwrap();
+        assert_eq!(
+            KernelOperation::<NoKernelExtension>::decode(
+                oversized_load_wire,
+                &[],
+                &SerializationDecoder::new(Vec::new()),
+            ),
+            Err(SerializationError::Program(ProgramError::Type(TypeError::invalid(format!(
+                "`{TILE_LOAD_OPERATION_NAME}` block shape exceeds the canonical dimension width",
+            ))))),
+        );
+
+        let oversized_store_wire: SerializedKernelOperation = serde_json::from_value(serde_json::json!({
+            "TileStore": {
+                "block_shape": [oversized],
+                "boundary_policy": "InBounds",
+                "requires_runtime_assertion": true,
+            },
+        }))
+        .unwrap();
+        assert_eq!(
+            KernelOperation::<NoKernelExtension>::decode(
+                oversized_store_wire,
+                &[],
+                &SerializationDecoder::new(Vec::new()),
+            ),
+            Err(SerializationError::Program(ProgramError::Type(TypeError::invalid(format!(
+                "`{TILE_STORE_OPERATION_NAME}` block shape exceeds the canonical dimension width",
+            ))))),
+        );
+    }
+
+    #[test]
+    fn test_kernel_operation_encode_operation_key() {
+        let call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), vec![]).unwrap();
+        let nested_call = KernelOperation::<TestExtension>::Call(call);
+        let call_key = nested_call.encode_operation_key(&[], &mut SemanticKeyEncoder::new()).unwrap();
+        assert_eq!(
+            serde_json::to_string(&call_key).unwrap(),
+            r#"{"Call":{"grid":[],"parameters":[],"coordinates":[],"prefetch":[]}}"#,
         );
 
         let atomic_add = KernelOperation::<NoKernelExtension>::from(MaskedAtomicAddUpdateOperation::new());
         let wire = atomic_add.encode(&[], &mut SerializationEncoder::new()).unwrap();
-        assert_eq!(serde_json::to_string(&wire).unwrap(), r#""MaskedAtomicAddUpdate""#);
         assert_eq!(
             atomic_add.encode_operation_key(&[], &mut SemanticKeyEncoder::new()),
-            Ok(KernelOperationKey::Wire(wire.clone())),
+            Ok(KernelOperationKey::Wire(wire)),
         );
+
+        // Exact versioned byte encoding for extension payloads.
+        let extension = KernelOperation::Extension(TestExtension::HiddenKey { key: 42, exact: true });
+        let mut expected_extension_bytes = b"test.hidden_key_extension\0v1\0".to_vec();
+        expected_extension_bytes.extend_from_slice(&42u32.to_le_bytes());
         assert_eq!(
-            KernelOperation::<NoKernelExtension>::decode(wire, &[], &SerializationDecoder::new(Vec::new())),
-            Ok(atomic_add)
+            extension.encode_operation_key(&[], &mut SemanticKeyEncoder::new()),
+            Ok(KernelOperationKey::Extension(expected_extension_bytes)),
         );
+
+        let unkeyed = KernelOperation::Extension(TestExtension::HiddenKey { key: 42, exact: false });
+        assert_eq!(
+            unkeyed.encode_operation_key(&[], &mut SemanticKeyEncoder::new()),
+            Err(SerializationError::Type(TypeError::invalid(
+                "kernel extension `hidden_key_extension` has no exact semantic identity contract",
+            ))),
+        );
+
+        // Dimension identities in extension payloads receive canonical indices in occurrence order, independent of
+        // nominal names.
+        let rows = DimensionVariable::new("rows", DimensionBounds::positive(Some(8)).unwrap());
+        let columns = DimensionVariable::new("columns", DimensionBounds::positive(Some(16)).unwrap());
+        let renamed_rows = DimensionVariable::new("m", DimensionBounds::positive(Some(8)).unwrap());
+        let renamed_columns = DimensionVariable::new("n", DimensionBounds::positive(Some(16)).unwrap());
+
+        let encode_sequence = |first: &DimensionVariable, second: &DimensionVariable| {
+            let mut encoder = SemanticKeyEncoder::new();
+            let first_key = KernelOperation::Extension(TestExtension::Dimension(first.clone()))
+                .encode_operation_key(&[], &mut encoder)
+                .unwrap();
+            let second_key = KernelOperation::Extension(TestExtension::Dimension(second.clone()))
+                .encode_operation_key(&[], &mut encoder)
+                .unwrap();
+            let repeated_first_key = KernelOperation::Extension(TestExtension::Dimension(first.clone()))
+                .encode_operation_key(&[], &mut encoder)
+                .unwrap();
+            (first_key, second_key, repeated_first_key)
+        };
+
+        let expected_index_key = |index: usize| {
+            let mut bytes = b"test.dimension\0v1\0".to_vec();
+            bytes.extend_from_slice(&index.to_le_bytes());
+            KernelOperationKey::Extension(bytes)
+        };
+
+        let (first_key, second_key, repeated_first_key) = encode_sequence(&rows, &columns);
+        assert_eq!(first_key, expected_index_key(0));
+        assert_eq!(second_key, expected_index_key(1));
+        assert_eq!(repeated_first_key, expected_index_key(0));
+        assert_eq!(encode_sequence(&renamed_rows, &renamed_columns), (first_key, second_key, repeated_first_key));
+    }
+
+    #[test]
+    fn test_serialized_kernel_operation() {
+        let wait = SerializedKernelOperation::Wait;
+        assert_eq!(wait.clone(), SerializedKernelOperation::Wait);
+        assert_ne!(wait, SerializedKernelOperation::AsyncCopy);
+        assert_eq!(format!("{wait:?}"), "Wait");
+        assert_eq!(serde_json::to_string(&wait).unwrap(), r#""Wait""#);
+        assert_eq!(serde_json::from_str::<SerializedKernelOperation>(r#""Wait""#).unwrap(), wait);
+
+        let tile_load =
+            SerializedKernelOperation::TileLoad(TileLoadOperation::new(vec![4], BoundaryPolicy::Masked).unwrap());
+        let tile_load_json = serde_json::to_string(&tile_load).unwrap();
+        assert_eq!(
+            tile_load_json,
+            r#"{"TileLoad":{"block_shape":[4],"boundary_policy":"Masked","requires_runtime_assertion":true}}"#,
+        );
+        assert_eq!(serde_json::from_str::<SerializedKernelOperation>(&tile_load_json).unwrap(), tile_load);
+
+        // Deserialization rejects unknown variants and unknown payload fields.
+        assert!(
+            serde_json::from_str::<SerializedKernelOperation>(r#"{"Extension":[1,2]}"#)
+                .unwrap_err()
+                .to_string()
+                .starts_with("unknown variant `Extension`"),
+        );
+        assert!(
+            serde_json::from_value::<SerializedKernelOperation>(serde_json::json!({
+                "TileLoad": {
+                    "block_shape": [4],
+                    "boundary_policy": "Masked",
+                    "requires_runtime_assertion": true,
+                    "extra": 1,
+                },
+            }))
+            .unwrap_err()
+            .to_string()
+            .starts_with("unknown field `extra`"),
+        );
+    }
+
+    #[test]
+    fn test_kernel_operation_key() {
+        let wire = KernelOperationKey::Wire(SerializedKernelOperation::Wait);
+        assert_eq!(wire.clone(), KernelOperationKey::Wire(SerializedKernelOperation::Wait));
+        assert_eq!(format!("{wire:?}"), "Wire(Wait)");
+        assert_eq!(serde_json::to_string(&wire).unwrap(), r#"{"Wire":"Wait"}"#);
+
+        let scalar = ArrayIrType::Array(ArrayType::scalar(DataType::F32));
+        let portable = KernelOperation::<NoKernelExtension>::from(ArrayOperation::Add(AddOperation::new()))
+            .encode_operation_key(&[scalar.clone(), scalar], &mut SemanticKeyEncoder::new())
+            .unwrap();
+        assert_ne!(portable, wire);
+
+        let call = KernelCallOperation::new(Grid::new(vec![]).unwrap(), vec![]).unwrap();
+        let call_key = KernelOperationKey::Call(Box::new(call.encode_key(&mut SemanticKeyEncoder::new()).unwrap()));
+        assert_eq!(
+            serde_json::to_string(&call_key).unwrap(),
+            r#"{"Call":{"grid":[],"parameters":[],"coordinates":[],"prefetch":[]}}"#,
+        );
+
+        let extension = KernelOperationKey::Extension(vec![1, 2, 3]);
+        assert_eq!(extension.clone(), KernelOperationKey::Extension(vec![1, 2, 3]));
+        assert_ne!(extension, KernelOperationKey::Extension(vec![1, 2, 4]));
+        assert_eq!(format!("{extension:?}"), "Extension([1, 2, 3])");
+        assert_eq!(serde_json::to_string(&extension).unwrap(), r#"{"Extension":[1,2,3]}"#);
+    }
+
+    #[test]
+    fn test_admits_completion() {
+        const PORTABLE_WAIT: bool = admits_completion(None, false, None, false);
+        const PORTABLE_COMMITTED_WAIT: bool = admits_completion(None, true, None, false);
+        const PORTABLE_COMMIT: bool = admits_completion(None, false, None, true);
+        const PORTABLE_COMMITTED_COMMIT: bool = admits_completion(None, true, None, true);
+        const {
+            assert!(PORTABLE_WAIT);
+            assert!(!PORTABLE_COMMITTED_WAIT);
+            assert!(!PORTABLE_COMMIT);
+            assert!(!PORTABLE_COMMITTED_COMMIT);
+        }
+
+        let default = KernelCompletionProtocol::default();
+        let relaxed = KernelCompletionProtocol::new("mosaic_gpu.tmem");
+        let strict = relaxed.with_required_commit();
+
+        assert!(!admits_completion(None, false, Some(default), false));
+        assert!(!admits_completion(None, false, Some(default), true));
+        assert!(!admits_completion(Some(default), false, None, false));
+        assert!(!admits_completion(Some(default), false, None, true));
+
+        assert!(admits_completion(Some(relaxed), false, Some(relaxed), true));
+        assert!(admits_completion(Some(relaxed), true, Some(relaxed), true));
+        assert!(admits_completion(Some(relaxed), false, Some(relaxed), false));
+        assert!(admits_completion(Some(relaxed), true, Some(relaxed), false));
+
+        assert!(!admits_completion(Some(relaxed), false, Some(strict), false));
+        assert!(!admits_completion(Some(relaxed), false, Some(default), false));
+        assert!(admits_completion(Some(strict), false, Some(strict), true));
+        assert!(!admits_completion(Some(strict), true, Some(strict), true));
+        assert!(!admits_completion(Some(strict), false, Some(strict), false));
+        assert!(admits_completion(Some(strict), true, Some(strict), false));
     }
 }

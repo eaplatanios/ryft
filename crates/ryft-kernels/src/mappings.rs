@@ -49,12 +49,12 @@
 //! as inputs. Several block axes may use the same input. For example, diagonal element starts `(i, i)` with blocks of
 //! one element give `Some(vec![Some(0), Some(0)])`, although the windows cover only the diagonal.
 //! [`validate_kernel_initialization`](crate::validate_kernel_initialization) qualifies any parameter without
-//! enumerating the grid when its mapping is recognized and each selected grid coordinate occurs once. When the grid
-//! exceeds `maximum_programs`, it also qualifies parameters that are not write-only and whose mapping starts are each
-//! affine in at most one input (i.e., built from `Constant`, `Add`, and `Mul` without dead instructions), provided any
-//! non-atomic mutations of non-empty windows leave at most one varying grid axis unseparated and that axis is
-//! sequential. A varying grid axis is separated when some block axis advances along it by at least its block extent.
-//! Otherwise, it evaluates the mapping at every grid point, subject to the `maximum_programs` bound.
+//! enumerating the grid when its mapping is recognized and each selected grid coordinate occurs once, or when the
+//! parameter is not write-only and its mapping starts are each affine in at most one input (i.e., built from
+//! `Constant`, `Add`, and `Mul` without dead instructions), provided any non-atomic mutations of non-empty windows
+//! leave at most one varying grid axis unseparated and that axis is sequential. A varying grid axis is separated when
+//! some block axis advances along it by at least its block extent. Otherwise, it evaluates the mapping at every grid
+//! point, subject to the `maximum_programs` bound.
 //!
 //! # Specialization and Identity
 //!
@@ -181,12 +181,7 @@ impl BoundaryPolicy {
     /// under `self` along an array axis of `extent`. Both the largest admitted window limit and the largest admitted
     /// array extent must fit [`MAX_DIMENSION_EXTENT`], and under [`Self::InBounds`] that window limit must also not
     /// exceed the smallest admitted array extent.
-    pub(crate) fn has_total_axis_window(
-        self,
-        start_type: &DimensionType,
-        block_extent: usize,
-        extent: &Dimension,
-    ) -> bool {
+    fn has_total_axis_window(self, start_type: &DimensionType, block_extent: usize, extent: &Dimension) -> bool {
         let (minimum, maximum) = match extent {
             Dimension::Static(extent) => (*extent, Some(*extent)),
             Dimension::Dynamic(variable) => {
@@ -1104,22 +1099,8 @@ pub(crate) struct AffineWindowAxis {
 impl AffineWindowAxis {
     /// Creates an affine start expression from `offset` and an optional `(input_index, stride)` term.
     #[inline]
-    pub(crate) const fn new(offset: usize, term: Option<(usize, NonZeroUsize)>) -> Self {
+    const fn new(offset: usize, term: Option<(usize, NonZeroUsize)>) -> Self {
         Self { offset, term }
-    }
-
-    /// Returns the constant element offset of this axis.
-    #[cfg(test)]
-    #[inline]
-    pub(crate) const fn offset(&self) -> usize {
-        self.offset
-    }
-
-    /// Returns the `(input_index, stride)` term of this axis, if it depends on a mapping input.
-    #[cfg(test)]
-    #[inline]
-    pub(crate) const fn term(&self) -> Option<(usize, NonZeroUsize)> {
-        self.term
     }
 
     /// Returns the mapping input index that varies this axis, if any.
@@ -1168,11 +1149,12 @@ mod tests {
 
     use ryft_core::programs::serialization::MAXIMUM_SERIALIZED_RECORDS;
     use ryft_core::{
-        ArrayType, CONDITION_OPERATION_NAME, ConditionOperation, ConstantOperation, DataType, DimensionAddOperation,
-        DimensionDivOperation, DimensionMaxOperation, DimensionMinOperation, DimensionMulOperation,
-        DimensionPowOperation, DimensionRemOperation, DimensionSubOperation, DimensionVariable, EffectClass,
-        EffectClasses, ParameterError, Provenance, ProvenanceScope, ReferenceType, RegionId, SaturatingSubOperation,
-        SerializedDimensionVariable, ZERO_OPERATION_NAME, ZeroOperation,
+        ArrayType, CONDITION_OPERATION_NAME, ConditionOperation, ConstantOperation, DIMENSION_DIV_OPERATION_NAME,
+        DIMENSION_MUL_OPERATION_NAME, DataType, DimensionAddOperation, DimensionDivOperation, DimensionMaxOperation,
+        DimensionMinOperation, DimensionMulOperation, DimensionPowOperation, DimensionRemOperation,
+        DimensionSubOperation, DimensionVariable, EffectClass, EffectClasses, ParameterError, Provenance,
+        ProvenanceScope, ReferenceType, RegionId, SaturatingSubOperation, SerializedDimensionVariable,
+        ZERO_OPERATION_NAME, ZeroOperation,
     };
 
     use super::*;
@@ -1223,8 +1205,8 @@ mod tests {
         assert_eq!(
             BlockMappingError::UnsupportedOperation { instruction, operation: ZERO_OPERATION_NAME }.to_string(),
             format!(
-                "block mapping instruction ^1[2] applies `{ZERO_OPERATION_NAME}`, which is not a supported straight-line \
-                 dimension operation",
+                "block mapping instruction ^1[2] applies `{ZERO_OPERATION_NAME}`, which is not a supported \
+                 straight-line dimension operation",
             ),
         );
         assert_eq!(
@@ -1376,7 +1358,7 @@ mod tests {
         assert!(!BoundaryPolicy::Masked.has_total_windows(
             &starts,
             &block_shape,
-            &Shape::new(vec![Dimension::Static(4)])
+            &Shape::new(vec![Dimension::Static(4)]),
         ));
         let non_dimension_start = [starts[0].clone(), ArrayIrType::Array(ArrayType::scalar(DataType::I32))];
         assert!(!BoundaryPolicy::Masked.has_total_windows(&non_dimension_start, &block_shape, &shape));
@@ -1654,7 +1636,7 @@ mod tests {
         let mapping = BlockMapping::new(identity_program(0), vec![], BoundaryPolicy::InBounds).unwrap();
         assert_eq!(mapping.tiling_axes(), Some(vec![]));
 
-        // Both multiplication operand orders and constant zero starts are recognized.
+        // Both multiplication input orders and constant zero starts are recognized.
         let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
         let coordinate_type = DimensionType::new("coordinate", DimensionBounds::unbounded());
         let coordinate = builder.add_input(ArrayIrType::Dimension(coordinate_type.clone()));
@@ -2040,8 +2022,8 @@ mod tests {
             error.downcast_custom::<DimensionError>(),
             Some(&DimensionError::ArithmeticOverflow {
                 message: format!(
-                    "dimension arithmetic overflow in `dimension_mul`; got left={MAX_DIMENSION_EXTENT}, \
-                     right={MAX_DIMENSION_EXTENT}",
+                    "dimension arithmetic overflow in `{DIMENSION_MUL_OPERATION_NAME}`; got \
+                     left={MAX_DIMENSION_EXTENT}, right={MAX_DIMENSION_EXTENT}",
                 ),
             }),
         );
@@ -2540,7 +2522,7 @@ mod tests {
         assert_eq!(
             specialized.evaluate(&inputs(&specialized, &[0]), &[4]),
             Err(BlockMappingError::Program(ProgramError::from(DimensionError::RequirementViolation {
-                message: "`dimension_div` requires right > 0; got left=0, right=0".to_owned(),
+                message: format!("`{DIMENSION_DIV_OPERATION_NAME}` requires right > 0; got left=0, right=0"),
             }))),
         );
     }
@@ -2576,10 +2558,10 @@ mod tests {
         assert_eq!(specialized.program().effects().classes(), EffectClasses::NONE);
         assert_eq!(specialized.tiling_axes(), Some(vec![Some(0)]));
         assert!(
-            specialized.has_total_windows_for_grid(&[Dimension::Static(4)], &Shape::new(vec![Dimension::Static(128)]))
+            specialized.has_total_windows_for_grid(&[Dimension::Static(4)], &Shape::new(vec![Dimension::Static(128)])),
         );
         assert!(
-            !specialized.has_total_windows_for_grid(&[Dimension::Static(4)], &Shape::new(vec![Dimension::Static(127)]))
+            !specialized.has_total_windows_for_grid(&[Dimension::Static(4)], &Shape::new(vec![Dimension::Static(127)])),
         );
 
         // An affine mapping offset by a prefetched value has partial windows for every array until the offset is
@@ -2626,7 +2608,7 @@ mod tests {
         assert_eq!(specialized.tiling_axes(), None);
         assert_eq!(
             specialized.affine_axes(),
-            Some(vec![AffineWindowAxis::new(5, Some((0, NonZeroUsize::new(32).unwrap())))])
+            Some(vec![AffineWindowAxis::new(5, Some((0, NonZeroUsize::new(32).unwrap())))]),
         );
         assert!(specialized.has_total_windows_for_grid(&[Dimension::Static(4)], &shape(133)));
         assert!(!specialized.has_total_windows_for_grid(&[Dimension::Static(4)], &shape(132)));
@@ -2665,7 +2647,8 @@ mod tests {
             mapping.specialize(&[DimensionValue::constant(MAX_DIMENSION_EXTENT).unwrap()]),
             Err(BlockMappingError::Program(ProgramError::from(DimensionError::ArithmeticOverflow {
                 message: format!(
-                    "dimension arithmetic overflow in `dimension_mul`; got left={MAX_DIMENSION_EXTENT}, right=4",
+                    "dimension arithmetic overflow in `{DIMENSION_MUL_OPERATION_NAME}`; got \
+                     left={MAX_DIMENSION_EXTENT}, right=4",
                 ),
             }))),
         );
@@ -2761,7 +2744,7 @@ mod tests {
         if let Some(extent) = MAX_DIMENSION_EXTENT.checked_add(1) {
             assert!(
                 !mapping
-                    .has_total_windows_for_grid(&[Dimension::Static(0)], &Shape::new(vec![Dimension::Static(extent)]))
+                    .has_total_windows_for_grid(&[Dimension::Static(0)], &Shape::new(vec![Dimension::Static(extent)])),
             );
         }
         assert!(!mapping.has_total_windows_for_grid(
@@ -2996,7 +2979,7 @@ mod tests {
         .unwrap();
         assert!(!shared_inputs.has_total_windows(&four_elements));
         assert!(
-            shared_inputs.has_total_windows_for_grid(&[Dimension::Static(3), Dimension::Static(3)], &four_elements,)
+            shared_inputs.has_total_windows_for_grid(&[Dimension::Static(3), Dimension::Static(3)], &four_elements),
         );
 
         // Distinct atoms with independent equal bounds stay distinct, so `a % b` can reach `1` on `[1, 3)` inputs.
@@ -3020,8 +3003,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            !independent_inputs
-                .has_total_windows_for_grid(&[Dimension::Static(3), Dimension::Static(3)], &one_element,)
+            !independent_inputs.has_total_windows_for_grid(&[Dimension::Static(3), Dimension::Static(3)], &one_element),
         );
 
         // Narrowing below an input's declared lower bound leaves no valid range and returns `false`.
@@ -3619,8 +3601,8 @@ mod tests {
             ]),
         );
 
-        // Axes with several inputs (`i + j`), quadratic terms (`i * i`), non-affine operations (`i - 0`), and dead
-        // instructions all return `None`.
+        // Axes with several inputs (e.g., `i + j`), quadratic terms (e.g., `i * i`), non-affine operations (e.g.,
+        // `i - 0`), and dead instructions all return `None`.
         let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
         let first = builder.add_input(coordinate_type.clone().into());
         let second = builder.add_input(coordinate_type.clone().into());
@@ -4011,15 +3993,15 @@ mod tests {
     #[test]
     fn test_affine_window_axis() {
         let constant = AffineWindowAxis::new(7, None);
-        assert_eq!(constant.offset(), 7);
-        assert_eq!(constant.term(), None);
+        assert_eq!(constant.offset, 7);
+        assert_eq!(constant.term, None);
         assert_eq!(constant.input(), None);
         assert_eq!(constant.stride(), 0);
 
         let stride = NonZeroUsize::new(4).unwrap();
         let affine = AffineWindowAxis::new(3, Some((2, stride)));
-        assert_eq!(affine.offset(), 3);
-        assert_eq!(affine.term(), Some((2, stride)));
+        assert_eq!(affine.offset, 3);
+        assert_eq!(affine.term, Some((2, stride)));
         assert_eq!(affine.input(), Some(2));
         assert_eq!(affine.stride(), 4);
         assert_ne!(affine, constant);
