@@ -672,7 +672,7 @@ impl Broadcast for Array {
         let output_count = Self::element_count(&r#type)?;
         let input_addressing = ArrayAddressing::new(self.r#type().into_owned())?;
         let output_addressing = ArrayAddressing::new(r#type.clone())?;
-        let mut bytes = vec![0; output_addressing.storage_byte_len()];
+        let mut bytes = output_addressing.allocate_storage()?;
 
         // Structural-zero elements need no storage, regardless of the logical replication count.
         if bytes.is_empty() {
@@ -3840,6 +3840,19 @@ mod tests {
                     if message == "cannot materialize a value of dynamically sized type `f64[dynamic, dynamic]`",
             ));
         }
+    }
+
+    #[test]
+    fn test_array_broadcast_rejects_oversized_storage() {
+        let output_type =
+            ArrayType::new_static(DataType::U8, [2]).with_layout(Layout::Strided(StridedLayout::new(vec![isize::MAX])));
+        let scalar = Array::scalar(1u8).unwrap();
+        assert_eq!(
+            scalar.broadcast(output_type.clone(), &[]),
+            Err(ProgramError::Type(TypeError::invalid(format!(
+                "array type `{output_type}` requires more storage bytes than the host can allocate",
+            )))),
+        );
     }
 
     #[test]

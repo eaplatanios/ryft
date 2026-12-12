@@ -180,13 +180,7 @@ impl CudaKernelCustomCallAdapter {
             .with_row_major_layouts(envelope.row_major_layouts)
             .with_assertions(envelope.assertions);
         let (expected_envelope, expected) = adapter.signature(kernel, &artifact)?;
-        let inputs = kernel
-            .definition()
-            .operation()
-            .input_types()
-            .iter()
-            .map(|input| <&ArrayType>::try_from(input).cloned())
-            .collect::<Result<Vec<_>, _>>()?;
+        let inputs = kernel.definition().operation().parameter_input_types().cloned().collect::<Vec<_>>();
         if !operation.input_layouts().is_empty() && operation.input_layouts().len() != inputs.len() {
             return Err(KernelCallError::Invalid {
                 message: "CUDA input layout count differs from its verified kernel".into(),
@@ -351,11 +345,8 @@ impl CudaKernelCustomCallAdapter {
                 message: "CUDA artifact ABI does not match the declared parameter mapping".to_owned(),
             });
         }
-        let arrays = |types: Vec<Type>| {
-            types.iter().map(|r#type| <&ArrayType>::try_from(r#type).cloned()).collect::<Result<Vec<_>, _>>()
-        };
-        let inputs = arrays(logical.input_types())?;
-        let outputs = arrays(logical.output_types())?;
+        let inputs = logical.parameter_input_types().cloned().collect::<Vec<_>>();
+        let outputs = logical.parameter_output_types().cloned().collect::<Vec<_>>();
         if self.row_major_layouts {
             dense_memory_layouts(&inputs, &outputs, "CUDA kernel")?;
         }

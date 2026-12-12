@@ -1513,7 +1513,7 @@ pub(super) fn kernel_program<Extension: PortableKernelExtension + Into<KernelExt
     builder.build(
         outputs,
         vec![Placeholder; inputs.len()],
-        vec![Placeholder; definition.operation().output_types().len()],
+        vec![Placeholder; definition.operation().parameter_output_types().count()],
     )
 }
 

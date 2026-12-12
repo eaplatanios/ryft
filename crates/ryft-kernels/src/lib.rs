@@ -235,9 +235,9 @@
 //! and [`KernelDefinition::interpret_with_trace`] cap the number of grid points before qualification, whether or not a
 //! parameter is enumerated, and optionally cap the replay steps (i.e., operation bindings and region entries) of the
 //! whole invocation. The schedule explorers [`KernelDefinition::interpret_interleavings`] and
-//! [`KernelDefinition::interpret_random_interleavings`] apply the same cap on grid points, compute the exact replay
-//! steps of one interleaving and check them against any step cap before any interleaving runs, and either bound the
-//! exhaustive count of interleavings or sample a requested number of schedules deterministically.
+//! [`KernelDefinition::interpret_random_interleavings`] apply the same cap on grid points and check an upper bound
+//! on replay steps per interleaving against any step cap before replay. They either bound the exhaustive count of
+//! interleavings or sample a requested number of schedules deterministically.
 //!
 //! # Transforms, Identity, and Debugging
 //!

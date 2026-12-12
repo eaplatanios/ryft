@@ -1099,13 +1099,7 @@ mod tests {
             output: &(),
         ) -> Result<CustomCallOperation, KernelCallError> {
             let _ = output;
-            let outputs = kernel
-                .definition()
-                .operation()
-                .output_types()
-                .into_iter()
-                .map(|r#type| <&ArrayType>::try_from(&r#type).cloned())
-                .collect::<Result<Vec<_>, _>>()?;
+            let outputs = kernel.definition().operation().parameter_output_types().cloned().collect::<Vec<_>>();
             Ok(CustomCallOperation::new(self.0, outputs))
         }
     }

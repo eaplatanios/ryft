@@ -508,13 +508,7 @@ impl KernelAotBundle {
         actual_inputs: &[ArrayType],
         mesh: &DeviceMesh,
     ) -> Result<Vec<ArrayType>, KernelAotError> {
-        let definition_inputs = definition
-            .operation()
-            .input_types()
-            .into_iter()
-            .map(|value| <&ArrayType>::try_from(&value).cloned())
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| Self::invalid(error.to_string()))?;
+        let definition_inputs = definition.operation().parameter_input_types().cloned().collect::<Vec<_>>();
         let boundary_mismatch = || Self::invalid("loaded executable boundary differs from the kernel bundle");
         if actual_inputs.len() != definition_inputs.len() {
             return Err(boundary_mismatch());
@@ -544,13 +538,7 @@ impl KernelAotBundle {
         actual_outputs: &[ArrayType],
         mesh: &DeviceMesh,
     ) -> Result<Vec<ArrayType>, KernelAotError> {
-        let definition_outputs = definition
-            .operation()
-            .output_types()
-            .into_iter()
-            .map(|value| <&ArrayType>::try_from(&value).cloned())
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| Self::invalid(error.to_string()))?;
+        let definition_outputs = definition.operation().parameter_output_types().cloned().collect::<Vec<_>>();
         let boundary_mismatch = || Self::invalid("loaded executable boundary differs from the kernel bundle");
         if actual_outputs.len() != definition_outputs.len() {
             return Err(boundary_mismatch());
@@ -1035,13 +1023,7 @@ pub(super) mod tests {
                 output: &(),
             ) -> Result<CustomCallOperation, KernelCallError> {
                 let _ = output;
-                let outputs = kernel
-                    .definition()
-                    .operation()
-                    .output_types()
-                    .into_iter()
-                    .map(|r#type| <&ArrayType>::try_from(&r#type).cloned())
-                    .collect::<Result<Vec<_>, _>>()?;
+                let outputs = kernel.definition().operation().parameter_output_types().cloned().collect::<Vec<_>>();
                 Ok(CustomCallOperation::new(self.0, outputs))
             }
         }

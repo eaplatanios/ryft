@@ -2862,7 +2862,7 @@ pub fn encode_elements<T: ArrayElement>(r#type: &ArrayType, elements: &[T]) -> R
 
     // Starting from zero establishes the required contents of layout holes and tile padding without tracking them
     // separately from the element ranges that are written below.
-    let mut storage = vec![0; addressing.storage_byte_len()];
+    let mut storage = addressing.allocate_storage()?;
     if addressing.is_dense_row_major() {
         // Dense row-major storage has the same ordering as `elements`, so it needs no per-element address lookup.
         for (element, bytes) in elements.iter().zip(storage.chunks_exact_mut(T::BYTE_COUNT)) {
@@ -2906,7 +2906,7 @@ pub fn encode_logical_bytes(r#type: &ArrayType, bytes: &[u8]) -> Result<Vec<u8>,
         bytes.to_vec()
     } else {
         // Zero initialization establishes all unoccupied storage bytes before logical elements are scattered in place.
-        let mut storage = vec![0; addressing.storage_byte_len()];
+        let mut storage = addressing.allocate_storage()?;
         for element in 0..addressing.element_count() {
             let logical_start = element * element_byte_width;
             let logical_range = logical_start..logical_start + element_byte_width;
@@ -4768,6 +4768,17 @@ mod tests {
         assert_eq!(padded_bytes.len(), ArrayAddressing::new(padded.clone()).unwrap().storage_byte_len());
         assert_eq!(decode_elements::<u8>(&padded, &padded_bytes), Ok(values.to_vec()));
         assert_eq!(decode_logical_bytes(&padded, &padded_bytes), Ok(values.to_vec()));
+    }
+
+    #[test]
+    fn test_encode_elements_and_logical_bytes_reject_oversized_storage() {
+        let array_type =
+            ArrayType::new_static(DataType::U8, [2]).with_layout(Layout::Strided(StridedLayout::new(vec![isize::MAX])));
+        let error = ProgramError::Type(TypeError::invalid(format!(
+            "array type `{array_type}` requires more storage bytes than the host can allocate",
+        )));
+        assert_eq!(encode_elements(&array_type, &[1u8, 2]), Err(error.clone()));
+        assert_eq!(encode_logical_bytes(&array_type, &[1, 2]), Err(error));
     }
 
     #[test]

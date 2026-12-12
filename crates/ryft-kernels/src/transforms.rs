@@ -328,7 +328,7 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
         }
 
         let Some(batch_size) = batch_size else {
-            return Ok((self.clone(), vec![None; self.operation().output_types().len()]));
+            return Ok((self.clone(), vec![None; self.operation().parameter_output_types().count()]));
         };
 
         let input_types = inputs.iter().map(|input| input.value().r#type().into_owned()).collect::<Vec<_>>();

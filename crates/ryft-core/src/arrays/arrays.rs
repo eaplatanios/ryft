@@ -161,12 +161,12 @@ impl Array {
     /// Creates a new [`Array`] of the provided [`ArrayType`] whose elements are unspecified and must all be overwritten
     /// before they are read (e.g., through [`Array::storage_bytes_mut`]). This is meant for kernels that assemble their
     /// result piece by piece. The storage is currently filled with zero bytes, which are a valid encoding for every
-    /// data type but need not encode zero, so callers must not rely on the contents. Dynamically shaped types are
-    /// rejected because they cannot describe materialized storage.
+    /// data type but need not encode zero, so callers must not rely on the contents. Returns an error if the shape is
+    /// dynamic or the physical storage span exceeds the maximum size of a host buffer.
     #[inline]
     pub fn uninitialized(r#type: ArrayType) -> Result<Self, ProgramError> {
-        let storage_byte_count = ArrayAddressing::new(r#type.clone())?.storage_byte_len();
-        Ok(Self::new_unchecked(r#type, Arc::new(vec![0; storage_byte_count])))
+        let bytes = ArrayAddressing::new(r#type.clone())?.allocate_storage()?;
+        Ok(Self::new_unchecked(r#type, Arc::new(bytes)))
     }
 
     /// Creates a new [`Array`] with the provided [`ArrayType`] and backed by the provided shared physical storage
@@ -357,7 +357,7 @@ impl Array {
     ) -> Result<Self, ProgramError> {
         let (input_addressing, output_addressing) =
             self.validate_map_elements(&output_type, Input::data_type(), Output::data_type())?;
-        let mut output_bytes = vec![0; output_addressing.storage_byte_len()];
+        let mut output_bytes = output_addressing.allocate_storage()?;
         for element in 0..output_addressing.element_count() {
             let input = Input::decode(&self.bytes[input_addressing.byte_range_for_flat_index(element)]);
             let output = function(input)?;
@@ -394,7 +394,7 @@ impl Array {
         let lhs_addressing = ArrayAddressing::new(self.r#type.clone())?;
         let rhs_addressing = ArrayAddressing::new(rhs.r#type.clone())?;
         let output_addressing = ArrayAddressing::new(output_type.clone())?;
-        let mut output_bytes = vec![0; output_addressing.storage_byte_len()];
+        let mut output_bytes = output_addressing.allocate_storage()?;
         for output_index in 0..output_addressing.element_count() {
             let lhs_index =
                 Self::broadcast_index(output_index, &output_shape, &output_strides, &lhs_shape, &lhs_strides);
@@ -426,7 +426,7 @@ impl Array {
         function: F,
     ) -> Result<Self, ProgramError> {
         let addressing = Self::validate_from_fn_elements(&r#type, T::data_type())?;
-        let mut bytes = vec![0; addressing.storage_byte_len()];
+        let mut bytes = addressing.allocate_storage()?;
         for element in 0..addressing.element_count() {
             function(element)?.encode(&mut bytes[addressing.byte_range_for_flat_index(element)]);
         }
@@ -463,7 +463,7 @@ impl Array {
         }
         let input_addressing = ArrayAddressing::new(self.r#type.clone())?;
         let output_addressing = ArrayAddressing::new(output_type.clone())?;
-        let mut output_bytes = vec![0; output_addressing.storage_byte_len()];
+        let mut output_bytes = output_addressing.allocate_storage()?;
         for output_element in 0..output_addressing.element_count() {
             let input_element = index(output_element);
             if input_element >= input_addressing.element_count() {
@@ -513,7 +513,7 @@ impl Array {
         let output_addressing = ArrayAddressing::new(output_type.clone())?;
         debug_assert_eq!(ranges.element_count(), output_addressing.element_count());
         let element_byte_width = input_addressing.element_byte_width();
-        let mut bytes = vec![0; output_addressing.storage_byte_len()];
+        let mut bytes = output_addressing.allocate_storage()?;
         let output_is_dense = output_addressing.is_dense_row_major();
         let mut output_index = 0usize;
         for range in ranges {

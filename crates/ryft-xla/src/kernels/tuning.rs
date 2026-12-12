@@ -707,9 +707,8 @@ impl SessionKernelTuningRunner {
         let writes_elements = kernel
             .definition()
             .operation()
-            .output_types()
-            .iter()
-            .any(|r#type| !matches!(r#type, Type::Array(r#type) if matches!(r#type.element_count(), Ok(Some(0)))));
+            .parameter_output_types()
+            .any(|r#type| !matches!(r#type.element_count(), Ok(Some(0))));
         if !writes_elements && required_effect.is_none() {
             return Err(KernelTuningError::Invalid {
                 message: "kernel writes no element of a parameter and has no observable effect, so its schedules \
@@ -1590,14 +1589,7 @@ mod tests {
         ) -> Result<CustomCallOperation, KernelCallError> {
             let _ = output;
             let operation = kernel.definition().operation();
-            let output_types = operation
-                .output_types()
-                .into_iter()
-                .map(|r#type| match r#type {
-                    Type::Array(array_type) => array_type,
-                    _ => unreachable!(),
-                })
-                .collect::<Vec<_>>();
+            let output_types = operation.parameter_output_types().cloned().collect::<Vec<_>>();
             let mut custom_call = CustomCallOperation::new(NOOP_TARGET_NAME, output_types);
             for (output_index, input_index) in operation.aliases() {
                 custom_call = custom_call.with_input_output_alias(input_index, output_index)?;

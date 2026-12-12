@@ -710,7 +710,7 @@ pub(super) fn module<'c, 't, Extension: KernelExtension + Into<GpuOperation>>(
         .collect::<Vec<_>>();
     let has_assertions =
         kernel.definition().body().effects().classes().contains(ryft_core::EffectClass::OrderedAssertion);
-    let input_count = call.input_types().len();
+    let input_count = call.parameter_input_types().count();
     let arguments = plan
         .argument_types
         .iter()

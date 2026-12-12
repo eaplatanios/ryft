@@ -9,10 +9,11 @@ use pretty_assertions::assert_eq;
 
 use core_alias::{
     Abs, AddOperation, Array, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayType, Atan2, Ceil,
-    Compare, ComparisonDirection, Condition, Context, ConvertElementType, Cos, DataType, Erf, Exp, ExpM1, Floor, Ln1p,
-    Log, LogAddExp, LogicalMesh, Logistic, Max, Memory, MeshAxis, MeshAxisType, Min, Neg, NestedTracingContext, Pow,
-    ProjectedValue, Reduce, ReductionKind, ReferenceAtomicAddUpdate, ReferenceRead, ReferenceWrite, Rem, Round, Rsqrt,
-    Select, Sharding, Sign, Sin, Sqrt, Tan, Tanh, Tracer, TracingContext, TypeError, Typed, bf16, f16,
+    Clamp, Compare, ComparisonDirection, Condition, Context, ConvertElementType, Cos, DataType, Erf, Exp, ExpM1, Floor,
+    Ln1p, Log, LogAddExp, LogicalMesh, Logistic, Max, Memory, MeshAxis, MeshAxisType, Min, NestedTracingContext, Pow,
+    ProgramError, ProjectedValue, REFERENCE_WRITE_OPERATION_NAME, Reduce, ReductionKind, ReferenceAtomicAddUpdate,
+    ReferenceRead, ReferenceWrite, Round, Rsqrt, Select, Sharding, Sign, Sin, Sqrt, Tan, Tanh, Tracer, TracingContext,
+    TypeError, Typed, bf16, f16,
 };
 use kernels_alias::{
     BoundaryPolicy, Grid, GridAxis, GridExecution, KernelDefinition, KernelError, KernelOperation,
@@ -158,17 +159,28 @@ fn compound_assignment(
     output.store(value);
 }
 
-/// Kernel whose paths resolve relative to its module, where its namespace is a `use` alias and its element type is a
-/// type alias, neither of which is visible from the generated definition module unless that module imports its parent.
+/// Kernels whose namespace, element type, and shape metadata resolve relative to their declaring modules.
 mod relative {
     use kernels_alias as kernels;
 
     type Element = f32;
+    const WIDTH: usize = 3;
 
     /// Constructs a vector of zeros with the element type `Element`.
     #[ryft_macros::kernel(crate = "kernels")]
-    pub(super) fn zero(#[output(data_type = F32, shape = [3])] output: &mut Array) {
-        output.store(zeros::<Element>([3]));
+    pub(super) fn zero(#[output(data_type = F32, shape = [WIDTH])] output: &mut Array) {
+        output.store(zeros::<Element>([WIDTH]));
+    }
+
+    /// Shadows the parent's `WIDTH` so resolving `super` from the generated module would change the result.
+    pub(super) mod nested {
+        const WIDTH: usize = 2;
+
+        /// Constructs a vector of ones using both widths and the parent's namespace and element type.
+        #[ryft_macros::kernel(crate = "super::kernels")]
+        pub(crate) fn ones(#[output(data_type = F32, shape = [super::WIDTH + self::WIDTH])] output: &mut Array) {
+            output.store(ones::<super::Element>([super::WIDTH + self::WIDTH]));
+        }
     }
 }
 
@@ -336,8 +348,8 @@ fn staged_copy(
 /// Gathers the block of 2 elements of `input` whose block index is the prefetched `offset`.
 #[ryft_macros::kernel(crate = "kernels_alias", grid(i = 1))]
 fn gather(
-    #[input(data_type = I32, rank = 1, block = [2], index = [offset])] input: &Array,
     #[prefetch(data_type = I32)] offset: &Array,
+    #[input(data_type = I32, rank = 1, block = [2], index = [offset])] input: &Array,
     #[output(data_type = I32, shape = [2])] output: &mut Array,
 ) {
     output.store(input.load());
@@ -382,6 +394,24 @@ fn add_prefix(
     #[inout(data_type = I32, rank = 1)] output: &mut Array,
 ) {
     output.slice([0..input.shape()[0]]).accumulate(input.load());
+}
+
+/// Swaps each valid element with `7` and adds the previous element into the same slice.
+#[ryft_macros::kernel(crate = "kernels_alias", grid(i = values.shape()[0].div_ceil(2)))]
+fn accumulate_after_swap(
+    #[inout(data_type = I32, rank = 1, block = [2], index = [i], boundary = masked)] values: &mut Array,
+) {
+    let block = values.slice([..]);
+    block.accumulate(block.swap_where(full::<i32>([2], 7), values.window_mask(), 0));
+}
+
+/// Loads the last two elements of a masked window, filling any padding with `-1`.
+#[ryft_macros::kernel(crate = "kernels_alias", grid(i = 1))]
+fn padded_tail(
+    #[input(data_type = I32, rank = 1, block = [3], index = [i], boundary = masked)] input: &Array,
+    #[output(data_type = I32, shape = [2])] output: &mut Array,
+) {
+    output.store(input.slice([1..3]).load_or(-1));
 }
 
 /// Loads the second element of `first` through a slice of a local that is rebound to `second` after the slice is
@@ -496,6 +526,12 @@ fn copy(
 #[ryft_macros::kernel(crate = "kernels_alias")]
 fn constants(#[output(data_type = I32, shape = [3])] output: &mut Array) {
     output.store(iota::<i32>(3) + ones::<i32>([3]) * full::<i32>([3], 2));
+}
+
+/// Stores the smallest signed byte, whose positive magnitude does not fit in an `i8`.
+#[ryft_macros::kernel(crate = "kernels_alias")]
+fn minimum_signed_byte(#[output(data_type = I8, shape = [])] output: &mut Array) {
+    output.store(-128i8);
 }
 
 /// Applies elementwise logic to two Boolean vectors.
@@ -712,8 +748,6 @@ fn select_literal(
 
 /// Kernels that are compiled without any capability trait in scope, which generated code must not rely on.
 mod unimported {
-    use core_alias::Array;
-
     /// Loads a vector through a slice, with a fill for the elements that a mask does not select.
     #[ryft_macros::kernel(crate = "kernels_alias", requires = input.shape()[0] == mask.shape()[0])]
     pub(super) fn slice_fill(
@@ -793,6 +827,18 @@ fn coordinate_comparisons(
     greater_or_equal.store(select(2 >= i, ones::<i32>([1]), zeros::<i32>([1])));
 }
 
+/// Casts a grid coordinate forwarded through a branch-local binding or directly by a staged condition.
+#[ryft_macros::kernel(crate = "kernels_alias", grid(i = 3))]
+fn forwarded_coordinate(#[output(data_type = I32, shape = [3], block = [1], index = [i])] output: &mut Array) {
+    let coordinate = if i == 0 {
+        let first = i;
+        first
+    } else {
+        i
+    };
+    output.store((coordinate as i32).broadcast([1], []));
+}
+
 /// Kernels that apply one capability function of kernel body values to vectors, each named after that function.
 mod capabilities {
     use core_alias::RoundingMethod;
@@ -861,6 +907,18 @@ mod capabilities {
     }
 
     binary!(atan2, log_add_exp, max, min, pow);
+
+    /// Clamps a vector between two elementwise bounds.
+    #[ryft_macros::kernel(crate = "kernels_alias")]
+    pub(super) fn clamp(
+        #[input(data_type = F32, rank = 1)] input: &Array,
+        #[input(data_type = F32, rank = 1)] lower: &Array,
+        #[input(data_type = F32, rank = 1)] upper: &Array,
+        #[output(data_type = F32, shape = [input.shape()[0]])] output: &mut Array,
+    ) {
+        output.store(input.load().clamp(lower.load(), upper.load()));
+    }
+
     reduction!(F32: reduce_sum, reduce_product, reduce_mean, reduce_log_sum_exp, reduce_max, reduce_min);
     reduction!(Boolean: reduce_any, reduce_all);
 }
@@ -1023,7 +1081,7 @@ fn attention_softmax_block(
 fn manipulations_and_compound_assignments(
     #[input(data_type = U32, rank = 1)] input: &Array,
     #[inout(data_type = U32, rank = 1)] state: &mut Array,
-    #[output(data_type = U32, shape = [input.shape()[0].max(1).min(input.shape()[0])]) ] previous: &mut Array,
+    #[output(data_type = U32, shape = [input.shape()[0].max(1).min(input.shape()[0])])] previous: &mut Array,
 ) {
     let mut values = input.load().reverse([0]).saturating_sub(full::<u32>([input.shape()[0]], 2)).clamp(1u32, 10u32);
     values %= 7u32;
@@ -1103,13 +1161,18 @@ fn carried_matmul_definition(shape: [usize; 3], boundary: BoundaryPolicy) -> Ker
     .unwrap()
 }
 
+/// Returns the error a callable reports when tracing a literal that exceeds the range of `u8`.
+fn out_of_range_literal_error() -> ProgramError {
+    let error = TypeError::invalid("kernel literal `256` is out of range for the element data type `u8`");
+    ProgramError::custom(KernelError::Program(ProgramError::Type(error)))
+}
+
 #[test]
 fn test_kernel_callable() {
     let left = Array::vector(vec![1.0f32, 2.0]).unwrap();
     let right = Array::vector(vec![3.0f32, 5.0]).unwrap();
     assert_eq!(add(&left, &right), Ok(Array::vector(vec![4.0f32, 7.0]).unwrap()));
     assert_eq!(zero::<Array>(), Ok(Array::vector(vec![0.0f32, 0.0]).unwrap()));
-    assert_eq!(relative::zero::<Array>(), Ok(Array::vector(vec![0.0f32, 0.0, 0.0]).unwrap()));
     assert_eq!(sum(&Array::vector(vec![1.0f32, -2.0, 4.0]).unwrap()), Ok(Array::scalar(3.0f32).unwrap()));
     assert_eq!(sum(&Array::vector(Vec::<f32>::new()).unwrap()), Ok(Array::scalar(0.0f32).unwrap()));
 }
@@ -1200,7 +1263,7 @@ fn test_kernel_facade_namespace() {
 
     let left = Array::vector(vec![1.0f32, 2.0]).unwrap();
     let right = Array::vector(vec![3.0f32, 5.0]).unwrap();
-    let expected = add(&left, &right);
+    let expected = Ok(Array::vector(vec![4.0f32, 7.0]).unwrap());
     assert_eq!(facade_add(&left, &right), expected);
     assert_eq!(top_level_add(&left, &right), expected);
     let r#type = ArrayType::new_static(DataType::F32, [2]);
@@ -1211,6 +1274,12 @@ fn test_kernel_facade_namespace() {
     // The default namespace is an absolute path, which a local module named `ryft` does not shadow.
     let input = Array::vector(vec![1i32, 2]).unwrap();
     assert_eq!(shadowed::copy(&input), Ok(input));
+}
+
+#[test]
+fn test_kernel_relative_paths() {
+    assert_eq!(relative::zero::<Array>(), Ok(Array::vector(vec![0.0f32; 3]).unwrap()));
+    assert_eq!(relative::nested::ones::<Array>(), Ok(Array::vector(vec![1.0f32; 5]).unwrap()));
 }
 
 #[test]
@@ -1249,7 +1318,7 @@ fn test_kernel_definition_validation() {
     assert_eq!(
         matmul::definition(
             &ArrayType::new_static(DataType::F32, [2, 3]),
-            &ArrayType::new_static(DataType::F32, [4, 2])
+            &ArrayType::new_static(DataType::F32, [4, 2]),
         )
         .map(|_| ()),
         Err(KernelError::Type(TypeError::invalid("kernel shape requirement is not satisfied"))),
@@ -1641,13 +1710,14 @@ fn test_kernel_async_copy() {
 
 #[test]
 fn test_kernel_prefetch() {
-    // The input window starts at the block whose index is the prefetched scalar, which follows the other inputs.
+    // The callable and definition take the prefetched scalar first, in declaration order. The underlying kernel
+    // call takes it after the ordinary inputs and uses its value as the block index.
     let input = Array::vector((0..8i32).collect::<Vec<_>>()).unwrap();
-    assert_eq!(gather(&input, &Array::scalar(1i32).unwrap()), Ok(Array::vector(vec![2i32, 3]).unwrap()));
-    assert_eq!(gather(&input, &Array::scalar(3i32).unwrap()), Ok(Array::vector(vec![6i32, 7]).unwrap()));
+    assert_eq!(gather(&Array::scalar(1i32).unwrap(), &input), Ok(Array::vector(vec![2i32, 3]).unwrap()));
+    assert_eq!(gather(&Array::scalar(3i32).unwrap(), &input), Ok(Array::vector(vec![6i32, 7]).unwrap()));
 
     let generated =
-        gather::definition(&ArrayType::new_static(DataType::I32, [8]), &ArrayType::scalar(DataType::I32)).unwrap();
+        gather::definition(&ArrayType::scalar(DataType::I32), &ArrayType::new_static(DataType::I32, [8])).unwrap();
     let operation = mapped_call(
         Grid::new(vec![GridAxis::new(1usize, GridExecution::Parallel).with_name("i").unwrap()]).unwrap(),
         vec![
@@ -1735,6 +1805,22 @@ fn test_kernel_slices() {
 }
 
 #[test]
+fn test_kernel_slices_masked_accumulation() {
+    // The increment swaps each element before accumulation reads its target. Reading the target first would double
+    // the original values, including the single valid element of the last block.
+    let values = Array::vector(vec![1i32, 2, 3]).unwrap();
+    assert_eq!(accumulate_after_swap(&values), Ok(Array::vector(vec![8i32, 9, 10]).unwrap()));
+}
+
+#[test]
+fn test_kernel_slices_masked_load_placement() {
+    // The fill and the all-true mask must share the memory placement of the sliced window.
+    let r#type = ArrayType::new_static(DataType::I32, [2]).with_memory(Memory::Host { pinned: true });
+    let input = Array::from_elements(r#type.clone(), &[3i32, 5]).unwrap();
+    assert_eq!(padded_tail(&input), Ok(Array::from_elements(r#type, &[5i32, -1]).unwrap()));
+}
+
+#[test]
 fn test_kernel_slices_rebound_source() {
     // A slice stays attached to the allocation that its source named where the slice was declared, so rebinding the
     // source afterwards changes neither its loads nor its stores, while writes to that allocation stay visible.
@@ -1746,8 +1832,8 @@ fn test_kernel_slices_rebound_source() {
         Ok((Array::vector(vec![8i32, 9]).unwrap(), Array::vector(vec![7i32, 8]).unwrap())),
     );
 
-    // Staged loops and conditions carry the slice, so it keeps its allocation inside and after them. Staging rejects
-    // a reference that a loop or condition rebinds, so the source is rebound before them.
+    // Staged loops and conditions carry the original reference, so the slice keeps its allocation inside each region
+    // and after it.
     assert_eq!(rebound_slice_loop(&first, &second), Ok(Array::vector(vec![18i32, 8, 9]).unwrap()));
     assert_eq!(
         rebound_slice_condition(&Array::scalar(true).unwrap(), &first, &second),
@@ -1779,12 +1865,20 @@ fn test_kernel_callable_placed_inputs() {
     assert_eq!(copy(&placed), Ok(unplaced.clone()));
 
     // Unplaced calls are unchanged.
-    assert_eq!(copy(&unplaced), Ok(unplaced.clone()));
+    assert_eq!(copy(&unplaced), Ok(unplaced));
+
+    // Non-default input memory placement propagates onto constructed output parameter types.
+    let host_type = ArrayType::new_static(DataType::I32, [2]).with_memory(Memory::Host { pinned: true });
+    let host_input = Array::from_elements(host_type.clone(), &[3i32, 5]).unwrap();
+    assert_eq!(copy(&host_input), Ok(host_input));
+    let definition = copy::definition(&host_type).unwrap();
+    assert_eq!(definition.operation().parameters()[1].r#type().memory(), Memory::Host { pinned: true });
 }
 
 #[test]
 fn test_kernel_constants() {
     assert_eq!(constants::<Array>(), Ok(Array::vector(vec![2i32, 3, 4]).unwrap()));
+    assert_eq!(minimum_signed_byte::<Array>(), Ok(Array::scalar(i8::MIN).unwrap()));
 }
 
 #[test]
@@ -1795,7 +1889,7 @@ fn test_kernel_logic_and_negation() {
 
     let left = Array::vector(vec![7i32, -7, 9]).unwrap();
     let right = Array::vector(vec![3i32, 3, 4]).unwrap();
-    assert_eq!(negated_remainder(&left, &right), Rem::rem(&left, &right).and_then(|remainder| remainder.neg()));
+    assert_eq!(negated_remainder(&left, &right), Ok(Array::vector(vec![-1i32, 1, -1]).unwrap()));
 }
 
 #[test]
@@ -1820,8 +1914,18 @@ fn test_kernel_unsuffixed_literals() {
 
     // An integer literal that the element type of the other input cannot represent is rejected instead of wrapping.
     assert_eq!(
-        out_of_range_integer_literal(&Array::vector(vec![1u8, 255]).unwrap()).map_err(|error| error.to_string()),
-        Err("kernel literal `256` is out of range for the element data type `u8`".to_string()),
+        out_of_range_integer_literal(&Array::vector(vec![1u8, 255]).unwrap()),
+        Err(out_of_range_literal_error()),
+    );
+
+    // A floating-point literal keeps its own element type next to an integer input, so the product cannot be stored.
+    let error = TypeError::invalid(format!(
+        "`{REFERENCE_WRITE_OPERATION_NAME}` replacement type `f64[2]` must exactly match reference referent type \
+         `i32[2]`",
+    ));
+    assert_eq!(
+        floating_point_literal_scaled_integers(&Array::vector(vec![1i32, 2]).unwrap()),
+        Err(ProgramError::custom(KernelError::Program(ProgramError::Type(error)))),
     );
 
     // A floating-point literal is rounded once to the element type that it takes, like a suffixed literal is, and not
@@ -1882,19 +1986,8 @@ fn test_kernel_unsuffixed_fills() {
     // An integer fill that the element type cannot represent is rejected instead of wrapping, for every receiver.
     let input = Array::vector(vec![1u8, 255]).unwrap();
     for fill in [out_of_range_parameter_fill, out_of_range_slice_fill, out_of_range_scratch_fill] {
-        assert_eq!(
-            fill(&input, &mask).map_err(|error| error.to_string()),
-            Err("kernel literal `256` is out of range for the element data type `u8`".to_string()),
-        );
+        assert_eq!(fill(&input, &mask), Err(out_of_range_literal_error()));
     }
-
-    // A floating-point literal keeps its own element type next to an integer input, so the product is not stored.
-    assert_eq!(
-        floating_point_literal_scaled_integers(&Array::vector(vec![1i32, 2]).unwrap())
-            .map_err(|error| error.to_string()),
-        Err("`reference_write` replacement type `f64[2]` must exactly match reference referent type `i32[2]`"
-            .to_string()),
-    );
 }
 
 #[test]
@@ -1910,10 +2003,7 @@ fn test_kernel_unsuffixed_literal_casts() {
             Array::vector(vec![-1i64, 0]).unwrap(),
         )),
     );
-    assert_eq!(
-        out_of_range_cast(&Array::vector(vec![1u8, 2]).unwrap()).map_err(|error| error.to_string()),
-        Err("kernel literal `256` is out of range for the element data type `u8`".to_string()),
-    );
+    assert_eq!(out_of_range_cast(&Array::vector(vec![1u8, 2]).unwrap()), Err(out_of_range_literal_error()));
 }
 
 #[test]
@@ -2038,6 +2128,11 @@ fn test_kernel_coordinate_comparisons() {
 }
 
 #[test]
+fn test_kernel_coordinate_cast_after_condition() {
+    assert_eq!(forwarded_coordinate::<Array>(), Ok(Array::vector(vec![0i32, 1, 2]).unwrap()));
+}
+
+#[test]
 fn test_kernel_capabilities() {
     // Each kernel agrees with the capability function of the same name applied to host arrays.
     let input = Array::vector(vec![0.25f32, 0.5, 0.75]).unwrap();
@@ -2076,6 +2171,22 @@ fn test_kernel_capabilities() {
 }
 
 #[test]
+fn test_kernel_clamp() {
+    // Swapping the input and lower bound preserves the elementwise maximum, but changes the staged operation.
+    // Evaluate the three reads in source order and let the capability place the bounds around the input.
+    let r#type = ArrayType::new_static(DataType::F32, [3]);
+    let generated = capabilities::clamp::definition(&r#type, &r#type, &r#type).unwrap();
+    let explicit: KernelDefinition = KernelDefinition::trace(generated.operation().clone(), |(references, _)| {
+        let input = references[0].read()?;
+        let lower = references[1].read()?;
+        let upper = references[2].read()?;
+        references[3].write(&Clamp::clamp(&input, &lower, &upper)?)
+    })
+    .unwrap();
+    assert_eq!(generated.semantic_key().unwrap(), explicit.semantic_key().unwrap());
+}
+
+#[test]
 fn test_kernel_round_with_method() {
     let input = Array::vector(vec![-2.5f32, -1.5, 1.5, 2.5]).unwrap();
     let (even, away) = capabilities::round_with_method(&input).unwrap();
@@ -2088,13 +2199,6 @@ fn test_kernel_aliased_and_parenthesized_masked_accesses() {
     let input = Array::vector(vec![1.0f32, 2.0, 3.0]).unwrap();
     let values = Array::vector(vec![10.0f32, 20.0, 30.0]).unwrap();
     assert_eq!(aliased_masked_accumulate(&input, &values), Ok(Array::vector(vec![12.0f32, 24.0, 36.0]).unwrap()));
-
-    // Non-default input memory placement propagates onto constructed output parameter types.
-    let host_type = ArrayType::new_static(DataType::I32, [2]).with_memory(Memory::Host { pinned: true });
-    let host_input = Array::from_elements(host_type.clone(), &[3i32, 5]).unwrap();
-    assert_eq!(copy(&host_input), Ok(host_input));
-    let definition = copy::definition(&host_type).unwrap();
-    assert_eq!(definition.operation().parameters()[1].r#type().memory(), Memory::Host { pinned: true });
 }
 
 #[test]
@@ -2145,43 +2249,39 @@ fn test_kernel_checked_shape_arithmetic() {
         drop_last(&Array::vector(vec![1.0f32, 2.0, 3.0]).unwrap()),
         Ok(Array::vector(vec![1.0f32, 2.0]).unwrap()),
     );
-    assert_eq!(
-        drop_last::definition(&ArrayType::new_static(DataType::F32, [0])).map(|_| ()),
-        Err(KernelError::Type(TypeError::invalid("kernel shape metadata arithmetic `0 - 1` overflows"))),
-    );
-    assert_eq!(
-        drop_last(&Array::vector(Vec::<f32>::new()).unwrap()).map_err(|error| error.to_string()),
-        Err("kernel shape metadata arithmetic `0 - 1` overflows".to_string()),
-    );
+    let overflow = KernelError::Type(TypeError::invalid("kernel shape metadata arithmetic `0 - 1` overflows"));
+    assert_eq!(drop_last::definition(&ArrayType::new_static(DataType::F32, [0])).map(|_| ()), Err(overflow.clone()));
+    assert_eq!(drop_last(&Array::vector(Vec::<f32>::new()).unwrap()), Err(ProgramError::custom(overflow)));
     assert_eq!(
         rows_per_column(&Array::matrix(4, 2, vec![1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]).unwrap()),
         Ok(Array::vector(vec![1.0f32, 3.0]).unwrap()),
     );
+    let division = KernelError::Type(TypeError::invalid("kernel shape metadata arithmetic `4 / 0` divides by zero"));
     assert_eq!(
         rows_per_column::definition(&ArrayType::new_static(DataType::F32, [4, 0])).map(|_| ()),
-        Err(KernelError::Type(TypeError::invalid("kernel shape metadata arithmetic `4 / 0` divides by zero"))),
+        Err(division.clone()),
     );
-    assert_eq!(
-        rows_per_column(&Array::matrix(4, 0, Vec::<f32>::new()).unwrap()).map_err(|error| error.to_string()),
-        Err("kernel shape metadata arithmetic `4 / 0` divides by zero".to_string()),
-    );
+    assert_eq!(rows_per_column(&Array::matrix(4, 0, Vec::<f32>::new()).unwrap()), Err(ProgramError::custom(division)));
 }
 
 #[test]
-fn test_kernel_attention_softmax_and_manipulations() {
+fn test_kernel_attention_softmax_block() {
     let queries = Array::matrix(2, 2, vec![1.0f32, 0.0, 0.0, 1.0]).unwrap();
     let keys = Array::matrix(2, 2, vec![1.0f32, 0.0, 1.0, 0.0]).unwrap();
     let values = Array::matrix(2, 2, vec![2.0f32, 4.0, 6.0, 8.0]).unwrap();
     let totals = Array::vector(vec![10.0f32, 20.0]).unwrap();
     assert_eq!(
         attention_softmax_block(&Array::scalar(false).unwrap(), &queries, &keys, &values, &totals),
-        Ok((Array::vector(vec![20.0f32, 20.0]).unwrap(), Array::matrix(2, 2, vec![4.0f32, 6.0, 4.0, 6.0]).unwrap(),)),
+        Ok((Array::vector(vec![20.0f32, 20.0]).unwrap(), Array::matrix(2, 2, vec![4.0f32, 6.0, 4.0, 6.0]).unwrap())),
     );
     assert_eq!(
         attention_softmax_block(&Array::scalar(true).unwrap(), &queries, &keys, &values, &totals),
-        Ok((Array::vector(vec![16.0f32, 20.0]).unwrap(), Array::matrix(2, 2, vec![2.0f32, 4.0, 4.0, 6.0]).unwrap(),)),
+        Ok((Array::vector(vec![16.0f32, 20.0]).unwrap(), Array::matrix(2, 2, vec![2.0f32, 4.0, 4.0, 6.0]).unwrap())),
     );
+}
 
+#[test]
+fn test_kernel_manipulations_and_compound_assignments() {
     let input = Array::vector(vec![0u32, 5, 20]).unwrap();
     let state = Array::vector(vec![90u32, 91, 92]).unwrap();
     assert_eq!(

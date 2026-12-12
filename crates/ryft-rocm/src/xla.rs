@@ -25,7 +25,7 @@
 use std::sync::Arc;
 
 use ryft_core::{
-    ArrayType, CustomCallAttribute, CustomCallOperation, DataType, DeviceMesh, EffectClass, Memory, Operation, Typed,
+    CustomCallAttribute, CustomCallOperation, DataType, DeviceMesh, EffectClass, Memory, Operation, Typed,
 };
 use ryft_kernels::{GridExecution, KernelExtension, KernelParameterAccess, VerifiedKernel};
 use ryft_pjrt::Client;
@@ -127,13 +127,7 @@ impl RocmKernelCustomCallAdapter {
         let artifact = envelope.artifact()?;
         let adapter = Self::new(operation.target_name().to_owned());
         let expected = adapter.custom_call(kernel, &artifact)?;
-        let inputs = kernel
-            .definition()
-            .operation()
-            .input_types()
-            .iter()
-            .map(|input| <&ArrayType>::try_from(input).cloned())
-            .collect::<Result<Vec<_>, _>>()?;
+        let inputs = kernel.definition().operation().parameter_input_types().cloned().collect::<Vec<_>>();
         if !operation.input_layouts().is_empty() && operation.input_layouts().len() != inputs.len() {
             return Err(KernelCallError::Invalid {
                 message: "rocm custom call signature differs from its verified kernel".into(),
@@ -559,8 +553,8 @@ unsafe extern "C" fn rocm_kernel_handler(frame: *mut XLA_FFI_CallFrame) -> *mut 
 mod tests {
     use pretty_assertions::assert_eq;
     use ryft_core::{
-        Array, ArrayIrValue, ArrayOperation, CustomCallBatching, EffectClasses, Layout, Placeholder, ProgramBuilder,
-        ReferenceRead, ReferenceWrite, StridedLayout, TiledLayout,
+        Array, ArrayIrValue, ArrayOperation, ArrayType, CustomCallBatching, EffectClasses, Layout, Placeholder,
+        ProgramBuilder, ReferenceRead, ReferenceWrite, StridedLayout, TiledLayout,
     };
     use ryft_kernels::{
         BoundaryPolicy, Grid, GridAxis, KernelCallOperation, KernelDefinition, KernelOperation, MappingExpression,

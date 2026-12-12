@@ -114,4 +114,17 @@ fn raw_shadowed(
     output.store(element.load());
 }
 
+#[kernel(crate = "ryft_kernels")]
+fn escaped_local(#[output(data_type = I32, shape = [])] output: &mut Array) {
+    for index in 0..1 {
+        let value = index as i32;
+    }
+    output.store(value);
+}
+
+#[kernel(crate = "ryft_kernels")]
+fn unknown_target(#[output(data_type = I32, shape = [])] output: &mut Array) {
+    missing = 1;
+}
+
 fn main() {}

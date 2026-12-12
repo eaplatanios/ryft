@@ -1,34 +1,32 @@
-//! The contract between verified kernel definitions and the compiler adapters that compile them.
+//! Verifies kernel definitions and defines how compiler adapters admit and compile them.
 //!
 //! A compiler adapter (e.g., for Mosaic, Triton, or cuTile) implements [`KernelCompiler`] and owns its target,
-//! options, errors, and output representations. This module defines only that contract. It neither loads artifacts
-//! nor manages executables or caches, which belong to execution integrations and their existing compilation domain
-//! lifecycle.
+//! options, errors, and output representations. Execution integrations load the resulting artifacts and manage
+//! executables and caches through their compilation domains.
 //!
 //! # Verification
 //!
-//! An adapter compiles only a [`VerifiedKernel`], which [`VerifiedKernel::new`] constructs after
-//! [`validate_kernel_initialization`] accepts its [`KernelDefinition`]. That check covers definite initialization,
-//! reference accesses, window bounds, complete output coverage, and the disjointness of the mutable windows of
-//! unordered programs. A [`VerifiedKernel`] borrows its definition immutably, so the verified body and call metadata
-//! cannot change while an adapter holds it, and a semantic rewrite requires a new definition and a new verification.
-//! It proves only these core facts. It does not prove that any compiler, target, or hardware supports the kernel.
+//! An adapter compiles only a [`VerifiedKernel`]. Its [constructor](VerifiedKernel::new) requires
+//! [`RegionRefKernelValidationExtension::validate_kernel_initialization`] to accept the [`KernelDefinition`]. This
+//! checks reference accesses, definite initialization, window bounds, full output coverage and races between grid
+//! points. A [`VerifiedKernel`] borrows its definition immutably. Its body and call metadata cannot change while an
+//! adapter holds it, and a semantic rewrite requires a new definition and verification. Support for a kernel on a
+//! particular compiler, target or device remains a separate check.
 //!
 //! # Adapter Contract
 //!
-//! [`KernelCompiler::admit`] checks semantic support, target compatibility, the compiler installation, and the
-//! legality of the options, and it must run before any artifact lookup or compilation. Shared admission checks can
-//! report [`KernelAdmissionError`] and attribute it to an adapter through
-//! [`KernelAdmissionError::into_compilation_error`], while adapter rejections distinguish unsupported contracts,
-//! missing installations, incompatible versions, and tool failures through the variants of [`KernelCompilationError`].
-//! [`KernelCompiler::configuration_key`] returns deterministic bytes that cover every choice that depends on the
-//! compiler, target, options, or schedule, and adapters can include a compile-time source digest from
-//! [`lowering_sources_sha256`] so lowering changes invalidate cached artifacts automatically. Execution integrations
-//! combine this key with the [`semantic_key`](KernelDefinition::semantic_key) of the definition before reusing
-//! compiled work. [`KernelCompiler::compile`] compiles an admitted kernel into an output that the adapter owns,
-//! [`KernelCompiler::admit_and_compile`] runs admission and compilation in a single pass so adapters can reuse lowered
-//! plans without lowering twice, and [`VerifiedKernel::compile`] delegates to [`KernelCompiler::admit_and_compile`]
-//! without fallback to another compiler.
+//! Before looking up a cached artifact, call [`KernelCompiler::admit`] to check semantic support, target
+//! compatibility, the compiler installation, and the options and schedule. Adapters can attribute shared admission
+//! failures to a particular compiler with [`KernelAdmissionError::into_compilation_error`]. [`KernelCompilationError`]
+//! distinguishes unsupported contracts, missing installations, incompatible versions, and compiler failures.
+//!
+//! Execution integrations combine [`KernelDefinition::semantic_key`] with [`KernelCompiler::configuration_key`] and
+//! their own execution requirements to identify reusable artifacts. An adapter can include [`lowering_sources_sha256`]
+//! in its configuration key to invalidate cached artifacts when its lowering changes.
+//!
+//! On a cache miss, [`KernelCompiler::compile`] compiles the admitted definition. For uncached compilation,
+//! [`VerifiedKernel::compile`] delegates to [`KernelCompiler::admit_and_compile`] so an adapter can reuse the plan it
+//! built during admission. Neither path falls back to another compiler.
 //!
 //! # Schedules
 //!
@@ -44,8 +42,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::calls::KernelDefinition;
-use crate::initialization::{KernelInitializationError, validate_kernel_initialization};
+use crate::initialization::KernelInitializationError;
 use crate::operations::{KernelExtension, NoKernelExtension};
+use crate::validation::RegionRefKernelValidationExtension;
 
 // TODO(eaplatanios): Review this module.
 
@@ -96,7 +95,8 @@ pub enum KernelAdmissionError {
 }
 
 impl KernelAdmissionError {
-    /// Attributes this admission failure to the adapter and capability that implement the compiler contract.
+    /// Attributes an unsupported operation to the adapter and its missing capability. Installation and version
+    /// failures retain their original messages.
     ///
     /// # Parameters
     ///
@@ -216,19 +216,15 @@ pub struct VerifiedKernel<'o, Extension: Operation<Type = ArrayIrType> = NoKerne
 }
 
 impl<'o, Extension: KernelExtension> VerifiedKernel<'o, Extension> {
-    /// Verifies initialization, accesses, bounds, output coverage, and the disjointness of mutable windows before
-    /// admission. Qualification requires scalar prefetch values to have been specialized. At every budget, it skips
-    /// grid enumeration when [`BlockMapping::tiling_axes`](crate::mappings::BlockMapping::tiling_axes) recognizes a
-    /// parameter's mapping with distinct grid coordinates across block axes, and for read-only or read-write
-    /// parameters with affine starts over a single input (i.e., built from `Constant`, `Add`, and `Mul` without dead
-    /// instructions) whose non-atomic mutations leave at most one varying grid axis unseparated and require any such
-    /// unseparated axis to be sequential. Every other parameter is evaluated at every grid point (e.g., diagonal
-    /// element starts `(i, i)` on a write-only output). The `maximum_programs` bound applies to this enumeration and
-    /// to the combinations of first and later cases that the body is analyzed in when sequential grid axes carry a
-    /// window (refer to [launch qualification](crate::initialization)). Verification returns
-    /// [`KernelInitializationError::QualificationLimit`] when enumeration would exceed the bound, and also when a
-    /// launch has more than one such case and more cases than the bound, even when no parameter is enumerated. The
-    /// bound is excluded from semantic and compiler identity.
+    /// Verifies the body and static launch of `definition` before compiler admission. Specialize dynamic grid extents
+    /// and scalar prefetch values first. Verification checks reference accesses, initialization, bounds, and full
+    /// output coverage. Overlapping mutable windows require grid ordering or exclusively atomic accumulation.
+    ///
+    /// [Launch qualification](crate::initialization#launch-qualification) can prove separable tilings and certain
+    /// affine mappings without enumerating the grid. Other mappings require one check per grid point. Sequential
+    /// axes that carry a window may also require separate body checks for the first and later steps. These two
+    /// checks each have their own limit of `maximum_programs`. A single body check is always permitted, even at zero.
+    /// The limit affects verification only and contributes to neither the semantic key nor the compiler configuration.
     ///
     /// # Parameters
     ///
@@ -238,13 +234,16 @@ impl<'o, Extension: KernelExtension> VerifiedKernel<'o, Extension> {
     ///
     /// # Errors
     ///
-    /// Returns the [`KernelInitializationError`] of [`validate_kernel_initialization`] when the definition fails
-    /// verification.
+    /// Propagates the [`KernelInitializationError`] returned by
+    /// [`RegionRefKernelValidationExtension::validate_kernel_initialization`].
     pub fn new(
         definition: &'o KernelDefinition<Extension>,
         maximum_programs: usize,
     ) -> Result<Self, KernelInitializationError> {
-        validate_kernel_initialization(definition.body().entry_region_ref(), definition.operation(), maximum_programs)?;
+        definition
+            .body()
+            .entry_region_ref()
+            .validate_kernel_initialization(definition.operation(), maximum_programs)?;
         Ok(Self { definition })
     }
 }
@@ -258,22 +257,19 @@ impl<'o, Extension: Operation<Type = ArrayIrType>> VerifiedKernel<'o, Extension>
 
     /// Returns the observable effects of the verified call boundary, excluding its body.
     ///
-    /// Qualification checks the selected windows by a static tiling proof or by enumerating the concrete grid. It
-    /// discharges the staging budget check. The call still declares any checks of the mapping program, grid, or
-    /// windows that its types do not prove total. An adapter replacing the call must preserve these checks or reject
-    /// them, independently of any assertion in the body.
+    /// Successful qualification discharges the assertion for exceeding the staging budget. The call retains the
+    /// effects of its mapping programs and any window checks that its types do not prove total. An adapter replacing
+    /// the call must preserve those checks or reject the call, independently of any assertion in the body.
     #[inline]
     pub fn boundary_effects(&self) -> EffectClasses {
         self.definition.operation().effect_classes(true)
     }
 
-    /// Returns the observable effects of one application of the verified definition, which is the summary for every
-    /// consumer that replaces the call after verifying it (e.g., a backend that builds a custom call). They are the
-    /// [`KernelDefinition::effects`] without the assertion that the call declares only because static qualification
-    /// may run out of the staging budget (refer to [`KernelCallOperation`](crate::calls::KernelCallOperation)). This
-    /// verification completed that qualification, so no failure remains behind that assertion. The assertions of the
-    /// mappings, the scalar prefetch conversions, the grid and window checks at launch, and the body are observable
-    /// at every launch and remain.
+    /// Returns the effects of one application of the verified definition, combining [`Self::boundary_effects`] with
+    /// all effects of the body. A consumer replacing the verified call (e.g., a backend that builds a custom call)
+    /// uses this summary in place of [`KernelDefinition::effects`]. Only the assertion for exceeding the staging
+    /// budget can disappear. In particular, verification preserves assertions in the body and the distinction
+    /// between local reference state and explicitly declared state.
     #[inline]
     pub fn effects(&self) -> EffectsSummary {
         Effects::explicit(self.boundary_effects()).summary().union(self.definition.body().effects())
@@ -299,8 +295,7 @@ impl<'o, Extension: Operation<Type = ArrayIrType>> VerifiedKernel<'o, Extension>
     }
 }
 
-// Implement `Copy` and `Clone` manually because `VerifiedKernel` holds only an immutable reference and should remain
-// copyable even when `Extension` does not implement `Copy` or `Clone`.
+// Copying the proof copies only a reference. Deriving `Copy` would unnecessarily require `Extension: Copy`.
 impl<Extension: Operation<Type = ArrayIrType>> Copy for VerifiedKernel<'_, Extension> {}
 
 impl<Extension: Operation<Type = ArrayIrType>> Clone for VerifiedKernel<'_, Extension> {
@@ -397,19 +392,17 @@ pub trait KernelCompiler<Extension: Operation<Type = ArrayIrType> = NoKernelExte
     }
 }
 
-/// Computes the 64-byte lowercase hexadecimal SHA-256 digest of a compiler adapter's ordered Rust `sources` at compile
-/// time.
+/// Returns the SHA-256 digest of an adapter's ordered `sources` as 64 lowercase hexadecimal bytes. Use
+/// `include_str!(...)` in a `const` initializer to let `rustc` track the files and embed only the digest. Changes
+/// to unit tests or line endings then leave persisted artifacts and tuning records valid.
 ///
-/// Each entry is normalized to LF line endings, truncated immediately before its first `#[cfg(test)]` or
-/// `#[cfg(all(test, ...))]` module attribute at column zero that decorates a `mod` item, and preceded by its
-/// normalized 64-bit little-endian byte length. Evaluating this function in a `const` initializer over
-/// `include_str!(...)` inputs tracks file dependencies in `rustc` without a build script, embeds only the 64-byte
-/// digest in `.rodata`, and avoids invalidating persisted ahead-of-time bundles or tuning records on unit test or line
-/// ending changes.
+/// Put all production code before the first test module in each file. The digest stops at the first
+/// `#[cfg(test)]` or `#[cfg(all(test, ...))]` line at column zero followed by a module declaration at column zero.
+/// Blank lines, line comments and single-line attributes may intervene. Examples inside comments and string literals
+/// do not end the production prefix. This convention lets adapters include source text without parsing Rust.
 ///
-/// # Parameters
-///
-///   - `sources`: Ordered Rust source files whose production prefix contributes to the adapter's lowering identity.
+/// Each prefix contributes its byte length as a little-endian `u64` followed by its bytes, so moving text between
+/// files changes the digest. Both the length and the bytes use LF in place of CRLF and preserve lone carriage returns.
 pub const fn lowering_sources_sha256(sources: &[&str]) -> [u8; 64] {
     /// Streaming compile-time SHA-256 state.
     struct Sha256State {
@@ -426,6 +419,35 @@ pub const fn lowering_sources_sha256(sources: &[&str]) -> [u8; 64] {
         total_bytes: u64,
     }
 
+    impl Sha256State {
+        /// Appends the bytes to the current block, compressing complete blocks directly from the input.
+        const fn push(&mut self, mut bytes: &[u8]) {
+            self.total_bytes += bytes.len() as u64;
+            if self.buffer_length != 0 {
+                let available = 64 - self.buffer_length;
+                let tail = self.buffer.split_at_mut(self.buffer_length).1;
+                if bytes.len() < available {
+                    tail.split_at_mut(bytes.len()).0.copy_from_slice(bytes);
+                    self.buffer_length += bytes.len();
+                    return;
+                }
+                let (head, rest) = bytes.split_at(available);
+                tail.copy_from_slice(head);
+                self.state = compress(self.state, &self.buffer, 0);
+                bytes = rest;
+            }
+
+            let mut offset = 0;
+            while offset + 64 <= bytes.len() {
+                self.state = compress(self.state, bytes, offset);
+                offset += 64;
+            }
+            let tail = bytes.split_at(offset).1;
+            self.buffer.split_at_mut(tail.len()).0.copy_from_slice(tail);
+            self.buffer_length = tail.len();
+        }
+    }
+
     const ROUND_CONSTANTS: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
         0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
@@ -439,18 +461,17 @@ pub const fn lowering_sources_sha256(sources: &[&str]) -> [u8; 64] {
 
     /// Compresses the 64-byte `block` slice starting at `offset` into `state`.
     ///
-    /// Note that `rustc` counts every `const fn` call and loop back edge toward its `long_running_const_eval` step
-    /// budget, so rotations, big-endian decoding, and modular 32-bit additions are expanded inline via `u64`
-    /// arithmetic and 8-way unrolled loops rather than calling `u32::rotate_right`, `u32::from_be_bytes`, or
-    /// `u32::wrapping_add`.
+    /// `rustc` counts function calls and loop iterations toward its `long_running_const_eval` budget. Inline
+    /// rotations and word decoding, add in `u64` before truncating to `u32`, and unroll eight rounds at a time
+    /// so large adapters can evaluate the digest at compile time.
     const fn compress(mut state: [u32; 8], block: &[u8], offset: usize) -> [u32; 8] {
-        // Rotates a 32-bit word right without incurring a `u32::rotate_right` CTFE call.
+        // Rotates a 32-bit word right by the given number of bits.
         macro_rules! rotate_right {
             ($value:expr, $shift:expr) => {
                 ($value >> $shift) | ($value << (32 - $shift))
             };
         }
-        // Decodes one big-endian 32-bit word from `block` at `offset` without calling `u32::from_be_bytes`.
+        // Decodes one big-endian 32-bit word from the current block.
         macro_rules! message_word {
             ($slot:expr) => {{
                 let base = offset + ($slot) * 4;
@@ -544,7 +565,7 @@ pub const fn lowering_sources_sha256(sources: &[&str]) -> [u8; 64] {
         state
     }
 
-    /// Returns whether `bytes` starting at `offset` begins with `pattern`.
+    /// Returns whether `pattern` matches the bytes at `offset`.
     const fn starts_with(bytes: &[u8], offset: usize, pattern: &[u8]) -> bool {
         if bytes.len() < offset + pattern.len() {
             return false;
@@ -559,96 +580,147 @@ pub const fn lowering_sources_sha256(sources: &[&str]) -> [u8; 64] {
         true
     }
 
-    /// Returns whether `bytes[line_start..]` begins a `#[cfg(test)]` or `#[cfg(all(test, ...))]` line at column zero
-    /// that, after any subsequent `#[...]` attribute lines or `//` comment lines at column zero, decorates a `mod`
-    /// item.
-    const fn starts_test_module(bytes: &[u8], line_start: usize) -> bool {
-        let mut cursor = if starts_with(bytes, line_start, b"#[cfg(test)]\n") {
-            line_start + b"#[cfg(test)]\n".len()
-        } else if starts_with(bytes, line_start, b"#[cfg(test)]\r\n") {
-            line_start + b"#[cfg(test)]\r\n".len()
-        } else if starts_with(bytes, line_start, b"#[cfg(all(test,") {
-            let mut line_end = line_start + b"#[cfg(all(test,".len();
-            while line_end < bytes.len() && bytes[line_end] != b'\n' && bytes[line_end] != b'\r' {
-                line_end += 1;
-            }
-            if line_end < line_start + b"#[cfg(all(test,))]".len() || !starts_with(bytes, line_end - 3, b"))]") {
-                return false;
-            }
-            if line_end < bytes.len() && bytes[line_end] == b'\n' {
-                line_end + 1
-            } else if line_end + 1 < bytes.len() && bytes[line_end] == b'\r' && bytes[line_end + 1] == b'\n' {
-                line_end + 2
-            } else {
-                return false;
-            }
-        } else {
-            return false;
-        };
-
-        while cursor < bytes.len() {
-            if starts_with(bytes, cursor, b"#[") {
-                let mut line_end = cursor + 2;
-                while line_end < bytes.len() && bytes[line_end] != b'\n' && bytes[line_end] != b'\r' {
-                    line_end += 1;
-                }
-                if line_end < cursor + 3 || bytes[line_end - 1] != b']' {
-                    return false;
-                }
-                if line_end < bytes.len() && bytes[line_end] == b'\n' {
-                    cursor = line_end + 1;
-                } else if line_end + 1 < bytes.len() && bytes[line_end] == b'\r' && bytes[line_end + 1] == b'\n' {
-                    cursor = line_end + 2;
-                } else {
-                    return false;
-                }
-            } else if starts_with(bytes, cursor, b"//") {
-                while cursor < bytes.len() && bytes[cursor] != b'\n' {
-                    cursor += 1;
-                }
-                if cursor == bytes.len() {
-                    return false;
-                }
-                cursor += 1;
-            } else {
-                break;
-            }
+    /// Recognizes the two forms of test gating used by the compiler adapters.
+    const fn is_test_attribute(bytes: &[u8], start: usize) -> bool {
+        if starts_with(bytes, start, b"#[cfg(test)]") {
+            return true;
         }
-
-        starts_with(bytes, cursor, b"mod ")
-            || starts_with(bytes, cursor, b"pub mod ")
-            || starts_with(bytes, cursor, b"pub(crate) mod ")
-            || starts_with(bytes, cursor, b"pub(super) mod ")
+        if !starts_with(bytes, start, b"#[cfg(all(test,") {
+            return false;
+        }
+        let mut end = start + b"#[cfg(all(test,".len();
+        while end < bytes.len() && bytes[end] != b'\n' && bytes[end] != b'\r' {
+            end += 1;
+        }
+        starts_with(bytes, end - 3, b"))]")
     }
 
-    /// Appends `bytes[start..end]` to `hasher`, compressing full 64-byte blocks directly.
-    const fn push_subslice(mut hasher: Sha256State, bytes: &[u8], start: usize, end: usize) -> Sha256State {
-        if start >= end {
-            return hasher;
+    /// Returns the end of the production prefix and its number of CRLF pairs. Count them while finding the
+    /// boundary because the normalized byte length precedes the contents in the hash.
+    const fn production_prefix(bytes: &[u8]) -> (usize, usize) {
+        /// Lexical context at the current byte. Only code can introduce a test module.
+        enum Context {
+            /// Rust source outside comments and literals.
+            Code,
+
+            /// A comment extending to the next line feed.
+            LineComment,
+
+            /// A block comment and its nesting depth.
+            BlockComment(usize),
+
+            /// A quoted string with backslash escapes.
+            String,
+
+            /// A raw string and the number of hashes in its closing delimiter.
+            RawString(usize),
         }
-        let mut offset = start;
-        if hasher.buffer_length > 0 {
-            while offset < end && hasher.buffer_length < 64 {
-                hasher.buffer[hasher.buffer_length] = bytes[offset];
-                hasher.buffer_length += 1;
-                offset += 1;
+
+        let mut context = Context::Code;
+        let mut before_test = None;
+        let mut index = 0;
+        let mut crlf_count = 0;
+        let length = bytes.len();
+        while index < length {
+            let byte = bytes[index];
+            if byte == b'\n' && index > 0 && bytes[index - 1] == b'\r' {
+                crlf_count += 1;
             }
-            if hasher.buffer_length == 64 {
-                hasher.state = compress(hasher.state, &hasher.buffer, 0);
-                hasher.buffer_length = 0;
+
+            // Save the prefix at the attribute, but commit to it only when a module follows. Scan intervening
+            // attributes in the same lexical context so examples in doc strings cannot act as declarations.
+            if index == 0 || bytes[index - 1] == b'\n' {
+                if !matches!(context, Context::Code) {
+                    before_test = None;
+                } else if byte == b'#' && starts_with(bytes, index, b"#[") {
+                    if before_test.is_none() && is_test_attribute(bytes, index) {
+                        before_test = Some((index, crlf_count));
+                    }
+                } else if let Some(prefix) = before_test {
+                    if starts_with(bytes, index, b"mod ")
+                        || starts_with(bytes, index, b"pub mod ")
+                        || starts_with(bytes, index, b"pub(crate) mod ")
+                        || starts_with(bytes, index, b"pub(super) mod ")
+                    {
+                        return prefix;
+                    }
+                    if byte != b'\n' && !starts_with(bytes, index, b"\r\n") && !starts_with(bytes, index, b"//") {
+                        before_test = None;
+                    }
+                }
             }
+
+            match context {
+                Context::Code => match byte {
+                    // An item on the attribute's own line may be a helper followed by more production code.
+                    b']' if before_test.is_some()
+                        && !starts_with(bytes, index + 1, b"\n")
+                        && !starts_with(bytes, index + 1, b"\r\n") =>
+                    {
+                        before_test = None;
+                    }
+                    b'/' if starts_with(bytes, index, b"//") => {
+                        context = Context::LineComment;
+                        index += 1;
+                    }
+                    b'/' if starts_with(bytes, index, b"/*") => {
+                        context = Context::BlockComment(1);
+                        index += 1;
+                    }
+                    // Character and byte literals can contain a double quote.
+                    b'\'' if starts_with(bytes, index, b"'\"'") => index += 2,
+                    b'\'' if starts_with(bytes, index, b"'\\\"'") => index += 3,
+                    b'"' => {
+                        // Ordinary, byte and C strings share the same delimiters, including the raw forms.
+                        let mut start = index;
+                        while start > 0 && bytes[start - 1] == b'#' {
+                            start -= 1;
+                        }
+                        context = if start > 0 && bytes[start - 1] == b'r' {
+                            Context::RawString(index - start)
+                        } else {
+                            Context::String
+                        };
+                    }
+                    _ => {}
+                },
+                Context::LineComment => {
+                    if byte == b'\n' {
+                        context = Context::Code;
+                    }
+                }
+                Context::BlockComment(depth) => {
+                    if byte == b'/' && starts_with(bytes, index, b"/*") {
+                        context = Context::BlockComment(depth + 1);
+                        index += 1;
+                    } else if byte == b'*' && starts_with(bytes, index, b"*/") {
+                        context = if depth == 1 { Context::Code } else { Context::BlockComment(depth - 1) };
+                        index += 1;
+                    }
+                }
+                Context::String => {
+                    if byte == b'\\' && index + 1 < length {
+                        index += 1;
+                    } else if byte == b'"' {
+                        context = Context::Code;
+                    }
+                }
+                Context::RawString(hashes) => {
+                    if byte == b'"' {
+                        let mut count = 0;
+                        while count < hashes && index + count + 1 < bytes.len() && bytes[index + count + 1] == b'#' {
+                            count += 1;
+                        }
+                        if count == hashes {
+                            context = Context::Code;
+                            index += count;
+                        }
+                    }
+                }
+            }
+            index += 1;
         }
-        while offset + 64 <= end {
-            hasher.state = compress(hasher.state, bytes, offset);
-            offset += 64;
-        }
-        while offset < end {
-            hasher.buffer[hasher.buffer_length] = bytes[offset];
-            hasher.buffer_length += 1;
-            offset += 1;
-        }
-        hasher.total_bytes += (end - start) as u64;
-        hasher
+        (index, crlf_count)
     }
 
     let mut hasher = Sha256State {
@@ -661,107 +733,37 @@ pub const fn lowering_sources_sha256(sources: &[&str]) -> [u8; 64] {
     let mut source_index = 0;
     while source_index < sources.len() {
         let bytes = sources[source_index].as_bytes();
-        let mut end = bytes.len();
-        let mut crlf_count = 0usize;
-        if bytes.len() >= 12 && bytes[0] == b'#' && starts_test_module(bytes, 0) {
-            end = 0;
-        } else {
-            let mut index = 0;
-            while index + 8 <= bytes.len() {
-                let word = ((bytes[index] as u64) << 56)
-                    | ((bytes[index + 1] as u64) << 48)
-                    | ((bytes[index + 2] as u64) << 40)
-                    | ((bytes[index + 3] as u64) << 32)
-                    | ((bytes[index + 4] as u64) << 24)
-                    | ((bytes[index + 5] as u64) << 16)
-                    | ((bytes[index + 6] as u64) << 8)
-                    | (bytes[index + 7] as u64);
-                let line_feed = word ^ 0x0a0a_0a0a_0a0a_0a0a;
-                let carriage_return = word ^ 0x0d0d_0d0d_0d0d_0d0d;
-                let has_newline = ((line_feed.wrapping_sub(0x0101_0101_0101_0101) & !line_feed)
-                    | (carriage_return.wrapping_sub(0x0101_0101_0101_0101) & !carriage_return))
-                    & 0x8080_8080_8080_8080
-                    != 0;
-                if !has_newline {
-                    index += 8;
-                    continue;
-                }
-                let stop = index + 8;
-                while index < stop {
-                    if bytes[index] == b'\r' && index + 1 < bytes.len() && bytes[index + 1] == b'\n' {
-                        crlf_count += 1;
-                    }
-                    if bytes[index] == b'\n'
-                        && index + 1 < bytes.len()
-                        && bytes[index + 1] == b'#'
-                        && starts_test_module(bytes, index + 1)
-                    {
-                        end = index + 1;
-                        index = bytes.len();
-                        break;
-                    }
-                    index += 1;
-                }
-            }
-            while index < bytes.len() {
-                if bytes[index] == b'\r' && index + 1 < bytes.len() && bytes[index + 1] == b'\n' {
-                    crlf_count += 1;
-                }
-                if bytes[index] == b'\n'
-                    && index + 1 < bytes.len()
-                    && bytes[index + 1] == b'#'
-                    && starts_test_module(bytes, index + 1)
-                {
-                    end = index + 1;
-                    break;
-                }
+        let (end, mut crlf_count) = production_prefix(bytes);
+        let length = ((end - crlf_count) as u64).to_le_bytes();
+        hasher.push(&length);
+
+        // Skip runs without carriage returns eight bytes at a time to stay within the constant evaluation
+        // budget for large adapters checked out with CRLF line endings.
+        let mut remaining = bytes.split_at(end).0;
+        let mut index = 0;
+        while crlf_count != 0 {
+            if index + 8 <= remaining.len()
+                && remaining[index] != b'\r'
+                && remaining[index + 1] != b'\r'
+                && remaining[index + 2] != b'\r'
+                && remaining[index + 3] != b'\r'
+                && remaining[index + 4] != b'\r'
+                && remaining[index + 5] != b'\r'
+                && remaining[index + 6] != b'\r'
+                && remaining[index + 7] != b'\r'
+            {
+                index += 8;
+            } else if remaining[index] == b'\r' && remaining[index + 1] == b'\n' {
+                let (prefix, suffix) = remaining.split_at(index);
+                hasher.push(prefix);
+                remaining = suffix.split_at(1).1;
+                crlf_count -= 1;
+                index = 0;
+            } else {
                 index += 1;
             }
         }
-
-        let normalized_length = (end - crlf_count) as u64;
-        let length_bytes = normalized_length.to_le_bytes();
-        hasher = push_subslice(hasher, &length_bytes, 0, 8);
-        if crlf_count == 0 {
-            hasher = push_subslice(hasher, bytes, 0, end);
-        } else {
-            let mut slice_start = 0;
-            let mut position = 0;
-            while position + 8 <= end {
-                let word = ((bytes[position] as u64) << 56)
-                    | ((bytes[position + 1] as u64) << 48)
-                    | ((bytes[position + 2] as u64) << 40)
-                    | ((bytes[position + 3] as u64) << 32)
-                    | ((bytes[position + 4] as u64) << 24)
-                    | ((bytes[position + 5] as u64) << 16)
-                    | ((bytes[position + 6] as u64) << 8)
-                    | (bytes[position + 7] as u64);
-                let carriage_return = word ^ 0x0d0d_0d0d_0d0d_0d0d;
-                let has_carriage_return = (carriage_return.wrapping_sub(0x0101_0101_0101_0101) & !carriage_return)
-                    & 0x8080_8080_8080_8080
-                    != 0;
-                if !has_carriage_return {
-                    position += 8;
-                    continue;
-                }
-                let stop = position + 8;
-                while position < stop {
-                    if bytes[position] == b'\r' && position + 1 < end && bytes[position + 1] == b'\n' {
-                        hasher = push_subslice(hasher, bytes, slice_start, position);
-                        slice_start = position + 1;
-                    }
-                    position += 1;
-                }
-            }
-            while position < end {
-                if bytes[position] == b'\r' && position + 1 < end && bytes[position + 1] == b'\n' {
-                    hasher = push_subslice(hasher, bytes, slice_start, position);
-                    slice_start = position + 1;
-                }
-                position += 1;
-            }
-            hasher = push_subslice(hasher, bytes, slice_start, end);
-        }
+        hasher.push(remaining);
         source_index += 1;
     }
 
@@ -808,29 +810,41 @@ pub const fn lowering_sources_sha256(sources: &[&str]) -> [u8; 64] {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
     use std::convert::Infallible;
     use std::error::Error as _;
+    use std::{io, ptr, str};
 
+    use indoc::indoc;
     use pretty_assertions::assert_eq;
-    use ryft_core::{
-        Array, ArrayIrOperation, ArrayIrValue, ArrayType, DataType, EffectClass, ProgramBuilder, ReferenceRead,
-        ReferenceWrite,
-    };
+    use ryft_core::{Array, ArrayType, DataType, EffectClass, ReferenceRead, ReferenceWrite};
+    use serde_json::error::Category;
 
-    use crate::authoring::{MappingExpression, ParameterWindow, mapped_call};
-    use crate::calls::{KERNEL_CALL_OPERATION_NAME, KernelCallOperation, KernelParameter};
+    use crate::authoring::{MappingExpression, ParameterWindow, mapped_call, whole_array_parameter};
+    use crate::calls::{KERNEL_CALL_OPERATION_NAME, KernelCallOperation};
     use crate::grids::{Grid, GridAxis};
     use crate::interpretation::DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS;
-    use crate::mappings::{BlockMapping, BoundaryPolicy};
+    use crate::mappings::BoundaryPolicy;
     use crate::validation::KernelParameterAccess;
 
     use super::*;
 
-    /// Records adapter transitions without importing any execution or native artifact crate.
+    /// Distinct hints make it possible to detect a builder that changes another field.
+    const SCHEDULE: KernelSchedule = KernelSchedule::new()
+        .with_pipeline_stages(NonZeroUsize::new(2).unwrap())
+        .with_buffering_depth(NonZeroUsize::new(3).unwrap())
+        .with_maximum_scratch_bytes(0);
+
+    /// Failure after the compiler has already admitted a kernel.
+    #[derive(Debug, PartialEq, Eq, Error)]
+    #[error("tool exited with status {0}")]
+    struct ToolError(i32);
+
+    /// Records the calls made by the default implementation of [`KernelCompiler::admit_and_compile`].
+    #[derive(Default)]
     struct Compiler {
-        /// Admission and compilation calls in their actual order.
+        /// Admission and compilation calls in invocation order.
         events: RefCell<Vec<&'static str>>,
     }
 
@@ -838,7 +852,7 @@ mod tests {
         type Target = bool;
         type Options = u32;
         type Output = Vec<ArrayIrType>;
-        type Error = Infallible;
+        type Error = ToolError;
 
         fn admit(
             &self,
@@ -846,16 +860,11 @@ mod tests {
             target: &bool,
             options: &u32,
             schedule: &KernelSchedule,
-        ) -> Result<(), KernelCompilationError<Infallible>> {
+        ) -> Result<(), KernelCompilationError<ToolError>> {
             let _ = (kernel, options, schedule);
             self.events.borrow_mut().push("admit");
             if !target {
-                return Err(KernelCompilationError::Unsupported {
-                    owner: "test_compiler".to_owned(),
-                    operation: KERNEL_CALL_OPERATION_NAME,
-                    requested: "scalar arrays".to_owned(),
-                    capability: "array support".to_owned(),
-                });
+                return Err(KernelCompilationError::Unavailable { message: "target disabled".to_owned() });
             }
             Ok(())
         }
@@ -865,9 +874,8 @@ mod tests {
             target: &bool,
             options: &u32,
             schedule: &KernelSchedule,
-        ) -> Result<Vec<u8>, KernelCompilationError<Infallible>> {
-            let key = format!("test_compiler schema 1 target {target} options {options} schedule {schedule:?}");
-            Ok(key.into_bytes())
+        ) -> Result<Vec<u8>, KernelCompilationError<ToolError>> {
+            Ok(format!("test_compiler schema 1 target {target} options {options} schedule {schedule:?}").into_bytes())
         }
 
         fn compile(
@@ -876,49 +884,63 @@ mod tests {
             target: &bool,
             options: &u32,
             schedule: &KernelSchedule,
-        ) -> Result<Vec<ArrayIrType>, KernelCompilationError<Infallible>> {
-            let _ = (target, options, schedule);
+        ) -> Result<Vec<ArrayIrType>, KernelCompilationError<ToolError>> {
+            let _ = (target, schedule);
             self.events.borrow_mut().push("compile");
+            if *options == 0 {
+                return Err(KernelCompilationError::Compiler(ToolError(1)));
+            }
             Ok(kernel.definition().operation().output_types())
         }
     }
 
-    /// Constructs a scalar copy through the same tracing API used by a portable authoring frontend.
-    fn definition(initialize: bool) -> KernelDefinition {
-        let mapping = BlockMapping::new(
-            ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new()
-                .build(vec![], vec![], vec![])
-                .unwrap(),
-            vec![],
-            BoundaryPolicy::InBounds,
-        )
-        .unwrap();
-        let operation = KernelCallOperation::new(
-            Grid::new(vec![]).unwrap(),
-            vec![
-                KernelParameter::new(
-                    ArrayType::scalar(DataType::I32),
-                    KernelParameterAccess::ReadOnly,
-                    mapping.clone(),
-                )
-                .unwrap(),
-                KernelParameter::new(ArrayType::scalar(DataType::I32), KernelParameterAccess::WriteOnly, mapping)
-                    .unwrap(),
-            ],
-        )
-        .unwrap();
-        KernelDefinition::trace(operation, |(references, coordinates)| {
-            let _ = coordinates;
-            if initialize {
-                references[1].write(&references[0].read()?)?;
-            }
+    /// Traces a scalar copy whose only effects are the reference accesses in its body.
+    fn copy_definition() -> KernelDefinition {
+        let input = whole_array_parameter(ArrayType::scalar(DataType::I32), KernelParameterAccess::ReadOnly).unwrap();
+        let output = whole_array_parameter(ArrayType::scalar(DataType::I32), KernelParameterAccess::WriteOnly).unwrap();
+        let call = KernelCallOperation::new(Grid::empty(), vec![input, output]).unwrap();
+        KernelDefinition::trace(call, |(references, _)| {
+            references[1].write(&references[0].read()?)?;
             Ok(())
         })
         .unwrap()
     }
 
+    /// The start `i * (1 - i)` is zero at both grid points. Enumeration verifies the windows, but the inferred
+    /// bounds of the mapping alone still require a launch assertion.
+    fn checked_definition() -> KernelDefinition {
+        let coordinate = MappingExpression::GridCoordinate(0);
+        let call = mapped_call(
+            Grid::new(vec![GridAxis::sequential(2usize)]).unwrap(),
+            vec![(
+                ArrayType::new_static(DataType::I32, [2]),
+                KernelParameterAccess::ReadWrite,
+                ParameterWindow::ElementStarts {
+                    block_shape: vec![2],
+                    boundary: BoundaryPolicy::InBounds,
+                    starts: vec![coordinate.clone() * (MappingExpression::Constant(1) - coordinate)],
+                },
+            )],
+            vec![],
+        )
+        .unwrap();
+        KernelDefinition::trace(call, |(references, _)| {
+            references[0].write(&references[0].read()?)?;
+            Ok(())
+        })
+        .unwrap()
+    }
+
+    /// Checks that a misleading marker leaves subsequent production code in the digest and that a real test
+    /// module still ends the prefix.
+    fn assert_production_prefix(source: &str) {
+        let digest = lowering_sources_sha256(&[source]);
+        assert_ne!(digest, lowering_sources_sha256(&[&format!("{source}fn lower() {{}}")]));
+        assert_eq!(digest, lowering_sources_sha256(&[&format!("{source}#[cfg(test)]\nmod tests {{}}")]));
+    }
+
     #[test]
-    fn test_kernel_compilation_error() {
+    fn test_kernel_compilation_error_display() {
         let unsupported = KernelCompilationError::<Infallible>::Unsupported {
             owner: "TestCompiler".to_owned(),
             operation: KERNEL_CALL_OPERATION_NAME,
@@ -936,48 +958,61 @@ mod tests {
         assert_eq!(unavailable.to_string(), "kernel compiler is unavailable: tool missing");
         let incompatible = KernelCompilationError::<Infallible>::Incompatible { message: "schema 2".to_owned() };
         assert_eq!(incompatible.to_string(), "kernel compiler is incompatible: schema 2");
-
-        // Verify Clone, Debug, PartialEq, Eq, and Hash when the adapter error implements those traits.
-        assert_eq!(unsupported.clone(), unsupported);
-        assert_ne!(unsupported, unavailable);
-        assert_ne!(unavailable, incompatible);
-        assert_eq!(format!("{unavailable:?}"), "Unavailable { message: \"tool missing\" }");
-        let errors = HashMap::from([(unsupported.clone(), 0), (unavailable.clone(), 1), (incompatible.clone(), 2)]);
-        assert_eq!(errors.get(&unsupported), Some(&0));
-        assert_eq!(errors.get(&unavailable), Some(&1));
-        assert_eq!(errors.get(&incompatible), Some(&2));
-
-        // Verify transparent Display and Error forwarding even when the adapter error is not Clone or PartialEq.
-        let inner = std::io::Error::other("tool exited with status 1");
-        let failed = KernelCompilationError::Compiler(inner);
-        assert_eq!(failed.to_string(), "tool exited with status 1");
-        assert!(failed.source().is_none());
+        assert_eq!(KernelCompilationError::Compiler(ToolError(1)).to_string(), "tool exited with status 1");
     }
 
     #[test]
-    fn test_kernel_admission_error() {
+    fn test_kernel_compilation_error_source() {
+        /// A compiler failure that wraps the original tool diagnostic.
+        #[derive(Debug, Error)]
+        #[error("tool invocation failed")]
+        struct InvocationError(#[source] io::Error);
+
+        let error = KernelCompilationError::Compiler(InvocationError(io::Error::other("tool missing")));
+        assert_eq!(error.to_string(), "tool invocation failed");
+        let source = error.source().unwrap().downcast_ref::<io::Error>().unwrap();
+        assert_eq!(source.to_string(), "tool missing");
+        assert!(KernelCompilationError::Compiler(ToolError(1)).source().is_none());
+    }
+
+    #[test]
+    fn test_kernel_compilation_error_debug_equality_and_hash() {
+        let error = KernelCompilationError::<Infallible>::Unavailable { message: "tool missing".to_owned() };
+        assert_eq!(format!("{error:?}"), "Unavailable { message: \"tool missing\" }");
+        assert_eq!(error.clone(), error);
+        assert_ne!(error, KernelCompilationError::Incompatible { message: "tool missing".to_owned() });
+
+        let errors = HashMap::from([(error.clone(), 1)]);
+        assert_eq!(errors.get(&error), Some(&1));
+        assert_eq!(errors.get(&KernelCompilationError::Unavailable { message: "offline".to_owned() }), None);
+    }
+
+    #[test]
+    fn test_kernel_admission_error_display() {
         let unsupported = KernelAdmissionError::Unsupported {
             operation: KERNEL_CALL_OPERATION_NAME,
             reason: "scalar arrays".to_owned(),
         };
-        let unavailable = KernelAdmissionError::Unavailable { message: "tool missing".to_owned() };
-        let incompatible = KernelAdmissionError::Incompatible { message: "schema 2".to_owned() };
-
         assert_eq!(
             unsupported.to_string(),
             format!("unsupported kernel operation `{KERNEL_CALL_OPERATION_NAME}`: scalar arrays"),
         );
+        let unavailable = KernelAdmissionError::Unavailable { message: "tool missing".to_owned() };
         assert_eq!(unavailable.to_string(), "kernel compiler is unavailable: tool missing");
+        let incompatible = KernelAdmissionError::Incompatible { message: "schema 2".to_owned() };
         assert_eq!(incompatible.to_string(), "kernel compiler is incompatible: schema 2");
+    }
 
-        assert_eq!(unsupported.clone(), unsupported);
-        assert_ne!(unsupported, unavailable);
-        assert_ne!(unavailable, incompatible);
-        assert_eq!(format!("{unavailable:?}"), "Unavailable { message: \"tool missing\" }");
-        let errors = HashMap::from([(unsupported.clone(), 0), (unavailable.clone(), 1), (incompatible.clone(), 2)]);
-        assert_eq!(errors.get(&unsupported), Some(&0));
-        assert_eq!(errors.get(&unavailable), Some(&1));
-        assert_eq!(errors.get(&incompatible), Some(&2));
+    #[test]
+    fn test_kernel_admission_error_debug_equality_and_hash() {
+        let error = KernelAdmissionError::Unavailable { message: "tool missing".to_owned() };
+        assert_eq!(format!("{error:?}"), "Unavailable { message: \"tool missing\" }");
+        assert_eq!(error.clone(), error);
+        assert_ne!(error, KernelAdmissionError::Incompatible { message: "tool missing".to_owned() });
+
+        let errors = HashMap::from([(error.clone(), 1)]);
+        assert_eq!(errors.get(&error), Some(&1));
+        assert_eq!(errors.get(&KernelAdmissionError::Unavailable { message: "offline".to_owned() }), None);
     }
 
     #[test]
@@ -1008,348 +1043,217 @@ mod tests {
     }
 
     #[test]
-    fn test_kernel_schedule() {
-        let default = KernelSchedule::default();
-        let scheduled = default
-            .with_pipeline_stages(NonZeroUsize::new(2).unwrap())
-            .with_buffering_depth(NonZeroUsize::new(3).unwrap())
-            .with_maximum_scratch_bytes(0);
-        let copied = scheduled;
-        assert_eq!(copied, scheduled);
-        assert_ne!(default, scheduled);
+    fn test_kernel_schedule_debug_equality_and_hash() {
         assert_eq!(
-            format!("{scheduled:?}"),
+            format!("{SCHEDULE:?}"),
             "KernelSchedule { pipeline_stages: Some(2), buffering_depth: Some(3), maximum_scratch_bytes: Some(0) }",
         );
-        let keys = HashMap::from([(default, 0), (scheduled, 1)]);
-        assert_eq!(keys.len(), 2);
-        assert_eq!(keys.get(&default), Some(&0));
-        assert_eq!(keys.get(&copied), Some(&1));
+        let copied = SCHEDULE;
+        assert_eq!(copied, SCHEDULE);
+        assert_ne!(copied, KernelSchedule::default());
+        let schedules = HashMap::from([(SCHEDULE, 1)]);
+        assert_eq!(schedules.get(&copied), Some(&1));
+        assert_eq!(schedules.get(&SCHEDULE.without_maximum_scratch_bytes()), None);
+    }
 
-        // Verify JSON serialization roundtrips, unknown field rejection, and nonzero stage/depth validation.
-        let default_json = serde_json::to_string(&default).unwrap();
-        assert_eq!(default_json, r#"{"pipeline_stages":null,"buffering_depth":null,"maximum_scratch_bytes":null}"#);
-        assert_eq!(serde_json::from_str::<KernelSchedule>(&default_json).unwrap(), default);
+    #[test]
+    fn test_kernel_schedule_serialization() {
+        let empty = r#"{"pipeline_stages":null,"buffering_depth":null,"maximum_scratch_bytes":null}"#;
+        assert_eq!(serde_json::to_string(&KernelSchedule::new()).unwrap(), empty);
+        assert_eq!(serde_json::from_str::<KernelSchedule>(empty).unwrap(), KernelSchedule::new());
+        assert_eq!(serde_json::from_str::<KernelSchedule>("{}").unwrap(), KernelSchedule::new());
 
-        let scheduled_json = serde_json::to_string(&scheduled).unwrap();
-        assert_eq!(scheduled_json, r#"{"pipeline_stages":2,"buffering_depth":3,"maximum_scratch_bytes":0}"#);
-        assert_eq!(serde_json::from_str::<KernelSchedule>(&scheduled_json).unwrap(), scheduled);
+        let configured = r#"{"pipeline_stages":2,"buffering_depth":3,"maximum_scratch_bytes":0}"#;
+        assert_eq!(serde_json::to_string(&SCHEDULE).unwrap(), configured);
+        assert_eq!(serde_json::from_str::<KernelSchedule>(configured).unwrap(), SCHEDULE);
+    }
 
-        assert!(
-            serde_json::from_str::<KernelSchedule>(
-                r#"{"pipeline_stages":null,"buffering_depth":null,"maximum_scratch_bytes":null,"extra":1}"#,
-            )
-            .is_err(),
-        );
-        assert!(
-            serde_json::from_str::<KernelSchedule>(
-                r#"{"pipeline_stages":0,"buffering_depth":null,"maximum_scratch_bytes":null}"#,
-            )
-            .is_err(),
-        );
-        assert!(
-            serde_json::from_str::<KernelSchedule>(
-                r#"{"pipeline_stages":null,"buffering_depth":0,"maximum_scratch_bytes":null}"#,
-            )
-            .is_err(),
-        );
+    #[test]
+    fn test_kernel_schedule_deserialization_rejects_invalid_hints() {
+        let unknown = serde_json::from_str::<KernelSchedule>(r#"{"extra":1}"#).unwrap_err();
+        assert_eq!(unknown.classify(), Category::Data);
+        let stages = serde_json::from_str::<KernelSchedule>(r#"{"pipeline_stages":0}"#).unwrap_err();
+        assert_eq!(stages.classify(), Category::Data);
+        let depth = serde_json::from_str::<KernelSchedule>(r#"{"buffering_depth":0}"#).unwrap_err();
+        assert_eq!(depth.classify(), Category::Data);
+        let scratch = serde_json::from_str::<KernelSchedule>(r#"{"maximum_scratch_bytes":-1}"#).unwrap_err();
+        assert_eq!(scratch.classify(), Category::Data);
     }
 
     #[test]
     fn test_kernel_schedule_new() {
-        const SCHEDULE: KernelSchedule = KernelSchedule::new();
-        assert_eq!(SCHEDULE, KernelSchedule::default());
-        assert_eq!(SCHEDULE.pipeline_stages(), None);
-        assert_eq!(SCHEDULE.buffering_depth(), None);
-        assert_eq!(SCHEDULE.maximum_scratch_bytes(), None);
+        assert_eq!(KernelSchedule::new(), KernelSchedule::default());
     }
 
     #[test]
     fn test_kernel_schedule_with_pipeline_stages() {
-        const STAGES: NonZeroUsize = NonZeroUsize::new(2).unwrap();
-        const SCHEDULE: KernelSchedule = KernelSchedule::new().with_pipeline_stages(STAGES);
-        assert_eq!(SCHEDULE.pipeline_stages(), Some(STAGES));
-        assert_eq!(SCHEDULE.buffering_depth(), None);
-        assert_eq!(SCHEDULE.maximum_scratch_bytes(), None);
+        let stages = NonZeroUsize::new(4).unwrap();
+        assert_eq!(SCHEDULE.with_pipeline_stages(stages), KernelSchedule { pipeline_stages: Some(stages), ..SCHEDULE });
     }
 
     #[test]
     fn test_kernel_schedule_without_pipeline_stages() {
-        const STAGES: NonZeroUsize = NonZeroUsize::new(2).unwrap();
-        const DEPTH: NonZeroUsize = NonZeroUsize::new(3).unwrap();
-        const SCHEDULE: KernelSchedule = KernelSchedule::new()
-            .with_pipeline_stages(STAGES)
-            .with_buffering_depth(DEPTH)
-            .with_maximum_scratch_bytes(128)
-            .without_pipeline_stages();
-        assert_eq!(SCHEDULE.pipeline_stages(), None);
-        assert_eq!(SCHEDULE.buffering_depth(), Some(DEPTH));
-        assert_eq!(SCHEDULE.maximum_scratch_bytes(), Some(128));
+        const CLEARED: KernelSchedule = SCHEDULE.without_pipeline_stages();
+        assert_eq!(CLEARED, KernelSchedule { pipeline_stages: None, ..SCHEDULE });
     }
 
     #[test]
     fn test_kernel_schedule_with_buffering_depth() {
-        const DEPTH: NonZeroUsize = NonZeroUsize::new(3).unwrap();
-        const SCHEDULE: KernelSchedule = KernelSchedule::new().with_buffering_depth(DEPTH);
-        assert_eq!(SCHEDULE.buffering_depth(), Some(DEPTH));
-        assert_eq!(SCHEDULE.pipeline_stages(), None);
-        assert_eq!(SCHEDULE.maximum_scratch_bytes(), None);
+        let depth = NonZeroUsize::new(4).unwrap();
+        assert_eq!(SCHEDULE.with_buffering_depth(depth), KernelSchedule { buffering_depth: Some(depth), ..SCHEDULE });
     }
 
     #[test]
     fn test_kernel_schedule_without_buffering_depth() {
-        const STAGES: NonZeroUsize = NonZeroUsize::new(2).unwrap();
-        const DEPTH: NonZeroUsize = NonZeroUsize::new(3).unwrap();
-        const SCHEDULE: KernelSchedule = KernelSchedule::new()
-            .with_pipeline_stages(STAGES)
-            .with_buffering_depth(DEPTH)
-            .with_maximum_scratch_bytes(128)
-            .without_buffering_depth();
-        assert_eq!(SCHEDULE.pipeline_stages(), Some(STAGES));
-        assert_eq!(SCHEDULE.buffering_depth(), None);
-        assert_eq!(SCHEDULE.maximum_scratch_bytes(), Some(128));
+        const CLEARED: KernelSchedule = SCHEDULE.without_buffering_depth();
+        assert_eq!(CLEARED, KernelSchedule { buffering_depth: None, ..SCHEDULE });
     }
 
     #[test]
     fn test_kernel_schedule_with_maximum_scratch_bytes() {
-        const ZERO_SCRATCH: KernelSchedule = KernelSchedule::new().with_maximum_scratch_bytes(0);
-        assert_eq!(ZERO_SCRATCH.maximum_scratch_bytes(), Some(0));
-        assert_eq!(ZERO_SCRATCH.with_maximum_scratch_bytes(64).maximum_scratch_bytes(), Some(64));
-    }
-
-    #[test]
-    fn test_kernel_schedule_without_maximum_scratch_bytes() {
-        const STAGES: NonZeroUsize = NonZeroUsize::new(2).unwrap();
-        const DEPTH: NonZeroUsize = NonZeroUsize::new(3).unwrap();
-        const SCHEDULE: KernelSchedule = KernelSchedule::new()
-            .with_pipeline_stages(STAGES)
-            .with_buffering_depth(DEPTH)
-            .with_maximum_scratch_bytes(128)
-            .without_maximum_scratch_bytes();
-        assert_eq!(SCHEDULE.pipeline_stages(), Some(STAGES));
-        assert_eq!(SCHEDULE.buffering_depth(), Some(DEPTH));
-        assert_eq!(SCHEDULE.maximum_scratch_bytes(), None);
-    }
-
-    #[test]
-    fn test_kernel_schedule_pipeline_stages() {
-        const EMPTY: Option<NonZeroUsize> = KernelSchedule::new().pipeline_stages();
-        const STAGES: NonZeroUsize = NonZeroUsize::new(4).unwrap();
-        const CONFIGURED: Option<NonZeroUsize> = KernelSchedule::new().with_pipeline_stages(STAGES).pipeline_stages();
-        assert_eq!(EMPTY, None);
-        assert_eq!(CONFIGURED, Some(STAGES));
-    }
-
-    #[test]
-    fn test_kernel_schedule_buffering_depth() {
-        const EMPTY: Option<NonZeroUsize> = KernelSchedule::new().buffering_depth();
-        const DEPTH: NonZeroUsize = NonZeroUsize::new(2).unwrap();
-        const CONFIGURED: Option<NonZeroUsize> = KernelSchedule::new().with_buffering_depth(DEPTH).buffering_depth();
-        assert_eq!(EMPTY, None);
-        assert_eq!(CONFIGURED, Some(DEPTH));
-    }
-
-    #[test]
-    fn test_kernel_schedule_maximum_scratch_bytes() {
-        const EMPTY: Option<usize> = KernelSchedule::new().maximum_scratch_bytes();
-        const CONFIGURED: Option<usize> = KernelSchedule::new().with_maximum_scratch_bytes(256).maximum_scratch_bytes();
-        assert_eq!(EMPTY, None);
-        assert_eq!(CONFIGURED, Some(256));
-    }
-
-    #[test]
-    fn test_verified_kernel_new() {
-        let valid = definition(true);
-        let verified = VerifiedKernel::new(&valid, 1).unwrap();
-        let copied = verified;
-        #[allow(clippy::clone_on_copy)]
-        let cloned = verified.clone();
-        assert!(std::ptr::eq(verified.definition(), &valid));
-        assert!(std::ptr::eq(copied.definition(), &valid));
-        assert!(std::ptr::eq(cloned.definition(), &valid));
-        assert_eq!(format!("{verified:?}"), format!("VerifiedKernel {{ definition: {valid:?} }}"));
-
-        let invalid = definition(false);
         assert_eq!(
-            VerifiedKernel::new(&invalid, 1).map(|verified| std::ptr::eq(verified.definition(), &invalid)),
-            Err(KernelInitializationError::IncompleteBody { parameter: 1 }),
+            SCHEDULE.with_maximum_scratch_bytes(64),
+            KernelSchedule { maximum_scratch_bytes: Some(64), ..SCHEDULE },
         );
     }
 
     #[test]
+    fn test_kernel_schedule_without_maximum_scratch_bytes() {
+        const CLEARED: KernelSchedule = SCHEDULE.without_maximum_scratch_bytes();
+        assert_eq!(CLEARED, KernelSchedule { maximum_scratch_bytes: None, ..SCHEDULE });
+    }
+
+    #[test]
+    fn test_kernel_schedule_pipeline_stages() {
+        const STAGES: Option<NonZeroUsize> = SCHEDULE.pipeline_stages();
+        assert_eq!(KernelSchedule::new().pipeline_stages(), None);
+        assert_eq!(STAGES, NonZeroUsize::new(2));
+    }
+
+    #[test]
+    fn test_kernel_schedule_buffering_depth() {
+        const DEPTH: Option<NonZeroUsize> = SCHEDULE.buffering_depth();
+        assert_eq!(KernelSchedule::new().buffering_depth(), None);
+        assert_eq!(DEPTH, NonZeroUsize::new(3));
+    }
+
+    #[test]
+    fn test_kernel_schedule_maximum_scratch_bytes() {
+        const BUDGET: Option<usize> = SCHEDULE.maximum_scratch_bytes();
+        assert_eq!(KernelSchedule::new().maximum_scratch_bytes(), None);
+        assert_eq!(BUDGET, Some(0));
+    }
+
+    #[test]
+    fn test_verified_kernel_new() {
+        let definition = copy_definition();
+        let verified = VerifiedKernel::new(&definition, 0).unwrap();
+        assert_eq!(verified.effects(), definition.effects());
+
+        // The same signature permits a body with a missing write until initialization is checked.
+        let incomplete: KernelDefinition = KernelDefinition::trace(definition.operation().clone(), |_| Ok(())).unwrap();
+        let error = VerifiedKernel::new(&incomplete, 0).unwrap_err();
+        assert_eq!(error, KernelInitializationError::IncompleteBody { parameter: 1 });
+        assert_eq!(error.to_string(), "kernel body does not definitely initialize write-only parameter 1");
+    }
+
+    #[test]
+    fn test_verified_kernel_new_requires_specialization() {
+        let call =
+            KernelCallOperation::new_with_prefetch(Grid::empty(), vec![], vec![ArrayType::scalar(DataType::I32)])
+                .unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(call, |_| Ok(())).unwrap();
+        assert_eq!(
+            VerifiedKernel::new(&definition, 1).unwrap_err(),
+            KernelInitializationError::UnsupportedLaunch { boundary: "unspecialized scalar prefetch" },
+        );
+        let specialized = definition.specialize_prefetch(&[Array::scalar(2i32).unwrap()]).unwrap();
+        assert_eq!(VerifiedKernel::new(&specialized, 0).unwrap().effects(), EffectsSummary::PURE);
+    }
+
+    #[test]
     fn test_verified_kernel_definition() {
-        let definition = definition(true);
-        let borrowed = VerifiedKernel::new(&definition, 1).unwrap().definition();
-        assert!(std::ptr::eq(borrowed, &definition));
+        let definition = copy_definition();
+        let verified = VerifiedKernel::new(&definition, 0).unwrap();
+        let copied = verified;
+        assert!(ptr::eq(verified.definition(), &definition));
+        assert!(ptr::eq(copied.definition(), &definition));
+        assert_eq!(format!("{verified:?}"), format!("VerifiedKernel {{ definition: {definition:?} }}"));
     }
 
     #[test]
     fn test_verified_kernel_boundary_effects() {
-        let trivial = definition(true);
-        assert_eq!(VerifiedKernel::new(&trivial, 1).unwrap().boundary_effects(), EffectClasses::NONE);
-
-        // Coordinate product `c * (1 - c)` on `{0, 1}` is always zero when enumerated, yet its non-affine mapping
-        // expression still carries an unproven runtime bounds assertion on the call boundary.
-        let coordinate = MappingExpression::GridCoordinate(0);
-        let call = mapped_call(
-            Grid::new(vec![GridAxis::sequential(2usize)]).unwrap(),
-            vec![(
-                ArrayType::new_static(DataType::I32, [2]),
-                KernelParameterAccess::ReadWrite,
-                ParameterWindow::ElementStarts {
-                    block_shape: vec![2],
-                    boundary: BoundaryPolicy::InBounds,
-                    starts: vec![coordinate.clone() * (MappingExpression::Constant(1) - coordinate)],
-                },
-            )],
-            vec![],
-        )
-        .unwrap();
-        let bounded: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
-            references[0].write(&references[0].read()?)?;
-            Ok(())
-        })
-        .unwrap();
+        let copy = copy_definition();
+        assert_eq!(VerifiedKernel::new(&copy, 0).unwrap().boundary_effects(), EffectClasses::NONE);
+        let checked = checked_definition();
         assert_eq!(
-            VerifiedKernel::new(&bounded, 2).unwrap().boundary_effects(),
+            VerifiedKernel::new(&checked, 2).unwrap().boundary_effects(),
             EffectClasses::single(EffectClass::OrderedAssertion),
         );
     }
 
     #[test]
     fn test_verified_kernel_effects() {
-        // The reference state of the body is the only effect of a call that staging qualifies.
+        let definition = checked_definition();
+        let verified = VerifiedKernel::new(&definition, 2).unwrap();
+        let assertion = EffectClasses::single(EffectClass::OrderedAssertion);
         let state = EffectClasses::single(EffectClass::OrderedState);
-        let scalar = definition(true);
-        assert_eq!(scalar.effects().classes(), state);
-        assert_eq!(VerifiedKernel::new(&scalar, 1).unwrap().effects(), scalar.effects());
-
-        // An in-place copy whose windows visit the elements in reverse order has no affine proof, so qualification
-        // enumerates its grid. Beyond the staging budget its call declares an assertion, which a verification with a
-        // sufficient budget discharges.
-        let reversed = |programs: usize| -> KernelDefinition {
-            let call = mapped_call(
-                Grid::new(vec![GridAxis::parallel(programs)]).unwrap(),
-                vec![(
-                    ArrayType::new_static(DataType::U8, vec![programs]),
-                    KernelParameterAccess::ReadWrite,
-                    ParameterWindow::ElementStarts {
-                        block_shape: vec![1],
-                        boundary: BoundaryPolicy::InBounds,
-                        starts: vec![MappingExpression::Constant(programs - 1) - MappingExpression::GridCoordinate(0)],
-                    },
-                )],
-                vec![],
-            )
-            .unwrap();
-            KernelDefinition::trace(call, |(references, _)| {
-                references[0].write(&references[0].read()?)?;
-                Ok(())
-            })
-            .unwrap()
-        };
-        let maximum = DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS;
-        let within = reversed(maximum);
-        assert_eq!(within.effects().classes(), state);
-        assert_eq!(VerifiedKernel::new(&within, maximum).unwrap().effects(), within.effects());
-        let beyond = reversed(maximum + 1);
-        assert_eq!(beyond.effects().classes(), state.union(EffectClasses::single(EffectClass::OrderedAssertion)));
-        assert_eq!(
-            VerifiedKernel::new(&beyond, maximum).map(|verified| verified.effects()),
-            Err(KernelInitializationError::QualificationLimit { programs: maximum + 1, maximum }),
-        );
-        let verified = VerifiedKernel::new(&beyond, maximum + 1).unwrap();
-        assert_eq!(verified.effects().classes(), state);
+        assert_eq!(verified.effects().classes(), assertion.union(state));
+        assert_eq!(verified.effects(), definition.effects());
         assert!(!verified.effects().has_explicit_ordered_state());
     }
 
     #[test]
+    fn test_verified_kernel_effects_discharges_qualification_limit() {
+        // Reversing the windows requires enumeration, even for a read-only input. Staging retains an assertion
+        // until verification with a larger budget can rule out a qualification failure.
+        let maximum = DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS;
+        let programs = maximum + 1;
+        let call = mapped_call(
+            Grid::new(vec![GridAxis::parallel(programs)]).unwrap(),
+            vec![(
+                ArrayType::new_static(DataType::U8, [programs]),
+                KernelParameterAccess::ReadOnly,
+                ParameterWindow::ElementStarts {
+                    block_shape: vec![1],
+                    boundary: BoundaryPolicy::InBounds,
+                    starts: vec![MappingExpression::Constant(maximum) - MappingExpression::GridCoordinate(0)],
+                },
+            )],
+            vec![],
+        )
+        .unwrap();
+        let definition: KernelDefinition = KernelDefinition::trace(call, |(references, _)| {
+            references[0].read()?;
+            Ok(())
+        })
+        .unwrap();
+        let assertion = EffectClasses::single(EffectClass::OrderedAssertion);
+        let state = EffectClasses::single(EffectClass::OrderedState);
+        assert_eq!(definition.effects().classes(), assertion.union(state));
+        assert_eq!(
+            VerifiedKernel::new(&definition, maximum).unwrap_err(),
+            KernelInitializationError::QualificationLimit { programs, maximum },
+        );
+        let verified = VerifiedKernel::new(&definition, programs).unwrap();
+        assert_eq!(verified.boundary_effects(), EffectClasses::NONE);
+        assert_eq!(verified.effects().classes(), state);
+        assert_eq!(verified.effects(), definition.body().effects());
+    }
+
+    #[test]
     fn test_verified_kernel_compile() {
-        let definition = definition(true);
-        let verified = VerifiedKernel::new(&definition, 1).unwrap();
-        let compiler = Compiler { events: RefCell::new(vec![]) };
-        assert_eq!(
-            verified.compile(&compiler, &true, &1, &KernelSchedule::new()),
-            Ok(vec![ArrayIrType::Array(ArrayType::scalar(DataType::I32))]),
-        );
-        assert_eq!(*compiler.events.borrow(), vec!["admit", "compile"]);
-
-        compiler.events.borrow_mut().clear();
-        assert_eq!(
-            verified.compile(&compiler, &false, &1, &KernelSchedule::new()),
-            Err(KernelCompilationError::Unsupported {
-                owner: "test_compiler".to_owned(),
-                operation: KERNEL_CALL_OPERATION_NAME,
-                requested: "scalar arrays".to_owned(),
-                capability: "array support".to_owned(),
-            }),
-        );
-        assert_eq!(*compiler.events.borrow(), vec!["admit"]);
-    }
-
-    #[test]
-    fn test_kernel_compiler_admit() {
-        let definition = definition(true);
-        let verified = VerifiedKernel::new(&definition, 1).unwrap();
-        let compiler = Compiler { events: RefCell::new(vec![]) };
-        assert_eq!(compiler.admit(&verified, &true, &1, &KernelSchedule::new()), Ok(()));
-        assert_eq!(
-            compiler.admit(&verified, &false, &1, &KernelSchedule::new()),
-            Err(KernelCompilationError::Unsupported {
-                owner: "test_compiler".to_owned(),
-                operation: KERNEL_CALL_OPERATION_NAME,
-                requested: "scalar arrays".to_owned(),
-                capability: "array support".to_owned(),
-            }),
-        );
-        assert_eq!(*compiler.events.borrow(), vec!["admit", "admit"]);
-    }
-
-    #[test]
-    fn test_kernel_compiler_configuration_key() {
-        let compiler = Compiler { events: RefCell::new(vec![]) };
-        let baseline_schedule = KernelSchedule::new();
-        let baseline = compiler.configuration_key(&true, &1, &baseline_schedule).unwrap();
-        assert_eq!(compiler.configuration_key(&true, &1, &baseline_schedule).unwrap(), baseline);
-        assert_ne!(compiler.configuration_key(&false, &1, &baseline_schedule).unwrap(), baseline);
-        assert_ne!(compiler.configuration_key(&true, &2, &baseline_schedule).unwrap(), baseline);
-
-        let staged = baseline_schedule.with_pipeline_stages(NonZeroUsize::new(2).unwrap());
-        let buffered = baseline_schedule.with_buffering_depth(NonZeroUsize::new(3).unwrap());
-        let scratch_limited = baseline_schedule.with_maximum_scratch_bytes(0);
-        assert_ne!(compiler.configuration_key(&true, &1, &staged).unwrap(), baseline);
-        assert_ne!(compiler.configuration_key(&true, &1, &buffered).unwrap(), baseline);
-        assert_ne!(compiler.configuration_key(&true, &1, &scratch_limited).unwrap(), baseline);
-        assert_eq!(compiler.configuration_key(&true, &1, &staged.without_pipeline_stages()).unwrap(), baseline);
-        assert_eq!(*compiler.events.borrow(), Vec::<&'static str>::new());
-    }
-
-    #[test]
-    fn test_kernel_compiler_compile() {
-        let definition = definition(true);
-        let verified = VerifiedKernel::new(&definition, 1).unwrap();
-        let compiler = Compiler { events: RefCell::new(vec![]) };
-        compiler.admit(&verified, &true, &1, &KernelSchedule::new()).unwrap();
-        assert_eq!(
-            compiler.compile(&verified, &true, &1, &KernelSchedule::new()),
-            Ok(vec![ArrayIrType::Array(ArrayType::scalar(DataType::I32))]),
-        );
-        assert_eq!(*compiler.events.borrow(), vec!["admit", "compile"]);
-    }
-
-    #[test]
-    fn test_kernel_compiler_admit_and_compile() {
-        /// Adapter that lowers once in [`KernelCompiler::admit_and_compile`] instead of lowering separately in
-        /// [`KernelCompiler::admit`] and [`KernelCompiler::compile`].
+        /// An adapter that builds and consumes its plan in one call.
+        #[derive(Default)]
         struct SinglePassCompiler {
-            /// Recorded entry points in invocation order.
-            events: RefCell<Vec<&'static str>>,
+            /// Number of plans built, including rejected attempts.
+            calls: Cell<usize>,
         }
 
         impl KernelCompiler for SinglePassCompiler {
             type Target = bool;
             type Options = u32;
-            type Output = (u32, Vec<ArrayIrType>);
+            type Output = (u32, KernelSchedule, Vec<ArrayIrType>);
             type Error = Infallible;
 
             fn admit(
@@ -1360,8 +1264,7 @@ mod tests {
                 schedule: &KernelSchedule,
             ) -> Result<(), KernelCompilationError<Infallible>> {
                 let _ = (kernel, target, options, schedule);
-                self.events.borrow_mut().push("admit");
-                Ok(())
+                unreachable!("the override handles admission")
             }
 
             fn configuration_key(
@@ -1370,8 +1273,8 @@ mod tests {
                 options: &u32,
                 schedule: &KernelSchedule,
             ) -> Result<Vec<u8>, KernelCompilationError<Infallible>> {
-                let key = format!("single_pass schema 1 target {target} options {options} schedule {schedule:?}");
-                Ok(key.into_bytes())
+                let _ = (target, options, schedule);
+                unreachable!("uncached compilation needs no configuration key")
             }
 
             fn compile(
@@ -1380,10 +1283,9 @@ mod tests {
                 target: &bool,
                 options: &u32,
                 schedule: &KernelSchedule,
-            ) -> Result<(u32, Vec<ArrayIrType>), KernelCompilationError<Infallible>> {
-                let _ = (target, schedule);
-                self.events.borrow_mut().push("compile");
-                Ok((*options, kernel.definition().operation().output_types()))
+            ) -> Result<Self::Output, KernelCompilationError<Infallible>> {
+                let _ = (kernel, target, options, schedule);
+                unreachable!("the override handles compilation")
             }
 
             fn admit_and_compile(
@@ -1392,109 +1294,217 @@ mod tests {
                 target: &bool,
                 options: &u32,
                 schedule: &KernelSchedule,
-            ) -> Result<(u32, Vec<ArrayIrType>), KernelCompilationError<Infallible>> {
-                let _ = schedule;
-                self.events.borrow_mut().push("admit_and_compile");
+            ) -> Result<Self::Output, KernelCompilationError<Infallible>> {
+                self.calls.set(self.calls.get() + 1);
                 if !target {
-                    return Err(KernelCompilationError::Unavailable { message: "target disabled".to_owned() });
+                    return Err(KernelCompilationError::Incompatible { message: "unsupported target".to_owned() });
                 }
-                Ok((*options, kernel.definition().operation().output_types()))
+                Ok((*options, *schedule, kernel.definition().operation().output_types()))
             }
         }
 
-        let definition = definition(true);
-        let verified = VerifiedKernel::new(&definition, 1).unwrap();
-
-        // Default implementation calls `admit` followed by `compile`, stopping on admission failure.
-        let default_compiler = Compiler { events: RefCell::new(vec![]) };
+        let definition = copy_definition();
+        let verified = VerifiedKernel::new(&definition, 0).unwrap();
+        let compiler = SinglePassCompiler::default();
         assert_eq!(
-            default_compiler.admit_and_compile(&verified, &true, &7, &KernelSchedule::new()),
-            Ok(vec![ArrayIrType::Array(ArrayType::scalar(DataType::I32))]),
+            verified.compile(&compiler, &true, &9, &SCHEDULE),
+            Ok((9, SCHEDULE, vec![ArrayIrType::Array(ArrayType::scalar(DataType::I32))])),
         );
-        assert_eq!(*default_compiler.events.borrow(), vec!["admit", "compile"]);
-
-        default_compiler.events.borrow_mut().clear();
+        assert_eq!(compiler.calls.get(), 1);
         assert_eq!(
-            default_compiler.admit_and_compile(&verified, &false, &7, &KernelSchedule::new()),
-            Err(KernelCompilationError::Unsupported {
-                owner: "test_compiler".to_owned(),
-                operation: KERNEL_CALL_OPERATION_NAME,
-                requested: "scalar arrays".to_owned(),
-                capability: "array support".to_owned(),
-            }),
+            verified.compile(&compiler, &false, &9, &SCHEDULE),
+            Err(KernelCompilationError::Incompatible { message: "unsupported target".to_owned() }),
         );
-        assert_eq!(*default_compiler.events.borrow(), vec!["admit"]);
+        assert_eq!(compiler.calls.get(), 2);
+    }
 
-        // Single-pass override runs once without calling `admit` and `compile` separately, including through
-        // `VerifiedKernel::compile`.
-        let single_pass = SinglePassCompiler { events: RefCell::new(vec![]) };
+    #[test]
+    fn test_kernel_compiler_admit() {
+        let definition = copy_definition();
+        let verified = VerifiedKernel::new(&definition, 0).unwrap();
+        let compiler = Compiler::default();
+        assert_eq!(compiler.admit(&verified, &true, &1, &SCHEDULE), Ok(()));
         assert_eq!(
-            single_pass.admit_and_compile(&verified, &true, &9, &KernelSchedule::new()),
-            Ok((9, vec![ArrayIrType::Array(ArrayType::scalar(DataType::I32))])),
-        );
-        assert_eq!(
-            verified.compile(&single_pass, &false, &9, &KernelSchedule::new()),
+            compiler.admit(&verified, &false, &1, &SCHEDULE),
             Err(KernelCompilationError::Unavailable { message: "target disabled".to_owned() }),
         );
-        assert_eq!(*single_pass.events.borrow(), vec!["admit_and_compile", "admit_and_compile"]);
+        assert_eq!(compiler.events.into_inner(), ["admit", "admit"]);
+    }
+
+    #[test]
+    fn test_kernel_compiler_configuration_key() {
+        let compiler = Compiler::default();
+        let key = compiler.configuration_key(&true, &1, &SCHEDULE).unwrap();
+        assert_eq!(compiler.configuration_key(&true, &1, &SCHEDULE).unwrap(), key);
+        assert_ne!(compiler.configuration_key(&false, &1, &SCHEDULE).unwrap(), key);
+        assert_ne!(compiler.configuration_key(&true, &2, &SCHEDULE).unwrap(), key);
+        assert_ne!(compiler.configuration_key(&true, &1, &SCHEDULE.without_pipeline_stages()).unwrap(), key);
+        assert_ne!(compiler.configuration_key(&true, &1, &SCHEDULE.without_buffering_depth()).unwrap(), key);
+        assert_ne!(compiler.configuration_key(&true, &1, &SCHEDULE.without_maximum_scratch_bytes()).unwrap(), key);
+        assert!(compiler.events.into_inner().is_empty());
+    }
+
+    #[test]
+    fn test_kernel_compiler_compile() {
+        let definition = copy_definition();
+        let verified = VerifiedKernel::new(&definition, 0).unwrap();
+        let compiler = Compiler::default();
+        compiler.admit(&verified, &true, &1, &SCHEDULE).unwrap();
+        assert_eq!(
+            compiler.compile(&verified, &true, &1, &SCHEDULE),
+            Ok(vec![ArrayIrType::Array(ArrayType::scalar(DataType::I32))]),
+        );
+        assert_eq!(compiler.events.into_inner(), ["admit", "compile"]);
+    }
+
+    #[test]
+    fn test_kernel_compiler_admit_and_compile() {
+        let definition = copy_definition();
+        let verified = VerifiedKernel::new(&definition, 0).unwrap();
+        let compiler = Compiler::default();
+        assert_eq!(
+            compiler.admit_and_compile(&verified, &true, &1, &SCHEDULE),
+            Ok(vec![ArrayIrType::Array(ArrayType::scalar(DataType::I32))]),
+        );
+        assert_eq!(compiler.events.take(), ["admit", "compile"]);
+
+        // Rejection prevents compilation. A failure after admission preserves the compiler's concrete error.
+        assert_eq!(
+            compiler.admit_and_compile(&verified, &false, &1, &SCHEDULE),
+            Err(KernelCompilationError::Unavailable { message: "target disabled".to_owned() }),
+        );
+        assert_eq!(compiler.events.take(), ["admit"]);
+        assert_eq!(
+            compiler.admit_and_compile(&verified, &true, &0, &SCHEDULE),
+            Err(KernelCompilationError::Compiler(ToolError(1))),
+        );
+        assert_eq!(compiler.events.into_inner(), ["admit", "compile"]);
     }
 
     #[test]
     fn test_lowering_sources_sha256() {
-        const EMPTY_SOURCES: [u8; 64] = lowering_sources_sha256(&[]);
-        assert_eq!(
-            std::str::from_utf8(&EMPTY_SOURCES).unwrap(),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-        );
+        const EMPTY: [u8; 64] = lowering_sources_sha256(&[]);
+        const SINGLE: [u8; 64] = lowering_sources_sha256(&[""]);
+        const PAIR: [u8; 64] = lowering_sources_sha256(&["fn alpha() {}\n", "beta"]);
+        assert_eq!(&EMPTY, b"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(&SINGLE, b"af5570f5a1810b7af78caf4bc70a660f0df51e42baf91d4de5b2328de0e83dfc");
+        assert_eq!(&PAIR, b"50328e04cf612570ede5b3b3038e442dbcf12ecf981295c636b7657e8bcba799");
+    }
 
-        const EMPTY_SINGLE_SOURCE: [u8; 64] = lowering_sources_sha256(&[""]);
-        assert_eq!(
-            std::str::from_utf8(&EMPTY_SINGLE_SOURCE).unwrap(),
-            "af5570f5a1810b7af78caf4bc70a660f0df51e42baf91d4de5b2328de0e83dfc",
-        );
-
-        const DIGEST: [u8; 64] = lowering_sources_sha256(&["fn alpha() {}\n#[cfg(test)]\nmod tests {}\n", "beta"]);
-        const CRLF_AND_DIFFERENT_TESTS: [u8; 64] = lowering_sources_sha256(&[
-            "fn alpha() {}\r\n#[cfg(test)]\r\nmod tests { #[test] fn changed() {} }\r\n",
-            "beta",
-        ]);
-        const UNIX_TEST_MARKER: [u8; 64] =
-            lowering_sources_sha256(&["fn alpha() {}\n#[cfg(all(test, unix))]\nmod tests {}\n", "beta"]);
-        const ATTRIBUTED_TEST_MODULE: [u8; 64] = lowering_sources_sha256(&[
-            "fn alpha() {}\n#[cfg(test)]\n#[allow(dead_code)]\n// trailing module comment\npub(crate) mod tests {}\n",
-            "beta",
-        ]);
-        assert_eq!(
-            std::str::from_utf8(&DIGEST).unwrap(),
-            "50328e04cf612570ede5b3b3038e442dbcf12ecf981295c636b7657e8bcba799",
-        );
-        assert_eq!(DIGEST, CRLF_AND_DIFFERENT_TESTS);
-        assert_eq!(DIGEST, UNIX_TEST_MARKER);
-        assert_eq!(DIGEST, ATTRIBUTED_TEST_MODULE);
-        assert_ne!(DIGEST, lowering_sources_sha256(&["beta", "fn alpha() {}\n"]));
+    #[test]
+    fn test_lowering_sources_sha256_source_boundaries() {
+        assert_ne!(lowering_sources_sha256(&["ab", "cd"]), lowering_sources_sha256(&["cd", "ab"]));
         assert_ne!(lowering_sources_sha256(&["ab", "cd"]), lowering_sources_sha256(&["a", "bcd"]));
-
-        // Test modules at byte offset 0 truncate the entire file to an empty normalized slice.
-        const OFFSET_ZERO_TESTS: [u8; 64] = lowering_sources_sha256(&["#[cfg(test)]\nmod tests {}\n"]);
-        const OFFSET_ZERO_ALL_TESTS: [u8; 64] =
-            lowering_sources_sha256(&["#[cfg(all(test, unix))]\npub mod tests {}\n"]);
-        const OFFSET_ZERO_SUPER_TESTS: [u8; 64] =
-            lowering_sources_sha256(&["#[cfg(test)]\r\npub(super) mod tests;\r\n"]);
-        assert_eq!(OFFSET_ZERO_TESTS, EMPTY_SINGLE_SOURCE);
-        assert_eq!(OFFSET_ZERO_ALL_TESTS, EMPTY_SINGLE_SOURCE);
-        assert_eq!(OFFSET_ZERO_SUPER_TESTS, EMPTY_SINGLE_SOURCE);
-
-        // Non-`mod` items gated by `#[cfg(test)]` at column zero must not truncate subsequent production code.
-        let helper_first = lowering_sources_sha256(&["#[cfg(test)]\nfn helper() {}\npub fn first() {}\n"]);
-        let helper_second = lowering_sources_sha256(&["#[cfg(test)]\nfn helper() {}\npub fn second() {}\n"]);
-        assert_ne!(helper_first, EMPTY_SINGLE_SOURCE);
-        assert_ne!(helper_first, helper_second);
         assert_eq!(
-            helper_first,
-            lowering_sources_sha256(&["#[cfg(test)]\nfn helper() {}\npub fn first() {}\n#[cfg(test)]\nmod tests {}\n"]),
+            &lowering_sources_sha256(&["// β\n"]),
+            b"0569682352b4cc3424857bc241f4227a496904a6b09412e5290b2023cddd7610",
+        );
+    }
+
+    #[test]
+    fn test_lowering_sources_sha256_test_modules() {
+        const EXPECTED: [u8; 64] = lowering_sources_sha256(&["fn alpha() {}\n", "beta"]);
+        const ATTRIBUTED: &str = indoc! {"
+            fn alpha() {}
+            #[cfg(test)]
+            #[allow(dead_code)]
+            // Module comment.
+
+            pub(crate) mod tests {}
+        "};
+        assert_eq!(lowering_sources_sha256(&[ATTRIBUTED, "beta"]), EXPECTED);
+        assert_eq!(
+            lowering_sources_sha256(&[
+                "fn alpha() {}\r\n#[cfg(test)]\r\nmod tests { #[test] fn changed() {} }\r\n",
+                "beta",
+            ]),
+            EXPECTED,
         );
 
-        // Exact SHA-256 vectors across both 55/56/57/64 total framed byte lengths and 55/56/57/64-byte source lengths.
+        // A file containing only a test module still contributes an empty length prefix.
+        let empty = lowering_sources_sha256(&[""]);
+        assert_eq!(lowering_sources_sha256(&["#[cfg(test)]\nmod tests {}\n"]), empty);
+        assert_eq!(lowering_sources_sha256(&["#[cfg(all(test, unix))]\npub mod tests {}\n"]), empty);
+        assert_eq!(lowering_sources_sha256(&["#[cfg(test)]\r\npub(super) mod tests;\r\n"]), empty);
+    }
+
+    #[test]
+    fn test_lowering_sources_sha256_test_attribute_on_other_items() {
+        let source = indoc! {"
+            #[cfg(test)]
+            fn helper() {}
+            mod adapter {
+                #[cfg(test)]
+                mod tests {}
+            }
+        "};
+        assert_production_prefix(source);
+
+        let inline = indoc! {"
+            #[cfg(test)]
+            #[allow(dead_code)] fn helper() {}
+            mod adapter {}
+        "};
+        assert_production_prefix(inline);
+        assert_production_prefix("#[cfg(test)]\rfn helper() {}\nmod adapter {}\n");
+    }
+
+    #[test]
+    fn test_lowering_sources_sha256_module_marker_in_attribute() {
+        let source = indoc! {r##"
+            #[cfg(test)]
+            #[doc = r#"An example [link]
+            mod tests {}
+            "#]
+            fn helper() {}
+        "##};
+        assert_production_prefix(source);
+    }
+
+    #[test]
+    fn test_lowering_sources_sha256_module_markers_in_literals() {
+        let source = indoc! {r##"
+            const QUOTE: char = '"';
+            const BYTE: u8 = b'\"';
+            const TEMPLATE: &str = r#"
+            "quoted"
+            #[cfg(test)]
+            mod tests {}
+            "#;
+            const EXAMPLE: &str = "\"quoted\"
+            #[cfg(all(test, unix))]
+            mod tests {}
+            ";
+        "##};
+        assert_production_prefix(source);
+    }
+
+    #[test]
+    fn test_lowering_sources_sha256_module_markers_in_comments() {
+        let source = indoc! {r#"
+            // A quote " or /* in a line comment has no effect.
+            /* Example with a nested /* comment */
+            #[cfg(test)]
+            mod tests {}
+            */
+        "#};
+        assert_production_prefix(source);
+    }
+
+    #[test]
+    fn test_lowering_sources_sha256_line_endings() {
+        // Normalization crosses block boundaries and preserves the lone carriage return before `z`.
+        let windows =
+            format!("\r\n{}\r\n\r\n{}\rz\r\n#[cfg(test)]\r\nmod tests {{}}\r\n", "x".repeat(95), "y".repeat(95));
+        let unix = format!("\n{}\n\n{}\rz\n", "x".repeat(95), "y".repeat(95));
+        let expected = b"ea59ac35d6bd613b3f5ac53dcdf1ae25061bb16fc30adbdc07b5430a64127ad0";
+        assert_eq!(&lowering_sources_sha256(&[&windows]), expected);
+        assert_eq!(&lowering_sources_sha256(&[&unix]), expected);
+    }
+
+    #[test]
+    fn test_lowering_sources_sha256_padding() {
+        // The eight length bytes count toward the 56-byte padding threshold and the 64-byte block size.
         for (length, expected) in [
             (47, "ddc4cb8e0995775ffec5d70413cc7c93ef28dc8a3838a35e0865d7e672c33164"),
             (48, "4be86d9a7232f339aae69888684d179ecfeac254fdd648dc7b50bfc9cde49b60"),
@@ -1503,24 +1513,10 @@ mod tests {
             (56, "78e11653a609385c6ece8af1dfc47d153465d38198041479cc0fd8400e554195"),
             (57, "c5645f957c505caee5efe43bc3097fdb90b0e2ed082fa6f93dec15c0c18fc624"),
             (64, "2cff2fae54d5818b273a284f6d3e553b27ef73bccdac4ca997fa57912f0dd7eb"),
+            (200, "bf51549bbb8ae92524e5b8a28fd5da1b289868a2849c1c6c1ff0c87408cfdb1b"),
         ] {
-            let source = "a".repeat(length);
-            let digest = lowering_sources_sha256(&[source.as_str()]);
-            assert_eq!(std::str::from_utf8(&digest).unwrap(), expected);
+            let digest = lowering_sources_sha256(&[&"a".repeat(length)]);
+            assert_eq!(str::from_utf8(&digest).unwrap(), expected);
         }
-
-        // Multi-block input exceeding 128 bytes exercises multi-chunk compression and 56-byte padding boundary
-        // handling, including contiguous slice hashing across CRLF boundaries and lone carriage returns.
-        let long = "x".repeat(200);
-        let first = lowering_sources_sha256(&[long.as_str()]);
-        let second = lowering_sources_sha256(&[&format!("{long}\n#[cfg(test)]\nmod ignored {{}}\n")]);
-        assert_ne!(first, second);
-        let with_newline = lowering_sources_sha256(&[&format!("{long}\n")]);
-        assert_eq!(with_newline, second);
-
-        let crlf_multi_block =
-            format!("\r\n{}\r\n\r\n{}\rz\r\n#[cfg(test)]\r\nmod ignored {{}}\r\n", "x".repeat(95), "y".repeat(95));
-        let lf_multi_block = format!("\n{}\n\n{}\rz\n", "x".repeat(95), "y".repeat(95));
-        assert_eq!(lowering_sources_sha256(&[&crlf_multi_block]), lowering_sources_sha256(&[&lf_multi_block]));
     }
 }

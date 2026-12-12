@@ -92,6 +92,11 @@ use crate::validation::{
     RegionRefKernelValidationExtension,
 };
 
+/// Tracer of a kernel body, which [`KernelDefinition::trace`] and [`KernelDefinition::trace_with_prefetch`] pass to
+/// their tracing closures.
+pub type KernelTracer<Extension = NoKernelExtension> =
+    Tracer<TracingContext<ArrayIrValue<Array>, KernelOperation<Extension>>>;
+
 /// Invalid kernel signature or body boundary.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
 pub enum KernelError {
@@ -418,8 +423,6 @@ pub struct KernelCallOperation {
     prefetch_types: Vec<ArrayType>,
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 impl KernelCallOperation {
     /// Creates a call with one mapping coordinate per logical grid axis. Full body validation belongs to
     /// [`KernelDefinition::new`], and constructing metadata alone does not make an executable kernel.
@@ -608,6 +611,26 @@ impl KernelCallOperation {
         &self.parameters
     }
 
+    /// Returns the declared array types of read-only and read-write parameters in declaration order.
+    /// Use [`Self::input_types`] to include the prefetched scalars that follow these inputs.
+    #[inline]
+    pub fn parameter_input_types(&self) -> impl Iterator<Item = &ArrayType> {
+        self.parameters
+            .iter()
+            .filter(|parameter| parameter.access != KernelParameterAccess::WriteOnly)
+            .map(|parameter| &parameter.r#type)
+    }
+
+    /// Returns the declared array types of write-only and read-write parameters in declaration order.
+    /// Use [`Self::output_types_for`] for the result types of a call with placed inputs.
+    #[inline]
+    pub fn parameter_output_types(&self) -> impl Iterator<Item = &ArrayType> {
+        self.parameters
+            .iter()
+            .filter(|parameter| parameter.access != KernelParameterAccess::ReadOnly)
+            .map(|parameter| &parameter.r#type)
+    }
+
     /// Returns each parameter's outer array input and output positions, in declaration order.
     /// Read-write parameters occupy both slots. Scalar prefetch inputs follow the parameter inputs.
     pub fn parameter_slots(&self) -> impl ExactSizeIterator<Item = (Option<usize>, Option<usize>)> {
@@ -669,11 +692,7 @@ impl KernelCallOperation {
     /// a sharding. [`Self::output_types_for`] returns the result types for placed inputs.
     #[inline]
     pub fn output_types(&self) -> Vec<ArrayIrType> {
-        self.parameters
-            .iter()
-            .filter(|parameter| parameter.access != KernelParameterAccess::ReadOnly)
-            .map(|parameter| ArrayIrType::Array(parameter.r#type.clone()))
-            .collect()
+        self.parameter_output_types().cloned().map(ArrayIrType::Array).collect()
     }
 
     /// Returns the result types of this call for the provided actual `input_types`, which may be _placed_. The result
@@ -951,33 +970,11 @@ impl KernelCallOperation {
         Ok(region.validate_kernel_body(&self.boundary_contract())?)
     }
 
-    /// Returns the parameter types that contribute an outer input, before any prefetched scalars.
-    fn parameter_input_types(&self) -> impl Iterator<Item = &ArrayType> {
-        self.parameters
-            .iter()
-            .filter(|parameter| parameter.access != KernelParameterAccess::WriteOnly)
-            .map(|parameter| &parameter.r#type)
-    }
-
-    /// Returns the effect classes of the mapping programs together with those of converting each scalar prefetched
-    /// value to a dimension. These cover every failure that [`Self::specialize_prefetch`] can raise, and
-    /// [`Self::effect_classes`] adds grid and window checks to them.
-    fn mapping_program_effects(&self) -> EffectClasses {
-        let initial = if self.prefetch_types.is_empty() {
-            EffectClasses::NONE
-        } else {
-            EffectClasses::single(EffectClass::OrderedAssertion)
-        };
-        self.parameters
-            .iter()
-            .fold(initial, |classes, parameter| classes.union(parameter.mapping.program().effects().classes()))
-    }
-
-    /// Returns the effect classes of this call itself, which exclude those of its body. `is_verified` states that
-    /// static qualification of the definition of this call has succeeded, which discharges the assertion that the
-    /// call otherwise declares for a qualification that may run out of the staging budget. The assertions of the
-    /// mappings, the scalar prefetch conversions, and the launch grid and window checks remain, because they depend
-    /// on values that qualification does not have.
+    /// Returns the effect classes of this call, which exclude those of its body. `is_verified` states that static
+    /// qualification of the definition of this call has succeeded, which discharges the assertion that the call
+    /// otherwise declares for a qualification that may run out of the staging budget. The assertions of the mappings,
+    /// the scalar prefetch conversions, and the launch grid and window checks remain, because they depend on values
+    /// that qualification does not have.
     pub(crate) fn effect_classes(&self, is_verified: bool) -> EffectClasses {
         // The mappings of every grid point run before its body, after every scalar prefetched value is converted to a
         // dimension, and launch qualification and window evaluation check the grid and every selected window against
@@ -987,7 +984,7 @@ impl KernelCallOperation {
         // first. A consumer with a larger budget can then still find such a failure, so the call keeps an assertion
         // until one verifies it. The body effects reach the call through its attached computation region, and a
         // mapping has no references, so the reference state of the body stays the only state of the call.
-        let classes = self.mapping_program_effects();
+        let classes = self.mapping_program_effect_classes();
         let grid_extents = self.grid.axes().iter().map(|axis| axis.extent().clone()).collect::<Vec<_>>();
         let has_dynamic_grid = grid_extents.iter().any(|extent| matches!(extent, Dimension::Dynamic(_)));
         let has_uncovered_empty_launch = grid_extents.contains(&Dimension::Static(0))
@@ -999,7 +996,6 @@ impl KernelCallOperation {
             .parameters
             .iter()
             .any(|parameter| !parameter.mapping.has_total_windows_for_grid(&grid_extents, parameter.r#type.shape()));
-
         if has_dynamic_grid
             || has_uncovered_empty_launch
             || has_partial_windows
@@ -1009,6 +1005,20 @@ impl KernelCallOperation {
         } else {
             classes
         }
+    }
+
+    /// Returns the effect classes of the mapping programs together with those of converting each scalar prefetched
+    /// value to a dimension. These cover every failure that [`Self::specialize_prefetch`] can raise, and
+    /// [`Self::effect_classes`] adds grid and window checks to them.
+    fn mapping_program_effect_classes(&self) -> EffectClasses {
+        let initial = if self.prefetch_types.is_empty() {
+            EffectClasses::NONE
+        } else {
+            EffectClasses::single(EffectClass::OrderedAssertion)
+        };
+        self.parameters
+            .iter()
+            .fold(initial, |classes, parameter| classes.union(parameter.mapping.program().effects().classes()))
     }
 
     /// Encodes this [`KernelCallOperation`] into its [`KernelCallOperationKey`] semantic key record using `encoder`.
@@ -1120,11 +1130,13 @@ impl Operation for KernelCallOperation {
                  coordinates",
             )));
         }
+
         if !region_interfaces[0].output_types().is_empty() {
             return Err(TypeError::invalid(format!(
                 "`{KERNEL_CALL_OPERATION_NAME}` body must publish results through its declared output references",
             )));
         }
+
         Ok(output_types)
     }
 
@@ -1175,6 +1187,7 @@ impl Operation for KernelCallOperation {
                 .map(|parameter| {
                     let original = parameter.mapping.program();
                     let program = original.rename_type_identities(renaming).map_err(TypeError::custom)?;
+
                     // A renaming from an enclosing program can leave this mapping intact. Mappings have no
                     // nested regions, and only atoms and operation payloads can change under a renaming.
                     if original.atoms() == program.atoms()
@@ -1200,11 +1213,13 @@ impl Operation for KernelCallOperation {
                         })
                 })
                 .collect::<Result<Vec<_>, TypeError>>()?;
+
         let coordinate_types = self
             .coordinate_types
             .iter()
             .map(|coordinate| coordinate.rename_identities(renaming))
             .collect::<Result<Vec<_>, _>>()?;
+
         let prefetch_types = self
             .prefetch_types
             .iter()
@@ -1224,8 +1239,8 @@ impl Operation for KernelCallOperation {
                 operation.field(&format!("prefetch_{index}"), r#type)?;
             }
 
-            // Number identities in encounter order so the rendering preserves shared identities across grid
-            // extents, coordinates, and mapping values without exposing allocation addresses.
+            // Number identities in encounter order so the rendering preserves shared identities across grid extents,
+            // coordinates, and mapping values without exposing allocation addresses.
             let mut indices = HashMap::new();
             let mut identity_bounds = Vec::new();
             let mut occurrences = Vec::new();
@@ -1240,6 +1255,7 @@ impl Operation for KernelCallOperation {
             for identity in self.grid.axes().iter().filter_map(|axis| axis.extent().variable()) {
                 record(identity);
             }
+
             for identity in self.coordinate_types.iter().filter_map(DimensionType::variable) {
                 record(identity);
             }
@@ -1272,6 +1288,7 @@ impl Operation for KernelCallOperation {
                 )?;
                 operation.program(&format!("mapping_{index}"), parameter.mapping.program())?;
             }
+
             Ok(())
         })
     }
@@ -1290,8 +1307,8 @@ impl ReferenceAccessOperation for KernelCallOperation {
         &self,
         input_index: usize,
     ) -> Option<ReferenceAccessDescriptor<'_, ArrayReferenceTransform>> {
-        let _ = input_index;
         // The call takes ordinary arrays at its outer boundary, so it accesses no reference of the enclosing program.
+        let _ = input_index;
         None
     }
 
@@ -1302,8 +1319,9 @@ impl ReferenceAccessOperation for KernelCallOperation {
     ) -> Result<Self, ProgramError> {
         let _ = transforms;
         Err(ProgramError::MalformedProgram(format!(
-            "operation `{}` does not support the requested transforms at input {input_index}",
+            "operation `{}` does not support the requested transforms at input {}",
             self.name(),
+            input_index,
         )))
     }
 }
@@ -1321,11 +1339,12 @@ where
         // Validate the original signature before splitting off the trailing scalar prefetch inputs by position.
         let input_types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
         let output_types = self.infer_output_types(&input_types, &driver.region_interfaces())?;
+
         let residualize = || context.residualize(self.clone(), driver.region_programs(), inputs);
 
         // Specialization executes prefetch conversions and mapping arithmetic. Residualization reports any
         // retained binding error and preserves the order of earlier staged effects. The body stays residual.
-        if self.prefetch_types.is_empty() || !context.can_fold_effects(self.mapping_program_effects()) {
+        if self.prefetch_types.is_empty() || !context.can_fold_effects(self.mapping_program_effect_classes()) {
             return residualize();
         }
 
@@ -1339,6 +1358,7 @@ where
         {
             return residualize();
         }
+
         let values = inputs[remaining..]
             .iter()
             .map(|input| match context.parent().resolve(input.as_known()?).into_constant()? {
@@ -1359,8 +1379,10 @@ where
         let specialized = match definition.specialize_prefetch(&values) {
             Ok(specialized) => specialized,
             Err(error) if context.parent().is_eager() => return Err(ProgramError::custom(error)),
-            // Under a staging parent, a failing assertion in an untaken branch must remain staged.
-            Err(_) => return residualize(),
+            Err(_) => {
+                // Under a staging parent, a failing assertion in an untaken branch must remain staged.
+                return residualize();
+            }
         };
 
         // Dropping the prefetch inputs can change result placement and remove the only assertion that makes a
@@ -1381,34 +1403,11 @@ where
     }
 }
 
-/// Semantic key record of [`KernelCallOperation`], holding unnamed grid axis records and parameter key records in
-/// body input order alongside the grid coordinate and scalar prefetch types.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct KernelCallOperationKey {
-    /// Grid axes in logical order, without their diagnostic names.
-    grid: Vec<SerializedGridAxis>,
-
-    /// Kernel parameters in body input order.
-    parameters: Vec<KernelParameterKey>,
-
-    /// Dimension types of the grid coordinates.
-    coordinates: Vec<SerializedDimension>,
-
-    /// Types of the scalar prefetched inputs.
-    prefetch: Vec<SerializedArrayType>,
-}
-
-/// Tracer of a kernel body, which [`KernelDefinition::trace`] and [`KernelDefinition::trace_with_prefetch`] pass to
-/// their tracing closures.
-pub type KernelTracer<Extension = NoKernelExtension> =
-    Tracer<TracingContext<ArrayIrValue<Array>, KernelOperation<Extension>>>;
-
 /// Immutable simplified body and its validated logical call boundary. Rewrites produce a new [`FlatProgram`] and must
-/// construct a new definition so reference validation cannot remain attached to changed semantics.
-///
-/// This boundary validation does not yet grant execution, because initialization, output coverage, and parallel races
-/// are checked by the kernel execution verifier (i.e., [`VerifiedKernel`](crate::compilation::VerifiedKernel)). The
-/// body remains an ordinary Ryft program, with no adapter dependencies.
+/// construct a new definition so reference validation cannot remain attached to changed semantics. This boundary
+/// validation does not yet grant execution, because initialization, output coverage, and parallel races are checked by
+/// the kernel execution verifier (i.e., [`VerifiedKernel`](crate::compilation::VerifiedKernel)). The body remains an
+/// ordinary Ryft program, with no adapter dependencies.
 #[derive(Clone, Debug)]
 pub struct KernelDefinition<Extension: Operation<Type = ArrayIrType> = NoKernelExtension> {
     /// Full logical call metadata.
@@ -1422,8 +1421,8 @@ pub struct KernelDefinition<Extension: Operation<Type = ArrayIrType> = NoKernelE
 }
 
 impl<Extension: Operation<Type = ArrayIrType>> KernelDefinition<Extension> {
-    /// Simplifies `body` with [`Program::into_simplified`](ryft_core::Program::into_simplified) and validates the
-    /// result and its call interface before retaining either. Simplification removes dead work, which is every
+    /// Simplifies `body` with [`Program::into_simplified`](ryft_core::Program::into_simplified) and validates
+    /// the result and its call interface before retaining either. Simplification removes dead work, which is every
     /// instruction that has no observable consequence and whose results nothing uses, and it keeps observable effects
     /// and their relative order, including reference accesses whose results are unused. The definition holds only the
     /// simplified body, so dead work is neither validated nor reported. Reference constants, reference outputs,
@@ -1436,6 +1435,7 @@ impl<Extension: Operation<Type = ArrayIrType>> KernelDefinition<Extension> {
     /// `shard_map` in the simplified body, [`KernelError::Type`] when the body interface does not match the call
     /// signature, and [`KernelError::Validation`] when [`RegionRefKernelValidationExtension::validate_kernel_body`]
     /// rejects the reference accesses of the simplified body.
+    #[inline]
     pub fn new(
         operation: KernelCallOperation,
         body: FlatProgram<EagerContext<ArrayIrValue<Array>, KernelOperation<Extension>>>,
@@ -1459,11 +1459,11 @@ impl<Extension: Operation<Type = ArrayIrType>> KernelDefinition<Extension> {
         Ok(Self { operation, body, references })
     }
 
-    /// Traces a body through ordinary Ryft staging and validates the finalized program. The closure receives a
-    /// tuple of reference tracers in parameter order and dimension tracers in grid axis order. Stores publish the
-    /// declared outputs. The closure runs once during staging, and runtime branches and loops use canonical staged
-    /// control flow capabilities. Prefetched scalars remain available to mappings. Use [`Self::trace_with_prefetch`]
-    /// when the body also needs to read those scalars.
+    /// Traces a body through ordinary Ryft staging and validates the finalized program. The closure receives a tuple
+    /// of reference tracers in parameter order and dimension tracers in grid axis order. Stores publish the declared
+    /// outputs. The closure runs once during staging, and runtime branches and loops use canonical staged control flow
+    /// capabilities. Prefetched scalars remain available to mappings. Use [`Self::trace_with_prefetch`] when the body
+    /// also needs to read those scalars.
     ///
     /// Foreign tracers, escaped builders, discarded captures, and poisoned operations retain the existing tracing
     /// diagnostics. No partially constructed definition is returned after either tracing or validation fails.
@@ -1472,6 +1472,7 @@ impl<Extension: Operation<Type = ArrayIrType>> KernelDefinition<Extension> {
     ///
     /// Returns [`KernelError::Program`] when tracing or `function` fails, and the errors of [`Self::new`] when the
     /// traced body fails validation.
+    #[inline]
     pub fn trace<F>(operation: KernelCallOperation, function: F) -> Result<Self, KernelError>
     where
         Extension: ReferenceAccessOperation<Type = ArrayIrType, Transform = ArrayReferenceTransform>,
@@ -1480,8 +1481,9 @@ impl<Extension: Operation<Type = ArrayIrType>> KernelDefinition<Extension> {
         Self::trace_with_prefetch(operation, |(references, coordinates, _)| function((references, coordinates)))
     }
 
-    /// Traces references, grid coordinates, and scalar prefetched arrays as three canonical parameter groups.
-    /// Prefetched values remain private arrays in the body until explicit specialization binds their constants.
+    /// Traces references, grid coordinates, and scalar prefetched arrays as three canonical parameter groups (i.e.,
+    /// this is a more general version of [`Self::trace`]). Prefetched values remain private arrays in the body until
+    /// explicit specialization binds their constants.
     ///
     /// # Errors
     ///
@@ -1510,9 +1512,9 @@ impl<Extension: Operation<Type = ArrayIrType>> KernelDefinition<Extension> {
     }
 
     /// Returns this definition with `access` as the declared access of the parameter at `index` and the same body,
-    /// which is validated against the new declaration. This changes the functional signature of the call (refer to
-    /// [`KernelCallOperation`]). For example, a read-write parameter that the body only reads may be declared
-    /// read-only, which removes its result, because that result is its input.
+    /// which is validated against the new declaration. This changes the functional signature of the call. For example,
+    /// a read-write parameter that the body only reads may be declared read-only, which removes its result, because
+    /// that result is its input.
     ///
     /// # Errors
     ///
@@ -1527,40 +1529,43 @@ impl<Extension: Operation<Type = ArrayIrType>> KernelDefinition<Extension> {
             .parameters
             .get_mut(index)
             .ok_or_else(|| TypeError::invalid(format!("`{KERNEL_CALL_OPERATION_NAME}` has no parameter {index}")))?;
+
         // Access changes the outer slots and the body contract, but leaves all mappings and coordinates intact.
         parameter.access = access;
+
         Self::from_simplified_body(operation, self.body.clone())
     }
 
-    /// Returns the logical call metadata.
+    /// Returns the underlying [`KernelCallOperation`].
     #[inline]
     pub fn operation(&self) -> &KernelCallOperation {
         &self.operation
     }
 
-    /// Returns the immutable body program.
+    /// Returns the underlying immutable program that represents the body of this [`KernelDefinition`].
     #[inline]
     pub fn body(&self) -> &FlatProgram<EagerContext<ArrayIrValue<Array>, KernelOperation<Extension>>> {
         &self.body
     }
 
-    /// Returns the reference summary for this exact immutable body.
+    /// Returns the reference summary for this [`KernelDefinition`].
     #[inline]
     pub fn references(&self) -> &KernelReferenceSummary {
         &self.references
     }
 
-    /// Returns the observable effects of one application of this definition, which is the authoritative summary for
-    /// every consumer that decides whether a call may be eliminated, replaced, or reordered (e.g., a pure fallback
-    /// or a backend that builds a custom call). Like the effects of its call, they describe a definition that passes
-    /// [`validate_kernel_call`]. This summary combines the effects of the call itself (refer to
-    /// [`KernelCallOperation`], whose mappings, scalar prefetch conversions, and window checks may fail) with
-    /// those of the body, which is exactly what an enclosing program derives for an instruction that applies the
-    /// call. The reference state of the body is local to the call and appears as [`EffectClass::OrderedState`] without
-    /// an explicit declaration, which lets a backend discharge that state when it replaces the kernel call. A consumer
-    /// that holds a [`VerifiedKernel`](crate::compilation::VerifiedKernel) of this definition uses
-    /// [`VerifiedKernel::effects`](crate::compilation::VerifiedKernel::effects) instead, which excludes the assertion
-    /// that verification discharges.
+    /// Returns the observable effects of one application of this [`KernelDefinition`], which is the authoritative
+    /// summary for every consumer that decides whether a call may be eliminated, replaced, or reordered (e.g., a pure
+    /// fallback or a backend that builds a custom call). Like the effects of its call, they describe a definition that
+    /// passes [`validate_kernel_call`]. This summary combines the effects of the call itself (i.e.,
+    /// [`KernelCallOperation::effects`], whose mappings, scalar prefetch conversions, and window checks may fail) with
+    /// those of the body, which is exactly what an enclosing program derives for an instruction that applies the call.
+    /// The reference state of the body is local to the call and appears as [`EffectClass::OrderedState`] without an
+    /// explicit declaration, which lets a backend discharge that state when it replaces the kernel call. A consumer
+    /// that holds a [`VerifiedKernel`](crate::VerifiedKernel) of this definition uses
+    /// [`VerifiedKernel::effects`](crate::VerifiedKernel::effects) instead, which
+    /// excludes the assertion that verification discharges.
+    #[inline]
     pub fn effects(&self) -> EffectsSummary {
         self.operation.effects().summary().union(self.body.effects())
     }
@@ -1572,6 +1577,7 @@ impl<Extension: Operation<Type = ArrayIrType>> KernelDefinition<Extension> {
     /// # Errors
     ///
     /// Returns the errors of [`KernelCallOperation::specialize_grid`] and the body validation errors of [`Self::new`].
+    #[inline]
     pub fn specialize_grid(&self, extents: &[usize]) -> Result<Self, KernelError>
     where
         Extension: ReferenceAccessOperation<Type = ArrayIrType, Transform = ArrayReferenceTransform>,
@@ -1603,8 +1609,7 @@ impl<Extension: Operation<Type = ArrayIrType>> KernelDefinition<Extension> {
         Self::new(operation, builder.build(outputs, vec![Placeholder; remaining], vec![])?)
     }
 
-    /// Consumes this definition and returns its validated call metadata, immutable body program, and reference
-    /// summary.
+    /// Consumes this definition and returns its validated call metadata, immutable body program, and reference summary.
     #[inline]
     pub fn into_parts(
         self,
@@ -1617,25 +1622,50 @@ impl<Extension: Operation<Type = ArrayIrType>> KernelDefinition<Extension> {
     }
 }
 
+/// Wire representation of [`KernelCallOperation`], including coordinate identities retained by specialization.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SerializedKernelCallOperation {
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    grid: Vec<SerializedGridAxis>,
+
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    parameters: Vec<SerializedKernelParameter>,
+
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    coordinates: Vec<SerializedDimension>,
+
+    #[serde(deserialize_with = "deserialize_bounded_records")]
+    prefetch: Vec<SerializedArrayType>,
+}
+
 /// Wire representation of one [`KernelParameter`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SerializedKernelParameter {
-    /// Serialized type of the full parameter array.
     r#type: SerializedArrayType,
 
-    /// Declared access of the body window.
     access: KernelParameterAccess,
 
-    /// Serialized block mapping program from grid coordinates and scalar prefetches to element starts.
     mapping: SerializedProgram<ArrayIrValue<Array>, ArrayIrOperation<Array>>,
 
-    /// Static shape of the block that each program accesses.
     #[serde(deserialize_with = "deserialize_bounded_records")]
     block_shape: Vec<usize>,
 
-    /// Required handling of a block that crosses the array boundary.
     boundary_policy: BoundaryPolicy,
+}
+
+/// Semantic key record of [`KernelCallOperation`], holding unnamed grid axis records and parameter key records in
+/// body input order alongside the grid coordinate and scalar prefetch types.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct KernelCallOperationKey {
+    grid: Vec<SerializedGridAxis>,
+
+    parameters: Vec<KernelParameterKey>,
+
+    coordinates: Vec<SerializedDimension>,
+
+    prefetch: Vec<SerializedArrayType>,
 }
 
 /// Semantic key record of one [`KernelParameter`]. It parallels [`SerializedKernelParameter`] and holds the semantic
@@ -1658,31 +1688,11 @@ struct KernelParameterKey {
     boundary_policy: BoundaryPolicy,
 }
 
-/// Wire representation of [`KernelCallOperation`], including coordinate identities retained by specialization.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct SerializedKernelCallOperation {
-    /// Grid axes in logical order.
-    #[serde(deserialize_with = "deserialize_bounded_records")]
-    grid: Vec<SerializedGridAxis>,
-
-    /// Kernel parameters in body input order.
-    #[serde(deserialize_with = "deserialize_bounded_records")]
-    parameters: Vec<SerializedKernelParameter>,
-
-    /// Dimension types of the grid coordinates.
-    #[serde(deserialize_with = "deserialize_bounded_records")]
-    coordinates: Vec<SerializedDimension>,
-
-    /// Types of the scalar prefetched inputs.
-    #[serde(deserialize_with = "deserialize_bounded_records")]
-    prefetch: Vec<SerializedArrayType>,
-}
-
 #[cfg(test)]
 mod tests {
     use indoc::{formatdoc, indoc};
     use pretty_assertions::assert_eq;
+
     use ryft_core::programs::serialization::MAXIMUM_SERIALIZED_RECORDS;
     use ryft_core::{
         Add, AddOperation, AssertOperation, AssertionError, AtomId, AxisError, ConditionOperation,
@@ -2744,6 +2754,30 @@ mod tests {
         let parameters = vec![parameter(KernelParameterAccess::ReadOnly), parameter(KernelParameterAccess::WriteOnly)];
         let call = KernelCallOperation::new(Grid::empty(), parameters.clone()).unwrap();
         assert_eq!(call.parameters(), parameters);
+    }
+
+    #[test]
+    fn test_kernel_call_operation_parameter_input_types() {
+        assert_eq!(
+            mixed_call().parameter_input_types().collect::<Vec<_>>(),
+            vec![
+                &ArrayType::new_static(DataType::I32, [2]),
+                &ArrayType::scalar(DataType::F64),
+                &ArrayType::new_static(DataType::F32, [3]),
+            ],
+        );
+    }
+
+    #[test]
+    fn test_kernel_call_operation_parameter_output_types() {
+        assert_eq!(
+            mixed_call().parameter_output_types().collect::<Vec<_>>(),
+            vec![
+                &ArrayType::scalar(DataType::F32),
+                &ArrayType::new_static(DataType::I32, [2]),
+                &ArrayType::new_static(DataType::F32, [3]),
+            ],
+        );
     }
 
     #[test]

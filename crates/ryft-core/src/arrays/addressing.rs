@@ -491,6 +491,20 @@ impl ArrayAddressing {
         write_dimensions(writer, self.r#type.shape().dimensions(), &mut flat_index, &mut write_element_fn)
     }
 
+    /// Allocates zero-filled storage, including holes and padding. A layout can describe a span that fits in
+    /// [`usize`] but exceeds the maximum byte capacity of a host [`Vec`]. Reject such a span before allocation.
+    pub(crate) fn allocate_storage(&self) -> Result<Vec<u8>, ProgramError> {
+        let bytes = self.storage_byte_len();
+        if bytes > isize::MAX as usize {
+            return Err(TypeError::invalid(format!(
+                "array type `{}` requires more storage bytes than the host can allocate",
+                self.r#type,
+            ))
+            .into());
+        }
+        Ok(vec![0; bytes])
+    }
+
     /// Returns the checked logical payload byte length, rejecting static element counts or byte lengths
     /// that do not fit in [`usize`].
     fn logical_byte_len_checked(&self) -> Result<usize, ProgramError> {
@@ -1034,6 +1048,23 @@ mod tests {
                     "array type `{overflowing_element_count}` requires more bytes than can be represented",
                 ),
         ));
+    }
+
+    #[test]
+    fn test_array_addressing_allocate_storage() {
+        let vector = ArrayType::new_static(DataType::U8, [2]);
+        let strided = vector.clone().with_layout(Layout::Strided(StridedLayout::new(vec![2])));
+        assert_eq!(ArrayAddressing::new(strided).unwrap().allocate_storage(), Ok(vec![0; 3]));
+
+        let oversized = vector.with_layout(Layout::Strided(StridedLayout::new(vec![isize::MAX])));
+        let addressing = ArrayAddressing::new(oversized.clone()).unwrap();
+        assert_eq!(addressing.storage_byte_len(), isize::MAX as usize + 1);
+        assert_eq!(
+            addressing.allocate_storage(),
+            Err(ProgramError::Type(TypeError::invalid(format!(
+                "array type `{oversized}` requires more storage bytes than the host can allocate",
+            )))),
+        );
     }
 
     #[test]

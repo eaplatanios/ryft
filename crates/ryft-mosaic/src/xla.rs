@@ -12,8 +12,8 @@
 //! extension operations can be staged with [`ryft_xla::stage_kernel`] and compiled through a binding made with
 //! [`ryft_xla::KernelCompilerBinding::new_with_extensions`] for that family.
 
-use ryft_core::{CustomCallOperation, EffectClass, ProgramError, Typed};
-use ryft_kernels::{KernelExtension, KernelParameterAccess, VerifiedKernel};
+use ryft_core::{CustomCallOperation, EffectClass, ProgramError};
+use ryft_kernels::{KernelExtension, VerifiedKernel};
 use ryft_xla::kernels::dense_memory_layouts;
 use ryft_xla::{
     KernelCallError, KernelCustomCallAdapter, KernelExecutionFacts, KernelExtension as XlaKernelExtension, KernelTarget,
@@ -54,38 +54,17 @@ impl<Extension: KernelExtension> KernelCustomCallAdapter<CompiledKernel, Extensi
                     .to_owned(),
             });
         }
-        let inputs = logical
-            .parameters()
-            .iter()
-            .filter(|parameter| parameter.access() != KernelParameterAccess::WriteOnly)
-            .map(|parameter| parameter.r#type().into_owned())
-            .collect::<Vec<_>>();
-        let outputs = logical
-            .parameters()
-            .iter()
-            .filter(|parameter| parameter.access() != KernelParameterAccess::ReadOnly)
-            .map(|parameter| parameter.r#type().into_owned())
-            .collect::<Vec<_>>();
-        let arguments = inputs.iter().chain(&outputs).cloned().collect::<Vec<_>>();
-        let mut input_index = 0;
+        let inputs = logical.parameter_input_types().cloned().collect::<Vec<_>>();
+        let outputs = logical.parameter_output_types().cloned().collect::<Vec<_>>();
         let has_assertion = kernel.definition().body().effects().classes().contains(EffectClass::OrderedAssertion);
-        let mut output_index = inputs.len() + usize::from(has_assertion);
-        let slots = logical
-            .parameters()
-            .iter()
-            .map(|parameter| {
-                let slot =
-                    if parameter.access() == KernelParameterAccess::ReadOnly { input_index } else { output_index };
-                if parameter.access() != KernelParameterAccess::WriteOnly {
-                    input_index += 1;
-                }
-                if parameter.access() != KernelParameterAccess::ReadOnly {
-                    output_index += 1;
-                }
-                slot
-            })
-            .collect::<Vec<_>>();
-        if output.argument_types() != arguments || output.parameter_slots() != slots {
+        let output_offset = inputs.len() + usize::from(has_assertion);
+        let slots = logical.parameter_slots().map(|(input, output)| match output {
+            Some(index) => output_offset + index,
+            None => input.unwrap(),
+        });
+        if output.argument_types().iter().ne(inputs.iter().chain(&outputs))
+            || output.parameter_slots().iter().copied().ne(slots)
+        {
             return Err(KernelCallError::Invalid {
                 message: "mosaic GPU host-buffer ABI differs from the logical kernel boundary".to_owned(),
             });

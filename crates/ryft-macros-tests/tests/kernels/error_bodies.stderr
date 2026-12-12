@@ -1,4 +1,4 @@
-error: unsupported kernel expression; control flow requires staged lowering and cannot execute as host Rust
+error: kernel loops require a bounded half-open range
  --> tests/kernels/error_bodies.rs:5:5
   |
 5 | /     loop {
@@ -83,3 +83,15 @@ error: kernel locals cannot shadow an existing binding
     |
 113 |     let source = second;
     |         ^^^^^^
+
+error: unknown kernel binding `value`
+   --> tests/kernels/error_bodies.rs:122:18
+    |
+122 |     output.store(value);
+    |                  ^^^^^
+
+error: unknown kernel binding `missing`
+   --> tests/kernels/error_bodies.rs:127:5
+    |
+127 |     missing = 1;
+    |     ^^^^^^^

@@ -379,9 +379,7 @@ impl<Extension: PortableKernelExtension> CompiledKernel<Extension> {
             (_, Some(actual)) => return Err(KernelCallError::UnsupportedEffect { effect: actual }),
         }
         let logical = kernel.definition().operation();
-        let expected = logical.output_types();
-        let actual = custom_call.output_types().iter().cloned().map(Type::Array).collect::<Vec<_>>();
-        if actual != expected {
+        if custom_call.output_types().iter().ne(logical.parameter_output_types()) {
             return Err(KernelCallError::Invalid {
                 message: "compiler output types differ from the logical kernel outputs".to_owned(),
             });
@@ -436,11 +434,7 @@ impl<Extension: PortableKernelExtension> CompiledKernel<Extension> {
         if !provenance.is_empty() {
             custom_call = custom_call.with_attribute(KERNEL_PROVENANCE_ATTRIBUTE, serde_json::to_string(&provenance)?);
         }
-        let input_types = logical
-            .input_types()
-            .iter()
-            .map(|value| <&ArrayType>::try_from(value).cloned())
-            .collect::<Result<Vec<_>, _>>()?;
+        let input_types = logical.parameter_input_types().cloned().collect::<Vec<_>>();
         custom_call.infer_output_types(&input_types, &[])?;
         Ok(Self { definition: kernel.definition().clone(), custom_call })
     }

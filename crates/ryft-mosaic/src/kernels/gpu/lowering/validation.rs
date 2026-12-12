@@ -6,7 +6,7 @@ use ryft_core::{
     ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArrayType, AtomId, DataType,
     InstructionId, Memory, Operation, RegionId, Typed, ValueId,
 };
-use ryft_kernels::{KernelExtension, KernelOperation, KernelParameterAccess, KernelSchedule, VerifiedKernel};
+use ryft_kernels::{KernelExtension, KernelOperation, KernelSchedule, VerifiedKernel};
 
 use crate::kernels::gpu::lowering::memory::{TmaCopyPlan, plan as plan_tma_copies};
 use crate::kernels::gpu::{Error, GpuOperation, Mma, Options, Target, TmemOperation};
@@ -83,19 +83,9 @@ impl Plan {
             });
         }
         let grid_extents = logical.grid().static_extents().unwrap();
-        let inputs = logical
-            .parameters()
-            .iter()
-            .filter(|parameter| parameter.access() != KernelParameterAccess::WriteOnly)
-            .map(|parameter| parameter.r#type().into_owned())
-            .collect::<Vec<_>>();
-        let outputs = logical
-            .parameters()
-            .iter()
-            .filter(|parameter| parameter.access() != KernelParameterAccess::ReadOnly)
-            .map(|parameter| parameter.r#type().into_owned())
-            .collect::<Vec<_>>();
-        let argument_types = inputs.iter().chain(&outputs).cloned().collect::<Vec<_>>();
+        let mut argument_types = logical.parameter_input_types().cloned().collect::<Vec<_>>();
+        let input_count = argument_types.len();
+        argument_types.extend(logical.parameter_output_types().cloned());
         if argument_types.len() > i32::MAX as usize {
             return Err(Error::Invalid {
                 message: "native buffer argument count exceeds the signed index range".to_owned(),
@@ -104,20 +94,11 @@ impl Plan {
         for r#type in &argument_types {
             checked_array(r#type)?;
         }
-        let mut input = 0;
-        let mut output = inputs.len();
         let parameter_slots = logical
-            .parameters()
-            .iter()
-            .map(|parameter| {
-                let slot = if parameter.access() == KernelParameterAccess::ReadOnly { input } else { output };
-                if parameter.access() != KernelParameterAccess::WriteOnly {
-                    input += 1;
-                }
-                if parameter.access() != KernelParameterAccess::ReadOnly {
-                    output += 1;
-                }
-                slot
+            .parameter_slots()
+            .map(|(input, output)| match output {
+                Some(index) => input_count + index,
+                None => input.unwrap(),
             })
             .collect();
         let body = kernel.definition().body();
@@ -559,8 +540,8 @@ mod tests {
     };
     use ryft_kernels::{
         AsyncCopyOperation, BlockMapping, BoundaryPolicy, Grid, GridAxis, GridExecution, KernelCallOperation,
-        KernelDefinition, KernelInitializationError, KernelParameter, ScratchOperation, WaitOperation,
-        whole_array_parameter,
+        KernelDefinition, KernelInitializationError, KernelParameter, KernelParameterAccess, ScratchOperation,
+        WaitOperation, whole_array_parameter,
     };
 
     use super::*;
