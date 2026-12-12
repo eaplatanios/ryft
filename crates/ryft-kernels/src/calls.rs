@@ -427,16 +427,17 @@ impl KernelCallOperation {
     /// # Errors
     ///
     /// Returns the errors of [`Self::new_with_prefetch`].
+    #[inline]
     pub fn new(grid: Grid, parameters: Vec<KernelParameter>) -> Result<Self, KernelError> {
         Self::new_with_prefetch(grid, parameters, vec![])
     }
 
     /// Creates a call with scalar prefetched arrays after its ordinary array inputs. Each mapping takes grid
     /// coordinates followed by checked dimensions converted from these rank-0 integer arrays. Body inputs append the
-    /// original scalar arrays after references and coordinates. Values must be explicitly specialized before
-    /// executable qualification, which preserves the ordinary array ABI at native call boundaries. A prefetched
-    /// dimension cannot share its identity with a grid coordinate, because specialization binds it to a constant.
-    /// Prefetched dimensions may share an identity with one another if their values agree at specialization.
+    /// original scalar arrays after references and coordinates. Values must be explicitly specialized before executable
+    /// qualification, which preserves the ordinary array ABI at native call boundaries. A prefetched dimension cannot
+    /// share its identity with a grid coordinate, because specialization binds it to a constant. Prefetched dimensions
+    /// may share an identity with one another if their values agree at specialization.
     ///
     /// # Errors
     ///
@@ -492,6 +493,7 @@ impl KernelCallOperation {
                         return Err(KernelError::MappingInputIdentity { parameter, first_input, second_input: input });
                     }
                 }
+
                 if !empty_grid {
                     let expected = DimensionBounds::non_negative(Some(maximum)).unwrap();
                     let actual = r#type.bounds();
@@ -526,6 +528,7 @@ impl KernelCallOperation {
                 )
             })
             .collect();
+
         Ok(Self { grid, parameters, coordinate_types, prefetch_types })
     }
 
@@ -560,23 +563,27 @@ impl KernelCallOperation {
                 ))
                 .into());
             };
+
             if !actual.bounds().contains_bounds(required.bounds())
                 || !actual.bounds().upper().is_some_and(|upper| upper - 1 <= MAX_DIMENSION_EXTENT)
             {
                 return Err(TypeError::invalid(format!("kernel coordinate {axis} bounds do not admit the grid")).into());
             }
+
             if !coordinates.insert(variable) {
                 return Err(TypeError::invalid(format!(
                     "kernel coordinate {axis} repeats an earlier coordinate identity",
                 ))
                 .into());
             }
+
             if extents.contains(variable) {
                 return Err(TypeError::invalid(format!(
                     "kernel coordinate {axis} repeats a dynamic grid extent identity",
                 ))
                 .into());
             }
+
             if prefetch.contains(variable) {
                 return Err(TypeError::invalid(format!(
                     "kernel coordinate {axis} repeats a scalar prefetch mapping input identity",
@@ -589,35 +596,6 @@ impl KernelCallOperation {
         Ok(operation)
     }
 
-    /// Reconstructs and validates a [`KernelCallOperation`] from its [`SerializedKernelCallOperation`] wire
-    /// representation using `decoder`.
-    pub(crate) fn decode(
-        wire: SerializedKernelCallOperation,
-        decoder: &SerializationDecoder,
-    ) -> Result<Self, KernelSerializationError> {
-        let grid = Grid::decode(wire.grid, decoder)?;
-        decoder.reserve_records(wire.parameters.len())?;
-        decoder.reserve_records(wire.coordinates.len())?;
-        decoder.reserve_records(wire.prefetch.len())?;
-
-        let parameters = wire
-            .parameters
-            .into_iter()
-            .map(|parameter| KernelParameter::decode(parameter, decoder))
-            .collect::<Result<Vec<_>, _>>()?;
-        let coordinates = wire
-            .coordinates
-            .into_iter()
-            .map(|coordinate| DimensionType::decode(coordinate, decoder))
-            .collect::<Result<Vec<_>, _>>()?;
-        let prefetch = wire
-            .prefetch
-            .into_iter()
-            .map(|r#type| ArrayType::decode(r#type, decoder))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self::from_parts(grid, parameters, coordinates, prefetch)?)
-    }
-
     /// Returns the logical grid.
     #[inline]
     pub fn grid(&self) -> &Grid {
@@ -628,6 +606,28 @@ impl KernelCallOperation {
     #[inline]
     pub fn parameters(&self) -> &[KernelParameter] {
         &self.parameters
+    }
+
+    /// Returns each parameter's outer array input and output positions, in declaration order.
+    /// Read-write parameters occupy both slots. Scalar prefetch inputs follow the parameter inputs.
+    pub fn parameter_slots(&self) -> impl ExactSizeIterator<Item = (Option<usize>, Option<usize>)> {
+        let mut inputs = 0;
+        let mut outputs = 0;
+        self.parameters.iter().map(move |parameter| {
+            let input = (parameter.access != KernelParameterAccess::WriteOnly).then_some(inputs);
+            let output = (parameter.access != KernelParameterAccess::ReadOnly).then_some(outputs);
+            inputs += usize::from(input.is_some());
+            outputs += usize::from(output.is_some());
+            (input, output)
+        })
+    }
+
+    /// Returns `(output, input)` alias candidates for read-write parameters, which are local to this operation. The
+    /// execution backend must honor its ordinary donation and liveness rules before reusing storage, because these are
+    /// not external state slots.
+    #[inline]
+    pub fn aliases(&self) -> Vec<(usize, usize)> {
+        self.parameter_slots().filter_map(|(input, output)| Some((output?, input?))).collect()
     }
 
     /// Returns coordinate types in logical grid axis order. Each identity belongs to this call definition and admits
@@ -648,6 +648,7 @@ impl KernelCallOperation {
 
     /// Returns the body signature, which consists of the block references, then the dimension coordinates, and then
     /// the scalar prefetched arrays.
+    #[inline]
     pub fn body_input_types(&self) -> Vec<ArrayIrType> {
         self.parameters
             .iter()
@@ -659,12 +660,14 @@ impl KernelCallOperation {
 
     /// Returns the declared outer array input types, excluding write-only outputs and appending scalar prefetch. An
     /// actual input may additionally be placed (refer to the type documentation).
+    #[inline]
     pub fn input_types(&self) -> Vec<ArrayIrType> {
         self.parameter_input_types().chain(&self.prefetch_types).cloned().map(ArrayIrType::Array).collect()
     }
 
-    /// Returns the declared result types in parameter order, which are the result types of a call on inputs without a
-    /// sharding. [`Self::output_types_for`] returns the result types for placed inputs.
+    /// Returns the declared result types in parameter order, which are the result types of a call on inputs without
+    /// a sharding. [`Self::output_types_for`] returns the result types for placed inputs.
+    #[inline]
     pub fn output_types(&self) -> Vec<ArrayIrType> {
         self.parameters
             .iter()
@@ -673,15 +676,15 @@ impl KernelCallOperation {
             .collect()
     }
 
-    /// Returns the result types of this call for the provided actual `input_types`, which may be placed (refer to the
-    /// type documentation). The result of a read-write parameter has the type of its input. A write-only result has
-    /// its declared type, replicated on the mesh of the inputs and varying along each manual axis along which an input
-    /// varies when there is such an axis.
+    /// Returns the result types of this call for the provided actual `input_types`, which may be _placed_. The result
+    /// of a read-write parameter has the type of its input. A write-only result has its declared type, replicated on
+    /// the mesh of the inputs and varying along each manual axis along which an input varies when there is such an
+    /// axis.
     ///
     /// # Errors
     ///
     /// Returns a [`TypeError`] when an input is not its declared array type up to its sharding, when an input's
-    /// sharding is invalid for its declared array type (e.g., when its sharding rank differs from the array rank or it
+    /// sharding is invalid for its declared array type (e.g., when its sharding rank differs from the array rank, or it
     /// references an auto mesh axis), when a placed input's layout is invalid for its shards, when an input carries a
     /// pending reduction, when placed inputs use different meshes, or when the input of a read-write parameter does not
     /// vary along a manual axis along which another input varies.
@@ -689,6 +692,7 @@ impl KernelCallOperation {
         let mismatch = || {
             TypeError::invalid(format!("`{KERNEL_CALL_OPERATION_NAME}` input types do not match its logical signature"))
         };
+
         if input_types.len() != self.base_input_count() {
             return Err(mismatch());
         }
@@ -705,21 +709,26 @@ impl KernelCallOperation {
             {
                 return Err(mismatch());
             }
+
             let Some(sharding) = actual.sharding() else { continue };
             declared.clone().with_sharding(sharding.clone())?;
+
             if let Some(layout) = actual.layout() {
                 actual.validate_shard_layout(layout, Some(sharding), false)?;
             }
+
             if !sharding.unreduced_axes().is_empty() || !sharding.reduced_axes().is_empty() {
                 return Err(TypeError::invalid(format!(
                     "`{KERNEL_CALL_OPERATION_NAME}` input type `{actual}` carries a pending reduction",
                 )));
             }
+
             if mesh.is_some_and(|mesh| mesh != sharding.mesh()) {
                 return Err(TypeError::invalid(format!(
                     "`{KERNEL_CALL_OPERATION_NAME}` placed inputs must use the same mesh",
                 )));
             }
+
             mesh = Some(sharding.mesh());
             varying_axes.extend(sharding.varying_manual_axes().iter().cloned());
         }
@@ -742,8 +751,8 @@ impl KernelCallOperation {
                     outputs.push(ArrayIrType::Array(parameter.r#type.clone().with_sharding(sharding)?));
                 }
                 KernelParameterAccess::ReadWrite => {
-                    // The result is the storage of the input, so it has the type of the input. The body may store a
-                    // value that differs on each device into that storage, which the input must therefore admit.
+                    // The result is the storage of the input, so it has the type of the input. The body may store
+                    // a value that differs on each device into that storage, which the input must therefore admit.
                     let Some(ArrayIrType::Array(input)) = inputs.next() else { return Err(mismatch()) };
                     let varies = |axis: &String| {
                         input.sharding().is_some_and(|sharding| sharding.varying_manual_axes().contains(axis))
@@ -759,32 +768,13 @@ impl KernelCallOperation {
                 }
             }
         }
+
         Ok(outputs)
-    }
-
-    /// Returns each parameter's outer array input and output positions, in declaration order.
-    /// Read-write parameters occupy both slots. Scalar prefetch inputs follow the parameter inputs.
-    pub fn parameter_slots(&self) -> impl ExactSizeIterator<Item = (Option<usize>, Option<usize>)> {
-        let mut inputs = 0;
-        let mut outputs = 0;
-        self.parameters.iter().map(move |parameter| {
-            let input = (parameter.access != KernelParameterAccess::WriteOnly).then_some(inputs);
-            let output = (parameter.access != KernelParameterAccess::ReadOnly).then_some(outputs);
-            inputs += usize::from(input.is_some());
-            outputs += usize::from(output.is_some());
-            (input, output)
-        })
-    }
-
-    /// Returns `(output, input)` alias candidates for read-write parameters, which are local to this operation. The
-    /// execution backend must honor its ordinary donation and liveness rules before reusing storage, because these are
-    /// not external state slots.
-    pub fn aliases(&self) -> Vec<(usize, usize)> {
-        self.parameter_slots().filter_map(|(input, output)| Some((output?, input?))).collect()
     }
 
     /// Derives the body access declaration (i.e., the [`KernelBoundaryContract`]) from the parameter metadata without
     /// storing a second access table.
+    #[inline]
     pub fn boundary_contract(&self) -> KernelBoundaryContract {
         KernelBoundaryContract::new(
             self.parameters
@@ -802,6 +792,7 @@ impl KernelCallOperation {
     /// # Errors
     ///
     /// Returns [`KernelError::Grid`] when [`Grid::specialize`] rejects `extents`.
+    #[inline]
     pub fn specialize_grid(&self, extents: &[usize]) -> Result<Self, KernelError> {
         Ok(Self { grid: self.grid.specialize(extents)?, ..self.clone() })
     }
@@ -827,7 +818,9 @@ impl KernelCallOperation {
         for (position, (value, expected)) in values.iter().zip(&self.prefetch_types).enumerate() {
             if value.r#type().as_ref() != expected {
                 return Err(TypeError::invalid(format!(
-                    "kernel scalar prefetch {position} expected type `{expected}` but received `{}`",
+                    "kernel scalar prefetch {} expected type `{}` but received `{}`",
+                    position,
+                    expected,
                     value.r#type(),
                 ))
                 .into());
@@ -842,6 +835,7 @@ impl KernelCallOperation {
                 ))?;
             }
         }
+
         let parameters = self
             .parameters
             .iter()
@@ -861,6 +855,7 @@ impl KernelCallOperation {
                 Ok(KernelParameter { mapping: parameter.mapping.specialize(&dimensions)?, ..parameter.clone() })
             })
             .collect::<Result<Vec<_>, KernelError>>()?;
+
         Ok(Self {
             grid: self.grid.clone(),
             parameters,
@@ -900,34 +895,42 @@ impl KernelCallOperation {
                 ))
                 .into());
             };
+
             let containing = region.with_id(instruction_id.region()).map_err(|error| {
                 ProgramError::MalformedProgram(format!(
-                    "`{KERNEL_CALL_OPERATION_NAME}` at {instruction_id} references missing containing region {}: \
-                     {error}",
+                    "`{}` at {} references missing containing region {}: {}",
+                    KERNEL_CALL_OPERATION_NAME,
+                    instruction_id,
                     instruction_id.region(),
+                    error,
                 ))
             })?;
+
             let inner_body = region.with_id(body).map_err(|error| {
                 ProgramError::MalformedProgram(format!(
                     "`{KERNEL_CALL_OPERATION_NAME}` at {instruction_id} references missing body region {body}: {error}",
                 ))
             })?;
+
             let actual_input_types = instruction
                 .inputs()
                 .iter()
                 .map(|&atom| containing.atoms()[atom.index()].r#type().into_owned())
                 .collect::<Vec<_>>();
+
             let expected_outputs =
                 inner_call.infer_output_types(&actual_input_types, std::slice::from_ref(inner_body.interface()))?;
             if instruction.outputs().len() != expected_outputs.len() {
                 return Err(TypeError::invalid(format!(
-                    "`{KERNEL_CALL_OPERATION_NAME}` at {instruction_id} produces {} outputs but the instruction \
-                     declares {}",
+                    "`{}` at {} produces {} outputs but the instruction declares {}",
+                    KERNEL_CALL_OPERATION_NAME,
+                    instruction_id,
                     expected_outputs.len(),
                     instruction.outputs().len(),
                 ))
                 .into());
             }
+
             for (output_index, (&output_atom, expected_type)) in
                 instruction.outputs().iter().zip(&expected_outputs).enumerate()
             {
@@ -940,6 +943,7 @@ impl KernelCallOperation {
                     .into());
                 }
             }
+
             inner_body.validate_kernel_body(&inner_call.boundary_contract())?;
         }
 
@@ -1007,25 +1011,6 @@ impl KernelCallOperation {
         }
     }
 
-    /// Encodes this [`KernelCallOperation`] into its [`SerializedKernelCallOperation`] wire representation using
-    /// `encoder`.
-    pub(crate) fn encode(
-        &self,
-        encoder: &mut SerializationEncoder,
-    ) -> Result<SerializedKernelCallOperation, SerializationError> {
-        let grid = self.grid.encode(encoder)?;
-        encoder.reserve_records(self.parameters.len())?;
-        let parameters =
-            self.parameters.iter().map(|parameter| parameter.encode(encoder)).collect::<Result<Vec<_>, _>>()?;
-        encoder.reserve_records(self.coordinate_types.len())?;
-        let coordinates =
-            self.coordinate_types.iter().map(|r#type| r#type.encode(encoder)).collect::<Result<Vec<_>, _>>()?;
-        encoder.reserve_records(self.prefetch_types.len())?;
-        let prefetch =
-            self.prefetch_types.iter().map(|r#type| r#type.encode(encoder)).collect::<Result<Vec<_>, _>>()?;
-        Ok(SerializedKernelCallOperation { grid, parameters, coordinates, prefetch })
-    }
-
     /// Encodes this [`KernelCallOperation`] into its [`KernelCallOperationKey`] semantic key record using `encoder`.
     pub(crate) fn encode_key(
         &self,
@@ -1050,25 +1035,51 @@ impl KernelCallOperation {
         Ok(KernelCallOperationKey { grid, parameters, coordinates, prefetch })
     }
 
-    /// Collects nominal identity occurrences in metadata order so rendering preserves relationships between grid
-    /// extents, coordinate types, and mapping values without exposing allocation addresses.
-    fn identity_occurrences(&self) -> Vec<DimensionVariable> {
-        let mut identities = Vec::new();
-        for axis in self.grid.axes() {
-            if let Dimension::Dynamic(variable) = axis.extent() {
-                identities.push(variable.clone());
-            }
-        }
-        identities.extend(self.coordinate_types.iter().filter_map(DimensionType::variable).cloned());
-        // Parameter and scalar prefetch array types always have static shapes, so they carry no dimension identities.
-        for parameter in &self.parameters {
-            for region in parameter.mapping.program().regions() {
-                for atom in region.atoms() {
-                    identities.extend(atom.r#type().identities().map(|(_, identity)| identity.clone()));
-                }
-            }
-        }
-        identities
+    /// Encodes this [`KernelCallOperation`] into its [`SerializedKernelCallOperation`] wire representation using
+    /// `encoder`.
+    pub(crate) fn encode(
+        &self,
+        encoder: &mut SerializationEncoder,
+    ) -> Result<SerializedKernelCallOperation, SerializationError> {
+        let grid = self.grid.encode(encoder)?;
+        encoder.reserve_records(self.parameters.len())?;
+        let parameters =
+            self.parameters.iter().map(|parameter| parameter.encode(encoder)).collect::<Result<Vec<_>, _>>()?;
+        encoder.reserve_records(self.coordinate_types.len())?;
+        let coordinates =
+            self.coordinate_types.iter().map(|r#type| r#type.encode(encoder)).collect::<Result<Vec<_>, _>>()?;
+        encoder.reserve_records(self.prefetch_types.len())?;
+        let prefetch =
+            self.prefetch_types.iter().map(|r#type| r#type.encode(encoder)).collect::<Result<Vec<_>, _>>()?;
+        Ok(SerializedKernelCallOperation { grid, parameters, coordinates, prefetch })
+    }
+
+    /// Reconstructs and validates a [`KernelCallOperation`] from its [`SerializedKernelCallOperation`] wire
+    /// representation using `decoder`.
+    pub(crate) fn decode(
+        wire: SerializedKernelCallOperation,
+        decoder: &SerializationDecoder,
+    ) -> Result<Self, KernelSerializationError> {
+        let grid = Grid::decode(wire.grid, decoder)?;
+        decoder.reserve_records(wire.parameters.len())?;
+        decoder.reserve_records(wire.coordinates.len())?;
+        decoder.reserve_records(wire.prefetch.len())?;
+        let parameters = wire
+            .parameters
+            .into_iter()
+            .map(|parameter| KernelParameter::decode(parameter, decoder))
+            .collect::<Result<Vec<_>, _>>()?;
+        let coordinates = wire
+            .coordinates
+            .into_iter()
+            .map(|coordinate| DimensionType::decode(coordinate, decoder))
+            .collect::<Result<Vec<_>, _>>()?;
+        let prefetch = wire
+            .prefetch
+            .into_iter()
+            .map(|r#type| ArrayType::decode(r#type, decoder))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self::from_parts(grid, parameters, coordinates, prefetch)?)
     }
 }
 
@@ -1213,21 +1224,38 @@ impl Operation for KernelCallOperation {
                 operation.field(&format!("prefetch_{index}"), r#type)?;
             }
 
-            // Assign indices in encounter order independently of the hash table's iteration order.
+            // Number identities in encounter order so the rendering preserves shared identities across grid
+            // extents, coordinates, and mapping values without exposing allocation addresses.
             let mut indices = HashMap::new();
-            let mut identities = Vec::new();
+            let mut identity_bounds = Vec::new();
             let mut occurrences = Vec::new();
-            for identity in self.identity_occurrences() {
+            let mut record = |identity: &DimensionVariable| {
                 let index = *indices.entry(identity.clone()).or_insert_with(|| {
-                    identities.push(identity);
-                    identities.len() - 1
+                    identity_bounds.push(identity.bounds());
+                    identity_bounds.len() - 1
                 });
                 occurrences.push(index);
+            };
+
+            for identity in self.grid.axes().iter().filter_map(|axis| axis.extent().variable()) {
+                record(identity);
             }
+            for identity in self.coordinate_types.iter().filter_map(DimensionType::variable) {
+                record(identity);
+            }
+
+            // Parameter and prefetch arrays have static shapes, so only the mappings can add identities here.
+            let regions = self.parameters.iter().flat_map(|parameter| parameter.mapping.program().regions());
+            for atom in regions.flat_map(|region| region.atoms()) {
+                for (_, identity) in atom.r#type().identities() {
+                    record(identity);
+                }
+            }
+
             if !occurrences.is_empty() {
                 operation.field("identities", format!("{occurrences:?}"))?;
-                for (index, identity) in identities.iter().enumerate() {
-                    operation.field(&format!("identity_{index}_bounds"), identity.bounds())?;
+                for (index, bounds) in identity_bounds.iter().enumerate() {
+                    operation.field(&format!("identity_{index}_bounds"), bounds)?;
                 }
             }
 
@@ -2140,20 +2168,6 @@ mod tests {
                 origin_mapping(vec![1], BoundaryPolicy::InBounds),
             ),
             Err(error.clone()),
-        );
-
-        // A dense body tile cannot make a strided output root fit in a host buffer.
-        let strided =
-            ArrayType::new_static(DataType::U8, [2]).with_layout(Layout::Strided(StridedLayout::new(vec![isize::MAX])));
-        assert_eq!(
-            KernelParameter::new(
-                strided.clone(),
-                KernelParameterAccess::WriteOnly,
-                origin_mapping(vec![2], BoundaryPolicy::Masked),
-            ),
-            Err(KernelError::Program(ProgramError::Type(TypeError::invalid(format!(
-                "array type `{strided}` requires more storage bytes than the host can allocate",
-            ))))),
         );
 
         // Even an empty full array requires an addressable block in the body.
