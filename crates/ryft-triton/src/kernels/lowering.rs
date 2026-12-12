@@ -279,7 +279,7 @@ pub(super) fn lower<'c, 't>(
     if !call.prefetch_types().is_empty() {
         return Err(unsupported("kernel_call", "scalar prefetch must be specialized before Triton compilation"));
     }
-    if kernel.boundary_effects().contains(EffectClass::OrderedAssertion) {
+    if kernel.call_effect_classes().contains(EffectClass::OrderedAssertion) {
         return Err(unsupported(
             "kernel_call",
             "runtime checks in grid or block mappings require native failure propagation",
@@ -4569,7 +4569,7 @@ mod tests {
             })
             .unwrap();
             let verified = definition.verify().unwrap();
-            assert_eq!(verified.boundary_effects(), EffectClasses::single(EffectClass::OrderedAssertion));
+            assert_eq!(verified.call_effect_classes(), EffectClasses::single(EffectClass::OrderedAssertion));
             assert_eq!(definition.body().effects().classes().contains(EffectClass::OrderedAssertion), body_assertion,);
             assert_eq!(
                 rejection(&definition),

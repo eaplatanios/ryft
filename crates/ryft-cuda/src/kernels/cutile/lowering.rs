@@ -171,7 +171,7 @@ pub(super) fn lower(
             "scalar prefetch must be specialized before cuTile compilation",
         ));
     }
-    if kernel.boundary_effects().contains(EffectClass::OrderedAssertion) {
+    if kernel.call_effect_classes().contains(EffectClass::OrderedAssertion) {
         return Err(unsupported(
             KERNEL_CALL_OPERATION_NAME,
             "runtime checks in grid or block mappings require native failure propagation",

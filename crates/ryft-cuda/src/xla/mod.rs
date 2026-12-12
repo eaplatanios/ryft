@@ -2317,7 +2317,7 @@ mod tests {
         let boundary_assertion: KernelDefinition = KernelDefinition::trace(call, |_| Ok(())).unwrap();
         assert_eq!(boundary_assertion.body().effects().classes(), EffectClasses::NONE);
         let verified = boundary_assertion.verify().unwrap();
-        assert_eq!(verified.boundary_effects(), EffectClasses::single(EffectClass::OrderedAssertion));
+        assert_eq!(verified.call_effect_classes(), EffectClasses::single(EffectClass::OrderedAssertion));
         assert!(matches!(
             adapter.custom_call(&verified, &output),
             Err(KernelCallError::UnsupportedEffect { effect: EffectClass::OrderedAssertion }),
