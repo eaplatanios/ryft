@@ -38,9 +38,8 @@
 //! Inside a kernel call, writing a complete tile to a mapped output window publishes only its intersection with
 //! the full output shape.
 //!
-//! The generated `definition` functions and body expressions also use six hidden functions that exist only for macro
-//! expansion. They check static shape metadata, construct the call of a tiled kernel, and convert unsuffixed scalar
-//! literals.
+//! The generated `definition` functions and body expressions also use hidden helpers to check static shape metadata,
+//! construct the call of a tiled kernel, and convert unsuffixed scalar literals.
 
 use std::cmp::Ordering;
 use std::ops::Range;
@@ -678,10 +677,9 @@ impl<T: ArrayElement> KernelFill for T {
     }
 }
 
-/// Unsuffixed scalar literal of an annotated kernel body. It holds the value that the source spells,
-/// because the element data type that represents it is only known where the kernel is staged (e.g., once
-/// [`scalar_literal_for_type`] sees the other input of its operation). [`scalar_literal_for_data_type`]
-/// is the only conversion of such a literal to an element data type.
+/// Unsuffixed scalar literal of an annotated kernel body. Its decimal spelling is preserved until staging determines
+/// the element data type. Casts and fills supply that type to [`KernelFill::into_scalar`] directly. For a literal
+/// next to another input, [`Self::into_scalar_for_type`] infers the type from that input.
 #[doc(hidden)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ScalarLiteral {
@@ -694,14 +692,145 @@ pub enum ScalarLiteral {
     FloatingPoint(&'static str),
 }
 
-impl KernelFill for ScalarLiteral {
-    #[inline]
-    fn into_scalar(self, data_type: DataType) -> Result<Array, ProgramError> {
-        scalar_literal_for_data_type(self, data_type)
+impl ScalarLiteral {
+    /// Converts this literal to a rank-0 host array using the type of the other input to the operation. An integer
+    /// literal can take any numeric element data type. A floating-point literal can take any floating-point or complex
+    /// element data type. In either case, the scalar also inherits the array's memory placement and rank-0 sharding
+    /// metadata. If `r#type` is incompatible or is not an array type, the literal takes its default Rust type (i.e.,
+    /// `i32` or `f64`) with default placement.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProgramError::Type`] when the array supplying the element data type has unreduced axes.
+    /// Propagates errors from [`KernelFill::into_scalar`] and the construction of the placed scalar.
+    pub fn into_scalar_for_type(self, r#type: &ArrayIrType) -> Result<Array, ProgramError> {
+        let array_type = match (self, r#type) {
+            (Self::Integer(_), ArrayIrType::Array(r#type)) if r#type.data_type().is_numeric() => r#type,
+            (Self::FloatingPoint(_), ArrayIrType::Array(r#type))
+                if r#type.data_type().is_floating_point() || r#type.data_type().is_complex() =>
+            {
+                r#type
+            }
+            (Self::Integer(_), _) => return self.into_scalar(DataType::I32),
+            (Self::FloatingPoint(_), _) => return self.into_scalar(DataType::F64),
+        };
+        scalar_for_type(self.into_scalar(array_type.data_type())?, array_type)
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
+impl KernelFill for ScalarLiteral {
+    /// Converts this literal to a rank-0 host array with element data type `data_type`. Inputs, masked fills, and casts
+    /// use the same conversion so that a literal has the same value wherever it is written.
+    ///
+    ///   - An integer literal that takes an integer element data type keeps its exact value.
+    ///   - A literal that takes a floating-point or complex element data type is rounded once to the nearest value of
+    ///     that format. Integer literals can exceed the range of Rust's integer types, and an integer zero has no sign
+    ///     (i.e., `-0` is `0`, unlike `-0.0`).
+    ///   - Every other conversion (e.g., a floating-point literal that fills integer storage) converts the `f64`
+    ///     nearest to the literal, like the same literal with an `f64` suffix.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProgramError::Type`] when an integer literal is out of range for the integer `data_type` (e.g.,
+    /// `256` for `u8`) or when the spelling is not a decimal literal of its kind.
+    fn into_scalar(self, data_type: DataType) -> Result<Array, ProgramError> {
+        let spelling = match self {
+            Self::Integer(spelling) => {
+                let magnitude = spelling.strip_prefix('-').unwrap_or(spelling);
+                if magnitude.is_empty() || !magnitude.bytes().all(|digit| digit.is_ascii_digit()) {
+                    return Err(TypeError::invalid(format!("invalid kernel integer literal `{spelling}`")).into());
+                }
+
+                if data_type.is_integer() {
+                    let bit_width = data_type.bit_width() as u32;
+                    let range = if data_type.is_signed() {
+                        -(1i128 << (bit_width - 1))..=(1i128 << (bit_width - 1)) - 1
+                    } else {
+                        0..=(1i128 << bit_width) - 1
+                    };
+
+                    // Every integer element type fits in an `i128`, so a literal that does not is out of range as well.
+                    let value =
+                        spelling.parse::<i128>().ok().filter(|value| range.contains(value)).ok_or_else(|| {
+                            TypeError::invalid(format!(
+                                "kernel literal `{spelling}` is out of range for the element data type `{data_type}`",
+                            ))
+                        })?;
+
+                    let scalar = if value < 0 { Array::scalar(value as i64)? } else { Array::scalar(value as u64)? };
+
+                    return scalar.converted_to(data_type);
+                }
+
+                // An integer zero has no sign, so its negation is not the negative zero of a floating-point format.
+                if magnitude.bytes().all(|digit| digit == b'0') { magnitude } else { spelling }
+            }
+            Self::FloatingPoint(spelling) => spelling,
+        };
+
+        let (is_negative, magnitude) = match spelling.strip_prefix('-') {
+            Some(magnitude) => (true, magnitude),
+            None => (false, spelling),
+        };
+
+        // Compare decimal magnitudes by the power of ten of their first significant digit and then by the digits
+        // themselves. Removing leading and trailing zeros makes equivalent spellings compare equal.
+        let decimal = |literal: &str| {
+            let (mantissa, exponent) = literal.split_once(['e', 'E']).unwrap_or((literal, "0"));
+            let (is_exponent_negative, exponent) = match exponent.strip_prefix('-') {
+                Some(exponent) => (true, exponent),
+                None => (false, exponent.strip_prefix('+').unwrap_or(exponent)),
+            };
+
+            let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+            let digits = format!("{integer}{fraction}");
+            let is_number = |digits: &str| !digits.is_empty() && digits.bytes().all(|digit| digit.is_ascii_digit());
+            if !is_number(&digits) || !is_number(exponent) {
+                return None;
+            }
+
+            let significant = digits.trim_start_matches('0');
+            let leading_zeros = digits.len() - significant.len();
+            let significant = significant.trim_end_matches('0');
+            if significant.is_empty() {
+                // Zero has no significant digit and precedes every other magnitude, whatever its exponent.
+                return Some((i128::MIN, String::new()));
+            }
+
+            // An exponent beyond the `i64` range saturates, which keeps its order relative to every finite `f64`,
+            // and the sum below cannot overflow an `i128`.
+            let exponent = i128::from(exponent.parse::<i64>().unwrap_or(i64::MAX));
+            let exponent = if is_exponent_negative { -exponent } else { exponent };
+            Some((exponent + integer.len() as i128 - leading_zeros as i128, significant.to_string()))
+        };
+
+        // Rounding to the nearest `f64` first can move a literal onto a midpoint of a narrower format. For example,
+        // `1.0000000596046448` would then round down to `1.0f32` instead of up to the next `f32`. Round an inexact
+        // intermediate to odd for these formats. With at least two fewer significand bits, neither a representable
+        // value nor a midpoint can have an odd `f64` significand, so the literal stays on the correct side of each.
+        let is_narrower_format = (data_type.is_floating_point() || data_type.is_complex())
+            && !matches!(data_type, DataType::F64 | DataType::C128);
+        let value = decimal(magnitude)
+            .and_then(|exact| {
+                let nearest = magnitude.parse::<f64>().ok()?;
+                let bits = nearest.to_bits();
+                if !is_narrower_format || !nearest.is_finite() || bits & 1 == 1 {
+                    return Some(nearest);
+                }
+
+                // An `f64` has at most 767 significant decimal digits, so this spells `nearest` exactly. If `nearest`
+                // is even and inexact, choose its neighbor on the side of the literal, whose significand is odd.
+                Some(match exact.cmp(&decimal(&format!("{nearest:.800e}"))?) {
+                    Ordering::Greater => f64::from_bits(bits + 1),
+                    Ordering::Less => f64::from_bits(bits - 1),
+                    Ordering::Equal => nearest,
+                })
+            })
+            .ok_or_else(|| TypeError::invalid(format!("invalid kernel floating-point literal `{spelling}`")))?;
+        let value = if is_negative { -value } else { value };
+        Array::scalar(value)?.converted_to(data_type)
+    }
+}
 
 /// Stages a [`TileLoadOperation`] that loads one masked tile of the reference `source`, translating tile indices into
 /// checked element starts with [`DimensionMulOperation`]s. The elements of the tile that lie outside `source` take the
@@ -717,10 +846,10 @@ impl KernelFill for ScalarLiteral {
 /// exceeds the limit. [`DimensionFromScalarOperation::with_input_types`] preserves the check for negative indices.
 /// The conversion's upper bound accounts for the largest value representable by the scalar type.
 ///
-/// [`TileLoadOperation::with_input_types`] omits the ordered window check when the bounded starts prove that
-/// every window limit (i.e., its start plus the tile extent) fits the canonical dimension width. For very large
-/// extents, even the first fully masked tile can exceed that width. The multiplication or the load then retains
-/// a runtime check and reports overflow at execution.
+/// [`TileLoadOperation::with_input_types`] omits the ordered window check when the bounded starts prove that every
+/// window limit (i.e., its start plus the tile extent) fits the canonical dimension width. For very large extents, even
+/// the first fully masked tile can exceed that width. The multiplication or the load then retains a runtime check and
+/// reports overflow at execution.
 ///
 /// # Parameters
 ///
@@ -750,12 +879,15 @@ where
     let block_shape = block_shape.into();
     let StaticReference { root, transforms, bindings, referent, dimensions } =
         StaticReference::new(source, ReferenceAccessMode::Read)?;
+
     if indices.len() != block_shape.len() || indices.len() != dimensions.len() {
         return Err(TypeError::invalid("kernel tile indices and block shape must match the source rank").into());
     }
+
     let operation = TileLoadOperation::new(block_shape.clone(), BoundaryPolicy::Masked)?.with_transforms(transforms);
     let validated = validate_tile_indices(&dimensions, &block_shape, indices)?;
     let other = scalar_for_type(other.into_scalar(referent.data_type())?, &referent)?;
+
     validate_tile_access(&operation, root, indices.len(), other.r#type().into_owned().into(), &bindings)?;
 
     let mut inputs = Vec::with_capacity(2 + indices.len() + bindings.len());
@@ -765,10 +897,13 @@ where
     }
     inputs.push(context.lift(ArrayIrValue::Array(other))?);
     inputs.extend(bindings);
+
     let input_types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
     let operation = operation.with_input_types(&input_types)?;
+
     let mut outputs = context.bind(operation, vec![], &inputs)?;
     check_count!("output", outputs, 1, ProgramError);
+
     Ok(outputs.remove(0))
 }
 
@@ -804,11 +939,14 @@ where
     let block_shape = block_shape.into();
     let StaticReference { root, transforms, bindings, dimensions, .. } =
         StaticReference::new(destination, ReferenceAccessMode::Write)?;
+
     if indices.len() != block_shape.len() || indices.len() != dimensions.len() {
         return Err(TypeError::invalid("kernel tile indices and block shape must match the destination rank").into());
     }
+
     let operation = TileStoreOperation::new(block_shape.clone(), BoundaryPolicy::Masked)?.with_transforms(transforms);
     let validated = validate_tile_indices(&dimensions, &block_shape, indices)?;
+
     validate_tile_access(&operation, root, indices.len(), value.r#type().into_owned(), &bindings)?;
 
     let mut inputs = Vec::with_capacity(2 + indices.len() + bindings.len());
@@ -818,15 +956,20 @@ where
     }
     inputs.push(value.clone());
     inputs.extend(bindings);
+
     let input_types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
     let operation = operation.with_input_types(&input_types)?;
+
     let outputs = context.bind(operation, vec![], &inputs)?;
     check_count!("output", outputs, 0, ProgramError);
+
     Ok(())
 }
 
-/// Stages a [`MaskedLoadOperation`] that loads the elements of `reference` that `mask` selects and returns `other` for
-/// every other element. `mask` is a Boolean array with the shape of the referent, and `other` is converted to the
+// TODO(eaplatanios): Review from here onwards.
+
+/// Stages a [`MaskedLoadOperation`] that loads the elements of `reference` that `mask` selects and returns `other`
+/// for every other element. `mask` is a Boolean array with the shape of the referent, and `other` is converted to the
 /// referent element type and staged as a rank-0 constant that a [`BroadcastOperation`] expands to the referent type, so
 /// no host tile is allocated while tracing. Inside a kernel call, the interpreter intersects the mask with the window
 /// validity, so padding elements of a masked window take the value `other` as well.
@@ -1573,146 +1716,6 @@ pub fn shape_arithmetic(left: usize, operator: char, right: usize) -> Result<usi
     })
 }
 
-/// Converts the unsuffixed scalar `literal` of an annotated kernel body to the element data type, memory placement,
-/// and rank-0 sharding metadata of `r#type`, the type of the other input of its operation, as [`scalar_for_type`] does
-/// for fill values. An integer literal takes any numeric element data type and a floating-point literal takes any
-/// floating-point or complex element data type. Every other `literal`, including one whose other input is not an
-/// array (e.g., a dimension), takes its default Rust type (i.e., `i32` or `f64`). The literal is converted to the
-/// element data type that it takes by [`scalar_literal_for_data_type`].
-///
-/// # Errors
-///
-/// Returns [`ProgramError::Type`] when the array that supplies the element data type has unreduced axes, and
-/// otherwise propagates errors from [`scalar_literal_for_data_type`] and the construction of the placed scalar.
-#[doc(hidden)]
-pub fn scalar_literal_for_type(literal: ScalarLiteral, r#type: &ArrayIrType) -> Result<Array, ProgramError> {
-    let (default, array_type) = match (literal, r#type) {
-        (ScalarLiteral::Integer(_), ArrayIrType::Array(r#type)) if r#type.data_type().is_numeric() => {
-            (DataType::I32, Some(r#type))
-        }
-        (ScalarLiteral::FloatingPoint(_), ArrayIrType::Array(r#type))
-            if r#type.data_type().is_floating_point() || r#type.data_type().is_complex() =>
-        {
-            (DataType::F64, Some(r#type))
-        }
-        (ScalarLiteral::Integer(_), _) => (DataType::I32, None),
-        (ScalarLiteral::FloatingPoint(_), _) => (DataType::F64, None),
-    };
-    let scalar = scalar_literal_for_data_type(literal, array_type.map_or(default, ArrayType::data_type))?;
-    match array_type {
-        Some(r#type) => scalar_for_type(scalar, r#type),
-        None => Ok(scalar),
-    }
-}
-
-/// Converts the unsuffixed scalar `literal` of an annotated kernel body to a rank-0 host array with the element data
-/// type `data_type`. This is the conversion of every such literal that takes its element data type from its context
-/// (i.e., an input next to an array, a fill value of a masked access, and the input of a cast), so that a literal has
-/// the same value wherever it is written.
-///
-///   - An integer literal that takes an integer element data type keeps its exact value.
-///   - A literal that takes a floating-point or complex element data type is rounded once to the nearest value of
-///     that format. Integer literals can exceed the range of Rust's integer types, and an integer zero has no sign
-///     (i.e., `-0` is `0`, unlike `-0.0`).
-///   - Every other conversion (e.g., a floating-point literal that fills integer storage) converts the `f64` nearest to
-///     the literal, like the same literal with an `f64` suffix.
-///
-/// # Errors
-///
-/// Returns [`ProgramError::Type`] when an integer `literal` is out of the range of the integer `data_type`, which would
-/// otherwise wrap (e.g., `256` for `u8`), and when `literal` is not a decimal literal of its kind.
-#[doc(hidden)]
-pub fn scalar_literal_for_data_type(literal: ScalarLiteral, data_type: DataType) -> Result<Array, ProgramError> {
-    let spelling = match literal {
-        ScalarLiteral::Integer(spelling) => {
-            let magnitude = spelling.strip_prefix('-').unwrap_or(spelling);
-            if magnitude.is_empty() || !magnitude.bytes().all(|digit| digit.is_ascii_digit()) {
-                return Err(TypeError::invalid(format!("invalid kernel integer literal `{spelling}`")).into());
-            }
-            if data_type.is_integer() {
-                let bit_width = data_type.bit_width() as u32;
-                let range = if data_type.is_signed() {
-                    -(1i128 << (bit_width - 1))..=(1i128 << (bit_width - 1)) - 1
-                } else {
-                    0..=(1i128 << bit_width) - 1
-                };
-                // Every integer element type fits in an `i128`, so a literal that does not is out of range as well.
-                let value = spelling.parse::<i128>().ok().filter(|value| range.contains(value)).ok_or_else(|| {
-                    TypeError::invalid(format!(
-                        "kernel literal `{spelling}` is out of range for the element data type `{data_type}`",
-                    ))
-                })?;
-                let scalar = if value < 0 { Array::scalar(value as i64)? } else { Array::scalar(value as u64)? };
-                return scalar.converted_to(data_type);
-            }
-            // An integer zero has no sign, so its negation is not the negative zero of a floating-point format.
-            if magnitude.bytes().all(|digit| digit == b'0') { magnitude } else { spelling }
-        }
-        ScalarLiteral::FloatingPoint(spelling) => spelling,
-    };
-
-    let (is_negative, magnitude) = match spelling.strip_prefix('-') {
-        Some(magnitude) => (true, magnitude),
-        None => (false, spelling),
-    };
-
-    // Compare decimal magnitudes by the power of ten of their first significant digit and then by the digits
-    // themselves. Removing leading and trailing zeros makes equivalent spellings compare equal.
-    let decimal = |literal: &str| {
-        let (mantissa, exponent) = literal.split_once(['e', 'E']).unwrap_or((literal, "0"));
-        let (is_exponent_negative, exponent) = match exponent.strip_prefix('-') {
-            Some(exponent) => (true, exponent),
-            None => (false, exponent.strip_prefix('+').unwrap_or(exponent)),
-        };
-        let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-        let digits = format!("{integer}{fraction}");
-        let is_number = |digits: &str| !digits.is_empty() && digits.bytes().all(|digit| digit.is_ascii_digit());
-        if !is_number(&digits) || !is_number(exponent) {
-            return None;
-        }
-
-        let significant = digits.trim_start_matches('0');
-        let leading_zeros = digits.len() - significant.len();
-        let significant = significant.trim_end_matches('0');
-        if significant.is_empty() {
-            // Zero has no significant digit and precedes every other magnitude, whatever its exponent.
-            return Some((i128::MIN, String::new()));
-        }
-
-        // An exponent beyond the `i64` range saturates, which keeps its order relative to every finite `f64`, and
-        // the sum below cannot overflow an `i128`.
-        let exponent = i128::from(exponent.parse::<i64>().unwrap_or(i64::MAX));
-        let exponent = if is_exponent_negative { -exponent } else { exponent };
-        Some((exponent + integer.len() as i128 - leading_zeros as i128, significant.to_string()))
-    };
-
-    // Rounding to the nearest `f64` first can move a literal onto a midpoint of a narrower format. For example,
-    // `1.0000000596046448` would then round down to `1.0f32` instead of up to the next `f32`. Round an inexact
-    // intermediate to odd for these formats. With at least two fewer significand bits, neither a representable
-    // value nor a midpoint can have an odd `f64` significand, so the literal stays on the correct side of each.
-    let is_narrower_format = (data_type.is_floating_point() || data_type.is_complex())
-        && !matches!(data_type, DataType::F64 | DataType::C128);
-    let value = decimal(magnitude)
-        .and_then(|exact| {
-            let nearest = magnitude.parse::<f64>().ok()?;
-            let bits = nearest.to_bits();
-            if !is_narrower_format || !nearest.is_finite() || bits & 1 == 1 {
-                return Some(nearest);
-            }
-
-            // An `f64` has at most 767 significant decimal digits, so this spells `nearest` exactly. An even `nearest`
-            // that is inexact is replaced by its neighbor on the side of the literal, whose significand is odd.
-            Some(match exact.cmp(&decimal(&format!("{nearest:.800e}"))?) {
-                Ordering::Greater => f64::from_bits(bits + 1),
-                Ordering::Less => f64::from_bits(bits - 1),
-                Ordering::Equal => nearest,
-            })
-        })
-        .ok_or_else(|| TypeError::invalid(format!("invalid kernel floating-point literal `{spelling}`")))?;
-    let value = if is_negative { -value } else { value };
-    Array::scalar(value)?.converted_to(data_type)
-}
-
 /// A reference and its statically shaped view. Keep the transforms and their bindings together so each
 /// operation uses the same path for type inference and staging, even for a nested [`ReferenceView`].
 struct StaticReference<'o, V> {
@@ -2261,6 +2264,18 @@ mod tests {
         (root, nested)
     }
 
+    /// Checks the exact scalar type and representation of a converted literal. Array equality alone would treat
+    /// positive and negative floating-point zero as equal.
+    fn assert_scalar_literal<T: ArrayElement>(literal: ScalarLiteral, expected: T) {
+        let data_type = T::data_type();
+        let actual = literal.into_scalar(data_type).map(|array| (array.r#type().into_owned(), array.logical_bytes()));
+        assert_eq!(
+            actual,
+            Ok((ArrayType::scalar(data_type), Array::scalar(expected).unwrap().logical_bytes())),
+            "{literal:?} as {data_type}",
+        );
+    }
+
     /// Declares the single output of the constant tile tests.
     fn tile_output_call(data_type: DataType) -> KernelCallOperation {
         let tile = ArrayType::new_static(data_type, [2, 3]);
@@ -2457,19 +2472,6 @@ mod tests {
             )))),
         );
         assert!(context.builder().borrow().instructions().is_empty());
-    }
-
-    /// Checks the exact scalar type and representation of a converted literal. Array equality alone would treat
-    /// positive and negative floating-point zero as equal.
-    fn assert_scalar_literal<T: ArrayElement>(literal: ScalarLiteral, expected: T) {
-        let data_type = T::data_type();
-        let actual = scalar_literal_for_data_type(literal, data_type)
-            .map(|array| (array.r#type().into_owned(), array.logical_bytes()));
-        assert_eq!(
-            actual,
-            Ok((ArrayType::scalar(data_type), Array::scalar(expected).unwrap().logical_bytes())),
-            "{literal:?} as {data_type}",
-        );
     }
 
     #[test]
@@ -3715,6 +3717,242 @@ mod tests {
     }
 
     #[test]
+    fn test_kernel_fill_into_scalar() {
+        // An array element keeps its own type, which the access converts, and a literal takes the element data type.
+        assert_eq!(7i32.into_scalar(DataType::F32), Ok(Array::scalar(7i32).unwrap()));
+        assert_eq!(ScalarLiteral::Integer("7").into_scalar(DataType::F32), Ok(Array::scalar(7f32).unwrap()));
+        assert_eq!(ScalarLiteral::FloatingPoint("0.5").into_scalar(DataType::F64), Ok(Array::scalar(0.5f64).unwrap()));
+    }
+
+    #[test]
+    fn test_scalar_literal() {
+        let integer = ScalarLiteral::Integer("42");
+        let copied = integer;
+        let float = ScalarLiteral::FloatingPoint("3.5");
+        assert_eq!(copied, integer);
+        assert_eq!(Clone::clone(&integer), integer);
+        assert_eq!(Clone::clone(&float), float);
+        assert_ne!(integer, ScalarLiteral::FloatingPoint("42"));
+        assert_ne!(integer, ScalarLiteral::Integer("042"));
+        assert_ne!(float, ScalarLiteral::FloatingPoint("3.50"));
+        assert_eq!(format!("{integer:?}"), "Integer(\"42\")");
+        assert_eq!(format!("{float:?}"), "FloatingPoint(\"3.5\")");
+        let map = HashMap::from([(integer, 1usize), (float, 2)]);
+        assert_eq!(map.get(&copied), Some(&1));
+        assert_eq!(map.get(&float), Some(&2));
+        assert_eq!(map.get(&ScalarLiteral::Integer("0")), None);
+    }
+
+    #[test]
+    fn test_scalar_literal_into_scalar_for_type() {
+        let integer = ScalarLiteral::Integer("2");
+        let float = ScalarLiteral::FloatingPoint("2.0");
+        let vector = |data_type| ArrayIrType::Array(ArrayType::new_static(data_type, [2]));
+        assert_eq!(integer.into_scalar_for_type(&vector(DataType::U8)), Ok(Array::scalar(2u8).unwrap()));
+        assert_eq!(integer.into_scalar_for_type(&vector(DataType::F32)), Ok(Array::scalar(2f32).unwrap()));
+        assert_eq!(float.into_scalar_for_type(&vector(DataType::F32)), Ok(Array::scalar(2f32).unwrap()));
+        let complex = Array::scalar(Complex::new(2f32, 0.0)).unwrap();
+        assert_eq!(integer.into_scalar_for_type(&vector(DataType::C64)), Ok(complex.clone()));
+        assert_eq!(float.into_scalar_for_type(&vector(DataType::C64)), Ok(complex));
+
+        // The selected element type determines the range before the default integer type can narrow the literal.
+        let large = ScalarLiteral::Integer("3000000000");
+        assert_eq!(large.into_scalar_for_type(&vector(DataType::I64)), Ok(Array::scalar(3_000_000_000i64).unwrap()),);
+        assert_eq!(large.into_scalar_for_type(&vector(DataType::F64)), Ok(Array::scalar(3e9f64).unwrap()));
+    }
+
+    #[test]
+    fn test_scalar_literal_into_scalar_for_type_preserves_placement_and_manual_variation() {
+        let host = Memory::Host { pinned: true };
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("m", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let vector = Sharding::replicated(mesh.clone(), 1).with_varying_manual_axes(["m"]).unwrap();
+        let scalar = Sharding::replicated(mesh, 0).with_varying_manual_axes(["m"]).unwrap();
+        let input = ArrayType::new_static(DataType::F32, [2]).with_memory(host).with_sharding(vector).unwrap();
+        let expected = ArrayType::scalar(DataType::F32).with_memory(host).with_sharding(scalar).unwrap();
+        for literal in [ScalarLiteral::Integer("2"), ScalarLiteral::FloatingPoint("2.0")] {
+            assert_eq!(
+                literal.into_scalar_for_type(&ArrayIrType::Array(input.clone())),
+                Ok(Array::from_elements(expected.clone(), &[2f32]).unwrap()),
+            );
+        }
+    }
+
+    #[test]
+    fn test_scalar_literal_into_scalar_for_type_rejects_unreduced_sharding() {
+        let mesh = LogicalMesh::new(vec![MeshAxis::new("m", 2, MeshAxisType::Manual).unwrap()]).unwrap();
+        let unreduced = Sharding::replicated(mesh, 1).with_unreduced_axes(["m"]).unwrap();
+        let input = ArrayType::new_static(DataType::F32, [2]).with_sharding(unreduced).unwrap();
+        assert_eq!(
+            ScalarLiteral::Integer("1").into_scalar_for_type(&ArrayIrType::Array(input.clone())),
+            Err(ProgramError::Type(TypeError::invalid(format!(
+                "cannot stage a scalar constant for unreduced array type `{input}`",
+            )))),
+        );
+    }
+
+    #[test]
+    fn test_scalar_literal_into_scalar_for_type_defaults() {
+        // An incompatible array supplies neither an element type nor placement for the default scalar.
+        let host = Memory::Host { pinned: true };
+        let boolean = ArrayIrType::Array(ArrayType::new_static(DataType::Boolean, [2]).with_memory(host));
+        let integral = ArrayIrType::Array(ArrayType::new_static(DataType::I32, [2]).with_memory(host));
+        let integer = ScalarLiteral::Integer("2");
+        let float = ScalarLiteral::FloatingPoint("2.0");
+        assert_eq!(integer.into_scalar_for_type(&boolean), Ok(Array::scalar(2i32).unwrap()));
+        assert_eq!(float.into_scalar_for_type(&integral), Ok(Array::scalar(2f64).unwrap()));
+
+        let dimension = ArrayIrType::Dimension(DimensionType::new("i", DimensionBounds::unbounded()));
+        assert_eq!(integer.into_scalar_for_type(&dimension), Ok(Array::scalar(2i32).unwrap()));
+        assert_eq!(float.into_scalar_for_type(&dimension), Ok(Array::scalar(2f64).unwrap()));
+        assert_eq!(
+            ScalarLiteral::Integer("3000000000").into_scalar_for_type(&dimension),
+            Err(ProgramError::Type(TypeError::invalid(
+                "kernel literal `3000000000` is out of range for the element data type `i32`",
+            ))),
+        );
+    }
+
+    #[test]
+    fn test_scalar_literal_into_scalar() {
+        // Integer targets keep the exact value even beyond the consecutive integers representable by `f64`.
+        assert_scalar_literal(ScalarLiteral::Integer("9007199254740993"), 9_007_199_254_740_993i64);
+        assert_scalar_literal(ScalarLiteral::Integer("-9223372036854775808"), i64::MIN);
+        assert_scalar_literal(ScalarLiteral::Integer("18446744073709551615"), u64::MAX);
+        assert_scalar_literal(ScalarLiteral::Integer("-128"), i8::MIN);
+        assert_scalar_literal(ScalarLiteral::Integer("255"), u8::MAX);
+        assert_scalar_literal(ScalarLiteral::Integer("-8"), i4::MIN);
+        assert_scalar_literal(ScalarLiteral::Integer("15"), u4::MAX);
+        assert_scalar_literal(ScalarLiteral::FloatingPoint("2.5E+2"), 250f32);
+    }
+
+    #[test]
+    fn test_scalar_literal_into_scalar_rejects_out_of_range_integers() {
+        for (value, data_type) in [
+            ("-9", DataType::I4),
+            ("8", DataType::I4),
+            ("16", DataType::U4),
+            ("-129", DataType::I8),
+            ("-1", DataType::U8),
+            ("256", DataType::U8),
+            ("-9223372036854775809", DataType::I64),
+            ("9223372036854775808", DataType::I64),
+            ("18446744073709551616", DataType::U64),
+            ("340282366920938463463374607431768211456", DataType::U64),
+        ] {
+            assert_eq!(
+                ScalarLiteral::Integer(value).into_scalar(data_type),
+                Err(ProgramError::Type(TypeError::invalid(format!(
+                    "kernel literal `{value}` is out of range for the element data type `{data_type}`",
+                )))),
+            );
+        }
+    }
+
+    #[test]
+    fn test_scalar_literal_into_scalar_rejects_invalid_spelling() {
+        for spelling in ["", "-", "1.5", "0x10", "+1", "1e3", "1_000"] {
+            let expected =
+                ProgramError::Type(TypeError::invalid(format!("invalid kernel integer literal `{spelling}`")));
+            let literal = ScalarLiteral::Integer(spelling);
+            assert_eq!(literal.into_scalar(DataType::I32).unwrap_err(), expected);
+            assert_eq!(literal.into_scalar(DataType::F32).unwrap_err(), expected);
+        }
+        for spelling in ["nan", "inf", "1.5f32", "0x10", "", ".", "1e", "1e+-2", "0e1.5", "half"] {
+            let expected =
+                ProgramError::Type(TypeError::invalid(format!("invalid kernel floating-point literal `{spelling}`")));
+            let literal = ScalarLiteral::FloatingPoint(spelling);
+            assert_eq!(literal.into_scalar(DataType::F32).unwrap_err(), expected);
+            assert_eq!(literal.into_scalar(DataType::I64).unwrap_err(), expected);
+        }
+    }
+
+    #[test]
+    fn test_scalar_literal_into_scalar_signed_zero() {
+        // An integer zero has no sign, even when the destination can encode negative zero.
+        for spelling in ["0", "-0", "-000"] {
+            assert_scalar_literal(ScalarLiteral::Integer(spelling), 0f32);
+            assert_scalar_literal(ScalarLiteral::Integer(spelling), 0f64);
+        }
+        assert_scalar_literal(ScalarLiteral::FloatingPoint("0.0"), 0f32);
+        assert_scalar_literal(ScalarLiteral::FloatingPoint("-0.0"), -0f32);
+        assert_scalar_literal(ScalarLiteral::FloatingPoint("-0e5"), -0f64);
+    }
+
+    #[test]
+    fn test_scalar_literal_into_scalar_large_integer_rounding() {
+        // Floating-point targets accept magnitudes beyond the range of Rust's signed and unsigned integers.
+        let power = ScalarLiteral::Integer("170141183460469231731687303715884105728");
+        assert_scalar_literal(power, 2f64.powi(127));
+        assert_scalar_literal(power, 2f32.powi(127));
+        assert_scalar_literal(ScalarLiteral::Integer("-340282366920938463463374607431768211456"), -2f64.powi(128));
+        assert_scalar_literal(ScalarLiteral::Integer("680564733841876926926749214863536422912"), 2f64.powi(129));
+
+        // Exact midpoints round to even. The last integer lies one above an `f32` midpoint that `f64` rounds it to.
+        assert_scalar_literal(ScalarLiteral::Integer("9007199254740993"), 9_007_199_254_740_992f64);
+        assert_scalar_literal(ScalarLiteral::Integer("16777217"), 16_777_216f32);
+        assert_scalar_literal(ScalarLiteral::Integer("1152921573326323713"), ((1u64 << 60) + (1u64 << 37)) as f32);
+    }
+
+    #[test]
+    fn test_scalar_literal_into_scalar_f32_overflow_midpoint() {
+        // Both integers round to 2^128 - 2^103 in `f64`. Only the second reaches the threshold for infinity.
+        assert_scalar_literal(ScalarLiteral::Integer("340282356779733661637539395458142568447"), f32::MAX);
+        assert_scalar_literal(ScalarLiteral::Integer("340282356779733661637539395458142568448"), f32::INFINITY);
+    }
+
+    #[test]
+    fn test_scalar_literal_into_scalar_rounds_once() {
+        // The nearest `f64` cannot distinguish the two sides of the midpoint above 1 in each narrower format.
+        let above = ScalarLiteral::FloatingPoint("1.0000000596046448");
+        let next = 1f32 + f32::EPSILON;
+        assert_scalar_literal(above, next);
+        assert_scalar_literal(ScalarLiteral::FloatingPoint("10000000596046448e-16"), next);
+        assert_scalar_literal(ScalarLiteral::FloatingPoint("-1.0000000596046448"), -next);
+        assert_scalar_literal(ScalarLiteral::FloatingPoint("1.000000059604644775390625"), 1f32);
+        assert_scalar_literal(ScalarLiteral::FloatingPoint("1.00000005960464477"), 1f32);
+
+        // Just below the next midpoint, rounding to the nearest `f64` first would round up instead.
+        let below = ScalarLiteral::FloatingPoint("1.0000001788139343");
+        assert_scalar_literal(below, next);
+        assert_scalar_literal(above, Complex::new(next, 0f32));
+        assert_scalar_literal(below, Complex::new(next, 0f32));
+        assert_scalar_literal(above, 1.0000000596046448f64);
+        assert_scalar_literal(below, Complex::new(1.0000001788139343f64, 0f64));
+
+        assert_scalar_literal(ScalarLiteral::Integer("-3"), f16::from_bits(0xC200));
+        assert_scalar_literal(ScalarLiteral::FloatingPoint("1.00048828125"), f16::from_bits(0x3C00));
+        assert_scalar_literal(ScalarLiteral::FloatingPoint("1.00048828125000001"), f16::from_bits(0x3C01));
+        assert_scalar_literal(ScalarLiteral::FloatingPoint("1.00146484374999999"), f16::from_bits(0x3C01));
+        assert_scalar_literal(ScalarLiteral::FloatingPoint("1.00390625000000001"), bf16::from_bits(0x3F81));
+        assert_scalar_literal(ScalarLiteral::FloatingPoint("1.01171874999999999"), bf16::from_bits(0x3F81));
+    }
+
+    #[test]
+    fn test_scalar_literal_into_scalar_extreme_exponents() {
+        // Zero stays exact at any exponent. A nonzero magnitude can underflow or overflow even when its
+        // exponent exceeds the range of the integer used to compare decimal magnitudes.
+        assert_scalar_literal(ScalarLiteral::FloatingPoint("0.0e9223372036854775807"), 0f32);
+        assert_scalar_literal(ScalarLiteral::FloatingPoint("0.0e9223372036854775807"), 0f64);
+        assert_scalar_literal(ScalarLiteral::FloatingPoint("0e-99999999999999999999"), 0f32);
+        assert_scalar_literal(ScalarLiteral::FloatingPoint("1e-9223372036854775808"), 0f32);
+        assert_scalar_literal(ScalarLiteral::FloatingPoint("1e-99999999999999999999"), 0f64);
+        assert_scalar_literal(ScalarLiteral::FloatingPoint("-1e99999999999999999999"), f32::NEG_INFINITY);
+    }
+
+    #[test]
+    fn test_scalar_literal_into_scalar_non_floating_targets() {
+        // These conversions use the nearest `f64` before truncation, saturation or conversion to a Boolean.
+        assert_scalar_literal(ScalarLiteral::FloatingPoint("9007199254740993.0"), 9_007_199_254_740_992i64);
+        assert_scalar_literal(ScalarLiteral::FloatingPoint("-9007199254740993.0"), -9_007_199_254_740_992i64);
+        assert_scalar_literal(ScalarLiteral::FloatingPoint("9007199254740993.0"), 9_007_199_254_740_992u64);
+        assert_scalar_literal(ScalarLiteral::FloatingPoint("1.5"), 1i64);
+        assert_scalar_literal(ScalarLiteral::FloatingPoint("-1.5"), -1i32);
+        assert_scalar_literal(ScalarLiteral::FloatingPoint("300.0"), u8::MAX);
+        assert_scalar_literal(ScalarLiteral::FloatingPoint("0.5"), true);
+        assert_scalar_literal(ScalarLiteral::Integer("2"), true);
+    }
+
+    #[test]
     fn test_tile_load() {
         let (_, program) = TestContext::trace(
             |inputs: Vec<_>| {
@@ -4440,14 +4678,6 @@ mod tests {
             )))),
         );
         assert!(context.builder().borrow().instructions().is_empty());
-    }
-
-    #[test]
-    fn test_kernel_fill_into_scalar() {
-        // An array element keeps its own type, which the access converts, and a literal takes the element data type.
-        assert_eq!(7i32.into_scalar(DataType::F32), Ok(Array::scalar(7i32).unwrap()));
-        assert_eq!(ScalarLiteral::Integer("7").into_scalar(DataType::F32), Ok(Array::scalar(7f32).unwrap()));
-        assert_eq!(ScalarLiteral::FloatingPoint("0.5").into_scalar(DataType::F64), Ok(Array::scalar(0.5f64).unwrap()));
     }
 
     #[test]
@@ -5876,236 +6106,5 @@ mod tests {
             shape_arithmetic(4, '%', 0),
             Err(KernelError::Type(TypeError::invalid("kernel shape metadata arithmetic `4 % 0` divides by zero"))),
         );
-    }
-
-    #[test]
-    fn test_scalar_literal() {
-        let integer = ScalarLiteral::Integer("42");
-        let copied = integer;
-        let float = ScalarLiteral::FloatingPoint("3.5");
-        assert_eq!(copied, integer);
-        assert_eq!(Clone::clone(&integer), integer);
-        assert_eq!(Clone::clone(&float), float);
-        assert_ne!(integer, ScalarLiteral::FloatingPoint("42"));
-        assert_ne!(integer, ScalarLiteral::Integer("042"));
-        assert_ne!(float, ScalarLiteral::FloatingPoint("3.50"));
-        assert_eq!(format!("{integer:?}"), "Integer(\"42\")");
-        assert_eq!(format!("{float:?}"), "FloatingPoint(\"3.5\")");
-        let map = HashMap::from([(integer, 1usize), (float, 2)]);
-        assert_eq!(map.get(&copied), Some(&1));
-        assert_eq!(map.get(&float), Some(&2));
-        assert_eq!(map.get(&ScalarLiteral::Integer("0")), None);
-    }
-
-    #[test]
-    fn test_scalar_literal_for_type() {
-        let integer = ScalarLiteral::Integer("2");
-        let float = ScalarLiteral::FloatingPoint("2.0");
-        let vector = |data_type| ArrayIrType::Array(ArrayType::new_static(data_type, [2]));
-        assert_eq!(scalar_literal_for_type(integer, &vector(DataType::U8)), Ok(Array::scalar(2u8).unwrap()));
-        assert_eq!(scalar_literal_for_type(integer, &vector(DataType::F32)), Ok(Array::scalar(2f32).unwrap()));
-        assert_eq!(scalar_literal_for_type(float, &vector(DataType::F32)), Ok(Array::scalar(2f32).unwrap()));
-        let complex = Array::scalar(Complex::new(2f32, 0.0)).unwrap();
-        assert_eq!(scalar_literal_for_type(integer, &vector(DataType::C64)), Ok(complex.clone()));
-        assert_eq!(scalar_literal_for_type(float, &vector(DataType::C64)), Ok(complex));
-
-        // The selected element type determines the range before the default integer type can narrow the literal.
-        let large = ScalarLiteral::Integer("3000000000");
-        assert_eq!(
-            scalar_literal_for_type(large, &vector(DataType::I64)),
-            Ok(Array::scalar(3_000_000_000i64).unwrap()),
-        );
-        assert_eq!(scalar_literal_for_type(large, &vector(DataType::F64)), Ok(Array::scalar(3e9f64).unwrap()));
-    }
-
-    #[test]
-    fn test_scalar_literal_for_type_preserves_placement_and_manual_variation() {
-        let host = Memory::Host { pinned: true };
-        let mesh = LogicalMesh::new(vec![MeshAxis::new("m", 2, MeshAxisType::Manual).unwrap()]).unwrap();
-        let vector = Sharding::replicated(mesh.clone(), 1).with_varying_manual_axes(["m"]).unwrap();
-        let scalar = Sharding::replicated(mesh, 0).with_varying_manual_axes(["m"]).unwrap();
-        let input = ArrayType::new_static(DataType::F32, [2]).with_memory(host).with_sharding(vector).unwrap();
-        let expected = ArrayType::scalar(DataType::F32).with_memory(host).with_sharding(scalar).unwrap();
-        for literal in [ScalarLiteral::Integer("2"), ScalarLiteral::FloatingPoint("2.0")] {
-            assert_eq!(
-                scalar_literal_for_type(literal, &ArrayIrType::Array(input.clone())),
-                Ok(Array::from_elements(expected.clone(), &[2f32]).unwrap()),
-            );
-        }
-    }
-
-    #[test]
-    fn test_scalar_literal_for_type_rejects_unreduced_sharding() {
-        let mesh = LogicalMesh::new(vec![MeshAxis::new("m", 2, MeshAxisType::Manual).unwrap()]).unwrap();
-        let unreduced = Sharding::replicated(mesh, 1).with_unreduced_axes(["m"]).unwrap();
-        let input = ArrayType::new_static(DataType::F32, [2]).with_sharding(unreduced).unwrap();
-        assert_eq!(
-            scalar_literal_for_type(ScalarLiteral::Integer("1"), &ArrayIrType::Array(input.clone())),
-            Err(ProgramError::Type(TypeError::invalid(format!(
-                "cannot stage a scalar constant for unreduced array type `{input}`",
-            )))),
-        );
-    }
-
-    #[test]
-    fn test_scalar_literal_for_type_defaults() {
-        // An incompatible array supplies neither an element type nor placement for the default scalar.
-        let host = Memory::Host { pinned: true };
-        let boolean = ArrayIrType::Array(ArrayType::new_static(DataType::Boolean, [2]).with_memory(host));
-        let integral = ArrayIrType::Array(ArrayType::new_static(DataType::I32, [2]).with_memory(host));
-        let integer = ScalarLiteral::Integer("2");
-        let float = ScalarLiteral::FloatingPoint("2.0");
-        assert_eq!(scalar_literal_for_type(integer, &boolean), Ok(Array::scalar(2i32).unwrap()));
-        assert_eq!(scalar_literal_for_type(float, &integral), Ok(Array::scalar(2f64).unwrap()));
-
-        let dimension = ArrayIrType::Dimension(DimensionType::new("i", DimensionBounds::unbounded()));
-        assert_eq!(scalar_literal_for_type(integer, &dimension), Ok(Array::scalar(2i32).unwrap()));
-        assert_eq!(scalar_literal_for_type(float, &dimension), Ok(Array::scalar(2f64).unwrap()));
-        assert_eq!(
-            scalar_literal_for_type(ScalarLiteral::Integer("3000000000"), &dimension),
-            Err(ProgramError::Type(TypeError::invalid(
-                "kernel literal `3000000000` is out of range for the element data type `i32`",
-            ))),
-        );
-    }
-
-    #[test]
-    fn test_scalar_literal_for_data_type() {
-        // Integer targets keep the exact value even beyond the consecutive integers representable by `f64`.
-        assert_scalar_literal(ScalarLiteral::Integer("9007199254740993"), 9_007_199_254_740_993i64);
-        assert_scalar_literal(ScalarLiteral::Integer("-9223372036854775808"), i64::MIN);
-        assert_scalar_literal(ScalarLiteral::Integer("18446744073709551615"), u64::MAX);
-        assert_scalar_literal(ScalarLiteral::Integer("-128"), i8::MIN);
-        assert_scalar_literal(ScalarLiteral::Integer("255"), u8::MAX);
-        assert_scalar_literal(ScalarLiteral::Integer("-8"), i4::MIN);
-        assert_scalar_literal(ScalarLiteral::Integer("15"), u4::MAX);
-        assert_scalar_literal(ScalarLiteral::FloatingPoint("2.5E+2"), 250f32);
-    }
-
-    #[test]
-    fn test_scalar_literal_for_data_type_rejects_out_of_range_integers() {
-        for (value, data_type) in [
-            ("-9", DataType::I4),
-            ("8", DataType::I4),
-            ("16", DataType::U4),
-            ("-129", DataType::I8),
-            ("-1", DataType::U8),
-            ("256", DataType::U8),
-            ("-9223372036854775809", DataType::I64),
-            ("9223372036854775808", DataType::I64),
-            ("18446744073709551616", DataType::U64),
-            ("340282366920938463463374607431768211456", DataType::U64),
-        ] {
-            assert_eq!(
-                scalar_literal_for_data_type(ScalarLiteral::Integer(value), data_type),
-                Err(ProgramError::Type(TypeError::invalid(format!(
-                    "kernel literal `{value}` is out of range for the element data type `{data_type}`",
-                )))),
-            );
-        }
-    }
-
-    #[test]
-    fn test_scalar_literal_for_data_type_rejects_invalid_spelling() {
-        for spelling in ["", "-", "1.5", "0x10", "+1", "1e3", "1_000"] {
-            let expected =
-                ProgramError::Type(TypeError::invalid(format!("invalid kernel integer literal `{spelling}`")));
-            let literal = ScalarLiteral::Integer(spelling);
-            assert_eq!(scalar_literal_for_data_type(literal, DataType::I32).unwrap_err(), expected);
-            assert_eq!(scalar_literal_for_data_type(literal, DataType::F32).unwrap_err(), expected);
-        }
-        for spelling in ["nan", "inf", "1.5f32", "0x10", "", ".", "1e", "1e+-2", "0e1.5", "half"] {
-            let expected =
-                ProgramError::Type(TypeError::invalid(format!("invalid kernel floating-point literal `{spelling}`")));
-            let literal = ScalarLiteral::FloatingPoint(spelling);
-            assert_eq!(scalar_literal_for_data_type(literal, DataType::F32).unwrap_err(), expected);
-            assert_eq!(scalar_literal_for_data_type(literal, DataType::I64).unwrap_err(), expected);
-        }
-    }
-
-    #[test]
-    fn test_scalar_literal_for_data_type_signed_zero() {
-        // An integer zero has no sign, even when the destination can encode negative zero.
-        for spelling in ["0", "-0", "-000"] {
-            assert_scalar_literal(ScalarLiteral::Integer(spelling), 0f32);
-            assert_scalar_literal(ScalarLiteral::Integer(spelling), 0f64);
-        }
-        assert_scalar_literal(ScalarLiteral::FloatingPoint("0.0"), 0f32);
-        assert_scalar_literal(ScalarLiteral::FloatingPoint("-0.0"), -0f32);
-        assert_scalar_literal(ScalarLiteral::FloatingPoint("-0e5"), -0f64);
-    }
-
-    #[test]
-    fn test_scalar_literal_for_data_type_large_integer_rounding() {
-        // Floating-point targets accept magnitudes beyond the range of Rust's signed and unsigned integers.
-        let power = ScalarLiteral::Integer("170141183460469231731687303715884105728");
-        assert_scalar_literal(power, 2f64.powi(127));
-        assert_scalar_literal(power, 2f32.powi(127));
-        assert_scalar_literal(ScalarLiteral::Integer("-340282366920938463463374607431768211456"), -2f64.powi(128));
-        assert_scalar_literal(ScalarLiteral::Integer("680564733841876926926749214863536422912"), 2f64.powi(129));
-
-        // Exact midpoints round to even. The last integer lies one above an `f32` midpoint that `f64` rounds it to.
-        assert_scalar_literal(ScalarLiteral::Integer("9007199254740993"), 9_007_199_254_740_992f64);
-        assert_scalar_literal(ScalarLiteral::Integer("16777217"), 16_777_216f32);
-        assert_scalar_literal(ScalarLiteral::Integer("1152921573326323713"), ((1u64 << 60) + (1u64 << 37)) as f32);
-    }
-
-    #[test]
-    fn test_scalar_literal_for_data_type_f32_overflow_midpoint() {
-        // Both integers round to 2^128 - 2^103 in `f64`. Only the second reaches the threshold for infinity.
-        assert_scalar_literal(ScalarLiteral::Integer("340282356779733661637539395458142568447"), f32::MAX);
-        assert_scalar_literal(ScalarLiteral::Integer("340282356779733661637539395458142568448"), f32::INFINITY);
-    }
-
-    #[test]
-    fn test_scalar_literal_for_data_type_rounds_once() {
-        // The nearest `f64` cannot distinguish the two sides of the midpoint above 1 in each narrower format.
-        let above = ScalarLiteral::FloatingPoint("1.0000000596046448");
-        let next = 1f32 + f32::EPSILON;
-        assert_scalar_literal(above, next);
-        assert_scalar_literal(ScalarLiteral::FloatingPoint("10000000596046448e-16"), next);
-        assert_scalar_literal(ScalarLiteral::FloatingPoint("-1.0000000596046448"), -next);
-        assert_scalar_literal(ScalarLiteral::FloatingPoint("1.000000059604644775390625"), 1f32);
-        assert_scalar_literal(ScalarLiteral::FloatingPoint("1.00000005960464477"), 1f32);
-
-        // Just below the next midpoint, rounding to the nearest `f64` first would round up instead.
-        let below = ScalarLiteral::FloatingPoint("1.0000001788139343");
-        assert_scalar_literal(below, next);
-        assert_scalar_literal(above, Complex::new(next, 0f32));
-        assert_scalar_literal(below, Complex::new(next, 0f32));
-        assert_scalar_literal(above, 1.0000000596046448f64);
-        assert_scalar_literal(below, Complex::new(1.0000001788139343f64, 0f64));
-
-        assert_scalar_literal(ScalarLiteral::Integer("-3"), f16::from_bits(0xC200));
-        assert_scalar_literal(ScalarLiteral::FloatingPoint("1.00048828125"), f16::from_bits(0x3C00));
-        assert_scalar_literal(ScalarLiteral::FloatingPoint("1.00048828125000001"), f16::from_bits(0x3C01));
-        assert_scalar_literal(ScalarLiteral::FloatingPoint("1.00146484374999999"), f16::from_bits(0x3C01));
-        assert_scalar_literal(ScalarLiteral::FloatingPoint("1.00390625000000001"), bf16::from_bits(0x3F81));
-        assert_scalar_literal(ScalarLiteral::FloatingPoint("1.01171874999999999"), bf16::from_bits(0x3F81));
-    }
-
-    #[test]
-    fn test_scalar_literal_for_data_type_extreme_exponents() {
-        // Zero stays exact at any exponent. A nonzero magnitude can underflow or overflow even when its
-        // exponent exceeds the range of the integer used to compare decimal magnitudes.
-        assert_scalar_literal(ScalarLiteral::FloatingPoint("0.0e9223372036854775807"), 0f32);
-        assert_scalar_literal(ScalarLiteral::FloatingPoint("0.0e9223372036854775807"), 0f64);
-        assert_scalar_literal(ScalarLiteral::FloatingPoint("0e-99999999999999999999"), 0f32);
-        assert_scalar_literal(ScalarLiteral::FloatingPoint("1e-9223372036854775808"), 0f32);
-        assert_scalar_literal(ScalarLiteral::FloatingPoint("1e-99999999999999999999"), 0f64);
-        assert_scalar_literal(ScalarLiteral::FloatingPoint("-1e99999999999999999999"), f32::NEG_INFINITY);
-    }
-
-    #[test]
-    fn test_scalar_literal_for_data_type_non_floating_targets() {
-        // These conversions use the nearest `f64` before truncation, saturation or conversion to a Boolean.
-        assert_scalar_literal(ScalarLiteral::FloatingPoint("9007199254740993.0"), 9_007_199_254_740_992i64);
-        assert_scalar_literal(ScalarLiteral::FloatingPoint("-9007199254740993.0"), -9_007_199_254_740_992i64);
-        assert_scalar_literal(ScalarLiteral::FloatingPoint("9007199254740993.0"), 9_007_199_254_740_992u64);
-        assert_scalar_literal(ScalarLiteral::FloatingPoint("1.5"), 1i64);
-        assert_scalar_literal(ScalarLiteral::FloatingPoint("-1.5"), -1i32);
-        assert_scalar_literal(ScalarLiteral::FloatingPoint("300.0"), u8::MAX);
-        assert_scalar_literal(ScalarLiteral::FloatingPoint("0.5"), true);
-        assert_scalar_literal(ScalarLiteral::Integer("2"), true);
     }
 }

@@ -2439,7 +2439,7 @@ impl KernelCodeGenerator {
     /// Generates the lowering of `value as T`, where `T` is a scalar element type, into an element type conversion
     /// through the `ConvertElementType` capability. When `value` is a first-class `Dimension`, it is first converted
     /// into a signed 64-bit scalar array through `DimensionToScalarOperation`, and `usize` is also accepted. When
-    /// `value` is an unsuffixed literal, it is lowered as a constant of `T` through `scalar_literal_for_data_type`.
+    /// `value` is an unsuffixed literal, it is lowered as a constant of `T` through `KernelFill::into_scalar`.
     fn generate_cast(&self, cast: &syn::ExprCast, scope: &Scope) -> syn::Result<TokenStream> {
         let core = &self.core;
         let value = self.generate_value(&cast.expr, scope)?;
@@ -2496,18 +2496,16 @@ impl KernelCodeGenerator {
         quote!(#scalar.converted_to(#data_type)?.elements::<#element>()?.remove(0))
     }
 
-    /// Generates the rank-0 host array of the scalar literal `literal`, which the generated code then converts to the
-    /// element data type that the `data_type` expression evaluates to. An unsuffixed literal is passed by its spelling
-    /// through `scalar_literal_for_data_type`, which already returns it with that element data type, so that it has
-    /// the value that the same literal has as an input or as the fill of a masked access. Every other literal has
-    /// its own type.
+    /// Generates a rank-0 host array for `literal`. For an unsuffixed numeric literal, `KernelFill::into_scalar`
+    /// converts its spelling directly to `data_type`, using the same rounding as an input or a masked fill.
+    /// Every other literal keeps its own type.
     fn generate_scalar(&self, literal: &syn::Expr, data_type: &TokenStream) -> TokenStream {
         let Self { kernels, core, .. } = self;
         match unsuffixed_literal(literal) {
             Some((kind, spelling)) => {
                 let kind = format_ident!("{kind}");
                 quote! {
-                    #kernels::__private::scalar_literal_for_data_type(
+                    #kernels::KernelFill::into_scalar(
                         #kernels::__private::ScalarLiteral::#kind(#spelling),
                         #data_type,
                     )?
@@ -2541,10 +2539,7 @@ impl KernelCodeGenerator {
             let kind = format_ident!("{kind}");
             let value = quote! {
                 __kernel_context.lift(#core::ArrayIrValue::Array(
-                    #kernels::__private::scalar_literal_for_type(
-                        #kernels::__private::ScalarLiteral::#kind(#spelling),
-                        &__kernel_input_type,
-                    )?
+                    #kernels::__private::ScalarLiteral::#kind(#spelling).into_scalar_for_type(&__kernel_input_type)?
                 ))?
             };
             self.generate_scoped_value(expression.span(), value)
@@ -3301,10 +3296,7 @@ mod tests {
         let kind = format_ident!("{kind}");
         scoped(quote! {
             __kernel_context.lift(kernels::__private::core::ArrayIrValue::Array(
-                kernels::__private::scalar_literal_for_type(
-                    kernels::__private::ScalarLiteral::#kind(#literal),
-                    &__kernel_input_type,
-                )?
+                kernels::__private::ScalarLiteral::#kind(#literal).into_scalar_for_type(&__kernel_input_type)?
             ))?
         })
     }
@@ -5737,7 +5729,7 @@ mod tests {
         let literal = |literal: TokenStream, target: TokenStream| {
             quote! {
                 __kernel_context.lift(kernels::__private::core::ArrayIrValue::Array(
-                    kernels::__private::scalar_literal_for_data_type(
+                    kernels::KernelFill::into_scalar(
                         kernels::__private::ScalarLiteral::#literal,
                         kernels::__private::core::DataType::#target,
                     )?

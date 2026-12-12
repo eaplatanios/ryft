@@ -332,16 +332,11 @@ pub use validation::{
 /// cannot see which path its caller uses to reach other crates. Generated callables and `definition` functions also
 /// call the checked shape metadata helpers (i.e., [`static_extent`](authoring::static_extent),
 /// [`shape_div_ceil`](authoring::shape_div_ceil), and [`shape_arithmetic`](authoring::shape_arithmetic)), the tiled
-/// kernel call constructor [`tiled_call`](authoring::tiled_call), and the unsuffixed scalar literal helpers (i.e.,
-/// [`ScalarLiteral`](authoring::ScalarLiteral), [`scalar_literal_for_type`](authoring::scalar_literal_for_type), and
-/// [`scalar_literal_for_data_type`](authoring::scalar_literal_for_data_type)) re-exported here, which exist only for
-/// that generated code.
+/// kernel call constructor [`tiled_call`](authoring::tiled_call), and the conversion methods of
+/// [`ScalarLiteral`](authoring::ScalarLiteral) for unsuffixed numeric literals.
 #[doc(hidden)]
 pub mod __private {
     pub use ryft_core as core;
 
-    pub use crate::authoring::{
-        ScalarLiteral, scalar_literal_for_data_type, scalar_literal_for_type, shape_arithmetic, shape_div_ceil,
-        static_extent, tiled_call,
-    };
+    pub use crate::authoring::{ScalarLiteral, shape_arithmetic, shape_div_ceil, static_extent, tiled_call};
 }
