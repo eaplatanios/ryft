@@ -1615,7 +1615,7 @@ where
         context: &BatchingContext<C, ArrayIrBatchingPolicy>,
         driver: &D,
         inputs: &[ArrayIrBatch<C::Value>],
-    ) -> Result<Vec<ArrayIrBatch<C::Value>>, BatchingError> {
+    ) -> Result<Option<Vec<ArrayIrBatch<C::Value>>>, BatchingError> {
         // Each dynamic output axis occurrence contributes one trailing extent input, including repeated identities.
         let extent_count = self
             .output_types
@@ -1638,7 +1638,7 @@ where
         let batch_dimension =
             <&DimensionType>::try_from(context.axis_extent().r#type().as_ref())?.simplified_dimension();
         if extents.is_empty() && batch_dimension.value().is_some() {
-            return context.batch_projected_operation(self, inputs);
+            return context.batch_projected_operation(self, inputs).map(Some);
         }
 
         // When all array inputs are invariant, bind the call once and keep its outputs replicated.
@@ -1646,7 +1646,7 @@ where
         else {
             let values = inputs.iter().map(ArrayIrBatch::value).cloned().collect::<Vec<_>>();
             let outputs = context.parent().bind(self.clone(), Vec::new(), values.as_slice())?;
-            return Ok(outputs.into_iter().map(ArrayIrBatch::replicated).collect::<Vec<_>>());
+            return Ok(Some(outputs.into_iter().map(ArrayIrBatch::replicated).collect::<Vec<_>>()));
         };
 
         match self.batching {
@@ -1748,6 +1748,7 @@ where
                     .collect::<Result<Vec<_>, _>>()?)
             }
         }
+        .map(Some)
     }
 }
 
@@ -3951,8 +3952,9 @@ mod tests {
             .with_input_layouts([output_type.layout().cloned()])
             .with_input_output_alias(0, 0)?
             .with_batching(CustomCallBatching::Sequential { unroll: CustomCallUnrolling::Disabled });
-        let outputs =
-            operation.batch_in_parent(&context, &EmptyRegionDriver, &[ArrayIrBatch::new(input, BatchAxis::new(0))?])?;
+        let outputs = operation
+            .batch_in_parent(&context, &EmptyRegionDriver, &[ArrayIrBatch::new(input, BatchAxis::new(0))?])?
+            .unwrap();
         let output_id = outputs[0].value().atom_id()?;
         let program = trace.builder().borrow().clone().build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
             vec![output_id],
@@ -4003,7 +4005,7 @@ mod tests {
             .with_input_output_alias(0, 0)?
             .with_batching(CustomCallBatching::Sequential { unroll: CustomCallUnrolling::Disabled });
         let inputs = [ArrayIrBatch::new(input, BatchAxis::new(0))?, ArrayIrBatch::replicated(rows_extent)];
-        let outputs = operation.batch_in_parent(&context, &EmptyRegionDriver, &inputs)?;
+        let outputs = operation.batch_in_parent(&context, &EmptyRegionDriver, &inputs)?.unwrap();
         let output_id = outputs[0].value().atom_id()?;
         let program = trace.builder().borrow().clone().build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
             vec![output_id],
@@ -4511,8 +4513,9 @@ mod tests {
             .with_input_layouts([output_type.layout().cloned()])
             .with_input_output_alias(0, 0)?
             .with_batching(CustomCallBatching::BroadcastAll);
-        let outputs =
-            operation.batch_in_parent(&context, &EmptyRegionDriver, &[ArrayIrBatch::new(input, BatchAxis::new(0))?])?;
+        let outputs = operation
+            .batch_in_parent(&context, &EmptyRegionDriver, &[ArrayIrBatch::new(input, BatchAxis::new(0))?])?
+            .unwrap();
         let output_id = outputs[0].value().atom_id()?;
         let program = trace.builder().borrow().clone().build::<Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>(
             vec![output_id],

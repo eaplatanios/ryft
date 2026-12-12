@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-cuda-dark.svg">
+  <img src="../../assets/logos/ryft-cuda.svg" alt="ryft-cuda logo" width="96">
+</picture>
+
 # **Ryft CUDA:** CUDA Kernel Loading & Execution
 
 This crate provides Rust APIs for loading CUDA cubin, fatbin, and PTX artifacts and launching kernels through the CUDA

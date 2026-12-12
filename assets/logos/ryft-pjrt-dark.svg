@@ -1,0 +1,96 @@
+<svg role="img" xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">
+<title>ryft-pjrt</title>
+<desc>The Pipeline symbol with the ryft-pjrt accent.</desc>
+<g transform="translate(8 8) scale(1)">
+<g transform="translate(3.55805 -4.23221) scale(0.38951)">
+<defs>
+<linearGradient id="RyftPipelinepjrtp1" gradientUnits="userSpaceOnUse" x1="49" y1="83" x2="91" y2="168">
+<stop offset="0" stop-color="#3B19B6"/>
+<stop offset="0.33333" stop-color="#962FAD"/>
+<stop offset="0.66667" stop-color="#FF638F"/>
+<stop offset="1" stop-color="#FFA082"/>
+</linearGradient>
+<radialGradient id="RyftPipelinepjrtp2" gradientUnits="userSpaceOnUse" cx="130" cy="126" r="95">
+<stop offset="0" stop-color="#FF6DAF" stop-opacity="0.8"/>
+<stop offset="1" stop-color="#FF6DAF" stop-opacity="0"/>
+</radialGradient>
+<linearGradient id="RyftPipelinepjrtp3" gradientUnits="userSpaceOnUse" x1="24" y1="22" x2="126" y2="123">
+<stop offset="0" stop-color="#673BF4"/>
+<stop offset="0.5" stop-color="#AC58F4"/>
+<stop offset="1" stop-color="#F366BF"/>
+</linearGradient>
+<linearGradient id="RyftPipelinepjrtp4" gradientUnits="userSpaceOnUse" x1="31" y1="44" x2="108" y2="113">
+<stop offset="0" stop-color="#FFA082"/>
+<stop offset="0.5" stop-color="#FF638F"/>
+<stop offset="1" stop-color="#F366BF"/>
+</linearGradient>
+<linearGradient id="RyftPipelinepjrtp5" gradientUnits="userSpaceOnUse" x1="49" y1="83" x2="91" y2="168">
+<stop offset="0" stop-color="#3B19B6"/>
+<stop offset="0.5" stop-color="#673BF4"/>
+<stop offset="1" stop-color="#585BFF"/>
+</linearGradient>
+<radialGradient id="RyftPipelinepjrtp6" gradientUnits="userSpaceOnUse" cx="130" cy="126" r="95">
+<stop offset="0" stop-color="#5F72FF" stop-opacity="0.8"/>
+<stop offset="1" stop-color="#5F72FF" stop-opacity="0"/>
+</radialGradient>
+<linearGradient id="RyftPipelinepjrtp7" gradientUnits="userSpaceOnUse" x1="24" y1="22" x2="126" y2="123">
+<stop offset="0" stop-color="#673BF4"/>
+<stop offset="0.5" stop-color="#585BFF"/>
+<stop offset="1" stop-color="#9494FF"/>
+</linearGradient>
+<linearGradient id="RyftPipelinepjrtp8" gradientUnits="userSpaceOnUse" x1="31" y1="44" x2="108" y2="113">
+<stop offset="0" stop-color="#AC58F4"/>
+<stop offset="0.5" stop-color="#673BF4"/>
+<stop offset="1" stop-color="#9494FF"/>
+</linearGradient>
+<linearGradient id="RyftPipelinepjrtp9" gradientUnits="userSpaceOnUse" x1="49" y1="83" x2="91" y2="168">
+<stop offset="0" stop-color="#2769FF"/>
+<stop offset="0.5" stop-color="#06C8FF"/>
+<stop offset="1" stop-color="#11F4FF"/>
+</linearGradient>
+<radialGradient id="RyftPipelinepjrtp10" gradientUnits="userSpaceOnUse" cx="130" cy="126" r="95">
+<stop offset="0" stop-color="#04E9FF" stop-opacity="0.8"/>
+<stop offset="1" stop-color="#04E9FF" stop-opacity="0"/>
+</radialGradient>
+<linearGradient id="RyftPipelinepjrtp11" gradientUnits="userSpaceOnUse" x1="24" y1="22" x2="126" y2="123">
+<stop offset="0" stop-color="#11F4FF"/>
+<stop offset="0.5" stop-color="#06C8FF"/>
+<stop offset="1" stop-color="#11F4FF"/>
+</linearGradient>
+<linearGradient id="RyftPipelinepjrtp12" gradientUnits="userSpaceOnUse" x1="31" y1="44" x2="108" y2="113">
+<stop offset="0" stop-color="#11F4FF"/>
+<stop offset="0.5" stop-color="#06C8FF"/>
+<stop offset="1" stop-color="#11F4FF"/>
+</linearGradient>
+</defs>
+<g transform="translate(-6 0) scale(1)">
+<path fill="url(#RyftPipelinepjrtp1)" d="M12 53C-14 24 23 -1 54 29L114 92Q148 128 114 164L54 227C23 257 -14 232 12 203L60 151Q80 128 60 105Z"/>
+<path fill="url(#RyftPipelinepjrtp2)" d="M12 53C-14 24 23 -1 54 29L114 92Q148 128 114 164L54 227C23 257 -14 232 12 203L60 151Q80 128 60 105Z"/>
+<path fill="url(#RyftPipelinepjrtp3)" d="M12 53C-14 24 23 -1 54 29L114 92Q131 110 131 128C109 91 39 86 12 53Z"/>
+<g transform="translate(0 256) scale(1 -1)">
+<path fill="url(#RyftPipelinepjrtp4)" d="M12 53C-14 24 23 -1 54 29L114 92Q131 110 131 128C109 91 39 86 12 53Z"/>
+</g>
+</g>
+<g transform="translate(63 0) scale(1)">
+<path fill="url(#RyftPipelinepjrtp5)" d="M9 43C-5 29 23 -1 54 29L114 92Q148 128 114 164L54 227C23 257 -5 227 9 213L53 166Q88 128 53 90Z"/>
+<path fill="url(#RyftPipelinepjrtp6)" d="M9 43C-5 29 23 -1 54 29L114 92Q148 128 114 164L54 227C23 257 -5 227 9 213L53 166Q88 128 53 90Z"/>
+<path fill="url(#RyftPipelinepjrtp7)" d="M9 43C-5 29 23 -1 54 29L114 92Q131 110 131 128C113 98 73 99 42 78Z"/>
+<g transform="translate(0 256) scale(1 -1)">
+<path fill="url(#RyftPipelinepjrtp8)" d="M9 43C-5 29 23 -1 54 29L114 92Q131 110 131 128C113 98 73 99 42 78Z"/>
+</g>
+</g>
+<g transform="translate(132 0) scale(1)">
+<path fill="url(#RyftPipelinepjrtp9)" d="M9 43C-5 29 23 -1 54 29L114 92Q148 128 114 164L54 227C23 257 -5 227 9 213L53 166Q88 128 53 90Z"/>
+<path fill="url(#RyftPipelinepjrtp10)" d="M9 43C-5 29 23 -1 54 29L114 92Q148 128 114 164L54 227C23 257 -5 227 9 213L53 166Q88 128 53 90Z"/>
+<path fill="url(#RyftPipelinepjrtp11)" d="M9 43C-5 29 23 -1 54 29L114 92Q131 110 131 128C113 98 73 99 42 78Z"/>
+<g transform="translate(0 256) scale(1 -1)">
+<path fill="url(#RyftPipelinepjrtp12)" d="M9 43C-5 29 23 -1 54 29L114 92Q131 110 131 128C113 98 73 99 42 78Z"/>
+</g>
+</g>
+</g>
+<g transform="translate(85 74) scale(1.39)">
+      <path d="M0 14H4V11Q4 7 8 7H13V10H19V14H13V18H19V22H13V25H8Q4 25 4 21V18H0Z" fill="#B9E8FF"/>
+      <path d="M32 14H29V11Q29 7 25 7H22V25H25Q29 25 29 21V18H32Z" fill="#559BFF"/>
+    </g>
+</g>
+</svg>

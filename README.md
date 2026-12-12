@@ -1,4 +1,13 @@
-# **Ryft:** A Rust Framework for Tracing, Automatic Differentiation, and Just-In-Time Compilation
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logos/ryft-dark.svg">
+    <img src="assets/logos/ryft.svg" alt="Ryft" width="288">
+  </picture>
+</h1>
+
+<p align="center">
+  A Rust framework for tracing, automatic differentiation, and just-in-time compilation
+</p>
 
 > [!WARNING]
 > `ryft` is currently a work in progress and is evolving very actively. APIs and crate boundaries may change.

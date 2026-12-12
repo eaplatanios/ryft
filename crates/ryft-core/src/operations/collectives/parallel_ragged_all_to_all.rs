@@ -1575,8 +1575,8 @@ where
         context: &BatchingContext<C, ArrayIrBatchingPolicy>,
         _driver: &D,
         inputs: &[ArrayIrBatch<C::Value>],
-    ) -> Result<Vec<ArrayIrBatch<C::Value>>, BatchingError> {
-        context.batch_projected_operation(self, inputs)
+    ) -> Result<Option<Vec<ArrayIrBatch<C::Value>>>, BatchingError> {
+        context.batch_projected_operation(self, inputs).map(Some)
     }
 }
 

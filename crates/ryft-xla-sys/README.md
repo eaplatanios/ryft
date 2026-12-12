@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-xla-sys-dark.svg">
+  <img src="../../assets/logos/ryft-xla-sys.svg" alt="ryft-xla-sys logo" width="96">
+</picture>
+
 # **Ryft XLA-SYS:** Rust Bindings for XLA
 
 This library contains low-level Rust bindings for components of the [XLA compiler](https://openxla.org/xla)

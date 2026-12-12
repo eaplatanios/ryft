@@ -1,0 +1,46 @@
+<svg role="img" xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+<title>ryft-checkpoints</title>
+<desc>A database cylinder.</desc>
+<g transform="translate(-5.18919 -5.18919) scale(0.54054)">
+<defs>
+<linearGradient id="Solo5p1" gradientUnits="userSpaceOnUse" x1="18" y1="109" x2="232" y2="153">
+<stop offset="0" stop-color="#673BF4"/>
+<stop offset="0.25" stop-color="#585BFF"/>
+<stop offset="0.5" stop-color="#2769FF"/>
+<stop offset="0.75" stop-color="#04AFF9"/>
+<stop offset="1" stop-color="#00CFEB"/>
+</linearGradient>
+<linearGradient id="Solo5p2" gradientUnits="userSpaceOnUse" x1="30" y1="138" x2="202" y2="94">
+<stop offset="0" stop-color="#AC58F4"/>
+<stop offset="0.5" stop-color="#673BF4"/>
+<stop offset="1" stop-color="#2B168F"/>
+</linearGradient>
+<linearGradient id="Solo5p3" gradientUnits="userSpaceOnUse" x1="31" y1="151" x2="226" y2="88">
+<stop offset="0" stop-color="#AC58F4"/>
+<stop offset="0.25" stop-color="#673BF4"/>
+<stop offset="0.5" stop-color="#585BFF"/>
+<stop offset="0.75" stop-color="#2769FF"/>
+<stop offset="1" stop-color="#04AFF9"/>
+</linearGradient>
+<linearGradient id="Solo5p4" gradientUnits="userSpaceOnUse" x1="28" y1="142" x2="201" y2="88">
+<stop offset="0" stop-color="#FF638F"/>
+<stop offset="0.5" stop-color="#F366BF"/>
+<stop offset="1" stop-color="#673BF4"/>
+</linearGradient>
+<linearGradient id="Solo5p5" gradientUnits="userSpaceOnUse" x1="33" y1="87" x2="184" y2="12">
+<stop offset="0" stop-color="#673BF4"/>
+<stop offset="0.25" stop-color="#AC58F4"/>
+<stop offset="0.5" stop-color="#F366BF"/>
+<stop offset="0.75" stop-color="#FF638F"/>
+<stop offset="1" stop-color="#FF8A6F"/>
+</linearGradient>
+</defs>
+<g transform="translate(0 74) scale(1)">
+<path fill="url(#Solo5p1)" d="M24 84C53 120 203 120 232 84V127C232 177 24 177 24 127Z"/>
+<path fill="url(#Solo5p2)" d="M24 84C53 120 203 120 232 84C191 119 129 99 49 150Q24 140 24 127Z"/>
+</g>
+<path fill="url(#Solo5p3)" d="M24 84C53 120 203 120 232 84V127C232 177 24 177 24 127Z"/>
+<path fill="url(#Solo5p4)" d="M24 84C53 120 203 120 232 84C191 119 129 99 49 150Q24 140 24 127Z"/>
+<path fill="url(#Solo5p5)" d="M24 55C24 5 232 5 232 55C232 105 24 105 24 55Z"/>
+</g>
+</svg>

@@ -810,8 +810,8 @@ where
         context: &BatchingContext<C, ArrayIrBatchingPolicy>,
         _driver: &D,
         inputs: &[ArrayIrBatch<C::Value>],
-    ) -> Result<Vec<ArrayIrBatch<C::Value>>, BatchingError> {
-        self.shape_changing_collective_batch_in_parent(context, inputs)
+    ) -> Result<Option<Vec<ArrayIrBatch<C::Value>>>, BatchingError> {
+        self.shape_changing_collective_batch_in_parent(context, inputs).map(Some)
     }
 }
 

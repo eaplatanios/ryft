@@ -1271,19 +1271,20 @@ impl<C: Context, P: RecursiveBatchingPolicy<C>> BatchingDriver<C, P>
 ///
 /// # Deriving Batchable Operation Enums
 ///
-/// `#[derive(Operation)]` generates a [`BatchableOperation`] dispatcher when the enum specifies
-/// `#[ryft(dispatch(batching))]`. It follows the operation derivation's enum-shape and type-inference rules
-/// and generates:
+/// `#[ryft(dispatch(batching))]` generates a [`BatchableOperation`] implementation for the derived enum in a parent
+/// context whose operation family is that enum. One dispatcher covers eager and staging parents alike. Families with an
+/// explicit constant type use the policy selected by [`BatchableType`]. Other families stay generic over the policies
+/// that their payloads support.
 ///
-///   - A dispatcher at `BatchableOperation<C, ArrayBatchingPolicy>`, where
-///     [`ArrayBatchingPolicy`](crate::ArrayBatchingPolicy) is the array-domain policy and `C` is the parent
-///     [`Context`], that forwards the active [`BatchingContext`] to every variant's own rule. One dispatcher covers
-///     eager and staging parents alike, because the parent/active distinction lives in each rule's body rather than
-///     in dispatch.
-///   - Per-variant `Payload: BatchableOperation<C, ArrayBatchingPolicy>` predicates that transport each rule's own
-///     capability requirements to the use site. Nested programs batch structurally through [`Program::batched`],
-///     requested by higher-order rules through their active [`BatchingDriver`], whose concrete implementation
-///     establishes the finite program-level bounds at its construction site.
+/// The derive carries each rule's requirements to the use site through a predicate on its payload. For instance, a
+/// native variant normally requires `Payload: BatchableOperation<C, P>`. A native variant that always rejects batching
+/// can specify `#[ryft(batching_error = path)]` to construct its [`BatchingError`] directly. Combining that attribute
+/// with `#[ryft(family)]` delegates to [`MemberBatchableOperation`] and constructs the error only when the nested
+/// family declines the operation. Refer to the [dispatcher rules](Operation#dispatchers) for member projections
+/// and the complete attribute grammar.
+///
+/// Higher-order rules request structural batching of nested programs through the active [`BatchingDriver`].
+/// Its concrete implementation establishes the finite program-level bounds at its construction site.
 ///
 /// The super-trait is `Operation<Type = C::Type>`, so a payload whose [`Operation::Type`] disagrees with `C::Type`
 /// cannot implement the rule for `C`, and every `Payload: BatchableOperation<C, P>` predicate elaborates to that
@@ -1316,10 +1317,8 @@ pub trait BatchableOperation<C: Context, P: BatchingPolicy<C>>: Operation<Type =
     ///     return parent-owned values; only rules keyed on the active frame's axis metadata inspect the
     ///     [`BatchingContext`] itself.
     ///
-    /// Note that in order to be able to provide [`BatchableOperation`] implementations for operation families that
-    /// select the generated batching dispatcher, it is a common convention for operations that can be part of such
-    /// operation families to implement this trait even if they do not support batching and to have this  function
-    /// simply return a [`BatchingError::UnsupportedOperation`] error.
+    /// A payload that does not support batching can return [`BatchingError::UnsupportedOperation`]. A family can
+    /// also reject a variant directly with `#[ryft(batching_error = path)]`.
     fn batch<D: BatchingDriver<C, P>>(
         &self,
         context: &BatchingContext<C, P>,
@@ -1328,31 +1327,37 @@ pub trait BatchableOperation<C: Context, P: BatchingPolicy<C>>: Operation<Type =
     ) -> Result<Vec<P::Batch>, BatchingError>;
 }
 
-/// Batching rule for a member [`Operation`] whose instruction has a mixed signature in a parent operation universe.
-/// If this operation has native type `T` while the enclosing operation family uses type `U`, an ordinary
-/// [`BatchableOperation`] implementation can describe only the homogeneous `T -> T` contract because its
-/// [`batch`](BatchableOperation::batch) method requires `Self::Type = C::Type`. This trait instead receives the parent
-/// [`BatchingContext`] and its `U`-typed batches, allowing the rule to account for inputs or results belonging to
-/// other members of `U`.
+/// Batching rule for an operation embedded in an enclosing operation family. The rule receives the enclosing
+/// family's [`BatchingContext`], batches, and attached regions. Two kinds of members use this contract.
 ///
-/// Shape-changing collectives are the motivating example. Their native array operation consumes one array, whereas
-/// their array-or-dimension instruction consumes that array followed by first-class result extents. Operation-family
-/// dispatchers should use this trait only when the parent signature differs from the operation's native
-/// [`Operation::Type`].
+///   - **Mixed operations** can have a different [`Operation::Type`] from the enclosing family. For example, a
+///     shape-changing collective consumes an array in its native universe, while its array IR instruction also
+///     consumes first-class result extents. The member rule sees the complete array IR input list.
+///   - **Nested families** share the enclosing family's type and constant type. Their regions can also contain
+///     operations that only the enclosing family can represent.
+///
+/// Marking at least one variant with `#[ryft(batching_in_parent)]` generates this implementation for the nested
+/// family independently of `#[ryft(dispatch(batching))]`. Unmarked variants decline delegation without requiring
+/// a batching rule for their payload. Refer to [batching in a parent family](Operation#batching-in-a-parent-family)
+/// for how the derive selects member rules.
 pub trait MemberBatchableOperation<C: Context, P: BatchingPolicy<C>>: Operation {
-    /// Applies this member operation's batching rule in its enclosing parent operation universe.
+    /// Applies this member's batching rule to `inputs` in the enclosing instruction's input order. `context` supplies
+    /// the active batch level and `driver` exposes the instruction's attached regions.
     ///
-    /// # Parameters
+    /// Returns `Ok(Some(outputs))` when the member handles the instruction, including `Ok(Some(vec![]))` when it
+    /// produces no outputs. Returns `Ok(None)` to leave the instruction to the enclosing family. A rule that declines
+    /// must do so before staging or executing any work for the instruction.
     ///
-    ///   - `context`: Active parent [`BatchingContext`] through which the rule stages mixed operations.
-    ///   - `driver`: Instruction-scoped [`BatchingDriver`] exposing any attached regions.
-    ///   - `inputs`: Parent-universe batches in the mixed instruction's input order.
+    /// # Errors
+    ///
+    /// Returns the [`BatchingError`] from the selected rule. The enclosing family propagates all errors, including
+    /// [`BatchingError::UnsupportedOperation`], without invoking its fallback.
     fn batch_in_parent<D: BatchingDriver<C, P>>(
         &self,
         context: &BatchingContext<C, P>,
         driver: &D,
         inputs: &[P::Batch],
-    ) -> Result<Vec<P::Batch>, BatchingError>;
+    ) -> Result<Option<Vec<P::Batch>>, BatchingError>;
 }
 
 /// Policy for choosing a batched [`Program`]'s output axes. Program batching always replays the program over packed

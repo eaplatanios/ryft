@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-checkpoints-dark.svg">
+  <img src="../../assets/logos/ryft-checkpoints.svg" alt="ryft-checkpoints logo" width="96">
+</picture>
+
 # **Ryft Checkpoints:** Modular and Customizable Checkpointing Support for Ryft
 
 `ryft-checkpoints` saves, loads, and imports the parameter structures of [`ryft-core`](../ryft-core). It follows the v1 API

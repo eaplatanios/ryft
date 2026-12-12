@@ -58,19 +58,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use thiserror::Error;
+
 use ryft_core::macros::check_count;
 use ryft_core::{
-    Array, ArrayBatchingPolicy, ArrayIrBatch, ArrayIrBatchingPolicy, ArrayIrOperation, ArrayIrType, ArrayIrValue,
-    ArrayOperation, ArrayReferenceTransform, ArrayReferenceTransformIndex, ArrayType, Atom, BatchAxis,
-    BatchableOperation, BatchingContext, BatchingDriver, BatchingError, Broadcast, BroadcastOperation, Context,
-    DataType, Dimension, DimensionBounds, DimensionSize, DimensionType, DynamicArrayExtentBatchingPolicy,
-    DynamicBroadcast, EagerContext, FlatProgram, InputRegionProvenance, LogicalMesh, MemberBatchableOperation,
-    MeshAxisType, NamedAxes, Operation, ParallelVary, Placeholder, ProgramBuilder, ProgramError, ProjectedContext,
-    ReferenceType, RegionId, RegionRef, ReshardOperation, Select, Sharding, ShardingDimension, StagingContext,
-    StopGradient, TracingContext, Transpose, TypeError, Typed, TypedProgram, Value, ValueProjection, Zero,
-    rewrite_reference_access_transforms, validated_reference_access_descriptors,
+    Array, ArrayIrBatch, ArrayIrBatchingPolicy, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation,
+    ArrayReferenceTransform, ArrayReferenceTransformIndex, ArrayType, Atom, BatchAxis, BatchableOperation,
+    BatchingContext, BatchingDriver, BatchingError, BroadcastOperation, Context, DataType, Dimension, DimensionBounds,
+    DimensionType, EagerContext, FlatProgram, InputRegionProvenance, LogicalMesh, MeshAxisType, Operation, Placeholder,
+    ProgramBuilder, ProgramError, ReferenceType, RegionId, RegionRef, ReshardOperation, Sharding, ShardingDimension,
+    TypeError, Typed, TypedProgram, Value, ValueProjection, rewrite_reference_access_transforms,
+    validated_reference_access_descriptors,
 };
-use thiserror::Error;
 
 use crate::authoring::validate_kernel_call;
 use crate::calls::{KernelCallOperation, KernelDefinition, KernelError, KernelParameter};
@@ -378,27 +377,9 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
-impl<C, Extension: KernelExtension> BatchableOperation<C, ArrayIrBatchingPolicy> for KernelOperation<Extension>
+impl<C, Extension: KernelExtension> BatchableOperation<C, ArrayIrBatchingPolicy> for KernelCallOperation
 where
-    C: Context<Type = ArrayIrType, Constant = ArrayIrValue<Array>, Operation = Self> + Zero<C::Value>,
-    C::Value: DimensionSize<Extent = C::Value>
-        + DynamicBroadcast
-        + ValueProjection<ArrayType, Projected: Value<Type = ArrayType>>
-        + ValueProjection<DimensionType, Projected: Value<Type = DimensionType>>,
-    <C::Value as ValueProjection<ArrayType>>::Projected: Broadcast + ParallelVary + Select + StopGradient + Transpose,
-    <<C::Value as ValueProjection<ArrayType>>::Projected as Value>::Domain: NamedAxes,
-    ProjectedContext<C, ArrayType>: Context<
-            Type = ArrayType,
-            Value = <C::Value as ValueProjection<ArrayType>>::Projected,
-            Constant = Array,
-            Operation = ArrayOperation<Array>,
-        >,
-    ArrayOperation<Array>:
-        BatchableOperation<ProjectedContext<C, ArrayType>, ArrayBatchingPolicy<DynamicArrayExtentBatchingPolicy>>,
-    TracingContext<ArrayIrValue<Array>, Self>:
-        StagingContext<Type = ArrayIrType, Constant = ArrayIrValue<Array>, Operation = Self>,
+    C: Context<Type = ArrayIrType, Constant = ArrayIrValue<Array>, Operation = KernelOperation<Extension>>,
 {
     fn batch<D: BatchingDriver<C, ArrayIrBatchingPolicy>>(
         &self,
@@ -406,86 +387,10 @@ where
         driver: &D,
         inputs: &[ArrayIrBatch<C::Value>],
     ) -> Result<Vec<ArrayIrBatch<C::Value>>, BatchingError> {
-        let call = match self {
-            Self::Portable(operation) => {
-                return match operation {
-                    ArrayIrOperation::Zero(operation) => operation.batch_in_parent(context, driver, inputs),
-                    ArrayIrOperation::One(operation) => operation.batch_in_parent(context, driver, inputs),
-                    ArrayIrOperation::Iota(operation) => operation.batch_in_parent(context, driver, inputs),
-                    ArrayIrOperation::Array(operation) => context.batch_projected_operation(operation, inputs),
-                    ArrayIrOperation::Dimension(operation) => {
-                        context.batch_replicated_projected_operation::<DimensionType>(operation, inputs)
-                    }
-                    ArrayIrOperation::DimensionSize(operation) => operation.batch(context, driver, inputs),
-                    ArrayIrOperation::DimensionFromScalar(operation) => operation.batch(context, driver, inputs),
-                    ArrayIrOperation::DimensionToScalar(operation) => operation.batch(context, driver, inputs),
-                    ArrayIrOperation::ReferenceNew(operation) => operation.batch(context, driver, inputs),
-                    ArrayIrOperation::ReferenceRead(operation) => operation.batch(context, driver, inputs),
-                    ArrayIrOperation::ReferenceWrite(operation) => operation.batch(context, driver, inputs),
-                    ArrayIrOperation::ReferenceSwap(operation) => operation.batch(context, driver, inputs),
-                    ArrayIrOperation::ReferenceAddUpdate(operation) => operation.batch(context, driver, inputs),
-                    ArrayIrOperation::ReferenceAtomicAddUpdate(operation) => operation.batch(context, driver, inputs),
-                    ArrayIrOperation::ReferenceFreeze(operation) => operation.batch(context, driver, inputs),
-                    ArrayIrOperation::ParallelAllGather(_)
-                    | ArrayIrOperation::ParallelSumScatter(_)
-                    | ArrayIrOperation::ParallelAllToAll(_)
-                    | ArrayIrOperation::ParallelRaggedAllToAll(_) => Err(BatchingError::UnsupportedOperation {
-                        message: format!("batching `{}` in a kernel program is not supported", self.name()),
-                    }),
-                    ArrayIrOperation::Compare(operation) => operation.batch(context, driver, inputs),
-                    ArrayIrOperation::Reshape(operation) => operation.batch(context, driver, inputs),
-                    ArrayIrOperation::Broadcast(operation) => operation.batch(context, driver, inputs),
-                    ArrayIrOperation::Pad(operation) => operation.batch(context, driver, inputs),
-                    ArrayIrOperation::Concatenate(operation) => operation.batch(context, driver, inputs),
-                    ArrayIrOperation::DynamicSlice(operation) => operation.batch(context, driver, inputs),
-                    ArrayIrOperation::ShardMap(operation) => operation.batch(context, driver, inputs),
-                    ArrayIrOperation::Condition(operation) => operation.batch(context, driver, inputs),
-                    ArrayIrOperation::While(operation) => operation.batch(context, driver, inputs),
-                    ArrayIrOperation::Scan(operation) => operation.batch(context, driver, inputs),
-                    ArrayIrOperation::Rematerialize(operation) => operation.batch(context, driver, inputs),
-                    ArrayIrOperation::LinearCall(operation) => operation.batch(context, driver, inputs),
-                    ArrayIrOperation::Call(operation) => operation.batch(context, driver, inputs),
-                    ArrayIrOperation::RngBitGenerator(operation) => operation.batch(context, driver, inputs),
-                    ArrayIrOperation::Assert(_) => Err(BatchingError::UnsupportedOperation {
-                        message: format!("batching `{}` in a kernel program is not supported", self.name()),
-                    }),
-                    ArrayIrOperation::Guard(operation) => operation.batch(context, driver, inputs),
-                    ArrayIrOperation::Cast(operation) => operation.batch(context, driver, inputs),
-                    ArrayIrOperation::CustomCall(_)
-                    | ArrayIrOperation::Composite(_)
-                    | ArrayIrOperation::CompositeTranspose(_)
-                    | ArrayIrOperation::LiftedComposite(_)
-                    | ArrayIrOperation::LiftedCompositeTranspose(_) => Err(BatchingError::UnsupportedOperation {
-                        message: format!("batching `{}` in a kernel program is not supported", self.name()),
-                    }),
-                };
-            }
-            Self::Call(call) => call,
-            Self::Scratch(_)
-            | Self::TileLoad(_)
-            | Self::TileStore(_)
-            | Self::AsyncCopy(_)
-            | Self::Wait(_)
-            | Self::MaskedLoad(_)
-            | Self::MaskedStore(_)
-            | Self::MaskedSwap(_)
-            | Self::MaskedAtomicAddUpdate(_)
-            | Self::WindowMask(_)
-            | Self::Extension(_) => {
-                return Err(BatchingError::UnsupportedOperation {
-                    message: format!(
-                        "kernel operation `{}` must be batched through its complete kernel call",
-                        self.name(),
-                    ),
-                });
-            }
-        };
-
-        call.validate_region_count(driver.region_count())?;
+        self.validate_region_count(driver.region_count())?;
 
         let definition =
-            KernelDefinition::new(call.clone(), driver.region(0)?.to_program()).map_err(ProgramError::custom)?;
-
+            KernelDefinition::new(self.clone(), driver.region(0)?.to_program()).map_err(ProgramError::custom)?;
         let prepared = prepare_batched_inputs(context, &definition, inputs.to_vec())?;
 
         // The batched call is bound directly, so it is validated here like every other staged call.
@@ -510,6 +415,8 @@ where
         prepared.finish_outputs(context.parent(), &definition, &axes, values)
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Packed input carriers, optional explicit batch extent, shared mesh, and reconciled batch axis sharding produced by
 /// [`prepare_batched_inputs`].
@@ -793,8 +700,6 @@ where
     }
     Ok(PreparedKernelBatch { inputs, explicit_batch_size, mesh, axis_sharding })
 }
-
-// TODO(eaplatanios): Review this module.
 
 /// Batches a [`RegionRef`] containing [`KernelOperation`]s for [`KernelDefinition::batched_unverified`].
 trait RegionRefKernelBatchingExtension {
@@ -1084,12 +989,14 @@ mod tests {
     use ryft_core::{
         ASSERT_OPERATION_NAME, AddOperation, ArrayReference, ArrayReferenceDischarge, ArraySliceAxis, AssertOperation,
         AssertionError, AttachedRegions, Axis, Batch, BatchAxisSpecification, BatchedProgram, BatchingTracer,
-        CALL_OPERATION_NAME, CallOperation, ComparisonDirection, Condition, ConditionOperation, DimensionAddOperation,
-        DimensionValue, DimensionVariable, EffectClass, EmptyRegionDriver, GUARD_OPERATION_NAME, GuardOperation,
-        Layout, MeshAxis, NegOperation, NestedTracingContext, ProgramBatchingOutputAxesPolicy, RecursiveBatchingDriver,
-        ReferenceAddUpdate, ReferenceAtomicAddUpdate, ReferenceDischargeContext, ReferenceDischargeValue,
-        ReferenceDischargeableOperation, ReferenceRead, ReferenceWrite, ReferenceWriteOperation, SCAN_OPERATION_NAME,
-        ScanOperation, SemanticKeyEncoder, Shape, TiledLayout, Tracer,
+        CALL_OPERATION_NAME, COMPOSITE_OPERATION_NAME, CallOperation, CollectiveOptions, ComparisonDirection,
+        CompositeJvpRule, CompositeOperation, Condition, ConditionOperation, DimensionAddOperation, DimensionValue,
+        DimensionVariable, EffectClass, EmptyRegionDriver, GUARD_OPERATION_NAME, GuardOperation, Layout, MeshAxis,
+        NegOperation, NestedTracingContext, PARALLEL_ALL_GATHER_OPERATION_NAME, ParallelAllGatherOperation,
+        ParallelAllGatherOutputVariance, ProgramBatchingOutputAxesPolicy, RecursiveBatchingDriver, ReferenceAddUpdate,
+        ReferenceAtomicAddUpdate, ReferenceDischargeContext, ReferenceDischargeValue, ReferenceDischargeableOperation,
+        ReferenceRead, ReferenceWrite, ReferenceWriteOperation, SCAN_OPERATION_NAME, ScanOperation, SemanticKeyEncoder,
+        Shape, StagingContext, TiledLayout, Tracer, TracingContext, ZeroOperation,
     };
 
     use crate::authoring::{
@@ -1103,6 +1010,7 @@ mod tests {
         AsyncCopyOperation, MaskedLoadOperation, MaskedStoreOperation, WAIT_OPERATION_NAME, WaitOperation,
         WindowMaskOperation,
     };
+    use crate::operations::tests::TestExtension;
 
     use super::*;
 
@@ -2521,6 +2429,17 @@ mod tests {
     }
 
     #[test]
+    fn test_kernel_operation_batch_portable_constructor() {
+        // Construct the mixed variant explicitly because lifting a static zero selects the projected array variant.
+        let zero = ZeroOperation::new(ArrayType::scalar(DataType::I32));
+        let operation = KernelOperation::Portable(ArrayIrOperation::Zero(zero));
+        assert_eq!(
+            operation.batch(&batching_context(2), &EmptyRegionDriver, &[]),
+            Ok(vec![TestBatch::replicated(TestValue::Array(Array::scalar(0i32).unwrap()))]),
+        );
+    }
+
+    #[test]
     fn test_kernel_operation_batch_portable_arrays() {
         // The projected array rule broadcasts a replicated scalar across the mapped input.
         let operation: KernelOperation = AddOperation::<ArrayType>::new().into();
@@ -2550,6 +2469,42 @@ mod tests {
     }
 
     #[test]
+    fn test_kernel_operation_batch_portable_call() {
+        // The callee and its driver belong to the enclosing kernel family, even for a portable call.
+        let (_, callee) = TestContext::trace(
+            |inputs: Vec<_>| inputs[0].context().bind(ArrayOperation::Neg(NegOperation::new()), vec![], &inputs),
+            vec![ArrayIrType::Array(ArrayType::scalar(DataType::I32))],
+        )
+        .unwrap();
+        let callees = [Arc::new(callee)];
+        let regions = AttachedRegions::Callees(&callees);
+        let driver = RecursiveBatchingDriver::new(&regions);
+        let call: KernelOperation = CallOperation::<ArrayIrType>::new(0).into();
+        let input = TestBatch::new(TestValue::Array(Array::vector(vec![2i32, 5]).unwrap()), Some(0)).unwrap();
+        let expected = TestBatch::new(TestValue::Array(Array::vector(vec![-2i32, -5]).unwrap()), Some(0)).unwrap();
+        assert_eq!(call.batch(&batching_context(2), &driver, &[input]), Ok(vec![expected]));
+    }
+
+    #[test]
+    fn test_kernel_operation_batch_rejects_standalone_collectives() {
+        let gather = KernelOperation::Portable(ArrayIrOperation::ParallelAllGather(ParallelAllGatherOperation::new(
+            ["x"],
+            2,
+            0,
+            CollectiveOptions::default(),
+            ParallelAllGatherOutputVariance::Varying,
+        )));
+        assert_eq!(
+            gather.batch(&batching_context(2), &EmptyRegionDriver, &[]),
+            Err(BatchingError::UnsupportedOperation {
+                message: format!(
+                    "batching `{PARALLEL_ALL_GATHER_OPERATION_NAME}` in a kernel program is not supported"
+                ),
+            }),
+        );
+    }
+
+    #[test]
     fn test_kernel_operation_batch_rejects_standalone_assertions() {
         let assertion: KernelOperation = AssertOperation::<ArrayIrType>::new("expected true").into();
         let condition = TestBatch::replicated(TestValue::Array(Array::scalar(true).unwrap()));
@@ -2557,6 +2512,20 @@ mod tests {
             assertion.batch(&batching_context(2), &EmptyRegionDriver, &[condition]),
             Err(BatchingError::UnsupportedOperation {
                 message: format!("batching `{ASSERT_OPERATION_NAME}` in a kernel program is not supported"),
+            }),
+        );
+    }
+
+    #[test]
+    fn test_kernel_operation_batch_rejects_standalone_composites() {
+        let composite = KernelOperation::Portable(ArrayIrOperation::Composite(CompositeOperation::from_rule_regions(
+            CompositeJvpRule::Absent,
+            false,
+        )));
+        assert_eq!(
+            composite.batch(&batching_context(2), &EmptyRegionDriver, &[]),
+            Err(BatchingError::UnsupportedOperation {
+                message: format!("batching `{COMPOSITE_OPERATION_NAME}` in a kernel program is not supported"),
             }),
         );
     }
@@ -2572,6 +2541,22 @@ mod tests {
                 message: format!(
                     "kernel operation `{WAIT_OPERATION_NAME}` must be batched through its complete kernel call",
                 ),
+            }),
+        );
+    }
+
+    #[test]
+    fn test_kernel_operation_batch_rejects_standalone_extensions() {
+        // The extension has no batching rule of its own.
+        let parent = EagerContext::<TestValue, KernelOperation<TestExtension>>::new();
+        let extent = TestValue::Dimension(DimensionValue::constant(2).unwrap());
+        let context = BatchingContext::<_, ArrayIrBatchingPolicy>::new(parent, extent);
+        let operation = KernelOperation::Extension(TestExtension::Synchronous);
+        assert_eq!(
+            operation.batch(&context, &EmptyRegionDriver, &[]),
+            Err(BatchingError::UnsupportedOperation {
+                message: "kernel operation `test_synchronous` must be batched through its complete kernel call"
+                    .to_owned(),
             }),
         );
     }

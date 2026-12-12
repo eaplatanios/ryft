@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-core-dark.svg">
+  <img src="../../assets/logos/ryft-core.svg" alt="ryft-core logo" width="96">
+</picture>
+
 # **Ryft Core:** Work-in-Progress Core APIs
 
 > [!WARNING]

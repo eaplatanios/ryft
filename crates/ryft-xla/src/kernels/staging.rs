@@ -42,8 +42,8 @@ use ryft_core::{
 use ryft_kernels::{
     DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS, KernelCall, KernelCallFamily, KernelCallOperation, KernelCompiler,
     KernelDefinition, KernelError, KernelExtension as PortableKernelExtension, KernelExtensionMemorySemantics,
-    KernelInitializationError, KernelOperation as PortableKernelOperation, KernelParameterAccess, KernelSchedule,
-    KernelTransformError, NoKernelExtension, VerifiedKernel, prepare_batched_inputs, validate_kernel_call,
+    KernelOperation as PortableKernelOperation, KernelParameterAccess, KernelSchedule, KernelTransformError,
+    NoKernelExtension, VerifiedKernel, prepare_batched_inputs, validate_kernel_call,
 };
 use ryft_mlir::ValueRef;
 use ryft_pjrt::{Value as PjrtValue, Version as PjrtVersion};
@@ -823,10 +823,7 @@ where
     if effects.classes().contains(EffectClass::OrderedAssertion) {
         match VerifiedKernel::new(definition, DEFAULT_KERNEL_INTERPRETATION_MAXIMUM_PROGRAMS) {
             Ok(verified) => effects = verified.effects(),
-            Err(
-                KernelInitializationError::QualificationLimit { .. }
-                | KernelInitializationError::UnsupportedLaunch { .. },
-            ) => {}
+            Err(error) if error.is_deferrable() => {}
             Err(error) => return Err(ProgramError::custom(error)),
         }
     }
@@ -2271,8 +2268,8 @@ mod tests {
     };
     use ryft_kernels::{
         BlockMapping, BoundaryPolicy, Grid, GridAxis, KERNEL_CALL_OPERATION_NAME, KernelCallContext,
-        KernelCompilationError, KernelParameter, MappingExpression, ParameterWindow, TileLoadOperation, call_kernel_in,
-        mapped_call, scratch, whole_array_parameter,
+        KernelCompilationError, KernelInitializationError, KernelParameter, MappingExpression, ParameterWindow,
+        TileLoadOperation, call_kernel_in, mapped_call, scratch, whole_array_parameter,
     };
     use sha2::{Digest, Sha256};
 

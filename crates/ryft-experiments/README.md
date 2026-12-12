@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-experiments-dark.svg">
+  <img src="../../assets/logos/ryft-experiments.svg" alt="ryft-experiments logo" width="96">
+</picture>
+
 # **Ryft Experiments:** Work-in-Progress End-to-End Experiments
 
 > [!WARNING]

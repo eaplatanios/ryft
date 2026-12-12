@@ -1,0 +1,64 @@
+<svg role="img" xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+<title>ryft-optimizers</title>
+<desc>A contracting zigzag converges at the marked minimum of a parabola.</desc>
+<g transform="translate(0 0) scale(0.5)">
+<defs>
+<mask id="optimizersouter" maskUnits="userSpaceOnUse" x="0" y="0" width="256" height="256">
+<path d="M23 39Q128 387 233 39" stroke="white" stroke-linecap="round" fill="none" stroke-width="33.85"/>
+</mask>
+</defs>
+<defs>
+<linearGradient id="optimizersp1" gradientUnits="userSpaceOnUse" x1="154" y1="241" x2="238" y2="45">
+<stop offset="0" stop-color="#442AD7"/>
+<stop offset="0.44" stop-color="#2767FE"/>
+<stop offset="0.89" stop-color="#04AFF9"/>
+<stop offset="1" stop-color="#00CFEB"/>
+</linearGradient>
+<linearGradient id="optimizersp2" gradientUnits="userSpaceOnUse" x1="24" y1="29" x2="92" y2="218">
+<stop offset="0" stop-color="#9654FF"/>
+<stop offset="0.3" stop-color="#7137F4"/>
+<stop offset="0.75" stop-color="#A743EB"/>
+<stop offset="1" stop-color="#5428CA"/>
+</linearGradient>
+<linearGradient id="optimizersp3" gradientUnits="userSpaceOnUse" x1="37" y1="29" x2="70" y2="183">
+<stop offset="0" stop-color="#673BF4"/>
+<stop offset="0.5" stop-color="#AC58F4"/>
+<stop offset="1" stop-color="#F96AAF"/>
+</linearGradient>
+<linearGradient id="optimizersp4" gradientUnits="userSpaceOnUse" x1="175" y1="207" x2="234" y2="31">
+<stop offset="0" stop-color="#3B19B6"/>
+<stop offset="0.33333" stop-color="#2769FF"/>
+<stop offset="0.66667" stop-color="#04AFF9"/>
+<stop offset="1" stop-color="#00CFEB"/>
+</linearGradient>
+<linearGradient id="optimizersp5" gradientUnits="userSpaceOnUse" x1="114" y1="26" x2="130" y2="199">
+<stop offset="0" stop-color="#FF855F"/>
+<stop offset="0.5" stop-color="#FF697E"/>
+<stop offset="1" stop-color="#E859CA"/>
+</linearGradient>
+<linearGradient id="optimizersp6" gradientUnits="userSpaceOnUse" x1="141" y1="186" x2="116" y2="239">
+<stop offset="0" stop-color="#FF9974"/>
+<stop offset="0.5" stop-color="#FF638F"/>
+<stop offset="1" stop-color="#F360C0"/>
+</linearGradient>
+</defs>
+<defs>
+<mask id="optimizersspace" maskUnits="userSpaceOnUse" x="0" y="0" width="256" height="256">
+<rect width="256" height="256" fill="white"/>
+<circle cx="128" cy="213" r="36" fill="black"/>
+</mask>
+</defs>
+<g mask="url(#optimizersspace)">
+<path fill="none" stroke-linecap="round" stroke-width="34" stroke="url(#optimizersp1)" d="M23 39Q128 387 233 39"/>
+<path fill="none" stroke-linecap="round" stroke-width="34" stroke="url(#optimizersp2)" d="M23 39Q75.5 213 128 213"/>
+<g mask="url(#optimizersouter)">
+<path fill="url(#optimizersp3)" d="M-5 0H64Q21 144 115 197C69 188 19 148 -5 85Z"/>
+<path fill="url(#optimizersp4)" d="M262 0H197Q215 151 154 197C211 174 245 104 262 40Z"/>
+</g>
+</g>
+<g stroke-linejoin="round">
+<path fill="none" stroke-linecap="round" stroke-width="17" stroke="url(#optimizersp5)" d="M84 30L170 70L99 110L147 141L118 166L128 203"/>
+</g>
+<circle cx="128" cy="213" r="28" fill="url(#optimizersp6)"/>
+</g>
+</svg>

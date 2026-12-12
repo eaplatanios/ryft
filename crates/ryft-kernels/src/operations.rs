@@ -38,7 +38,7 @@ use ryft_core::programs::serialization::{
 };
 use ryft_core::{
     AddOperation, Array, ArrayIrOperation, ArrayIrOperationKey, ArrayIrType, ArrayIrValue, ArrayOperation,
-    ArrayReferenceTransform, ArrayType, AssertOperation, CallOperation, CastOperation, CompareOperation,
+    ArrayReferenceTransform, ArrayType, AssertOperation, BatchingError, CallOperation, CastOperation, CompareOperation,
     CompositeOperation, CompositeTransposeOperation, ConcatenateOperation, ConditionOperation, ConstantOperation,
     Context, CustomCallOperation, DimensionAddOperation, DimensionDivOperation, DimensionFromScalarOperation,
     DimensionMaxOperation, DimensionMinOperation, DimensionMulOperation, DimensionOperation, DimensionPowOperation,
@@ -383,6 +383,10 @@ impl<V: Value<Type = ArrayType>> KernelReferenceOperation for ArrayIrOperation<V
 ///
 /// Outer reference discharge passes [`Call`](Self::Call) through with pure outer value inputs and its local body
 /// references intact, and rejects all other kernel operations outside their owning call.
+///
+/// Batching delegates [`Portable`](Self::Portable) to the array IR rules that support regions owned by this family.
+/// [`Call`](Self::Call) batches its complete kernel, including the grid and block mappings. Operations inside a kernel
+/// body and target extensions require that enclosing call.
 // Keep `Portable` inline so that pattern matching across kernel passes and backends stays direct and allocation-free.
 // This is what results in the need for `#[allow(clippy::large_enum_variant)]` here.
 #[allow(clippy::large_enum_variant)]
@@ -391,7 +395,7 @@ impl<V: Value<Type = ArrayType>> KernelReferenceOperation for ArrayIrOperation<V
     crate = "ryft_core",
     type(ArrayIrType),
     constant(ArrayIrValue<Array>),
-    dispatch(access(ArrayReferenceTransform), partial_evaluation),
+    dispatch(access(ArrayReferenceTransform), partial_evaluation, batching),
 )]
 pub enum KernelOperation<Extension: Operation<Type = ArrayIrType> = NoKernelExtension> {
     #[ryft(
@@ -400,20 +404,31 @@ pub enum KernelOperation<Extension: Operation<Type = ArrayIrType> = NoKernelExte
         lockstep,
         partial_evaluation = ArrayIrOperation::partially_evaluate_in_family,
         split_on_residual_demand = ArrayIrOperation::split_on_residual_demand_in_family,
+        batching_error = Self::unsupported_portable_batch,
     )]
     Portable(ArrayIrOperation<Array>),
     Call(KernelCallOperation),
+    #[ryft(batching_error = Self::requires_kernel_call)]
     Scratch(ScratchOperation),
+    #[ryft(batching_error = Self::requires_kernel_call)]
     TileLoad(TileLoadOperation),
+    #[ryft(batching_error = Self::requires_kernel_call)]
     TileStore(TileStoreOperation),
+    #[ryft(batching_error = Self::requires_kernel_call)]
     AsyncCopy(AsyncCopyOperation),
+    #[ryft(batching_error = Self::requires_kernel_call)]
     Wait(WaitOperation),
+    #[ryft(batching_error = Self::requires_kernel_call)]
     MaskedLoad(MaskedLoadOperation),
+    #[ryft(batching_error = Self::requires_kernel_call)]
     MaskedStore(MaskedStoreOperation),
+    #[ryft(batching_error = Self::requires_kernel_call)]
     MaskedSwap(MaskedSwapOperation),
+    #[ryft(batching_error = Self::requires_kernel_call)]
     MaskedAtomicAddUpdate(MaskedAtomicAddUpdateOperation),
+    #[ryft(batching_error = Self::requires_kernel_call)]
     WindowMask(WindowMaskOperation),
-    #[ryft(partial_evaluation = Self::residualize_extension)]
+    #[ryft(partial_evaluation = Self::residualize_extension, batching_error = Self::requires_kernel_call)]
     Extension(Extension),
 }
 
@@ -466,6 +481,20 @@ impl<Extension: Operation<Type = ArrayIrType>> KernelOperation<Extension> {
     ) -> Result<Vec<PartialEvaluationValue<C::Value>>, ProgramError> {
         let _ = extension;
         context.residualize(operation.clone(), driver.region_programs(), inputs)
+    }
+
+    /// Reports a portable operation whose batching rule cannot run in a kernel program.
+    fn unsupported_portable_batch(&self) -> BatchingError {
+        BatchingError::UnsupportedOperation {
+            message: format!("batching `{}` in a kernel program is not supported", self.name()),
+        }
+    }
+
+    /// Reports a kernel body operation batched without its enclosing call.
+    fn requires_kernel_call(&self) -> BatchingError {
+        BatchingError::UnsupportedOperation {
+            message: format!("kernel operation `{}` must be batched through its complete kernel call", self.name()),
+        }
     }
 }
 

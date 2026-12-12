@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-mosaic-dark.svg">
+  <img src="../../assets/logos/ryft-mosaic.svg" alt="ryft-mosaic logo" width="96">
+</picture>
+
 # Ryft Mosaic
 
 Experimental Mosaic GPU compilation of portable `ryft_kernels` definitions. The adapter owns typed GPU target

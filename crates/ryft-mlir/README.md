@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-mlir-dark.svg">
+  <img src="../../assets/logos/ryft-mlir.svg" alt="ryft-mlir logo" width="96">
+</picture>
+
 # **Ryft MLIR:** Rust Bindings for MLIR
 
 This crate provides high-level Rust bindings for [MLIR](https://mlir.llvm.org/) and a growing set of MLIR dialects

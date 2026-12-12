@@ -3824,7 +3824,7 @@ macro_rules! impl_nullary_batchable_operation {
                 context: &$crate::BatchingContext<__C, $policy>,
                 _driver: &__D,
                 inputs: &[<$policy as $crate::BatchingPolicy<__C>>::Batch],
-            ) -> Result<Vec<<$policy as $crate::BatchingPolicy<__C>>::Batch>, $crate::BatchingError> {
+            ) -> Result<Option<Vec<<$policy as $crate::BatchingPolicy<__C>>::Batch>>, $crate::BatchingError> {
                 for (index, input) in inputs.iter().enumerate() {
                     let axis = <$policy as $crate::BatchingPolicy<__C>>::batch_axis(input);
                     if !axis.is_replicated() {
@@ -3842,12 +3842,13 @@ macro_rules! impl_nullary_batchable_operation {
                     .iter()
                     .map(|input| <$policy as $crate::BatchingPolicy<__C>>::value(input).clone())
                     .collect::<Vec<_>>();
-                Ok(context
+                let outputs = context
                     .parent()
                     .bind(self.clone(), Vec::new(), inputs.as_slice())?
                     .into_iter()
                     .map(<$policy as $crate::BatchingPolicy<__C>>::replicated)
-                    .collect::<Vec<_>>())
+                    .collect::<Vec<_>>();
+                Ok(Some(outputs))
             }
         }
     };

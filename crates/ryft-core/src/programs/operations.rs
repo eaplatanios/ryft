@@ -307,9 +307,11 @@ impl<'f, 'a> OperationFormatter<'f, 'a> {
 ///     [`partially_evaluate`](crate::PartiallyEvaluatableOperation::partially_evaluate) in the enclosing context.
 ///   - `batching` delegates native variants to the payload's own [`BatchableOperation`](crate::BatchableOperation)
 ///     implementation and dispatches mixed variants in either role to the payload's parent-universe
-///     [`MemberBatchableOperation`](crate::MemberBatchableOperation) implementation. Projected variants use the policy
-///     projection named by [`BatchingPolicyProjection`](crate::BatchingPolicyProjection): computational projected
-///     variants apply the payload's member batching rule through
+///     [`MemberBatchableOperation`](crate::MemberBatchableOperation) implementation. If a mixed member returns
+///     `Ok(None)`, the dispatcher returns
+///     [`BatchingError::UnsupportedOperation`](crate::BatchingError::UnsupportedOperation). Projected variants use
+///     the policy projection named by [`BatchingPolicyProjection`](crate::BatchingPolicyProjection). Computational
+///     projected variants apply the payload's member batching rule through
 ///     [`batch_projected_operation`](crate::BatchingContext::batch_projected_operation), while structural projected
 ///     variants bind the payload once in the parent context through
 ///     [`batch_replicated_projected_operation`](crate::BatchingContext::batch_replicated_projected_operation). The
@@ -321,6 +323,10 @@ impl<'f, 'a> OperationFormatter<'f, 'a> {
 ///     fails to satisfy the generated implementation's bounds. A family whose constant type is inferred stays generic
 ///     over its batching policy (e.g., over every array batching mode that its payload rules support), while an
 ///     explicitly declared family uses the canonical policy named by [`BatchableType`](crate::BatchableType).
+///     A native variant with `#[ryft(batching_error = path)]` calls `path(self)` to construct a
+///     [`BatchingError`](crate::BatchingError) without requiring a payload batching rule. A
+///     [nested family](#nested-families) with this attribute first tries its
+///     [parent batching rule](#batching-in-a-parent-family). The attribute requires `dispatch(batching)`.
 ///   - `differentiation` delegates native variants to the payload's own forward mode rule and computational member
 ///     variants to [`MemberDifferentiableOperation`](crate::MemberDifferentiableOperation), and generates the
 ///     structural arms described under [Variant Classes](#variant-classes) directly.
@@ -393,6 +399,18 @@ impl<'f, 'a> OperationFormatter<'f, 'a> {
 /// declare is also an error. The `projected` class always names its member type, so `#[ryft(projected)]` does not
 /// parse.
 ///
+/// ### Batching In A Parent Family
+///
+/// When at least one variant declares `#[ryft(batching_in_parent)]`, the derive generates
+/// [`MemberBatchableOperation`](crate::MemberBatchableOperation) for the enum. This selection is independent
+/// of [`dispatch(batching)`](#dispatchers). A family can implement either rule, both, or neither.
+///
+/// Marked variants reuse the standalone batching rules and policy selection in the parent context. The parent shares
+/// the enum's type and constant type, but supplies its own operation family and attached regions. A successful rule
+/// returns `Ok(Some(outputs))`, even when it produces no outputs. A member that declines passes `Ok(None)` through
+/// to the parent. Unmarked variants also return `Ok(None)` and impose no payload batching bounds. Errors propagate
+/// unchanged.
+///
 /// ### Member Transposition
 ///
 /// A computational projected payload implements [`MemberTransposableOperation`](crate::MemberTransposableOperation).
@@ -408,8 +426,8 @@ impl<'f, 'a> OperationFormatter<'f, 'a> {
 /// A native variant whose payload is itself a complete operation family of the enum's primary type `T` (e.g., an
 /// [`ArrayIrOperation`](crate::ArrayIrOperation) embedded in a backend family that adds its own operations) may declare
 /// `#[ryft(family)]`. The marker cannot be combined with a member class, because the payload belongs to `T`, and it
-/// cannot be placed on a bare generic payload variant, which has no owned conversion. The variant remains native in
-/// every generated implementation except two:
+/// cannot be placed on a bare generic payload variant, which has no owned conversion. The following implementations
+/// give nested families special handling:
 ///
 ///   - The [`OperationPayloadProjection`] implementation delegates to the nested family in both directions, exactly
 ///     like a projected member variant, so that payloads held anywhere inside the nested family are recognized and
@@ -421,6 +439,11 @@ impl<'f, 'a> OperationFormatter<'f, 'a> {
 ///     the partial evaluation context, the driver, the inputs, and the demanded outputs, in that order. It returns
 ///     the result of [`split_on_residual_demand`](crate::PartiallyEvaluatableOperation::split_on_residual_demand)
 ///     in the enclosing context. Without a split rule the dispatcher returns `Ok(None)` to keep the application whole.
+///   - The `batching` dispatcher normally uses the payload's own [`BatchableOperation`](crate::BatchableOperation)
+///     rule. With `#[ryft(batching_error = path)]`, it instead calls
+///     [`batch_in_parent`](crate::MemberBatchableOperation::batch_in_parent) using the enclosing context and driver.
+///     Only `Ok(None)` invokes `path` with a reference to the enclosing operation. The dispatcher returns the resulting
+///     [`BatchingError`](crate::BatchingError) to the caller.
 ///
 /// ### Suppressing The Owned Conversion
 ///
@@ -447,9 +470,13 @@ impl<'f, 'a> OperationFormatter<'f, 'a> {
 ///   - An [`InterpretableOperation<C>`](crate::InterpretableOperation) implementation that forwards native variants
 ///     directly and projects member variants into their native eager value family. Operation-specific eager semantics
 ///     still live on the payload implementations; the enum is only an adapter and dispatcher.
-///   - [`PartiallyEvaluatableOperation`](crate::PartiallyEvaluatableOperation),
-///     [`BatchableOperation`](crate::BatchableOperation), [`DifferentiableOperation`](crate::DifferentiableOperation),
-///     and [`TransposableOperation`](crate::TransposableOperation) dispatchers, when selected through
+///   - [`PartiallyEvaluatableOperation`](crate::PartiallyEvaluatableOperation) and
+///     [`BatchableOperation`](crate::BatchableOperation) dispatchers, when selected through
+///     [`#[ryft(dispatch(...))]`](#dispatchers).
+///   - A [`MemberBatchableOperation`](crate::MemberBatchableOperation) dispatcher, when at least one variant selects
+///     [`#[ryft(batching_in_parent)]`](#batching-in-a-parent-family).
+///   - [`DifferentiableOperation`](crate::DifferentiableOperation) and
+///     [`TransposableOperation`](crate::TransposableOperation) dispatchers, when selected through
 ///     [`#[ryft(dispatch(...))]`](#dispatchers).
 ///   - A canonical [`OperationProjection<U>`] implementation for every projected member variant, in either role, naming
 ///     that variant's payload family as the enum's projection into `U`. Native and mixed variants do not define a
@@ -505,9 +532,9 @@ impl<'f, 'a> OperationFormatter<'f, 'a> {
 ///   - Generated semantic dispatchers place their required bounds on the participating payloads. Payload-specific
 ///     value and context requirements belong on the payload's own semantic-trait implementation; the enum does not
 ///     duplicate them.
-///   - Reference discharge, partial evaluation, batching, differentiation, and transposition require selecting the
-///     corresponding dispatcher. Interpretation is always generated and therefore does not appear in the
-///     `dispatch(...)` attribute.
+///   - Reference discharge, partial evaluation, standalone batching, differentiation, and transposition require
+///     selecting the corresponding dispatcher. [Parent batching](#batching-in-a-parent-family) is selected by
+///     variant markers. Interpretation is always generated.
 ///
 /// ## Examples
 ///
@@ -1477,9 +1504,9 @@ impl<O: Default + Operation> OperationProvider<O::Type> for O {
     }
 }
 
-/// Parent-universe [`Operation`] contract for a payload whose native operation type does not describe
-/// the complete instruction boundary in that parent universe. This is the base-operation counterpart
-/// of [`MemberBatchableOperation`](crate::MemberBatchableOperation) and
+/// Parent-universe [`Operation`] contract for a payload whose native operation type does not describe the complete
+/// instruction boundary in that parent universe. For mixed operations, this is the base-operation counterpart of
+/// [`MemberBatchableOperation`](crate::MemberBatchableOperation) and
 /// [`MemberDifferentiableOperation`](crate::MemberDifferentiableOperation).
 ///
 /// Most [`Operation`] enum variants do not need this capability. Family-native payloads already implement

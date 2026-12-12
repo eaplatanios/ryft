@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-pjrt-dark.svg">
+  <img src="../../assets/logos/ryft-pjrt.svg" alt="ryft-pjrt logo" width="96">
+</picture>
+
 # **Ryft PJRT:** Rust Bindings for PJRT
 
 This crate provides high-level Rust bindings for [PJRT](https://openxla.org/xla/pjrt), the runtime interface used by

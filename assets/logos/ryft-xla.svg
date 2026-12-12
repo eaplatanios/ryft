@@ -1,0 +1,102 @@
+<svg role="img" xmlns="http://www.w3.org/2000/svg" width="144" height="144" viewBox="0 0 144 144">
+<title>ryft-xla</title>
+<desc>The Ryft Pipeline symbol with the inner emblem from the OpenXLA logo.</desc>
+<g transform="translate(8 8) scale(1)">
+<g transform="translate(3.55805 -4.23221) scale(0.38951)">
+<defs>
+<linearGradient id="RyftPipelinexlap1" gradientUnits="userSpaceOnUse" x1="49" y1="83" x2="91" y2="168">
+<stop offset="0" stop-color="#3B19B6"/>
+<stop offset="0.33333" stop-color="#962FAD"/>
+<stop offset="0.66667" stop-color="#FF638F"/>
+<stop offset="1" stop-color="#FF8A6F"/>
+</linearGradient>
+<radialGradient id="RyftPipelinexlap2" gradientUnits="userSpaceOnUse" cx="130" cy="126" r="95">
+<stop offset="0" stop-color="#FF6DAF" stop-opacity="0.8"/>
+<stop offset="1" stop-color="#FF6DAF" stop-opacity="0"/>
+</radialGradient>
+<linearGradient id="RyftPipelinexlap3" gradientUnits="userSpaceOnUse" x1="24" y1="22" x2="126" y2="123">
+<stop offset="0" stop-color="#673BF4"/>
+<stop offset="0.5" stop-color="#AC58F4"/>
+<stop offset="1" stop-color="#F366BF"/>
+</linearGradient>
+<linearGradient id="RyftPipelinexlap4" gradientUnits="userSpaceOnUse" x1="31" y1="44" x2="108" y2="113">
+<stop offset="0" stop-color="#FF8A6F"/>
+<stop offset="0.5" stop-color="#FF638F"/>
+<stop offset="1" stop-color="#F366BF"/>
+</linearGradient>
+<linearGradient id="RyftPipelinexlap5" gradientUnits="userSpaceOnUse" x1="49" y1="83" x2="91" y2="168">
+<stop offset="0" stop-color="#3B19B6"/>
+<stop offset="0.5" stop-color="#673BF4"/>
+<stop offset="1" stop-color="#585BFF"/>
+</linearGradient>
+<radialGradient id="RyftPipelinexlap6" gradientUnits="userSpaceOnUse" cx="130" cy="126" r="95">
+<stop offset="0" stop-color="#5F72FF" stop-opacity="0.8"/>
+<stop offset="1" stop-color="#5F72FF" stop-opacity="0"/>
+</radialGradient>
+<linearGradient id="RyftPipelinexlap7" gradientUnits="userSpaceOnUse" x1="24" y1="22" x2="126" y2="123">
+<stop offset="0" stop-color="#673BF4"/>
+<stop offset="0.5" stop-color="#585BFF"/>
+<stop offset="1" stop-color="#9494FF"/>
+</linearGradient>
+<linearGradient id="RyftPipelinexlap8" gradientUnits="userSpaceOnUse" x1="31" y1="44" x2="108" y2="113">
+<stop offset="0" stop-color="#AC58F4"/>
+<stop offset="0.5" stop-color="#673BF4"/>
+<stop offset="1" stop-color="#9494FF"/>
+</linearGradient>
+<linearGradient id="RyftPipelinexlap9" gradientUnits="userSpaceOnUse" x1="49" y1="83" x2="91" y2="168">
+<stop offset="0" stop-color="#2769FF"/>
+<stop offset="0.5" stop-color="#04AFF9"/>
+<stop offset="1" stop-color="#00CFEB"/>
+</linearGradient>
+<radialGradient id="RyftPipelinexlap10" gradientUnits="userSpaceOnUse" cx="130" cy="126" r="95">
+<stop offset="0" stop-color="#06CEF5" stop-opacity="0.8"/>
+<stop offset="1" stop-color="#06CEF5" stop-opacity="0"/>
+</radialGradient>
+<linearGradient id="RyftPipelinexlap11" gradientUnits="userSpaceOnUse" x1="24" y1="22" x2="126" y2="123">
+<stop offset="0" stop-color="#00CFEB"/>
+<stop offset="0.5" stop-color="#04AFF9"/>
+<stop offset="1" stop-color="#00CFEB"/>
+</linearGradient>
+<linearGradient id="RyftPipelinexlap12" gradientUnits="userSpaceOnUse" x1="31" y1="44" x2="108" y2="113">
+<stop offset="0" stop-color="#00CFEB"/>
+<stop offset="0.5" stop-color="#04AFF9"/>
+<stop offset="1" stop-color="#00CFEB"/>
+</linearGradient>
+</defs>
+<g transform="translate(-6 0) scale(1)">
+<path fill="url(#RyftPipelinexlap1)" d="M12 53C-14 24 23 -1 54 29L114 92Q148 128 114 164L54 227C23 257 -14 232 12 203L60 151Q80 128 60 105Z"/>
+<path fill="url(#RyftPipelinexlap2)" d="M12 53C-14 24 23 -1 54 29L114 92Q148 128 114 164L54 227C23 257 -14 232 12 203L60 151Q80 128 60 105Z"/>
+<path fill="url(#RyftPipelinexlap3)" d="M12 53C-14 24 23 -1 54 29L114 92Q131 110 131 128C109 91 39 86 12 53Z"/>
+<g transform="translate(0 256) scale(1 -1)">
+<path fill="url(#RyftPipelinexlap4)" d="M12 53C-14 24 23 -1 54 29L114 92Q131 110 131 128C109 91 39 86 12 53Z"/>
+</g>
+</g>
+<g transform="translate(63 0) scale(1)">
+<path fill="url(#RyftPipelinexlap5)" d="M9 43C-5 29 23 -1 54 29L114 92Q148 128 114 164L54 227C23 257 -5 227 9 213L53 166Q88 128 53 90Z"/>
+<path fill="url(#RyftPipelinexlap6)" d="M9 43C-5 29 23 -1 54 29L114 92Q148 128 114 164L54 227C23 257 -5 227 9 213L53 166Q88 128 53 90Z"/>
+<path fill="url(#RyftPipelinexlap7)" d="M9 43C-5 29 23 -1 54 29L114 92Q131 110 131 128C113 98 73 99 42 78Z"/>
+<g transform="translate(0 256) scale(1 -1)">
+<path fill="url(#RyftPipelinexlap8)" d="M9 43C-5 29 23 -1 54 29L114 92Q131 110 131 128C113 98 73 99 42 78Z"/>
+</g>
+</g>
+<g transform="translate(132 0) scale(1)">
+<path fill="url(#RyftPipelinexlap9)" d="M9 43C-5 29 23 -1 54 29L114 92Q148 128 114 164L54 227C23 257 -5 227 9 213L53 166Q88 128 53 90Z"/>
+<path fill="url(#RyftPipelinexlap10)" d="M9 43C-5 29 23 -1 54 29L114 92Q148 128 114 164L54 227C23 257 -5 227 9 213L53 166Q88 128 53 90Z"/>
+<path fill="url(#RyftPipelinexlap11)" d="M9 43C-5 29 23 -1 54 29L114 92Q131 110 131 128C113 98 73 99 42 78Z"/>
+<g transform="translate(0 256) scale(1 -1)">
+<path fill="url(#RyftPipelinexlap12)" d="M9 43C-5 29 23 -1 54 29L114 92Q131 110 131 128C113 98 73 99 42 78Z"/>
+</g>
+</g>
+</g>
+<g transform="translate(107.24 96.24) scale(2.05) translate(-27.765 -32.09)">
+    <polygon fill="#3775E0" points="31.38 32.09 36.73 22.81 37.94 24.89 33.78 32.09 36.73 37.2 34.33 37.2 31.38 32.09"/>
+    <polygon fill="#5EA8DA" points="24.15 32.09 18.8 41.37 17.59 39.29 21.75 32.09 18.8 26.98 21.2 26.98 24.15 32.09"/>
+    <polygon fill="#15273B"
+             points="33.12 39.29 28.97 32.09 34.33 22.81 31.92 22.81 30.17 25.84 28.42 22.81
+                     26.02 22.81 28.97 27.92 27.76 30 23.61 22.81 18.8 22.81 17.59 24.89
+                     22.41 24.89 26.56 32.09 21.2 41.37 23.61 41.37 25.36 38.34 27.11 41.37
+                     29.51 41.37 26.56 36.26 27.76 34.17 31.92 41.37 36.73 41.37 37.94 39.29
+                     33.12 39.29"/>
+</g>
+</g>
+</svg>

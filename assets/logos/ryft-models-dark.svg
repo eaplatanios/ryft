@@ -1,0 +1,58 @@
+<svg role="img" xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+<title>ryft-models</title>
+<desc>Three model layers.</desc>
+<g transform="translate(3.52756 3.52756) scale(0.47244)">
+<defs>
+<linearGradient id="Solo4p1" gradientUnits="userSpaceOnUse" x1="17" y1="-38" x2="-1" y2="47">
+<stop offset="0" stop-color="#962FAD"/>
+<stop offset="0.5" stop-color="#2769FF"/>
+<stop offset="1" stop-color="#11F4FF"/>
+</linearGradient>
+<radialGradient id="Solo4p2" gradientUnits="userSpaceOnUse" cx="120" cy="0" r="110">
+<stop offset="0" stop-color="#F366BF"/>
+<stop offset="1" stop-color="#F366BF" stop-opacity="0"/>
+</radialGradient>
+<linearGradient id="Solo4p3" gradientUnits="userSpaceOnUse" x1="0" y1="8" x2="-86" y2="1">
+<stop offset="0" stop-color="#2B168F"/>
+<stop offset="0.5" stop-color="#3B19B6"/>
+<stop offset="1" stop-color="#585BFF"/>
+</linearGradient>
+<linearGradient id="Solo4p4" gradientUnits="userSpaceOnUse" x1="-102" y1="-14" x2="117" y2="19">
+<stop offset="0" stop-color="#AC58F4"/>
+<stop offset="0.25" stop-color="#673BF4"/>
+<stop offset="0.5" stop-color="#2769FF"/>
+<stop offset="0.75" stop-color="#06C8FF"/>
+<stop offset="1" stop-color="#11F4FF"/>
+</linearGradient>
+<radialGradient id="Solo4p5" gradientUnits="userSpaceOnUse" cx="0" cy="-47" r="92">
+<stop offset="0" stop-color="#2B168F" stop-opacity="0.87"/>
+<stop offset="1" stop-color="#2B168F" stop-opacity="0"/>
+</radialGradient>
+<linearGradient id="Solo4p6" gradientUnits="userSpaceOnUse" x1="-70" y1="47" x2="88" y2="-30">
+<stop offset="0" stop-color="#673BF4"/>
+<stop offset="0.5" stop-color="#AC58F4"/>
+<stop offset="1" stop-color="#F366BF"/>
+</linearGradient>
+<linearGradient id="Solo4p7" gradientUnits="userSpaceOnUse" x1="-79" y1="29" x2="53" y2="-42">
+<stop offset="0" stop-color="#673BF4"/>
+<stop offset="0.25" stop-color="#AC58F4"/>
+<stop offset="0.5" stop-color="#F366BF"/>
+<stop offset="0.75" stop-color="#FF638F"/>
+<stop offset="1" stop-color="#FFA082"/>
+</linearGradient>
+</defs>
+<g transform="translate(128 194) scale(0.98)">
+<path fill="url(#Solo4p1)" d="M-21 -50Q0 -60 21 -50L116 -11Q142 0 116 11L21 50Q0 60 -21 50L-116 11Q-142 0 -116 -11Z"/>
+<path fill="url(#Solo4p2)" d="M-21 -50Q0 -60 21 -50L116 -11Q142 0 116 11L21 50Q0 60 -21 50L-116 11Q-142 0 -116 -11Z"/>
+<path fill="url(#Solo4p3)" d="M-21 -50Q0 -60 21 -50L116 -11Q129 -6 129 0C64 -33 0 55 -95 20L-116 11Q-142 0 -116 -11Z"/>
+</g>
+<g transform="translate(128 128) scale(0.98)">
+<path fill="url(#Solo4p4)" d="M-21 -50Q0 -60 21 -50L116 -11Q142 0 116 11L21 50Q0 60 -21 50L-116 11Q-142 0 -116 -11Z"/>
+<path fill="url(#Solo4p5)" d="M-21 -50Q0 -60 21 -50L116 -11Q142 0 116 11L21 50Q0 60 -21 50L-116 11Q-142 0 -116 -11Z"/>
+</g>
+<g transform="translate(128 62) scale(0.98)">
+<path fill="url(#Solo4p6)" d="M-21 -50Q0 -60 21 -50L116 -11Q142 0 116 11L21 50Q0 60 -21 50L-116 11Q-142 0 -116 -11Z"/>
+<path fill="url(#Solo4p7)" d="M-21 -50Q0 -60 21 -50L116 -11Q129 -6 129 0C64 -33 0 55 -95 20L-116 11Q-142 0 -116 -11Z"/>
+</g>
+</g>
+</svg>

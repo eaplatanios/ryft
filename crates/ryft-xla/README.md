@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-xla-dark.svg">
+  <img src="../../assets/logos/ryft-xla.svg" alt="ryft-xla logo" width="96">
+</picture>
+
 # **Ryft XLA:** XLA Backend for Ryft
 
 > [!WARNING]

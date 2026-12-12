@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-kernels-dark.svg">
+  <img src="../../assets/logos/ryft-kernels.svg" alt="ryft-kernels logo" width="96">
+</picture>
+
 # Ryft Kernels
 
 `ryft-kernels` lets you write a computation for one block of an array and apply it across the whole array. Ryft checks

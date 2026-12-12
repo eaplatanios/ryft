@@ -1224,6 +1224,10 @@ impl<
 ///
 /// Attached regions use the full [`ArrayIrType`] universe. Refer to the corresponding payload operation documentation
 /// for reference-state validation and transform restrictions.
+///
+/// When another family embeds this one, its regions may also contain operations from that family. Only variants marked
+/// `#[ryft(batching_in_parent)]` can reuse their batching rules with those regions. The remaining variants return
+/// `Ok(None)` from [`batch_in_parent`](crate::MemberBatchableOperation::batch_in_parent).
 #[derive(Clone, Debug, Operation)]
 #[ryft(
     type(ArrayIrType),
@@ -1233,15 +1237,15 @@ impl<
 )]
 pub enum ArrayIrOperation<A: Value<Type = ArrayType>> {
     /// Constructs a zero-filled array of the stored type using explicit runtime extents.
-    #[ryft(mixed(structural), skip_from)]
+    #[ryft(mixed(structural), skip_from, batching_in_parent)]
     Zero(ZeroOperation<ArrayType>),
 
     /// Constructs a one-filled array of the stored type using explicit runtime extents.
-    #[ryft(mixed(structural), skip_from)]
+    #[ryft(mixed(structural), skip_from, batching_in_parent)]
     One(OneOperation<ArrayType>),
 
     /// Constructs an index array using the stored type, iota axis, and explicit runtime extents.
-    #[ryft(mixed(structural), skip_from)]
+    #[ryft(mixed(structural), skip_from, batching_in_parent)]
     Iota(IotaOperation<ArrayType>),
 
     /// Region-free [`ArrayOperation`] member, reached by projecting the complete instruction boundary to [`ArrayType`].
@@ -1253,42 +1257,53 @@ pub enum ArrayIrOperation<A: Value<Type = ArrayType>> {
         collective,
         lockstep,
         skip_from,
-        partial_evaluation = ArrayOperation::partially_evaluate_member
+        partial_evaluation = ArrayOperation::partially_evaluate_member,
+        batching_in_parent,
     )]
     Array(ArrayOperation<A>),
 
     /// Homogeneous [`DimensionOperation`] member.
-    #[ryft(projected(DimensionType, structural))]
+    #[ryft(projected(DimensionType, structural), batching_in_parent)]
     Dimension(DimensionOperation<DimensionValue>),
 
     /// Reads an array axis extent as a first-class dimension.
+    #[ryft(batching_in_parent)]
     DimensionSize(DimensionSizeOperation),
 
     /// Checks and converts scalar-array data into a first-class dimension.
+    #[ryft(batching_in_parent)]
     DimensionFromScalar(DimensionFromScalarOperation),
 
     /// Converts a first-class dimension into scalar-array data.
+    #[ryft(batching_in_parent)]
     DimensionToScalar(DimensionToScalarOperation),
 
     /// Creates a whole-array reference root.
+    #[ryft(batching_in_parent)]
     ReferenceNew(ReferenceNewOperation<ArrayType, ArrayIrType>),
 
     /// Reads the array addressed by a reference path.
+    #[ryft(batching_in_parent)]
     ReferenceRead(ReferenceReadOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>),
 
     /// Writes through a reference path without reading its previous value.
+    #[ryft(batching_in_parent)]
     ReferenceWrite(ReferenceWriteOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>),
 
     /// Writes through a reference path and returns the previous value.
+    #[ryft(batching_in_parent)]
     ReferenceSwap(ReferenceSwapOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>),
 
     /// Adds an update through a reference path in program order.
+    #[ryft(batching_in_parent)]
     ReferenceAddUpdate(ReferenceAddUpdateOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>),
 
     /// Atomically adds an update through a reference path.
+    #[ryft(batching_in_parent)]
     ReferenceAtomicAddUpdate(ReferenceAtomicAddUpdateOperation<ArrayType, ArrayIrType, ArrayReferenceTransform>),
 
     /// Consumes a whole-array reference and returns its final value.
+    #[ryft(batching_in_parent)]
     ReferenceFreeze(ReferenceFreezeOperation<ArrayType, ArrayIrType>),
 
     /// All-gather with explicit result extents.
@@ -1312,64 +1327,74 @@ pub enum ArrayIrOperation<A: Value<Type = ArrayType>> {
     /// This crossing cannot belong to the homogeneous [`DimensionOperation`] family. Array comparisons use
     /// [`ArrayOperation::Compare`] through [`Array`](Self::Array) while array-dimension and dimension-array
     /// pairs are rejected.
+    #[ryft(batching_in_parent)]
     Compare(CompareOperation<ArrayIrType>),
 
     /// Reshapes using one first-class dimension input per output axis.
+    #[ryft(batching_in_parent)]
     Reshape(DynamicReshapeOperation),
 
     /// Broadcasts using one first-class dimension input per output axis.
+    #[ryft(batching_in_parent)]
     Broadcast(DynamicBroadcastOperation),
 
     /// Pads using one explicit result-extent input per output axis.
+    #[ryft(batching_in_parent)]
     Pad(PadOperation<ArrayIrType>),
 
     /// Concatenates arrays using one trailing result-extent input.
+    #[ryft(batching_in_parent)]
     Concatenate(ConcatenateOperation<ArrayIrType>),
 
     /// Slices using first-class dimension inputs for starts and output sizes.
+    #[ryft(batching_in_parent)]
     DynamicSlice(DynamicSliceOperation<ArrayIrType>),
 
     /// Manual Single Program Multiple Data (SPMD) computation whose array IR body runs once per device coordinate along
     /// its active manual axes. Refer to [`ShardMapOperation`] for array/reference boundaries and first-class dimensions
     /// inside the body.
+    #[ryft(batching_in_parent)]
     ShardMap(ShardMapOperation),
 
     /// Branches between array IR regions.
-    #[ryft(lockstep)]
+    #[ryft(lockstep, batching_in_parent)]
     Condition(ConditionOperation<ArrayIrType>),
 
     /// Loops over array IR condition and body regions.
-    #[ryft(lockstep)]
+    #[ryft(lockstep, batching_in_parent)]
     While(WhileOperation<ArrayIrType>),
 
     /// Scans an array IR body, including first-class dimension carries, dynamic trip counts, reference carries,
     /// and reference stacks.
-    #[ryft(lockstep)]
+    #[ryft(lockstep, batching_in_parent)]
     Scan(ScanOperation<ArrayIrType>),
 
     /// Rematerialized call with an array IR body.
-    #[ryft(lockstep)]
+    #[ryft(lockstep, batching_in_parent)]
     Rematerialize(RematerializeOperation<ArrayIrType>),
 
     /// Differentiation-owned linear call with ordinary trailing residual inputs.
-    #[ryft(lockstep)]
+    #[ryft(lockstep, batching_in_parent)]
     LinearCall(LinearCallOperation<ArrayIrType>),
 
     /// Staged call of a flat array IR program whose callee is attached as a region, which keeps the boundary of the
     /// compiled function whose program the callee is. Refer to [`CallOperation`] for its boundary and type rule.
-    #[ryft(lockstep)]
+    #[ryft(lockstep, batching_in_parent)]
     Call(CallOperation<ArrayIrType>),
 
     /// Bit generator with trailing dimension inputs for its dynamic bits-output axes.
+    #[ryft(batching_in_parent)]
     RngBitGenerator(RngBitGeneratorOperation<ArrayIrType>),
 
     /// Asserts a Boolean array predicate with optional array or dimension diagnostics.
     Assert(AssertOperation<ArrayIrType>),
 
     /// Checks unproven entry identity relationships at runtime and returns inputs narrowed by those facts.
+    #[ryft(batching_in_parent)]
     Guard(GuardOperation<ArrayIrType>),
 
     /// Returns its first input at a compatible array or dimension type, using further shape and proof witnesses.
+    #[ryft(batching_in_parent)]
     Cast(CastOperation<ArrayIrType>),
 
     /// Foreign-kernel call with trailing dimension inputs for its dynamic output axes.

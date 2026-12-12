@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-models-dark.svg">
+  <img src="../../assets/logos/ryft-models.svg" alt="ryft-models logo" width="96">
+</picture>
+
 # **Ryft Models:** Work-in-Progress Model Definitions and Importers
 
 > [!WARNING]

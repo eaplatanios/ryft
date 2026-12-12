@@ -27,6 +27,8 @@ const COLLECTIVE_ATTRIBUTE: Symbol = Symbol::new("collective");
 const COMPOSITE_ATTRIBUTE: Symbol = Symbol::new("composite");
 const LOCKSTEP_ATTRIBUTE: Symbol = Symbol::new("lockstep");
 const FAMILY_ATTRIBUTE: Symbol = Symbol::new("family");
+const BATCHING_IN_PARENT_ATTRIBUTE: Symbol = Symbol::new("batching_in_parent");
+const BATCHING_ERROR_ATTRIBUTE: Symbol = Symbol::new("batching_error");
 const SPLIT_ON_RESIDUAL_DEMAND_ATTRIBUTE: Symbol = Symbol::new("split_on_residual_demand");
 const SKIP_FROM_ATTRIBUTE: Symbol = Symbol::new("skip_from");
 const STRUCTURAL_ROLE: Symbol = Symbol::new("structural");
@@ -209,9 +211,9 @@ impl OperationCodeGenerator {
     /// through `#[ryft(dispatch(...))]`, wrapped in a single `const` block. The implementations are generated in the
     /// order in which `ryft` places the implementations of an operation: the formatting and identity implementations,
     /// followed by `Operation`, `ReferenceAccessOperation`, `ReferenceDischargeableOperation`,
-    /// `InterpretableOperation`, `PartiallyEvaluatableOperation`, `BatchableOperation`, `DifferentiableOperation`,
-    /// `TransposableOperation`, `OperationProjection`, `OperationPayloadProjection`, `CollectiveOperation`,
-    /// `OperationProvider`, and finally the payload conversions. Refer to
+    /// `InterpretableOperation`, `PartiallyEvaluatableOperation`, `BatchableOperation`, `MemberBatchableOperation`,
+    /// `DifferentiableOperation`, `TransposableOperation`, `OperationProjection`, `OperationPayloadProjection`,
+    /// `CollectiveOperation`, `OperationProvider`, and finally the payload conversions. Refer to
     /// [`OperationCodeGenerator::generate_operation_impl`] for an example of the generated code.
     fn generate(&self) -> TokenStream {
         let ryft = &self.ryft_crate;
@@ -224,7 +226,13 @@ impl OperationCodeGenerator {
         let interpretation = self.generate_interpretation_dispatcher();
         let partial_evaluation =
             self.dispatchers.partial_evaluation.then(|| self.generate_partial_evaluation_dispatcher());
-        let batching = self.dispatchers.batching.then(|| self.generate_batching_dispatcher());
+        let batching =
+            self.dispatchers.batching.then(|| self.generate_batching_dispatcher(BatchingDispatcher::Standalone));
+        let batching_in_parent = self
+            .variants
+            .iter()
+            .any(|variant| variant.batching_in_parent)
+            .then(|| self.generate_batching_dispatcher(BatchingDispatcher::InParent));
         let differentiation = self.dispatchers.differentiation.then(|| self.generate_differentiation_dispatcher());
         let transposition = self.dispatchers.transposition.then(|| self.generate_transposition_dispatcher());
         let operation_projections =
@@ -260,6 +268,8 @@ impl OperationCodeGenerator {
             #partial_evaluation
 
             #batching
+
+            #batching_in_parent
 
             #differentiation
 
@@ -1064,16 +1074,15 @@ impl OperationCodeGenerator {
         }
     }
 
-    /// Generates the `BatchableOperation` dispatcher. Enums whose constant type is inferred stay generic over their
-    /// batching policy, which lets array families support every array batching mode that their payload rules support,
-    /// while enums with an explicit constant type use the canonical batching policy that `BatchableType` selects for
-    /// their primary operation type. Family-native variants delegate to the batching rules of their payloads, and mixed
-    /// member variants delegate to the parent-universe rules of their payloads. Computational projected member variants
-    /// are batched through `BatchingContext::batch_projected_operation`, which applies the member batching rule of the
-    /// payload under the projected batching policy. Structural projected member variants are instead bound once in the
-    /// parent context through `BatchingContext::batch_replicated_projected_operation`, which requires the batching
-    /// policy to implement `ReplicatedBatchingPolicyProjection` for their member type.
-    fn generate_batching_dispatcher(&self) -> TokenStream {
+    /// Generates the standalone or embedded batching dispatcher. Enums whose constant type is inferred stay generic
+    /// over their batching policy. Enums with an explicit constant type use the canonical batching policy selected by
+    /// `BatchableType` for their primary operation type. Mixed variants and nested families with a fallback delegate
+    /// to `MemberBatchableOperation`. Other native variants use the payload's own rule unless explicitly rejected.
+    /// Computational projected members use `BatchingContext::batch_projected_operation` to apply the payload's rule
+    /// under the projected batching policy. Structural projected members bind once in the parent context through
+    /// `BatchingContext::batch_replicated_projected_operation`, which requires the batching policy to implement
+    /// `ReplicatedBatchingPolicyProjection` for their member type.
+    fn generate_batching_dispatcher(&self, dispatcher: BatchingDispatcher) -> TokenStream {
         let ryft = &self.ryft_crate;
         let operation_type = &self.operation_type;
         let constant_type = &self.constant_type;
@@ -1085,35 +1094,104 @@ impl OperationCodeGenerator {
         let mut generics = self.dispatcher_generics.clone();
         generics.params.push(syn::parse_quote!(__ParentContext));
         let where_clause = generics.make_where_clause();
-        where_clause.predicates.push(syn::parse_quote! {
-            __ParentContext: #ryft::Context<
-                Type = #operation_type,
-                Constant = #constant_type,
-                Operation = #self_type,
-            >
-        });
+        let outputs = quote!(::std::vec::Vec<#batch_type>);
+
+        let (contract, method, outputs) = match dispatcher {
+            BatchingDispatcher::Standalone => {
+                where_clause.predicates.push(syn::parse_quote! {
+                    __ParentContext: #ryft::Context<
+                        Type = #operation_type,
+                        Constant = #constant_type,
+                        Operation = #self_type,
+                    >
+                });
+                (quote!(BatchableOperation), quote!(batch), outputs)
+            }
+            BatchingDispatcher::InParent => {
+                // The driver supplies regions of the enclosing family. Only types and constants are shared.
+                where_clause.predicates.push(syn::parse_quote! {
+                    __ParentContext: #ryft::Context<Type = #operation_type, Constant = #constant_type>
+                });
+                (quote!(MemberBatchableOperation), quote!(batch_in_parent), quote!(::std::option::Option<#outputs>))
+            }
+        };
+
         where_clause
             .predicates
             .push(syn::parse_quote!(#self_type: #ryft::Operation<Type = #operation_type>));
+
         if has_explicit_constant_type {
             where_clause
                 .predicates
                 .push(syn::parse_quote!(#operation_type: #ryft::BatchableType<Policy = #policy>));
         }
+
         where_clause.predicates.push(syn::parse_quote!(#policy: #ryft::BatchingPolicy<__ParentContext>));
 
+        // Generate each arm together with its predicates. In particular, a declined variant must not require
+        // the enclosing family to support the payload's standalone batching rule.
+        let mut arms = Vec::with_capacity(self.variants.len());
         for variant in &self.variants {
             let payload_type = &variant.program_payload_type;
-            match &variant.class {
-                OperationVariantClass::FamilyNative => {
+            let receiver = variant.receiver();
+            if dispatcher == BatchingDispatcher::InParent && !variant.batching_in_parent {
+                arms.push(variant.wildcard_arm(quote!(::std::result::Result::Ok(::std::option::Option::None))));
+                continue;
+            }
+            if dispatcher == BatchingDispatcher::Standalone
+                && !variant.is_family
+                && let Some(error) = &variant.batching_error
+            {
+                arms.push(variant.wildcard_arm(quote!(::std::result::Result::Err(#error(self)))));
+                continue;
+            }
+
+            let nested_member = variant.is_family && variant.batching_error.is_some();
+            let rule = match &variant.class {
+                OperationVariantClass::FamilyNative if !nested_member => {
                     where_clause.predicates.push(syn::parse_quote_spanned! { variant.span =>
                         #payload_type: #ryft::BatchableOperation<__ParentContext, #policy>
-                    })
+                    });
+                    quote! {
+                        <#payload_type as #ryft::BatchableOperation<__ParentContext, #policy>>::
+                            batch(#receiver, context, driver, inputs)
+                    }
                 }
-                OperationVariantClass::MixedMember { .. } => {
+                OperationVariantClass::FamilyNative | OperationVariantClass::MixedMember { .. } => {
+                    // Mixed operations can have a different native type. A nested family shares the enclosing type.
+                    if nested_member {
+                        where_clause.predicates.push(syn::parse_quote_spanned! { variant.span =>
+                            #payload_type: #ryft::Operation<Type = #operation_type>
+                        });
+                    }
                     where_clause.predicates.push(syn::parse_quote_spanned! { variant.span =>
                         #payload_type: #ryft::MemberBatchableOperation<__ParentContext, #policy>
-                    })
+                    });
+
+                    let member = quote! {
+                        <#payload_type as #ryft::MemberBatchableOperation<__ParentContext, #policy>>::
+                            batch_in_parent(#receiver, context, driver, inputs)
+                    };
+
+                    // A member already returns optional outputs. Only the outermost dispatcher resolves a decline.
+                    if dispatcher == BatchingDispatcher::InParent {
+                        arms.push(variant.arm(member));
+                        continue;
+                    }
+
+                    let error = match &variant.batching_error {
+                        Some(error) => quote!(#error(self)),
+                        None => quote! {
+                            #ryft::BatchingError::UnsupportedOperation {
+                                message: ::std::format!(
+                                    "batching `{}` is not supported",
+                                    <Self as #ryft::Operation>::name(self),
+                                ),
+                            }
+                        },
+                    };
+
+                    quote!(#member?.ok_or_else(|| #error))
                 }
                 OperationVariantClass::ProjectedMember { member_type, structural } => {
                     let projection_predicates: [syn::WherePredicate; 4] = [
@@ -1142,11 +1220,14 @@ impl OperationCodeGenerator {
                             >
                         },
                     ];
+
                     where_clause.predicates.extend(projection_predicates);
+
                     if *structural {
                         where_clause.predicates.push(syn::parse_quote! {
                             #policy: #ryft::ReplicatedBatchingPolicyProjection<__ParentContext, #member_type>
                         });
+                        quote!(context.batch_replicated_projected_operation::<#member_type>(#receiver, inputs))
                     } else {
                         where_clause.predicates.push(syn::parse_quote! {
                             #policy: #ryft::BatchingPolicyProjection<__ParentContext, #member_type>
@@ -1166,48 +1247,34 @@ impl OperationCodeGenerator {
                                 <#policy as #ryft::BatchingPolicyProjection<__ParentContext, #member_type>>::Projected,
                             >
                         });
+                        quote!(context.batch_projected_operation(#receiver, inputs))
                     }
                 }
-            }
+            };
+
+            arms.push(variant.arm(match dispatcher {
+                BatchingDispatcher::Standalone => rule,
+                BatchingDispatcher::InParent => quote!(#rule.map(::std::option::Option::Some)),
+            }));
         }
 
         // Recursive higher-order rules seed their accumulators through the `Zero` capability of the parent context.
         // All other value requirements are carried by the per-payload batching predicates.
         where_clause.predicates.push(syn::parse_quote!(__ParentContext: #ryft::Zero<#parent_value_type>));
-        let arms = self.variants.iter().map(|variant| {
-            let payload_type = &variant.program_payload_type;
-            let receiver = variant.receiver();
-            variant.arm(match &variant.class {
-                OperationVariantClass::FamilyNative => quote! {
-                    <#payload_type as #ryft::BatchableOperation<__ParentContext, #policy>>::
-                        batch(#receiver, context, driver, inputs)
-                },
-                OperationVariantClass::MixedMember { .. } => quote! {
-                    <#payload_type as #ryft::MemberBatchableOperation<__ParentContext, #policy>>::
-                        batch_in_parent(#receiver, context, driver, inputs)
-                },
-                OperationVariantClass::ProjectedMember { structural: false, .. } => {
-                    quote!(context.batch_projected_operation(#receiver, inputs))
-                }
-                OperationVariantClass::ProjectedMember { member_type, structural: true } => {
-                    quote! {
-                        context.batch_replicated_projected_operation::<#member_type>(#receiver, inputs)
-                    }
-                }
-            })
-        });
         generics.params.push(syn::parse_quote!(__BatchingPolicy));
+
         let (impl_generics, _, where_clause) = generics.split_for_impl();
+
         quote! {
             #[automatically_derived]
-            impl #impl_generics #ryft::BatchableOperation<__ParentContext, #policy> for #self_type #where_clause {
+            impl #impl_generics #ryft::#contract<__ParentContext, #policy> for #self_type #where_clause {
                 #[inline]
-                fn batch<__D: #ryft::BatchingDriver<__ParentContext, #policy>>(
+                fn #method<__D: #ryft::BatchingDriver<__ParentContext, #policy>>(
                     &self,
                     context: &#ryft::BatchingContext<__ParentContext, #policy>,
                     driver: &__D,
                     inputs: &[#batch_type],
-                ) -> ::std::result::Result<::std::vec::Vec<#batch_type>, #ryft::BatchingError> {
+                ) -> ::std::result::Result<#outputs, #ryft::BatchingError> {
                     match self { #(#arms)* }
                 }
             }
@@ -2290,6 +2357,8 @@ impl OperationParser {
             is_family: false,
             partial_evaluation: None,
             split_on_residual_demand: None,
+            batching_in_parent: false,
+            batching_error: None,
         };
 
         variant.attrs.iter().filter(|attr| attr.path() == &RYFT_ATTRIBUTE).for_each(|attr| {
@@ -2329,11 +2398,23 @@ impl OperationParser {
                     operation.is_family = true;
                     Ok(())
                 }
-                path if path == &PARTIAL_EVALUATION_DISPATCHER || path == &SPLIT_ON_RESIDUAL_DEMAND_ATTRIBUTE => {
+                path if path == &BATCHING_IN_PARENT_ATTRIBUTE && operation.batching_in_parent => {
+                    Err(meta.error("duplicate ryft operation variant attribute `batching_in_parent`"))
+                }
+                path if path == &BATCHING_IN_PARENT_ATTRIBUTE => {
+                    operation.batching_in_parent = true;
+                    Ok(())
+                }
+                path if path == &PARTIAL_EVALUATION_DISPATCHER
+                    || path == &SPLIT_ON_RESIDUAL_DEMAND_ATTRIBUTE
+                    || path == &BATCHING_ERROR_ATTRIBUTE =>
+                {
                     let rule = if path == &PARTIAL_EVALUATION_DISPATCHER {
                         &mut operation.partial_evaluation
-                    } else {
+                    } else if path == &SPLIT_ON_RESIDUAL_DEMAND_ATTRIBUTE {
                         &mut operation.split_on_residual_demand
+                    } else {
+                        &mut operation.batching_error
                     };
                     if rule.is_some() {
                         return Err(meta.error(format_args!(
@@ -2368,8 +2449,8 @@ impl OperationParser {
                 )),
                 _ => Err(meta.error(format_args!(
                     "invalid operation variant `#[ryft(...)]` attribute `{}`; only `projected`, `mixed`, `family`, \
-                     `collective`, `composite`, `lockstep`, `partial_evaluation`, `split_on_residual_demand`, and \
-                     `skip_from` are supported here",
+                     `collective`, `composite`, `lockstep`, `partial_evaluation`, `split_on_residual_demand`, \
+                     `batching_in_parent`, `batching_error`, and `skip_from` are supported here",
                     meta.path.to_compact_string(),
                 ))),
             })
@@ -2419,6 +2500,15 @@ impl OperationParser {
                 &variant.ident,
                 "`split_on_residual_demand` requires a nested family variant with a `partial_evaluation` rule",
             );
+        }
+
+        if operation.batching_error.is_some() {
+            if !self.dispatchers.as_ref().is_some_and(|d| d.batching) {
+                self.add_error(&variant.ident, "`batching_error` requires `dispatch(batching)`");
+            }
+            if !matches!(operation.class, OperationVariantClass::FamilyNative) {
+                self.add_error(&variant.ident, "`batching_error` requires a family-native variant");
+            }
         }
 
         Some(operation)
@@ -2691,6 +2781,16 @@ struct Dispatchers {
     transposition: bool,
 }
 
+/// Determines which operation family owns the parent context of a generated batching rule.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum BatchingDispatcher {
+    /// The derived enum owns the context and all attached regions.
+    Standalone,
+
+    /// The enclosing family owns the context and only explicitly selected variants delegate to their payloads.
+    InParent,
+}
+
 /// Parsed [`syn::Variant`] of an operation enum, together with the payload information that determines the generated
 /// match arms, `where` predicates, and conversions.
 struct OperationVariant {
@@ -2748,6 +2848,12 @@ struct OperationVariant {
 
     /// Rule for splitting a nested family on residual demand in the enclosing family.
     split_on_residual_demand: Option<syn::Path>,
+
+    /// Whether the payload can batch in the context of an enclosing operation family.
+    batching_in_parent: bool,
+
+    /// Constructs an error for a rejected variant or for an operation declined by a nested family.
+    batching_error: Option<syn::Path>,
 }
 
 impl OperationVariant {
@@ -3250,8 +3356,8 @@ mod tests {
         for (attribute, error) in [
             (quote!(#[ryft(dispatch())]), "`#[ryft(dispatch(...))]` must select at least one dispatcher"),
             (
-                quote!(#[ryft(dispatch(lowering))]),
-                "invalid `#[ryft(dispatch(...))]` dispatcher `lowering`; only `identity`, `access(...)`, \
+                quote!(#[ryft(dispatch(batching_in_parent))]),
+                "invalid `#[ryft(dispatch(...))]` dispatcher `batching_in_parent`; only `identity`, `access(...)`, \
                  `discharge`, `partial_evaluation`, `batching`, `differentiation`, and `transposition` are supported \
                  here",
             ),
@@ -3436,6 +3542,7 @@ mod tests {
 
         // Test using invalid variant attributes.
         for (attribute, error) in [
+            (quote!(#[ryft(batching_error = reject)]), "`batching_error` requires `dispatch(batching)`"),
             (quote!(#[ryft(skip_from, skip_from)]), "duplicate ryft operation variant attribute `skip_from`"),
             (quote!(#[ryft(collective, collective)]), "duplicate ryft operation variant attribute `collective`"),
             (quote!(#[ryft(composite, composite)]), "duplicate ryft operation variant attribute `composite`"),
@@ -3493,13 +3600,40 @@ mod tests {
             (
                 quote!(#[ryft(transpose = custom)]),
                 "invalid operation variant `#[ryft(...)]` attribute `transpose`; only `projected`, `mixed`, `family`, \
-                 `collective`, `composite`, `lockstep`, `partial_evaluation`, `split_on_residual_demand`, and \
-                 `skip_from` are supported here",
+                 `collective`, `composite`, `lockstep`, `partial_evaluation`, `split_on_residual_demand`, \
+                 `batching_in_parent`, `batching_error`, and `skip_from` are supported here",
             ),
         ] {
             let mut parser = OperationParser::new();
             parser
                 .extract_variant(&generics, &syn::parse_quote!(#attribute Zero(ZeroOperation<DataType>)))
+                .unwrap();
+            assert_eq!(errors(&parser), vec![error]);
+        }
+    }
+
+    #[test]
+    fn test_operation_parser_extract_variant_batching() {
+        for (attribute, error) in [
+            (
+                quote!(#[ryft(batching_in_parent, batching_in_parent)]),
+                "duplicate ryft operation variant attribute `batching_in_parent`",
+            ),
+            (
+                quote!(#[ryft(batching_error = first, batching_error = second)]),
+                "duplicate ryft operation variant attribute `batching_error`",
+            ),
+            (
+                quote!(#[ryft(mixed(ArrayType), batching_error = reject)]),
+                "`batching_error` requires a family-native variant",
+            ),
+        ] {
+            let mut parser = extract_attributes(quote! {
+                #[ryft(dispatch(batching))]
+                enum Operation<V: Value<Type = ArrayIrType>> {}
+            });
+            parser
+                .extract_variant(&syn::Generics::default(), &syn::parse_quote!(#attribute Add(AddOperation)))
                 .unwrap();
             assert_eq!(errors(&parser), vec![error]);
         }
@@ -3736,6 +3870,7 @@ mod tests {
         let operation = code_generator(quote! {
             #[ryft(type(ArrayIrType), constant(ArrayIrValue<A>), dispatch(access(ArrayReferenceTransform)))]
             enum Operation<A: Value<Type = ArrayType>> {
+                #[ryft(batching_in_parent)]
                 Add(AddOperation<ArrayIrType>),
             }
         });
@@ -3746,6 +3881,7 @@ mod tests {
                 "Operation",
                 "ReferenceAccessOperation",
                 "InterpretableOperation",
+                "MemberBatchableOperation",
                 "OperationPayloadProjection",
                 "NamedCompositeOperation",
                 "OperationProvider",
@@ -4656,7 +4792,7 @@ mod tests {
             }
         });
         assert_eq!(
-            rendering(&operation.generate_batching_dispatcher()),
+            rendering(&operation.generate_batching_dispatcher(BatchingDispatcher::Standalone)),
             rendering(&quote! {
                 #[automatically_derived]
                 impl<A: Value<Type = ArrayType>, __ParentContext, __BatchingPolicy>
@@ -4731,7 +4867,13 @@ mod tests {
                                 <GatherOperation as ryft::MemberBatchableOperation<
                                     __ParentContext,
                                     __BatchingPolicy,
-                                >>::batch_in_parent(operation, context, driver, inputs)
+                                >>::batch_in_parent(operation, context, driver, inputs)?
+                                    .ok_or_else(|| ryft::BatchingError::UnsupportedOperation {
+                                        message: ::std::format!(
+                                            "batching `{}` is not supported",
+                                            <Self as ryft::Operation>::name(self),
+                                        ),
+                                    })
                             },
                         }
                     }
@@ -4747,7 +4889,7 @@ mod tests {
             }
         });
         assert_eq!(
-            rendering(&operation.generate_batching_dispatcher()),
+            rendering(&operation.generate_batching_dispatcher(BatchingDispatcher::Standalone)),
             rendering(&quote! {
                 #[automatically_derived]
                 impl<V: Value<Type = ArrayType>, __ParentContext, __BatchingPolicy>
@@ -4779,6 +4921,62 @@ mod tests {
                         }
                     }
                 }
+            }),
+        );
+    }
+
+    #[test]
+    fn test_operation_code_generator_generate_batching_dispatcher_in_parent() {
+        // Neither a directly rejected extension nor a variant declined in the enclosing family needs a payload
+        // batching rule. An ordinary nested family still batches through its standalone rule.
+        let operation = code_generator(quote! {
+            #[ryft(dispatch(batching))]
+            enum Operation<V: Value<Type = ArrayType>, Extension> {
+                #[ryft(batching_in_parent)]
+                Constant(ConstantOperation<V>),
+                #[ryft(family)]
+                Ordinary(OrdinaryFamily<V>),
+                #[ryft(family, batching_error = Self::unsupported)]
+                Nested(Box<NestedFamily<V>>),
+                #[ryft(batching_error = Self::reject)]
+                Extension(Extension),
+            }
+        });
+        let standalone: syn::ItemImpl =
+            syn::parse2(operation.generate_batching_dispatcher(BatchingDispatcher::Standalone)).unwrap();
+        let predicates = &standalone.generics.where_clause.as_ref().unwrap().predicates;
+        assert_eq!(
+            rendering(predicates),
+            rendering(&quote! {
+                __ParentContext: ryft::Context<Type = ArrayType, Constant = V, Operation = Operation<V, Extension>>,
+                Operation<V, Extension>: ryft::Operation<Type = ArrayType>,
+                __BatchingPolicy: ryft::BatchingPolicy<__ParentContext>,
+                ConstantOperation<V>: ryft::BatchableOperation<__ParentContext, __BatchingPolicy>,
+                OrdinaryFamily<V>: ryft::BatchableOperation<__ParentContext, __BatchingPolicy>,
+                NestedFamily<V>: ryft::Operation<Type = ArrayType>,
+                NestedFamily<V>: ryft::MemberBatchableOperation<__ParentContext, __BatchingPolicy>,
+                __ParentContext: ryft::Zero<<__ParentContext as ryft::Domain>::Value>,
+            }),
+        );
+        assert!(rendering(&standalone).contains(&rendering(&quote! {
+            Self::Nested(operation) => {
+                <NestedFamily<V> as ryft::MemberBatchableOperation<__ParentContext, __BatchingPolicy>>::
+                    batch_in_parent(&**operation, context, driver, inputs)?.ok_or_else(|| Self::unsupported(self))
+            },
+            Self::Extension(..) => { ::std::result::Result::Err(Self::reject(self)) },
+        })));
+
+        let nested: syn::ItemImpl =
+            syn::parse2(operation.generate_batching_dispatcher(BatchingDispatcher::InParent)).unwrap();
+        let predicates = &nested.generics.where_clause.as_ref().unwrap().predicates;
+        assert_eq!(
+            rendering(predicates),
+            rendering(&quote! {
+                __ParentContext: ryft::Context<Type = ArrayType, Constant = V>,
+                Operation<V, Extension>: ryft::Operation<Type = ArrayType>,
+                __BatchingPolicy: ryft::BatchingPolicy<__ParentContext>,
+                ConstantOperation<V>: ryft::BatchableOperation<__ParentContext, __BatchingPolicy>,
+                __ParentContext: ryft::Zero<<__ParentContext as ryft::Domain>::Value>,
             }),
         );
     }

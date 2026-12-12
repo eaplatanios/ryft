@@ -1,0 +1,54 @@
+<svg role="img" xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+<title>ryft-macros</title>
+<desc>Two folded angle brackets.</desc>
+<g transform="translate(3.04762 3.04762) scale(0.47619)">
+<defs>
+<linearGradient id="Solo2p1" gradientUnits="userSpaceOnUse" x1="87" y1="76" x2="50" y2="174">
+<stop offset="0" stop-color="#571ABF"/>
+<stop offset="0.28" stop-color="#9B2BB7"/>
+<stop offset="0.72" stop-color="#F75C9F"/>
+<stop offset="1" stop-color="#FF9E83"/>
+</linearGradient>
+<linearGradient id="Solo2p2" gradientUnits="userSpaceOnUse" x1="23" y1="98" x2="85" y2="14">
+<stop offset="0" stop-color="#FF8CC3"/>
+<stop offset="0.37" stop-color="#B655F9"/>
+<stop offset="0.81" stop-color="#7438FA"/>
+<stop offset="1" stop-color="#5A46FD"/>
+</linearGradient>
+<linearGradient id="Solo2p3" gradientUnits="userSpaceOnUse" x1="38" y1="157" x2="105" y2="238">
+<stop offset="0" stop-color="#E66DB6"/>
+<stop offset="0.31" stop-color="#9444EE"/>
+<stop offset="0.52" stop-color="#6537EF"/>
+<stop offset="0.74" stop-color="#2274FF"/>
+<stop offset="1" stop-color="#11F4FF"/>
+</linearGradient>
+<linearGradient id="Solo2p4" gradientUnits="userSpaceOnUse" x1="87" y1="76" x2="50" y2="174">
+<stop offset="0" stop-color="#1755DD"/>
+<stop offset="0.4" stop-color="#5026E6"/>
+<stop offset="0.8" stop-color="#953AF3"/>
+<stop offset="1" stop-color="#F563C3"/>
+</linearGradient>
+<linearGradient id="Solo2p5" gradientUnits="userSpaceOnUse" x1="23" y1="98" x2="85" y2="14">
+<stop offset="0" stop-color="#7954FA"/>
+<stop offset="0.39" stop-color="#1C91FF"/>
+<stop offset="0.76" stop-color="#00D6FA"/>
+<stop offset="1" stop-color="#00F0F5"/>
+</linearGradient>
+<linearGradient id="Solo2p6" gradientUnits="userSpaceOnUse" x1="38" y1="157" x2="105" y2="238">
+<stop offset="0" stop-color="#C25BEE"/>
+<stop offset="0.49" stop-color="#FF758F"/>
+<stop offset="1" stop-color="#FFB689"/>
+</linearGradient>
+</defs>
+<g transform="translate(0 0) scale(1)">
+<path fill="url(#Solo2p1)" d="M82 30C110 2 141 34 114 63L74 105Q52 128 74 151L114 193C141 222 111 255 82 226L20 164Q-16 128 20 92Z"/>
+<path fill="url(#Solo2p2)" d="M82 30C110 2 141 34 114 63C87 88 2 96 2 128Q2 110 20 92Z"/>
+<path fill="url(#Solo2p3)" d="M2 128Q2 146 20 164L82 226C111 255 141 222 114 193C92 173 2 166 2 128Z"/>
+</g>
+<g transform="translate(256 0) scale(-1 1)">
+<path fill="url(#Solo2p4)" d="M82 30C110 2 141 34 114 63L74 105Q52 128 74 151L114 193C141 222 111 255 82 226L20 164Q-16 128 20 92Z"/>
+<path fill="url(#Solo2p5)" d="M82 30C110 2 141 34 114 63C87 88 2 96 2 128Q2 110 20 92Z"/>
+<path fill="url(#Solo2p6)" d="M2 128Q2 146 20 164L82 226C111 255 141 222 114 193C92 173 2 166 2 128Z"/>
+</g>
+</g>
+</svg>

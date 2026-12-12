@@ -35,10 +35,13 @@ pub fn derive_parameterized(input: TokenStream) -> TokenStream {
 /// `TryFrom<&Enum>` payload conversions. Unless a variant stores a native `GuardOperation`, it also generates an
 /// `OperationProvider` implementation that rejects guard requests, and when a variant declares `#[ryft(collective)]` or
 /// `#[ryft(lockstep)]`, it generates a `CollectiveOperation` or `LockstepOperation` implementation that delegates to
-/// the payloads of the variants that declare it and reports no rule for every other variant. The payload-delegating
-/// `PartialEq`, `Eq`, and `Hash` implementations, as well as the reference access, reference discharge, partial
-/// evaluation, batching, differentiation, and transposition dispatchers, are generated only when they are selected
-/// through `#[ryft(dispatch(...))]`.
+/// the payloads of the variants that declare it and reports no rule for every other variant.
+///
+/// Marking at least one variant with `#[ryft(batching_in_parent)]` generates `MemberBatchableOperation` for the enum.
+/// This is independent of `#[ryft(dispatch(batching))]`, which generates `BatchableOperation` for standalone batching.
+/// The payload-delegating `PartialEq`, `Eq`, and `Hash` implementations and the reference access, reference discharge,
+/// partial evaluation, differentiation, and transposition dispatchers are also selected through
+/// `#[ryft(dispatch(...))]`.
 ///
 /// The macro supports the following optional `#[ryft(...)]` attributes:
 ///
@@ -55,6 +58,8 @@ pub fn derive_parameterized(input: TokenStream) -> TokenStream {
 /// #[ryft(family)]                           // The payload is a nested operation family of the same type.
 /// #[ryft(partial_evaluation = path)]        // Rule for a projected member, nested family, or generic extension.
 /// #[ryft(split_on_residual_demand = path)]  // Optional split rule for a nested family with a partial evaluation rule.
+/// #[ryft(batching_in_parent)]               // Reuse this rule in the parent operation family.
+/// #[ryft(batching_error = path)]            // Reject this variant or handle a nested family's declined operation.
 /// #[ryft(collective)]                       // `CollectiveOperation` delegates to the payload of the variant.
 /// #[ryft(composite)]                        // `NamedCompositeOperation` delegates to the payload of the variant.
 /// #[ryft(lockstep)]                         // `LockstepOperation` delegates to the payload of the variant.

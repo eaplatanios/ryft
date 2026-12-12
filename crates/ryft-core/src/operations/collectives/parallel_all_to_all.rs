@@ -912,8 +912,8 @@ where
         context: &BatchingContext<C, ArrayIrBatchingPolicy>,
         _driver: &D,
         inputs: &[ArrayIrBatch<C::Value>],
-    ) -> Result<Vec<ArrayIrBatch<C::Value>>, BatchingError> {
-        self.shape_changing_collective_batch_in_parent(context, inputs)
+    ) -> Result<Option<Vec<ArrayIrBatch<C::Value>>>, BatchingError> {
+        self.shape_changing_collective_batch_in_parent(context, inputs).map(Some)
     }
 }
 
@@ -2363,11 +2363,9 @@ mod tests {
                     let operation =
                         ParallelAllToAllOperation::new("x".to_string(), 2, 0, 1, CollectiveOptions::tiled())
                             .with_mesh(mesh.clone());
-                    let mut outputs = operation.batch_in_parent(
-                        &context,
-                        &EmptyRegionDriver,
-                        &[input, split_extent, concatenation_extent],
-                    )?;
+                    let mut outputs = operation
+                        .batch_in_parent(&context, &EmptyRegionDriver, &[input, split_extent, concatenation_extent])?
+                        .unwrap();
                     Ok(outputs.remove(0).into_value())
                 },
                 ArrayIrType::Array(

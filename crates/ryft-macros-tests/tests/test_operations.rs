@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::marker::PhantomData;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use indoc::indoc;
@@ -10,23 +11,24 @@ use pretty_assertions::assert_eq;
 use ryft::{
     AddOperation, Array, ArrayBatch, ArrayIrBatch, ArrayIrBatchingPolicy, ArrayIrOperation, ArrayIrType, ArrayIrValue,
     ArrayOperation, ArrayReferenceDischarge, ArrayReferenceTransform, ArrayReferenceTransformIndex, ArrayType,
-    AxisIndexOperation, BatchAxis, BatchableOperation, BatchingContext, CollectiveAxes, CollectiveOperation,
-    ConstantOperation, Context, CotangentAccumulator, DataType, DifferentiableOperation, DifferentiableType,
-    DifferentiationContext, DifferentiationDriver, DifferentiationDual, DifferentiationError, DifferentiationPolicy,
-    Dimension, DimensionAddOperation, DimensionBounds, DimensionOperation, DimensionSizeOperation, DimensionType,
-    DimensionValue, DimensionVariable, Domain, EagerContext, EffectClass, EffectClasses, Effects, EmptyRegionDriver,
-    ErasedOperation, GuardOperation, InputRegionProvenance, InterpretableOperation, InterpretationDriver, MaybeZero,
-    MemberDifferentiableOperation, MemberOperation, MemberTransposableOperation, NegOperation, Operation,
+    AttachedRegions, AxisIndexOperation, BatchAxis, BatchableOperation, BatchingContext, BatchingDriver, BatchingError,
+    CallOperation, CollectiveAxes, CollectiveOperation, ConstantOperation, Context, CotangentAccumulator, DataType,
+    DifferentiableOperation, DifferentiableType, DifferentiationContext, DifferentiationDriver, DifferentiationDual,
+    DifferentiationError, DifferentiationPolicy, Dimension, DimensionAddOperation, DimensionBounds, DimensionOperation,
+    DimensionSizeOperation, DimensionType, DimensionValue, DimensionVariable, Domain, EagerContext, EffectClass,
+    EffectClasses, Effects, EmptyRegionDriver, ErasedOperation, GuardOperation, InputRegionProvenance,
+    InterpretableOperation, InterpretationDriver, MaybeZero, MemberBatchableOperation, MemberDifferentiableOperation,
+    MemberInterpretableOperation, MemberOperation, MemberTransposableOperation, NegOperation, Operation,
     OperationBoundaryPruning, OperationFoldOutput, OperationPayloadProjection, OperationProjection, OperationProvider,
     OutputRegionProvenance, ParallelPermuteOperation, ParallelVaryOperation, PartialEvaluationContext,
     PartialEvaluationDriver, PartialEvaluationInput, PartialEvaluationOutput, PartialEvaluationValue, PartialValue,
-    PartiallyEvaluatableOperation, Placeholder, ProgramBuilder, ProgramError, ReferenceAccessDescriptor,
-    ReferenceAccessMode, ReferenceAccessOperation, ReferenceAccessOperation as Access, ReferenceDischargeContext,
-    ReferenceDischargeValue, ReferenceDischargeableOperation, ReferenceFreezeOperation, ReferenceTransform,
-    ReferenceType, RegionDataFlow, RegionDataFlowBoundary, RegionDataFlowRule, RegionDataFlowSources, RegionInterface,
-    RegionLiveness, RegionRole, RegionSlot, ResidualDemandSplit, Shape, StagingContext, TagOperation, Tracer,
-    TracingContext, TransposableOperation, TranspositionContext, TranspositionDriver, Type, TypeError,
-    TypeIdentityRenaming, Typed, Value, ZeroOperation, check_count,
+    PartiallyEvaluatableOperation, Placeholder, ProgramBuilder, ProgramError, RecursiveBatchingDriver,
+    ReferenceAccessDescriptor, ReferenceAccessMode, ReferenceAccessOperation, ReferenceAccessOperation as Access,
+    ReferenceDischargeContext, ReferenceDischargeValue, ReferenceDischargeableOperation, ReferenceFreezeOperation,
+    ReferenceTransform, ReferenceType, RegionDataFlow, RegionDataFlowBoundary, RegionDataFlowRule,
+    RegionDataFlowSources, RegionInterface, RegionLiveness, RegionRole, RegionSlot, ResidualDemandSplit, Shape,
+    StagingContext, TagOperation, Tracer, TracingContext, TransposableOperation, TranspositionContext,
+    TranspositionDriver, Type, TypeError, TypeIdentityRenaming, Typed, Value, ZeroOperation, check_count,
 };
 
 /// Payload that overrides every optional [`Operation`] method with a distinctive answer, so that generated forwarding
@@ -610,6 +612,30 @@ impl MemberOperation<ArrayIrType> for InterleavedOperation {
         _renaming: &TypeIdentityRenaming<DimensionVariable>,
     ) -> Result<Self, TypeError> {
         Ok(self.clone())
+    }
+}
+
+impl<C: Domain<Type = ArrayIrType>> MemberInterpretableOperation<C> for InterleavedOperation {
+    fn interpret_in_parent<D: InterpretationDriver<C>>(
+        &self,
+        _context: &C,
+        _driver: &D,
+        inputs: &[C::Value],
+    ) -> Result<Vec<C::Value>, ProgramError> {
+        check_count!("input", inputs, 4, ProgramError);
+        Ok(vec![inputs[0].clone()])
+    }
+}
+
+/// Declines batching so that the enclosing dispatcher's handling of a missing mixed rule is observable.
+impl<C: Context<Type = ArrayIrType>> MemberBatchableOperation<C, ArrayIrBatchingPolicy> for InterleavedOperation {
+    fn batch_in_parent<D: BatchingDriver<C, ArrayIrBatchingPolicy>>(
+        &self,
+        _context: &BatchingContext<C, ArrayIrBatchingPolicy>,
+        _driver: &D,
+        _inputs: &[ArrayIrBatch<C::Value>],
+    ) -> Result<Option<Vec<ArrayIrBatch<C::Value>>>, BatchingError> {
+        Ok(None)
     }
 }
 
@@ -1541,6 +1567,80 @@ fn test_operation_batch() {
         operation.batch(&context, &EmptyRegionDriver, &inputs),
         Ok(vec![ArrayIrBatch::replicated(ArrayIrValue::Dimension(dimension(7)))]),
     );
+}
+
+#[test]
+fn test_operation_batch_declined_mixed_member() {
+    #[derive(Clone, Debug, Operation)]
+    #[ryft(type(ArrayIrType), constant(ArrayIrValue<Array>), dispatch(batching))]
+    enum Family {
+        #[ryft(mixed(ArrayType), batching_in_parent)]
+        Interleaved(InterleavedOperation),
+    }
+
+    // The embedded dispatcher leaves the decision to its parent. The standalone dispatcher must resolve it.
+    let extent = ArrayIrValue::Dimension(DimensionValue::constant(2).unwrap());
+    let context = BatchingContext::<_, ArrayIrBatchingPolicy>::with_policy(
+        EagerContext::<ArrayIrValue<Array>, Family>::new(),
+        extent,
+    );
+    let operation = Family::Interleaved(InterleavedOperation);
+    let array = ArrayIrBatch::replicated(ArrayIrValue::Array(Array::vector(vec![1f32, 2.0]).unwrap()));
+    let dimension = ArrayIrBatch::replicated(context.axis_extent().clone());
+    let inputs = [array.clone(), dimension.clone(), array, dimension];
+    assert_eq!(operation.batch_in_parent(&context, &EmptyRegionDriver, &inputs), Ok(None));
+    assert_eq!(
+        operation.batch(&context, &EmptyRegionDriver, &inputs),
+        Err(BatchingError::UnsupportedOperation { message: "batching `interleaved` is not supported".to_string() }),
+    );
+}
+
+#[test]
+fn test_operation_batch_in_parent() {
+    #[derive(Clone, Debug, Operation)]
+    #[ryft(type(ArrayIrType), constant(ArrayIrValue<Array>))]
+    enum Family {
+        #[ryft(batching_in_parent)]
+        Call(CallOperation<ArrayIrType>),
+        Probe(AccessProbeOperation<ArrayReferenceTransform, 1>),
+    }
+
+    // The callee uses an operation that only the enclosing family can represent. It returns no outputs, so the
+    // dispatcher must distinguish its successful call from a payload like `Probe` that has no batching rule.
+    let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+    let zero = ArrayIrOperation::Zero(ZeroOperation::new(ArrayType::scalar(DataType::F32)));
+    builder.add_instruction(zero, vec![], vec![], None).unwrap();
+    let callee = builder.build(vec![], vec![], vec![]).unwrap();
+    let callees = [Arc::new(callee)];
+    let regions = AttachedRegions::Callees(&callees);
+    let driver = RecursiveBatchingDriver::new(&regions);
+    let extent = ArrayIrValue::Dimension(DimensionValue::constant(2).unwrap());
+    let context = BatchingContext::<_, ArrayIrBatchingPolicy>::with_policy(
+        EagerContext::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new(),
+        extent.clone(),
+    );
+    let call = Family::Call(CallOperation::new(0));
+    assert_eq!(call.batch_in_parent(&context, &driver, &[]), Ok(Some(vec![])));
+    let probe = Family::Probe(AccessProbeOperation { transforms: vec![] });
+    assert_eq!(probe.batch_in_parent(&context, &EmptyRegionDriver, &[]), Ok(None));
+    assert_eq!(
+        call.batch_in_parent(&context, &EmptyRegionDriver, &[]),
+        Err(BatchingError::Program(ProgramError::MalformedProgram("region index 0 is out of range".to_string()))),
+    );
+
+    // A tracing parent stages the call with its original callee attached.
+    let parent = TracingContext::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
+    let extent = parent.lift(extent).unwrap();
+    let context = BatchingContext::<_, ArrayIrBatchingPolicy>::with_policy(parent, extent);
+    assert!(call.batch_in_parent(&context, &driver, &[]).unwrap().unwrap().is_empty());
+    let builder = context.parent().builder().borrow();
+    assert_eq!(builder.instructions().len(), 1);
+    let call = &builder.instructions()[0];
+    assert!(matches!(call.operation(), ArrayIrOperation::Call(_)));
+    assert_eq!(call.regions().len(), 1);
+    let callee = builder.region_ref(call.regions()[0]).unwrap();
+    assert_eq!(callee.instructions().len(), 1);
+    assert!(matches!(callee.instructions()[0].operation(), ArrayIrOperation::Zero(_)));
 }
 
 #[test]

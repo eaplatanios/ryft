@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-triton-dark.svg">
+  <img src="../../assets/logos/ryft-triton.svg" alt="ryft-triton logo" width="96">
+</picture>
+
 # ryft-triton
 
 Direct Triton compilation of verified Ryft kernels. The adapter constructs typed TTIR through `ryft-mlir` and invokes

@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../../assets/logos/ryft-optimizers-dark.svg">
+  <img src="../../assets/logos/ryft-optimizers.svg" alt="ryft-optimizers logo" width="96">
+</picture>
+
 # **Ryft Optimizers:** Work-in-Progress Composable Optimizers
 
 > [!WARNING]
