@@ -1,16 +1,16 @@
 //! Bounded exploration and seeded random sampling of host operation interleavings for qualified flat kernels.
 //!
-//! [Ordinary host interpretation](KernelDefinition::interpret) runs grid points one at a time. A device can
-//! interleave their instructions, which can change the result of a floating-point atomic accumulation.
+//! [Ordinary host interpretation](KernelDefinition::interpret) runs grid points one at a time. A device
+//! can interleave their instructions, which can change the result of a floating-point atomic accumulation.
 //! [Exhaustive exploration](KernelDefinition::interpret_interleavings) exposes every admitted order up to a
 //! caller-supplied limit. [Random sampling](KernelDefinition::interpret_random_interleavings) explores larger
 //! schedule spaces reproducibly. Both describe legal instruction orders independently of device timing.
 //!
 //! # Interleavings
 //!
-//! An interleaving merges the instruction sequences of all grid points into one order. Each point executes the
-//! body instructions in program order. [`GridExecution::Parallel`] axes allow every merge. Along a
-//! [`GridExecution::Sequential`] axis, a point with a nonzero coordinate waits for its immediate predecessor
+//! An interleaving merges the instruction sequences of all grid points into one order. Each point executes
+//! the body instructions in program order. [`GridExecution::Parallel`] axes allow every merge. Along a
+//! [`GridExecution::Sequential`] axis, a point with a non-zero coordinate waits for its immediate predecessor
 //! to finish. Applying this rule on each sequential axis enforces the full partial order of the [`Grid`].
 //!
 //! The explorer qualifies the specialized definition once and computes the parameter windows once per grid
@@ -21,42 +21,40 @@
 //! # Admission
 //!
 //! [`KernelDefinition::interpret_interleavings`] and [`KernelDefinition::interpret_random_interleavings`] specialize
-//! scalar prefetch values from their inputs and then admit only kernels whose interleavings are well defined at the
-//! granularity of one body instruction.
+//! scalar prefetch values from their inputs and then admit only kernels whose interleavings are _well-defined_ at the
+//! granularity of one body instruction:
 //!
-//!   - The body must be flat. The scheduler cannot interleave instructions in attached regions with those of
-//!     another grid point.
-//!   - Every parameter mapping must use [`BoundaryPolicy::InBounds`]. Ordinary interpretation publishes a masked
-//!     tile's valid region when its grid point finishes. Scheduled replay has no such publication step.
+//!   - The body must be flat. The scheduler cannot interleave instructions in attached regions with those of another
+//!     grid point.
+//!   - Every parameter mapping must use [`BoundaryPolicy::InBounds`]. Ordinary interpretation publishes a masked tile's
+//!     valid region when its grid point finishes. Scheduled replay has no such publication step.
 //!   - Every atomic update must select at most one element, so that one step represents one indivisible update.
-//!   - Every extension operation must declare a positive [`KernelExtension::replay_cost`]. Its interpretation rule
-//!     runs without interruption. Operations it binds consume additional replay steps within that instruction.
-//!     The declared cost must cover those bindings even when the rule fails, or a step limit can hide the
-//!     original error.
+//!   - Every extension operation must declare a positive [`KernelExtension::replay_cost`]. Its interpretation rule runs
+//!     without interruption. Operations it binds consume additional replay steps within that instruction. The declared
+//!     cost must cover those bindings even when the rule fails, or a step limit can hide the original error.
 //!   - Extensions with [`KernelExtensionMemorySemantics::Asynchronous`] must not access atomic-only
-//!     [`KernelParameterAccess::ReadWrite`] parameters. Qualification allows parallel windows of a mutated
-//!     parameter to overlap only when all its accesses use [`ReferenceAccessMode::AtomicAccumulate`]. An
-//!     asynchronous extension can apply its effects at issue or at wait, and pending reservations are local to
-//!     one grid point. An access from another point between issue and wait would therefore have no portable
-//!     meaning for a shared atomic parameter.
+//!     [`KernelParameterAccess::ReadWrite`] parameters. Qualification allows parallel windows of a mutated parameter to
+//!     overlap only when all its accesses use [`ReferenceAccessMode::AtomicAccumulate`]. An asynchronous extension can
+//!     apply its effects at issue or at wait, and pending reservations are local to one grid point. An access from
+//!     another point between issue and wait would therefore have no portable meaning for a shared atomic parameter.
 //!
 //! Grid extents must already be static. The [initialization analysis](crate::initialization) rejects races and
-//! uninitialized accesses before exploration. Nested regions, masked windows, and arbitrary extension operations
-//! remain executable by ordinary host interpretation, and unsupported kernels (e.g., extension operations without a
-//! known positive replay cost) fail with [`KernelSchedulingError::Unsupported`].
+//! uninitialized accesses before exploration. Nested regions, masked windows, and arbitrary extension operations remain
+//! executable by ordinary host interpretation, and unsupported kernels (e.g., extension operations without a known
+//! positive replay cost) fail with [`KernelSchedulingError::Unsupported`].
 //!
 //! # Limits and Results
 //!
-//! [`KernelDebugOptions::maximum_programs`] bounds the number of grid points. For each point, the explorer
-//! charges one replay step for entry into the body, one per built-in instruction, and the declared cost of each
-//! extension instruction. It computes this upper bound with checked arithmetic and checks it against
+//! [`KernelDebugOptions::maximum_programs`] bounds the number of grid points. For each point, the explorer charges
+//! one replay step for entry into the body, one per built-in instruction, and the declared cost of each extension
+//! instruction. It computes this upper bound with checked arithmetic and checks it against
 //! [`KernelDebugOptions::maximum_steps`] when set. Each order has its own budget.
 //!
-//! Exhaustive exploration fails before replay if the number of orders exceeds `maximum_interleavings`. A launch
-//! with no grid points or no instructions has one empty order. Sampling draws `sample_count` orders with
-//! replacement. Each [`KernelInterleaving`] retains the full order, the trace of attempted bindings selected by
-//! the coordinate filter, and either the functional outputs or the execution error. A failure in one order does
-//! not prevent replay of subsequent orders.
+//! Exhaustive exploration fails before replay if the number of orders exceeds `maximum_interleavings`. A launch with
+//! no grid points or no instructions has one empty order. Sampling draws `sample_count` orders with replacement. Each
+//! [`KernelInterleaving`] retains the full order, the trace of attempted bindings selected by the coordinate filter,
+//! and either the functional outputs or the execution error. A failure in one order does not prevent replay of
+//! subsequent orders.
 
 use std::alloc::Layout;
 use std::hash::{Hash, Hasher};
@@ -77,13 +75,11 @@ use crate::mappings::BoundaryPolicy;
 use crate::operations::{KernelExtension, KernelExtensionMemorySemantics, KernelOperation};
 use crate::validation::KernelParameterAccess;
 
-// TODO(eaplatanios): Review this module.
-
 /// Admission and resource limit failures of [`KernelDefinition::interpret_interleavings`] and
-/// [`KernelDefinition::interpret_random_interleavings`]. Static admission and planning bound failures are returned
-/// before any interleaving executes, whereas [`Self::Unsupported`] can also be recorded in
-/// [`KernelInterleaving::result`] when an extension rule dynamically binds an unsupported operation during scheduled
-/// replay.
+/// [`KernelDefinition::interpret_random_interleavings`]. Static admission and planning bound failures
+/// are returned before any interleaving executes, whereas [`Self::Unsupported`] can also be recorded in
+/// [`KernelInterleaving::result`] when an extension rule dynamically binds an unsupported operation
+/// during scheduled replay.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
 pub enum KernelSchedulingError {
     #[error("kernel interleaving exploration does not support {reason}")]
@@ -96,23 +92,18 @@ pub enum KernelSchedulingError {
     StepCountOverflow,
 
     #[error("kernel interleaving requires {required} replay steps, exceeding the limit {maximum}")]
-    StepLimit {
-        /// Upper bound on instruction bindings and region entries for one order.
-        required: usize,
-
-        /// Replay step limit of one order.
-        maximum: usize,
-    },
+    StepLimit { required: usize, maximum: usize },
 }
 
-/// Outcome, operation trace, and scheduled grid point order of one admitted instruction order returned by
-/// [`KernelDefinition::interpret_interleavings`] or [`KernelDefinition::interpret_random_interleavings`]. Execution
-/// errors remain attached to their trace and do not stop independent orders from being checked. Allocation identities
-/// are normalized within each trace, and successful output arrays compare and hash through [`LiteralIdentity`] so
-/// signed zeros and NaN payloads preserve reflexive [`Eq`] and [`Hash`] semantics.
+/// Result, operation trace, and scheduled grid point order for one interleaving returned by
+/// [`KernelDefinition::interpret_interleavings`] or [`KernelDefinition::interpret_random_interleavings`].
+///
+/// If replay fails, the error stays with the trace for that interleaving and replay continues with the remaining
+/// interleavings. Allocation identities are normalized within each trace, and successful output arrays compare and
+/// hash through [`LiteralIdentity`] so signed zeros and NaN payloads preserve reflexive [`Eq`] and [`Hash`] semantics.
 #[derive(Clone, Debug)]
 pub struct KernelInterleaving {
-    /// Functional outputs, or the exact execution diagnostic for this order.
+    /// Functional outputs, or the exact execution diagnostic for this interleaving.
     result: Result<Vec<Array>, ProgramError>,
 
     /// Attempted operation bindings in their actual execution order.
@@ -123,7 +114,7 @@ pub struct KernelInterleaving {
 }
 
 impl KernelInterleaving {
-    /// Returns the functional outputs, or the exact execution diagnostic for this order.
+    /// Returns the functional outputs or the exact execution diagnostic for this interleaving.
     #[inline]
     pub fn result(&self) -> &Result<Vec<Array>, ProgramError> {
         &self.result
@@ -147,8 +138,8 @@ impl KernelInterleaving {
     ///
     /// # Errors
     ///
-    /// Returns the [`ProgramError`] produced while replaying this instruction order when execution failed (e.g., due
-    /// to an enabled NaN or infinity check or an asynchronous copy protocol violation).
+    /// Returns the [`ProgramError`] that stopped replay of this interleaving (e.g., due to an enabled NaN or
+    /// infinity check or an asynchronous copy protocol violation).
     #[inline]
     pub fn into_result(self) -> Result<Vec<Array>, ProgramError> {
         self.result
@@ -203,6 +194,8 @@ impl Hash for KernelInterleaving {
     }
 }
 
+// TODO(eaplatanios): Review from here onwards.
+
 impl<Extension> KernelDefinition<Extension>
 where
     EagerContext<ArrayIrValue<Array>, KernelOperation<Extension>>: Domain<
@@ -240,6 +233,7 @@ where
     /// when the kernel is unsupported, the grid or order exceeds the host address space, or the order count or
     /// planned replay steps exceed their limits. Each [`KernelInterleaving::result`] reports any error encountered
     /// while executing its order.
+    #[inline]
     pub fn interpret_interleavings(
         &self,
         inputs: Vec<Array>,
@@ -918,7 +912,7 @@ mod tests {
         /// Has no inputs or outputs. Unordered I/O keeps the operation in the simplified body.
         Fixed(usize),
 
-        /// Returns a zero input unchanged and binds two diagnostic subtractions before failing on a nonzero input.
+        /// Returns a zero input unchanged and binds two diagnostic subtractions before failing on a non-zero input.
         Diagnose(usize),
     }
 
@@ -1008,7 +1002,7 @@ mod tests {
                     KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Sub(SubOperation::new())));
                 driver.bind(context, operation, AttachedRegions::Empty, &[inputs[0].clone(), inputs[0].clone()])?;
             }
-            Err(ProgramError::UnsupportedOperation { message: "nonzero diagnosing input".to_owned() })
+            Err(ProgramError::UnsupportedOperation { message: "non-zero diagnosing input".to_owned() })
         }
     }
 
@@ -2079,7 +2073,7 @@ mod tests {
         let failure = definition.interpret_interleavings(vec![one.clone()], &options, 1).unwrap();
         assert_scalar_extension_order(
             &failure,
-            Err(ProgramError::UnsupportedOperation { message: "nonzero diagnosing input".to_owned() }),
+            Err(ProgramError::UnsupportedOperation { message: "non-zero diagnosing input".to_owned() }),
             &[REFERENCE_READ_OPERATION_NAME, name, SUB_OPERATION_NAME, SUB_OPERATION_NAME],
         );
         assert_eq!(
