@@ -290,6 +290,16 @@ mod tests {
         type Output = CompiledKernel;
         type Error = Error;
 
+        fn configuration_key(
+            &self,
+            target: &Target,
+            options: &Options,
+            schedule: &KernelSchedule,
+        ) -> Result<Vec<u8>, KernelCompilationError<Error>> {
+            let _ = (target, options, schedule);
+            Ok(self.0.clone())
+        }
+
         fn admit(
             &self,
             kernel: &VerifiedKernel<'_>,
@@ -299,16 +309,6 @@ mod tests {
         ) -> Result<(), KernelCompilationError<Error>> {
             let _ = (kernel, target, options, schedule);
             panic!("configuration identity checks must not invoke compiler admission")
-        }
-
-        fn configuration_key(
-            &self,
-            target: &Target,
-            options: &Options,
-            schedule: &KernelSchedule,
-        ) -> Result<Vec<u8>, KernelCompilationError<Error>> {
-            let _ = (target, options, schedule);
-            Ok(self.0.clone())
         }
 
         fn compile(

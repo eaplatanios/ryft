@@ -2517,6 +2517,18 @@ mod tests {
             type Output = CudaKernelArtifact;
             type Error = Infallible;
 
+            fn configuration_key(
+                &self,
+                target: &IncrementTarget,
+                options: &(),
+                schedule: &KernelSchedule,
+            ) -> Result<Vec<u8>, KernelCompilationError<Infallible>> {
+                let _ = (target, options, schedule);
+                let mut key = b"increment-fixture-v1;compute_80;pointer-abi-v1;grid1;block1;shared0".to_vec();
+                key.extend_from_slice(self.artifact.bytes());
+                Ok(key)
+            }
+
             fn admit(
                 &self,
                 kernel: &VerifiedKernel<'_>,
@@ -2531,18 +2543,6 @@ mod tests {
                     });
                 }
                 Ok(())
-            }
-
-            fn configuration_key(
-                &self,
-                target: &IncrementTarget,
-                options: &(),
-                schedule: &KernelSchedule,
-            ) -> Result<Vec<u8>, KernelCompilationError<Infallible>> {
-                let _ = (target, options, schedule);
-                let mut key = b"increment-fixture-v1;compute_80;pointer-abi-v1;grid1;block1;shared0".to_vec();
-                key.extend_from_slice(self.artifact.bytes());
-                Ok(key)
             }
 
             fn compile(

@@ -1914,6 +1914,7 @@ dependencies = [
  "pretty_assertions",
  "ryft-core",
  "ryft-kernels",
+ "ryft-macros",
  "ryft-pjrt",
  "ryft-xla",
  "serde",
@@ -1982,10 +1983,12 @@ dependencies = [
 name = "ryft-macros"
 version = "0.0.3"
 dependencies = [
+ "hex",
  "indoc",
  "pretty_assertions",
  "proc-macro2",
  "quote",
+ "sha2 0.11.0",
  "syn 2.0.117",
 ]
 
@@ -2039,6 +2042,7 @@ dependencies = [
  "pretty_assertions",
  "ryft-core",
  "ryft-kernels",
+ "ryft-macros",
  "ryft-mlir",
  "ryft-pjrt",
  "ryft-xla",

@@ -13,6 +13,7 @@ license.workspace = true
 ryft-core.workspace = true
 ryft-kernels.workspace = true
 ryft-cuda.workspace = true
+ryft-macros.workspace = true
 ryft-mlir.workspace = true
 ryft-pjrt = { workspace = true, optional = true }
 ryft-rocm.workspace = true
@@ -27,7 +28,6 @@ thiserror.workspace = true
 [dev-dependencies]
 indoc.workspace = true
 pretty_assertions.workspace = true
-ryft-macros.workspace = true
 tempfile.workspace = true
 
 [features]

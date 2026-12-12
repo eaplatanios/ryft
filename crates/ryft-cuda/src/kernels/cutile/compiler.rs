@@ -451,6 +451,15 @@ impl KernelCompiler for Compiler {
     type Output = CompiledKernel;
     type Error = Error;
 
+    fn configuration_key(
+        &self,
+        target: &Target,
+        options: &Options,
+        schedule: &KernelSchedule,
+    ) -> Result<Vec<u8>, KernelCompilationError<Error>> {
+        self.key(*target, options, schedule).map_err(KernelCompilationError::from)
+    }
+
     fn admit(
         &self,
         kernel: &VerifiedKernel<'_, NoKernelExtension>,
@@ -462,15 +471,6 @@ impl KernelCompiler for Compiler {
         lowering::lower(kernel, *target, options, schedule)?;
         self.versions(options, deadline)?;
         Ok(())
-    }
-
-    fn configuration_key(
-        &self,
-        target: &Target,
-        options: &Options,
-        schedule: &KernelSchedule,
-    ) -> Result<Vec<u8>, KernelCompilationError<Error>> {
-        self.key(*target, options, schedule).map_err(KernelCompilationError::from)
     }
 
     fn compile(
@@ -525,16 +525,6 @@ impl KernelCompiler for Compiler {
             })
         };
         execute().map_err(KernelCompilationError::from)
-    }
-
-    fn admit_and_compile(
-        &self,
-        kernel: &VerifiedKernel<'_, NoKernelExtension>,
-        target: &Target,
-        options: &Options,
-        schedule: &KernelSchedule,
-    ) -> Result<CompiledKernel, KernelCompilationError<Error>> {
-        self.compile(kernel, target, options, schedule)
     }
 }
 
@@ -1399,62 +1389,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn test_compiler_admit() {
-        let (_guard, directory) = directory();
-        let tileiras = toolchain(&directory, TEST_TILEIRAS_VERSION, "exit 9");
-        let cancellation = Arc::new(AtomicBool::new(false));
-        let compiler = Compiler::new(&tileiras).with_cancellation(cancellation.clone());
-        let definition = definition(false);
-        let kernel = definition.verify().unwrap();
-        let target = Target::new(12, 1).unwrap();
-        compiler.admit(&kernel, &target, &Options::default(), &KernelSchedule::default()).unwrap();
-
-        // Cancellation is honored on subsequent `admit` calls even after `versions` has warmed its `OnceLock`.
-        cancellation.store(true, Ordering::Release);
-        assert!(matches!(
-            compiler.admit(&kernel, &target, &Options::default(), &KernelSchedule::default()),
-            Err(KernelCompilationError::Compiler(Error::Tool { reason, .. })) if reason == "cancelled before launch",
-        ));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_compiler_admission_errors() {
-        let (_guard, directory) = directory();
-        let definition = definition(false);
-        let kernel = definition.verify().unwrap();
-        let target = Target::new(12, 1).unwrap();
-        let options = Options::default();
-        let schedule = KernelSchedule::default();
-        let missing = directory.join("missing/bin/tileiras");
-        let outdated = toolchain(&directory, "13.2.99", "exit 9");
-        for path in [PathBuf::new(), missing.clone(), outdated.clone()] {
-            let compiler = Compiler::new(path.clone());
-            for error in [
-                compiler.admit(&kernel, &target, &options, &schedule).unwrap_err(),
-                compiler.compile(&kernel, &target, &options, &schedule).unwrap_err(),
-            ] {
-                match error {
-                    KernelCompilationError::Compiler(Error::Invalid { message }) if path.as_os_str().is_empty() => {
-                        assert_eq!(message, "`tileiras` executable path must not be empty");
-                    }
-                    KernelCompilationError::Unavailable { message } if path == missing => {
-                        assert!(message.starts_with(&format!("`{}`: ", missing.display())), "{message}");
-                    }
-                    KernelCompilationError::Incompatible { message } if path == outdated => {
-                        assert_eq!(
-                            message,
-                            "requires CUDA toolkit `13.3` or newer, found `tileiras` `13.2.99` and `ptxas` `13.3.73`",
-                        );
-                    }
-                    error => panic!("unexpected installation error: {error}"),
-                }
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn test_compiler_configuration_key() {
         let (_guard, directory) = directory();
         let tileiras = toolchain(&directory, TEST_TILEIRAS_VERSION, "exit 9");
@@ -1557,6 +1491,62 @@ mod tests {
             compiler.configuration_key(&target, &short, &schedule.with_maximum_scratch_bytes(1024)).unwrap(),
             key,
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_compiler_admit() {
+        let (_guard, directory) = directory();
+        let tileiras = toolchain(&directory, TEST_TILEIRAS_VERSION, "exit 9");
+        let cancellation = Arc::new(AtomicBool::new(false));
+        let compiler = Compiler::new(&tileiras).with_cancellation(cancellation.clone());
+        let definition = definition(false);
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(12, 1).unwrap();
+        compiler.admit(&kernel, &target, &Options::default(), &KernelSchedule::default()).unwrap();
+
+        // Cancellation is honored on subsequent `admit` calls even after `versions` has warmed its `OnceLock`.
+        cancellation.store(true, Ordering::Release);
+        assert!(matches!(
+            compiler.admit(&kernel, &target, &Options::default(), &KernelSchedule::default()),
+            Err(KernelCompilationError::Compiler(Error::Tool { reason, .. })) if reason == "cancelled before launch",
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_compiler_admission_errors() {
+        let (_guard, directory) = directory();
+        let definition = definition(false);
+        let kernel = definition.verify().unwrap();
+        let target = Target::new(12, 1).unwrap();
+        let options = Options::default();
+        let schedule = KernelSchedule::default();
+        let missing = directory.join("missing/bin/tileiras");
+        let outdated = toolchain(&directory, "13.2.99", "exit 9");
+        for path in [PathBuf::new(), missing.clone(), outdated.clone()] {
+            let compiler = Compiler::new(path.clone());
+            for error in [
+                compiler.admit(&kernel, &target, &options, &schedule).unwrap_err(),
+                compiler.compile(&kernel, &target, &options, &schedule).unwrap_err(),
+            ] {
+                match error {
+                    KernelCompilationError::Compiler(Error::Invalid { message }) if path.as_os_str().is_empty() => {
+                        assert_eq!(message, "`tileiras` executable path must not be empty");
+                    }
+                    KernelCompilationError::Unavailable { message } if path == missing => {
+                        assert!(message.starts_with(&format!("`{}`: ", missing.display())), "{message}");
+                    }
+                    KernelCompilationError::Incompatible { message } if path == outdated => {
+                        assert_eq!(
+                            message,
+                            "requires CUDA toolkit `13.3` or newer, found `tileiras` `13.2.99` and `ptxas` `13.3.73`",
+                        );
+                    }
+                    error => panic!("unexpected installation error: {error}"),
+                }
+            }
+        }
     }
 
     #[cfg(unix)]
@@ -1703,32 +1693,6 @@ printf 'compiled fixture'"#,
         let error = compiler.compile(&kernel, &target, &smaller, &schedule).unwrap_err();
         let expected = "returned invalid output: invalid cuTile artifact: `kernel.cubin` exceeds its 255 byte limit";
         assert!(matches!(error, KernelCompilationError::Compiler(Error::Tool { reason, .. }) if reason == expected));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn test_compiler_admit_and_compile() {
-        let (_guard, directory) = directory();
-        let fixture = directory.to_str().unwrap().replace('\'', "'\"'\"'");
-        let body = format!("/bin/cp '{fixture}/fixture.cubin' kernel.cubin");
-        let compiler = Compiler::new(toolchain(&directory, TEST_TILEIRAS_VERSION, &body));
-        let target = Target::new(12, 1).unwrap();
-        let options = Options::default();
-        let schedule = KernelSchedule::default();
-        let definition = definition(false);
-        let kernel = definition.verify().unwrap();
-        fs::write(directory.join("fixture.cubin"), cubin()).unwrap();
-
-        let compiled = compiler.compile(&kernel, &target, &options, &schedule).unwrap();
-        let admitted_and_compiled = compiler.admit_and_compile(&kernel, &target, &options, &schedule).unwrap();
-        assert_eq!(admitted_and_compiled, compiled);
-
-        let restored = Compiler::from_configuration(compiled.configuration_key()).unwrap();
-        assert!(matches!(
-            restored.admit_and_compile(&kernel, &target, &options, &schedule),
-            Err(KernelCompilationError::Compiler(Error::Invalid { message }))
-                if message == "recorded compiler configuration cannot admit or compile kernels",
-        ));
     }
 
     #[test]

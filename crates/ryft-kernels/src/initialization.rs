@@ -592,15 +592,10 @@ impl KernelCallOperation {
 }
 
 impl BlockMapping {
-    /// Evaluates this mapping at the concrete grid `coordinates` for an array with `array_shape`.
-    /// Scalar prefetch inputs have already been specialized, so each remaining input is a grid coordinate.
-    fn evaluate_window(
-        &self,
-        coordinates: &[usize],
-        array_shape: &[usize],
-    ) -> Result<BlockWindow, KernelInitializationError> {
-        let inputs = self
-            .program()
+    /// Binds grid coordinates to the mapping's dimension inputs after scalar prefetch specialization.
+    /// Binding errors propagate directly so callers can distinguish them from errors evaluating the mapping.
+    pub(crate) fn window_inputs(&self, coordinates: &[usize]) -> Result<Vec<DimensionValue>, ProgramError> {
+        self.program()
             .input_types()
             .into_owned()
             .into_iter()
@@ -609,7 +604,16 @@ impl BlockMapping {
                 let ArrayIrType::Dimension(r#type) = r#type else { unreachable!() };
                 DimensionValue::new(r#type, coordinate).map_err(ProgramError::from)
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect()
+    }
+
+    /// Evaluates this mapping at the concrete grid `coordinates` for an array with `array_shape`.
+    fn evaluate_window(
+        &self,
+        coordinates: &[usize],
+        array_shape: &[usize],
+    ) -> Result<BlockWindow, KernelInitializationError> {
+        let inputs = self.window_inputs(coordinates)?;
         Ok(self.evaluate(&inputs, array_shape)?)
     }
 }

@@ -1121,6 +1121,15 @@ where
     type Output = Compiler::Output;
     type Error = Compiler::Error;
 
+    fn configuration_key(
+        &self,
+        target: &Self::Target,
+        options: &Self::Options,
+        schedule: &KernelSchedule,
+    ) -> Result<Vec<u8>, KernelCompilationError<Self::Error>> {
+        self.0.configuration_key(target, options, schedule)
+    }
+
     fn admit(
         &self,
         kernel: &VerifiedKernel<'_, Extension>,
@@ -1131,15 +1140,6 @@ where
         self.0.admit(kernel, target, options, schedule)
     }
 
-    fn configuration_key(
-        &self,
-        target: &Self::Target,
-        options: &Self::Options,
-        schedule: &KernelSchedule,
-    ) -> Result<Vec<u8>, KernelCompilationError<Self::Error>> {
-        self.0.configuration_key(target, options, schedule)
-    }
-
     fn compile(
         &self,
         kernel: &VerifiedKernel<'_, Extension>,
@@ -1148,16 +1148,6 @@ where
         schedule: &KernelSchedule,
     ) -> Result<Self::Output, KernelCompilationError<Self::Error>> {
         self.0.compile(kernel, target, options, schedule)
-    }
-
-    fn admit_and_compile(
-        &self,
-        kernel: &VerifiedKernel<'_, Extension>,
-        target: &Self::Target,
-        options: &Self::Options,
-        schedule: &KernelSchedule,
-    ) -> Result<Self::Output, KernelCompilationError<Self::Error>> {
-        self.0.admit_and_compile(kernel, target, options, schedule)
     }
 }
 
@@ -1347,17 +1337,6 @@ mod tests {
         type Output = ();
         type Error = io::Error;
 
-        fn admit(
-            &self,
-            kernel: &VerifiedKernel<'_>,
-            target: &Target,
-            options: &u8,
-            schedule: &KernelSchedule,
-        ) -> Result<(), KernelCompilationError<Self::Error>> {
-            let _ = (kernel, target, options, schedule);
-            panic!("constructing or loading measurements must not invoke compiler admission")
-        }
-
         fn configuration_key(
             &self,
             target: &Target,
@@ -1371,6 +1350,17 @@ mod tests {
             Ok(vec![*options])
         }
 
+        fn admit(
+            &self,
+            kernel: &VerifiedKernel<'_>,
+            target: &Target,
+            options: &u8,
+            schedule: &KernelSchedule,
+        ) -> Result<(), KernelCompilationError<Self::Error>> {
+            let _ = (kernel, target, options, schedule);
+            panic!("constructing or loading measurements must not invoke compiler admission")
+        }
+
         fn compile(
             &self,
             kernel: &VerifiedKernel<'_>,
@@ -1379,7 +1369,7 @@ mod tests {
             schedule: &KernelSchedule,
         ) -> Result<(), KernelCompilationError<Self::Error>> {
             let _ = (kernel, target, options, schedule);
-            Ok(())
+            panic!("constructing or loading measurements must not invoke compilation")
         }
     }
 
@@ -1582,17 +1572,6 @@ mod tests {
         type Output = ();
         type Error = io::Error;
 
-        fn admit(
-            &self,
-            kernel: &VerifiedKernel<'_>,
-            target: &Target,
-            options: &u8,
-            schedule: &KernelSchedule,
-        ) -> Result<(), KernelCompilationError<Self::Error>> {
-            let _ = (kernel, target, options, schedule);
-            Ok(())
-        }
-
         fn configuration_key(
             &self,
             target: &Target,
@@ -1605,6 +1584,17 @@ mod tests {
                 self.dynamic_tag.load(Ordering::SeqCst),
                 schedule.pipeline_stages().map_or(0, |stages| stages.get() as u8),
             ])
+        }
+
+        fn admit(
+            &self,
+            kernel: &VerifiedKernel<'_>,
+            target: &Target,
+            options: &u8,
+            schedule: &KernelSchedule,
+        ) -> Result<(), KernelCompilationError<Self::Error>> {
+            let _ = (kernel, target, options, schedule);
+            Ok(())
         }
 
         fn compile(
@@ -2865,29 +2855,18 @@ mod tests {
     }
 
     #[test]
-    fn test_session_kernel_tuning_runner_tune_forwards_admit_and_compile_uncached() {
-        /// Implements only the single shot `admit_and_compile`, which the binding must forward.
-        struct AdmitAndCompileCompiler {
-            /// Number of `admit_and_compile` calls.
+    fn test_session_kernel_tuning_runner_tune_compiles_each_candidate_once() {
+        /// Checks that uncached compilation admits each candidate as part of `compile`.
+        struct SinglePassCompiler {
+            /// Number of `compile` calls.
             calls: Arc<AtomicUsize>,
         }
 
-        impl KernelCompiler for AdmitAndCompileCompiler {
+        impl KernelCompiler for SinglePassCompiler {
             type Target = Target;
             type Options = u8;
             type Output = ();
             type Error = io::Error;
-
-            fn admit(
-                &self,
-                kernel: &VerifiedKernel<'_>,
-                target: &Target,
-                options: &u8,
-                schedule: &KernelSchedule,
-            ) -> Result<(), KernelCompilationError<Self::Error>> {
-                let _ = (kernel, target, options, schedule);
-                panic!("custom `admit_and_compile` must be forwarded without calling `admit` separately")
-            }
 
             fn configuration_key(
                 &self,
@@ -2899,7 +2878,7 @@ mod tests {
                 Ok(vec![*options, schedule.pipeline_stages().map_or(0, |stages| stages.get() as u8)])
             }
 
-            fn compile(
+            fn admit(
                 &self,
                 kernel: &VerifiedKernel<'_>,
                 target: &Target,
@@ -2907,10 +2886,10 @@ mod tests {
                 schedule: &KernelSchedule,
             ) -> Result<(), KernelCompilationError<Self::Error>> {
                 let _ = (kernel, target, options, schedule);
-                panic!("custom `admit_and_compile` must be forwarded without calling `compile` separately")
+                panic!("uncached compilation must not call `admit` separately")
             }
 
-            fn admit_and_compile(
+            fn compile(
                 &self,
                 kernel: &VerifiedKernel<'_>,
                 target: &Target,
@@ -2934,11 +2913,11 @@ mod tests {
             &session,
             CompilationOptions::new(mesh.clone()),
             &kernel,
-            AdmitAndCompileCompiler { calls: Arc::clone(&calls) },
+            SinglePassCompiler { calls: Arc::clone(&calls) },
             Target::Accepted,
             7,
             DynamicAdapter { tag: Arc::new(AtomicU8::new(9)) },
-            b"admit-and-compile-uncached",
+            b"uncached-compilation",
             session_candidates(),
             KernelTuningBudget::new(4, 1, 2, Duration::from_secs(10)).unwrap(),
         )
@@ -3042,6 +3021,16 @@ mod tests {
             type Output = ();
             type Error = io::Error;
 
+            fn configuration_key(
+                &self,
+                target: &Target,
+                options: &u8,
+                schedule: &KernelSchedule,
+            ) -> Result<Vec<u8>, KernelCompilationError<Self::Error>> {
+                let _ = (target, schedule);
+                Ok(vec![*options])
+            }
+
             fn admit(
                 &self,
                 kernel: &VerifiedKernel<'_>,
@@ -3051,16 +3040,6 @@ mod tests {
             ) -> Result<(), KernelCompilationError<Self::Error>> {
                 let _ = (kernel, target, options, schedule);
                 Ok(())
-            }
-
-            fn configuration_key(
-                &self,
-                target: &Target,
-                options: &u8,
-                schedule: &KernelSchedule,
-            ) -> Result<Vec<u8>, KernelCompilationError<Self::Error>> {
-                let _ = (target, schedule);
-                Ok(vec![*options])
             }
 
             fn compile(
@@ -3119,6 +3098,16 @@ mod tests {
             type Output = ();
             type Error = io::Error;
 
+            fn configuration_key(
+                &self,
+                target: &Target,
+                options: &u8,
+                schedule: &KernelSchedule,
+            ) -> Result<Vec<u8>, KernelCompilationError<Self::Error>> {
+                let _ = target;
+                Ok(vec![*options, schedule.pipeline_stages().map_or(0, |stages| stages.get() as u8)])
+            }
+
             fn admit(
                 &self,
                 kernel: &VerifiedKernel<'_>,
@@ -3128,16 +3117,6 @@ mod tests {
             ) -> Result<(), KernelCompilationError<Self::Error>> {
                 let _ = (kernel, target, options, schedule);
                 Ok(())
-            }
-
-            fn configuration_key(
-                &self,
-                target: &Target,
-                options: &u8,
-                schedule: &KernelSchedule,
-            ) -> Result<Vec<u8>, KernelCompilationError<Self::Error>> {
-                let _ = target;
-                Ok(vec![*options, schedule.pipeline_stages().map_or(0, |stages| stages.get() as u8)])
             }
 
             fn compile(

@@ -50,7 +50,7 @@ use ryft_core::{
     AddOperation, Array, ArrayElement, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation,
     ArrayReferenceTransform, ArraySliceAxis, ArrayType, AtomId, BroadcastOperation, Broadcastable, CompareOperation,
     ComparisonDirection, ConstantOperation, Context, DataType, Dimension, DimensionAddOperation, DimensionBounds,
-    DimensionDivOperation, DimensionFromScalarOperation, DimensionMaxOperation, DimensionMinOperation,
+    DimensionDivOperation, DimensionError, DimensionFromScalarOperation, DimensionMaxOperation, DimensionMinOperation,
     DimensionMulOperation, DimensionRemOperation, DimensionSubOperation, DimensionType, DimensionValue, Dot,
     DotDimensionNumbers, EffectClass, IotaOperation, MAX_DIMENSION_EXTENT, NestedTracingContext, OneOperation,
     Operation, ParallelVaryOperation, Placeholder, Program, ProgramBuilder, ProgramError, ProjectedValue,
@@ -75,7 +75,7 @@ use crate::validation::KernelParameterAccess;
 
 /// Operation family over [`ArrayIrType`] that can stage or interpret portable [`KernelDefinition`] calls over
 /// `Constant` literals.
-pub trait KernelCallFamily<Constant: Value<Type = ArrayIrType>>: Sized + Operation<Type = ArrayIrType> {
+pub trait KernelCallFamily<Constant: Value<Type = ArrayIrType>>: Operation<Type = ArrayIrType> {
     /// Converts `definition` into this operation family's kernel call operation and attached body program, after
     /// validating it with [`validate_kernel_call`]. A staged call relies on that validation, because its effects
     /// describe a qualified definition (refer to [`KernelCallOperation`]).
@@ -260,17 +260,13 @@ where
 /// Returns [`KernelError::Type`] when `r#type` has no static shape, and otherwise the errors of [`BlockMapping::new`]
 /// and [`KernelParameter::new`].
 pub fn whole_array_parameter(r#type: ArrayType, access: KernelParameterAccess) -> Result<KernelParameter, KernelError> {
-    let shape = r#type
-        .static_shape()
+    let dimensions = r#type
+        .static_dimensions()
         .ok_or_else(|| KernelError::Type(TypeError::invalid("whole array kernel parameters require a static shape")))?;
     let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
     let outputs = whole_array_starts(&mut builder, r#type.rank())?;
     let program = builder.build(outputs, vec![], vec![Placeholder; r#type.rank()])?;
-    KernelParameter::new(
-        r#type,
-        access,
-        BlockMapping::new(program, shape.dimensions().to_vec(), BoundaryPolicy::InBounds)?,
-    )
+    KernelParameter::new(r#type, access, BlockMapping::new(program, dimensions, BoundaryPolicy::InBounds)?)
 }
 
 /// Dimension arithmetic over the grid coordinates and the scalar prefetched dimensions of a kernel call, which
@@ -333,6 +329,67 @@ impl MappingExpression {
     /// Returns the maximum of this expression and `right`.
     pub fn max(self, right: Self) -> Self {
         Self::Max(Box::new(self), Box::new(right))
+    }
+
+    /// Lowers this expression into a mapping program with the given grid coordinates and scalar prefetch inputs.
+    /// Emit one instruction per operation without folding it so [`BlockMapping::tiling_axes`] can recognize tilings.
+    fn lower(
+        &self,
+        builder: &mut ProgramBuilder<ArrayIrValue<Array>, ArrayIrOperation<Array>>,
+        coordinates: &[AtomId],
+        prefetches: &[AtomId],
+    ) -> Result<AtomId, KernelError> {
+        let (left, right) = match self {
+            Self::GridCoordinate(axis) => {
+                return coordinates.get(*axis).copied().ok_or_else(|| {
+                    TypeError::invalid(format!(
+                        "kernel mapping expression references grid axis {axis}, but the grid has rank {}",
+                        coordinates.len(),
+                    ))
+                    .into()
+                });
+            }
+            Self::Prefetch(index) => {
+                return prefetches.get(*index).copied().ok_or_else(|| {
+                    TypeError::invalid(format!(
+                        "kernel mapping expression references scalar prefetch {index}, but the call has {} scalar \
+                         prefetch values",
+                        prefetches.len(),
+                    ))
+                    .into()
+                });
+            }
+            Self::Constant(value) => {
+                let value = DimensionValue::constant(*value).map_err(ProgramError::from)?;
+                return Ok(builder.add_constant(ArrayIrValue::Dimension(value)));
+            }
+            Self::Add(left, right)
+            | Self::Sub(left, right)
+            | Self::SaturatingSub(left, right)
+            | Self::Mul(left, right)
+            | Self::Div(left, right)
+            | Self::Rem(left, right)
+            | Self::Min(left, right)
+            | Self::Max(left, right) => (left, right),
+        };
+        let left = left.lower(builder, coordinates, prefetches)?;
+        let right = right.lower(builder, coordinates, prefetches)?;
+        let (left_type, right_type) = (atom_dimension_type(builder, left)?, atom_dimension_type(builder, right)?);
+        let operation = match self {
+            Self::Add(..) => DimensionAddOperation::new(&left_type, &right_type).map(ArrayIrOperation::from),
+            Self::Sub(..) => DimensionSubOperation::new(&left_type, &right_type).map(ArrayIrOperation::from),
+            Self::SaturatingSub(..) => Ok(ArrayIrOperation::from(SaturatingSubOperation::new())),
+            Self::Mul(..) => DimensionMulOperation::new(&left_type, &right_type).map(ArrayIrOperation::from),
+            Self::Div(..) => DimensionDivOperation::new(&left_type, &right_type).map(ArrayIrOperation::from),
+            Self::Rem(..) => DimensionRemOperation::new(&left_type, &right_type).map(ArrayIrOperation::from),
+            Self::Min(..) => DimensionMinOperation::new(&left_type, &right_type).map(ArrayIrOperation::from),
+            Self::Max(..) => DimensionMaxOperation::new(&left_type, &right_type).map(ArrayIrOperation::from),
+            Self::GridCoordinate(_) | Self::Prefetch(_) | Self::Constant(_) => {
+                unreachable!()
+            }
+        }
+        .map_err(ProgramError::from)?;
+        Ok(builder.add_instruction(operation, vec![], vec![left, right], None)?[0])
     }
 }
 
@@ -447,16 +504,22 @@ pub fn mapped_call(
         .iter()
         .enumerate()
         .map(|(index, axis)| {
-            // A coordinate is at most the maximum extent of its axis minus one, and `Grid::new` guarantees that every
-            // dynamic extent has a finite upper bound, which is exclusive.
+            // The largest possible extent is the exclusive upper bound on coordinates. A dynamic extent's
+            // own upper bound is exclusive too. Even an empty axis needs a nonempty type to trace the body.
             let maximum = match axis.extent() {
                 Dimension::Static(extent) => *extent,
-                Dimension::Dynamic(variable) => variable.bounds().upper().unwrap().saturating_sub(1),
+                Dimension::Dynamic(variable) => {
+                    variable
+                        .bounds()
+                        .upper()
+                        .ok_or_else(|| DimensionError::Unbounded { dimension: variable.name().to_owned() })?
+                        - 1
+                }
             };
             let name = axis.name().map_or_else(|| format!("grid_axis_{index}"), str::to_string);
-            DimensionType::new(name, DimensionBounds::non_negative(Some(maximum.max(1))).unwrap())
+            Ok(DimensionType::new(name, DimensionBounds::non_negative(Some(maximum.max(1)))?))
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>, ProgramError>>()?;
     input_types.extend(
         (0..prefetch_types.len())
             .map(|index| DimensionType::new(format!("prefetch_{index}"), DimensionBounds::unbounded())),
@@ -470,15 +533,16 @@ pub fn mapped_call(
             let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
             let inputs = input_types.iter().map(|r#type| builder.add_input(r#type.clone().into())).collect::<Vec<_>>();
 
+            let (coordinates, prefetches) = inputs.split_at(grid_rank);
             let (block_shape, boundary, starts) = match window {
                 ParameterWindow::WholeArray => {
-                    let shape = r#type.static_shape().ok_or_else(|| {
+                    let dimensions = r#type.static_dimensions().ok_or_else(|| {
                         TypeError::invalid(format!(
                             "kernel parameter {parameter} with a whole array window requires a static shape",
                         ))
                     })?;
-                    let starts = whole_array_starts(&mut builder, shape.rank())?;
-                    (shape.dimensions().to_vec(), BoundaryPolicy::InBounds, starts)
+                    let starts = whole_array_starts(&mut builder, dimensions.len())?;
+                    (dimensions, BoundaryPolicy::InBounds, starts)
                 }
                 ParameterWindow::BlockIndices { block_shape, boundary, indices } => {
                     validate_window_shape(r#type.rank(), &block_shape, indices.len())?;
@@ -504,10 +568,10 @@ pub fn mapped_call(
                                 return Ok(builder.add_constant(ArrayIrValue::Dimension(start)));
                             }
 
-                            let index = lower_mapping_expression(&mut builder, &inputs, grid_rank, index)?;
+                            let index = index.lower(&mut builder, coordinates, prefetches)?;
                             let scale = DimensionValue::constant(block).map_err(ProgramError::from)?;
                             let operation =
-                                DimensionMulOperation::new(&atom_dimension_type(&builder, index), &scale.r#type())
+                                DimensionMulOperation::new(&atom_dimension_type(&builder, index)?, &scale.r#type())
                                     .map_err(ProgramError::from)?;
                             let scale = builder.add_constant(ArrayIrValue::Dimension(scale));
                             Ok(builder.add_instruction(operation, vec![], vec![index, scale], None)?[0])
@@ -519,7 +583,7 @@ pub fn mapped_call(
                     validate_window_shape(r#type.rank(), &block_shape, starts.len())?;
                     let starts = starts
                         .iter()
-                        .map(|start| lower_mapping_expression(&mut builder, &inputs, grid_rank, start))
+                        .map(|start| start.lower(&mut builder, coordinates, prefetches))
                         .collect::<Result<Vec<_>, KernelError>>()?;
                     (block_shape, boundary, starts)
                 }
@@ -621,7 +685,8 @@ impl<V: Value<Type = ArrayIrType>, R: Typed + KernelReferenceTarget<V>> KernelRe
 ///
 /// Returns [`ProgramError::Type`] when `source` is not a statically shaped reference or carries unreduced axes, when
 /// `block_shape` or `indices` does not match the referent rank or canonical dimension width, when an index is neither
-/// a dimension nor an integer scalar, when `other` cannot convert to the referent element type, or when binding fails.
+/// a dimension nor an integer scalar, or when `other` does not yield a scalar convertible to the referent element type.
+/// Propagates errors from binding the staged operations.
 pub fn tile_load<T: KernelFill, C: Context<Type = ArrayIrType, Constant = ArrayIrValue<Array>>>(
     context: &C,
     source: &impl KernelReferenceTarget<C::Value>,
@@ -633,20 +698,21 @@ where
     C::Operation: From<ArrayIrOperation<Array>> + From<TileLoadOperation>,
 {
     let block_shape = block_shape.into();
-    let referent = static_referent(source, ReferenceAccessMode::Read)?;
-    let shape = referent.static_shape().unwrap();
-    if indices.len() != block_shape.len() || indices.len() != shape.rank() {
+    let StaticReference { root, transforms, bindings, referent, dimensions } =
+        StaticReference::new(source, ReferenceAccessMode::Read)?;
+    if indices.len() != block_shape.len() || indices.len() != dimensions.len() {
         return Err(TypeError::invalid("kernel tile indices and block shape must match the source rank").into());
     }
-    let operation =
-        TileLoadOperation::new(block_shape.clone(), BoundaryPolicy::Masked)?.with_transforms(source.transforms());
-    let validated = validate_tile_indices(shape.dimensions(), &block_shape, indices)?;
+    let operation = TileLoadOperation::new(block_shape.clone(), BoundaryPolicy::Masked)?.with_transforms(transforms);
+    let validated = validate_tile_indices(&dimensions, &block_shape, indices)?;
     let other = scalar_for_type(other.into_scalar(referent.data_type())?, &referent)?;
-    let bindings = source.bindings();
-    validate_tile_access(&operation, source.root(), indices.len(), other.r#type().into_owned().into(), &bindings)?;
+    validate_tile_access(&operation, root, indices.len(), other.r#type().into_owned().into(), &bindings)?;
 
-    let mut inputs = vec![source.root().clone()];
-    inputs.extend(stage_tile_starts(context, &block_shape, indices, validated)?);
+    let mut inputs = Vec::with_capacity(2 + indices.len() + bindings.len());
+    inputs.push(root.clone());
+    for ((index, &block), plan) in indices.iter().zip(&block_shape).zip(validated) {
+        inputs.push(plan.stage_start(context, index, block)?);
+    }
     inputs.push(context.lift(ArrayIrValue::Array(other))?);
     inputs.extend(bindings);
     let input_types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
@@ -684,19 +750,20 @@ where
     C::Operation: From<ArrayIrOperation<Array>> + From<TileStoreOperation>,
 {
     let block_shape = block_shape.into();
-    let referent = static_referent(destination, ReferenceAccessMode::Write)?;
-    let shape = referent.static_shape().unwrap();
-    if indices.len() != block_shape.len() || indices.len() != shape.rank() {
+    let StaticReference { root, transforms, bindings, dimensions, .. } =
+        StaticReference::new(destination, ReferenceAccessMode::Write)?;
+    if indices.len() != block_shape.len() || indices.len() != dimensions.len() {
         return Err(TypeError::invalid("kernel tile indices and block shape must match the destination rank").into());
     }
-    let operation =
-        TileStoreOperation::new(block_shape.clone(), BoundaryPolicy::Masked)?.with_transforms(destination.transforms());
-    let validated = validate_tile_indices(shape.dimensions(), &block_shape, indices)?;
-    let bindings = destination.bindings();
-    validate_tile_access(&operation, destination.root(), indices.len(), value.r#type().into_owned(), &bindings)?;
+    let operation = TileStoreOperation::new(block_shape.clone(), BoundaryPolicy::Masked)?.with_transforms(transforms);
+    let validated = validate_tile_indices(&dimensions, &block_shape, indices)?;
+    validate_tile_access(&operation, root, indices.len(), value.r#type().into_owned(), &bindings)?;
 
-    let mut inputs = vec![destination.root().clone()];
-    inputs.extend(stage_tile_starts(context, &block_shape, indices, validated)?);
+    let mut inputs = Vec::with_capacity(2 + indices.len() + bindings.len());
+    inputs.push(root.clone());
+    for ((index, &block), plan) in indices.iter().zip(&block_shape).zip(validated) {
+        inputs.push(plan.stage_start(context, index, block)?);
+    }
     inputs.push(value.clone());
     inputs.extend(bindings);
     let input_types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
@@ -708,8 +775,8 @@ where
 /// [`masked_swap`]), which the access converts to the element data type of its referent. Every [`ArrayElement`] is a
 /// fill value.
 pub trait KernelFill {
-    /// Returns this fill value as a rank-0 host array for a referent with the element data type `data_type`, to which
-    /// the access converts the result.
+    /// Returns this fill value as a rank-0 host array. The access checks the rank and converts the result to
+    /// the referent element type `data_type`. A one-element vector is not a scalar.
     ///
     /// # Errors
     ///
@@ -742,7 +809,8 @@ impl<T: ArrayElement> KernelFill for T {
 /// # Errors
 ///
 /// Returns [`ProgramError::Type`] when `reference` is not a statically shaped reference or carries unreduced axes, when
-/// `other` cannot convert to the referent element type, or when binding fails.
+/// `other` does not yield a scalar convertible to the referent element type, or when the operation rejects its input
+/// types. Propagates errors from binding the staged operations.
 pub fn masked_load<T: KernelFill, C: Context<Type = ArrayIrType>>(
     context: &C,
     reference: &impl KernelReferenceTarget<C::Value>,
@@ -752,11 +820,12 @@ pub fn masked_load<T: KernelFill, C: Context<Type = ArrayIrType>>(
 where
     C::Operation: From<ArrayIrOperation<Array>> + From<MaskedLoadOperation>,
 {
-    let referent = static_referent(reference, ReferenceAccessMode::Read)?;
+    let StaticReference { root, transforms, bindings, referent, .. } =
+        StaticReference::new(reference, ReferenceAccessMode::Read)?;
     let other = broadcast_scalar(context, other.into_scalar(referent.data_type())?, referent)?;
-    let operation = MaskedLoadOperation::new().with_transforms(reference.transforms());
-    let mut inputs = vec![reference.root().clone(), mask.clone(), other];
-    inputs.extend(reference.bindings());
+    let operation = MaskedLoadOperation::new().with_transforms(transforms);
+    let mut inputs = vec![root.clone(), mask.clone(), other];
+    inputs.extend(bindings);
     bind_one(context, operation, &inputs)
 }
 
@@ -774,7 +843,8 @@ where
 /// # Errors
 ///
 /// Returns [`ProgramError::Type`] when `reference` is not a statically shaped reference or carries unreduced axes, when
-/// `other` cannot convert to the referent element type, or when binding fails.
+/// `other` does not yield a scalar convertible to the referent element type, or when the operation rejects its input
+/// types. Propagates errors from binding the staged operations.
 pub fn masked_load_or<T: KernelFill, C: Context<Type = ArrayIrType>>(
     context: &C,
     reference: &impl KernelReferenceTarget<C::Value>,
@@ -783,14 +853,15 @@ pub fn masked_load_or<T: KernelFill, C: Context<Type = ArrayIrType>>(
 where
     C::Operation: From<ArrayIrOperation<Array>> + From<MaskedLoadOperation>,
 {
-    let referent = static_referent(reference, ReferenceAccessMode::Read)?;
+    let StaticReference { root, transforms, bindings, referent, .. } =
+        StaticReference::new(reference, ReferenceAccessMode::Read)?;
     validate_tile_shape(&referent)?;
     let other = scalar_for_type(other.into_scalar(referent.data_type())?, &referent)?;
     let mask = full_mask(context, &referent)?;
     let other = broadcast_prepared_scalar(context, other, referent)?;
-    let operation = MaskedLoadOperation::new().with_transforms(reference.transforms());
-    let mut inputs = vec![reference.root().clone(), mask, other];
-    inputs.extend(reference.bindings());
+    let operation = MaskedLoadOperation::new().with_transforms(transforms);
+    let mut inputs = vec![root.clone(), mask, other];
+    inputs.extend(bindings);
     bind_one(context, operation, &inputs)
 }
 
@@ -839,7 +910,8 @@ where
 /// # Errors
 ///
 /// Returns [`ProgramError::Type`] when `reference` is not a statically shaped reference or carries unreduced axes, when
-/// `other` cannot convert to the referent element type, or when binding fails.
+/// `other` does not yield a scalar convertible to the referent element type, or when the operation rejects its input
+/// types. Propagates errors from binding the staged operations.
 pub fn masked_swap<T: KernelFill, C: Context<Type = ArrayIrType>>(
     context: &C,
     reference: &impl KernelReferenceTarget<C::Value>,
@@ -850,11 +922,12 @@ pub fn masked_swap<T: KernelFill, C: Context<Type = ArrayIrType>>(
 where
     C::Operation: From<ArrayIrOperation<Array>> + From<MaskedSwapOperation>,
 {
-    let referent = static_referent(reference, ReferenceAccessMode::ReadWrite)?;
+    let StaticReference { root, transforms, bindings, referent, .. } =
+        StaticReference::new(reference, ReferenceAccessMode::ReadWrite)?;
     let other = broadcast_scalar(context, other.into_scalar(referent.data_type())?, referent)?;
-    let operation = MaskedSwapOperation::new().with_transforms(reference.transforms());
-    let mut inputs = vec![reference.root().clone(), value.clone(), mask.clone(), other];
-    inputs.extend(reference.bindings());
+    let operation = MaskedSwapOperation::new().with_transforms(transforms);
+    let mut inputs = vec![root.clone(), value.clone(), mask.clone(), other];
+    inputs.extend(bindings);
     bind_one(context, operation, &inputs)
 }
 
@@ -943,8 +1016,8 @@ where
         let transforms = reference.transforms();
         let bindings = reference.bindings();
         let value = if let ArrayIrType::Reference(root_reference) = reference.root().r#type().as_ref() {
-            let binding_types = bindings.iter().map(|binding| binding.r#type().into_owned()).collect::<Vec<_>>();
-            let binding_type_refs = binding_types.iter().collect::<Vec<_>>();
+            let binding_types = bindings.iter().map(Typed::r#type).collect::<Vec<_>>();
+            let binding_type_refs = binding_types.iter().map(AsRef::as_ref).collect::<Vec<_>>();
             match infer_reference_view_type(
                 root_reference.referent(),
                 &transforms,
@@ -959,22 +1032,31 @@ where
         };
         let operation =
             ArrayIrOperation::ReferenceAddUpdate(ReferenceAddUpdateOperation::new().with_transforms(transforms));
-        let mut inputs = vec![reference.root().clone(), value];
+        let mut inputs = Vec::with_capacity(2 + bindings.len());
+        inputs.extend([reference.root().clone(), value]);
         inputs.extend(bindings);
         return bind_none(context, operation, &inputs);
     }
 
-    let referent = static_referent(reference, ReferenceAccessMode::ReadWrite)?;
+    let StaticReference { root, transforms, bindings, referent, .. } =
+        StaticReference::new(reference, ReferenceAccessMode::ReadWrite)?;
     let mask = full_mask(context, &referent)?;
     let zero = ArrayIrOperation::<Array>::from(ArrayOperation::Zero(ZeroOperation::new(referent.clone())));
     let zero = bind_one(context, zero, &[])?;
-    let load = MaskedLoadOperation::new().with_transforms(reference.transforms());
-    let mut load_inputs = vec![reference.root().clone(), mask.clone(), zero];
-    load_inputs.extend(reference.bindings());
-    let current = bind_one(context, load, &load_inputs)?;
+    let load = MaskedLoadOperation::new().with_transforms(transforms.clone());
+    let mut inputs = Vec::with_capacity(3 + bindings.len());
+    inputs.extend([root.clone(), mask, zero]);
+    inputs.extend(bindings);
+    let current = bind_one(context, load, &inputs)?;
     let value = align_accumulation_value(context, &referent, value)?;
     let sum = bind_one(context, ArrayIrOperation::from(ArrayOperation::Add(AddOperation::new())), &[current, value])?;
-    masked_store(context, reference, &sum, &mask)
+
+    // Reuse the resolved path and its bindings. The load takes [root, mask, other, ...bindings] and the store
+    // takes [root, value, mask, ...bindings].
+    let store = MaskedStoreOperation::new().with_transforms(transforms);
+    inputs.swap(1, 2);
+    inputs[1] = sum;
+    bind_none(context, store, &inputs)
 }
 
 /// Stages a [`ScratchOperation`] that allocates logically uninitialized storage with the canonical element type of
@@ -1089,19 +1171,19 @@ pub fn reference_slice<V: Value<Type = ArrayIrType>>(
     reference: &impl KernelReferenceTarget<V>,
     ranges: &[Option<Range<usize>>],
 ) -> Result<ReferenceView<V, ArrayReferenceTransform, V>, ProgramError> {
-    let referent = static_referent(reference, ReferenceAccessMode::Read)?;
-    let shape = referent.static_shape().unwrap();
-    if ranges.len() != shape.rank() {
+    let StaticReference { root, transforms, bindings, dimensions, .. } =
+        StaticReference::new(reference, ReferenceAccessMode::Read)?;
+    if ranges.len() != dimensions.len() {
         return Err(TypeError::invalid(format!(
             "kernel slice has {} ranges but its reference has rank {}",
             ranges.len(),
-            shape.rank(),
+            dimensions.len(),
         ))
         .into());
     }
     let axes = ranges
         .iter()
-        .zip(shape.dimensions())
+        .zip(&dimensions)
         .map(|(range, &extent)| {
             let range = range.clone().unwrap_or(0..extent);
             let size = range.end.checked_sub(range.start).ok_or_else(|| {
@@ -1111,9 +1193,9 @@ pub fn reference_slice<V: Value<Type = ArrayIrType>>(
         })
         .collect::<Result<Vec<_>, ProgramError>>()?;
 
-    let mut view = ReferenceView::new(reference.root().clone())?;
-    let mut bindings = reference.bindings().into_iter();
-    for transform in reference.transforms() {
+    let mut view = ReferenceView::new(root.clone())?;
+    let mut bindings = bindings.into_iter();
+    for transform in transforms {
         let binding_count = transform.binding_count();
         let transform_bindings = bindings.by_ref().take(binding_count).collect::<Vec<_>>();
         if transform_bindings.len() != binding_count {
@@ -1354,13 +1436,13 @@ pub fn tiled_call(
     if block_shape.contains(&0) {
         return Err(TypeError::invalid("kernel output tile extents must be positive").into());
     }
-    let extents = output_shape
+    let axes = output_shape
         .dimensions()
         .iter()
         .zip(&block_shape)
-        .map(|(&extent, &block)| shape_div_ceil(extent, block))
-        .collect::<Result<Vec<_>, _>>()?;
-    let grid = Grid::new(extents.into_iter().map(GridAxis::parallel).collect())?;
+        .map(|(&extent, &block)| GridAxis::parallel(extent.div_ceil(block)))
+        .collect();
+    let grid = Grid::new(axes)?;
     let mut parameters = input_types
         .iter()
         .map(|r#type| (r#type.clone(), KernelParameterAccess::ReadOnly, ParameterWindow::WholeArray))
@@ -1515,6 +1597,47 @@ pub fn scalar_literal_for_data_type(literal: ScalarLiteral, data_type: DataType)
     Array::scalar(float_literal_for_data_type(spelling, data_type)?)?.converted_to(data_type)
 }
 
+/// A reference and its statically shaped view. Keep the transforms and their bindings together so each
+/// operation uses the same path for type inference and staging, even for a nested [`ReferenceView`].
+struct StaticReference<'o, V> {
+    /// Root reference passed to the operation.
+    root: &'o V,
+
+    /// Path from the root to the selected view.
+    transforms: Vec<ArrayReferenceTransform>,
+
+    /// Dynamic operands of the transforms in path order.
+    bindings: Vec<V>,
+
+    /// Type of the selected view.
+    referent: ArrayType,
+
+    /// Static extents of the selected view.
+    dimensions: Vec<usize>,
+}
+
+impl<'o, V: Value<Type = ArrayIrType>> StaticReference<'o, V> {
+    /// Resolves the path and checks that it supports `mode` before staging any operations.
+    fn new(reference: &'o impl KernelReferenceTarget<V>, mode: ReferenceAccessMode) -> Result<Self, ProgramError> {
+        let root = reference.root();
+        let root_type = root.r#type();
+        let ArrayIrType::Reference(root_reference) = root_type.as_ref() else {
+            return Err(
+                TypeError::invalid(format!("kernel memory access requires a reference but got `{root_type}`")).into()
+            );
+        };
+        let transforms = reference.transforms();
+        let bindings = reference.bindings();
+        let binding_types = bindings.iter().map(Typed::r#type).collect::<Vec<_>>();
+        let binding_type_refs = binding_types.iter().map(AsRef::as_ref).collect::<Vec<_>>();
+        let referent = infer_reference_view_type(root_reference.referent(), &transforms, &binding_type_refs, mode)?;
+        let dimensions = referent.static_dimensions().ok_or_else(|| {
+            TypeError::invalid(format!("kernel memory access requires a static referent shape but got `{referent}`"))
+        })?;
+        Ok(Self { root, transforms, bindings, referent, dimensions })
+    }
+}
+
 /// Validated bounds and scalar conversion for one tile index.
 struct TileIndex {
     /// First tile entirely beyond the referent, or zero when the tile or referent is empty.
@@ -1525,6 +1648,50 @@ struct TileIndex {
 
     /// Upper clamp in the scalar's own type when the conversion cannot accept its full positive range.
     scalar_limit: Option<Array>,
+}
+
+impl TileIndex {
+    /// Converts the validated index to an element start. Every index at or beyond the number of tiles selects
+    /// an entirely masked window, so clamping preserves the visible elements.
+    fn stage_start<C: Context<Type = ArrayIrType, Constant = ArrayIrValue<Array>>>(
+        self,
+        context: &C,
+        index: &C::Value,
+        block: usize,
+    ) -> Result<C::Value, ProgramError>
+    where
+        C::Operation: From<ArrayIrOperation<Array>>,
+    {
+        let Self { limit, conversion, scalar_limit } = self;
+        let mut dimension = index.clone();
+        if let Some(value) = scalar_limit {
+            let scalar = context.lift(ArrayIrValue::Array(value))?;
+            let compare = ArrayOperation::Compare(CompareOperation::new(ComparisonDirection::LessThan));
+            let below = bind_one(context, ArrayIrOperation::from(compare), &[index.clone(), scalar.clone()])?;
+            let select = ArrayIrOperation::from(ArrayOperation::Select(SelectOperation::new()));
+            dimension = bind_one(context, select, &[below, dimension, scalar])?;
+        }
+        if let Some(operation) = conversion {
+            dimension = bind_one(context, ArrayIrOperation::DimensionFromScalar(operation), &[dimension])?;
+        }
+
+        let dimension_type = dimension.r#type();
+        let dimension_type = <&DimensionType>::try_from(dimension_type.as_ref())?;
+        let dimension = if dimension_type.maximum_extent().is_some_and(|maximum| maximum <= limit) {
+            dimension
+        } else {
+            let limit = DimensionValue::constant(limit)?;
+            let operation = DimensionMinOperation::new(dimension_type, limit.r#type().as_ref())?;
+            let limit = context.lift(ArrayIrValue::Dimension(limit))?;
+            bind_one(context, ArrayIrOperation::from(operation), &[dimension, limit])?
+        };
+        let scale_value = DimensionValue::constant(block)?;
+        let dimension_type = dimension.r#type();
+        let dimension_type = <&DimensionType>::try_from(dimension_type.as_ref())?;
+        let operation = DimensionMulOperation::new(dimension_type, scale_value.r#type().as_ref())?;
+        let scale = context.lift(ArrayIrValue::Dimension(scale_value))?;
+        bind_one(context, ArrayIrOperation::from(operation), &[dimension, scale])
+    }
 }
 
 /// Returns one zero start per axis of a whole array window, sharing the same constant across all axes.
@@ -1552,100 +1719,13 @@ fn validate_window_shape(
     BlockMapping::validate_block_shape(block_shape, expression_count)
 }
 
-/// Lowers `expression` into `builder`, whose inputs `inputs` are the grid coordinates followed by the prefetched
-/// dimensions, and returns the atom that holds its value. Leaves add no instructions, and every operation adds exactly
-/// one unfolded dimension instruction, so the mapping keeps the structure that [`BlockMapping::tiling_axes`] inspects.
-fn lower_mapping_expression(
-    builder: &mut ProgramBuilder<ArrayIrValue<Array>, ArrayIrOperation<Array>>,
-    inputs: &[AtomId],
-    grid_rank: usize,
-    expression: &MappingExpression,
-) -> Result<AtomId, KernelError> {
-    let (left, right) = match expression {
-        MappingExpression::GridCoordinate(axis) => {
-            if *axis >= grid_rank {
-                return Err(TypeError::invalid(format!(
-                    "kernel mapping expression references grid axis {axis}, but the grid has rank {grid_rank}",
-                ))
-                .into());
-            }
-            return Ok(inputs[*axis]);
-        }
-        MappingExpression::Prefetch(index) => {
-            return inputs[grid_rank..].get(*index).copied().ok_or_else(|| {
-                TypeError::invalid(format!(
-                    "kernel mapping expression references scalar prefetch {index}, but the call has {} scalar \
-                     prefetch values",
-                    inputs.len() - grid_rank,
-                ))
-                .into()
-            });
-        }
-        MappingExpression::Constant(value) => {
-            let value = DimensionValue::constant(*value).map_err(ProgramError::from)?;
-            return Ok(builder.add_constant(ArrayIrValue::Dimension(value)));
-        }
-        MappingExpression::Add(left, right)
-        | MappingExpression::Sub(left, right)
-        | MappingExpression::SaturatingSub(left, right)
-        | MappingExpression::Mul(left, right)
-        | MappingExpression::Div(left, right)
-        | MappingExpression::Rem(left, right)
-        | MappingExpression::Min(left, right)
-        | MappingExpression::Max(left, right) => (left, right),
-    };
-    let left = lower_mapping_expression(builder, inputs, grid_rank, left)?;
-    let right = lower_mapping_expression(builder, inputs, grid_rank, right)?;
-    let (left_type, right_type) = (atom_dimension_type(builder, left), atom_dimension_type(builder, right));
-    let operation = match expression {
-        MappingExpression::Add(..) => DimensionAddOperation::new(&left_type, &right_type).map(ArrayIrOperation::from),
-        MappingExpression::Sub(..) => DimensionSubOperation::new(&left_type, &right_type).map(ArrayIrOperation::from),
-        MappingExpression::SaturatingSub(..) => Ok(ArrayIrOperation::from(SaturatingSubOperation::new())),
-        MappingExpression::Mul(..) => DimensionMulOperation::new(&left_type, &right_type).map(ArrayIrOperation::from),
-        MappingExpression::Div(..) => DimensionDivOperation::new(&left_type, &right_type).map(ArrayIrOperation::from),
-        MappingExpression::Rem(..) => DimensionRemOperation::new(&left_type, &right_type).map(ArrayIrOperation::from),
-        MappingExpression::Min(..) => DimensionMinOperation::new(&left_type, &right_type).map(ArrayIrOperation::from),
-        MappingExpression::Max(..) => DimensionMaxOperation::new(&left_type, &right_type).map(ArrayIrOperation::from),
-        MappingExpression::GridCoordinate(_) | MappingExpression::Prefetch(_) | MappingExpression::Constant(_) => {
-            unreachable!()
-        }
-    }
-    .map_err(ProgramError::from)?;
-    Ok(builder.add_instruction(operation, vec![], vec![left, right], None)?[0])
-}
-
 /// Returns the dimension type of an atom of a mapping program, all of whose atoms are dimensions.
 fn atom_dimension_type(
     builder: &ProgramBuilder<ArrayIrValue<Array>, ArrayIrOperation<Array>>,
     atom: AtomId,
-) -> DimensionType {
-    let ArrayIrType::Dimension(r#type) = builder.atoms()[atom.index()].r#type().into_owned() else { unreachable!() };
-    r#type
-}
-
-/// Returns the referent type selected by `reference` for `mode`, requiring a static referent shape.
-fn static_referent<V: Value<Type = ArrayIrType>>(
-    reference: &impl KernelReferenceTarget<V>,
-    mode: ReferenceAccessMode,
-) -> Result<ArrayType, ProgramError> {
-    let root_type = reference.root().r#type();
-    let ArrayIrType::Reference(root_reference) = root_type.as_ref() else {
-        return Err(
-            TypeError::invalid(format!("kernel memory access requires a reference but got `{root_type}`")).into()
-        );
-    };
-    let transforms = reference.transforms();
-    let bindings = reference.bindings();
-    let binding_types = bindings.iter().map(|binding| binding.r#type().into_owned()).collect::<Vec<_>>();
-    let binding_type_refs = binding_types.iter().collect::<Vec<_>>();
-    let referent = infer_reference_view_type(root_reference.referent(), &transforms, &binding_type_refs, mode)?;
-    if referent.static_shape().is_none() {
-        return Err(TypeError::invalid(format!(
-            "kernel memory access requires a static referent shape but got `{referent}`"
-        ))
-        .into());
-    }
-    Ok(referent)
+) -> Result<DimensionType, TypeError> {
+    let r#type = builder.atoms()[atom.index()].r#type();
+    <&DimensionType>::try_from(r#type.as_ref()).cloned()
 }
 
 /// Validates the index conversions for all axes before any of them can leave an ordered assertion in the trace.
@@ -1714,56 +1794,13 @@ fn validate_tile_access<V: Typed<Type = ArrayIrType>>(
     Ok(())
 }
 
-/// Converts each validated tile index to a dimension and scales it to an element start. Every index at or
-/// beyond the number of tiles selects an entirely masked window, so clamping preserves the visible elements.
-fn stage_tile_starts<C: Context<Type = ArrayIrType, Constant = ArrayIrValue<Array>>>(
-    context: &C,
-    block_shape: &[usize],
-    indices: &[C::Value],
-    validated: Vec<TileIndex>,
-) -> Result<Vec<C::Value>, ProgramError>
-where
-    C::Operation: From<ArrayIrOperation<Array>>,
-{
-    let mut starts = Vec::with_capacity(indices.len());
-    for ((index, &block), TileIndex { limit, conversion, scalar_limit }) in
-        indices.iter().zip(block_shape).zip(validated)
-    {
-        let mut dimension = index.clone();
-        if let Some(value) = scalar_limit {
-            let scalar = context.lift(ArrayIrValue::Array(value))?;
-            let compare = ArrayOperation::Compare(CompareOperation::new(ComparisonDirection::LessThan));
-            let below = bind_one(context, ArrayIrOperation::from(compare), &[index.clone(), scalar.clone()])?;
-            let select = ArrayIrOperation::from(ArrayOperation::Select(SelectOperation::new()));
-            dimension = bind_one(context, select, &[below, dimension, scalar])?;
-        }
-        if let Some(operation) = conversion {
-            dimension = bind_one(context, ArrayIrOperation::DimensionFromScalar(operation), &[dimension])?;
-        }
-
-        let dimension_type = dimension.r#type();
-        let dimension_type = <&DimensionType>::try_from(dimension_type.as_ref())?;
-        let dimension = if dimension_type.maximum_extent().is_some_and(|maximum| maximum <= limit) {
-            dimension
-        } else {
-            let limit = DimensionValue::constant(limit)?;
-            let operation = DimensionMinOperation::new(dimension_type, limit.r#type().as_ref())?;
-            let limit = context.lift(ArrayIrValue::Dimension(limit))?;
-            bind_one(context, ArrayIrOperation::from(operation), &[dimension, limit])?
-        };
-        let scale_value = DimensionValue::constant(block)?;
-        let dimension_type = dimension.r#type();
-        let dimension_type = <&DimensionType>::try_from(dimension_type.as_ref())?;
-        let operation = DimensionMulOperation::new(dimension_type, scale_value.r#type().as_ref())?;
-        let scale = context.lift(ArrayIrValue::Dimension(scale_value))?;
-        starts.push(bind_one(context, ArrayIrOperation::from(operation), &[dimension, scale])?);
-    }
-    Ok(starts)
-}
-
 /// Converts the rank-0 scalar `value` to the element data type, memory placement, and rank-0 sharding metadata of
 /// `r#type`, rejecting unreduced shardings because a constant scalar cannot represent an unreduced partial sum.
 fn scalar_for_type(value: Array, r#type: &ArrayType) -> Result<Array, ProgramError> {
+    // A custom `KernelFill` can return a one-element vector with the same byte length as a scalar.
+    if value.r#type().rank() != 0 {
+        return Err(TypeError::invalid("kernel fill must be a rank-0 array").into());
+    }
     if r#type.sharding().is_some_and(|sharding| !sharding.unreduced_axes().is_empty()) {
         return Err(
             TypeError::invalid(format!("cannot stage a scalar constant for unreduced array type `{type}`")).into()
@@ -2021,11 +2058,11 @@ mod tests {
     use ryft_core::{
         ArrayIrBatch, ArrayIrBatchingPolicy, ArrayReference, ArrayReferenceTransformIndex, AttachedRegions, BatchAxis,
         BatchingContext, BatchingTracer, Compare, Complex, Condition, ConvertElementType, DIMENSION_DIV_OPERATION_NAME,
-        DIMENSION_FROM_SCALAR_OPERATION_NAME, DOT_OPERATION_NAME, DimensionError, DimensionVariable, Domain,
-        EagerContext, EffectClasses, Effects, FlatProgram, InstructionId, Layout, LogicalMesh, Memory, MeshAxis,
-        MeshAxisType, Provenance, ProvenanceScope, REFERENCE_ADD_UPDATE_OPERATION_NAME, ReferenceAtomicAddUpdate,
-        ReferenceRead, ReferenceType, ReferenceWrite, Select, Shape, TiledLayout, TracingContext, TypedProgram,
-        ValueProjection, bf16, f16, i4, u4,
+        DIMENSION_FROM_SCALAR_OPERATION_NAME, DOT_OPERATION_NAME, DimensionVariable, Domain, EagerContext,
+        EffectClasses, Effects, FlatProgram, InstructionId, Layout, LogicalMesh, Memory, MeshAxis, MeshAxisType,
+        Provenance, ProvenanceScope, REFERENCE_ADD_UPDATE_OPERATION_NAME, ReferenceAtomicAddUpdate, ReferenceRead,
+        ReferenceType, ReferenceWrite, Select, Shape, TiledLayout, TracingContext, TypedProgram, ValueProjection, bf16,
+        f16, i4, u4,
     };
 
     use crate::calls::KERNEL_CALL_OPERATION_NAME;
@@ -4243,6 +4280,25 @@ mod tests {
             ProgramError::Type(TypeError::invalid(
                 "kernel literal `3000000000` is out of range for the element data type `i32`",
             )),
+        );
+    }
+
+    #[test]
+    fn test_tile_load_rejects_non_scalar_fill() {
+        /// A malformed fill with the same storage size as a scalar.
+        struct VectorFill;
+
+        impl KernelFill for VectorFill {
+            fn into_scalar(self, data_type: DataType) -> Result<Array, ProgramError> {
+                Array::from_elements(ArrayType::new_static(data_type, [1]), &[1i32])
+            }
+        }
+
+        let context = TestContext::new();
+        let source = context.input(ReferenceType::new(ArrayType::scalar(DataType::I32)).into());
+        assert_eq!(
+            tile_load(&context, &source, [], &[], VectorFill).unwrap_err(),
+            ProgramError::Type(TypeError::invalid("kernel fill must be a rank-0 array")),
         );
     }
 

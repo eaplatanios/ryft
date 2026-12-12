@@ -29,7 +29,15 @@ pre-release-replacements = [
 
 [features]
 default = []
-cutile = ["dep:ryft-core", "dep:ryft-kernels", "dep:cutile-ir", "dep:hex", "dep:serde", "dep:serde_json"]
+cutile = [
+    "dep:ryft-core",
+    "dep:ryft-kernels",
+    "dep:ryft-macros",
+    "dep:cutile-ir",
+    "dep:hex",
+    "dep:serde",
+    "dep:serde_json",
+]
 cutile-compiler = ["cutile", "dep:libc", "dep:tempfile"]
 xla = ["dep:ryft-core", "dep:ryft-kernels", "dep:ryft-pjrt", "dep:ryft-xla", "dep:hex", "dep:serde", "dep:serde_json"]
 cuda-12 = ["xla", "ryft-xla/cuda-12"]
@@ -38,6 +46,7 @@ cuda-13 = ["xla", "ryft-xla/cuda-13"]
 [dependencies]
 ryft-core = { workspace = true, optional = true }
 ryft-kernels = { workspace = true, optional = true }
+ryft-macros = { workspace = true, optional = true }
 ryft-pjrt = { workspace = true, optional = true }
 ryft-xla = { workspace = true, optional = true }
 cutile-ir = { workspace = true, optional = true }

@@ -263,6 +263,15 @@ impl KernelCompiler for Compiler {
     type Output = CompiledKernel;
     type Error = Error;
 
+    fn configuration_key(
+        &self,
+        target: &Target,
+        options: &Options,
+        schedule: &KernelSchedule,
+    ) -> Result<Vec<u8>, KernelCompilationError<Error>> {
+        self.key(target, options, schedule).map_err(KernelCompilationError::from)
+    }
+
     fn admit(
         &self,
         kernel: &VerifiedKernel<'_>,
@@ -279,15 +288,6 @@ impl KernelCompiler for Compiler {
         lowering::lower(&context, kernel, options, schedule)?;
         self.key(target, options, schedule)?;
         Ok(())
-    }
-
-    fn configuration_key(
-        &self,
-        target: &Target,
-        options: &Options,
-        schedule: &KernelSchedule,
-    ) -> Result<Vec<u8>, KernelCompilationError<Error>> {
-        self.key(target, options, schedule).map_err(KernelCompilationError::from)
     }
 
     fn compile(
@@ -884,7 +884,24 @@ mod tests {
     }
 
     #[test]
-    fn test_compiler_admit_and_compile_empty_parameters() {
+    fn test_compiler_compile() {
+        let configuration = json!({
+            "schema": COMPILER_SCHEMA_VERSION, "versions": versions(), "lowering_sha256": lowering_sha256(),
+            "target": Target::Cuda { major: 12, minor: 1 }, "warp_count": 4, "pipeline_stages": 2,
+            "maximum_scratch_bytes": null,
+        });
+        let compiler = Compiler::from_configuration(&serde_json::to_vec(&configuration).unwrap()).unwrap();
+        let r#type = ArrayType::new_static(DataType::F32, [256]);
+        let definition = vector::definition(&r#type, &r#type).unwrap();
+        let kernel = definition.verify().unwrap();
+        assert!(matches!(compiler.compile(&kernel, &Target::Cuda { major: 12, minor: 1 },
+            &Options::default(), &KernelSchedule::default()),
+            Err(KernelCompilationError::Compiler(Error::Invalid { message }))
+                if message == "recorded compiler configuration cannot compile new kernels"));
+    }
+
+    #[test]
+    fn test_compiler_compile_rejects_empty_parameters() {
         let compiler = Compiler::new();
         let r#type = ArrayType::new_static(DataType::F32, [0]);
         let definition = vector::definition(&r#type, &r#type).unwrap();
@@ -909,7 +926,7 @@ mod tests {
     }
 
     #[test]
-    fn test_compiler_admit_and_compile_rocm_parameter_count() {
+    fn test_compiler_compile_rejects_invalid_rocm_parameter_counts() {
         let compiler = Compiler::new();
         let r#type = ArrayType::new_static(DataType::F32, [1]);
         let prototype = vector::definition(&r#type, &r#type).unwrap();
@@ -942,23 +959,6 @@ mod tests {
                 ));
             }
         }
-    }
-
-    #[test]
-    fn test_compiler_compile() {
-        let configuration = json!({
-            "schema": COMPILER_SCHEMA_VERSION, "versions": versions(), "lowering_sha256": lowering_sha256(),
-            "target": Target::Cuda { major: 12, minor: 1 }, "warp_count": 4, "pipeline_stages": 2,
-            "maximum_scratch_bytes": null,
-        });
-        let compiler = Compiler::from_configuration(&serde_json::to_vec(&configuration).unwrap()).unwrap();
-        let r#type = ArrayType::new_static(DataType::F32, [256]);
-        let definition = vector::definition(&r#type, &r#type).unwrap();
-        let kernel = definition.verify().unwrap();
-        assert!(matches!(compiler.compile(&kernel, &Target::Cuda { major: 12, minor: 1 },
-            &Options::default(), &KernelSchedule::default()),
-            Err(KernelCompilationError::Compiler(Error::Invalid { message }))
-                if message == "recorded compiler configuration cannot compile new kernels"));
     }
 
     #[test]

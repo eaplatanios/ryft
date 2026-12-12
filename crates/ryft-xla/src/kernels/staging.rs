@@ -6635,6 +6635,16 @@ mod tests {
             type Output = ();
             type Error = io::Error;
 
+            fn configuration_key(
+                &self,
+                target: &FixtureTarget,
+                options: &u32,
+                schedule: &KernelSchedule,
+            ) -> Result<Vec<u8>, KernelCompilationError<io::Error>> {
+                let _ = (target, options, schedule);
+                Ok(self.configuration.load(Ordering::SeqCst).to_le_bytes().to_vec())
+            }
+
             fn admit(
                 &self,
                 kernel: &VerifiedKernel<'_>,
@@ -6644,16 +6654,6 @@ mod tests {
             ) -> Result<(), KernelCompilationError<io::Error>> {
                 let _ = (kernel, target, options, schedule);
                 Ok(())
-            }
-
-            fn configuration_key(
-                &self,
-                target: &FixtureTarget,
-                options: &u32,
-                schedule: &KernelSchedule,
-            ) -> Result<Vec<u8>, KernelCompilationError<io::Error>> {
-                let _ = (target, options, schedule);
-                Ok(self.configuration.load(Ordering::SeqCst).to_le_bytes().to_vec())
             }
 
             fn compile(

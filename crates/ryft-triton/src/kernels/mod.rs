@@ -7,7 +7,7 @@
 //! corresponding runtime adapter.
 
 use ryft_core::{ArrayType, ProgramError, TypeError};
-use ryft_kernels::lowering_sources_sha256;
+use ryft_macros::sources_sha256;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -94,12 +94,7 @@ pub use compiler::Compiler;
 /// Returns the hexadecimal SHA-256 digest of the non-test Rust sources of this Triton adapter, as recorded in
 /// compiler configurations. Native tool versions are recorded separately.
 pub fn lowering_sha256() -> String {
-    const DIGEST: [u8; 64] =
-        lowering_sources_sha256(&[include_str!("mod.rs"), include_str!("lowering.rs"), include_str!("compiler.rs")]);
-    match std::str::from_utf8(&DIGEST) {
-        Ok(digest) => digest.to_owned(),
-        Err(_) => unreachable!(),
-    }
+    sources_sha256!(include_str!("mod.rs"), include_str!("lowering.rs"), include_str!("compiler.rs")).to_owned()
 }
 
 /// Version of the typed lowering, native bridge and physical argument contract.

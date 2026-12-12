@@ -21,12 +21,13 @@
 //! compiler or target capability the operation requires.
 //!
 //! Execution integrations combine [`KernelDefinition::semantic_key`] with [`KernelCompiler::configuration_key`] and
-//! their own execution requirements to identify reusable artifacts. An adapter can include [`lowering_sources_sha256`]
-//! in its configuration key to invalidate cached artifacts when its lowering changes.
+//! their own execution requirements to identify reusable artifacts. An adapter can include the digest computed by
+//! [`sources_sha256!`](ryft_macros::sources_sha256) in its configuration key to invalidate cached artifacts when its
+//! lowering changes.
 //!
-//! On a cache miss, [`KernelCompiler::compile`] compiles the admitted definition. For uncached compilation,
-//! [`VerifiedKernel::compile`] delegates to [`KernelCompiler::admit_and_compile`] so an adapter can reuse the plan it
-//! built during admission. Neither path falls back to another compiler.
+//! [`VerifiedKernel::compile`] delegates to [`KernelCompiler::compile`], which checks admission as part of compilation.
+//! This lets an adapter reuse the plan it builds during admission. Callers that bypass the cache can compile directly
+//! without a separate admission check. Compilation never falls back to another compiler implicitly.
 //!
 //! # Schedules
 //!
@@ -245,13 +246,11 @@ impl<'o, Extension: Operation<Type = ArrayIrType>> VerifiedKernel<'o, Extension>
     }
 
     /// Admits and compiles this verified kernel for the requested target, options, and schedule by delegating to
-    /// [`KernelCompiler::admit_and_compile`]. This function performs no fallback, caching, native loading, or
-    /// execution, because the execution integration owns those policies and lifetimes.
+    /// [`KernelCompiler::compile`]. The execution integration handles caching, native loading, and execution.
     ///
     /// # Errors
     ///
-    /// Returns the [`KernelCompilationError`] of [`KernelCompiler::admit_and_compile`] when admission or compilation
-    /// fails.
+    /// Returns the compiler's [`KernelCompilationError`] if admission or compilation fails.
     #[inline]
     pub fn compile<Compiler: KernelCompiler<Extension>>(
         &self,
@@ -260,7 +259,7 @@ impl<'o, Extension: Operation<Type = ArrayIrType>> VerifiedKernel<'o, Extension>
         options: &Compiler::Options,
         schedule: &KernelSchedule,
     ) -> Result<Compiler::Output, KernelCompilationError<Compiler::Error>> {
-        compiler.admit_and_compile(self, target, options, schedule)
+        compiler.compile(self, target, options, schedule)
     }
 }
 
@@ -273,8 +272,6 @@ impl<Extension: Operation<Type = ArrayIrType>> Clone for VerifiedKernel<'_, Exte
         *self
     }
 }
-
-// TODO(eaplatanios): Review from here onwards.
 
 /// A compiler adapter that checks whether it supports a [`VerifiedKernel`] and compiles it for a specific target.
 ///
@@ -298,22 +295,6 @@ pub trait KernelCompiler<Extension: Operation<Type = ArrayIrType> = NoKernelExte
     /// Concrete error of a tool, a compiler, or artifact validation.
     type Error: std::error::Error;
 
-    /// Checks semantic support, target compatibility, installation, and option legality.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`KernelCompilationError::Unsupported`] for an unsupported semantic contract,
-    /// [`KernelCompilationError::Unavailable`] when a required compiler installation is missing,
-    /// [`KernelCompilationError::Incompatible`] when installed tool or target versions do not match the adapter
-    /// contract, and [`KernelCompilationError::Compiler`] for any other target, option, or lowering failure.
-    fn admit(
-        &self,
-        kernel: &VerifiedKernel<'_, Extension>,
-        target: &Self::Target,
-        options: &Self::Options,
-        schedule: &KernelSchedule,
-    ) -> Result<(), KernelCompilationError<Self::Error>>;
-
     /// Returns deterministic bytes covering every choice that depends on the compiler, target, options, or schedule.
     /// Implementations must include the adapter and schema versions and the native compiler versions, even when
     /// defaults choose them implicitly. Execution integrations combine this key with the core semantic key and their
@@ -330,14 +311,32 @@ pub trait KernelCompiler<Extension: Operation<Type = ArrayIrType> = NoKernelExte
         schedule: &KernelSchedule,
     ) -> Result<Vec<u8>, KernelCompilationError<Self::Error>>;
 
-    /// Compiles an admitted definition into an output that the adapter owns. Implementations must validate tool output
-    /// and preserve the logical signature and the alias and effect contract in their physical mapping. Callers must
-    /// invoke [`Self::admit`] first or call [`Self::admit_and_compile`], which [`VerifiedKernel::compile`] invokes for
-    /// uncached compilation.
+    /// Checks semantic support, target compatibility, installation, and the requested options and schedule.
+    /// Use this before a cache lookup or to check support without compiling.
     ///
     /// # Errors
     ///
-    /// Returns a [`KernelCompilationError`] when lowering, tool invocation, or artifact validation fails.
+    /// Returns [`KernelCompilationError::Unsupported`] for an unsupported semantic contract,
+    /// [`KernelCompilationError::Unavailable`] when a required compiler installation is missing,
+    /// [`KernelCompilationError::Incompatible`] when installed tool or target versions do not match the adapter
+    /// contract, and [`KernelCompilationError::Compiler`] for any other target, option, or lowering failure.
+    fn admit(
+        &self,
+        kernel: &VerifiedKernel<'_, Extension>,
+        target: &Self::Target,
+        options: &Self::Options,
+        schedule: &KernelSchedule,
+    ) -> Result<(), KernelCompilationError<Self::Error>>;
+
+    /// Admits and compiles the kernel for the requested target, options, and schedule.
+    ///
+    /// Implementations must perform the same checks as [`Self::admit`]. They can call that method directly or perform
+    /// the checks during lowering so that compilation can reuse the resulting plan. They must validate tool output and
+    /// preserve the logical signature, aliases, and effects in the physical argument mapping.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`KernelCompilationError`] if admission, lowering, tool invocation, or artifact validation fails.
     fn compile(
         &self,
         kernel: &VerifiedKernel<'_, Extension>,
@@ -345,455 +344,20 @@ pub trait KernelCompiler<Extension: Operation<Type = ArrayIrType> = NoKernelExte
         options: &Self::Options,
         schedule: &KernelSchedule,
     ) -> Result<Self::Output, KernelCompilationError<Self::Error>>;
-
-    /// Admits and compiles a verified definition in a single pass, allowing adapters whose admission builds an
-    /// intermediate lowered plan to reuse that plan directly during compilation without lowering a second time.
-    /// The default implementation calls [`Self::admit`] followed by [`Self::compile`].
-    ///
-    /// # Errors
-    ///
-    /// Returns the [`KernelCompilationError`] of admission when the adapter rejects the kernel, target, options, or
-    /// schedule, and otherwise the error of compilation.
-    fn admit_and_compile(
-        &self,
-        kernel: &VerifiedKernel<'_, Extension>,
-        target: &Self::Target,
-        options: &Self::Options,
-        schedule: &KernelSchedule,
-    ) -> Result<Self::Output, KernelCompilationError<Self::Error>> {
-        self.admit(kernel, target, options, schedule)?;
-        self.compile(kernel, target, options, schedule)
-    }
-}
-
-/// Returns the SHA-256 digest of an adapter's ordered `sources` as 64 lowercase hexadecimal bytes. Use
-/// `include_str!(...)` in a `const` initializer to let `rustc` track the files and embed only the digest. Changes
-/// to unit tests or line endings then leave persisted artifacts and tuning records valid.
-///
-/// Put all production code before the first test module in each file. The digest stops at the first
-/// `#[cfg(test)]` or `#[cfg(all(test, ...))]` line at column zero followed by a module declaration at column zero.
-/// Blank lines, line comments and single-line attributes may intervene. Examples inside comments and string literals
-/// do not end the production prefix. This convention lets adapters include source text without parsing Rust.
-///
-/// Each prefix contributes its byte length as a little-endian `u64` followed by its bytes, so moving text between
-/// files changes the digest. Both the length and the bytes use LF in place of CRLF and preserve lone carriage returns.
-pub const fn lowering_sources_sha256(sources: &[&str]) -> [u8; 64] {
-    /// Streaming compile-time SHA-256 state.
-    struct Sha256State {
-        /// Running 256-bit digest words in big-endian word order.
-        state: [u32; 8],
-
-        /// Uncompressed trailing input bytes awaiting a full 64-byte block.
-        buffer: [u8; 64],
-
-        /// Number of valid leading bytes currently stored in `buffer`.
-        buffer_length: usize,
-
-        /// Total number of message bytes fed into the state so far.
-        total_bytes: u64,
-    }
-
-    impl Sha256State {
-        /// Appends the bytes to the current block, compressing complete blocks directly from the input.
-        const fn push(&mut self, mut bytes: &[u8]) {
-            self.total_bytes += bytes.len() as u64;
-            if self.buffer_length != 0 {
-                let available = 64 - self.buffer_length;
-                let tail = self.buffer.split_at_mut(self.buffer_length).1;
-                if bytes.len() < available {
-                    tail.split_at_mut(bytes.len()).0.copy_from_slice(bytes);
-                    self.buffer_length += bytes.len();
-                    return;
-                }
-                let (head, rest) = bytes.split_at(available);
-                tail.copy_from_slice(head);
-                self.state = compress(self.state, &self.buffer, 0);
-                bytes = rest;
-            }
-
-            let mut offset = 0;
-            while offset + 64 <= bytes.len() {
-                self.state = compress(self.state, bytes, offset);
-                offset += 64;
-            }
-            let tail = bytes.split_at(offset).1;
-            self.buffer.split_at_mut(tail.len()).0.copy_from_slice(tail);
-            self.buffer_length = tail.len();
-        }
-    }
-
-    const ROUND_CONSTANTS: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
-        0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
-        0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8,
-        0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
-        0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819,
-        0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
-        0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-
-    /// Compresses the 64-byte `block` slice starting at `offset` into `state`.
-    ///
-    /// `rustc` counts function calls and loop iterations toward its `long_running_const_eval` budget. Inline
-    /// rotations and word decoding, add in `u64` before truncating to `u32`, and unroll eight rounds at a time
-    /// so large adapters can evaluate the digest at compile time.
-    const fn compress(mut state: [u32; 8], block: &[u8], offset: usize) -> [u32; 8] {
-        // Rotates a 32-bit word right by the given number of bits.
-        macro_rules! rotate_right {
-            ($value:expr, $shift:expr) => {
-                ($value >> $shift) | ($value << (32 - $shift))
-            };
-        }
-        // Decodes one big-endian 32-bit word from the current block.
-        macro_rules! message_word {
-            ($slot:expr) => {{
-                let base = offset + ($slot) * 4;
-                ((block[base] as u32) << 24)
-                    | ((block[base + 1] as u32) << 16)
-                    | ((block[base + 2] as u32) << 8)
-                    | (block[base + 3] as u32)
-            }};
-        }
-        // Expands one SHA-256 message schedule word in `words`.
-        macro_rules! extend_schedule {
-            ($words:ident, $index:expr) => {{
-                let previous_15 = $words[$index - 15];
-                let previous_2 = $words[$index - 2];
-                let sigma_0 = rotate_right!(previous_15, 7) ^ rotate_right!(previous_15, 18) ^ (previous_15 >> 3);
-                let sigma_1 = rotate_right!(previous_2, 17) ^ rotate_right!(previous_2, 19) ^ (previous_2 >> 10);
-                $words[$index] =
-                    ($words[$index - 16] as u64 + sigma_0 as u64 + $words[$index - 7] as u64 + sigma_1 as u64) as u32;
-            }};
-        }
-        // Executes one SHA-256 compression round in place over rotated state registers.
-        macro_rules! compress_round {
-            (
-                $a:ident, $b:ident, $c:ident, $d:ident, $e:ident, $f:ident, $g:ident, $h:ident, $words:ident,
-                $index:expr
-            ) => {{
-                let sum_1 = rotate_right!($e, 6) ^ rotate_right!($e, 11) ^ rotate_right!($e, 25);
-                let choose = ($e & $f) ^ ((!$e) & $g);
-                let first_sum =
-                    $h as u64 + sum_1 as u64 + choose as u64 + ROUND_CONSTANTS[$index] as u64 + $words[$index] as u64;
-                let sum_0 = rotate_right!($a, 2) ^ rotate_right!($a, 13) ^ rotate_right!($a, 22);
-                let majority = ($a & $b) ^ ($a & $c) ^ ($b & $c);
-                $d = ($d as u64 + first_sum) as u32;
-                $h = (first_sum + sum_0 as u64 + majority as u64) as u32;
-            }};
-        }
-
-        let mut words = [0u32; 64];
-        words[0] = message_word!(0);
-        words[1] = message_word!(1);
-        words[2] = message_word!(2);
-        words[3] = message_word!(3);
-        words[4] = message_word!(4);
-        words[5] = message_word!(5);
-        words[6] = message_word!(6);
-        words[7] = message_word!(7);
-        words[8] = message_word!(8);
-        words[9] = message_word!(9);
-        words[10] = message_word!(10);
-        words[11] = message_word!(11);
-        words[12] = message_word!(12);
-        words[13] = message_word!(13);
-        words[14] = message_word!(14);
-        words[15] = message_word!(15);
-
-        let mut index = 16;
-        while index < 64 {
-            extend_schedule!(words, index);
-            extend_schedule!(words, index + 1);
-            extend_schedule!(words, index + 2);
-            extend_schedule!(words, index + 3);
-            extend_schedule!(words, index + 4);
-            extend_schedule!(words, index + 5);
-            extend_schedule!(words, index + 6);
-            extend_schedule!(words, index + 7);
-            index += 8;
-        }
-
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = state;
-        index = 0;
-        while index < 64 {
-            compress_round!(a, b, c, d, e, f, g, h, words, index);
-            compress_round!(h, a, b, c, d, e, f, g, words, index + 1);
-            compress_round!(g, h, a, b, c, d, e, f, words, index + 2);
-            compress_round!(f, g, h, a, b, c, d, e, words, index + 3);
-            compress_round!(e, f, g, h, a, b, c, d, words, index + 4);
-            compress_round!(d, e, f, g, h, a, b, c, words, index + 5);
-            compress_round!(c, d, e, f, g, h, a, b, words, index + 6);
-            compress_round!(b, c, d, e, f, g, h, a, words, index + 7);
-            index += 8;
-        }
-
-        state[0] = (state[0] as u64 + a as u64) as u32;
-        state[1] = (state[1] as u64 + b as u64) as u32;
-        state[2] = (state[2] as u64 + c as u64) as u32;
-        state[3] = (state[3] as u64 + d as u64) as u32;
-        state[4] = (state[4] as u64 + e as u64) as u32;
-        state[5] = (state[5] as u64 + f as u64) as u32;
-        state[6] = (state[6] as u64 + g as u64) as u32;
-        state[7] = (state[7] as u64 + h as u64) as u32;
-        state
-    }
-
-    /// Returns whether `pattern` matches the bytes at `offset`.
-    const fn starts_with(bytes: &[u8], offset: usize, pattern: &[u8]) -> bool {
-        if bytes.len() < offset + pattern.len() {
-            return false;
-        }
-        let mut index = 0;
-        while index < pattern.len() {
-            if bytes[offset + index] != pattern[index] {
-                return false;
-            }
-            index += 1;
-        }
-        true
-    }
-
-    /// Recognizes the two forms of test gating used by the compiler adapters.
-    const fn is_test_attribute(bytes: &[u8], start: usize) -> bool {
-        if starts_with(bytes, start, b"#[cfg(test)]") {
-            return true;
-        }
-        if !starts_with(bytes, start, b"#[cfg(all(test,") {
-            return false;
-        }
-        let mut end = start + b"#[cfg(all(test,".len();
-        while end < bytes.len() && bytes[end] != b'\n' && bytes[end] != b'\r' {
-            end += 1;
-        }
-        starts_with(bytes, end - 3, b"))]")
-    }
-
-    /// Returns the end of the production prefix and its number of CRLF pairs. Count them while finding the
-    /// boundary because the normalized byte length precedes the contents in the hash.
-    const fn production_prefix(bytes: &[u8]) -> (usize, usize) {
-        /// Lexical context at the current byte. Only code can introduce a test module.
-        enum Context {
-            /// Rust source outside comments and literals.
-            Code,
-
-            /// A comment extending to the next line feed.
-            LineComment,
-
-            /// A block comment and its nesting depth.
-            BlockComment(usize),
-
-            /// A quoted string with backslash escapes.
-            String,
-
-            /// A raw string and the number of hashes in its closing delimiter.
-            RawString(usize),
-        }
-
-        let mut context = Context::Code;
-        let mut before_test = None;
-        let mut index = 0;
-        let mut crlf_count = 0;
-        let length = bytes.len();
-        while index < length {
-            let byte = bytes[index];
-            if byte == b'\n' && index > 0 && bytes[index - 1] == b'\r' {
-                crlf_count += 1;
-            }
-
-            // Save the prefix at the attribute, but commit to it only when a module follows. Scan intervening
-            // attributes in the same lexical context so examples in doc strings cannot act as declarations.
-            if index == 0 || bytes[index - 1] == b'\n' {
-                if !matches!(context, Context::Code) {
-                    before_test = None;
-                } else if byte == b'#' && starts_with(bytes, index, b"#[") {
-                    if before_test.is_none() && is_test_attribute(bytes, index) {
-                        before_test = Some((index, crlf_count));
-                    }
-                } else if let Some(prefix) = before_test {
-                    if starts_with(bytes, index, b"mod ")
-                        || starts_with(bytes, index, b"pub mod ")
-                        || starts_with(bytes, index, b"pub(crate) mod ")
-                        || starts_with(bytes, index, b"pub(super) mod ")
-                    {
-                        return prefix;
-                    }
-                    if byte != b'\n' && !starts_with(bytes, index, b"\r\n") && !starts_with(bytes, index, b"//") {
-                        before_test = None;
-                    }
-                }
-            }
-
-            match context {
-                Context::Code => match byte {
-                    // An item on the attribute's own line may be a helper followed by more production code.
-                    b']' if before_test.is_some()
-                        && !starts_with(bytes, index + 1, b"\n")
-                        && !starts_with(bytes, index + 1, b"\r\n") =>
-                    {
-                        before_test = None;
-                    }
-                    b'/' if starts_with(bytes, index, b"//") => {
-                        context = Context::LineComment;
-                        index += 1;
-                    }
-                    b'/' if starts_with(bytes, index, b"/*") => {
-                        context = Context::BlockComment(1);
-                        index += 1;
-                    }
-                    // Character and byte literals can contain a double quote.
-                    b'\'' if starts_with(bytes, index, b"'\"'") => index += 2,
-                    b'\'' if starts_with(bytes, index, b"'\\\"'") => index += 3,
-                    b'"' => {
-                        // Ordinary, byte and C strings share the same delimiters, including the raw forms.
-                        let mut start = index;
-                        while start > 0 && bytes[start - 1] == b'#' {
-                            start -= 1;
-                        }
-                        context = if start > 0 && bytes[start - 1] == b'r' {
-                            Context::RawString(index - start)
-                        } else {
-                            Context::String
-                        };
-                    }
-                    _ => {}
-                },
-                Context::LineComment => {
-                    if byte == b'\n' {
-                        context = Context::Code;
-                    }
-                }
-                Context::BlockComment(depth) => {
-                    if byte == b'/' && starts_with(bytes, index, b"/*") {
-                        context = Context::BlockComment(depth + 1);
-                        index += 1;
-                    } else if byte == b'*' && starts_with(bytes, index, b"*/") {
-                        context = if depth == 1 { Context::Code } else { Context::BlockComment(depth - 1) };
-                        index += 1;
-                    }
-                }
-                Context::String => {
-                    if byte == b'\\' && index + 1 < length {
-                        index += 1;
-                    } else if byte == b'"' {
-                        context = Context::Code;
-                    }
-                }
-                Context::RawString(hashes) => {
-                    if byte == b'"' {
-                        let mut count = 0;
-                        while count < hashes && index + count + 1 < bytes.len() && bytes[index + count + 1] == b'#' {
-                            count += 1;
-                        }
-                        if count == hashes {
-                            context = Context::Code;
-                            index += count;
-                        }
-                    }
-                }
-            }
-            index += 1;
-        }
-        (index, crlf_count)
-    }
-
-    let mut hasher = Sha256State {
-        state: [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19],
-        buffer: [0u8; 64],
-        buffer_length: 0,
-        total_bytes: 0,
-    };
-
-    let mut source_index = 0;
-    while source_index < sources.len() {
-        let bytes = sources[source_index].as_bytes();
-        let (end, mut crlf_count) = production_prefix(bytes);
-        let length = ((end - crlf_count) as u64).to_le_bytes();
-        hasher.push(&length);
-
-        // Skip runs without carriage returns eight bytes at a time to stay within the constant evaluation
-        // budget for large adapters checked out with CRLF line endings.
-        let mut remaining = bytes.split_at(end).0;
-        let mut index = 0;
-        while crlf_count != 0 {
-            if index + 8 <= remaining.len()
-                && remaining[index] != b'\r'
-                && remaining[index + 1] != b'\r'
-                && remaining[index + 2] != b'\r'
-                && remaining[index + 3] != b'\r'
-                && remaining[index + 4] != b'\r'
-                && remaining[index + 5] != b'\r'
-                && remaining[index + 6] != b'\r'
-                && remaining[index + 7] != b'\r'
-            {
-                index += 8;
-            } else if remaining[index] == b'\r' && remaining[index + 1] == b'\n' {
-                let (prefix, suffix) = remaining.split_at(index);
-                hasher.push(prefix);
-                remaining = suffix.split_at(1).1;
-                crlf_count -= 1;
-                index = 0;
-            } else {
-                index += 1;
-            }
-        }
-        hasher.push(remaining);
-        source_index += 1;
-    }
-
-    let bit_length = hasher.total_bytes * 8;
-    hasher.buffer[hasher.buffer_length] = 0x80;
-    hasher.buffer_length += 1;
-    if hasher.buffer_length > 56 {
-        while hasher.buffer_length < 64 {
-            hasher.buffer[hasher.buffer_length] = 0;
-            hasher.buffer_length += 1;
-        }
-        hasher.state = compress(hasher.state, &hasher.buffer, 0);
-        hasher.buffer_length = 0;
-    }
-    while hasher.buffer_length < 56 {
-        hasher.buffer[hasher.buffer_length] = 0;
-        hasher.buffer_length += 1;
-    }
-    let bit_bytes = bit_length.to_be_bytes();
-    let mut index = 0;
-    while index < 8 {
-        hasher.buffer[56 + index] = bit_bytes[index];
-        index += 1;
-    }
-    hasher.state = compress(hasher.state, &hasher.buffer, 0);
-
-    const HEXADECIMAL_DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut output = [0u8; 64];
-    let mut word_index = 0;
-    while word_index < 8 {
-        let word_bytes = hasher.state[word_index].to_be_bytes();
-        let mut byte_index = 0;
-        while byte_index < 4 {
-            let byte = word_bytes[byte_index];
-            let slot = (word_index * 4 + byte_index) * 2;
-            output[slot] = HEXADECIMAL_DIGITS[(byte >> 4) as usize];
-            output[slot + 1] = HEXADECIMAL_DIGITS[(byte & 0x0f) as usize];
-            byte_index += 1;
-        }
-        word_index += 1;
-    }
-    output
 }
 
 #[cfg(test)]
 mod tests {
-    use std::cell::{Cell, RefCell};
+    use std::cell::RefCell;
     use std::collections::HashMap;
     use std::convert::Infallible;
     use std::error::Error as _;
-    use std::{io, ptr, str};
+    use std::{io, ptr};
 
-    use indoc::indoc;
     use pretty_assertions::assert_eq;
-    use ryft_core::{Array, ArrayType, DataType, EffectClass, ReferenceRead, ReferenceWrite};
     use serde_json::error::Category;
+
+    use ryft_core::{Array, ArrayType, DataType, EffectClass, ReferenceRead, ReferenceWrite};
 
     use crate::authoring::{MappingExpression, ParameterWindow, mapped_call, whole_array_parameter};
     use crate::calls::{KERNEL_CALL_OPERATION_NAME, KernelCallOperation};
@@ -814,7 +378,7 @@ mod tests {
     #[error("tool exited with status {0}")]
     struct ToolError(i32);
 
-    /// Records the calls made by the default implementation of [`KernelCompiler::admit_and_compile`].
+    /// Records admission and compilation separately so tests can detect repeated or skipped checks.
     #[derive(Default)]
     struct Compiler {
         /// Admission and compilation calls in invocation order.
@@ -824,8 +388,17 @@ mod tests {
     impl KernelCompiler for Compiler {
         type Target = bool;
         type Options = u32;
-        type Output = Vec<ArrayIrType>;
+        type Output = (u32, KernelSchedule, Vec<ArrayIrType>);
         type Error = ToolError;
+
+        fn configuration_key(
+            &self,
+            target: &bool,
+            options: &u32,
+            schedule: &KernelSchedule,
+        ) -> Result<Vec<u8>, KernelCompilationError<ToolError>> {
+            Ok(format!("test_compiler schema 1 target {target} options {options} schedule {schedule:?}").into_bytes())
+        }
 
         fn admit(
             &self,
@@ -842,28 +415,19 @@ mod tests {
             Ok(())
         }
 
-        fn configuration_key(
-            &self,
-            target: &bool,
-            options: &u32,
-            schedule: &KernelSchedule,
-        ) -> Result<Vec<u8>, KernelCompilationError<ToolError>> {
-            Ok(format!("test_compiler schema 1 target {target} options {options} schedule {schedule:?}").into_bytes())
-        }
-
         fn compile(
             &self,
             kernel: &VerifiedKernel<'_>,
             target: &bool,
             options: &u32,
             schedule: &KernelSchedule,
-        ) -> Result<Vec<ArrayIrType>, KernelCompilationError<ToolError>> {
-            let _ = (target, schedule);
+        ) -> Result<Self::Output, KernelCompilationError<ToolError>> {
+            self.admit(kernel, target, options, schedule)?;
             self.events.borrow_mut().push("compile");
             if *options == 0 {
                 return Err(KernelCompilationError::Compiler(ToolError(1)));
             }
-            Ok(kernel.definition().operation().output_types())
+            Ok((*options, *schedule, kernel.definition().operation().output_types()))
         }
     }
 
@@ -902,14 +466,6 @@ mod tests {
             Ok(())
         })
         .unwrap()
-    }
-
-    /// Checks that a misleading marker leaves subsequent production code in the digest and that a real test
-    /// module still ends the prefix.
-    fn assert_production_prefix(source: &str) {
-        let digest = lowering_sources_sha256(&[source]);
-        assert_ne!(digest, lowering_sources_sha256(&[&format!("{source}fn lower() {{}}")]));
-        assert_eq!(digest, lowering_sources_sha256(&[&format!("{source}#[cfg(test)]\nmod tests {{}}")]));
     }
 
     #[test]
@@ -1193,92 +749,19 @@ mod tests {
 
     #[test]
     fn test_verified_kernel_compile() {
-        /// An adapter that builds and consumes its plan in one call.
-        #[derive(Default)]
-        struct SinglePassCompiler {
-            /// Number of plans built, including rejected attempts.
-            calls: Cell<usize>,
-        }
-
-        impl KernelCompiler for SinglePassCompiler {
-            type Target = bool;
-            type Options = u32;
-            type Output = (u32, KernelSchedule, Vec<ArrayIrType>);
-            type Error = Infallible;
-
-            fn admit(
-                &self,
-                kernel: &VerifiedKernel<'_>,
-                target: &bool,
-                options: &u32,
-                schedule: &KernelSchedule,
-            ) -> Result<(), KernelCompilationError<Infallible>> {
-                let _ = (kernel, target, options, schedule);
-                unreachable!("the override handles admission")
-            }
-
-            fn configuration_key(
-                &self,
-                target: &bool,
-                options: &u32,
-                schedule: &KernelSchedule,
-            ) -> Result<Vec<u8>, KernelCompilationError<Infallible>> {
-                let _ = (target, options, schedule);
-                unreachable!("uncached compilation needs no configuration key")
-            }
-
-            fn compile(
-                &self,
-                kernel: &VerifiedKernel<'_>,
-                target: &bool,
-                options: &u32,
-                schedule: &KernelSchedule,
-            ) -> Result<Self::Output, KernelCompilationError<Infallible>> {
-                let _ = (kernel, target, options, schedule);
-                unreachable!("the override handles compilation")
-            }
-
-            fn admit_and_compile(
-                &self,
-                kernel: &VerifiedKernel<'_>,
-                target: &bool,
-                options: &u32,
-                schedule: &KernelSchedule,
-            ) -> Result<Self::Output, KernelCompilationError<Infallible>> {
-                self.calls.set(self.calls.get() + 1);
-                if !target {
-                    return Err(KernelCompilationError::Incompatible { message: "unsupported target".to_owned() });
-                }
-                Ok((*options, *schedule, kernel.definition().operation().output_types()))
-            }
-        }
-
         let definition = copy_definition();
         let verified = definition.verify().unwrap();
-        let compiler = SinglePassCompiler::default();
+        let compiler = Compiler::default();
         assert_eq!(
             verified.compile(&compiler, &true, &9, &SCHEDULE),
             Ok((9, SCHEDULE, vec![ArrayIrType::Array(ArrayType::scalar(DataType::I32))])),
         );
-        assert_eq!(compiler.calls.get(), 1);
+        assert_eq!(compiler.events.take(), ["admit", "compile"]);
         assert_eq!(
             verified.compile(&compiler, &false, &9, &SCHEDULE),
-            Err(KernelCompilationError::Incompatible { message: "unsupported target".to_owned() }),
-        );
-        assert_eq!(compiler.calls.get(), 2);
-    }
-
-    #[test]
-    fn test_kernel_compiler_admit() {
-        let definition = copy_definition();
-        let verified = definition.verify().unwrap();
-        let compiler = Compiler::default();
-        assert_eq!(compiler.admit(&verified, &true, &1, &SCHEDULE), Ok(()));
-        assert_eq!(
-            compiler.admit(&verified, &false, &1, &SCHEDULE),
             Err(KernelCompilationError::Unavailable { message: "target disabled".to_owned() }),
         );
-        assert_eq!(compiler.events.into_inner(), ["admit", "admit"]);
+        assert_eq!(compiler.events.into_inner(), ["admit"]);
     }
 
     #[test]
@@ -1295,178 +778,39 @@ mod tests {
     }
 
     #[test]
+    fn test_kernel_compiler_admit() {
+        let definition = copy_definition();
+        let verified = definition.verify().unwrap();
+        let compiler = Compiler::default();
+        assert_eq!(compiler.admit(&verified, &true, &1, &SCHEDULE), Ok(()));
+        assert_eq!(
+            compiler.admit(&verified, &false, &1, &SCHEDULE),
+            Err(KernelCompilationError::Unavailable { message: "target disabled".to_owned() }),
+        );
+        assert_eq!(compiler.events.into_inner(), ["admit", "admit"]);
+    }
+
+    #[test]
     fn test_kernel_compiler_compile() {
         let definition = copy_definition();
         let verified = definition.verify().unwrap();
         let compiler = Compiler::default();
-        compiler.admit(&verified, &true, &1, &SCHEDULE).unwrap();
         assert_eq!(
             compiler.compile(&verified, &true, &1, &SCHEDULE),
-            Ok(vec![ArrayIrType::Array(ArrayType::scalar(DataType::I32))]),
-        );
-        assert_eq!(compiler.events.into_inner(), ["admit", "compile"]);
-    }
-
-    #[test]
-    fn test_kernel_compiler_admit_and_compile() {
-        let definition = copy_definition();
-        let verified = definition.verify().unwrap();
-        let compiler = Compiler::default();
-        assert_eq!(
-            compiler.admit_and_compile(&verified, &true, &1, &SCHEDULE),
-            Ok(vec![ArrayIrType::Array(ArrayType::scalar(DataType::I32))]),
+            Ok((1, SCHEDULE, vec![ArrayIrType::Array(ArrayType::scalar(DataType::I32))])),
         );
         assert_eq!(compiler.events.take(), ["admit", "compile"]);
 
         // Rejection prevents compilation. A failure after admission preserves the compiler's concrete error.
         assert_eq!(
-            compiler.admit_and_compile(&verified, &false, &1, &SCHEDULE),
+            compiler.compile(&verified, &false, &1, &SCHEDULE),
             Err(KernelCompilationError::Unavailable { message: "target disabled".to_owned() }),
         );
         assert_eq!(compiler.events.take(), ["admit"]);
         assert_eq!(
-            compiler.admit_and_compile(&verified, &true, &0, &SCHEDULE),
+            compiler.compile(&verified, &true, &0, &SCHEDULE),
             Err(KernelCompilationError::Compiler(ToolError(1))),
         );
         assert_eq!(compiler.events.into_inner(), ["admit", "compile"]);
-    }
-
-    #[test]
-    fn test_lowering_sources_sha256() {
-        const EMPTY: [u8; 64] = lowering_sources_sha256(&[]);
-        const SINGLE: [u8; 64] = lowering_sources_sha256(&[""]);
-        const PAIR: [u8; 64] = lowering_sources_sha256(&["fn alpha() {}\n", "beta"]);
-        assert_eq!(&EMPTY, b"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
-        assert_eq!(&SINGLE, b"af5570f5a1810b7af78caf4bc70a660f0df51e42baf91d4de5b2328de0e83dfc");
-        assert_eq!(&PAIR, b"50328e04cf612570ede5b3b3038e442dbcf12ecf981295c636b7657e8bcba799");
-    }
-
-    #[test]
-    fn test_lowering_sources_sha256_source_boundaries() {
-        assert_ne!(lowering_sources_sha256(&["ab", "cd"]), lowering_sources_sha256(&["cd", "ab"]));
-        assert_ne!(lowering_sources_sha256(&["ab", "cd"]), lowering_sources_sha256(&["a", "bcd"]));
-        assert_eq!(
-            &lowering_sources_sha256(&["// β\n"]),
-            b"0569682352b4cc3424857bc241f4227a496904a6b09412e5290b2023cddd7610",
-        );
-    }
-
-    #[test]
-    fn test_lowering_sources_sha256_test_modules() {
-        const EXPECTED: [u8; 64] = lowering_sources_sha256(&["fn alpha() {}\n", "beta"]);
-        const ATTRIBUTED: &str = indoc! {"
-            fn alpha() {}
-            #[cfg(test)]
-            #[allow(dead_code)]
-            // Module comment.
-
-            pub(crate) mod tests {}
-        "};
-        assert_eq!(lowering_sources_sha256(&[ATTRIBUTED, "beta"]), EXPECTED);
-        assert_eq!(
-            lowering_sources_sha256(&[
-                "fn alpha() {}\r\n#[cfg(test)]\r\nmod tests { #[test] fn changed() {} }\r\n",
-                "beta",
-            ]),
-            EXPECTED,
-        );
-
-        // A file containing only a test module still contributes an empty length prefix.
-        let empty = lowering_sources_sha256(&[""]);
-        assert_eq!(lowering_sources_sha256(&["#[cfg(test)]\nmod tests {}\n"]), empty);
-        assert_eq!(lowering_sources_sha256(&["#[cfg(all(test, unix))]\npub mod tests {}\n"]), empty);
-        assert_eq!(lowering_sources_sha256(&["#[cfg(test)]\r\npub(super) mod tests;\r\n"]), empty);
-    }
-
-    #[test]
-    fn test_lowering_sources_sha256_test_attribute_on_other_items() {
-        let source = indoc! {"
-            #[cfg(test)]
-            fn helper() {}
-            mod adapter {
-                #[cfg(test)]
-                mod tests {}
-            }
-        "};
-        assert_production_prefix(source);
-
-        let inline = indoc! {"
-            #[cfg(test)]
-            #[allow(dead_code)] fn helper() {}
-            mod adapter {}
-        "};
-        assert_production_prefix(inline);
-        assert_production_prefix("#[cfg(test)]\rfn helper() {}\nmod adapter {}\n");
-    }
-
-    #[test]
-    fn test_lowering_sources_sha256_module_marker_in_attribute() {
-        let source = indoc! {r##"
-            #[cfg(test)]
-            #[doc = r#"An example [link]
-            mod tests {}
-            "#]
-            fn helper() {}
-        "##};
-        assert_production_prefix(source);
-    }
-
-    #[test]
-    fn test_lowering_sources_sha256_module_markers_in_literals() {
-        let source = indoc! {r##"
-            const QUOTE: char = '"';
-            const BYTE: u8 = b'\"';
-            const TEMPLATE: &str = r#"
-            "quoted"
-            #[cfg(test)]
-            mod tests {}
-            "#;
-            const EXAMPLE: &str = "\"quoted\"
-            #[cfg(all(test, unix))]
-            mod tests {}
-            ";
-        "##};
-        assert_production_prefix(source);
-    }
-
-    #[test]
-    fn test_lowering_sources_sha256_module_markers_in_comments() {
-        let source = indoc! {r#"
-            // A quote " or /* in a line comment has no effect.
-            /* Example with a nested /* comment */
-            #[cfg(test)]
-            mod tests {}
-            */
-        "#};
-        assert_production_prefix(source);
-    }
-
-    #[test]
-    fn test_lowering_sources_sha256_line_endings() {
-        // Normalization crosses block boundaries and preserves the lone carriage return before `z`.
-        let windows =
-            format!("\r\n{}\r\n\r\n{}\rz\r\n#[cfg(test)]\r\nmod tests {{}}\r\n", "x".repeat(95), "y".repeat(95));
-        let unix = format!("\n{}\n\n{}\rz\n", "x".repeat(95), "y".repeat(95));
-        let expected = b"ea59ac35d6bd613b3f5ac53dcdf1ae25061bb16fc30adbdc07b5430a64127ad0";
-        assert_eq!(&lowering_sources_sha256(&[&windows]), expected);
-        assert_eq!(&lowering_sources_sha256(&[&unix]), expected);
-    }
-
-    #[test]
-    fn test_lowering_sources_sha256_padding() {
-        // The eight length bytes count toward the 56-byte padding threshold and the 64-byte block size.
-        for (length, expected) in [
-            (47, "ddc4cb8e0995775ffec5d70413cc7c93ef28dc8a3838a35e0865d7e672c33164"),
-            (48, "4be86d9a7232f339aae69888684d179ecfeac254fdd648dc7b50bfc9cde49b60"),
-            (49, "35c25dba6c4681dbf9d07c817bc1a08a6b99fdc16f0da891c1dfd225ca8c8711"),
-            (55, "047bb419bcb6eaf5e486a770173b6c24dc20e528ae6226a390c474546e36a268"),
-            (56, "78e11653a609385c6ece8af1dfc47d153465d38198041479cc0fd8400e554195"),
-            (57, "c5645f957c505caee5efe43bc3097fdb90b0e2ed082fa6f93dec15c0c18fc624"),
-            (64, "2cff2fae54d5818b273a284f6d3e553b27ef73bccdac4ca997fa57912f0dd7eb"),
-            (200, "bf51549bbb8ae92524e5b8a28fd5da1b289868a2849c1c6c1ff0c87408cfdb1b"),
-        ] {
-            let digest = lowering_sources_sha256(&[&"a".repeat(length)]);
-            assert_eq!(str::from_utf8(&digest).unwrap(), expected);
-        }
     }
 }

@@ -35,9 +35,8 @@
 //! [`synchronization`] before accepting a module.
 
 use ryft_core::{ArrayType, ProgramError, TypeError};
-use ryft_kernels::{
-    KernelCompilationError, KernelCompiler, KernelExtension, KernelSchedule, VerifiedKernel, lowering_sources_sha256,
-};
+use ryft_kernels::{KernelCompilationError, KernelCompiler, KernelExtension, KernelSchedule, VerifiedKernel};
+use ryft_macros::sources_sha256;
 use ryft_mlir::{Context, Module};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -349,17 +348,6 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
     type Output = CompiledKernel;
     type Error = Error;
 
-    fn admit(
-        &self,
-        kernel: &VerifiedKernel<'_, Extension>,
-        target: &Target,
-        options: &Options,
-        schedule: &KernelSchedule,
-    ) -> Result<(), KernelCompilationError<Error>> {
-        lowering::validate(kernel, target, options, schedule)?;
-        Ok(())
-    }
-
     fn configuration_key(
         &self,
         target: &Target,
@@ -372,7 +360,7 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
         Ok(format!(
             "mosaic gpu 2; lowering {}; xla {}; jax {}; serde {}; resource {}; {target:?}; {options:?}; \
              pipeline_stages={:?}; maximum_scratch_bytes={:?}",
-            lowering_sha256(),
+            LOWERING_SHA256,
             ryft_xla_sys::XLA_COMMIT,
             ryft_xla_sys::JAX_COMMIT,
             ryft_xla_sys::mlir::dialects::mosaic::gpu::MOSAIC_GPU_SERDE_VERSION,
@@ -383,6 +371,17 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
         .into_bytes())
     }
 
+    fn admit(
+        &self,
+        kernel: &VerifiedKernel<'_, Extension>,
+        target: &Target,
+        options: &Options,
+        schedule: &KernelSchedule,
+    ) -> Result<(), KernelCompilationError<Error>> {
+        lowering::validate(kernel, target, options, schedule)?;
+        Ok(())
+    }
+
     fn compile(
         &self,
         kernel: &VerifiedKernel<'_, Extension>,
@@ -391,6 +390,7 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
         schedule: &KernelSchedule,
     ) -> Result<CompiledKernel, KernelCompilationError<Error>> {
         let context = Context::new();
+        // Building the module checks admission before emitting MLIR and reuses the validated plan.
         let (module, argument_types, parameter_slots, shared_memory_bytes) =
             lowering::module(&context, kernel, target, options, schedule)?;
         let bytes = lowering::serialize(&module)?;
@@ -402,18 +402,6 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
             parameter_slots,
             shared_memory_bytes,
         })
-    }
-
-    fn admit_and_compile(
-        &self,
-        kernel: &VerifiedKernel<'_, Extension>,
-        target: &Target,
-        options: &Options,
-        schedule: &KernelSchedule,
-    ) -> Result<CompiledKernel, KernelCompilationError<Error>> {
-        // `lowering::module` validates the full admission plan before emitting MLIR, so compiling directly avoids
-        // constructing and checking that plan twice.
-        self.compile(kernel, target, options, schedule)
     }
 }
 
@@ -428,28 +416,22 @@ impl From<Error> for KernelCompilationError<Error> {
     }
 }
 
-/// Returns the hexadecimal SHA-256 digest of the non-test Rust sources of this Mosaic GPU adapter.
-fn lowering_sha256() -> String {
-    const DIGEST: [u8; 64] = lowering_sources_sha256(&[
-        include_str!("mod.rs"),
-        include_str!("lowering.rs"),
-        include_str!("lowering/arrays.rs"),
-        include_str!("lowering/dimensions.rs"),
-        include_str!("lowering/memory.rs"),
-        include_str!("lowering/mma.rs"),
-        include_str!("lowering/module.rs"),
-        include_str!("lowering/nvfp4.rs"),
-        include_str!("lowering/tmem.rs"),
-        include_str!("lowering/validation.rs"),
-        include_str!("operations.rs"),
-        include_str!("synchronization.rs"),
-        include_str!("tmem.rs"),
-    ]);
-    match std::str::from_utf8(&DIGEST) {
-        Ok(digest) => digest.to_owned(),
-        Err(_) => unreachable!(),
-    }
-}
+/// Hexadecimal SHA-256 digest of the non-test Rust sources of this Mosaic GPU adapter.
+const LOWERING_SHA256: &str = sources_sha256!(
+    include_str!("mod.rs"),
+    include_str!("lowering.rs"),
+    include_str!("lowering/arrays.rs"),
+    include_str!("lowering/dimensions.rs"),
+    include_str!("lowering/memory.rs"),
+    include_str!("lowering/mma.rs"),
+    include_str!("lowering/module.rs"),
+    include_str!("lowering/nvfp4.rs"),
+    include_str!("lowering/tmem.rs"),
+    include_str!("lowering/validation.rs"),
+    include_str!("operations.rs"),
+    include_str!("synchronization.rs"),
+    include_str!("tmem.rs"),
+);
 
 #[cfg(test)]
 mod tests {
@@ -626,55 +608,6 @@ mod tests {
     }
 
     #[test]
-    fn test_compiler_admit() {
-        let definition = scalar_definition();
-        let verified = definition.verify().unwrap();
-        let target = Target::new(9, 0).unwrap();
-        Compiler.admit(&verified, &target, &Options::default(), &KernelSchedule::default()).unwrap();
-        assert!(matches!(
-            Compiler.admit(
-                &verified,
-                &target,
-                &Options::default(),
-                &KernelSchedule::default().with_maximum_scratch_bytes(15)
-            ),
-            Err(KernelCompilationError::Compiler(Error::SharedMemory { required: 16, maximum: 15 }))
-        ));
-        let (blackwell, wgmma) = (Target::new(12, 1).unwrap(), Options::default().with_mma(Mma::Wgmma));
-        assert_invalid_wgmma(Compiler.admit(&verified, &blackwell, &wgmma, &KernelSchedule::default()));
-        let unsupported = sqrt_definition();
-        let verified = unsupported.verify().unwrap();
-        assert_unsupported_sqrt(Compiler.admit(&verified, &target, &Options::default(), &KernelSchedule::default()));
-    }
-
-    #[test]
-    fn test_compiler_admit_unsupported_arrays() {
-        // Well formed arrays that this adapter does not implement are unsupported, so that an adapter selector can
-        // try its next adapter, while a malformed request remains invalid.
-        let target = Target::new(9, 0).unwrap();
-        let (options, schedule) = (Options::default(), KernelSchedule::default());
-        let definition = copy_definition(ArrayType::scalar(DataType::I16));
-        let verified = definition.verify().unwrap();
-        assert!(matches!(Compiler.admit(&verified, &target, &options, &schedule),
-            Err(KernelCompilationError::Unsupported { owner, operation: "array", requested, capability })
-                if owner == "ryft_mosaic::kernels::gpu"
-                    && requested == "supports only boolean, u8, f8e4m3fn, f8e8m0fnu, i32, u32, i64, u64, f16, bf16, \
-                                     f32, and f64 array elements"
-                    && capability == "Mosaic GPU lowering"));
-        let definition = copy_definition(ArrayType::scalar(DataType::I32).with_memory(Memory::Host { pinned: false }));
-        let verified = definition.verify().unwrap();
-        assert!(matches!(Compiler.admit(&verified, &target, &options, &schedule),
-            Err(KernelCompilationError::Unsupported { owner, operation: "array", requested, capability })
-                if owner == "ryft_mosaic::kernels::gpu"
-                    && requested == "requires device-resident arrays"
-                    && capability == "Mosaic GPU lowering"));
-        let definition = scalar_definition();
-        let verified = definition.verify().unwrap();
-        let (blackwell, wgmma) = (Target::new(12, 1).unwrap(), Options::default().with_mma(Mma::Wgmma));
-        assert_invalid_wgmma(Compiler.admit(&verified, &blackwell, &wgmma, &schedule));
-    }
-
-    #[test]
     fn test_compiler_configuration_key() {
         let target = Target::new(9, 0).unwrap();
         let options = Options::default();
@@ -797,7 +730,7 @@ mod tests {
             expected_hash.update(production.as_bytes());
         }
         let fingerprint: String = expected_hash.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
-        assert_eq!(lowering_sha256(), fingerprint);
+        assert_eq!(LOWERING_SHA256, fingerprint);
         let (target, options, schedule) = (Target::new(9, 0).unwrap(), Options::default(), KernelSchedule::default());
         let key = <Compiler as KernelCompiler>::configuration_key(&Compiler, &target, &options, &schedule).unwrap();
         assert_eq!(
@@ -814,6 +747,55 @@ mod tests {
                 schedule.maximum_scratch_bytes(),
             ),
         );
+    }
+
+    #[test]
+    fn test_compiler_admit() {
+        let definition = scalar_definition();
+        let verified = definition.verify().unwrap();
+        let target = Target::new(9, 0).unwrap();
+        Compiler.admit(&verified, &target, &Options::default(), &KernelSchedule::default()).unwrap();
+        assert!(matches!(
+            Compiler.admit(
+                &verified,
+                &target,
+                &Options::default(),
+                &KernelSchedule::default().with_maximum_scratch_bytes(15)
+            ),
+            Err(KernelCompilationError::Compiler(Error::SharedMemory { required: 16, maximum: 15 }))
+        ));
+        let (blackwell, wgmma) = (Target::new(12, 1).unwrap(), Options::default().with_mma(Mma::Wgmma));
+        assert_invalid_wgmma(Compiler.admit(&verified, &blackwell, &wgmma, &KernelSchedule::default()));
+        let unsupported = sqrt_definition();
+        let verified = unsupported.verify().unwrap();
+        assert_unsupported_sqrt(Compiler.admit(&verified, &target, &Options::default(), &KernelSchedule::default()));
+    }
+
+    #[test]
+    fn test_compiler_admit_unsupported_arrays() {
+        // Well formed arrays that this adapter does not implement are unsupported, so that an adapter selector can
+        // try its next adapter, while a malformed request remains invalid.
+        let target = Target::new(9, 0).unwrap();
+        let (options, schedule) = (Options::default(), KernelSchedule::default());
+        let definition = copy_definition(ArrayType::scalar(DataType::I16));
+        let verified = definition.verify().unwrap();
+        assert!(matches!(Compiler.admit(&verified, &target, &options, &schedule),
+            Err(KernelCompilationError::Unsupported { owner, operation: "array", requested, capability })
+                if owner == "ryft_mosaic::kernels::gpu"
+                    && requested == "supports only boolean, u8, f8e4m3fn, f8e8m0fnu, i32, u32, i64, u64, f16, bf16, \
+                                     f32, and f64 array elements"
+                    && capability == "Mosaic GPU lowering"));
+        let definition = copy_definition(ArrayType::scalar(DataType::I32).with_memory(Memory::Host { pinned: false }));
+        let verified = definition.verify().unwrap();
+        assert!(matches!(Compiler.admit(&verified, &target, &options, &schedule),
+            Err(KernelCompilationError::Unsupported { owner, operation: "array", requested, capability })
+                if owner == "ryft_mosaic::kernels::gpu"
+                    && requested == "requires device-resident arrays"
+                    && capability == "Mosaic GPU lowering"));
+        let definition = scalar_definition();
+        let verified = definition.verify().unwrap();
+        let (blackwell, wgmma) = (Target::new(12, 1).unwrap(), Options::default().with_mma(Mma::Wgmma));
+        assert_invalid_wgmma(Compiler.admit(&verified, &blackwell, &wgmma, &schedule));
     }
 
     #[test]

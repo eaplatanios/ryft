@@ -295,8 +295,8 @@ where
         options: &KernelDebugOptions,
         selection: InterleavingSelection,
     ) -> Result<Vec<KernelInterleaving>, ProgramError> {
-        let (specialized, inputs, output_types) = self.specialize_for_execution(inputs)?;
-        let specialized = specialized.as_ref();
+        let invocation = self.specialize_for_execution(inputs)?;
+        let specialized = invocation.definition();
 
         let costs = specialized.scheduled_replay_costs()?;
         let grid = specialized.operation().grid();
@@ -359,18 +359,15 @@ where
             }
         };
 
-        let windows = specialized.operation().prepare_scheduled_windows(&points.collect::<Vec<_>>())?;
+        let windows = specialized.operation().prepare_scheduled_windows(points.collect())?;
         let mut interleavings = Vec::new();
         for order in orders {
             let mut trace = Vec::new();
-            let result = specialized
-                .interpret_in_order(
-                    inputs.clone(),
-                    options,
-                    Some(ScheduledReplay::new(&order, &references, &windows)),
-                    &mut trace,
-                )
-                .and_then(|outputs| Self::restore_output_shardings(outputs, &output_types));
+            let result = invocation.replay_with_trace(
+                options,
+                Some(ScheduledReplay::new(&order, &references, &windows)),
+                &mut trace,
+            );
             interleavings.push(KernelInterleaving { result, trace, order });
         }
 
@@ -413,20 +410,7 @@ where
                 | KernelOperation::MaskedAtomicAddUpdate(_)
                 | KernelOperation::WindowMask(_) => (1, false),
                 KernelOperation::Extension(extension) => {
-                    let cost = match extension.replay_cost() {
-                        None => {
-                            return Err(ProgramError::custom(KernelSchedulingError::Unsupported {
-                                reason: "extension operations of unknown replay cost",
-                            }));
-                        }
-                        Some(0) => {
-                            return Err(ProgramError::custom(KernelSchedulingError::Unsupported {
-                                reason: "extension operations without a positive replay cost",
-                            }));
-                        }
-                        Some(cost) => cost,
-                    };
-
+                    let cost = validate_extension_replay_cost(extension).map_err(ProgramError::custom)?;
                     // Qualification diagnoses invalid memory declarations before replaying any interleaving.
                     let asynchronous =
                         matches!(extension.memory_semantics(), Ok(KernelExtensionMemorySemantics::Asynchronous { .. }));
@@ -685,6 +669,17 @@ enum InterleavingSelection {
         /// Seed initializing the deterministic sampler.
         seed: u64,
     },
+}
+
+/// Checks the replay cost of an extension, whether it appears in the scheduled body or a rule binds it at runtime.
+pub(crate) fn validate_extension_replay_cost(extension: &impl KernelExtension) -> Result<usize, KernelSchedulingError> {
+    match extension.replay_cost() {
+        None => Err(KernelSchedulingError::Unsupported { reason: "extension operations of unknown replay cost" }),
+        Some(0) => {
+            Err(KernelSchedulingError::Unsupported { reason: "extension operations without a positive replay cost" })
+        }
+        Some(cost) => Ok(cost),
+    }
 }
 
 /// Returns the length of the grid point order for one interleaving. Checks the layouts of the order and the

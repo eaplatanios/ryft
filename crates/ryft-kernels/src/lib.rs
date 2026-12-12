@@ -295,9 +295,7 @@ pub use calls::{
     KERNEL_CALL_OPERATION_NAME, KernelCallOperation, KernelCallOperationKey, KernelDefinition, KernelError,
     KernelParameter, KernelTracer,
 };
-pub use compilation::{
-    KernelCompilationError, KernelCompiler, KernelSchedule, VerifiedKernel, lowering_sources_sha256,
-};
+pub use compilation::{KernelCompilationError, KernelCompiler, KernelSchedule, VerifiedKernel};
 pub use grids::{Grid, GridAxis, GridError, GridExecution, GridPoints};
 pub use indexing::{
     TILE_LOAD_OPERATION_NAME, TILE_STORE_OPERATION_NAME, TileLoadOperation, TileLoadWindowError, TileStoreOperation,

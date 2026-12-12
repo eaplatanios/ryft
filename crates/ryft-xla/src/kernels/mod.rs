@@ -964,6 +964,18 @@ pub(crate) mod tests {
         type Output = ();
         type Error = io::Error;
 
+        fn configuration_key(
+            &self,
+            target: &FixtureTarget,
+            options: &u32,
+            schedule: &KernelSchedule,
+        ) -> Result<Vec<u8>, KernelCompilationError<io::Error>> {
+            let _ = schedule;
+            let mut key = vec![u8::from(matches!(target, FixtureTarget::Available))];
+            key.extend_from_slice(&options.to_le_bytes());
+            Ok(key)
+        }
+
         fn admit(
             &self,
             kernel: &VerifiedKernel<'_, Extension>,
@@ -979,18 +991,6 @@ pub(crate) mod tests {
             }
         }
 
-        fn configuration_key(
-            &self,
-            target: &FixtureTarget,
-            options: &u32,
-            schedule: &KernelSchedule,
-        ) -> Result<Vec<u8>, KernelCompilationError<io::Error>> {
-            let _ = schedule;
-            let mut key = vec![u8::from(matches!(target, FixtureTarget::Available))];
-            key.extend_from_slice(&options.to_le_bytes());
-            Ok(key)
-        }
-
         fn compile(
             &self,
             kernel: &VerifiedKernel<'_, Extension>,
@@ -998,7 +998,7 @@ pub(crate) mod tests {
             options: &u32,
             schedule: &KernelSchedule,
         ) -> Result<(), KernelCompilationError<io::Error>> {
-            let _ = (kernel, target, schedule);
+            self.admit(kernel, target, options, schedule)?;
             if *options == u32::MAX {
                 return Err(KernelCompilationError::Compiler(io::Error::other("fixture compiler failed")));
             }
@@ -1060,6 +1060,16 @@ pub(crate) mod tests {
         type Output = ();
         type Error = Infallible;
 
+        fn configuration_key(
+            &self,
+            target: &CpuTarget,
+            options: &Self::Options,
+            schedule: &KernelSchedule,
+        ) -> Result<Vec<u8>, KernelCompilationError<Infallible>> {
+            let _ = (target, schedule);
+            Ok(options.clone())
+        }
+
         fn admit(
             &self,
             kernel: &VerifiedKernel<'_>,
@@ -1069,16 +1079,6 @@ pub(crate) mod tests {
         ) -> Result<(), KernelCompilationError<Infallible>> {
             let _ = (kernel, target, options, schedule);
             Ok(())
-        }
-
-        fn configuration_key(
-            &self,
-            target: &CpuTarget,
-            options: &Self::Options,
-            schedule: &KernelSchedule,
-        ) -> Result<Vec<u8>, KernelCompilationError<Infallible>> {
-            let _ = (target, schedule);
-            Ok(options.clone())
         }
 
         fn compile(
@@ -1252,6 +1252,16 @@ pub(crate) mod tests {
         type Output = DeferredCopy;
         type Error = Infallible;
 
+        fn configuration_key(
+            &self,
+            target: &bool,
+            options: &u32,
+            schedule: &KernelSchedule,
+        ) -> Result<Vec<u8>, KernelCompilationError<Infallible>> {
+            let _ = (target, schedule);
+            Ok([self.version.get().to_le_bytes(), options.to_le_bytes()].concat())
+        }
+
         fn admit(
             &self,
             kernel: &VerifiedKernel<'_>,
@@ -1267,16 +1277,6 @@ pub(crate) mod tests {
             }
         }
 
-        fn configuration_key(
-            &self,
-            target: &bool,
-            options: &u32,
-            schedule: &KernelSchedule,
-        ) -> Result<Vec<u8>, KernelCompilationError<Infallible>> {
-            let _ = (target, schedule);
-            Ok([self.version.get().to_le_bytes(), options.to_le_bytes()].concat())
-        }
-
         fn compile(
             &self,
             kernel: &VerifiedKernel<'_>,
@@ -1284,7 +1284,7 @@ pub(crate) mod tests {
             options: &u32,
             schedule: &KernelSchedule,
         ) -> Result<DeferredCopy, KernelCompilationError<Infallible>> {
-            let _ = (kernel, target, options, schedule);
+            self.admit(kernel, target, options, schedule)?;
             if let Some(version) = self.upgrade {
                 self.version.set(version);
             }

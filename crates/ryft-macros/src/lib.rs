@@ -13,12 +13,42 @@ mod helpers;
 mod kernels;
 mod operations;
 mod parameters;
+mod sources;
 
 use capabilities::CapabilityCodeGenerator;
 use diagrams::DiagramRenderer;
 use kernels::KernelCodeGenerator;
 use operations::OperationCodeGenerator;
 use parameters::ParameterizedCodeGenerator;
+
+/// Computes the SHA-256 digest of an ordered sequence of source files and string literals at compile time. The result
+/// is a `&'static str` containing 64 lowercase hexadecimal digits. For example, a kernel adapter can include the digest
+/// in its compiler configuration key to invalidate cached artifacts when its lowering changes.
+///
+/// Pass files as `include_str!("path")` calls with paths relative to the file containing the invocation. The compiler
+/// tracks each file as a dependency and embeds only the digest. String literals can identify additional inputs such as
+/// the version of an external IR.
+///
+/// ```rust
+/// # use ryft_macros::sources_sha256;
+/// const DIGEST: &str = sources_sha256!("fn alpha() {}\n", "beta");
+/// assert_eq!(DIGEST, "50328e04cf612570ede5b3b3038e442dbcf12ecf981295c636b7657e8bcba799");
+/// ```
+///
+/// Put all production code before the first test module in each file. The production prefix ends just before the first
+/// `#[cfg(test)]` or `#[cfg(all(test, ...))]` line at column zero that applies to a module. The declaration must start
+/// at column zero with `mod`, `pub mod`, `pub(crate) mod`, or `pub(super) mod` followed by a space. Both inline and
+/// external modules can have any name. Blank lines, line comments and single-line attributes may separate the test
+/// attribute from the declaration. Examples inside comments and string literals do not end the production prefix.
+///
+/// Each prefix contributes its byte length as a little-endian `u64` followed by its bytes, so moving text between files
+/// changes the digest. Both the length and the bytes use LF in place of CRLF and preserve lone carriage returns.
+#[proc_macro]
+pub fn sources_sha256(input: TokenStream) -> TokenStream {
+    sources::sources_sha256(input.into(), proc_macro::Span::call_site().local_file().as_deref())
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
 
 /// Generates a [`Parameter`] implementation for the container this macro is applied on.
 #[proc_macro_derive(Parameter)]

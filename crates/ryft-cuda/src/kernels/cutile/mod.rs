@@ -28,7 +28,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use ryft_core::{ArrayType, DataType, Memory, MeshAxisType, ProgramError, ShardingDimension, TypeError, Typed};
-use ryft_kernels::{KernelSchedule, NoKernelExtension, VerifiedKernel, lowering_sources_sha256};
+use ryft_kernels::{KernelSchedule, NoKernelExtension, VerifiedKernel};
+use ryft_macros::sources_sha256;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -97,17 +98,14 @@ pub const COMPILER_SCHEMA_VERSION: u32 = 1;
 /// Returns the hexadecimal SHA-256 digest of the non-test Rust sources and Tile IR contract of this cuTile adapter,
 /// as recorded in compiler configurations.
 pub fn lowering_sha256() -> String {
-    const DIGEST: [u8; 64] = lowering_sources_sha256(&[
+    sources_sha256!(
         include_str!("mod.rs"),
         include_str!("lowering.rs"),
         include_str!("tiles.rs"),
         include_str!("compiler.rs"),
         "cutile-ir=0.5.1;schema=1",
-    ]);
-    match std::str::from_utf8(&DIGEST) {
-        Ok(digest) => digest.to_owned(),
-        Err(_) => unreachable!(),
-    }
+    )
+    .to_owned()
 }
 
 /// Exact CUDA target architecture, independent of any runtime device or CUDA context.
@@ -1096,10 +1094,23 @@ pub(crate) mod tests {
 
     #[test]
     fn test_lowering_sha256() {
-        let digest = lowering_sha256();
-        assert_eq!(digest.len(), 64);
-        assert!(digest.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')));
-        assert_eq!(lowering_sha256(), digest);
+        let mut expected = Sha256::new();
+        for source in [
+            include_str!("mod.rs"),
+            include_str!("lowering.rs"),
+            include_str!("tiles.rs"),
+            include_str!("compiler.rs"),
+            "cutile-ir=0.5.1;schema=1",
+        ] {
+            let normalized = source.replace("\r\n", "\n");
+            let production = match normalized.find("\n#[cfg(test)]\n") {
+                Some(index) => &normalized[..index + 1],
+                None => normalized.as_str(),
+            };
+            expected.update((production.len() as u64).to_le_bytes());
+            expected.update(production.as_bytes());
+        }
+        assert_eq!(lowering_sha256(), hex::encode(expected.finalize()));
     }
 
     #[test]
