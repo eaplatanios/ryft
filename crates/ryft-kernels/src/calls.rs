@@ -80,7 +80,6 @@ use ryft_core::{
     Tracer, TracingContext, Type, TypeError, TypeIdentityRenaming, Typed, TypedProgram,
 };
 
-use crate::authoring::validate_kernel_call;
 use crate::grids::{Grid, GridError, SerializedGridAxis};
 use crate::initialization::DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS;
 use crate::mappings::{BlockMapping, BlockMappingError, BoundaryPolicy};
@@ -375,12 +374,12 @@ pub const KERNEL_CALL_OPERATION_NAME: &str = "kernel_call";
 /// The effects of a call describe a qualified definition. Staging through
 /// [`KernelCallFamily::stage_kernel_call`](crate::KernelCallFamily::stage_kernel_call),
 /// and therefore through [`KernelCallContext::call_kernel`](crate::KernelCallContext::call_kernel) and
-/// [`call_kernel_in`](crate::call_kernel_in), verifies the definition with [`validate_kernel_call`] first, which
-/// rejects every launch that fails static qualification (e.g., a write-only output that the body never writes).
-/// A builder that places an explicitly constructed [`KernelCallOperation`] or [`KernelDefinition`] in a program
-/// directly must call [`validate_kernel_call`] itself, because the call declares no effect for such a failure.
-/// On a verified definition, the call declares an [`EffectClass::OrderedAssertion`] of its own whenever any of the
-/// following conditions may cause specialization, launch qualification, or window evaluation to fail:
+/// [`call_kernel_in`](crate::call_kernel_in), first calls [`KernelDefinition::validate_for_staging`] to reject
+/// static qualification failures (e.g., a write-only output that the body never writes). A builder that inserts a
+/// [`KernelCallOperation`] or [`KernelDefinition`] directly into a program must perform the same validation because
+/// the call declares no effect for such a failure. On a verified definition, the call declares an
+/// [`EffectClass::OrderedAssertion`] of its own whenever any of the following conditions may cause specialization,
+/// launch qualification, or window evaluation to fail:
 ///
 ///   - A mapping program has an assertion effect (e.g., a division by a prefetched dimension that may be zero).
 ///   - A scalar prefetched value is converted to a dimension, which fails for a negative or out-of-bounds value even
@@ -979,7 +978,7 @@ impl KernelCallOperation {
         // dimension, and launch qualification and window evaluation check the grid and every selected window against
         // its full array. A failure of any of these is observable even when the results of the call are unused, so
         // their assertions belong to the call itself. Static qualification failures need no assertion here, because
-        // staging rejects them through `validate_kernel_call`, unless qualification may run out of the staging budget
+        // `KernelDefinition::validate_for_staging` rejects them unless qualification exhausts the staging budget
         // first. A consumer with a larger budget can then still find such a failure, so the call keeps an assertion
         // until one verifies it. The body effects reach the call through its attached computation region, and a
         // mapping has no references, so the reference state of the body stays the only state of the call.
@@ -1392,7 +1391,7 @@ where
             .operation()
             .output_types_for(&input_types[..remaining])
             .is_ok_and(|types| types == output_types)
-            && validate_kernel_call(&specialized).is_ok()
+            && specialized.validate_for_staging().is_ok()
         {
             let (operation, body, _) = specialized.into_parts();
             context.residualize(operation, vec![body], &inputs[..remaining])
@@ -1555,7 +1554,7 @@ impl<Extension: Operation<Type = ArrayIrType>> KernelDefinition<Extension> {
     /// Returns the observable effects of one application of this [`KernelDefinition`], which is the authoritative
     /// summary for every consumer that decides whether a call may be eliminated, replaced, or reordered (e.g., a pure
     /// fallback or a backend that builds a custom call). Like the effects of its call, they describe a definition that
-    /// passes [`validate_kernel_call`]. This summary combines the effects of the call itself (i.e.,
+    /// passes [`Self::validate_for_staging`]. This summary combines the effects of the call itself (i.e.,
     /// [`KernelCallOperation::effects`], whose mappings, scalar prefetch conversions, and window checks may fail) with
     /// those of the body, which is exactly what an enclosing program derives for an instruction that applies the call.
     /// The reference state of the body is local to the call and appears as [`EffectClass::OrderedState`] without an

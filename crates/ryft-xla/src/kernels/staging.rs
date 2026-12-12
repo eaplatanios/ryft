@@ -43,7 +43,7 @@ use ryft_kernels::{
     KernelBatch, KernelCall, KernelCallFamily, KernelCallOperation, KernelCompiler, KernelDefinition, KernelError,
     KernelExtension as PortableKernelExtension, KernelExtensionMemorySemantics,
     KernelOperation as PortableKernelOperation, KernelParameterAccess, KernelSchedule, KernelTransformError,
-    NoKernelExtension, validate_kernel_call,
+    NoKernelExtension,
 };
 use ryft_mlir::ValueRef;
 use ryft_pjrt::{Value as PjrtValue, Version as PjrtVersion};
@@ -2069,9 +2069,9 @@ where
         .collect::<Result<Vec<_>, _>>()
 }
 
-/// Validates `definition` with [`validate_kernel_call`] and converts its body into the XLA value universe without
-/// hiding its region graph. Every staging path of a kernel call converts its body here, so a definition that fails
-/// static qualification is rejected before its call is staged.
+/// Validates `definition` with [`KernelDefinition::validate_for_staging`] and converts its body into the XLA value
+/// universe without hiding its region graph. Every staging path of a kernel call converts its body here, so a
+/// definition that fails static qualification is rejected before its call is staged.
 ///
 /// This is a structural conversion of the whole arena, like
 /// [`Program::map_operations`](ryft_core::Program::map_operations), so atom and region identifiers stay stable,
@@ -2080,7 +2080,7 @@ where
 fn stage_body<Extension: PortableKernelExtension + Into<KernelExtension>>(
     definition: &KernelDefinition<Extension>,
 ) -> Result<FlatProgram<Session>, ProgramError> {
-    validate_kernel_call(definition).map_err(ProgramError::custom)?;
+    definition.validate_for_staging().map_err(ProgramError::custom)?;
     let body = definition.body();
     let regions = body
         .regions()

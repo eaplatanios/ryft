@@ -5,9 +5,9 @@
 //! of its values and adds no operation semantics or host evaluation path of its own, so explicit builders, generated
 //! code, and ordinary program replay all see the same operation payloads.
 //!
-//!   - [`KernelCallFamily`], [`validate_kernel_call`], [`KernelCallContext`], [`call_kernel_in`], and [`KernelCall`]
-//!     validate, invoke, or stage a portable [`KernelDefinition`] across concrete host arrays, array IR tracing and
-//!     transform contexts, and backend execution and compilation domains.
+//!   - [`KernelCallFamily`], [`KernelCallContext`], [`call_kernel_in`], and [`KernelCall`] invoke or stage a portable
+//!     [`KernelDefinition`] across concrete host arrays, array IR tracing and transform contexts, and backend execution
+//!     and compilation domains. Staging first validates the definition with [`KernelDefinition::validate_for_staging`].
 //!   - [`mapped_call`] constructs a [`KernelCallOperation`] from a [`Grid`], one [`ParameterWindow`] per parameter, and
 //!     the types of its scalar prefetch values. A window is the whole array or a block whose starts are
 //!     [`MappingExpression`]s over the grid coordinates and the prefetched dimensions, which this function lowers into
@@ -18,10 +18,10 @@
 //!   - [`tile_load`] and [`tile_store`] load a masked tile with a [`TileLoadOperation`] and store a dynamically
 //!     positioned masked tile with a [`TileStoreOperation`].
 //!   - [`masked_load`], [`masked_load_or`], [`masked_store`], [`masked_swap`], [`masked_atomic_accumulate`], and
-//!     [`window_mask`] stage the masked accesses of [`memory`](crate::memory) and the validity mask of a window, with
-//!     fill values supplied through [`KernelFill`]. [`accumulate`] adds a value into a window with a
-//!     [`ReferenceAddUpdateOperation`], or with a masked load, an addition, and a masked store when the window is
-//!     masked. [`scratch`], [`async_copy`], and [`wait`] allocate scratch storage and copy between references
+//!     [`window_mask`] stage the masked accesses of [`memory`](crate::memory) and the validity mask of a window,
+//!     with fill values supplied through [`KernelFill`]. [`accumulate`] adds a value into a window with a
+//!     [`ReferenceAddUpdateOperation`], or with a masked load, an addition, and a masked store when the window
+//!     is masked. [`scratch`], [`async_copy`], and [`wait`] allocate scratch storage and copy between references
 //!     asynchronously, and [`reference_slice`] selects a static subwindow of a reference target as a [`ReferenceView`].
 //!   - [`dot`] delegates to [`Dot`] with [`DotDimensionNumbers::matmul`]. [`compare_dimension`] compares a dimension
 //!     (e.g., a grid coordinate) with a constant in a form that the [initialization analysis](crate::initialization)
@@ -29,14 +29,14 @@
 //!   - [`for_loop`] stages a bounded range loop as a [`WhileOperation`].
 //!   - [`zeros`], [`ones`], [`full`], and [`iota`] stage constant tiles.
 //!
-//! Operations that `ryft-core` already offers as capabilities of kernel body values are not repeated here. Bodies read
-//! and write references with [`ReferenceRead`](ryft_core::ReferenceRead) and
-//! [`ReferenceWrite`](ryft_core::ReferenceWrite), compare and select with [`Compare`](ryft_core::Compare) and
-//! [`Select`](ryft_core::Select), accumulate atomically with
+//! Operations that `ryft-core` already offers as capabilities of kernel body values are not
+//! repeated here. Bodies read and write references with [`ReferenceRead`](ryft_core::ReferenceRead) and
+//! [`ReferenceWrite`](ryft_core::ReferenceWrite), compare and select with [`Compare`](ryft_core::Compare)
+//! and [`Select`](ryft_core::Select), accumulate atomically with
 //! [`ReferenceAtomicAddUpdate`](ryft_core::ReferenceAtomicAddUpdate), convert element types with
 //! [`ConvertElementType`](ryft_core::ConvertElementType), and branch with [`Condition`](ryft_core::Condition).
-//! Inside a kernel call, writing a complete tile to a mapped output window publishes only its intersection with the
-//! full output shape.
+//! Inside a kernel call, writing a complete tile to a mapped output window publishes only its intersection with
+//! the full output shape.
 //!
 //! The generated `definition` functions and body expressions also use six hidden functions that exist only for macro
 //! expansion. They check static shape metadata, construct the call of a tiled kernel, and convert unsuffixed scalar
@@ -50,10 +50,10 @@ use ryft_core::{
     AddOperation, Array, ArrayElement, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation,
     ArrayReferenceTransform, ArraySliceAxis, ArrayType, AtomId, BroadcastOperation, Broadcastable, CompareOperation,
     ComparisonDirection, ConstantOperation, Context, DataType, Dimension, DimensionAddOperation, DimensionBounds,
-    DimensionDivOperation, DimensionError, DimensionFromScalarOperation, DimensionMaxOperation, DimensionMinOperation,
-    DimensionMulOperation, DimensionRemOperation, DimensionSubOperation, DimensionType, DimensionValue, Dot,
-    DotDimensionNumbers, EffectClass, IotaOperation, MAX_DIMENSION_EXTENT, NestedTracingContext, OneOperation,
-    Operation, ParallelVaryOperation, Placeholder, Program, ProgramBuilder, ProgramError, ProjectedValue,
+    DimensionDivOperation, DimensionError, DimensionFromScalarOperation, DimensionMaxOperation, DimensionMemberType,
+    DimensionMinOperation, DimensionMulOperation, DimensionRemOperation, DimensionSubOperation, DimensionType,
+    DimensionValue, Dot, DotDimensionNumbers, EffectClass, IotaOperation, MAX_DIMENSION_EXTENT, NestedTracingContext,
+    OneOperation, Operation, ParallelVaryOperation, Placeholder, Program, ProgramBuilder, ProgramError, ProjectedValue,
     ReferenceAccessMode, ReferenceAddUpdateOperation, ReferenceTransform, ReferenceView, SaturatingSubOperation,
     SelectOperation, Sharding, ShardingDimension, StagingContext, Tracer, TypeError, Typed, Value, ValueDomainDispatch,
     WhileOperation, ZeroOperation, infer_reference_view_type,
@@ -71,70 +71,65 @@ use crate::memory::{
 use crate::operations::{KernelExtension, KernelOperation};
 use crate::validation::KernelParameterAccess;
 
-// TODO(eaplatanios): Review this module.
+// TODO(eaplatanios): Review from here onwards.
 
 /// Operation family over [`ArrayIrType`] that can stage or interpret portable [`KernelDefinition`] calls over
 /// `Constant` literals.
 pub trait KernelCallFamily<Constant: Value<Type = ArrayIrType>>: Operation<Type = ArrayIrType> {
-    /// Converts `definition` into this operation family's kernel call operation and attached body program, after
-    /// validating it with [`validate_kernel_call`]. A staged call relies on that validation, because its effects
-    /// describe a qualified definition (refer to [`KernelCallOperation`]).
+    /// Validates `definition` with [`KernelDefinition::validate_for_staging`] and converts it into this operation
+    /// family's kernel call operation and attached body program. The effects of a staged [`KernelCallOperation`]
+    /// rely on this validation.
     ///
     /// # Errors
     ///
-    /// Returns the [`KernelInitializationError`] of [`validate_kernel_call`] as [`ProgramError::Custom`], or the
-    /// [`ProgramError`] of converting the body into this operation family.
+    /// Returns the [`KernelInitializationError`] from [`KernelDefinition::validate_for_staging`] as
+    /// [`ProgramError::Custom`], or the [`ProgramError`] from converting the body into this operation family.
     fn stage_kernel_call(
         definition: &KernelDefinition,
     ) -> Result<(Self, Program<Constant, Self, Vec<Constant>, Vec<Constant>>), ProgramError>;
 }
 
 impl<Extension: Operation<Type = ArrayIrType>> KernelCallFamily<ArrayIrValue<Array>> for KernelOperation<Extension> {
+    #[inline]
     fn stage_kernel_call(
         definition: &KernelDefinition,
     ) -> Result<
         (Self, Program<ArrayIrValue<Array>, Self, Vec<ArrayIrValue<Array>>, Vec<ArrayIrValue<Array>>>),
         ProgramError,
     > {
-        validate_kernel_call(definition).map_err(ProgramError::custom)?;
+        definition.validate_for_staging().map_err(ProgramError::custom)?;
         let body = definition.body().map_operations(|operation| Ok(operation.clone().with_extension()))?;
         Ok((Self::Call(definition.operation().clone()), body))
     }
 }
 
-/// Calls [`KernelDefinition::verify`] before staging a kernel call into a program. [`KernelCallOperation::effects`]
-/// describes a qualified definition and declares an assertion only for the launches that cannot be decided before
-/// they run. A definition that fails static qualification (e.g., a write-only output that its body never writes)
-/// must therefore be rejected here. Otherwise simplification could delete an unused call together with its failure.
-/// Every [`KernelCallFamily`] implementation calls this function before staging.
-///
-/// A launch that is not decidable yet passes when its call keeps an assertion in its effects, which simplification
-/// preserves. A [`KernelInitializationError::UnsupportedLaunch`] (i.e., a dynamic grid or unspecialized scalar prefetch
-/// values) is qualified when it runs. The boundary and the structure of its body are validated before the launch is
-/// deferred (e.g., an unbounded loop is rejected here). A [`KernelInitializationError::QualificationLimit`] depends on
-/// the qualification budget of the consumer, which qualifies the definition again with its own budget when it
-/// interprets or compiles the call, and which reports either the overrun or the error that a larger budget reaches even
-/// when the results of the call are unused.
-///
-/// # Errors
-///
-/// Returns every other [`KernelInitializationError`] of [`KernelDefinition::verify`], and a
-/// [`KernelInitializationError::UnsupportedLaunch`] or [`KernelInitializationError::QualificationLimit`] of a call
-/// whose effects declare no assertion.
-pub fn validate_kernel_call<Extension: KernelExtension>(
-    definition: &KernelDefinition<Extension>,
-) -> Result<(), KernelInitializationError> {
-    match definition.verify() {
-        Ok(_) => Ok(()),
-        // The effects of the call predict undecidable launches and qualification overruns from the call alone. Should
-        // the two ever disagree, the call is rejected instead of becoming one that simplification may delete together
-        // with an undiscovered failure.
-        Err(error)
-            if error.is_deferrable() && definition.operation().effects().declares(EffectClass::OrderedAssertion) =>
-        {
-            Ok(())
+impl<Extension: KernelExtension> KernelDefinition<Extension> {
+    /// Validates that a call to this definition can be staged in a program. Every [`KernelCallFamily`] implementation
+    /// calls this method before staging. It runs [`Self::verify`] to reject static failures such as a write-only
+    /// output that the body never writes. Otherwise, simplification could remove an unused call and hide its failure.
+    ///
+    /// Validation can defer verification only when [`KernelCallOperation::effects`] declares an
+    /// [`EffectClass::OrderedAssertion`] that preserves the call even when its results are unused. For a dynamic grid
+    /// or unspecialized scalar prefetch values, validation still checks the boundary and body structure (e.g., it
+    /// rejects unbounded loops) before deferring launch qualification until execution. If verification exceeds the
+    /// default budget, the interpreter or compiler retries with its own budget and reports any failure it encounters.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from [`Self::verify`] except [`KernelInitializationError::UnsupportedLaunch`] and
+    /// [`KernelInitializationError::QualificationLimit`] when the call declares an [`EffectClass::OrderedAssertion`].
+    pub fn validate_for_staging(&self) -> Result<(), KernelInitializationError> {
+        match self.verify() {
+            Ok(_) => Ok(()),
+            // The call predicts which launches may need deferred verification from its metadata alone. If that
+            // prediction misses a case, reject the call so simplification cannot discard a potential failure.
+            Err(error)
+                if error.is_deferrable() && self.operation().effects().declares(EffectClass::OrderedAssertion) =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error),
         }
-        Err(error) => Err(error),
     }
 }
 
@@ -264,8 +259,15 @@ pub fn whole_array_parameter(r#type: ArrayType, access: KernelParameterAccess) -
         .static_dimensions()
         .ok_or_else(|| KernelError::Type(TypeError::invalid("whole array kernel parameters require a static shape")))?;
     let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
-    let outputs = whole_array_starts(&mut builder, r#type.rank())?;
-    let program = builder.build(outputs, vec![], vec![Placeholder; r#type.rank()])?;
+
+    // All axes share one zero start. A scalar has no axes and needs no constant.
+    let outputs = if dimensions.is_empty() {
+        vec![]
+    } else {
+        let zero = DimensionValue::constant(0).map_err(ProgramError::from)?;
+        vec![builder.add_constant(ArrayIrValue::Dimension(zero)); dimensions.len()]
+    };
+    let program = builder.build(outputs, vec![], vec![Placeholder; dimensions.len()])?;
     KernelParameter::new(r#type, access, BlockMapping::new(program, dimensions, BoundaryPolicy::InBounds)?)
 }
 
@@ -374,16 +376,18 @@ impl MappingExpression {
         };
         let left = left.lower(builder, coordinates, prefetches)?;
         let right = right.lower(builder, coordinates, prefetches)?;
-        let (left_type, right_type) = (atom_dimension_type(builder, left)?, atom_dimension_type(builder, right)?);
+        let left_type = builder.atoms()[left.index()].r#type();
+        let right_type = builder.atoms()[right.index()].r#type();
+        let (left_type, right_type) = (left_type.as_dimension_type()?, right_type.as_dimension_type()?);
         let operation = match self {
-            Self::Add(..) => DimensionAddOperation::new(&left_type, &right_type).map(ArrayIrOperation::from),
-            Self::Sub(..) => DimensionSubOperation::new(&left_type, &right_type).map(ArrayIrOperation::from),
+            Self::Add(..) => DimensionAddOperation::new(left_type, right_type).map(ArrayIrOperation::from),
+            Self::Sub(..) => DimensionSubOperation::new(left_type, right_type).map(ArrayIrOperation::from),
             Self::SaturatingSub(..) => Ok(ArrayIrOperation::from(SaturatingSubOperation::new())),
-            Self::Mul(..) => DimensionMulOperation::new(&left_type, &right_type).map(ArrayIrOperation::from),
-            Self::Div(..) => DimensionDivOperation::new(&left_type, &right_type).map(ArrayIrOperation::from),
-            Self::Rem(..) => DimensionRemOperation::new(&left_type, &right_type).map(ArrayIrOperation::from),
-            Self::Min(..) => DimensionMinOperation::new(&left_type, &right_type).map(ArrayIrOperation::from),
-            Self::Max(..) => DimensionMaxOperation::new(&left_type, &right_type).map(ArrayIrOperation::from),
+            Self::Mul(..) => DimensionMulOperation::new(left_type, right_type).map(ArrayIrOperation::from),
+            Self::Div(..) => DimensionDivOperation::new(left_type, right_type).map(ArrayIrOperation::from),
+            Self::Rem(..) => DimensionRemOperation::new(left_type, right_type).map(ArrayIrOperation::from),
+            Self::Min(..) => DimensionMinOperation::new(left_type, right_type).map(ArrayIrOperation::from),
+            Self::Max(..) => DimensionMaxOperation::new(left_type, right_type).map(ArrayIrOperation::from),
             Self::GridCoordinate(_) | Self::Prefetch(_) | Self::Constant(_) => {
                 unreachable!()
             }
@@ -530,6 +534,19 @@ pub fn mapped_call(
         .into_iter()
         .enumerate()
         .map(|(parameter, (r#type, access, window))| {
+            // Validate both block window forms before lowering expressions. Zipping indices with block extents
+            // would otherwise silently discard extra indices or leave axes without a start.
+            if let ParameterWindow::BlockIndices { block_shape, indices: expressions, .. }
+            | ParameterWindow::ElementStarts { block_shape, starts: expressions, .. } = &window
+            {
+                let block_rank = block_shape.len();
+                let array_rank = r#type.rank();
+                if block_rank != array_rank {
+                    return Err(BlockMappingError::RankMismatch { block_rank, array_rank }.into());
+                }
+                BlockMapping::validate_block_shape(block_shape, expressions.len())?;
+            }
+
             let mut builder = ProgramBuilder::<ArrayIrValue<Array>, ArrayIrOperation<Array>>::new();
             let inputs = input_types.iter().map(|r#type| builder.add_input(r#type.clone().into())).collect::<Vec<_>>();
 
@@ -541,11 +558,15 @@ pub fn mapped_call(
                             "kernel parameter {parameter} with a whole array window requires a static shape",
                         ))
                     })?;
-                    let starts = whole_array_starts(&mut builder, dimensions.len())?;
+                    let starts = if dimensions.is_empty() {
+                        vec![]
+                    } else {
+                        let zero = DimensionValue::constant(0).map_err(ProgramError::from)?;
+                        vec![builder.add_constant(ArrayIrValue::Dimension(zero)); dimensions.len()]
+                    };
                     (dimensions, BoundaryPolicy::InBounds, starts)
                 }
                 ParameterWindow::BlockIndices { block_shape, boundary, indices } => {
-                    validate_window_shape(r#type.rank(), &block_shape, indices.len())?;
                     let starts = indices
                         .iter()
                         .zip(&block_shape)
@@ -570,8 +591,9 @@ pub fn mapped_call(
 
                             let index = index.lower(&mut builder, coordinates, prefetches)?;
                             let scale = DimensionValue::constant(block).map_err(ProgramError::from)?;
+                            let index_type = builder.atoms()[index.index()].r#type();
                             let operation =
-                                DimensionMulOperation::new(&atom_dimension_type(&builder, index)?, &scale.r#type())
+                                DimensionMulOperation::new(index_type.as_dimension_type()?, &scale.r#type())
                                     .map_err(ProgramError::from)?;
                             let scale = builder.add_constant(ArrayIrValue::Dimension(scale));
                             Ok(builder.add_instruction(operation, vec![], vec![index, scale], None)?[0])
@@ -580,7 +602,6 @@ pub fn mapped_call(
                     (block_shape, boundary, starts)
                 }
                 ParameterWindow::ElementStarts { block_shape, boundary, starts } => {
-                    validate_window_shape(r#type.rank(), &block_shape, starts.len())?;
                     let starts = starts
                         .iter()
                         .map(|start| start.lower(&mut builder, coordinates, prefetches))
@@ -717,7 +738,9 @@ where
     inputs.extend(bindings);
     let input_types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
     let operation = operation.with_input_types(&input_types)?;
-    bind_one(context, operation, &inputs)
+    let mut outputs = context.bind(operation, vec![], &inputs)?;
+    check_count!("output", outputs, 1, ProgramError);
+    Ok(outputs.remove(0))
 }
 
 /// Stages a [`TileStoreOperation`] that writes `value` into one dynamically positioned masked tile of `destination`,
@@ -768,7 +791,9 @@ where
     inputs.extend(bindings);
     let input_types = inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>();
     let operation = operation.with_input_types(&input_types)?;
-    bind_none(context, operation, &inputs)
+    let outputs = context.bind(operation, vec![], &inputs)?;
+    check_count!("output", outputs, 0, ProgramError);
+    Ok(())
 }
 
 /// Fill value of a masked kernel tile or memory access (i.e., [`tile_load`], [`masked_load`], [`masked_load_or`], and
@@ -822,11 +847,16 @@ where
 {
     let StaticReference { root, transforms, bindings, referent, .. } =
         StaticReference::new(reference, ReferenceAccessMode::Read)?;
-    let other = broadcast_scalar(context, other.into_scalar(referent.data_type())?, referent)?;
+    let other = other.into_scalar(referent.data_type())?;
+    validate_tile_shape(&referent)?;
+    let other = scalar_for_type(other, &referent)?;
+    let other = broadcast_scalar(context, other, referent)?;
     let operation = MaskedLoadOperation::new().with_transforms(transforms);
     let mut inputs = vec![root.clone(), mask.clone(), other];
     inputs.extend(bindings);
-    bind_one(context, operation, &inputs)
+    let mut outputs = context.bind(operation, vec![], &inputs)?;
+    check_count!("output", outputs, 1, ProgramError);
+    Ok(outputs.remove(0))
 }
 
 /// Stages a [`MaskedLoadOperation`] that loads the whole `reference` under a broadcast constant mask that selects every
@@ -858,11 +888,13 @@ where
     validate_tile_shape(&referent)?;
     let other = scalar_for_type(other.into_scalar(referent.data_type())?, &referent)?;
     let mask = full_mask(context, &referent)?;
-    let other = broadcast_prepared_scalar(context, other, referent)?;
+    let other = broadcast_scalar(context, other, referent)?;
     let operation = MaskedLoadOperation::new().with_transforms(transforms);
     let mut inputs = vec![root.clone(), mask, other];
     inputs.extend(bindings);
-    bind_one(context, operation, &inputs)
+    let mut outputs = context.bind(operation, vec![], &inputs)?;
+    check_count!("output", outputs, 1, ProgramError);
+    Ok(outputs.remove(0))
 }
 
 /// Stages a [`MaskedStoreOperation`] that writes the elements of `value` that `mask` selects into `reference` and
@@ -891,7 +923,9 @@ where
     let operation = MaskedStoreOperation::new().with_transforms(reference.transforms());
     let mut inputs = vec![reference.root().clone(), value.clone(), mask.clone()];
     inputs.extend(reference.bindings());
-    bind_none(context, operation, &inputs)
+    let outputs = context.bind(operation, vec![], &inputs)?;
+    check_count!("output", outputs, 0, ProgramError);
+    Ok(())
 }
 
 /// Stages a [`MaskedSwapOperation`] that replaces the elements of `reference` that `mask` selects with the
@@ -924,11 +958,16 @@ where
 {
     let StaticReference { root, transforms, bindings, referent, .. } =
         StaticReference::new(reference, ReferenceAccessMode::ReadWrite)?;
-    let other = broadcast_scalar(context, other.into_scalar(referent.data_type())?, referent)?;
+    let other = other.into_scalar(referent.data_type())?;
+    validate_tile_shape(&referent)?;
+    let other = scalar_for_type(other, &referent)?;
+    let other = broadcast_scalar(context, other, referent)?;
     let operation = MaskedSwapOperation::new().with_transforms(transforms);
     let mut inputs = vec![root.clone(), value.clone(), mask.clone(), other];
     inputs.extend(bindings);
-    bind_one(context, operation, &inputs)
+    let mut outputs = context.bind(operation, vec![], &inputs)?;
+    check_count!("output", outputs, 1, ProgramError);
+    Ok(outputs.remove(0))
 }
 
 /// Stages a [`MaskedAtomicAddUpdateOperation`] that atomically adds the elements of `value` that `mask` selects into
@@ -957,7 +996,9 @@ where
     let operation = MaskedAtomicAddUpdateOperation::new().with_transforms(reference.transforms());
     let mut inputs = vec![reference.root().clone(), value.clone(), mask.clone()];
     inputs.extend(reference.bindings());
-    bind_none(context, operation, &inputs)
+    let outputs = context.bind(operation, vec![], &inputs)?;
+    check_count!("output", outputs, 0, ProgramError);
+    Ok(())
 }
 
 /// Stages a [`WindowMaskOperation`] that returns which elements of the window of `reference` are valid for the current
@@ -976,7 +1017,9 @@ where
     let operation = WindowMaskOperation::new().with_transforms(reference.transforms());
     let mut inputs = vec![reference.root().clone()];
     inputs.extend(reference.bindings());
-    bind_one(context, operation, &inputs)
+    let mut outputs = context.bind(operation, vec![], &inputs)?;
+    check_count!("output", outputs, 1, ProgramError);
+    Ok(outputs.remove(0))
 }
 
 /// Adds `value` into the window of `reference` in program order. A window with [`BoundaryPolicy::InBounds`] uses a
@@ -1035,28 +1078,41 @@ where
         let mut inputs = Vec::with_capacity(2 + bindings.len());
         inputs.extend([reference.root().clone(), value]);
         inputs.extend(bindings);
-        return bind_none(context, operation, &inputs);
+        let outputs = context.bind(operation, vec![], &inputs)?;
+        check_count!("output", outputs, 0, ProgramError);
+        return Ok(());
     }
 
     let StaticReference { root, transforms, bindings, referent, .. } =
         StaticReference::new(reference, ReferenceAccessMode::ReadWrite)?;
     let mask = full_mask(context, &referent)?;
     let zero = ArrayIrOperation::<Array>::from(ArrayOperation::Zero(ZeroOperation::new(referent.clone())));
-    let zero = bind_one(context, zero, &[])?;
+    let mut outputs = context.bind(zero, vec![], &[])?;
+    check_count!("output", outputs, 1, ProgramError);
+    let zero = outputs.remove(0);
+
     let load = MaskedLoadOperation::new().with_transforms(transforms.clone());
     let mut inputs = Vec::with_capacity(3 + bindings.len());
     inputs.extend([root.clone(), mask, zero]);
     inputs.extend(bindings);
-    let current = bind_one(context, load, &inputs)?;
+    let mut outputs = context.bind(load, vec![], &inputs)?;
+    check_count!("output", outputs, 1, ProgramError);
+    let current = outputs.remove(0);
+
     let value = align_accumulation_value(context, &referent, value)?;
-    let sum = bind_one(context, ArrayIrOperation::from(ArrayOperation::Add(AddOperation::new())), &[current, value])?;
+    let add = ArrayIrOperation::from(ArrayOperation::Add(AddOperation::new()));
+    let mut outputs = context.bind(add, vec![], &[current, value])?;
+    check_count!("output", outputs, 1, ProgramError);
+    let sum = outputs.remove(0);
 
     // Reuse the resolved path and its bindings. The load takes [root, mask, other, ...bindings] and the store
     // takes [root, value, mask, ...bindings].
     let store = MaskedStoreOperation::new().with_transforms(transforms);
     inputs.swap(1, 2);
     inputs[1] = sum;
-    bind_none(context, store, &inputs)
+    let outputs = context.bind(store, vec![], &inputs)?;
+    check_count!("output", outputs, 0, ProgramError);
+    Ok(())
 }
 
 /// Stages a [`ScratchOperation`] that allocates logically uninitialized storage with the canonical element type of
@@ -1083,7 +1139,9 @@ where
         Err(KernelMemoryError::Program(error)) => return Err(error),
         Err(error) => return Err(ProgramError::custom(error)),
     };
-    bind_one(context, operation, &[])
+    let mut outputs = context.bind(operation, vec![], &[])?;
+    check_count!("output", outputs, 1, ProgramError);
+    Ok(outputs.remove(0))
 }
 
 /// Stages an [`AsyncCopyOperation`] that starts copying `source` into `destination` and returns its completion token,
@@ -1107,7 +1165,9 @@ where
     let mut inputs = vec![source.root().clone(), destination.root().clone()];
     inputs.extend(source.bindings());
     inputs.extend(destination.bindings());
-    bind_one(context, operation, &inputs)
+    let mut outputs = context.bind(operation, vec![], &inputs)?;
+    check_count!("output", outputs, 1, ProgramError);
+    Ok(outputs.remove(0))
 }
 
 /// Stages a [`WaitOperation`] that completes the [`async_copy`] that returned `token`, after which its destination is
@@ -1120,7 +1180,9 @@ pub fn wait<C: Context<Type = ArrayIrType>>(context: &C, token: &C::Value) -> Re
 where
     C::Operation: From<WaitOperation>,
 {
-    bind_none(context, WaitOperation, std::slice::from_ref(token))
+    let outputs = context.bind(WaitOperation, vec![], std::slice::from_ref(token))?;
+    check_count!("output", outputs, 0, ProgramError);
+    Ok(())
 }
 
 /// Compares the dimension `dimension` with the constant `constant` according to `direction` through a
@@ -1143,11 +1205,10 @@ where
     C::Operation: From<ArrayIrOperation<Array>>,
 {
     let constant = context.lift(ArrayIrValue::Dimension(DimensionValue::constant(constant)?))?;
-    bind_one(
-        context,
-        ArrayIrOperation::<Array>::Compare(CompareOperation::new(direction)),
-        &[dimension.clone(), constant],
-    )
+    let operation = ArrayIrOperation::<Array>::Compare(CompareOperation::new(direction));
+    let mut outputs = context.bind(operation, vec![], &[dimension.clone(), constant])?;
+    check_count!("output", outputs, 1, ProgramError);
+    Ok(outputs.remove(0))
 }
 
 /// Returns a [`ReferenceView`] of `reference` that selects one static range of elements per axis of its referent,
@@ -1310,7 +1371,9 @@ where
     let r#type = ArrayType::new_static(T::data_type(), shape);
     validate_tile_shape(&r#type)?;
     let operation = ArrayIrOperation::<Array>::from(ArrayOperation::Zero(ZeroOperation::new(r#type)));
-    bind_one(context, operation, &[])
+    let mut outputs = context.bind(operation, vec![], &[])?;
+    check_count!("output", outputs, 1, ProgramError);
+    Ok(outputs.remove(0))
 }
 
 /// Constructs a statically shaped tile of ones with the canonical element type of `T` through the ordinary
@@ -1330,7 +1393,9 @@ where
     let r#type = ArrayType::new_static(T::data_type(), shape);
     validate_tile_shape(&r#type)?;
     let operation = ArrayIrOperation::<Array>::from(ArrayOperation::One(OneOperation::new(r#type)));
-    bind_one(context, operation, &[])
+    let mut outputs = context.bind(operation, vec![], &[])?;
+    check_count!("output", outputs, 1, ProgramError);
+    Ok(outputs.remove(0))
 }
 
 /// Constructs a statically shaped tile whose elements all equal `value`, with the canonical element type of `T`. The
@@ -1349,7 +1414,11 @@ pub fn full<T: ArrayElement, C: Context<Type = ArrayIrType>>(
 where
     C::Operation: From<ArrayIrOperation<Array>>,
 {
-    broadcast_scalar(context, Array::scalar(value)?, ArrayType::new_static(T::data_type(), shape))
+    let value = Array::scalar(value)?;
+    let r#type = ArrayType::new_static(T::data_type(), shape);
+    validate_tile_shape(&r#type)?;
+    let value = scalar_for_type(value, &r#type)?;
+    broadcast_scalar(context, value, r#type)
 }
 
 /// Constructs a statically shaped tile with the canonical element type of `T` whose elements count up from zero along
@@ -1372,7 +1441,9 @@ where
     validate_tile_shape(&r#type)?;
     let operation = IotaOperation::new(r#type, axis)?;
     let operation = ArrayIrOperation::<Array>::from(ArrayOperation::Iota(operation));
-    bind_one(context, operation, &[])
+    let mut outputs = context.bind(operation, vec![], &[])?;
+    check_count!("output", outputs, 1, ProgramError);
+    Ok(outputs.remove(0))
 }
 
 /// Multiplies two rank-2 tiles through [`Dot::dot`] with [`DotDimensionNumbers::matmul`], retaining its data type,
@@ -1518,7 +1589,7 @@ impl KernelFill for ScalarLiteral {
 }
 
 /// Converts the unsuffixed scalar `literal` of an annotated kernel body to the element data type, memory placement,
-/// and rank-0 sharding metadata of `r#type`, the type of the other input of its operation, as [`broadcast_scalar`] does
+/// and rank-0 sharding metadata of `r#type`, the type of the other input of its operation, as [`scalar_for_type`] does
 /// for fill values. An integer literal takes any numeric element data type and a floating-point literal takes any
 /// floating-point or complex element data type. Every other `literal`, including one whose other input is not an
 /// array (e.g., a dimension), takes its default Rust type (i.e., `i32` or `f64`). The literal is converted to the
@@ -1555,9 +1626,9 @@ pub fn scalar_literal_for_type(literal: ScalarLiteral, r#type: &ArrayIrType) -> 
 /// the same value wherever it is written.
 ///
 ///   - An integer literal that takes an integer element data type keeps its exact value.
-///   - A literal that takes a floating-point or complex element data type is rounded once, to the nearest value of
-///     that format, as [`float_literal_for_data_type`] describes. An integer literal is not limited by any Rust
-///     integer type there, and an integer zero has no sign (i.e., `-0` is `0`, unlike `-0.0`).
+///   - A literal that takes a floating-point or complex element data type is rounded once to the nearest value of
+///     that format. Integer literals can exceed the range of Rust's integer types, and an integer zero has no sign
+///     (i.e., `-0` is `0`, unlike `-0.0`).
 ///   - Every other conversion (e.g., a floating-point literal that fills integer storage) converts the `f64` nearest to
 ///     the literal, like the same literal with an `f64` suffix.
 ///
@@ -1594,7 +1665,67 @@ pub fn scalar_literal_for_data_type(literal: ScalarLiteral, data_type: DataType)
         }
         ScalarLiteral::FloatingPoint(spelling) => spelling,
     };
-    Array::scalar(float_literal_for_data_type(spelling, data_type)?)?.converted_to(data_type)
+
+    let (is_negative, magnitude) = match spelling.strip_prefix('-') {
+        Some(magnitude) => (true, magnitude),
+        None => (false, spelling),
+    };
+
+    // Compare decimal magnitudes by the power of ten of their first significant digit and then by the digits
+    // themselves. Removing leading and trailing zeros makes equivalent spellings compare equal.
+    let decimal = |literal: &str| {
+        let (mantissa, exponent) = literal.split_once(['e', 'E']).unwrap_or((literal, "0"));
+        let (is_exponent_negative, exponent) = match exponent.strip_prefix('-') {
+            Some(exponent) => (true, exponent),
+            None => (false, exponent.strip_prefix('+').unwrap_or(exponent)),
+        };
+        let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+        let digits = format!("{integer}{fraction}");
+        let is_number = |digits: &str| !digits.is_empty() && digits.bytes().all(|digit| digit.is_ascii_digit());
+        if !is_number(&digits) || !is_number(exponent) {
+            return None;
+        }
+
+        let significant = digits.trim_start_matches('0');
+        let leading_zeros = digits.len() - significant.len();
+        let significant = significant.trim_end_matches('0');
+        if significant.is_empty() {
+            // Zero has no significant digit and precedes every other magnitude, whatever its exponent.
+            return Some((i128::MIN, String::new()));
+        }
+
+        // An exponent beyond the `i64` range saturates, which keeps its order relative to every finite `f64`, and
+        // the sum below cannot overflow an `i128`.
+        let exponent = i128::from(exponent.parse::<i64>().unwrap_or(i64::MAX));
+        let exponent = if is_exponent_negative { -exponent } else { exponent };
+        Some((exponent + integer.len() as i128 - leading_zeros as i128, significant.to_string()))
+    };
+
+    // Rounding to the nearest `f64` first can move a literal onto a midpoint of a narrower format. For example,
+    // `1.0000000596046448` would then round down to `1.0f32` instead of up to the next `f32`. Round an inexact
+    // intermediate to odd for these formats. With at least two fewer significand bits, neither a representable
+    // value nor a midpoint can have an odd `f64` significand, so the literal stays on the correct side of each.
+    let is_narrower_format = (data_type.is_floating_point() || data_type.is_complex())
+        && !matches!(data_type, DataType::F64 | DataType::C128);
+    let value = decimal(magnitude)
+        .and_then(|exact| {
+            let nearest = magnitude.parse::<f64>().ok()?;
+            let bits = nearest.to_bits();
+            if !is_narrower_format || !nearest.is_finite() || bits & 1 == 1 {
+                return Some(nearest);
+            }
+
+            // An `f64` has at most 767 significant decimal digits, so this spells `nearest` exactly. An even `nearest`
+            // that is inexact is replaced by its neighbor on the side of the literal, whose significand is odd.
+            Some(match exact.cmp(&decimal(&format!("{nearest:.800e}"))?) {
+                Ordering::Greater => f64::from_bits(bits + 1),
+                Ordering::Less => f64::from_bits(bits - 1),
+                Ordering::Equal => nearest,
+            })
+        })
+        .ok_or_else(|| TypeError::invalid(format!("invalid kernel floating-point literal `{spelling}`")))?;
+    let value = if is_negative { -value } else { value };
+    Array::scalar(value)?.converted_to(data_type)
 }
 
 /// A reference and its statically shaped view. Keep the transforms and their bindings together so each
@@ -1667,65 +1798,44 @@ impl TileIndex {
         if let Some(value) = scalar_limit {
             let scalar = context.lift(ArrayIrValue::Array(value))?;
             let compare = ArrayOperation::Compare(CompareOperation::new(ComparisonDirection::LessThan));
-            let below = bind_one(context, ArrayIrOperation::from(compare), &[index.clone(), scalar.clone()])?;
+            let mut outputs =
+                context.bind(ArrayIrOperation::from(compare), vec![], &[index.clone(), scalar.clone()])?;
+            check_count!("output", outputs, 1, ProgramError);
+            let below = outputs.remove(0);
+
             let select = ArrayIrOperation::from(ArrayOperation::Select(SelectOperation::new()));
-            dimension = bind_one(context, select, &[below, dimension, scalar])?;
+            let mut outputs = context.bind(select, vec![], &[below, dimension, scalar])?;
+            check_count!("output", outputs, 1, ProgramError);
+            dimension = outputs.remove(0);
         }
         if let Some(operation) = conversion {
-            dimension = bind_one(context, ArrayIrOperation::DimensionFromScalar(operation), &[dimension])?;
+            let mut outputs = context.bind(ArrayIrOperation::DimensionFromScalar(operation), vec![], &[dimension])?;
+            check_count!("output", outputs, 1, ProgramError);
+            dimension = outputs.remove(0);
         }
 
         let dimension_type = dimension.r#type();
-        let dimension_type = <&DimensionType>::try_from(dimension_type.as_ref())?;
+        let dimension_type = dimension_type.as_dimension_type()?;
         let dimension = if dimension_type.maximum_extent().is_some_and(|maximum| maximum <= limit) {
             dimension
         } else {
             let limit = DimensionValue::constant(limit)?;
             let operation = DimensionMinOperation::new(dimension_type, limit.r#type().as_ref())?;
             let limit = context.lift(ArrayIrValue::Dimension(limit))?;
-            bind_one(context, ArrayIrOperation::from(operation), &[dimension, limit])?
+            let mut outputs = context.bind(ArrayIrOperation::from(operation), vec![], &[dimension, limit])?;
+            check_count!("output", outputs, 1, ProgramError);
+            outputs.remove(0)
         };
+
         let scale_value = DimensionValue::constant(block)?;
         let dimension_type = dimension.r#type();
-        let dimension_type = <&DimensionType>::try_from(dimension_type.as_ref())?;
+        let dimension_type = dimension_type.as_dimension_type()?;
         let operation = DimensionMulOperation::new(dimension_type, scale_value.r#type().as_ref())?;
         let scale = context.lift(ArrayIrValue::Dimension(scale_value))?;
-        bind_one(context, ArrayIrOperation::from(operation), &[dimension, scale])
+        let mut outputs = context.bind(ArrayIrOperation::from(operation), vec![], &[dimension, scale])?;
+        check_count!("output", outputs, 1, ProgramError);
+        Ok(outputs.remove(0))
     }
-}
-
-/// Returns one zero start per axis of a whole array window, sharing the same constant across all axes.
-fn whole_array_starts(
-    builder: &mut ProgramBuilder<ArrayIrValue<Array>, ArrayIrOperation<Array>>,
-    rank: usize,
-) -> Result<Vec<AtomId>, ProgramError> {
-    if rank == 0 {
-        return Ok(vec![]);
-    }
-    let zero = builder.add_constant(ArrayIrValue::Dimension(DimensionValue::constant(0)?));
-    Ok(vec![zero; rank])
-}
-
-/// Validates the block rank, output count, and extents before lowering any index or start expressions.
-fn validate_window_shape(
-    array_rank: usize,
-    block_shape: &[usize],
-    expression_count: usize,
-) -> Result<(), BlockMappingError> {
-    let block_rank = block_shape.len();
-    if block_rank != array_rank {
-        return Err(BlockMappingError::RankMismatch { block_rank, array_rank });
-    }
-    BlockMapping::validate_block_shape(block_shape, expression_count)
-}
-
-/// Returns the dimension type of an atom of a mapping program, all of whose atoms are dimensions.
-fn atom_dimension_type(
-    builder: &ProgramBuilder<ArrayIrValue<Array>, ArrayIrOperation<Array>>,
-    atom: AtomId,
-) -> Result<DimensionType, TypeError> {
-    let r#type = builder.atoms()[atom.index()].r#type();
-    <&DimensionType>::try_from(r#type.as_ref()).cloned()
 }
 
 /// Validates the index conversions for all axes before any of them can leave an ordered assertion in the trace.
@@ -1827,29 +1937,9 @@ fn validate_tile_shape(r#type: &ArrayType) -> Result<(), ProgramError> {
     Ok(())
 }
 
-/// Stages an already converted rank-0 `value` (i.e., one produced by [`scalar_for_type`]) as a [`ConstantOperation`]
-/// and expands it to `r#type` with a [`BroadcastOperation`].
-fn broadcast_prepared_scalar<C: Context<Type = ArrayIrType>>(
-    context: &C,
-    value: Array,
-    r#type: ArrayType,
-) -> Result<C::Value, ProgramError>
-where
-    C::Operation: From<ArrayIrOperation<Array>>,
-{
-    let constant = ArrayIrOperation::<Array>::from(ArrayOperation::Constant(ConstantOperation::new(value)));
-    let constant = bind_one(context, constant, &[])?;
-    let broadcast =
-        ArrayIrOperation::<Array>::from(ArrayOperation::Broadcast(BroadcastOperation::new(r#type, Vec::new())));
-    bind_one(context, broadcast, &[constant])
-}
-
-/// Stages the rank-0 array `value` as a [`ConstantOperation`] and expands it to `r#type` with a [`BroadcastOperation`],
-/// whose canonical type rules check the data type and memory placement and keep the shape, layout, and sharding of
-/// `r#type`. The constant takes the element data type and memory placement of `r#type` and a rank-0 sharding with the
-/// mesh, reduced axes, and varying manual axes of `r#type`, while rejecting unreduced axes. Every element of the result
-/// has the exact encoding of the converted scalar. No host array of the shape of `r#type` is allocated, and an
-/// interpreter that materializes the result checks its storage size.
+/// Stages the rank-0 `value` prepared by [`scalar_for_type`] as a [`ConstantOperation`] and expands it to the validated
+/// tile type `r#type` with a [`BroadcastOperation`]. Broadcasting preserves the converted scalar's exact encoding and
+/// the tile's shape, layout, and sharding without allocating a host tile while tracing.
 fn broadcast_scalar<C: Context<Type = ArrayIrType>>(
     context: &C,
     value: Array,
@@ -1858,9 +1948,15 @@ fn broadcast_scalar<C: Context<Type = ArrayIrType>>(
 where
     C::Operation: From<ArrayIrOperation<Array>>,
 {
-    validate_tile_shape(&r#type)?;
-    let value = scalar_for_type(value, &r#type)?;
-    broadcast_prepared_scalar(context, value, r#type)
+    let constant = ArrayIrOperation::<Array>::from(ArrayOperation::Constant(ConstantOperation::new(value)));
+    let inputs = context.bind(constant, vec![], &[])?;
+    check_count!("output", inputs, 1, ProgramError);
+
+    let broadcast =
+        ArrayIrOperation::<Array>::from(ArrayOperation::Broadcast(BroadcastOperation::new(r#type, Vec::new())));
+    let mut outputs = context.bind(broadcast, vec![], &inputs)?;
+    check_count!("output", outputs, 1, ProgramError);
+    Ok(outputs.remove(0))
 }
 
 /// Stages an all-`true` Boolean mask compatible with `referent` for [`masked_load_or`] and [`accumulate`].
@@ -1878,7 +1974,10 @@ where
         .with_memory(referent.memory())
         .with_sharding(sharding)
         .map_err(TypeError::from)?;
-    broadcast_scalar(context, Array::scalar(true)?, mask_type)
+    let value = Array::scalar(true)?;
+    validate_tile_shape(&mask_type)?;
+    let value = scalar_for_type(value, &mask_type)?;
+    broadcast_scalar(context, value, mask_type)
 }
 
 /// Weakens `value` with [`ParallelVaryOperation`]s to carry any manual mesh axes of `referent` over which `value` is
@@ -1942,110 +2041,18 @@ where
             placed,
             (0..rank).collect(),
         )));
-        aligned = bind_one(context, operation, std::slice::from_ref(&aligned))?;
+        let mut outputs = context.bind(operation, vec![], std::slice::from_ref(&aligned))?;
+        check_count!("output", outputs, 1, ProgramError);
+        aligned = outputs.remove(0);
     }
     for axis in referent_sharding.varying_manual_axes().difference(&value_varying) {
         let operation =
             ArrayIrOperation::<Array>::from(ArrayOperation::ParallelVary(ParallelVaryOperation::new(axis.clone())));
-        aligned = bind_one(context, operation, std::slice::from_ref(&aligned))?;
+        let mut outputs = context.bind(operation, vec![], std::slice::from_ref(&aligned))?;
+        check_count!("output", outputs, 1, ProgramError);
+        aligned = outputs.remove(0);
     }
     Ok(aligned)
-}
-
-/// Binds a regionless operation and checks that it returned exactly one value.
-fn bind_one<C: Context>(
-    context: &C,
-    operation: impl Into<C::Operation>,
-    inputs: &[C::Value],
-) -> Result<C::Value, ProgramError> {
-    let mut outputs = context.bind(operation, vec![], inputs)?;
-    check_count!("output", outputs, 1, ProgramError);
-    Ok(outputs.remove(0))
-}
-
-/// Binds a regionless operation and checks that it returned no values.
-fn bind_none<C: Context>(
-    context: &C,
-    operation: impl Into<C::Operation>,
-    inputs: &[C::Value],
-) -> Result<(), ProgramError> {
-    let outputs = context.bind(operation, vec![], inputs)?;
-    check_count!("output", outputs, 0, ProgramError);
-    Ok(())
-}
-
-/// Returns the `f64` that stands for the decimal literal `spelling`, which may be negated, where it is converted to the
-/// element data type `data_type`, so that a literal that takes a floating-point format is rounded once to the nearest
-/// value of that format.
-///
-/// For `f64` and `c128` that is the `f64` nearest to the literal. Rounding to that value first would round a literal
-/// that takes a narrower floating-point or complex format twice, which changes its value when the first rounding lands
-/// on a midpoint between two values of that format (e.g., `1.0000000596046448` next to an `f32` array would become
-/// `1.0` instead of the next larger `f32`). For such a format the result is therefore rounded to odd. That is, an
-/// inexact result has an odd significand, which is never a midpoint or a value of a format with at least two fewer
-/// significand bits and which lies on the same side of each of them as the literal. Every other element data type
-/// (e.g., an integer one) converts the result as it converts any `f64`, so it takes the nearest `f64` as well, which
-/// is the value of the same literal with an `f64` suffix.
-///
-/// # Errors
-///
-/// Returns [`ProgramError::Type`] when `spelling` is not a decimal literal, which may have a fraction and an exponent.
-fn float_literal_for_data_type(spelling: &str, data_type: DataType) -> Result<f64, ProgramError> {
-    let (is_negative, magnitude) = match spelling.strip_prefix('-') {
-        Some(magnitude) => (true, magnitude),
-        None => (false, spelling),
-    };
-
-    // Compares decimal literals by the power of ten of their first significant digit and then by their significant
-    // digits, which order like the values that they spell once leading and trailing zeros are removed.
-    let decimal = |literal: &str| {
-        let (mantissa, exponent) = literal.split_once(['e', 'E']).unwrap_or((literal, "0"));
-        let (is_exponent_negative, exponent) = match exponent.strip_prefix('-') {
-            Some(exponent) => (true, exponent),
-            None => (false, exponent.strip_prefix('+').unwrap_or(exponent)),
-        };
-        let (integer, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-        let digits = format!("{integer}{fraction}");
-        let is_number = |digits: &str| !digits.is_empty() && digits.bytes().all(|digit| digit.is_ascii_digit());
-        if !is_number(&digits) || !is_number(exponent) {
-            return None;
-        }
-
-        let significant = digits.trim_start_matches('0');
-        let leading_zeros = digits.len() - significant.len();
-        let significant = significant.trim_end_matches('0');
-        if significant.is_empty() {
-            // Zero has no significant digit and precedes every other magnitude, whatever its exponent.
-            return Some((i128::MIN, String::new()));
-        }
-
-        // An exponent beyond the `i64` range saturates, which keeps its order relative to every finite `f64`, and
-        // the sum below cannot overflow an `i128`.
-        let exponent = i128::from(exponent.parse::<i64>().unwrap_or(i64::MAX));
-        let exponent = if is_exponent_negative { -exponent } else { exponent };
-        Some((exponent + integer.len() as i128 - leading_zeros as i128, significant.to_string()))
-    };
-
-    let is_narrower_format = (data_type.is_floating_point() || data_type.is_complex())
-        && !matches!(data_type, DataType::F64 | DataType::C128);
-    let value = decimal(magnitude)
-        .and_then(|exact| {
-            let nearest = magnitude.parse::<f64>().ok()?;
-            let bits = nearest.to_bits();
-            if !is_narrower_format || !nearest.is_finite() || bits & 1 == 1 {
-                return Some(nearest);
-            }
-
-            // An `f64` has at most 767 significant decimal digits, so this spells `nearest` exactly. An even `nearest`
-            // that is inexact is replaced by its neighbor on the side of the literal, whose significand is odd.
-            Some(match exact.cmp(&decimal(&format!("{nearest:.800e}"))?) {
-                Ordering::Greater => f64::from_bits(bits + 1),
-                Ordering::Less => f64::from_bits(bits - 1),
-                Ordering::Equal => nearest,
-            })
-        })
-        .ok_or_else(|| TypeError::invalid(format!("invalid kernel floating-point literal `{spelling}`")))?;
-    Ok(if is_negative { -value } else { value })
 }
 
 #[cfg(test)]
@@ -2539,28 +2546,28 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_kernel_call() {
+    fn test_kernel_definition_validate_for_staging() {
         let valid = filled_output_definition(vector_output_call());
         assert_eq!(valid.operation().effects().as_ref(), Effects::empty());
-        assert_eq!(validate_kernel_call(&valid), Ok(()));
+        assert_eq!(valid.validate_for_staging(), Ok(()));
 
         let unwritten = unwritten_output_definition();
         assert_eq!(unwritten.operation().effects().as_ref(), Effects::empty());
-        assert_eq!(validate_kernel_call(&unwritten), Err(KernelInitializationError::IncompleteBody { parameter: 0 }));
+        assert_eq!(unwritten.validate_for_staging(), Err(KernelInitializationError::IncompleteBody { parameter: 0 }));
     }
 
     #[test]
-    fn test_validate_kernel_call_dynamic_grid() {
+    fn test_kernel_definition_validate_for_staging_dynamic_grid() {
         let dynamic = filled_output_definition(dynamic_output_call());
         assert_eq!(
             dynamic.verify().unwrap_err(),
             KernelInitializationError::UnsupportedLaunch { boundary: "grid extents" },
         );
-        assert_eq!(validate_kernel_call(&dynamic), Ok(()));
+        assert_eq!(dynamic.validate_for_staging(), Ok(()));
     }
 
     #[test]
-    fn test_validate_kernel_call_scalar_prefetch() {
+    fn test_kernel_definition_validate_for_staging_scalar_prefetch() {
         let call = mapped_call(
             Grid::new(vec![GridAxis::parallel(1)]).unwrap(),
             vec![(
@@ -2584,11 +2591,11 @@ mod tests {
             prefetched.verify().unwrap_err(),
             KernelInitializationError::UnsupportedLaunch { boundary: "unspecialized scalar prefetch" },
         );
-        assert_eq!(validate_kernel_call(&prefetched), Ok(()));
+        assert_eq!(prefetched.validate_for_staging(), Ok(()));
     }
 
     #[test]
-    fn test_validate_kernel_call_rejects_unbounded_loop_on_dynamic_grid() {
+    fn test_kernel_definition_validate_for_staging_rejects_unbounded_loop_on_dynamic_grid() {
         // A dynamic launch can defer its grid checks, but the body must already have a bounded loop.
         let unbounded: KernelDefinition =
             KernelDefinition::trace(dynamic_output_call(), |(references, coordinates)| {
@@ -2613,7 +2620,7 @@ mod tests {
             &Effects::explicit(EffectClasses::single(EffectClass::OrderedAssertion)),
         );
         assert_eq!(
-            validate_kernel_call(&unbounded),
+            unbounded.validate_for_staging(),
             Err(KernelInitializationError::UnboundedLoop {
                 instruction: InstructionId::new(unbounded.body().entry_region_ref().id(), 0),
             }),
@@ -2621,7 +2628,7 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_kernel_call_qualification_limit() {
+    fn test_kernel_definition_validate_for_staging_qualification_limit() {
         let programs = DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS + 1;
         let enumerated = reversed_output_definition(programs);
         assert_eq!(
@@ -2631,7 +2638,7 @@ mod tests {
                 maximum: DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS,
             },
         );
-        assert_eq!(validate_kernel_call(&enumerated), Ok(()));
+        assert_eq!(enumerated.validate_for_staging(), Ok(()));
 
         // Increasing the consumer's budget exposes the failure that the staged assertion protects.
         assert_eq!(
@@ -6034,13 +6041,12 @@ mod tests {
             assert_eq!(scalar_literal_for_data_type(literal, DataType::I32).unwrap_err(), expected);
             assert_eq!(scalar_literal_for_data_type(literal, DataType::F32).unwrap_err(), expected);
         }
-        for spelling in ["nan", "inf", "1.5f32", "0x10", "", ".", "1e", "1e+-2", "0e1.5"] {
-            assert_eq!(
-                scalar_literal_for_data_type(ScalarLiteral::FloatingPoint(spelling), DataType::F32),
-                Err(ProgramError::Type(TypeError::invalid(format!(
-                    "invalid kernel floating-point literal `{spelling}`",
-                )))),
-            );
+        for spelling in ["nan", "inf", "1.5f32", "0x10", "", ".", "1e", "1e+-2", "0e1.5", "half"] {
+            let expected =
+                ProgramError::Type(TypeError::invalid(format!("invalid kernel floating-point literal `{spelling}`")));
+            let literal = ScalarLiteral::FloatingPoint(spelling);
+            assert_eq!(scalar_literal_for_data_type(literal, DataType::F32).unwrap_err(), expected);
+            assert_eq!(scalar_literal_for_data_type(literal, DataType::I64).unwrap_err(), expected);
         }
     }
 
@@ -6088,13 +6094,21 @@ mod tests {
         assert_scalar_literal(ScalarLiteral::FloatingPoint("-1.0000000596046448"), -next);
         assert_scalar_literal(ScalarLiteral::FloatingPoint("1.000000059604644775390625"), 1f32);
         assert_scalar_literal(ScalarLiteral::FloatingPoint("1.00000005960464477"), 1f32);
+
+        // Just below the next midpoint, rounding to the nearest `f64` first would round up instead.
+        let below = ScalarLiteral::FloatingPoint("1.0000001788139343");
+        assert_scalar_literal(below, next);
         assert_scalar_literal(above, Complex::new(next, 0f32));
+        assert_scalar_literal(below, Complex::new(next, 0f32));
         assert_scalar_literal(above, 1.0000000596046448f64);
+        assert_scalar_literal(below, Complex::new(1.0000001788139343f64, 0f64));
 
         assert_scalar_literal(ScalarLiteral::Integer("-3"), f16::from_bits(0xC200));
         assert_scalar_literal(ScalarLiteral::FloatingPoint("1.00048828125"), f16::from_bits(0x3C00));
         assert_scalar_literal(ScalarLiteral::FloatingPoint("1.00048828125000001"), f16::from_bits(0x3C01));
+        assert_scalar_literal(ScalarLiteral::FloatingPoint("1.00146484374999999"), f16::from_bits(0x3C01));
         assert_scalar_literal(ScalarLiteral::FloatingPoint("1.00390625000000001"), bf16::from_bits(0x3F81));
+        assert_scalar_literal(ScalarLiteral::FloatingPoint("1.01171874999999999"), bf16::from_bits(0x3F81));
     }
 
     #[test]
@@ -6113,31 +6127,12 @@ mod tests {
     fn test_scalar_literal_for_data_type_non_floating_targets() {
         // These conversions use the nearest `f64` before truncation, saturation or conversion to a Boolean.
         assert_scalar_literal(ScalarLiteral::FloatingPoint("9007199254740993.0"), 9_007_199_254_740_992i64);
+        assert_scalar_literal(ScalarLiteral::FloatingPoint("-9007199254740993.0"), -9_007_199_254_740_992i64);
+        assert_scalar_literal(ScalarLiteral::FloatingPoint("9007199254740993.0"), 9_007_199_254_740_992u64);
         assert_scalar_literal(ScalarLiteral::FloatingPoint("1.5"), 1i64);
         assert_scalar_literal(ScalarLiteral::FloatingPoint("-1.5"), -1i32);
         assert_scalar_literal(ScalarLiteral::FloatingPoint("300.0"), u8::MAX);
         assert_scalar_literal(ScalarLiteral::FloatingPoint("0.5"), true);
         assert_scalar_literal(ScalarLiteral::Integer("2"), true);
-    }
-
-    #[test]
-    fn test_float_literal_for_data_type() {
-        // For narrower destinations an inexact intermediate rounds to odd on either side of an even neighbor.
-        // Each of these decimal midpoints lies next to the same odd significand.
-        for data_type in [DataType::F32, DataType::C64, DataType::F16, DataType::BF16] {
-            assert_eq!(float_literal_for_data_type("9007199254740993.0", data_type), Ok(9_007_199_254_740_994.0));
-            assert_eq!(float_literal_for_data_type("9007199254740995.0", data_type), Ok(9_007_199_254_740_994.0));
-            assert_eq!(float_literal_for_data_type("9007199254740992.0", data_type), Ok(9_007_199_254_740_992.0));
-        }
-
-        for data_type in [DataType::F64, DataType::C128, DataType::I64, DataType::U64, DataType::Boolean] {
-            assert_eq!(float_literal_for_data_type("9007199254740993.0", data_type), Ok(9_007_199_254_740_992.0));
-            assert_eq!(float_literal_for_data_type("-9007199254740993.0", data_type), Ok(-9_007_199_254_740_992.0));
-        }
-        assert_eq!(float_literal_for_data_type("0.5", DataType::I64), Ok(0.5));
-        assert_eq!(
-            float_literal_for_data_type("half", DataType::I64),
-            Err(ProgramError::Type(TypeError::invalid("invalid kernel floating-point literal `half`"))),
-        );
     }
 }

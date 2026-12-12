@@ -289,7 +289,7 @@ pub use authoring::{
     KernelCall, KernelCallContext, KernelCallFamily, KernelFill, KernelReferenceTarget, MappingExpression,
     ParameterWindow, accumulate, async_copy, call_kernel_in, compare_dimension, dot, for_loop, full, iota, mapped_call,
     masked_atomic_accumulate, masked_load, masked_load_or, masked_store, masked_swap, ones, reference_slice, scratch,
-    tile_load, tile_store, validate_kernel_call, wait, whole_array_parameter, window_mask, zeros,
+    tile_load, tile_store, wait, whole_array_parameter, window_mask, zeros,
 };
 pub use calls::{
     KERNEL_CALL_OPERATION_NAME, KernelCallOperation, KernelCallOperationKey, KernelDefinition, KernelError,

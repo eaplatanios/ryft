@@ -371,9 +371,9 @@ impl Default for KernelDebugOptions {
 /// One attempted operation binding during host replay, which [`KernelDefinition::interpret_with_trace`],
 /// [`KernelDefinition::interpret_interleavings`], and [`KernelDefinition::interpret_random_interleavings`] record.
 /// Each entry precedes the operation's effects. If reference selection fails, the trace retains the attempted binding
-/// and the accesses whose views were resolved before the failure. Reference identities are numbered by first
-/// observation within this invocation, independent of the [`ReferenceId`]s of the process. Budget checks for
-/// region entries do not create operation entries.
+/// and the accesses whose views were resolved before the failure. The trace numbers storage roots in the order they
+/// first appear in recorded entries, starting at zero. Accesses and pending completion tokens share these numbers
+/// across grid points. Budget checks for region entries do not create operation entries.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct KernelTraceEntry {
     /// Logical program coordinate in the declared grid order.
@@ -388,8 +388,7 @@ pub struct KernelTraceEntry {
     /// Input reference accesses in the operation's declared effect order.
     accesses: Vec<KernelTraceAccess>,
 
-    /// Identities of the copies pending in this grid point's program before this operation starts, numbered within
-    /// this invocation in ascending order.
+    /// Sorted root numbers of the completion tokens pending at this grid point before the operation starts.
     pending_copies: Vec<usize>,
 }
 
@@ -418,8 +417,9 @@ impl KernelTraceEntry {
         &self.accesses
     }
 
-    /// Returns the identities of the copies pending in this grid point's program before this operation starts,
-    /// numbered within this invocation in ascending order.
+    /// Returns the root numbers of the completion tokens pending at this grid point before the operation starts,
+    /// in ascending order. For a successful wait, [`KernelTraceAccess::root`] on the consuming access identifies
+    /// the token that the wait removes from this list.
     #[inline]
     pub fn pending_copies(&self) -> &[usize] {
         &self.pending_copies
@@ -450,7 +450,7 @@ pub struct KernelTraceAccess {
     /// Exact canonical [`ReferenceAccessMode`].
     mode: ReferenceAccessMode,
 
-    /// Allocation number assigned on first observation during this invocation.
+    /// Allocation number assigned when this root first appears in the trace.
     root: usize,
 
     /// Canonical transform path from this allocation to the selected elements, rendered as the [`Display`] form of
@@ -472,7 +472,7 @@ impl KernelTraceAccess {
         self.mode
     }
 
-    /// Returns the allocation number assigned on first observation during this invocation.
+    /// Returns the allocation number assigned when this root first appears in the trace.
     #[inline]
     pub fn root(&self) -> usize {
         self.root
@@ -1352,7 +1352,7 @@ impl<Extension: Operation<Type = ArrayIrType>> KernelContext<Extension> {
     ) -> Result<(), ProgramError> {
         for (input_index, mode) in effects.reference_accesses() {
             let reference = &selected_references[&input_index];
-            if mode == ReferenceAccessMode::Consume {
+            if mode.is_consuming() {
                 self.validate_consumption_scope(reported_name, reference.id())?;
             }
             if mode != ReferenceAccessMode::Write {
@@ -1679,7 +1679,7 @@ where
 
                 for (input_index, mode) in effects.reference_accesses() {
                     let reference = &selected_references[&input_index];
-                    if mode == ReferenceAccessMode::Consume {
+                    if mode.is_consuming() {
                         self.retire_allocation(reference.id());
                     } else if mode != ReferenceAccessMode::Read {
                         self.mark_initialized(reference, None)?;
@@ -1837,15 +1837,21 @@ where
                 let mask_index = if matches!(operation, KernelOperation::MaskedLoad(_)) { 1 } else { 2 };
                 let ArrayIrValue::Array(mask) = &inputs[mask_index] else { unreachable!() };
                 let mut effective_mask = mask.elements::<bool>()?;
-                let mut adjusted_inputs = None;
+                let mut mask_changed = false;
                 if let Some(validity) = self.window_validity(reference)? {
                     for (requested, valid) in effective_mask.iter_mut().zip(validity.elements::<bool>()?) {
-                        *requested &= valid;
+                        if *requested && !valid {
+                            *requested = false;
+                            mask_changed = true;
+                        }
                     }
-                    let mut updated_inputs = inputs.to_vec();
-                    updated_inputs[mask_index] =
+                }
+
+                // Reuse the original inputs when the requested mask already excludes all padding.
+                let mut adjusted_inputs = Cow::Borrowed(inputs);
+                if mask_changed {
+                    adjusted_inputs.to_mut()[mask_index] =
                         ArrayIrValue::Array(Array::from_elements(mask.r#type().into_owned(), &effective_mask)?);
-                    adjusted_inputs = Some(updated_inputs);
                 }
 
                 self.validate_reservations(
@@ -1860,8 +1866,7 @@ where
                     self.validate_initialized(reported_name, reference, Some(&effective_mask))?;
                 }
 
-                let outputs =
-                    operation.interpret(&self.eager, &driver, adjusted_inputs.as_deref().unwrap_or(inputs))?;
+                let outputs = operation.interpret(&self.eager, &driver, &adjusted_inputs)?;
 
                 if !matches!(operation, KernelOperation::MaskedLoad(_)) {
                     self.mark_initialized(reference, Some(&effective_mask))?;
@@ -6607,7 +6612,7 @@ mod tests {
 
     #[test]
     fn test_kernel_definition_interpret_swap_on_masked_window_requires_unused_output() {
-        // A dead swap is a store, so it can initialize a masked output without reading its padding.
+        // A swap with an unused output lowers to a store, so it can initialize a masked tile without reading padding.
         let r#type = ArrayType::new_static(DataType::I32, [3]);
         let operation = parallel_vector_call(
             2,
@@ -6954,7 +6959,7 @@ mod tests {
                 "`{KERNEL_CALL_OPERATION_NAME}` input types do not match its logical signature",
             )))),
         );
-        assert!(trace.is_empty());
+        assert_eq!(trace, Vec::<KernelTraceEntry>::new());
     }
 
     #[test]
@@ -8277,19 +8282,30 @@ mod tests {
 
     #[test]
     fn test_kernel_context_replay_region_reclaims_extension_allocations() {
-        let context = test_context::<AllocationExtension>();
-        let reference = ArrayReference::new(Array::uninitialized(ArrayType::new_static(DataType::I32, [2])).unwrap());
-        let mut builder = TestBuilder::<AllocationExtension>::new();
-        let allocation = AllocationExtension::Allocate(Some(reference.clone()));
-        builder.add_instruction(KernelOperation::Extension(allocation), vec![], vec![], None).unwrap();
-        let program = builder.build::<Vec<TestValue>, Vec<TestValue>>(vec![], vec![], vec![]).unwrap();
+        for read_uninitialized in [false, true] {
+            let context = test_context::<AllocationExtension>();
+            let storage = Array::uninitialized(ArrayType::new_static(DataType::I32, [2])).unwrap();
+            let reference = ArrayReference::new(storage);
+            let mut builder = TestBuilder::<AllocationExtension>::new();
+            let allocate = KernelOperation::Extension(AllocationExtension::Allocate(Some(reference.clone())));
+            let local = builder.add_instruction(allocate, vec![], vec![], None).unwrap()[0];
+            let expected = if read_uninitialized {
+                builder.add_instruction(ReferenceReadOperation::new(), vec![], vec![local], None).unwrap();
+                Err(ProgramError::custom(KernelInterpretationError::UninitializedRead {
+                    operation: REFERENCE_READ_OPERATION_NAME,
+                }))
+            } else {
+                Ok(vec![])
+            };
+            let program = builder.build::<Vec<TestValue>, Vec<TestValue>>(vec![], vec![], vec![]).unwrap();
 
-        // An extension could return the same handle again, so the interpreter remembers its identity after cleanup.
-        assert_eq!(context.replay_region(program.entry_region_ref(), vec![], false), Ok(vec![]));
-        assert_eq!(reference.read(), Err(ProgramError::custom(ReferenceError::Frozen)));
-        assert!(context.state.initialization.borrow().is_empty());
-        assert!(context.state.region_allocations.borrow().is_empty());
-        assert_eq!(*context.state.seen_roots.borrow(), BTreeSet::from([reference.id()]));
+            // A later failure must still retire the storage. Keep the identity so the extension cannot reuse it.
+            assert_eq!(context.replay_region(program.entry_region_ref(), vec![], false), expected);
+            assert_eq!(reference.read(), Err(ProgramError::custom(ReferenceError::Frozen)));
+            assert!(context.state.initialization.borrow().is_empty());
+            assert!(context.state.region_allocations.borrow().is_empty());
+            assert_eq!(*context.state.seen_roots.borrow(), BTreeSet::from([reference.id()]));
+        }
     }
 
     #[test]
@@ -8621,7 +8637,7 @@ mod tests {
         let inputs = std::slice::from_ref(&tile);
         assert_eq!(
             context.bind(read_prefix.clone(), vec![], inputs),
-            Ok(vec![TestValue::Array(Array::vector(vec![10i32]).unwrap())])
+            Ok(vec![TestValue::Array(Array::vector(vec![10i32]).unwrap())]),
         );
         assert_eq!(
             context.bind(
@@ -8633,7 +8649,7 @@ mod tests {
         );
         assert_eq!(
             context.bind(read_prefix, vec![], inputs),
-            Ok(vec![TestValue::Array(Array::vector(vec![30i32]).unwrap())])
+            Ok(vec![TestValue::Array(Array::vector(vec![30i32]).unwrap())]),
         );
     }
 
@@ -9553,6 +9569,38 @@ mod tests {
     }
 
     #[test]
+    fn test_kernel_context_bind_extension_traces_pending_copies_by_root() {
+        let mut context = test_context::<InvariantExtension>();
+        let trace = Rc::new(RefCell::new(KernelTraceState::default()));
+        Rc::get_mut(&mut context.state).unwrap().trace = Some(trace.clone());
+
+        // Start the copies in reverse `ReferenceId` order so sorting by process identity would give the wrong trace.
+        let mut tokens = [completion_token(), completion_token()];
+        tokens.sort_by_key(|token| token.id());
+        let [second, first] = tokens;
+        for token in [&first, &second] {
+            let start = InvariantExtension::Asynchronous(TokenSource::Existing(token.clone()));
+            assert_eq!(bind_invariant(&context, start, &[]), Ok(vec![TestValue::Reference(token.clone())]));
+        }
+
+        // Complete the second copy first. Its token must appear in its own wait entry and disappear on the next bind.
+        for token in [&second, &first] {
+            let commit = InvariantExtension::Commit(CompletionAction::KeepLive);
+            let wait = InvariantExtension::Wait { action: CompletionAction::Freeze, publish: None };
+            assert_eq!(bind_invariant(&context, commit, &[token]), Ok(vec![]));
+            assert_eq!(bind_invariant(&context, wait, &[token]), Ok(vec![]));
+        }
+
+        let trace = trace.borrow();
+        assert_eq!(
+            trace.entries.iter().map(|entry| entry.pending_copies().to_vec()).collect::<Vec<_>>(),
+            vec![vec![], vec![0], vec![0, 1], vec![0, 1], vec![0], vec![0]],
+        );
+        assert_eq!(trace.entries[3].accesses()[0].root(), 1);
+        assert_eq!(trace.entries[5].accesses()[0].root(), 0);
+    }
+
+    #[test]
     fn test_kernel_context_bind_extension_requires_root_token() {
         let context = test_context::<InvariantExtension>();
         let token = completion_token();
@@ -10119,18 +10167,19 @@ mod tests {
             axis: 0,
             index: ArrayReferenceTransformIndex::Static(1),
         }]);
-        assert_eq!(
-            context.bind(
-                operation,
-                vec![],
-                &[
-                    TestValue::Reference(reference),
-                    TestValue::Array(Array::vector(vec![true, true]).unwrap()),
-                    TestValue::Array(Array::vector(vec![-1i32, -2]).unwrap()),
-                ],
-            ),
-            Ok(vec![TestValue::Array(Array::vector(vec![3i32, -2]).unwrap())]),
-        );
+        let fill = TestValue::Array(Array::vector(vec![-1i32, -2]).unwrap());
+
+        // Only the first element of the selected row is valid, whether or not the caller masks the padding.
+        for (mask, expected) in
+            [(vec![true, true], vec![3i32, -2]), (vec![true, false], vec![3, -2]), (vec![false, true], vec![-1, -2])]
+        {
+            let mask = TestValue::Array(Array::vector(mask).unwrap());
+            let inputs = [TestValue::Reference(reference.clone()), mask, fill.clone()];
+            assert_eq!(
+                context.bind(operation.clone(), vec![], &inputs),
+                Ok(vec![TestValue::Array(Array::vector(expected).unwrap())]),
+            );
+        }
     }
 
     #[test]

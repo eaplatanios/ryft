@@ -39,7 +39,7 @@
 //!
 //! The batched call and body are rebuilt through their canonical constructors. [`KernelDefinition::batched`] and
 //! [`KernelDefinition::batched_inputs`] call [`KernelDefinition::verify_with_limit`] on the result. Their unverified
-//! counterparts leave qualification to the caller so that staging can apply its usual [`validate_kernel_call`] policy.
+//! counterparts leave qualification to the caller so that staging can use [`KernelDefinition::validate_for_staging`].
 //!
 //! # Composition with Ordinary Batching
 //!
@@ -71,7 +71,6 @@ use ryft_core::{
     validated_reference_access_descriptors,
 };
 
-use crate::authoring::validate_kernel_call;
 use crate::calls::{KernelCallOperation, KernelDefinition, KernelError, KernelParameter};
 use crate::grids::{Grid, GridAxis};
 use crate::initialization::KernelInitializationError;
@@ -160,9 +159,9 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
     }
 
     /// Batches this definition like [`KernelDefinition::batched`] without verifying the batched definition. Callers
-    /// that stage the batched call use this function, because staging validates the call with [`validate_kernel_call`].
-    /// That validation leaves a qualification that may exceed the staging budget to the consumer of the call, so a
-    /// batch is accepted whenever its call is accepted when it is staged directly.
+    /// that stage the batched call use [`Self::validate_for_staging`] on the result so that the same validation applies
+    /// as when staging the call directly. If qualification exceeds the staging budget, that validation can defer it to
+    /// the consumer of the call.
     ///
     /// # Parameters
     ///
@@ -396,7 +395,7 @@ where
         let (definition, axes) = definition
             .batched_inputs_unverified(batch.inputs(), batch.explicit_batch_size())
             .and_then(|(definition, axes)| {
-                validate_kernel_call(&definition)?;
+                definition.validate_for_staging()?;
                 Ok((definition, axes))
             })
             .map_err(|error| match error {
@@ -2249,7 +2248,7 @@ mod tests {
         );
         let batched = definition.batched_unverified(2, &[Some(0)]).unwrap();
         assert!(batched.operation().effects().classes().contains(EffectClass::OrderedAssertion));
-        assert_eq!(validate_kernel_call(&batched), Ok(()));
+        assert_eq!(batched.validate_for_staging(), Ok(()));
         assert_eq!(batched.verify_with_limit(2 * programs).map(|_| ()), Ok(()));
     }
 
