@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use proc_macro2::TokenStream;
 use quote::quote;
+use ra_ap_rustc_lexer::{FrontmatterAllowed, TokenKind, tokenize};
 use sha2::{Digest, Sha256};
 use syn::parse::Parser;
 use syn::punctuated::Punctuated;
@@ -52,110 +53,78 @@ pub(super) fn sources_sha256(input: TokenStream, call_site: Option<&Path>) -> sy
 
 /// Returns the normalized source up to the first test module, retaining the original whitespace and comments.
 fn production_prefix(source: &str) -> &str {
-    /// Lexical context carried between lines so examples in comments and literals cannot truncate the digest.
-    #[derive(Copy, Clone)]
-    enum Context {
-        /// Rust source outside comments and literals.
-        Code,
-
-        /// A block comment and its nesting depth.
-        BlockComment(usize),
-
-        /// A quoted string with backslash escapes.
-        String,
-
-        /// A raw string and the number of hashes in its closing delimiter.
-        RawString(usize),
-    }
-
-    let mut context = Context::Code;
-    let mut before_test = None;
+    // Inputs can also be source fragments or version strings, so treat them as ordinary tokens without frontmatter.
+    // Token lengths are byte counts, which lets us slice the original source without reconstructing its formatting.
+    let mut tokens = tokenize(source, FrontmatterAllowed::No);
     let mut offset = 0;
-    for line in source.split_inclusive('\n') {
-        let text = line.strip_suffix('\n').unwrap_or(line);
+    let mut before_test = None;
+    while let Some(token) = tokens.next() {
+        let start = offset;
+        offset += token.len as usize;
 
-        // Remember the attribute's position because a test helper can precede production code.
-        if !matches!(context, Context::Code) {
+        // Only a `#` token can start an attribute. Markers inside comments and literals are part of those tokens.
+        if before_test.is_none() && token.kind != TokenKind::Pound {
+            continue;
+        }
+
+        // A whitespace token can span several blank lines and include indentation on the following line.
+        if token.kind == TokenKind::Whitespace && source[start..offset].bytes().all(|byte| byte == b'\n') {
+            continue;
+        }
+        if start > 0 && source.as_bytes()[start - 1] != b'\n' {
             before_test = None;
-        } else if text.starts_with("#[") {
-            if text == "#[cfg(test)]" || (text.starts_with("#[cfg(all(test,") && text.ends_with("))]")) {
-                before_test.get_or_insert(offset);
+            continue;
+        }
+
+        let remaining = &source[start..];
+        if let Some(prefix) = before_test {
+            if matches!(token.kind, TokenKind::LineComment { .. }) {
+                continue;
             }
-        } else if let Some(start) = before_test {
+
             // Match the supported visibility prefixes for both inline and external modules of any name.
             // Stop at the saved attribute so the digest excludes the entire test module declaration.
             if ["mod ", "pub mod ", "pub(crate) mod ", "pub(super) mod "]
                 .iter()
-                .any(|prefix| text.starts_with(prefix))
+                .any(|visibility| remaining.starts_with(visibility))
             {
-                return &source[..start];
-            }
-
-            if !text.is_empty() && !text.starts_with("//") {
-                before_test = None;
+                return &source[..prefix];
             }
         }
 
-        let bytes = text.as_bytes();
-        let mut index = 0;
-        let mut attribute_depth = 0;
-        while index < bytes.len() {
-            let remaining = &bytes[index..];
-            match (context, remaining) {
-                (Context::Code, [b'/', b'/', ..]) => break,
-                (Context::Code, [b'/', b'*', ..]) => {
-                    context = Context::BlockComment(1);
-                    index += 1;
-                }
-                (Context::BlockComment(depth), [b'/', b'*', ..]) => {
-                    context = Context::BlockComment(depth + 1);
-                    index += 1;
-                }
-                (Context::BlockComment(depth), [b'*', b'/', ..]) => {
-                    context = if depth == 1 { Context::Code } else { Context::BlockComment(depth - 1) };
-                    index += 1;
-                }
-                // A character or byte literal can contain a double quote.
-                (Context::Code, [b'\'', b'"', b'\'', ..]) => index += 2,
-                (Context::Code, [b'\'', b'\\', b'"', b'\'', ..]) => index += 3,
-                (Context::Code, [b'"', ..]) => {
-                    let hashes = bytes[..index].iter().rev().take_while(|&&byte| byte == b'#').count();
-                    context = if bytes[..index - hashes].ends_with(b"r") {
-                        Context::RawString(hashes)
-                    } else {
-                        Context::String
-                    };
-                }
-                (Context::String, [b'\\', ..]) => index += 1,
-                (Context::String, [b'"', ..]) => context = Context::Code,
-                (Context::RawString(hashes), [b'"', rest @ ..]) => {
-                    if rest.len() >= hashes && rest[..hashes].iter().all(|&byte| byte == b'#') {
-                        context = Context::Code;
-                        index += hashes;
-                    }
-                }
-                (Context::Code, [b'[', ..]) if before_test.is_some() => {
-                    // A single-line attribute can contain nested brackets. Code after its outer bracket belongs
-                    // to the annotated item and prevents a later module from being mistaken for that item.
-                    attribute_depth += 1
-                }
-                (Context::Code, [b']', ..]) if attribute_depth > 0 => {
-                    attribute_depth -= 1;
-                    if attribute_depth == 0 && remaining.len() > 1 {
-                        before_test = None;
-                    }
-                }
+        if !remaining.starts_with("#[") {
+            before_test = None;
+            continue;
+        }
+        let Some((line, _)) = remaining.split_once('\n') else { break };
+
+        // Save the first test attribute until we know whether it applies to a module or a helper.
+        if line == "#[cfg(test)]" || (line.starts_with("#[cfg(all(test,") && line.ends_with("))]")) {
+            before_test.get_or_insert(start);
+        } else if before_test.is_none() {
+            continue;
+        }
+
+        // An intervening attribute must occupy a single line. Count nested brackets so a helper following the
+        // outer bracket on the same line cannot make an unrelated module look like the test module.
+        let end = start + line.len();
+        let mut depth = 0;
+        for token in tokens.by_ref() {
+            offset += token.len as usize;
+            match token.kind {
+                TokenKind::OpenBracket => depth += 1,
+                TokenKind::CloseBracket => depth -= 1,
                 _ => {}
             }
 
-            index += 1;
+            if depth == 0 || offset >= end {
+                break;
+            }
         }
 
-        if attribute_depth > 0 {
+        if depth != 0 || offset != end {
             before_test = None;
         }
-
-        offset += line.len();
     }
 
     source
@@ -264,6 +233,28 @@ mod tests {
         assert_eq!(production_prefix("#[cfg(test)]\nmod tests {}\n"), "");
         assert_eq!(production_prefix("#[cfg(all(test, unix))]\npub mod tests {}\n"), "");
         assert_eq!(production_prefix("#[cfg(test)]\npub(super) mod tests;\n"), "");
+    }
+
+    #[test]
+    fn test_production_prefix_attribute_brackets() {
+        // Brackets inside literals and comments do not close the attribute. A multibyte character before the
+        // attribute makes the byte offset differ from the character count.
+        let source = indoc! {r#"
+            const PI: char = 'π';
+            #[cfg(test)]
+            #[example([']', '['], "]", /* ] */ 1)]
+            mod checks {}
+        "#};
+        assert_eq!(production_prefix(source), "const PI: char = 'π';\n");
+
+        // A multi-line attribute breaks the sequence even if a module follows its closing bracket.
+        assert_production_prefix("#[cfg(test)]\n#[allow(\n    dead_code\n)]\nmod adapter {}\n");
+    }
+
+    #[test]
+    fn test_production_prefix_indentation() {
+        assert_production_prefix("    #[cfg(test)]\nmod adapter {}\n");
+        assert_production_prefix("#[cfg(test)]\n\n    mod adapter {}\n");
     }
 
     #[test]
