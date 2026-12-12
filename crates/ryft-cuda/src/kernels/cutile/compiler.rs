@@ -26,9 +26,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use ryft_kernels::{
-    KernelAdmissionError, KernelCompilationError, KernelCompiler, KernelSchedule, NoKernelExtension, VerifiedKernel,
-};
+use ryft_kernels::{KernelCompilationError, KernelCompiler, KernelSchedule, NoKernelExtension, VerifiedKernel};
 use sha2::{Digest, Sha256};
 
 use crate::kernels::cutile::{
@@ -144,6 +142,26 @@ impl Compiler {
             return Err(Error::Invalid { message: "`tileiras` executable path must not be empty".into() });
         }
         Ok(())
+    }
+
+    /// Checks that the compiler can start a new invocation and returns its deadline before lowering begins.
+    fn validate_invocation(&self, options: &Options) -> Result<Instant, Error> {
+        if self.configuration.is_some() {
+            return Err(Error::Invalid {
+                message: "recorded compiler configuration cannot admit or compile kernels".into(),
+            });
+        }
+        if self.cancellation.load(Ordering::Acquire) {
+            return Err(Error::Tool {
+                reason: "cancelled before launch".into(),
+                stdout: String::new(),
+                stderr: String::new(),
+            });
+        }
+        self.validate_path()?;
+        Instant::now()
+            .checked_add(options.process_timeout())
+            .ok_or_else(|| Error::Invalid { message: "process timeout overflows host clock".into() })
     }
 
     /// Digests `path` in bounded chunks without starting any process, honoring caller cancellation and `deadline`
@@ -440,25 +458,9 @@ impl KernelCompiler for Compiler {
         options: &Options,
         schedule: &KernelSchedule,
     ) -> Result<(), KernelCompilationError<Error>> {
-        if self.configuration.is_some() {
-            return Err(classify(Error::Invalid {
-                message: "recorded compiler configuration cannot admit or compile kernels".into(),
-            }));
-        }
-        if self.cancellation.load(Ordering::Acquire) {
-            return Err(classify(Error::Tool {
-                reason: "cancelled before launch".into(),
-                stdout: String::new(),
-                stderr: String::new(),
-            }));
-        }
-        self.validate_path().map_err(classify)?;
-        let deadline = Instant::now()
-            .checked_add(options.process_timeout())
-            .ok_or_else(|| Error::Invalid { message: "process timeout overflows host clock".into() })
-            .map_err(classify)?;
-        lowering::lower(kernel, *target, options, schedule).map_err(classify)?;
-        self.versions(options, deadline).map_err(classify)?;
+        let deadline = self.validate_invocation(options)?;
+        lowering::lower(kernel, *target, options, schedule)?;
+        self.versions(options, deadline)?;
         Ok(())
     }
 
@@ -468,7 +470,7 @@ impl KernelCompiler for Compiler {
         options: &Options,
         schedule: &KernelSchedule,
     ) -> Result<Vec<u8>, KernelCompilationError<Error>> {
-        self.key(*target, options, schedule).map_err(classify)
+        self.key(*target, options, schedule).map_err(KernelCompilationError::from)
     }
 
     fn compile(
@@ -478,25 +480,9 @@ impl KernelCompiler for Compiler {
         options: &Options,
         schedule: &KernelSchedule,
     ) -> Result<CompiledKernel, KernelCompilationError<Error>> {
-        if self.configuration.is_some() {
-            return Err(classify(Error::Invalid {
-                message: "recorded compiler configuration cannot admit or compile kernels".into(),
-            }));
-        }
-        if self.cancellation.load(Ordering::Acquire) {
-            return Err(classify(Error::Tool {
-                reason: "cancelled before launch".into(),
-                stdout: String::new(),
-                stderr: String::new(),
-            }));
-        }
-        self.validate_path().map_err(classify)?;
-        let deadline = Instant::now()
-            .checked_add(options.process_timeout())
-            .ok_or_else(|| Error::Invalid { message: "process timeout overflows host clock".into() })
-            .map_err(classify)?;
-        let lowered = lowering::lower(kernel, *target, options, schedule).map_err(classify)?;
-        let semantic_key = kernel.definition().semantic_key().map_err(Error::from).map_err(classify)?;
+        let deadline = self.validate_invocation(options)?;
+        let lowered = lowering::lower(kernel, *target, options, schedule)?;
+        let semantic_key = kernel.definition().semantic_key().map_err(Error::from)?;
         let execute = || -> Result<CompiledKernel, Error> {
             let (versions, pinned) = self.versions(options, deadline)?;
             let configuration_key =
@@ -538,7 +524,7 @@ impl KernelCompiler for Compiler {
                 stderr,
             })
         };
-        execute().map_err(classify)
+        execute().map_err(KernelCompilationError::from)
     }
 
     fn admit_and_compile(
@@ -549,6 +535,22 @@ impl KernelCompiler for Compiler {
         schedule: &KernelSchedule,
     ) -> Result<CompiledKernel, KernelCompilationError<Error>> {
         self.compile(kernel, target, options, schedule)
+    }
+}
+
+impl From<Error> for KernelCompilationError<Error> {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Unsupported { operation, reason } => {
+                Self::unsupported("ryft_cuda::kernels::cutile", operation, reason, "cuTile lowering")
+            }
+            Error::Unavailable { path, source } => {
+                Self::Unavailable { message: format!("`{}`: {source}", path.display()) }
+            }
+            Error::MissingDependency { message } => Self::Unavailable { message },
+            Error::Incompatible { message } => Self::Incompatible { message },
+            error => Self::Compiler(error),
+        }
     }
 }
 
@@ -770,20 +772,6 @@ fn read_output_file(directory: &Path, name: &str, limit: usize) -> Result<Vec<u8
         return Err(Error::Artifact { message: format!("`{name}` exceeds its {limit} byte limit") });
     }
     Ok(bytes)
-}
-
-/// Retains the shared compiler error categories and all tool-specific diagnostics.
-fn classify(error: Error) -> KernelCompilationError<Error> {
-    let admission = match error {
-        Error::Unsupported { operation, reason } => KernelAdmissionError::Unsupported { operation, reason },
-        Error::Unavailable { path, source } => {
-            KernelAdmissionError::Unavailable { message: format!("`{}`: {source}", path.display()) }
-        }
-        Error::MissingDependency { message } => KernelAdmissionError::Unavailable { message },
-        Error::Incompatible { message } => KernelAdmissionError::Incompatible { message },
-        error => return KernelCompilationError::Compiler(error),
-    };
-    admission.into_compilation_error("ryft_cuda::kernels::cutile", "cuTile lowering")
 }
 
 #[cfg(test)]
@@ -1743,6 +1731,35 @@ printf 'compiled fixture'"#,
         ));
     }
 
+    #[test]
+    fn test_kernel_compilation_error_from() {
+        let error = KernelCompilationError::from(Error::Unsupported { operation: "parameter", reason: "shape".into() });
+        assert!(matches!(
+            error,
+            KernelCompilationError::Unsupported { owner, operation: "parameter", requested, capability }
+                if owner == "ryft_cuda::kernels::cutile" && requested == "shape" && capability == "cuTile lowering",
+        ));
+        assert!(matches!(
+            KernelCompilationError::from(Error::Unavailable {
+                path: PathBuf::from("/missing/tileiras"),
+                source: io::Error::new(io::ErrorKind::NotFound, "missing"),
+            }),
+            KernelCompilationError::Unavailable { message } if message == "`/missing/tileiras`: missing",
+        ));
+        assert!(matches!(
+            KernelCompilationError::from(Error::MissingDependency { message: "absent".into() }),
+            KernelCompilationError::Unavailable { message } if message == "absent",
+        ));
+        assert!(matches!(
+            KernelCompilationError::from(Error::Incompatible { message: "version".into() }),
+            KernelCompilationError::Incompatible { message } if message == "version",
+        ));
+        assert!(matches!(
+            KernelCompilationError::from(Error::Invalid { message: "path".into() }),
+            KernelCompilationError::Compiler(Error::Invalid { message }) if message == "path",
+        ));
+    }
+
     #[cfg(unix)]
     #[test]
     fn test_terminate_group_rejects_invalid_pids() {
@@ -1802,35 +1819,6 @@ printf 'compiled fixture'"#,
         assert!(matches!(
             read_output_file(&directory, "missing.bin", 16),
             Err(Error::Artifact { message }) if message.starts_with("cannot open `missing.bin`: "),
-        ));
-    }
-
-    #[test]
-    fn test_classify() {
-        let error = classify(Error::Unsupported { operation: "parameter", reason: "shape".into() });
-        assert!(matches!(
-            error,
-            KernelCompilationError::Unsupported { owner, operation: "parameter", requested, capability }
-                if owner == "ryft_cuda::kernels::cutile" && requested == "shape" && capability == "cuTile lowering",
-        ));
-        assert!(matches!(
-            classify(Error::Unavailable {
-                path: PathBuf::from("/missing/tileiras"),
-                source: io::Error::new(io::ErrorKind::NotFound, "missing"),
-            }),
-            KernelCompilationError::Unavailable { message } if message == "`/missing/tileiras`: missing",
-        ));
-        assert!(matches!(
-            classify(Error::MissingDependency { message: "absent".into() }),
-            KernelCompilationError::Unavailable { message } if message == "absent",
-        ));
-        assert!(matches!(
-            classify(Error::Incompatible { message: "version".into() }),
-            KernelCompilationError::Incompatible { message } if message == "version",
-        ));
-        assert!(matches!(
-            classify(Error::Invalid { message: "path".into() }),
-            KernelCompilationError::Compiler(Error::Invalid { message }) if message == "path",
         ));
     }
 }

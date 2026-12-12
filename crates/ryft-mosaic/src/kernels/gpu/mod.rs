@@ -36,8 +36,7 @@
 
 use ryft_core::{ArrayType, ProgramError, TypeError};
 use ryft_kernels::{
-    KernelAdmissionError, KernelCompilationError, KernelCompiler, KernelExtension, KernelSchedule, VerifiedKernel,
-    lowering_sources_sha256,
+    KernelCompilationError, KernelCompiler, KernelExtension, KernelSchedule, VerifiedKernel, lowering_sources_sha256,
 };
 use ryft_mlir::{Context, Module};
 use sha2::{Digest, Sha256};
@@ -318,6 +317,11 @@ impl CompiledKernel {
 
 /// Stateless compiler for admitted portable kernels and exact Mosaic GPU extensions.
 ///
+/// The adapter reports unsupported semantics as [`KernelCompilationError::Unsupported`]. Other failures, such as an
+/// invalid configuration or a shared-memory limit violation, retain their concrete [`Error`] in
+/// [`KernelCompilationError::Compiler`]. The adapter starts no external tool and checks no installed version, so it
+/// never reports an unavailable or incompatible compiler.
+///
 /// The configuration key identifies the pinned native sources, the target, the options, the effective schedule
 /// parameters (i.e., pipeline stages and scratch budget), and a SHA-256 digest of the non-test Rust sources of this
 /// adapter. Any non-test edit to those files, including a formatting or documentation edit, therefore changes the key
@@ -352,7 +356,8 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
         options: &Options,
         schedule: &KernelSchedule,
     ) -> Result<(), KernelCompilationError<Error>> {
-        lowering::validate(kernel, target, options, schedule).map(|_| ()).map_err(classify)
+        lowering::validate(kernel, target, options, schedule)?;
+        Ok(())
     }
 
     fn configuration_key(
@@ -386,20 +391,17 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
         schedule: &KernelSchedule,
     ) -> Result<CompiledKernel, KernelCompilationError<Error>> {
         let context = Context::new();
-        let result = (|| {
-            let (module, argument_types, parameter_slots, shared_memory_bytes) =
-                lowering::module(&context, kernel, target, options, schedule)?;
-            let bytes = lowering::serialize(&module)?;
-            Ok(CompiledKernel {
-                hash: Sha256::digest(&bytes).into(),
-                module: bytes,
-                target: target.clone(),
-                argument_types,
-                parameter_slots,
-                shared_memory_bytes,
-            })
-        })();
-        result.map_err(classify)
+        let (module, argument_types, parameter_slots, shared_memory_bytes) =
+            lowering::module(&context, kernel, target, options, schedule)?;
+        let bytes = lowering::serialize(&module)?;
+        Ok(CompiledKernel {
+            hash: Sha256::digest(&bytes).into(),
+            module: bytes,
+            target: target.clone(),
+            argument_types,
+            parameter_slots,
+            shared_memory_bytes,
+        })
     }
 
     fn admit_and_compile(
@@ -415,15 +417,14 @@ impl<Extension: KernelExtension + Into<GpuOperation>> KernelCompiler<Extension> 
     }
 }
 
-/// Reports a valid kernel whose semantics this adapter cannot lower as [`KernelCompilationError::Unsupported`] and
-/// retains every other failure (e.g., an invalid configuration or an exceeded shared-memory limit) as a
-/// [`KernelCompilationError::Compiler`] error with its concrete diagnostic. The adapter starts no external tool and
-/// checks no installed version, so it never reports an unavailable or incompatible compiler.
-fn classify(error: Error) -> KernelCompilationError<Error> {
-    match error {
-        Error::Unsupported { operation, reason } => KernelAdmissionError::Unsupported { operation, reason }
-            .into_compilation_error("ryft_mosaic::kernels::gpu", "Mosaic GPU lowering"),
-        error => KernelCompilationError::Compiler(error),
+impl From<Error> for KernelCompilationError<Error> {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Unsupported { operation, reason } => {
+                Self::unsupported("ryft_mosaic::kernels::gpu", operation, reason, "Mosaic GPU lowering")
+            }
+            error => Self::Compiler(error),
+        }
     }
 }
 
@@ -888,5 +889,20 @@ mod tests {
         assert_eq!(output.argument_types(), &[ArrayType::scalar(DataType::I32), ArrayType::scalar(DataType::I32)]);
         assert_eq!(output.parameter_slots(), &[2]);
         assert_eq!(output.hash(), &<[u8; 32]>::from(Sha256::digest(output.module())));
+    }
+
+    #[test]
+    fn test_kernel_compilation_error_from() {
+        assert!(matches!(
+            KernelCompilationError::from(Error::Unsupported { operation: "dot", reason: "precision".into() }),
+            KernelCompilationError::Unsupported { owner, operation: "dot", requested, capability }
+                if owner == "ryft_mosaic::kernels::gpu"
+                    && requested == "precision"
+                    && capability == "Mosaic GPU lowering"
+        ));
+        assert!(matches!(
+            KernelCompilationError::from(Error::Synchronization { message: "missing barrier".into() }),
+            KernelCompilationError::Compiler(Error::Synchronization { message }) if message == "missing barrier"
+        ));
     }
 }

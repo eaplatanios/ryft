@@ -8,8 +8,7 @@ use ryft_cuda::{
     CudaArtifactFormat, CudaKernelAbi, CudaKernelArtifact, CudaKernelLaunchDimensions, CudaKernelParameterType,
 };
 use ryft_kernels::{
-    KERNEL_CALL_OPERATION_NAME, KernelAdmissionError, KernelCompilationError, KernelCompiler, KernelSchedule,
-    VerifiedKernel,
+    KERNEL_CALL_OPERATION_NAME, KernelCompilationError, KernelCompiler, KernelSchedule, VerifiedKernel,
 };
 use ryft_mlir::{Context, StringRef};
 use ryft_rocm::{RocmKernelArtifact, RocmKernelLaunchDimensions};
@@ -271,14 +270,14 @@ impl KernelCompiler for Compiler {
         options: &Options,
         schedule: &KernelSchedule,
     ) -> Result<(), KernelCompilationError<Error>> {
-        target.validate().map_err(classify)?;
-        Self::validate_boundary(kernel, target).map_err(classify)?;
+        target.validate()?;
+        Self::validate_boundary(kernel, target)?;
         if self.cancellation.load(Ordering::Acquire) {
-            return Err(classify(Error::Cancelled));
+            return Err(Error::Cancelled.into());
         }
         let context = Context::new();
-        lowering::lower(&context, kernel, options, schedule).map_err(classify)?;
-        self.key(target, options, schedule).map_err(classify)?;
+        lowering::lower(&context, kernel, options, schedule)?;
+        self.key(target, options, schedule)?;
         Ok(())
     }
 
@@ -288,7 +287,7 @@ impl KernelCompiler for Compiler {
         options: &Options,
         schedule: &KernelSchedule,
     ) -> Result<Vec<u8>, KernelCompilationError<Error>> {
-        self.key(target, options, schedule).map_err(classify)
+        self.key(target, options, schedule).map_err(KernelCompilationError::from)
     }
 
     fn compile(
@@ -415,7 +414,20 @@ impl KernelCompiler for Compiler {
                 diagnostics,
             })
         };
-        compile().map_err(classify)
+        compile().map_err(KernelCompilationError::from)
+    }
+}
+
+impl From<Error> for KernelCompilationError<Error> {
+    fn from(error: Error) -> Self {
+        match error {
+            Error::Unavailable { message } => Self::Unavailable { message },
+            Error::IncompatibleVersions => Self::Incompatible { message: error.to_string() },
+            Error::Unsupported { operation, reason } => {
+                Self::unsupported("ryft_triton::kernels", operation, reason, "direct Triton lowering")
+            }
+            error => Self::Compiler(error),
+        }
     }
 }
 
@@ -432,17 +444,6 @@ unsafe fn copy_native_bytes(pointer: *const u8, size: usize, maximum: usize) -> 
         return Ok(Vec::new());
     }
     Ok(unsafe { std::slice::from_raw_parts(pointer, size) }.to_vec())
-}
-
-/// Preserves canonical admission categories and concrete native diagnostics.
-fn classify(error: Error) -> KernelCompilationError<Error> {
-    let admission = match error {
-        Error::Unavailable { message } => KernelAdmissionError::Unavailable { message },
-        Error::IncompatibleVersions => KernelAdmissionError::Incompatible { message: error.to_string() },
-        Error::Unsupported { operation, reason } => KernelAdmissionError::Unsupported { operation, reason },
-        error => return KernelCompilationError::Compiler(error),
-    };
-    admission.into_compilation_error("ryft_triton::kernels", "direct Triton lowering")
 }
 
 /// Tokenizes PTX declarations while excluding comments and quoted strings from ABI inspection.
@@ -795,11 +796,7 @@ mod tests {
         for field in ["xla", "jax", "triton"] {
             let mut changed = versions.clone();
             changed[field] = json!("a77e7c793abc0d0c923a9afb275058e2fe57a198");
-            assert!(matches!(
-                Compiler::validate_versions(&changed, &target).map_err(classify),
-                Err(KernelCompilationError::Incompatible { message })
-                    if message == "compiler installation differs from the qualified source and toolchain contract"
-            ));
+            assert!(matches!(Compiler::validate_versions(&changed, &target), Err(Error::IncompatibleVersions)));
         }
     }
 
@@ -1037,6 +1034,28 @@ mod tests {
             };
             assert_eq!(message, expected);
         }
+    }
+
+    #[test]
+    fn test_kernel_compilation_error_from() {
+        assert!(matches!(
+            KernelCompilationError::from(Error::Unavailable { message: "target missing".into() }),
+            KernelCompilationError::Unavailable { message } if message == "target missing"
+        ));
+        assert!(matches!(
+            KernelCompilationError::from(Error::IncompatibleVersions),
+            KernelCompilationError::Incompatible { message }
+                if message == "compiler installation differs from the qualified source and toolchain contract"
+        ));
+        assert!(matches!(
+            KernelCompilationError::from(Error::Unsupported { operation: "dot", reason: "precision".into() }),
+            KernelCompilationError::Unsupported { owner, operation: "dot", requested, capability }
+                if owner == "ryft_triton::kernels" && requested == "precision" && capability == "direct Triton lowering"
+        ));
+        assert!(matches!(
+            KernelCompilationError::from(Error::Compilation { message: "native diagnostic".into() }),
+            KernelCompilationError::Compiler(Error::Compilation { message }) if message == "native diagnostic"
+        ));
     }
 
     #[test]

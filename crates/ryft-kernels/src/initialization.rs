@@ -149,6 +149,7 @@
 //! window covers it. The coverage of the body is not analyzed, so no carry case is enumerated and no read needs to be
 //! initialized.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::mem::{replace, take};
 use std::ops::Range;
@@ -157,9 +158,9 @@ use thiserror::Error;
 
 use ryft_core::{
     Array, ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArraySliceAxis, ArrayType,
-    Atom, AtomId, ComparisonDirection, DataType, Dimension, DimensionOperation, DimensionValue, InstructionId,
-    Operation, ProgramError, ReferenceAccessMode, ReferenceEffect, ReferenceRoot, ReferenceType, ReferenceViewOverlap,
-    RegionId, RegionRef, Type, Typed, TypedProgram, ValueId,
+    Atom, AtomId, ComparisonDirection, DataType, Dimension, DimensionOperation, DimensionValue, Instruction,
+    InstructionId, Operation, ProgramError, ReferenceAccessMode, ReferenceAccessOperation, ReferenceEffect,
+    ReferenceRoot, ReferenceType, ReferenceViewOverlap, RegionId, RegionRef, Type, Typed, TypedProgram, ValueId,
 };
 
 use crate::calls::{KernelCallOperation, KernelError, KernelParameter};
@@ -405,7 +406,7 @@ impl<Extension: KernelExtension> RegionRefKernelInitializationExtension
 
             let mut initialization =
                 Initialization::new(&references, &extensions, states, addressing_by_root, zero_coordinates, true);
-            initialization.region(self, &BTreeMap::new())?;
+            initialization.analyze_region(self, &BTreeMap::new())?;
 
             for (parameter, declaration) in call.parameters().iter().enumerate() {
                 let root = ReferenceRoot::RegionInput { region: self.id(), input_index: parameter };
@@ -651,6 +652,9 @@ pub(crate) fn slice_axes_overlap(first: &[ArraySliceAxis], second: &[ArraySliceA
 /// Validated memory timing and reference accesses of one extension instruction, in declaration order.
 type ExtensionDeclaration = (KernelExtensionMemorySemantics, Vec<(usize, ReferenceAccessMode)>);
 
+/// Maps the reference inputs of one region attachment to the roots they denote in the enclosing invocation.
+type ReferenceBindings = BTreeMap<ReferenceRoot, ReferenceRoot>;
+
 /// Ordered coverage state, keyed by canonical roots after substituting the inputs of each particular attachment.
 struct Initialization<'o> {
     /// Canonical access and view analysis of the whole closure of the body.
@@ -680,7 +684,7 @@ struct Initialization<'o> {
 
     /// Attachments checked independently of incoming coverage. Each pass has its own set, so protocol checks
     /// never suppress the checks of local scratch reads in untaken branches.
-    checked_attachments: BTreeSet<(RegionId, BTreeMap<ReferenceRoot, ReferenceRoot>, BTreeMap<ValueId, ValueId>)>,
+    checked_attachments: BTreeSet<(RegionId, ReferenceBindings, BTreeMap<ValueId, ValueId>)>,
 
     /// Whether to check definite initialization and collect unmasked accesses in addition to copy protocols.
     check_coverage: bool,
@@ -714,10 +718,10 @@ impl<'o> Initialization<'o> {
     /// Visits instructions in execution order, in which releases retire allocations and joins retain definite coverage.
     /// Copies that are pending when the region is entered stay pending throughout it, and every copy that the region
     /// starts must complete in it, so the pending copies on exit are exactly those on entry.
-    fn region<Extension: KernelExtension>(
+    fn analyze_region<Extension: KernelExtension>(
         &mut self,
         region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
-        bindings: &BTreeMap<ReferenceRoot, ReferenceRoot>,
+        bindings: &ReferenceBindings,
     ) -> Result<(), KernelInitializationError> {
         // The structural pass has no incoming coverage to distinguish. The caller already rejected any transitive
         // conflict with its pending copies, and this region must complete all its own copies.
@@ -735,7 +739,7 @@ impl<'o> Initialization<'o> {
             if !self.pending_copies.is_empty() {
                 // An attached region can run while a copy is pending only if it leaves the token and the reserved
                 // storage alone. Transitive accesses identify whole roots. Direct accesses retain their selections,
-                // so `Self::accesses` can check just the elements they touch.
+                // so `Self::analyze_accesses` can check just the elements they touch.
                 if !instruction.regions().is_empty()
                     && let Some(access) = analysis.transitive_access(instruction_id)
                     && access.roots().any(|root| {
@@ -781,9 +785,24 @@ impl<'o> Initialization<'o> {
             match instruction.operation() {
                 KernelOperation::Portable(operation) => {
                     if !instruction.regions().is_empty() {
+                        // Conditions and loops each attach two regions. Resolve both sets of inputs in one pass,
+                        // keyed by attachment position because even a shared region can have distinct arguments.
+                        let mut nested_bindings = [ReferenceBindings::new(), ReferenceBindings::new()];
+                        for binding in
+                            analysis.region_input_bindings().iter().filter(|b| b.instruction() == instruction_id)
+                        {
+                            let local = analysis.root_of(binding.input()).unwrap();
+                            let root = bindings.get(&binding.root()).copied().unwrap_or(binding.root());
+                            nested_bindings[binding.region_index()].insert(local, root);
+                        }
+
                         match operation {
-                            ArrayIrOperation::Condition(_) => self.condition(region, instruction_id, bindings)?,
-                            ArrayIrOperation::While(_) => self.while_loop(region, instruction_id, bindings)?,
+                            ArrayIrOperation::Condition(_) => {
+                                self.analyze_condition(region, instruction_id, &nested_bindings)?
+                            }
+                            ArrayIrOperation::While(_) => {
+                                self.analyze_while(region, instruction_id, &nested_bindings)?
+                            }
                             _ => unreachable!("validated by validate_kernel_structure"),
                         }
                         continue;
@@ -801,7 +820,7 @@ impl<'o> Initialization<'o> {
                         self.addressing_by_root.insert(root, addressing);
                     }
 
-                    self.accesses(region, instruction_id, bindings, None, false)?;
+                    self.analyze_accesses(region, instruction_id, bindings, None, false)?;
                 }
                 KernelOperation::Call(_) => unreachable!("validated by validate_kernel_structure"),
                 KernelOperation::Scratch(operation) => {
@@ -810,26 +829,36 @@ impl<'o> Initialization<'o> {
                     self.addressing_by_root.insert(root, ArrayAddressing::new(operation.referent().clone())?);
                 }
                 KernelOperation::TileLoad(_) => {
-                    self.accesses(region, instruction_id, bindings, None, false)?;
+                    self.analyze_accesses(region, instruction_id, bindings, None, false)?;
                 }
                 KernelOperation::TileStore(_) => {
                     // Dynamically positioned tile stores may write any window within their destination view, so they
                     // check liveness and pending copy reservations across that view without establishing coverage for
                     // the whole view.
-                    self.accesses(region, instruction_id, bindings, None, true)?;
+                    self.analyze_accesses(region, instruction_id, bindings, None, true)?;
                 }
                 KernelOperation::AsyncCopy(_) => {
-                    let (source, source_axes) =
-                        self.selection(instruction_id, 0, ValueId::new(region.id(), instruction.inputs()[0]), bindings);
-                    let (destination, destination_axes) =
-                        self.selection(instruction_id, 1, ValueId::new(region.id(), instruction.inputs()[1]), bindings);
+                    let (source, source_axes) = self.reference_selection(
+                        instruction_id,
+                        0,
+                        ValueId::new(region.id(), instruction.inputs()[0]),
+                        bindings,
+                    );
+
+                    let (destination, destination_axes) = self.reference_selection(
+                        instruction_id,
+                        1,
+                        ValueId::new(region.id(), instruction.inputs()[1]),
+                        bindings,
+                    );
+
                     let reservations = vec![
                         (source, source_axes, ReferenceAccessMode::Read),
                         (destination, destination_axes, ReferenceAccessMode::Write),
                     ];
 
                     self.validate_disjoint_reservations(instruction_id, &reservations)?;
-                    self.accesses(region, instruction_id, bindings, None, true)?;
+                    self.analyze_accesses(region, instruction_id, bindings, None, true)?;
 
                     let token = ReferenceRoot::Allocation { instruction: instruction_id, output_index: 0 };
                     self.pending_copies
@@ -843,15 +872,15 @@ impl<'o> Initialization<'o> {
                     let value = ValueId::new(region.id(), instruction.inputs()[0]);
                     let original = analysis.root_of(value).unwrap();
                     let token = bindings.get(&original).copied().unwrap_or(original);
-                    self.complete(instruction_id, value, token, None, false)?;
+                    self.complete_copy(instruction_id, value, token, None, false)?;
                 }
                 KernelOperation::MaskedLoad(_) => {
-                    self.accesses(region, instruction_id, bindings, Some(instruction.inputs()[1]), false)?;
+                    self.analyze_accesses(region, instruction_id, bindings, Some(instruction.inputs()[1]), false)?;
                 }
                 KernelOperation::MaskedStore(_)
                 | KernelOperation::MaskedSwap(_)
                 | KernelOperation::MaskedAtomicAddUpdate(_) => {
-                    self.accesses(region, instruction_id, bindings, Some(instruction.inputs()[2]), false)?;
+                    self.analyze_accesses(region, instruction_id, bindings, Some(instruction.inputs()[2]), false)?;
                 }
                 KernelOperation::WindowMask(_) => {
                     // Window validity accesses no storage, so it reads no uninitialized element, never conflicts with
@@ -862,7 +891,7 @@ impl<'o> Initialization<'o> {
                     self.states.get(&root).unwrap();
                 }
                 KernelOperation::Extension(_) => {
-                    self.extension(region, instruction_id, bindings)?;
+                    self.analyze_extension(region, instruction_id, bindings)?;
                 }
             }
         }
@@ -875,49 +904,72 @@ impl<'o> Initialization<'o> {
         Ok(())
     }
 
-    // TODO(eaplatanios): Review from here onwards.
-
-    /// Checks both branches in attachment order. A known predicate credits only its selected branch. Otherwise
+    /// Checks both branches in attachment order. A known predicate credits only its selected branch. Otherwise,
     /// both branches start from the same coverage and only their intersection survives the condition.
-    fn condition<Extension: KernelExtension>(
+    fn analyze_condition<Extension: KernelExtension>(
         &mut self,
         region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
         instruction_id: InstructionId,
-        bindings: &BTreeMap<ReferenceRoot, ReferenceRoot>,
+        bindings: &[ReferenceBindings; 2],
     ) -> Result<(), KernelInitializationError> {
         let instruction = &region.instructions()[instruction_id.index()];
 
         // The true branch is attached first.
-        let taken = self.known_predicate(region, instruction.inputs()[0]).map(|known| usize::from(!known));
+        let taken = self.known_coordinate_predicate(region, instruction.inputs()[0]).map(|known| usize::from(!known));
         let mut first_branch = None;
         for (position, &nested) in instruction.regions().iter().enumerate() {
             let branch = region.with_id(nested)?;
-            let branch_bindings = self.bindings(instruction_id, position, bindings);
+            let branch_bindings = &bindings[position];
             let mut values = self.value_bindings.clone();
             for (&input, &argument) in branch.input_ids().iter().zip(&instruction.inputs()[1..]) {
-                let origin = self.resolve_value(ValueId::new(region.id(), argument));
+                let argument = ValueId::new(region.id(), argument);
+                let origin = self.value_bindings.get(&argument).copied().unwrap_or(argument);
                 values.insert(ValueId::new(nested, input), origin);
             }
 
+            // An untaken branch can still contain invalid scratch reads or copy protocols. Its checks are independent
+            // of incoming coverage, but a different alias or forwarded mask can change the result.
+            let untaken = taken.is_some_and(|taken| taken != position);
+            if untaken && !self.checked_attachments.insert((nested, branch_bindings.clone(), values.clone())) {
+                continue;
+            }
+
             let saved_values = replace(&mut self.value_bindings, values);
-            if taken.is_some_and(|taken| taken != position) {
-                self.untaken_branch(branch, &branch_bindings)?;
+            if untaken {
+                // Treat entering roots as initialized and forget the coordinates that ruled out this branch.
+                // Local allocations still start with their usual coverage. Discard the branch's writes and window
+                // requirements before returning to the path that actually executes.
+                let saved_states = take(&mut self.states);
+                let saved_zero_coordinates = take(&mut self.zero_coordinates);
+                let saved_unmasked_count = self.unmasked_accesses.len();
+
+                #[allow(clippy::single_range_in_vec_init)]
+                for &root in saved_states.keys() {
+                    let count = self.addressing_by_root[&root].element_count();
+                    self.states.insert(root, if count == 0 { vec![] } else { vec![0..count] });
+                }
+
+                self.analyze_region(branch, branch_bindings)?;
+                self.states = saved_states;
+                self.zero_coordinates = saved_zero_coordinates;
+                self.unmasked_accesses.truncate(saved_unmasked_count);
             } else {
                 // Only an unknown predicate needs a second copy of the entering coverage.
                 let entering = (taken.is_none() && position == 0).then(|| self.states.clone());
-                self.region(branch, &branch_bindings)?;
+                self.analyze_region(branch, branch_bindings)?;
                 if let Some(entering) = entering {
                     first_branch = Some(replace(&mut self.states, entering));
                 }
             }
+
             self.value_bindings = saved_values;
         }
 
         // Each branch leaves pending copies as it found them, so only coverage needs a join.
         if let Some(mut first) = first_branch {
             for (root, ranges) in &mut first {
-                // Both branches have sorted, disjoint intervals. Advance past a second-branch interval once
-                // it cannot overlap any later first-branch interval. An absent root contributes no coverage.
+                // Both branches have sorted, disjoint intervals. Advance past a second-branch interval once it cannot
+                // overlap any later first-branch interval. An absent root contributes no coverage.
                 let mut second = self.states.get(root).into_iter().flatten().peekable();
                 let mut intersection = Vec::new();
                 for left in ranges.iter() {
@@ -925,63 +977,44 @@ impl<'o> Initialization<'o> {
                         if right.start >= left.end {
                             break;
                         }
+
                         if right.end > left.start {
                             intersection.push(left.start.max(right.start)..left.end.min(right.end));
                         }
+
                         if right.end > left.end {
                             break;
                         }
+
                         second.next();
                     }
                 }
+
                 *ranges = intersection;
             }
+
             self.states = first;
         }
+
         Ok(())
     }
 
-    /// Checks local scratch and copy protocols even when the current carry case rules out a branch. Give its
-    /// entering roots complete coverage and discard any writes and window requirements when it returns.
-    fn untaken_branch<Extension: KernelExtension>(
-        &mut self,
-        branch: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
-        bindings: &BTreeMap<ReferenceRoot, ReferenceRoot>,
-    ) -> Result<(), KernelInitializationError> {
-        if !self.checked_attachments.insert((branch.id(), bindings.clone(), self.value_bindings.clone())) {
-            return Ok(());
-        }
-
-        let saved_states = take(&mut self.states);
-        let saved_zero_coordinates = take(&mut self.zero_coordinates);
-        let saved_unmasked_count = self.unmasked_accesses.len();
-        #[allow(clippy::single_range_in_vec_init)]
-        for &root in saved_states.keys() {
-            let count = self.addressing_by_root[&root].element_count();
-            self.states.insert(root, if count == 0 { vec![] } else { vec![0..count] });
-        }
-        self.region(branch, bindings)?;
-        self.states = saved_states;
-        self.zero_coordinates = saved_zero_coordinates;
-        self.unmasked_accesses.truncate(saved_unmasked_count);
-        Ok(())
-    }
-
-    /// Checks the first condition and one iteration. Entering roots cannot be consumed, stores only add coverage,
-    /// and local allocations reset at each region entry. Reads are checked before writes, so validating the first
-    /// iteration suffices for later iterations too. Only the condition's writes are guaranteed after the loop,
-    /// because the body can execute zero times.
-    fn while_loop<Extension: KernelExtension>(
+    /// Checks the first condition and one iteration. Entering roots cannot be consumed, stores only add coverage, and
+    /// local allocations reset at each region entry. Reads are checked before writes, so validating the first iteration
+    /// suffices for later iterations too. Only the condition's writes are guaranteed after the loop, because the body
+    /// can execute zero times.
+    fn analyze_while<Extension: KernelExtension>(
         &mut self,
         region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
         instruction_id: InstructionId,
-        bindings: &BTreeMap<ReferenceRoot, ReferenceRoot>,
+        bindings: &[ReferenceBindings; 2],
     ) -> Result<(), KernelInitializationError> {
         let instruction = &region.instructions()[instruction_id.index()];
-        let condition_region = region.with_id(instruction.regions()[0]).unwrap();
-        let body_region = region.with_id(instruction.regions()[1]).unwrap();
-        // Each sibling gets only its own invariant inputs. Either region can also be
-        // attached inside the other, with different arguments at that attachment.
+        let condition_region = region.with_id(instruction.regions()[0])?;
+        let body_region = region.with_id(instruction.regions()[1])?;
+
+        // Either region can be attached inside the other with different arguments. Forward invariant inputs
+        // independently so that an attachment only sees the bindings of its own ancestors.
         let mut condition_values = self.value_bindings.clone();
         let mut body_values = self.value_bindings.clone();
         let mut passthrough = BTreeMap::new();
@@ -995,7 +1028,8 @@ impl<'o> Initialization<'o> {
                 )
                 || body_region.atoms()[body_input.index()].r#type().is_reference();
             if is_invariant {
-                let origin = self.resolve_value(ValueId::new(region.id(), caller_input));
+                let argument = ValueId::new(region.id(), caller_input);
+                let origin = self.value_bindings.get(&argument).copied().unwrap_or(argument);
                 let condition_input = condition_region.input_ids()[input_index];
                 condition_values.insert(ValueId::new(condition_region.id(), condition_input), origin);
                 body_values.insert(ValueId::new(body_region.id(), body_input), origin);
@@ -1003,52 +1037,27 @@ impl<'o> Initialization<'o> {
         }
 
         let saved_values = replace(&mut self.value_bindings, condition_values);
-        let condition_bindings = self.bindings(instruction_id, 0, bindings);
-        self.region(condition_region, &condition_bindings)?;
+        self.analyze_region(condition_region, &bindings[0])?;
         let condition_state = self.states.clone();
         self.value_bindings = body_values;
-        let body_bindings = self.bindings(instruction_id, 1, bindings);
-        self.region(body_region, &body_bindings)?;
+        self.analyze_region(body_region, &bindings[1])?;
         self.value_bindings = saved_values;
         self.states = condition_state;
+
         Ok(())
     }
 
-    /// Resolves `value` through any enclosing condition or loop-invariant input bindings to its origin [`ValueId`].
-    #[inline]
-    fn resolve_value(&self, value: ValueId) -> ValueId {
-        self.value_bindings.get(&value).copied().unwrap_or(value)
-    }
-
-    /// Resolves only this particular region attachment, keeping shared regions' callers independent.
-    fn bindings(
-        &self,
-        instruction_id: InstructionId,
-        region_index: usize,
-        parent: &BTreeMap<ReferenceRoot, ReferenceRoot>,
-    ) -> BTreeMap<ReferenceRoot, ReferenceRoot> {
-        self.references
-            .analysis()
-            .analysis()
-            .region_input_bindings()
-            .iter()
-            .filter(|binding| binding.instruction() == instruction_id && binding.region_index() == region_index)
-            .map(|binding| {
-                let local = self.references.analysis().analysis().root_of(binding.input()).unwrap();
-                (local, parent.get(&binding.root()).copied().unwrap_or(binding.root()))
-            })
-            .collect()
-    }
+    // TODO(eaplatanios): Review from here onwards.
 
     /// Resolves a reference input to its canonical allocation and the root coordinate slice axes that its path selects,
     /// which are [`None`] when the path has a dynamic or otherwise unsupported transform. Such a selection may select
     /// any element of its root.
-    fn selection(
+    fn reference_selection(
         &self,
         instruction_id: InstructionId,
         input_index: usize,
         value: ValueId,
-        bindings: &BTreeMap<ReferenceRoot, ReferenceRoot>,
+        bindings: &ReferenceBindings,
     ) -> (ReferenceRoot, Option<Vec<ArraySliceAxis>>) {
         let original = self.references.analysis().analysis().root_of(value).unwrap();
         let root = bindings.get(&original).copied().unwrap_or(original);
@@ -1059,20 +1068,6 @@ impl<'o> Initialization<'o> {
             .unwrap()
             .root_slice_axes(self.addressing_by_root[&root].r#type());
         (root, axes)
-    }
-
-    /// Returns the root coordinate slice axes that select every element of `root`, which stand in for a selection that
-    /// is not statically known.
-    fn whole(&self, root: ReferenceRoot) -> Vec<ArraySliceAxis> {
-        // Every recorded root type is addressable, so its shape is static.
-        self.addressing_by_root[&root]
-            .r#type()
-            .static_shape()
-            .unwrap()
-            .dimensions()
-            .iter()
-            .map(|&extent| ArraySliceAxis::new(0, extent, 1))
-            .collect()
     }
 
     /// Rejects asynchronous reservations of one instruction whose views of the same root overlap unless both are reads.
@@ -1088,11 +1083,15 @@ impl<'o> Initialization<'o> {
                 {
                     continue;
                 }
-                // A selection that is not statically known may select any element, so it overlaps every non-empty
-                // selection of the same root.
-                let first_axes = first_axes.clone().unwrap_or_else(|| self.whole(*first_root));
-                let second_axes = second_axes.clone().unwrap_or_else(|| self.whole(*second_root));
-                if slice_axes_overlap(&first_axes, &second_axes) {
+
+                // An unknown selection can touch any element of its root. It cannot overlap an empty view,
+                // and two unknown selections cannot overlap if their shared root has no elements.
+                let overlap = match (first_axes, second_axes) {
+                    (Some(first), Some(second)) => slice_axes_overlap(first, second),
+                    (Some(axes), None) | (None, Some(axes)) => axes.iter().all(|axis| axis.size() != 0),
+                    (None, None) => self.addressing_by_root[first_root].element_count() != 0,
+                };
+                if overlap {
                     return Err(KernelInitializationError::OverlappingCopy { instruction: instruction_id });
                 }
             }
@@ -1102,7 +1101,7 @@ impl<'o> Initialization<'o> {
 
     /// Rejects ending `root` while a pending copy reserves any view of it, including an empty one, because the wait of
     /// that copy publishes its writes into the root.
-    fn validate_unreserved(
+    fn validate_unreserved_root(
         &self,
         root: ReferenceRoot,
         instruction_id: InstructionId,
@@ -1119,7 +1118,7 @@ impl<'o> Initialization<'o> {
 
     /// Rejects accesses to pending destinations and mutations of pending sources, including through masked views. A
     /// reservation whose selection is not statically known reserves its whole root.
-    fn validate_reservations(
+    fn validate_access_against_reservations(
         &self,
         root: ReferenceRoot,
         range: &Range<usize>,
@@ -1129,18 +1128,20 @@ impl<'o> Initialization<'o> {
         let addressing = &self.addressing_by_root[&root];
         for (&token, copy) in &self.pending_copies {
             for (reserved_root, axes, reserved_mode) in &copy.accesses {
-                let conflicts = *reserved_mode != ReferenceAccessMode::Read || mode != ReferenceAccessMode::Read;
-                if *reserved_root == root && conflicts {
-                    let axes = axes.clone().unwrap_or_else(|| self.whole(root));
-                    if addressing
-                        .logical_element_ranges(&axes)?
-                        .any(|reserved| range.start < reserved.end && reserved.start < range.end)
-                    {
-                        return Err(KernelInitializationError::PendingCopyAccess {
-                            instruction: instruction_id,
-                            token,
-                        });
-                    }
+                if *reserved_root != root
+                    || (*reserved_mode == ReferenceAccessMode::Read && mode == ReferenceAccessMode::Read)
+                {
+                    continue;
+                }
+
+                let overlap = match axes {
+                    Some(axes) => addressing
+                        .logical_element_ranges(axes)?
+                        .any(|reserved| range.start < reserved.end && reserved.start < range.end),
+                    None => !range.is_empty(),
+                };
+                if overlap {
+                    return Err(KernelInitializationError::PendingCopyAccess { instruction: instruction_id, token });
                 }
             }
         }
@@ -1155,8 +1156,9 @@ impl<'o> Initialization<'o> {
         region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
         mask: AtomId,
     ) -> Result<Option<KnownBooleanMask>, KernelInitializationError> {
-        let resolved = self.resolve_value(ValueId::new(region.id(), mask));
-        let target_region = region.with_id(resolved.region()).unwrap();
+        let mask = ValueId::new(region.id(), mask);
+        let resolved = self.value_bindings.get(&mask).copied().unwrap_or(mask);
+        let target_region = region.with_id(resolved.region())?;
         let atom = resolved.atom();
         if let Atom::Constant(ArrayIrValue::Array(array)) = &target_region.atoms()[atom.index()] {
             return if array.r#type().data_type() == DataType::Boolean {
@@ -1229,12 +1231,13 @@ impl<'o> Initialization<'o> {
     /// Returns the value of `predicate` when it resolves, including through forwarded region inputs and logical `not`,
     /// to a dimension comparison between a grid coordinate that is zero in this analysis case and a dimension constant,
     /// and [`None`] for every other predicate.
-    fn known_predicate<Extension: KernelExtension>(
+    fn known_coordinate_predicate<Extension: KernelExtension>(
         &self,
         region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
         predicate: AtomId,
     ) -> Option<bool> {
-        let resolved = self.resolve_value(ValueId::new(region.id(), predicate));
+        let predicate = ValueId::new(region.id(), predicate);
+        let resolved = self.value_bindings.get(&predicate).copied().unwrap_or(predicate);
         let target_region = region.with_id(resolved.region()).unwrap();
         let instruction =
             target_region.instructions().iter().find(|instruction| instruction.outputs() == [resolved.atom()])?;
@@ -1244,17 +1247,18 @@ impl<'o> Initialization<'o> {
                 let [input] = *instruction.inputs() else {
                     return None;
                 };
-                self.known_predicate(target_region, input).map(|value| !value)
+                self.known_coordinate_predicate(target_region, input).map(|value| !value)
             }
             KernelOperation::Portable(ArrayIrOperation::Compare(operation)) => {
                 let [left, right] = *instruction.inputs() else {
                     return None;
                 };
-                let zero = |atom: AtomId| {
-                    self.zero_coordinates.contains(&self.resolve_value(ValueId::new(target_region.id(), atom)))
-                };
-                let constant = |atom: AtomId| {
-                    let resolved = self.resolve_value(ValueId::new(target_region.id(), atom));
+                // Resolve each operand once, before testing either orientation of the comparison.
+                let [left, right] = [left, right].map(|atom| {
+                    let value = ValueId::new(target_region.id(), atom);
+                    self.value_bindings.get(&value).copied().unwrap_or(value)
+                });
+                let constant = |resolved: ValueId| {
                     let constant_region = region.with_id(resolved.region()).unwrap();
                     if let Atom::Constant(ArrayIrValue::Dimension(value)) =
                         &constant_region.atoms()[resolved.atom().index()]
@@ -1272,9 +1276,9 @@ impl<'o> Initialization<'o> {
                         _ => None,
                     }
                 };
-                let (left, right) = if zero(left) {
+                let (left, right) = if self.zero_coordinates.contains(&left) {
                     (0, constant(right)?)
-                } else if zero(right) {
+                } else if self.zero_coordinates.contains(&right) {
                     (constant(left)?, 0)
                 } else {
                     return None;
@@ -1292,131 +1296,20 @@ impl<'o> Initialization<'o> {
         }
     }
 
-    /// Returns whether the instruction at `instruction_id` is a
-    /// [`MaskedStoreOperation`](crate::memory::MaskedStoreOperation) or a dead
-    /// [`MaskedSwapOperation`](crate::memory::MaskedSwapOperation) lowered to a store whose runtime `mask` provably
-    /// selects every element of its statically known selection `axes` of `root`, except for padding elements that are
-    /// never published. Only two forms qualify.
-    ///
-    ///   - The mask resolves to the output of a [`WindowMaskOperation`](crate::memory::WindowMaskOperation) applied
-    ///     earlier in the same or an enclosing region to the very reference value and transforms that the store writes
-    ///     through.
-    ///   - An earlier masked pure write of the same region writes the same selection of the same root under the
-    ///     complement of the mask (i.e., one of the two masks resolves to the output of a logical `not` whose input
-    ///     resolves to the other mask).
-    ///
-    /// Masks that merely derive from these forms through other operations, the validity of another reference or view,
-    /// and halves in different regions never qualify.
-    fn writes_whole_selection<Extension: KernelExtension>(
-        &self,
-        region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
-        instruction_id: InstructionId,
-        mask: AtomId,
-        root: ReferenceRoot,
-        axes: &[ArraySliceAxis],
-        bindings: &BTreeMap<ReferenceRoot, ReferenceRoot>,
-    ) -> bool {
-        let store = &region.instructions()[instruction_id.index()];
-        let (store_transforms, store_bindings) = match store.operation() {
-            KernelOperation::MaskedStore(operation) => (operation.transforms(), &store.inputs()[3..]),
-            KernelOperation::MaskedSwap(operation)
-                if self.references.swap_lowering(instruction_id) == Some(KernelSwapLowering::Store) =>
-            {
-                (operation.transforms(), &store.inputs()[4..])
-            }
-            _ => return false,
-        };
-
-        let producer_of = |value: ValueId| {
-            let value_region = region.with_id(value.region()).unwrap();
-            let instructions = if value.region() == region.id() {
-                &value_region.instructions()[..instruction_id.index()]
-            } else {
-                value_region.instructions()
-            };
-            instructions
-                .iter()
-                .find(|instruction| instruction.outputs().contains(&value.atom()))
-                .map(|instruction| (value_region, instruction))
-        };
-
-        // A store under the validity mask of the reference view that it writes through writes every valid element of
-        // that selection, and the elements that it leaves unwritten are padding of a masked parameter window, which is
-        // never published. A later unmasked read of that padding is still rejected by the launch check of unmasked
-        // accesses, and a later masked read has its mask intersected with the window validity by the interpreter and by
-        // every compiler adapter, so crediting the whole selection never lets a body observe an unwritten element.
-        let resolved_mask = self.resolve_value(ValueId::new(region.id(), mask));
-        let resolved_store_reference = self.resolve_value(ValueId::new(region.id(), store.inputs()[0]));
-        if producer_of(resolved_mask).is_some_and(|(mask_region, instruction)| {
-            matches!(
-                instruction.operation(),
-                KernelOperation::WindowMask(window_mask) if window_mask.transforms() == store_transforms,
-            ) && self.resolve_value(ValueId::new(mask_region.id(), instruction.inputs()[0])) == resolved_store_reference
-                && instruction.inputs()[1..].len() == store_bindings.len()
-                && instruction.inputs()[1..].iter().zip(store_bindings).all(|(&left, &right)| {
-                    self.resolve_value(ValueId::new(mask_region.id(), left))
-                        == self.resolve_value(ValueId::new(region.id(), right))
-                })
-        }) {
-            return true;
-        }
-
-        // Two stores under the masks `m` and `not(m)` together write every element of their common selection, because
-        // the masked operations require both masks to have exactly the selected referent shape, `m` is one immutable
-        // value, and every element is selected by exactly one of the two masks. Equal root slice axes select the same
-        // elements in the same row-major order, since the masks force equal view shapes and the canonical transforms
-        // only select ranges and remove unit axes. Both halves are instructions of this region, so both execute in
-        // every invocation of it before the later one is credited, and no half can pair with a half in a nested or
-        // enclosing region. The pairing is recomputed from the instruction list and bindings of the current
-        // invocation, so a region that is analyzed more than once (e.g., a shared branch) carries no pending half from
-        // one analysis into another.
-        let negates = |negation: ValueId, value: ValueId| {
-            producer_of(negation).is_some_and(|(producer_region, instruction)| {
-                matches!(
-                    instruction.operation(),
-                    KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Not(_))),
-                ) && self.resolve_value(ValueId::new(producer_region.id(), instruction.inputs()[0])) == value
-            })
-        };
-
-        let earlier = &region.instructions()[..instruction_id.index()];
-        earlier.iter().enumerate().any(|(index, instruction)| {
-            let earlier_id = InstructionId::new(region.id(), index);
-            let is_masked_write = matches!(instruction.operation(), KernelOperation::MaskedStore(_))
-                || (matches!(instruction.operation(), KernelOperation::MaskedSwap(_))
-                    && self.references.swap_lowering(earlier_id) == Some(KernelSwapLowering::Store));
-            if !is_masked_write {
-                return false;
-            }
-            let other = self.resolve_value(ValueId::new(region.id(), instruction.inputs()[2]));
-            if !negates(resolved_mask, other) && !negates(other, resolved_mask) {
-                return false;
-            }
-            let value = ValueId::new(region.id(), instruction.inputs()[0]);
-            let original = self.references.analysis().analysis().root_of(value).unwrap();
-            bindings.get(&original).copied().unwrap_or(original) == root
-                && self
-                    .references
-                    .path(earlier_id, 0)
-                    .and_then(|path| path.root_slice_axes(self.addressing_by_root[&root].r#type()))
-                    .is_some_and(|other_axes| other_axes == axes)
-        })
-    }
-
     /// Applies extension timing to canonical reference effects without redefining access windows.
     /// [`RegionRefKernelStructureExtension::validate_kernel_structure`] validated the declarations before
     /// the first analysis case.
-    fn extension<Extension: KernelExtension>(
+    fn analyze_extension<Extension: KernelExtension>(
         &mut self,
         region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
         instruction_id: InstructionId,
-        bindings: &BTreeMap<ReferenceRoot, ReferenceRoot>,
+        bindings: &ReferenceBindings,
     ) -> Result<(), KernelInitializationError> {
         let instruction = &region.instructions()[instruction_id.index()];
         let (semantics, accesses) = &self.extensions[&instruction_id];
         match *semantics {
             KernelExtensionMemorySemantics::Synchronous => {
-                self.accesses(region, instruction_id, bindings, None, false)?;
+                self.analyze_accesses(region, instruction_id, bindings, None, false)?;
             }
             KernelExtensionMemorySemantics::Allocation { output_index }
             | KernelExtensionMemorySemantics::Asynchronous { completion_output_index: output_index, .. } => {
@@ -1427,7 +1320,7 @@ impl<'o> Initialization<'o> {
                     let reservations = accesses
                         .iter()
                         .map(|(input, mode)| {
-                            let (root, axes) = self.selection(
+                            let (root, axes) = self.reference_selection(
                                 instruction_id,
                                 *input,
                                 ValueId::new(region.id(), instruction.inputs()[*input]),
@@ -1437,7 +1330,7 @@ impl<'o> Initialization<'o> {
                         })
                         .collect::<Vec<_>>();
                     self.validate_disjoint_reservations(instruction_id, &reservations)?;
-                    self.accesses(region, instruction_id, bindings, None, true)?;
+                    self.analyze_accesses(region, instruction_id, bindings, None, true)?;
                     self.pending_copies.insert(
                         root,
                         PendingCopy { accesses: reservations, protocol: Some(protocol), committed: false },
@@ -1450,19 +1343,19 @@ impl<'o> Initialization<'o> {
             | KernelExtensionMemorySemantics::Wait { completion_input_index: input_index, protocol } => {
                 let commit = matches!(semantics, KernelExtensionMemorySemantics::Commit { .. });
                 let value = ValueId::new(region.id(), instruction.inputs()[input_index]);
-                let (root, _) = self.selection(instruction_id, input_index, value, bindings);
-                self.complete(instruction_id, value, root, Some(protocol), commit)?;
+                let (root, _) = self.reference_selection(instruction_id, input_index, value, bindings);
+                self.complete_copy(instruction_id, value, root, Some(protocol), commit)?;
             }
             KernelExtensionMemorySemantics::Release { input_index } => {
                 let value = ValueId::new(region.id(), instruction.inputs()[input_index]);
-                let (root, _) = self.selection(instruction_id, input_index, value, bindings);
+                let (root, _) = self.reference_selection(instruction_id, input_index, value, bindings);
                 if matches!(self.addressing_by_root[&root].r#type().data_type(), DataType::Token | DataType::Zero) {
                     return Err(KernelInitializationError::InvalidExtension {
                         instruction: instruction_id,
                         message: "release requires a physical non-token allocation".to_owned(),
                     });
                 }
-                self.validate_unreserved(root, instruction_id)?;
+                self.validate_unreserved_root(root, instruction_id)?;
                 self.states.remove(&root);
             }
         }
@@ -1475,7 +1368,7 @@ impl<'o> Initialization<'o> {
     /// commit only records that it observed the token. A wait retires the token and its reservations and publishes the
     /// deferred writes of the copy, where a write whose selection is not statically known may select any element, so
     /// it establishes no coverage.
-    fn complete(
+    fn complete_copy(
         &mut self,
         instruction_id: InstructionId,
         value: ValueId,
@@ -1483,17 +1376,19 @@ impl<'o> Initialization<'o> {
         protocol: Option<KernelExtensionCompletionProtocol>,
         commit: bool,
     ) -> Result<(), KernelInitializationError> {
-        let pending =
-            self.pending_copies.get_mut(&token).ok_or(KernelInitializationError::InvalidCopyToken { value })?;
+        let Entry::Occupied(mut entry) = self.pending_copies.entry(token) else {
+            return Err(KernelInitializationError::InvalidCopyToken { value });
+        };
+        let pending = entry.get();
         if !is_completion_compatible(pending.protocol, pending.committed, protocol, commit) {
             return Err(KernelInitializationError::IncompatibleCompletion { instruction: instruction_id, token });
         }
         if commit {
-            pending.committed = true;
+            entry.get_mut().committed = true;
             return Ok(());
         }
 
-        let pending = self.pending_copies.remove(&token).unwrap();
+        let pending = entry.remove();
         self.states.remove(&token);
         if !self.check_coverage {
             return Ok(());
@@ -1516,59 +1411,57 @@ impl<'o> Initialization<'o> {
         Ok(())
     }
 
-    /// Checks selected reads and records definite writes using the operation's optional mask input. Unknown
-    /// masks require the complete selected view for reads and establish no definite write coverage, except for the two
-    /// provably complete masked stores that [`Self::writes_whole_selection`] recognizes. Selections that are not
-    /// statically known require the complete root for reads and establish no write coverage.
+    /// Checks selected reads and records definite writes using the operation's optional mask. A runtime mask
+    /// requires the entire selected view for reads. Only a matching window mask or complementary stores can prove
+    /// full coverage under a runtime mask. A dynamic selection requires the entire root for reads and establishes
+    /// no write coverage.
     ///
     /// Every read of the instruction is checked against the coverage that enters it, and its definite writes are
     /// published together only after all of its accesses are checked. An instruction may perform its accesses in any
     /// order (e.g., an extension that copies a reference into itself may write its destination before it reads its
     /// source), so a write of one access never initializes an element for another access of the same instruction.
-    fn accesses<Extension: KernelExtension>(
+    fn analyze_accesses<Extension: KernelExtension>(
         &mut self,
         region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
         instruction_id: InstructionId,
-        bindings: &BTreeMap<ReferenceRoot, ReferenceRoot>,
+        bindings: &ReferenceBindings,
         mask: Option<AtomId>,
         deferred: bool,
     ) -> Result<(), KernelInitializationError> {
-        let known_mask = mask.map(|mask| self.known_boolean_mask(region, mask)).transpose()?.flatten();
+        let known_mask = match mask {
+            Some(mask) => self.known_boolean_mask(region, mask)?,
+            None => None,
+        };
         let instruction = &region.instructions()[instruction_id.index()];
         let mut writes = Vec::new();
         let mut consumed_roots = Vec::new();
 
-        for access in self
-            .references
-            .analysis()
-            .analysis()
-            .access_modes()
-            .iter()
-            .filter(|access| access.instruction() == instruction_id)
-        {
+        let analysis = self.references.analysis().analysis();
+        for access in analysis.access_modes().iter().filter(|access| access.instruction() == instruction_id) {
             let value = ValueId::new(region.id(), instruction.inputs()[access.input_index()]);
-            let (root, selection) = self.selection(instruction_id, access.input_index(), value, bindings);
+            let (root, selection) = self.reference_selection(instruction_id, access.input_index(), value, bindings);
             if access.mode().is_consuming() {
-                self.validate_unreserved(root, instruction_id)?;
+                self.validate_unreserved_root(root, instruction_id)?;
                 consumed_roots.push(root);
             }
 
             let writes_only = access.mode() == ReferenceAccessMode::Write
                 || (access.input_index() == 0
                     && self.references.swap_lowering(instruction_id) == Some(KernelSwapLowering::Store));
+            let addressing = &self.addressing_by_root[&root];
+            let unmasked_read = self.check_coverage && mask.is_none() && !writes_only;
             let Some(axes) = selection else {
-                // The selection is not statically known, so the access may select any element of its root, and a
-                // mask cannot be related to root elements. Treating the access as one of the whole root is sound
-                // because a read is admitted only when every element of the root is initialized, a write establishes
-                // no coverage, and both the pending copy reservations and the masked window check of the launch see
-                // the whole root.
-                if self.check_coverage && mask.is_none() && !writes_only {
-                    let whole = self.whole(root);
-                    self.unmasked_accesses.push((root, instruction.operation().name(), whole));
+                // A dynamic selection can touch any element of the root. Its mask cannot identify which
+                // elements are read or written, so reads require complete coverage and writes add none.
+                if unmasked_read {
+                    // Only the launch check needs explicit slice axes. The root has a checked static shape.
+                    let shape = addressing.r#type().static_shape().unwrap();
+                    let axes = shape.dimensions().iter().map(|&extent| ArraySliceAxis::new(0, extent, 1)).collect();
+                    self.unmasked_accesses.push((root, instruction.operation().name(), axes));
                 }
-                let count = self.addressing_by_root[&root].element_count();
+                let count = addressing.element_count();
                 if count != 0 {
-                    self.validate_reservations(root, &(0..count), access.mode(), instruction_id)?;
+                    self.validate_access_against_reservations(root, &(0..count), access.mode(), instruction_id)?;
                 }
                 if self.check_coverage && !writes_only && !contains(&self.states[&root], &(0..count)) {
                     return Err(KernelInitializationError::UnknownSelection {
@@ -1578,24 +1471,96 @@ impl<'o> Initialization<'o> {
                 }
                 continue;
             };
-            if self.check_coverage && mask.is_none() && !writes_only {
-                self.unmasked_accesses.push((root, instruction.operation().name(), axes.clone()));
-            }
 
             if !self.check_coverage && self.pending_copies.is_empty() {
                 continue;
             }
-            let establishes_write = self.check_coverage
-                && writes_only
-                && !deferred
-                && (known_mask.is_some()
-                    || mask.is_none_or(|mask| {
-                        self.writes_whole_selection(region, instruction_id, mask, root, &axes, bindings)
-                    }));
-            let addressing = &self.addressing_by_root[&root];
-            let mut ranges = addressing.logical_element_ranges(&axes)?;
-            let mut check_range = |range: Range<usize>| {
-                self.validate_reservations(root, &range, access.mode(), instruction_id)?;
+
+            let mut establishes_write = self.check_coverage && writes_only && !deferred;
+            if establishes_write
+                && known_mask.is_none()
+                && let Some(mask) = mask
+            {
+                // A masked store or a swap lowered to a store can cover a whole selection even when the mask
+                // is unknown. Compare forwarded inputs by their origins in this particular invocation.
+                let origin = |region, atom| {
+                    let value = ValueId::new(region, atom);
+                    self.value_bindings.get(&value).copied().unwrap_or(value)
+                };
+                let earlier = &region.instructions()[..instruction_id.index()];
+                let producer_of = |value: ValueId| -> Result<_, ProgramError> {
+                    let instructions = if value.region() == region.id() {
+                        earlier
+                    } else {
+                        region.with_id(value.region())?.instructions()
+                    };
+                    Ok(instructions.iter().find(|producer| producer.outputs().contains(&value.atom())))
+                };
+                let mask = origin(region.id(), mask);
+                let producer = producer_of(mask)?;
+
+                // A matching window mask omits only padding. Masked reads exclude that padding, and launch
+                // validation rejects unmasked reads of it. The reference, transforms, and all dynamic transform
+                // inputs must match the store exactly. A derived mask or a different view gives no such guarantee.
+                establishes_write = producer.is_some_and(|producer| {
+                    let KernelOperation::WindowMask(window) = producer.operation() else { return false };
+                    let Some(store) = instruction.operation().reference_access_descriptor(access.input_index()) else {
+                        return false;
+                    };
+                    let store_inputs = &instruction.inputs()[store.bindings()];
+                    window.transforms() == store.transforms()
+                        && origin(mask.region(), producer.inputs()[0]) == origin(region.id(), instruction.inputs()[0])
+                        && producer.inputs()[1..]
+                            .iter()
+                            .map(|&atom| origin(mask.region(), atom))
+                            .eq(store_inputs.iter().map(|&atom| origin(region.id(), atom)))
+                });
+
+                // A mask and its negation cover every element exactly once when the two writes agree on
+                // the root and slice axes. Equal axes give the same row-major order. Both writes must execute
+                // in this invocation, though their masks can come from an enclosing region.
+                if !establishes_write {
+                    let negated_input = |mask: ValueId, producer: Option<&Instruction<KernelOperation<Extension>>>| {
+                        let producer = producer?;
+                        matches!(
+                            producer.operation(),
+                            KernelOperation::Portable(ArrayIrOperation::Array(ArrayOperation::Not(_))),
+                        )
+                        .then(|| origin(mask.region(), producer.inputs()[0]))
+                    };
+                    let negated = negated_input(mask, producer);
+                    for (index, earlier) in earlier.iter().enumerate() {
+                        let earlier_id = InstructionId::new(region.id(), index);
+                        let is_store = matches!(earlier.operation(), KernelOperation::MaskedStore(_))
+                            || (matches!(earlier.operation(), KernelOperation::MaskedSwap(_))
+                                && self.references.swap_lowering(earlier_id) == Some(KernelSwapLowering::Store));
+                        if !is_store {
+                            continue;
+                        }
+
+                        let reference = ValueId::new(region.id(), earlier.inputs()[0]);
+                        let original = analysis.root_of(reference).unwrap();
+                        if bindings.get(&original).copied().unwrap_or(original) != root {
+                            continue;
+                        }
+
+                        let other = origin(region.id(), earlier.inputs()[2]);
+                        if negated != Some(other) && negated_input(other, producer_of(other)?) != Some(mask) {
+                            continue;
+                        }
+
+                        if let Some(path) = self.references.path(earlier_id, 0)
+                            && path.root_slice_axes(addressing.r#type()).is_some_and(|other_axes| other_axes == axes)
+                        {
+                            establishes_write = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            let mut validate_range = |range: Range<usize>| {
+                self.validate_access_against_reservations(root, &range, access.mode(), instruction_id)?;
                 if self.check_coverage && !writes_only && !contains(&self.states[&root], &range) {
                     return Err(KernelInitializationError::UninitializedRead { instruction: instruction_id, root });
                 }
@@ -1604,10 +1569,11 @@ impl<'o> Initialization<'o> {
                 }
                 Ok(())
             };
-            match &known_mask {
-                None | Some(KnownBooleanMask::Uniform(true)) => ranges.try_for_each(check_range)?,
-                Some(KnownBooleanMask::Uniform(false)) => {}
-                Some(KnownBooleanMask::Elements(mask)) => {
+
+            match (&known_mask, addressing.logical_element_ranges(&axes)?) {
+                (None | Some(KnownBooleanMask::Uniform(true)), mut ranges) => ranges.try_for_each(validate_range)?,
+                (Some(KnownBooleanMask::Uniform(false)), _) => {}
+                (Some(KnownBooleanMask::Elements(mask)), ranges) => {
                     let mut remaining = mask.as_slice();
                     for range in ranges {
                         let (selected, rest) = remaining.split_at(range.len());
@@ -1616,11 +1582,15 @@ impl<'o> Initialization<'o> {
                         let mut indices = 0..selected.len();
                         while let Some(start) = indices.find(|&index| selected[index]) {
                             let end = indices.find(|&index| !selected[index]).unwrap_or(selected.len());
-                            check_range(range.start + start..range.start + end)?;
+                            validate_range(range.start + start..range.start + end)?;
                         }
                         remaining = rest;
                     }
                 }
+            }
+
+            if unmasked_read {
+                self.unmasked_accesses.push((root, instruction.operation().name(), axes));
             }
         }
 
@@ -1863,7 +1833,7 @@ impl<Extension: KernelExtension> RegionRefKernelStructureExtension
         }
         let mut initialization =
             Initialization::new(references, &extensions, states, addressing_by_root, BTreeSet::new(), false);
-        initialization.region(self, &BTreeMap::new())?;
+        initialization.analyze_region(self, &BTreeMap::new())?;
         Ok(extensions)
     }
 
@@ -4974,6 +4944,42 @@ mod tests {
             region.validate_kernel_initialization(&call, 64),
             Err(KernelInitializationError::OverlappingCopy { instruction: InstructionId::new(region.id(), 1) }),
         );
+    }
+
+    #[test]
+    fn test_region_ref_validate_kernel_initialization_async_copy_rejects_possible_overlap() {
+        // A dynamic index reserves the whole root even when its input happens to be a constant. Neither
+        // a static nor a dynamic destination index can prove that the copy leaves its source untouched.
+        let call = call(2, 2, 1);
+        for destination in [ArrayReferenceTransformIndex::Static(1), ArrayReferenceTransformIndex::Dynamic] {
+            let body = build_body::<NoKernelExtension>(&call, |builder, inputs| {
+                let contents = builder.add_constant(contents(&call));
+                let root =
+                    builder.add_instruction(ReferenceNewOperation::new(), vec![], vec![contents], None).unwrap()[0];
+                let index = builder.add_constant(TestValue::Array(Array::scalar(0i64).unwrap()));
+                let mut arguments = vec![root, root, index];
+                if destination == ArrayReferenceTransformIndex::Dynamic {
+                    arguments.push(builder.add_constant(TestValue::Array(Array::scalar(1i64).unwrap())));
+                }
+
+                let copy = AsyncCopyOperation::new()
+                    .with_source_transforms(vec![ArrayReferenceTransform::Index {
+                        axis: 0,
+                        index: ArrayReferenceTransformIndex::Dynamic,
+                    }])
+                    .with_destination_transforms(vec![ArrayReferenceTransform::Index { axis: 0, index: destination }]);
+                let token = builder.add_instruction(copy, vec![], arguments, None).unwrap()[0];
+                builder.add_instruction(WaitOperation, vec![], vec![token], None).unwrap();
+                builder
+                    .add_instruction(ReferenceWriteOperation::new(), vec![], vec![inputs[0], contents], None)
+                    .unwrap();
+            });
+            let region = body.entry_region_ref();
+            assert_eq!(
+                region.validate_kernel_initialization(&call, 64),
+                Err(KernelInitializationError::OverlappingCopy { instruction: InstructionId::new(region.id(), 1) }),
+            );
+        }
     }
 
     #[test]

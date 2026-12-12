@@ -1,24 +1,24 @@
 //! Verifies kernel definitions and defines how compiler adapters admit and compile them.
 //!
-//! A compiler adapter (e.g., for Mosaic, Triton, or cuTile) implements [`KernelCompiler`] and owns its target,
-//! options, errors, and output representations. Execution integrations load the resulting artifacts and manage
-//! executables and caches through their compilation domains.
+//! A compiler adapter (e.g., for Mosaic, Triton, or cuTile) implements [`KernelCompiler`] and owns its target, options,
+//! errors, and output representations. Execution integrations load the resulting artifacts and manage executables and
+//! caches through their compilation domains.
 //!
 //! # Verification
 //!
 //! An adapter compiles only a [`VerifiedKernel`]. Its [constructor](VerifiedKernel::new) requires
-//! [`RegionRefKernelInitializationExtension::validate_kernel_initialization`] to accept the [`KernelDefinition`]. This
-//! checks reference accesses, definite initialization, window bounds, full output coverage and races between grid
+//! [`RegionRefKernelInitializationExtension::validate_kernel_initialization`] to accept the [`KernelDefinition`].
+//! This checks reference accesses, definite initialization, window bounds, full output coverage and races between grid
 //! points. A [`VerifiedKernel`] borrows its definition immutably. Its body and call metadata cannot change while an
 //! adapter holds it, and a semantic rewrite requires a new definition and verification. Support for a kernel on a
 //! particular compiler, target or device remains a separate check.
 //!
 //! # Adapter Contract
 //!
-//! Before looking up a cached artifact, call [`KernelCompiler::admit`] to check semantic support, target
-//! compatibility, the compiler installation, and the options and schedule. Adapters can attribute shared admission
-//! failures to a particular compiler with [`KernelAdmissionError::into_compilation_error`]. [`KernelCompilationError`]
-//! distinguishes unsupported contracts, missing installations, incompatible versions, and compiler failures.
+//! Before looking up a cached artifact, call [`KernelCompiler::admit`] to check semantic support, target compatibility,
+//! the compiler installation, and the options and schedule. Each adapter converts its errors into
+//! [`KernelCompilationError`]. For unsupported operations, [`KernelCompilationError::unsupported`] records which
+//! compiler or target capability the operation requires.
 //!
 //! Execution integrations combine [`KernelDefinition::semantic_key`] with [`KernelCompiler::configuration_key`] and
 //! their own execution requirements to identify reusable artifacts. An adapter can include [`lowering_sources_sha256`]
@@ -46,30 +46,14 @@ use crate::calls::KernelDefinition;
 use crate::initialization::{KernelInitializationError, RegionRefKernelInitializationExtension};
 use crate::operations::{KernelExtension, NoKernelExtension};
 
-// TODO(eaplatanios): Review this module.
-
-/// Compiler admission and invocation failures, distinct from invalid core semantics.
-///
-/// Rejections distinguish unsupported semantic contracts in [`Self::Unsupported`], missing compiler installations in
-/// [`Self::Unavailable`], version or calling convention mismatches in [`Self::Incompatible`], and concrete tool,
-/// lowering, or artifact failures in [`Self::Compiler`], which transparently preserves the adapter's own error and
-/// source chain.
+/// Compiler admission and invocation failures, distinct from invalid core semantics. Rejections distinguish unsupported
+/// semantic contracts in [`Self::Unsupported`], missing compiler installations in [`Self::Unavailable`], version or
+/// calling convention mismatches in [`Self::Incompatible`], and concrete tool, lowering, or artifact failures in
+/// [`Self::Compiler`], which transparently preserves the adapter's own error and source chain.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
 pub enum KernelCompilationError<E: std::error::Error> {
     #[error("kernel compiler `{owner}` cannot implement `{operation}` contract `{requested}`: missing {capability}")]
-    Unsupported {
-        /// Adapter reporting the unsupported contract.
-        owner: String,
-
-        /// Canonical operation requiring the capability.
-        operation: &'static str,
-
-        /// Exact requested semantic behavior.
-        requested: String,
-
-        /// Capability absent from this compiler and target combination.
-        capability: String,
-    },
+    Unsupported { owner: String, operation: &'static str, requested: String, capability: String },
 
     #[error("kernel compiler is unavailable: {message}")]
     Unavailable { message: String },
@@ -81,45 +65,27 @@ pub enum KernelCompilationError<E: std::error::Error> {
     Compiler(E),
 }
 
-/// Admission failures shared by compiler adapters. Tool invocation failures retain their adapter-specific error.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
-pub enum KernelAdmissionError {
-    #[error("unsupported kernel operation `{operation}`: {reason}")]
-    Unsupported { operation: &'static str, reason: String },
-
-    #[error("kernel compiler is unavailable: {message}")]
-    Unavailable { message: String },
-
-    #[error("kernel compiler is incompatible: {message}")]
-    Incompatible { message: String },
-}
-
-impl KernelAdmissionError {
-    /// Attributes an unsupported operation to the adapter and its missing capability. Installation and version
-    /// failures retain their original messages.
+impl<E: std::error::Error> KernelCompilationError<E> {
+    /// Constructs a [`Self::Unsupported`] error for an operation whose contract the adapter cannot implement.
     ///
     /// # Parameters
     ///
     ///   - `owner`: Name of the compiler adapter reporting the failure.
-    ///   - `capability`: Missing compiler or target capability when this error is [`Self::Unsupported`].
+    ///   - `operation`: Canonical name of the operation requiring the capability.
+    ///   - `requested`: Exact behavior requested by the kernel.
+    ///   - `capability`: Compiler or target capability needed to implement that behavior.
     #[inline]
-    pub fn into_compilation_error<E: std::error::Error>(
-        self,
-        owner: &str,
-        capability: &str,
-    ) -> KernelCompilationError<E> {
-        match self {
-            Self::Unsupported { operation, reason } => KernelCompilationError::Unsupported {
-                owner: owner.into(),
-                operation,
-                requested: reason,
-                capability: capability.into(),
-            },
-            Self::Unavailable { message } => KernelCompilationError::Unavailable { message },
-            Self::Incompatible { message } => KernelCompilationError::Incompatible { message },
-        }
+    pub fn unsupported(
+        owner: impl Into<String>,
+        operation: &'static str,
+        requested: impl Into<String>,
+        capability: impl Into<String>,
+    ) -> Self {
+        Self::Unsupported { owner: owner.into(), operation, requested: requested.into(), capability: capability.into() }
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Optional compilation hints that preserve kernel results. Absence leaves the choice to the adapter.
 ///
@@ -988,57 +954,20 @@ mod tests {
     }
 
     #[test]
-    fn test_kernel_admission_error_display() {
-        let unsupported = KernelAdmissionError::Unsupported {
-            operation: KERNEL_CALL_OPERATION_NAME,
-            reason: "scalar arrays".to_owned(),
-        };
+    fn test_kernel_compilation_error_unsupported() {
         assert_eq!(
-            unsupported.to_string(),
-            format!("unsupported kernel operation `{KERNEL_CALL_OPERATION_NAME}`: scalar arrays"),
-        );
-        let unavailable = KernelAdmissionError::Unavailable { message: "tool missing".to_owned() };
-        assert_eq!(unavailable.to_string(), "kernel compiler is unavailable: tool missing");
-        let incompatible = KernelAdmissionError::Incompatible { message: "schema 2".to_owned() };
-        assert_eq!(incompatible.to_string(), "kernel compiler is incompatible: schema 2");
-    }
-
-    #[test]
-    fn test_kernel_admission_error_debug_equality_and_hash() {
-        let error = KernelAdmissionError::Unavailable { message: "tool missing".to_owned() };
-        assert_eq!(format!("{error:?}"), "Unavailable { message: \"tool missing\" }");
-        assert_eq!(error.clone(), error);
-        assert_ne!(error, KernelAdmissionError::Incompatible { message: "tool missing".to_owned() });
-
-        let errors = HashMap::from([(error.clone(), 1)]);
-        assert_eq!(errors.get(&error), Some(&1));
-        assert_eq!(errors.get(&KernelAdmissionError::Unavailable { message: "offline".to_owned() }), None);
-    }
-
-    #[test]
-    fn test_kernel_admission_error_into_compilation_error() {
-        let unsupported = KernelAdmissionError::Unsupported {
-            operation: KERNEL_CALL_OPERATION_NAME,
-            reason: "scalar arrays".to_owned(),
-        };
-        assert_eq!(
-            unsupported.into_compilation_error::<Infallible>("TestCompiler", "array support"),
+            KernelCompilationError::<Infallible>::unsupported(
+                "TestCompiler",
+                KERNEL_CALL_OPERATION_NAME,
+                "scalar arrays".to_owned(),
+                "array support",
+            ),
             KernelCompilationError::Unsupported {
                 owner: "TestCompiler".to_owned(),
                 operation: KERNEL_CALL_OPERATION_NAME,
                 requested: "scalar arrays".to_owned(),
                 capability: "array support".to_owned(),
             },
-        );
-        let unavailable = KernelAdmissionError::Unavailable { message: "tool missing".to_owned() };
-        assert_eq!(
-            unavailable.into_compilation_error::<Infallible>("TestCompiler", "array support"),
-            KernelCompilationError::Unavailable { message: "tool missing".to_owned() },
-        );
-        let incompatible = KernelAdmissionError::Incompatible { message: "schema 2".to_owned() };
-        assert_eq!(
-            incompatible.into_compilation_error::<Infallible>("TestCompiler", "array support"),
-            KernelCompilationError::Incompatible { message: "schema 2".to_owned() },
         );
     }
 

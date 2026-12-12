@@ -287,8 +287,7 @@ pub use calls::{
     KernelParameter, KernelTracer,
 };
 pub use compilation::{
-    KernelAdmissionError, KernelCompilationError, KernelCompiler, KernelSchedule, VerifiedKernel,
-    lowering_sources_sha256,
+    KernelCompilationError, KernelCompiler, KernelSchedule, VerifiedKernel, lowering_sources_sha256,
 };
 pub use grids::{Grid, GridAxis, GridError, GridExecution, GridPoints};
 pub use indexing::{
