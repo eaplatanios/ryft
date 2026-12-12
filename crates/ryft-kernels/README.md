@@ -40,9 +40,9 @@ The `#[input]` annotation declares a vector of 32-bit floats. The `#[output]` an
 length as `samples`. Inside the kernel, you write to `squares`. At the call site, you pass only `samples` and get the
 completed array back.
 
-## How a kernel works
+## How a Kernel Works
 
-### One program per tile
+### One Program per Tile
 
 The **grid** is the set of positions where Ryft runs the kernel body. Here, `tile = [2]` divides the output into
 tiles of two elements, so an array of length five needs three grid points. At each point, `squares.tile_index()`
@@ -57,7 +57,7 @@ gives the tile index `i`. The call to `tiles.load([i])` loads a tile starting at
 At grid point 2, only one sample remains. `.pad(0.0)` supplies a zero for the missing sample, so the same multiplication
 works for every tile. When the kernel stores the result, `boundary = masked` skips the write past the end of the array.
 
-### From Rust to a running kernel
+### From Rust to a Running Kernel
 
 The [`#[kernel]` macro](../ryft-macros/src/lib.rs) generates two functions. Calling `square_samples` with a host
 array runs the kernel. Calling `square_samples::definition` with the input array's type builds a
@@ -93,7 +93,7 @@ A definition has two parts.
   as a [`ryft-core`](../ryft-core) program. This lets Ryft [add a batch axis](src/transforms.rs) or
   [save and reload the definition](src/serialization.rs) before choosing a device.
 
-### Verification and execution
+### Verification and Execution
 
 Both execution paths use the same [verification checks](src/initialization.rs). Ryft checks that the kernel reads
 only initialized values, respects array boundaries, writes every output element, and avoids data races. In this
@@ -109,7 +109,7 @@ With [`ryft-xla`](../ryft-xla/src/kernels), calling `square_samples` on a traced
 surrounding program. The XLA session selects the compiler adapter when it prepares that program for execution.
 Differentiation requires [explicit derivative rules or a pure fallback program](../ryft-xla/src/kernels/staging.rs).
 
-## Further examples
+## Further Examples
 
 - The [blocked matrix multiplication example](src/lib.rs) uses a sequential grid axis to carry a running sum across
   tiles. The same guide covers the Rust syntax supported by `#[kernel]` and how to limit the work done by the verifier.
