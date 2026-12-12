@@ -197,13 +197,23 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
         // Batch each parameter's array type, block shape, and mapping program.
         let mut parameters = Vec::with_capacity(axes.len());
         for (index, (parameter, axis)) in call.parameters().iter().zip(axes).enumerate() {
-            if axis.is_none() && !self.allows_unmapped_parameter(index) {
-                return Err(KernelTransformError::Unsupported {
-                    message: format!("writable parameter {index} requires a mapped batch axis"),
-                });
-            }
-
-            if axis.is_some() && parameter.r#type().layout().is_some() {
+            if axis.is_none() {
+                // Parallel batch items share an unmapped parameter. They can safely share a mutated read-write
+                // parameter only when every access is an atomic accumulation.
+                let requires_mapping = match parameter.access() {
+                    KernelParameterAccess::ReadOnly => false,
+                    KernelParameterAccess::WriteOnly => true,
+                    KernelParameterAccess::ReadWrite => {
+                        let summary = self.references().parameter(index).unwrap();
+                        summary.is_mutated() && !summary.is_atomic_only()
+                    }
+                };
+                if requires_mapping {
+                    return Err(KernelTransformError::Unsupported {
+                        message: format!("writable parameter {index} requires a mapped batch axis"),
+                    });
+                }
+            } else if parameter.r#type().layout().is_some() {
                 return Err(KernelTransformError::Unsupported {
                     message: format!("mapped parameter {index} has an explicit layout"),
                 });
@@ -236,19 +246,18 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
             parameters.push(KernelParameter::new(r#type, parameter.access(), mapping)?);
         }
 
-        // Build the batched call operation and rewrite the attached body region.
+        // Append the batch coordinate to both the call signature and the body inputs.
         let mut coordinates = call.coordinate_types().to_vec();
         coordinates.push(coordinate.clone());
         let operation = KernelCallOperation::from_parts(grid, parameters, coordinates, vec![])?;
         let source = self.body();
         let mut entry_mapped_inputs = axes.to_vec();
         entry_mapped_inputs.resize(source.input_ids().len(), None);
-        let mut rewritten_regions = BTreeMap::new();
-        let (body, _) = Self::rewrite_region(
-            source.entry_region_ref(),
+        let mut batched_regions = BatchedRegionCache::new();
+        let (body, _) = source.entry_region_ref().batch_kernel_region(
             &entry_mapped_inputs,
             &[ArrayIrType::Dimension(coordinate)],
-            &mut rewritten_regions,
+            &mut batched_regions,
         )?;
 
         Ok(Self::new(operation, body)?)
@@ -364,243 +373,12 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
         let input_types = inputs.iter().map(|input| input.value().r#type().into_owned()).collect::<Vec<_>>();
         let batched = self.batched_unverified(batch_size, &axes)?;
         batched.operation().output_types_for(&input_types).map_err(KernelError::from)?;
+
         Ok((batched, output_axes))
     }
-
-    // TODO(eaplatanios): Review this module.
-
-    /// Returns whether the parameter at `index` may remain unmapped across parallel batch items without racing.
-    fn allows_unmapped_parameter(&self, index: usize) -> bool {
-        match self.operation().parameters()[index].access() {
-            KernelParameterAccess::ReadOnly => true,
-            KernelParameterAccess::WriteOnly => false,
-            KernelParameterAccess::ReadWrite => {
-                let summary = self.references().parameter(index).unwrap();
-                !summary.is_mutated() || summary.is_atomic_only()
-            }
-        }
-    }
-
-    /// Rewrites `region` so every reference input with `Some(axis)` in `mapped_inputs` has a unit batch dimension at
-    /// `axis`, prepending `index(axis, 0)` to its reference accesses and window masks and rewriting nested
-    /// [`ConditionOperation`](ryft_core::ConditionOperation) and [`WhileOperation`](ryft_core::WhileOperation) regions
-    /// recursively.
-    fn rewrite_region(
-        region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
-        mapped_inputs: &[Option<usize>],
-        extra_input_types: &[ArrayIrType],
-        rewritten_regions: &mut RewrittenRegionCache<Extension>,
-    ) -> Result<
-        (FlatProgram<EagerContext<ArrayIrValue<Array>, KernelOperation<Extension>>>, Vec<Option<usize>>),
-        KernelTransformError,
-    > {
-        // Widen mapped reference inputs with a unit batch dimension and preserve region constants.
-        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation<Extension>>::new();
-        let mut atoms = vec![None; region.atoms().len()];
-        let mut mapped = BTreeMap::new();
-        for (&original, &axis) in region.input_ids().iter().zip(mapped_inputs) {
-            let mut r#type = region.atoms()[original.index()].r#type().into_owned();
-            if let Some(axis) = axis {
-                let ArrayIrType::Reference(reference) = r#type else {
-                    return Err(KernelTransformError::Unsupported {
-                        message: "mapped kernel region input must be an array reference".to_owned(),
-                    });
-                };
-                let referent =
-                    reference.referent().batched(axis, Dimension::Static(1), ShardingDimension::Replicated)?;
-                r#type = ArrayIrType::Reference(ReferenceType::new(referent));
-                mapped.insert(original, axis);
-            }
-            atoms[original.index()] = Some(builder.add_input(r#type));
-        }
-        for r#type in extra_input_types {
-            builder.add_input(r#type.clone());
-        }
-        for (index, atom) in region.atoms().iter().enumerate() {
-            if let Atom::Constant(value) = atom {
-                atoms[index] = Some(builder.add_constant(value.clone()));
-            }
-        }
-
-        // Import attached regions that are not rewritten recursively at most once per distinct region identifier.
-        let verbatim_ids = region
-            .instructions()
-            .iter()
-            .filter(|instruction| {
-                !matches!(
-                    instruction.operation(),
-                    KernelOperation::Portable(ArrayIrOperation::Condition(_) | ArrayIrOperation::While(_)),
-                )
-            })
-            .flat_map(|instruction| instruction.regions().iter().copied())
-            .collect::<BTreeSet<_>>();
-        let verbatim_regions = verbatim_ids
-            .iter()
-            .map(|&id| region.with_id(id))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(KernelError::from)?;
-        let imported = builder.import_regions(&verbatim_regions).map_err(KernelError::from)?;
-        let verbatim_regions = verbatim_ids.into_iter().zip(imported).collect::<BTreeMap<_, _>>();
-
-        // Rewrite instructions, widening carried mapped references across control flow and prepending static unit axis
-        // selections onto window masks and reference accesses.
-        for instruction in region.instructions() {
-            if matches!(
-                instruction.operation(),
-                KernelOperation::Portable(ArrayIrOperation::Condition(_) | ArrayIrOperation::While(_)),
-            ) {
-                let operation = instruction.operation();
-                let mut attached = Vec::with_capacity(instruction.regions().len());
-                let mut child_outputs = Vec::with_capacity(instruction.regions().len());
-                for (region_index, &child_id) in instruction.regions().iter().enumerate() {
-                    let child_region = region.with_id(child_id).map_err(KernelError::from)?;
-                    let child_mapped_inputs = (0..child_region.input_ids().len())
-                        .map(|child_input_index| {
-                            match operation.input_region_provenance(region_index, child_input_index) {
-                                InputRegionProvenance::Input { index } => {
-                                    instruction.inputs().get(index).and_then(|input| mapped.get(input).copied())
-                                }
-                                InputRegionProvenance::Local | InputRegionProvenance::None => None,
-                            }
-                        })
-                        .collect::<Vec<_>>();
-                    let key = (child_id, child_mapped_inputs);
-                    let (program, outputs) = if let Some(cached) = rewritten_regions.get(&key) {
-                        cached
-                    } else {
-                        let (program, outputs) = Self::rewrite_region(child_region, &key.1, &[], rewritten_regions)?;
-                        rewritten_regions.entry(key).or_insert((Arc::new(program), outputs))
-                    };
-                    attached.push(builder.intern_callee(program, None).map_err(KernelError::from)?);
-                    child_outputs.push(outputs.clone());
-                }
-
-                // Every possible source of an output must agree on its axis, including an unmapped source. A
-                // loop can also return its entering reference without executing the body.
-                let mut instruction_mapped_outputs = Vec::with_capacity(instruction.outputs().len());
-                for output_index in 0..instruction.outputs().len() {
-                    let entering = operation
-                        .reference_output_identity_input(output_index)
-                        .map(|input| mapped.get(&instruction.inputs()[input]).copied());
-                    let forwarded = operation
-                        .output_region_provenance(output_index)
-                        .into_iter()
-                        .map(|source| child_outputs[source.region_index][source.output_index]);
-                    let mut sources = entering.into_iter().chain(forwarded);
-                    let axis = sources.next().flatten();
-                    if sources.any(|other| other != axis) {
-                        return Err(KernelTransformError::Unsupported {
-                            message: format!(
-                                "operation `{}` forwards incompatible mapped reference axes through output \
-                                 {output_index}",
-                                operation.name(),
-                            ),
-                        });
-                    }
-                    instruction_mapped_outputs.push(axis);
-                }
-
-                let inputs = instruction.inputs().iter().map(|input| atoms[input.index()].unwrap()).collect();
-                let outputs = builder
-                    .add_instruction(operation.clone(), attached, inputs, Some(instruction.provenance().clone()))
-                    .map_err(KernelError::from)?;
-                for ((&original, &output), output_axis) in
-                    instruction.outputs().iter().zip(outputs).zip(instruction_mapped_outputs)
-                {
-                    atoms[original.index()] = Some(output);
-                    if let Some(axis) = output_axis {
-                        mapped.insert(original, axis);
-                    }
-                }
-                continue;
-            }
-
-            if let KernelOperation::WindowMask(window_mask) = instruction.operation() {
-                for (input_index, input) in instruction.inputs().iter().enumerate().skip(1) {
-                    if mapped.contains_key(input) {
-                        return Err(KernelTransformError::Unsupported {
-                            message: format!(
-                                "operation `{}` uses mapped reference input {input_index} outside a reference access",
-                                instruction.operation().name(),
-                            ),
-                        });
-                    }
-                }
-                let operation = if let Some(&axis) = instruction.inputs().first().and_then(|input| mapped.get(input)) {
-                    let mut transforms =
-                        vec![ArrayReferenceTransform::Index { axis, index: ArrayReferenceTransformIndex::Static(0) }];
-                    transforms.extend_from_slice(window_mask.transforms());
-                    KernelOperation::WindowMask(window_mask.clone().with_transforms(transforms))
-                } else {
-                    instruction.operation().clone()
-                };
-                let inputs = instruction.inputs().iter().map(|input| atoms[input.index()].unwrap()).collect();
-                let outputs = builder
-                    .add_instruction(operation, vec![], inputs, Some(instruction.provenance().clone()))
-                    .map_err(KernelError::from)?;
-                for (&original, &output) in instruction.outputs().iter().zip(outputs) {
-                    atoms[original.index()] = Some(output);
-                }
-                continue;
-            }
-
-            if (0..instruction.outputs().len()).any(|output_index| {
-                instruction
-                    .operation()
-                    .reference_output_identity_input(output_index)
-                    .and_then(|input_index| instruction.inputs().get(input_index))
-                    .is_some_and(|input| mapped.contains_key(input))
-            }) {
-                return Err(KernelTransformError::Unsupported {
-                    message: format!(
-                        "operation `{}` forwards a mapped reference input through an aliased output",
-                        instruction.operation().name(),
-                    ),
-                });
-            }
-
-            let mut rewritten = instruction.clone();
-            for (input_index, input) in instruction.inputs().iter().enumerate() {
-                let Some(&axis) = mapped.get(input) else { continue };
-                let descriptors =
-                    validated_reference_access_descriptors(rewritten.operation(), rewritten.inputs().len())
-                        .map_err(KernelError::from)?;
-                let descriptor =
-                    descriptors[input_index].as_ref().ok_or_else(|| KernelTransformError::Unsupported {
-                        message: format!(
-                            "operation `{}` uses mapped reference input {input_index} outside a reference access",
-                            instruction.operation().name(),
-                        ),
-                    })?;
-                let mut transforms =
-                    vec![ArrayReferenceTransform::Index { axis, index: ArrayReferenceTransformIndex::Static(0) }];
-                transforms.extend_from_slice(descriptor.transforms());
-                let bindings = rewritten.inputs()[descriptor.bindings()].to_vec();
-                rewritten = rewrite_reference_access_transforms(&rewritten, input_index, transforms, bindings)
-                    .map_err(KernelError::from)?;
-            }
-
-            let inputs = rewritten.inputs().iter().map(|input| atoms[input.index()].unwrap()).collect();
-            let attached = rewritten.regions().iter().map(|region| verbatim_regions[region]).collect();
-            let outputs = builder
-                .add_instruction(rewritten.operation().clone(), attached, inputs, Some(rewritten.provenance().clone()))
-                .map_err(KernelError::from)?;
-            for (&original, &output) in instruction.outputs().iter().zip(outputs) {
-                atoms[original.index()] = Some(output);
-            }
-        }
-
-        // Collect rewritten region outputs and seal the transformed region program.
-        let mapped_outputs = region.output_ids().iter().map(|output| mapped.get(output).copied()).collect::<Vec<_>>();
-        let outputs = region.output_ids().iter().map(|output| atoms[output.index()].unwrap()).collect::<Vec<_>>();
-        let input_count = region.input_ids().len() + extra_input_types.len();
-        let output_count = outputs.len();
-        let program = builder
-            .build(outputs, vec![Placeholder; input_count], vec![Placeholder; output_count])
-            .map_err(KernelError::from)?;
-        Ok((program, mapped_outputs))
-    }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 impl<C, Extension: KernelExtension> BatchableOperation<C, ArrayIrBatchingPolicy> for KernelOperation<Extension>
 where
@@ -702,9 +480,12 @@ where
                 });
             }
         };
+
         call.validate_region_count(driver.region_count())?;
+
         let definition =
             KernelDefinition::new(call.clone(), driver.region(0)?.to_program()).map_err(ProgramError::custom)?;
+
         let prepared = prepare_batched_inputs(context, &definition, inputs.to_vec())?;
 
         // The batched call is bound directly, so it is validated here like every other staged call.
@@ -725,6 +506,7 @@ where
             vec![definition.body().clone()],
             &prepared.inputs().iter().map(|input| input.value().clone()).collect::<Vec<_>>(),
         )?;
+
         prepared.finish_outputs(context.parent(), &definition, &axes, values)
     }
 }
@@ -1012,8 +794,258 @@ where
     Ok(PreparedKernelBatch { inputs, explicit_batch_size, mesh, axis_sharding })
 }
 
-/// Memoization table mapping `(region_id, mapped_input_axes)` to its rewritten region and mapped output axes.
-type RewrittenRegionCache<Extension> = BTreeMap<
+// TODO(eaplatanios): Review this module.
+
+/// Batches a [`RegionRef`] containing [`KernelOperation`]s for [`KernelDefinition::batched_unverified`].
+trait RegionRefKernelBatchingExtension {
+    /// Kernel extension used by the operations in this region.
+    type Extension: KernelExtension;
+
+    /// Returns the batched program for this region and one entry per output in region order. An output that forwards
+    /// a mapped reference gets `Some(axis)` with that reference's batch axis. All other outputs get `None`.
+    ///
+    /// For each `Some(axis)` in `mapped_inputs`, the array referenced by that input gains a dimension of extent 1
+    /// at `axis`. Reference accesses and window masks select index 0 along that dimension. Only the entry region
+    /// receives the batch coordinate through `extra_input_types`.
+    ///
+    /// Recursively batches [`ConditionOperation`](ryft_core::ConditionOperation) and
+    /// [`WhileOperation`](ryft_core::WhileOperation) regions, reusing a program from `batched_regions` when the
+    /// region identifier and mapped input axes match.
+    fn batch_kernel_region(
+        self,
+        mapped_inputs: &[Option<usize>],
+        extra_input_types: &[ArrayIrType],
+        batched_regions: &mut BatchedRegionCache<Self::Extension>,
+    ) -> Result<
+        (FlatProgram<EagerContext<ArrayIrValue<Array>, KernelOperation<Self::Extension>>>, Vec<Option<usize>>),
+        KernelTransformError,
+    >;
+}
+
+impl<Extension: KernelExtension> RegionRefKernelBatchingExtension
+    for RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>
+{
+    type Extension = Extension;
+
+    fn batch_kernel_region(
+        self,
+        mapped_inputs: &[Option<usize>],
+        extra_input_types: &[ArrayIrType],
+        batched_regions: &mut BatchedRegionCache<Self::Extension>,
+    ) -> Result<
+        (FlatProgram<EagerContext<ArrayIrValue<Array>, KernelOperation<Self::Extension>>>, Vec<Option<usize>>),
+        KernelTransformError,
+    > {
+        // Widen mapped reference inputs with a unit batch dimension and preserve region constants.
+        let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation<Extension>>::new();
+        let mut atoms = vec![None; self.atoms().len()];
+        let mut mapped = BTreeMap::new();
+        for (&original, &axis) in self.input_ids().iter().zip(mapped_inputs) {
+            let mut r#type = self.atoms()[original.index()].r#type().into_owned();
+            if let Some(axis) = axis {
+                let ArrayIrType::Reference(reference) = r#type else {
+                    return Err(KernelTransformError::Unsupported {
+                        message: "mapped kernel region input must be an array reference".to_owned(),
+                    });
+                };
+                let referent =
+                    reference.referent().batched(axis, Dimension::Static(1), ShardingDimension::Replicated)?;
+                r#type = ArrayIrType::Reference(ReferenceType::new(referent));
+                mapped.insert(original, axis);
+            }
+            atoms[original.index()] = Some(builder.add_input(r#type));
+        }
+        for r#type in extra_input_types {
+            builder.add_input(r#type.clone());
+        }
+        for (index, atom) in self.atoms().iter().enumerate() {
+            if let Atom::Constant(value) = atom {
+                atoms[index] = Some(builder.add_constant(value.clone()));
+            }
+        }
+
+        // Import attached regions that are not rewritten recursively at most once per distinct region identifier.
+        let verbatim_ids = self
+            .instructions()
+            .iter()
+            .filter(|instruction| {
+                !matches!(
+                    instruction.operation(),
+                    KernelOperation::Portable(ArrayIrOperation::Condition(_) | ArrayIrOperation::While(_)),
+                )
+            })
+            .flat_map(|instruction| instruction.regions().iter().copied())
+            .collect::<BTreeSet<_>>();
+        let verbatim_regions = verbatim_ids
+            .iter()
+            .map(|&id| self.with_id(id))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(KernelError::from)?;
+        let imported = builder.import_regions(&verbatim_regions).map_err(KernelError::from)?;
+        let verbatim_regions = verbatim_ids.into_iter().zip(imported).collect::<BTreeMap<_, _>>();
+
+        // Rewrite instructions, widening carried mapped references across control flow and prepending static unit axis
+        // selections onto window masks and reference accesses.
+        for instruction in self.instructions() {
+            if matches!(
+                instruction.operation(),
+                KernelOperation::Portable(ArrayIrOperation::Condition(_) | ArrayIrOperation::While(_)),
+            ) {
+                let operation = instruction.operation();
+                let mut attached = Vec::with_capacity(instruction.regions().len());
+                let mut child_outputs = Vec::with_capacity(instruction.regions().len());
+                for (region_index, &child_id) in instruction.regions().iter().enumerate() {
+                    let child_region = self.with_id(child_id).map_err(KernelError::from)?;
+                    let child_mapped_inputs = (0..child_region.input_ids().len())
+                        .map(|child_input_index| {
+                            match operation.input_region_provenance(region_index, child_input_index) {
+                                InputRegionProvenance::Input { index } => {
+                                    instruction.inputs().get(index).and_then(|input| mapped.get(input).copied())
+                                }
+                                InputRegionProvenance::Local | InputRegionProvenance::None => None,
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    let key = (child_id, child_mapped_inputs);
+                    let (program, outputs) = if let Some(cached) = batched_regions.get(&key) {
+                        cached
+                    } else {
+                        let (program, outputs) = child_region.batch_kernel_region(&key.1, &[], batched_regions)?;
+                        batched_regions.entry(key).or_insert((Arc::new(program), outputs))
+                    };
+                    attached.push(builder.intern_callee(program, None).map_err(KernelError::from)?);
+                    child_outputs.push(outputs.clone());
+                }
+
+                // Every possible source of an output must agree on its axis, including an unmapped source. A
+                // loop can also return its entering reference without executing the body.
+                let mut instruction_mapped_outputs = Vec::with_capacity(instruction.outputs().len());
+                for output_index in 0..instruction.outputs().len() {
+                    let entering = operation
+                        .reference_output_identity_input(output_index)
+                        .map(|input| mapped.get(&instruction.inputs()[input]).copied());
+                    let forwarded = operation
+                        .output_region_provenance(output_index)
+                        .into_iter()
+                        .map(|source| child_outputs[source.region_index][source.output_index]);
+                    let mut sources = entering.into_iter().chain(forwarded);
+                    let axis = sources.next().flatten();
+                    if sources.any(|other| other != axis) {
+                        return Err(KernelTransformError::Unsupported {
+                            message: format!(
+                                "operation `{}` forwards incompatible mapped reference axes through output \
+                                 {output_index}",
+                                operation.name(),
+                            ),
+                        });
+                    }
+                    instruction_mapped_outputs.push(axis);
+                }
+
+                let inputs = instruction.inputs().iter().map(|input| atoms[input.index()].unwrap()).collect();
+                let outputs = builder
+                    .add_instruction(operation.clone(), attached, inputs, Some(instruction.provenance().clone()))
+                    .map_err(KernelError::from)?;
+                for ((&original, &output), output_axis) in
+                    instruction.outputs().iter().zip(outputs).zip(instruction_mapped_outputs)
+                {
+                    atoms[original.index()] = Some(output);
+                    if let Some(axis) = output_axis {
+                        mapped.insert(original, axis);
+                    }
+                }
+                continue;
+            }
+
+            if let KernelOperation::WindowMask(window_mask) = instruction.operation() {
+                for (input_index, input) in instruction.inputs().iter().enumerate().skip(1) {
+                    if mapped.contains_key(input) {
+                        return Err(KernelTransformError::Unsupported {
+                            message: format!(
+                                "operation `{}` uses mapped reference input {input_index} outside a reference access",
+                                instruction.operation().name(),
+                            ),
+                        });
+                    }
+                }
+                let operation = if let Some(&axis) = instruction.inputs().first().and_then(|input| mapped.get(input)) {
+                    let mut transforms =
+                        vec![ArrayReferenceTransform::Index { axis, index: ArrayReferenceTransformIndex::Static(0) }];
+                    transforms.extend_from_slice(window_mask.transforms());
+                    KernelOperation::WindowMask(window_mask.clone().with_transforms(transforms))
+                } else {
+                    instruction.operation().clone()
+                };
+                let inputs = instruction.inputs().iter().map(|input| atoms[input.index()].unwrap()).collect();
+                let outputs = builder
+                    .add_instruction(operation, vec![], inputs, Some(instruction.provenance().clone()))
+                    .map_err(KernelError::from)?;
+                for (&original, &output) in instruction.outputs().iter().zip(outputs) {
+                    atoms[original.index()] = Some(output);
+                }
+                continue;
+            }
+
+            if (0..instruction.outputs().len()).any(|output_index| {
+                instruction
+                    .operation()
+                    .reference_output_identity_input(output_index)
+                    .and_then(|input_index| instruction.inputs().get(input_index))
+                    .is_some_and(|input| mapped.contains_key(input))
+            }) {
+                return Err(KernelTransformError::Unsupported {
+                    message: format!(
+                        "operation `{}` forwards a mapped reference input through an aliased output",
+                        instruction.operation().name(),
+                    ),
+                });
+            }
+
+            let mut rewritten = instruction.clone();
+            for (input_index, input) in instruction.inputs().iter().enumerate() {
+                let Some(&axis) = mapped.get(input) else { continue };
+                let descriptors =
+                    validated_reference_access_descriptors(rewritten.operation(), rewritten.inputs().len())
+                        .map_err(KernelError::from)?;
+                let descriptor =
+                    descriptors[input_index].as_ref().ok_or_else(|| KernelTransformError::Unsupported {
+                        message: format!(
+                            "operation `{}` uses mapped reference input {input_index} outside a reference access",
+                            instruction.operation().name(),
+                        ),
+                    })?;
+                let mut transforms =
+                    vec![ArrayReferenceTransform::Index { axis, index: ArrayReferenceTransformIndex::Static(0) }];
+                transforms.extend_from_slice(descriptor.transforms());
+                let bindings = rewritten.inputs()[descriptor.bindings()].to_vec();
+                rewritten = rewrite_reference_access_transforms(&rewritten, input_index, transforms, bindings)
+                    .map_err(KernelError::from)?;
+            }
+
+            let inputs = rewritten.inputs().iter().map(|input| atoms[input.index()].unwrap()).collect();
+            let attached = rewritten.regions().iter().map(|region| verbatim_regions[region]).collect();
+            let outputs = builder
+                .add_instruction(rewritten.operation().clone(), attached, inputs, Some(rewritten.provenance().clone()))
+                .map_err(KernelError::from)?;
+            for (&original, &output) in instruction.outputs().iter().zip(outputs) {
+                atoms[original.index()] = Some(output);
+            }
+        }
+
+        // Collect rewritten region outputs and seal the transformed region program.
+        let mapped_outputs = self.output_ids().iter().map(|output| mapped.get(output).copied()).collect::<Vec<_>>();
+        let outputs = self.output_ids().iter().map(|output| atoms[output.index()].unwrap()).collect::<Vec<_>>();
+        let input_count = self.input_ids().len() + extra_input_types.len();
+        let output_count = outputs.len();
+        let program = builder
+            .build(outputs, vec![Placeholder; input_count], vec![Placeholder; output_count])
+            .map_err(KernelError::from)?;
+        Ok((program, mapped_outputs))
+    }
+}
+
+/// Maps each child region identifier and its mapped input axes to the batched program and its mapped output axes.
+type BatchedRegionCache<Extension> = BTreeMap<
     (RegionId, Vec<Option<usize>>),
     (Arc<FlatProgram<EagerContext<ArrayIrValue<Array>, KernelOperation<Extension>>>>, Vec<Option<usize>>),
 >;
