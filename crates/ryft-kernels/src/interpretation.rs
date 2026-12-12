@@ -16,7 +16,7 @@
 //!
 //! Input arrays remain immutable. Every invocation owns one private [`ArrayReference`] root per kernel parameter, which
 //! starts from the input array of a read-only or read-write parameter and from uninitialized storage for a write-only
-//! parameter. Only the completed roots of writable parameters become results, and a failure never publishes a partially
+//! parameter. Only the completed roots of writable parameters become outputs, and a failure never publishes a partially
 //! updated array.
 //!
 //! [`Array::uninitialized`] allocates write-only roots, private tiles, and scratch storage without requiring a numeric
@@ -43,7 +43,7 @@
 //! they select. Any other access that reads a selection of a masked window containing invalid elements fails with
 //! [`KernelMemoryError::UnmaskedWindowAccess`]. A swap whose old value is never used is lowered to a store by
 //! qualification, so replay executes it as the equivalent [`ReferenceWriteOperation`] or [`MaskedStoreOperation`],
-//! which reads nothing. Its trace entry records a write, and its unused result is uninitialized storage that the
+//! which reads nothing. Its trace entry records a write, and its unused output is uninitialized storage that the
 //! numerical checks never inspect. A [`WindowMaskOperation`](crate::WindowMaskOperation) returns the validity of the
 //! elements that its reference selects without accessing storage, and every element of a window without recorded
 //! validity (e.g., an in-bounds window) is valid. A `scratch` instruction allocates fresh uninitialized storage on
@@ -67,7 +67,7 @@
 //! performed.
 //!
 //! Ordinary host interpretation runs grid points one at a time. When parallel grid points update the same value
-//! atomically, different interleavings of their instructions can produce different floating-point results.
+//! atomically, different interleavings of their instructions can produce different floating-point outputs.
 //! [`KernelDefinition::interpret_interleavings`] and [`KernelDefinition::interpret_random_interleavings`] explore
 //! these interleavings for supported kernels.
 //!
@@ -505,7 +505,7 @@ where
 {
     /// Interprets this definition on host arrays after checking initialization, output coverage, and races. The inputs
     /// and outputs follow the functional signature, so [`KernelParameterAccess::WriteOnly`] parameters consume no input
-    /// and [`KernelParameterAccess::ReadOnly`] parameters produce no result. A failure never publishes a partially
+    /// and [`KernelParameterAccess::ReadOnly`] parameters produce no output. A failure never publishes a partially
     /// updated array or mutates an input. After scalar prefetch specialization, qualification enumerates the grid for a
     /// parameter only when [`BlockMapping::tiling_axes`](crate::BlockMapping::tiling_axes) cannot recognize its mapping
     /// or when multiple block axes use the same grid coordinate. Even then, a grid larger than `maximum_programs` is
@@ -668,7 +668,7 @@ impl KernelCallOperation {
             .collect()
     }
 
-    /// Replays a body with checked inputs and the result types of the original call. Scalar prefetch inputs have
+    /// Replays a body with checked inputs and the output types of the original call. Scalar prefetch inputs have
     /// already been specialized away. Ordinary replay qualifies the body here, while scheduled replay uses the
     /// qualification shared by all interleavings.
     fn replay<Extension>(
@@ -883,6 +883,7 @@ impl KernelCallOperation {
         }
 
         if let Some(scheduled) = options.scheduled {
+            // A failed step consumes its interpreter. Catch errors here so every grid point still releases its roots.
             let scheduled_result = (|| -> Result<(), ProgramError> {
                 let instruction_count = body.instructions().len();
                 for &program in scheduled.order {
@@ -993,7 +994,7 @@ where
 }
 
 /// A kernel with its scalar prefetch inputs specialized and its original call signature checked once.
-/// Interleavings share these inputs and result types. Each replay allocates fresh parameter roots.
+/// Interleavings share these inputs and output types. Each replay allocates fresh parameter roots.
 pub(crate) struct KernelInvocation<'o, Extension: Operation<Type = ArrayIrType>> {
     /// Definition whose body and mappings take only ordinary inputs and grid coordinates.
     definition: Cow<'o, KernelDefinition<Extension>>,
@@ -1001,7 +1002,7 @@ pub(crate) struct KernelInvocation<'o, Extension: Operation<Type = ArrayIrType>>
     /// Ordinary inputs in functional signature order.
     inputs: Vec<Array>,
 
-    /// Result types inferred before specialization, including manual variation from scalar prefetch inputs.
+    /// Output types inferred before specialization, including manual variation from scalar prefetch inputs.
     output_types: Vec<ArrayIrType>,
 }
 
@@ -1593,21 +1594,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
             }));
         }
 
-        drop(pending_copies);
-
-        drop(token.lock_storage()?);
-
-        Ok(())
-    }
-
-    /// Lifts the reservations of a validated wait while the rule publishes its writes. If publication fails, the caller
-    /// reinstates this record so the token remains pending.
-    fn take_pending_copy(&self, token: ReferenceId) -> Result<PendingCopy, ProgramError> {
-        self.state
-            .pending_copies
-            .borrow_mut()
-            .remove(&token)
-            .ok_or_else(|| ProgramError::custom(KernelInterpretationError::UnknownCopyToken { token }))
+        validate_live_reference(token, token)
     }
 
     /// Checks an extension rule's output count, types, and values, then verifies that its commit token and all other
@@ -1869,14 +1856,22 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
             }
             KernelOperation::Wait(_) => {
                 operation.infer_output_types(&input_types.collect::<Vec<_>>(), &[])?;
+
                 self.validate_parameter_accesses(&effects, reported_name, selected_references)?;
                 self.validate_reservations(&effects, reported_name, inputs, selected_references, Some(0), None)?;
+
                 let ArrayIrValue::Reference(token) = &inputs[0] else { unreachable!() };
+
                 self.validate_completion(reported_name, token, None, false)?;
-                let pending = self.take_pending_copy(token.id())?;
+
+                let pending = self.state.pending_copies.borrow_mut().remove(&token.id()).ok_or_else(|| {
+                    ProgramError::custom(KernelInterpretationError::UnknownCopyToken { token: token.id() })
+                })?;
+
                 let Some((source, destination)) = &pending.copy else {
                     unreachable!("a portable wait completes only a portable copy");
                 };
+
                 let publish =
                     Array::from_logical_bytes(destination.r#type().referent().clone(), &source.logical_bytes())
                         .and_then(|value| destination.write(value));
@@ -1884,11 +1879,14 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                     self.state.pending_copies.borrow_mut().insert(token.id(), pending);
                     return Err(error);
                 }
+
                 self.mark_initialized(destination, None)?;
                 token.freeze()?;
+
                 // The interpreter minted this token and retires it here, so its identity leaves `seen_roots` as the
                 // identities of portable scratch roots do.
                 self.state.seen_roots.borrow_mut().remove(&token.id());
+
                 Ok(vec![])
             }
             KernelOperation::MaskedLoad(_)
@@ -2289,7 +2287,7 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                     }
                 }
 
-                drop(allocation.lock_storage()?);
+                validate_live_reference(allocation, selected)?;
 
                 Some(input_index)
             }
@@ -2472,7 +2470,11 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
                     return Ok(outputs);
                 }
 
-                let pending = self.take_pending_copy(token.id())?;
+                // Lift this copy's reservations so the wait rule can bind its deferred writes. Restore them if the
+                // rule, output validation, or token retirement fails.
+                let pending = self.state.pending_copies.borrow_mut().remove(&token.id()).ok_or_else(|| {
+                    ProgramError::custom(KernelInterpretationError::UnknownCopyToken { token: token.id() })
+                })?;
                 let outputs = match extension.interpret(&self.eager, driver, inputs).and_then(|outputs| {
                     let outputs = self.validate_extension_outputs(
                         reported_name,
@@ -2531,25 +2533,25 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
             }
         }
     }
+}
 
-    /// Replays `region` one instruction at a time, recording each instruction when `verified` is `true` so that
-    /// [`Context::bind`] can apply its validated swap lowering even when replay renames type identities into a fresh
-    /// arena, scoping pending copies and local allocations to a fresh region scope, and restoring both the enclosing
-    /// instruction and region scope on exit whether replay succeeds or fails.
+impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
+where
+    Self: Context<
+            Type = ArrayIrType,
+            Value = ArrayIrValue<Array>,
+            Constant = ArrayIrValue<Array>,
+            Operation = KernelOperation<Extension>,
+        >,
+{
+    /// Replays `region` in a fresh scope for pending copies and local allocations. Restores the enclosing scope and
+    /// instruction even if replay or cleanup fails.
     fn replay_region(
         &self,
         region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
         inputs: Vec<ArrayIrValue<Array>>,
         verified: bool,
-    ) -> Result<Vec<ArrayIrValue<Array>>, ProgramError>
-    where
-        Self: Context<
-                Type = ArrayIrType,
-                Value = ArrayIrValue<Array>,
-                Constant = ArrayIrValue<Array>,
-                Operation = KernelOperation<Extension>,
-            >,
-    {
+    ) -> Result<Vec<ArrayIrValue<Array>>, ProgramError> {
         let enclosing_instruction = self.state.instruction.get();
         let enclosing_scope = self.state.region_scope.get();
         let current_scope = self.state.next_region_scope.get() + 1;
@@ -2557,28 +2559,37 @@ impl<Extension: Operation<Type = ArrayIrType>> QualifiedKernelContext<Extension>
         self.state.next_region_scope.set(current_scope);
         self.state.region_scope.set(current_scope);
 
-        let result = (|| -> Result<_, ProgramError> {
-            let mut interpreter = RegionInterpreter::new(self.clone(), region, inputs)?;
-            for index in 0..region.instructions().len() {
-                self.state.instruction.set(verified.then(|| InstructionId::new(region.id(), index)));
-                interpreter = interpreter.step()?;
-            }
-            let outputs = interpreter.finish()?;
-            self.validate_no_pending_copies(Some(current_scope))?;
-            Ok(outputs)
-        })();
-
-        let release_result = self.release_region_allocations(
+        // Always clean up before propagating an error. A replay failure takes precedence over a cleanup failure.
+        let replay = self.replay_instructions(region, inputs, verified);
+        let release = self.release_region_allocations(
             current_scope,
-            result.as_ref().ok().map(|outputs| (enclosing_scope, outputs.as_slice())),
+            replay.as_deref().ok().map(|outputs| (enclosing_scope, outputs)),
         );
 
         self.state.instruction.set(enclosing_instruction);
         self.state.region_scope.set(enclosing_scope);
 
-        let outputs = result?;
-        release_result?;
+        let outputs = replay?;
+        release?;
+        Ok(outputs)
+    }
 
+    /// Replays the instructions in the active scope and checks that all copies started there have completed.
+    /// For a verified region, [`Context::bind`] uses the original instruction identity to find its validated swap
+    /// lowering even when replay renames type identities into a fresh arena.
+    fn replay_instructions(
+        &self,
+        region: RegionRef<'_, ArrayIrValue<Array>, KernelOperation<Extension>>,
+        inputs: Vec<ArrayIrValue<Array>>,
+        verified: bool,
+    ) -> Result<Vec<ArrayIrValue<Array>>, ProgramError> {
+        let mut interpreter = RegionInterpreter::new(self.clone(), region, inputs)?;
+        for index in 0..region.instructions().len() {
+            self.state.instruction.set(verified.then(|| InstructionId::new(region.id(), index)));
+            interpreter = interpreter.step()?;
+        }
+        let outputs = interpreter.finish()?;
+        self.validate_no_pending_copies(Some(self.state.region_scope.get()))?;
         Ok(outputs)
     }
 
@@ -2767,7 +2778,7 @@ where
         }
 
         // A swap whose old value is never used executes as the equivalent store, so it never reads the reference and
-        // its old value is never checked for NaNs or infinities. Its unused result is uninitialized storage of the old
+        // its old value is never checked for NaNs or infinities. Its unused output is uninitialized storage of the old
         // value type.
         let output_types = operation.infer_output_types(
             &inputs.iter().map(|input| input.r#type().into_owned()).collect::<Vec<_>>(),
@@ -3148,6 +3159,8 @@ fn validate_disjoint_reservations(
 /// Checks liveness by locking the root. For a view, only the selected elements can be read to check liveness.
 fn validate_live_reference(base: &ArrayReference<Array>, selected: &ArrayReference<Array>) -> Result<(), ProgramError> {
     if base.is_storage_root() {
+        // Acquiring the lock checks liveness without reading storage. Release it immediately because a rule may
+        // access the same root through an alias and the storage lock is not reentrant.
         drop(base.lock_storage()?);
     } else {
         let _ = selected.read()?;
@@ -3262,7 +3275,7 @@ mod tests {
 
         fn effects(&self) -> Cow<'_, Effects> {
             match self {
-                // Keep the result-free operation live through simplification.
+                // The operation has no outputs, so it needs an effect to survive simplification.
                 Self::MalformedRead => Cow::Owned(Effects::explicit(EffectClasses::single(EffectClass::UnorderedIo))),
                 Self::PrivateSwap => Cow::Borrowed(Effects::empty()),
             }
@@ -4230,7 +4243,7 @@ mod tests {
             output: ArrayIrType,
         },
 
-        /// Declares a reference result without an allocation or alias.
+        /// Declares a reference output without an allocation or alias.
         UnaccountedSynchronousOutput,
 
         /// Allocates an uninitialized vector with no aliases among its declared outputs.
@@ -4729,8 +4742,8 @@ mod tests {
         .unwrap()
     }
 
-    /// Checks exceptional results at the second element of an in-place update. The first element starts
-    /// non-finite only when the operation masks it out.
+    /// Checks for NaN and infinity at the second element of an in-place update. The first element starts non-finite
+    /// only when the operation masks it out.
     fn check_update_diagnostics(definition: &KernelDefinition, operation: &'static str, first: f32) {
         let nan = definition
             .interpret_with_options(
@@ -4814,7 +4827,7 @@ mod tests {
         mapped_call(grid, parameters, vec![]).unwrap()
     }
 
-    /// Replaces one element per grid point and optionally publishes the old value to keep the swap result live.
+    /// Replaces one element per grid point and optionally publishes the old value to keep the swap output live.
     fn swap_definition(masked: bool, live: bool) -> KernelDefinition {
         let r#type = ArrayType::new_static(DataType::F32, [2]);
         let mut parameters = vec![(r#type.clone(), KernelParameterAccess::ReadWrite, BoundaryPolicy::InBounds)];
@@ -5003,7 +5016,7 @@ mod tests {
         assert_eq!(destination.elements::<i32>().unwrap(), initial);
     }
 
-    /// Copies a prefetched scalar into the result after checking its value against the mapping input bounds.
+    /// Copies a prefetched scalar into the output after checking its value against the mapping input bounds.
     fn scalar_prefetch_definition(data_type: DataType, bounds: DimensionBounds) -> KernelDefinition {
         let mut mapping = ProgramBuilder::<TestValue, ArrayIrOperation<Array>>::new();
         mapping.add_input(DimensionType::new("offset", bounds).into());
@@ -6167,8 +6180,8 @@ mod tests {
 
     #[test]
     fn test_kernel_definition_interpret_write_only_read_back() {
-        // Read the initialized first output into the second one, then update only the first. The two results
-        // distinguish output order and catch any aliasing between the write and the subsequent accumulation.
+        // Copy the first output into the second, then update only the first. Distinct values expose swapped outputs
+        // and any aliasing between the write and the subsequent accumulation.
         let operation = KernelCallOperation::new(
             Grid::empty(),
             vec![
@@ -6331,7 +6344,7 @@ mod tests {
 
     #[test]
     fn test_kernel_definition_interpret_masked_edges_without_zero() {
-        // Both edge tiles use a data type without zero. Only the padded result exposes the explicit fill value.
+        // Both edge tiles use a data type without zero. Only the padded output exposes the explicit fill value.
         let r#type = ArrayType::new_static(DataType::F8E8M0FNU, [3]);
         let padded_type = ArrayType::new_static(DataType::F8E8M0FNU, [4]);
         let operation = parallel_vector_call(
@@ -6394,7 +6407,7 @@ mod tests {
 
     #[test]
     fn test_kernel_definition_interpret_transformed_window_mask_placement() {
-        // Selecting a row projects tile validity and clears physical layout. The result retains the host memory
+        // Selecting a row projects tile validity and clears physical layout. The output retains the host memory
         // and the manual variation introduced by the actual input.
         let mesh = LogicalMesh::new(vec![MeshAxis::new("x", 2, MeshAxisType::Manual).unwrap()]).unwrap();
         let sharding = Sharding::replicated(mesh.clone(), 2).with_varying_manual_axes(["x"]).unwrap();
@@ -6596,7 +6609,7 @@ mod tests {
     }
 
     #[test]
-    fn test_kernel_definition_interpret_swap_on_masked_window_requires_dead_result() {
+    fn test_kernel_definition_interpret_swap_on_masked_window_requires_unused_output() {
         // A dead swap is a store, so it can initialize a masked output without reading its padding.
         let r#type = ArrayType::new_static(DataType::I32, [3]);
         let operation = parallel_vector_call(
@@ -6768,7 +6781,7 @@ mod tests {
         let condition = body.import_program(condition);
         let loop_body = body.import_program(loop_body);
         let initial = body.add_constant(TestValue::Array(Array::scalar(0i32).unwrap()));
-        let result = body
+        let loop_output = body
             .add_instruction(
                 WhileOperation::new().with_iteration_bound(100).unwrap(),
                 vec![condition, loop_body],
@@ -6776,7 +6789,8 @@ mod tests {
                 None,
             )
             .unwrap()[0];
-        body.add_instruction(ReferenceWriteOperation::new(), vec![], vec![output, result], None).unwrap();
+        body.add_instruction(ReferenceWriteOperation::new(), vec![], vec![output, loop_output], None)
+            .unwrap();
         let body = body.build(vec![], vec![Placeholder], vec![]).unwrap();
         let definition: KernelDefinition = KernelDefinition::new(call, body).unwrap();
         let error = definition
@@ -7053,7 +7067,7 @@ mod tests {
         );
         assert_eq!(trace, Vec::<KernelTraceEntry>::new());
 
-        // A filter outside the grid suppresses all entries while preserving the result.
+        // A filter outside the grid suppresses all entries while preserving the output.
         let absent = options.clone().with_coordinate_filter(vec![4]);
         assert_eq!(copy.interpret_with_trace(vec![input.clone()], &absent, &mut trace), Ok(vec![input.clone()]));
         assert_eq!(trace, Vec::<KernelTraceEntry>::new());
@@ -7904,7 +7918,7 @@ mod tests {
             Ok(expected.clone()),
         );
 
-        // The enclosing program also checks the result against its declared type.
+        // The enclosing program also checks the output against its declared type.
         let mut builder = TestBuilder::new();
         let argument = builder.add_input(input_type);
         let region = builder.import_region(definition.body().entry_region_ref());
@@ -8031,6 +8045,23 @@ mod tests {
         assert_eq!(context.state.instruction.get(), Some(instruction));
         assert_eq!(context.state.region_scope.get(), 0);
         assert_eq!(context.state.next_region_scope.get(), 1);
+    }
+
+    #[test]
+    fn test_qualified_kernel_context_replay_region_invalid_inputs() {
+        let outer = definition(false, false);
+        let context = context_with_references::<NoKernelExtension>(outer.references());
+        let region = outer.body().entry_region_ref();
+        let instruction = InstructionId::new(region.id(), 0);
+        context.state.instruction.set(Some(instruction));
+
+        // Even a failure before the first instruction must restore the enclosing scope.
+        assert_eq!(
+            context.replay_region(region, vec![], true),
+            Err(ProgramError::InvalidInputCount { expected: 2, actual: 0 }),
+        );
+        assert_eq!(context.state.instruction.get(), Some(instruction));
+        assert_eq!(context.state.region_scope.get(), 0);
     }
 
     #[test]

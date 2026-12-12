@@ -30,9 +30,13 @@ keywords = ["ryft", "tracing", "autodiff", "compiler", "machine-learning"]
 categories = ["compilers", "hardware-support", "mathematics", "science"]
 license = "MIT OR Apache-2.0"
 include = [
-    "LICENSE-APACHE",
-    "LICENSE-MIT",
-    "NOTICE",
+    "src/**/*",
+    "Cargo.toml",
+    "CHANGELOG.md",
+    "README.md",
+    "/LICENSE-APACHE",
+    "/LICENSE-MIT",
+    "/NOTICE",
 ]
 
 [workspace.dependencies]
