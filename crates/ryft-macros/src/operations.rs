@@ -2330,7 +2330,7 @@ impl OperationParser {
 
         // Boxed payloads (i.e., type paths whose final segment is `Box` with exactly one type argument, like `Box<T>`
         // or `std::boxed::Box<T>`) dispatch to the boxed type.
-        let (payload_type, is_boxed) = if let syn::Type::Path(syn::TypePath { qself: None, path }) = &field.ty
+        let (payload_type, is_boxed) = if let syn::Type::Path(syn::TypePath { qself: None, path, .. }) = &field.ty
             && let Some(segment) = path.segments.last()
             && segment.ident == "Box"
             && let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments
@@ -2897,7 +2897,7 @@ impl OperationVariant {
         matches!(self.class, OperationVariantClass::FamilyNative)
             && matches!(
                 &self.payload_type,
-                syn::Type::Path(syn::TypePath { qself: None, path })
+                syn::Type::Path(syn::TypePath { qself: None, path, .. })
                     if path.segments.last().is_some_and(|segment| segment.ident == "GuardOperation"),
             )
     }
@@ -3813,7 +3813,7 @@ mod tests {
                     syn::Stmt::Item(syn::Item::Impl(implementation)) => implementation.trait_.as_ref(),
                     _ => None,
                 })
-                .map(|(_, path, _)| path.segments.last().unwrap().ident.to_string())
+                .map(|(path, _)| path.segments.last().unwrap().ident.to_string())
                 .collect()
         }
 
@@ -5277,8 +5277,8 @@ mod tests {
         });
         let generated: syn::ItemImpl = syn::parse2(operation.generate_transposition_dispatcher()).unwrap();
         assert_eq!(
-            rendering(&generated.trait_.unwrap().1),
-            rendering(&quote!(ryft::TransposableOperation<V, Operation<V, C>>))
+            rendering(&generated.trait_.unwrap().0),
+            rendering(&quote!(ryft::TransposableOperation<V, Operation<V, C>>)),
         );
     }
 

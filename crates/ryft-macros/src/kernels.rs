@@ -305,7 +305,7 @@ impl KernelCodeGenerator {
     /// returns nothing, because its results are written through its `output` and `inout` parameters.
     fn validate_signature(signature: &syn::Signature) -> syn::Result<()> {
         if signature.asyncness.is_some()
-            || signature.unsafety.is_some()
+            || !matches!(signature.safety, syn::Safety::Default)
             || signature.constness.is_some()
             || signature.abi.is_some()
             || signature.variadic.is_some()
@@ -399,7 +399,7 @@ impl KernelCodeGenerator {
         }
         let is_array = matches!(
             reference.elem.as_ref(),
-            syn::Type::Path(syn::TypePath { qself: None, path })
+            syn::Type::Path(syn::TypePath { qself: None, path, .. })
                 if path.segments.last().is_some_and(|segment| segment.ident == "Array")
                     && path.segments.iter().all(|segment| segment.arguments.is_none())
         );
@@ -2444,7 +2444,7 @@ impl KernelCodeGenerator {
         let value = self.generate_value(&cast.expr, scope)?;
         let target = cast_data_type(&cast.ty);
         let data_type = if value.kind == ValueKind::Dimension
-            && let syn::Type::Path(syn::TypePath { qself: None, path }) = cast.ty.as_ref()
+            && let syn::Type::Path(syn::TypePath { qself: None, path, .. }) = cast.ty.as_ref()
             && path.is_ident("usize")
         {
             quote!(if ::core::primitive::usize::BITS == 64 {
@@ -3049,7 +3049,7 @@ fn extract_literal_axes(expression: &syn::Expr, kind: &str) -> syn::Result<Vec<u
 /// Returns the `DataType` variant name corresponding to the scalar element type `r#type` in a `value as T` cast, or
 /// [`None`] when `r#type` is not a supported scalar element type.
 fn cast_data_type(r#type: &syn::Type) -> Option<&'static str> {
-    let syn::Type::Path(syn::TypePath { qself: None, path }) = r#type else {
+    let syn::Type::Path(syn::TypePath { qself: None, path, .. }) = r#type else {
         return None;
     };
     if let Some(element) = path.get_ident() {
@@ -3063,7 +3063,7 @@ fn cast_data_type(r#type: &syn::Type) -> Option<&'static str> {
     else {
         return None;
     };
-    let Some(syn::GenericArgument::Type(syn::Type::Path(syn::TypePath { qself: None, path: component }))) =
+    let Some(syn::GenericArgument::Type(syn::Type::Path(syn::TypePath { qself: None, path: component, .. }))) =
         args.first().filter(|_| args.len() == 1)
     else {
         return None;
@@ -3079,7 +3079,7 @@ fn cast_data_type(r#type: &syn::Type) -> Option<&'static str> {
 
 /// Returns `true` if `r#type` names one of the 11 primitive Rust scalar element types directly.
 fn is_primitive_type(r#type: &syn::Type) -> bool {
-    let syn::Type::Path(syn::TypePath { qself: None, path }) = r#type else {
+    let syn::Type::Path(syn::TypePath { qself: None, path, .. }) = r#type else {
         return false;
     };
     path.get_ident()

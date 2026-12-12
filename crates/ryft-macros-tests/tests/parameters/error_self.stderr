@@ -103,8 +103,6 @@ note: required for `Generics<Placeholder, T>` to implement `ParameterizedFamily<
    |          ^^^^^^^^^^^^^
 10 | pub struct Generics<P: Parameter, T: Trait<Assoc = Self>>
    |                                            ------------ unsatisfied trait bound
-   = help: consider manually implementing `ParameterizedFamily<Placeholder>` to avoid undesired bounds caused by "imperfect derives"
-   = note: to learn more, visit <https://github.com/rust-lang/rust/issues/26925>
    = note: this error originates in the derive macro `Parameterized` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error[E0271]: type mismatch resolving `<T as Trait>::Assoc == Generics<Placeholder, T>`
@@ -141,8 +139,6 @@ note: required for `Generics<Placeholder, T>` to implement `ParameterizedFamily<
    |          ^^^^^^^^^^^^^
 10 | pub struct Generics<P: Parameter, T: Trait<Assoc = Self>>
    |                                            ------------ unsatisfied trait bound
-   = help: consider manually implementing `ParameterizedFamily<Placeholder>` to avoid undesired bounds caused by "imperfect derives"
-   = note: to learn more, visit <https://github.com/rust-lang/rust/issues/26925>
    = note: this error originates in the derive macro `Parameterized` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error[E0271]: type mismatch resolving `<T as Trait>::Assoc == Generics<Placeholder, T>`

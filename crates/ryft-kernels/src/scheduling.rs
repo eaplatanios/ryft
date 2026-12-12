@@ -2182,7 +2182,7 @@ mod tests {
             let error = execution.result().as_ref().unwrap_err();
             assert_eq!(
                 error.downcast_custom::<KernelInterpretationError>(),
-                Some(&KernelInterpretationError::Nan {
+                Some(&KernelInterpretationError::NaN {
                     operation: REFERENCE_ATOMIC_ADD_UPDATE_OPERATION_NAME,
                     position: "input",
                     value: 1,

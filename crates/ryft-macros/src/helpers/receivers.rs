@@ -90,7 +90,7 @@ impl ReplaceSelf<'_> {
                 self.process_type(&mut ty.elem);
                 self.process_expression(&mut ty.len);
             }
-            syn::Type::BareFn(ty) => {
+            syn::Type::FnPtr(ty) => {
                 ty.inputs.iter_mut().for_each(|input| self.process_type(&mut input.ty));
                 self.process_return_type(&mut ty.output);
             }
@@ -223,7 +223,7 @@ impl ReplaceSelf<'_> {
                 });
             }
             syn::PathArguments::Parenthesized(arguments) => {
-                arguments.inputs.iter_mut().for_each(|input| self.process_type(input));
+                arguments.inputs.iter_mut().for_each(|input| self.process_type(&mut input.ty));
                 self.process_return_type(&mut arguments.output);
             }
         });

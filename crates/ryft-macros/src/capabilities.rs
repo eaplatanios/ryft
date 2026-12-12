@@ -129,7 +129,7 @@ impl CapabilityCodeGenerator {
                 let content;
                 syn::parenthesized!(content in meta.input);
                 let family = match content.parse::<syn::Type>()? {
-                    syn::Type::Path(syn::TypePath { qself: None, path }) => path,
+                    syn::Type::Path(syn::TypePath { qself: None, path, .. }) => path,
                     family => {
                         return Err(syn::Error::new_spanned(
                             family,
@@ -174,7 +174,9 @@ impl CapabilityCodeGenerator {
             .iter()
             .enumerate()
             .filter_map(|(index, parameter)| match parameter {
-                syn::GenericParam::Type(parameter) if parameter.default.as_ref().is_some_and(is_universe_default) => {
+                syn::GenericParam::Type(parameter)
+                    if parameter.default.as_ref().is_some_and(|(_, default)| is_universe_default(default)) =>
+                {
                     Some((index, parameter))
                 }
                 _ => None,
@@ -267,7 +269,7 @@ impl CapabilityCodeGenerator {
                         && parameter
                             .default
                             .as_ref()
-                            .is_some_and(|default| default.matches_ident(&SELF_TYPE.into())) =>
+                            .is_some_and(|(_, default)| default.matches_ident(&SELF_TYPE.into())) =>
                 {
                     self_parameters.push(parameter.ident.clone());
                     implemented_arguments.push(value_type.to_token_stream());
@@ -286,7 +288,7 @@ impl CapabilityCodeGenerator {
         let universe_parameter = item
             .generics
             .type_params()
-            .find(|parameter| parameter.default.as_ref().is_some_and(is_universe_default));
+            .find(|parameter| parameter.default.as_ref().is_some_and(|(_, default)| is_universe_default(default)));
         let restated_predicates = item
             .supertraits
             .iter()
@@ -378,7 +380,7 @@ impl CapabilityCodeGenerator {
 
         let mut inputs = signature.inputs.iter();
         match inputs.next() {
-            Some(syn::FnArg::Receiver(receiver)) if receiver.reference.is_some() && receiver.mutability.is_none() => {}
+            Some(syn::FnArg::Receiver(syn::Receiver { kind: syn::ReceiverKind::Reference(_, _, None), .. })) => {}
             _ => return Err(syn::Error::new_spanned(&signature, "projected capability functions must take `&self`")),
         }
 
@@ -445,7 +447,7 @@ impl CapabilityCodeGenerator {
 
         // The success type `R` of the returned `Result<R, E>` (named through any path to `Result`) is the type of the
         // outputs that are lifted back into the heterogeneous universe.
-        let output = if let syn::Type::Path(syn::TypePath { qself: None, path }) = output.as_ref()
+        let output = if let syn::Type::Path(syn::TypePath { qself: None, path, .. }) = output.as_ref()
             && let Some(segment) = path.segments.last()
             && segment.ident == "Result"
             && let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments
@@ -495,7 +497,7 @@ struct Projection {
 
 /// Returns `true` if the provided type is `<Self as Capability>::Universe`, with any path to `Capability`.
 fn is_universe_default(r#type: &syn::Type) -> bool {
-    let syn::Type::Path(syn::TypePath { qself: Some(qualified_self), path }) = r#type else {
+    let syn::Type::Path(syn::TypePath { qself: Some(qualified_self), path, .. }) = r#type else {
         return false;
     };
     let segments = &path.segments;
@@ -509,7 +511,7 @@ fn is_universe_default(r#type: &syn::Type) -> bool {
 /// Returns the single type argument `A` of the provided type if it is a path whose last segment is `name<A>`
 /// (e.g., `Option<A>`, `Vec<A>`, or `std::vec::Vec<A>`), and [`None`] otherwise.
 fn single_type_argument<'t>(r#type: &'t syn::Type, name: &str) -> Option<&'t syn::Type> {
-    let syn::Type::Path(syn::TypePath { qself: None, path }) = r#type else {
+    let syn::Type::Path(syn::TypePath { qself: None, path, .. }) = r#type else {
         return None;
     };
     let segment = path.segments.last()?;

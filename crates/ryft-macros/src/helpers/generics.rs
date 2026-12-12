@@ -133,9 +133,9 @@ impl GenericsHelpers for syn::Generics {
     fn referenced_by_type(&self, ty: &syn::Type) -> bool {
         match ty {
             syn::Type::Array(type_array) => self.referenced_by_type(&type_array.elem),
-            syn::Type::BareFn(type_bare_fn) => {
-                type_bare_fn.inputs.iter().any(|input| self.referenced_by_type(&input.ty))
-                    || self.referenced_by_return_type(&type_bare_fn.output)
+            syn::Type::FnPtr(type_fn_ptr) => {
+                type_fn_ptr.inputs.iter().any(|input| self.referenced_by_type(&input.ty))
+                    || self.referenced_by_return_type(&type_fn_ptr.output)
             }
             syn::Type::Group(type_group) => self.referenced_by_type(&type_group.elem),
             syn::Type::ImplTrait(type_impl_trait) => {
@@ -238,6 +238,7 @@ impl GenericsHelpers for syn::Generics {
         let mut generics = self.clone();
         generics.make_where_clause().predicates.extend(types.into_iter().map(|ty| {
             syn::WherePredicate::Type(syn::PredicateType {
+                attrs: Vec::new(),
                 lifetimes: None,
                 bounded_ty: ty.clone(),
                 colon_token: <syn::Token![:]>::default(),
@@ -261,10 +262,10 @@ impl GenericsHelpers for syn::Generics {
                 .map(|param| match param {
                     syn::GenericParam::Lifetime(_) => param.clone(),
                     syn::GenericParam::Type(param) => {
-                        syn::GenericParam::Type(syn::TypeParam { eq_token: None, default: None, ..param.clone() })
+                        syn::GenericParam::Type(syn::TypeParam { default: None, ..param.clone() })
                     }
                     syn::GenericParam::Const(param) => {
-                        syn::GenericParam::Const(syn::ConstParam { eq_token: None, default: None, ..param.clone() })
+                        syn::GenericParam::Const(syn::ConstParam { default: None, ..param.clone() })
                     }
                 })
                 .collect(),

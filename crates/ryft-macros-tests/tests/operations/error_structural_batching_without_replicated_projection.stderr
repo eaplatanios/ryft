@@ -19,8 +19,6 @@ note: required for `BadOperation` to implement `BatchableOperation<EagerContext<
  8 | #[ryft(type(ArrayIrType), constant(ArrayIrValue<Array>), members(structural(ArrayType)), dispatch(batching))]
  9 | enum BadOperation {
    |      ^^^^^^^^^^^^
-   = help: consider manually implementing `BatchableOperation<EagerContext<ArrayIrValue<ryft::Array>, BadOperation>, ArrayIrBatchingPolicy>` to avoid undesired bounds caused by "imperfect derives"
-   = note: to learn more, visit <https://github.com/rust-lang/rust/issues/26925>
 note: required by a bound in `assert_batchable`
   --> tests/operations/error_structural_batching_without_replicated_projection.rs:14:24
    |

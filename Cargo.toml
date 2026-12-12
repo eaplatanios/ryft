@@ -51,55 +51,55 @@ ryft-rocm = { path = "crates/ryft-rocm", version = "0.0.1", default-features = f
 ryft-triton = { path = "crates/ryft-triton", version = "0.0.1", default-features = false }
 ryft-xla = { path = "crates/ryft-xla", version = "0.0.1", default-features = false }
 ryft-xla-sys = { path = "crates/ryft-xla-sys", version = "0.0.3", default-features = false }
-anyhow = "1.0.102"
-approx = "0.5.1"
-bindgen = "0.72.1"
-convert_case = "0.11.0"
+anyhow = "1.0.105"
+approx = "0.7.0"
+bindgen = "0.73.2"
+convert_case = "0.12.0"
 cutile-ir = "=0.5.1"
-dirs = "6.0.0"
+dirs = "7.0.0"
 dyn-clone = "1.0.20"
-dyn-eq = "0.1.3"
-dyn-hash = "0.2.1"
-fancy-regex = "0.20.2"
-flate2 = "1.1.9"
-futures = "0.3.32"
+dyn-eq = "0.1.4"
+dyn-hash = "1.0.0"
+fancy-regex = "0.21.0"
+flate2 = "1.1.11"
+futures = "0.3.34"
 half = "2.7.1"
 hex = "0.4.3"
-indoc = "2.0.7"
+indoc = "2.0.8"
 libc = "0.2.191"
-libloading = "0.9.0"
-lru = "0.18.0"
+libloading = "0.9.1"
+lru = "0.19.2"
 num-complex = "0.4.6"
 object_store = { version = "0.14.2", default-features = false }
 paste = "1.0.15"
 pretty_assertions = "1.4.1"
-proc-macro2 = "1.0.106"
-prost = "0.14.3"
-prost-build = "0.14.3"
-prost-types = "0.14.3"
-quote = "1.0.44"
-ra-ap-rustc_lexer = "0.186.0"
-reqwest = { version = "0.13.2", features = ["blocking"] }
-serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.149"
-sha2 = "0.11.0"
+proc-macro2 = "1.0.107"
+prost = "0.14.6"
+prost-build = "0.14.4"
+prost-types = "0.14.6"
+quote = "1.0.47"
+ra-ap-rustc_lexer = "0.189.0"
+reqwest = { version = "0.13.5", features = ["blocking"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
 # During development/debugging of our macros it may be useful to add the `extra-traits` feature to aid with debugging.
 # However, it should generally be disabled for releases in order to speed up compile times. Currently though, we have
 # to keep it enabled because our macro library relies on the implementation of [PartialEq] for [syn::Path]s.
 # Reference: https://github.com/dtolnay/proc-macro-workshop#debugging-tips
-syn = { version = "2.0.117", features = [
+syn = { version = "3.0.10", features = [
     "full",
     "visit",
     "visit-mut",
     "extra-traits",
 ] }
-tar = "0.4.44"
-tempfile = "3.25.0"
-thiserror = "2.0.18"
-tokio = { version = "1.54.1", default-features = false, features = ["rt"] }
-trybuild = "1.0.116"
-walkdir = "2.5.0"
-zip = "8.1.0"
+tar = "0.4.46"
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", default-features = false, features = ["rt"] }
+trybuild = "1.0.127"
+walkdir = "3.1.1"
+zip = "9.9.0"
 
 [profile.test]
 debug = 0

@@ -424,6 +424,7 @@ fn test_struct_with_empty_containers() {
 }
 
 #[test]
+#[allow(non_snake_case, reason = "The raw lifetime and the parameter type deliberately share the name `P`.")]
 fn test_struct_with_lifetime() {
     #[derive(Parameterized, Debug, Clone, PartialEq, Eq)]
     struct Struct1<'p, V: Parameter> {

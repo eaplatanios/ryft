@@ -176,14 +176,14 @@ impl IdentHelpers for syn::ConstParam {
 impl IdentHelpers for syn::Type {
     fn ident(&self) -> Option<&syn::Ident> {
         match self {
-            syn::Type::Array(_) | syn::Type::BareFn(_) => None,
+            syn::Type::Array(_) | syn::Type::FnPtr(_) => None,
             syn::Type::Group(t) => t.elem.ident(),
             syn::Type::ImplTrait(_)
             | syn::Type::Infer(_)
             | syn::Type::Macro(_)
             | syn::Type::Never(_)
             | syn::Type::Paren(_) => None,
-            syn::Type::Path(syn::TypePath { qself: None, path }) => path.ident(),
+            syn::Type::Path(syn::TypePath { qself: None, path, .. }) => path.ident(),
             syn::Type::Path(_) => None,
             syn::Type::Ptr(_)
             | syn::Type::Reference(_)
@@ -314,7 +314,7 @@ impl Visit<'_> for ReferencesIdentVisitor<'_> {
         }
     }
 
-    fn visit_type_bare_fn(&mut self, node: &syn::TypeBareFn) {
+    fn visit_type_fn_ptr(&mut self, node: &syn::TypeFnPtr) {
         if self.referenced {
             return;
         }
@@ -385,7 +385,7 @@ impl VisitMut for ReplaceIdentVisitor<'_> {
 
         // The bounds and the default of the parameter may also mention the replaced identifier (e.g., `U: From<T>`).
         node.bounds.iter_mut().for_each(|bound| self.visit_type_param_bound_mut(bound));
-        node.default.iter_mut().for_each(|default| self.visit_type_mut(default));
+        node.default.iter_mut().for_each(|(_, default)| self.visit_type_mut(default));
     }
 }
 
