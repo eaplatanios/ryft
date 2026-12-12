@@ -1642,6 +1642,9 @@ pub(crate) mod tests {
         // The same payload has distinct identities in the portable and extension variants.
         assert_eq!(portable, portable.clone());
         assert_ne!(portable, extension);
+
+        // Both keys contain only an immutable `AddOperation`. Clippy sees the locks in other operation variants.
+        #[allow(clippy::mutable_key_type)]
         let operations = HashMap::from([(portable.clone(), "portable"), (extension.clone(), "extension")]);
         assert_eq!(operations.get(&portable), Some(&"portable"));
         assert_eq!(operations.get(&extension), Some(&"extension"));

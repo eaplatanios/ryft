@@ -40,8 +40,8 @@ use ryft_core::{
     Value, ZeroOperation,
 };
 use ryft_kernels::{
-    KernelBatch, KernelCall, KernelCallFamily, KernelCallOperation, KernelCompiler, KernelDefinition, KernelError,
-    KernelExtension as PortableKernelExtension, KernelExtensionMemorySemantics,
+    KernelBatch, KernelCall, KernelCallOperation, KernelCallOperationFamily, KernelCompiler, KernelDefinition,
+    KernelError, KernelExtension as PortableKernelExtension, KernelExtensionMemorySemantics,
     KernelOperation as PortableKernelOperation, KernelParameterAccess, KernelSchedule, KernelTransformError,
     NoKernelExtension,
 };
@@ -630,7 +630,7 @@ impl LowerableOperation for KernelOperation {
     }
 }
 
-impl KernelCallFamily<Constant> for Operation {
+impl KernelCallOperationFamily<Constant> for Operation {
     fn stage_kernel_call(
         definition: &KernelDefinition,
     ) -> Result<(Self, Program<Constant, Self, Vec<Constant>, Vec<Constant>>), ProgramError> {

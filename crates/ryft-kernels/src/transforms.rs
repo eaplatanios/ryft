@@ -730,10 +730,7 @@ trait RegionRefKernelBatchingExtension {
         mapped_inputs: &[Option<usize>],
         extra_input_types: &[ArrayIrType],
         batched_regions: &mut BatchedRegionCache<Self::Extension>,
-    ) -> Result<
-        (FlatProgram<EagerContext<ArrayIrValue<Array>, KernelOperation<Self::Extension>>>, Vec<Option<usize>>),
-        KernelTransformError,
-    >;
+    ) -> Result<(BatchedRegionProgram<Self::Extension>, Vec<Option<usize>>), KernelTransformError>;
 }
 
 impl<Extension: KernelExtension> RegionRefKernelBatchingExtension
@@ -746,10 +743,7 @@ impl<Extension: KernelExtension> RegionRefKernelBatchingExtension
         mapped_inputs: &[Option<usize>],
         extra_input_types: &[ArrayIrType],
         batched_regions: &mut BatchedRegionCache<Self::Extension>,
-    ) -> Result<
-        (FlatProgram<EagerContext<ArrayIrValue<Array>, KernelOperation<Self::Extension>>>, Vec<Option<usize>>),
-        KernelTransformError,
-    > {
+    ) -> Result<(BatchedRegionProgram<Self::Extension>, Vec<Option<usize>>), KernelTransformError> {
         // Widen mapped reference inputs with a unit batch dimension and preserve region constants.
         let mut builder = ProgramBuilder::<ArrayIrValue<Array>, KernelOperation<Extension>>::new();
         let mut atoms = vec![None; self.atoms().len()];
@@ -970,11 +964,12 @@ impl<Extension: KernelExtension> RegionRefKernelBatchingExtension
     }
 }
 
+/// Program produced by batching a kernel body or one of its nested regions.
+type BatchedRegionProgram<Extension> = FlatProgram<EagerContext<ArrayIrValue<Array>, KernelOperation<Extension>>>;
+
 /// Maps each child region identifier and its mapped input axes to the batched program and its mapped output axes.
-type BatchedRegionCache<Extension> = BTreeMap<
-    (RegionId, Vec<Option<usize>>),
-    (Arc<FlatProgram<EagerContext<ArrayIrValue<Array>, KernelOperation<Extension>>>>, Vec<Option<usize>>),
->;
+type BatchedRegionCache<Extension> =
+    BTreeMap<(RegionId, Vec<Option<usize>>), (Arc<BatchedRegionProgram<Extension>>, Vec<Option<usize>>)>;
 
 /// Validates the mapped dimensions of a signature-checked kernel call against each other and any explicit
 /// batch size. A replicated input contributes no extent.

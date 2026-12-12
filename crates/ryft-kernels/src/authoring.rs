@@ -5,9 +5,10 @@
 //! of its values and adds no operation semantics or host evaluation path of its own, so explicit builders, generated
 //! code, and ordinary program replay all see the same operation payloads.
 //!
-//!   - [`KernelCallFamily`], [`KernelCallContext`], [`call_kernel_in`], and [`KernelCall`] invoke or stage a portable
-//!     [`KernelDefinition`] across concrete host arrays, array IR tracing and transform contexts, and backend execution
-//!     and compilation domains. Staging first validates the definition with [`KernelDefinition::validate_for_staging`].
+//!   - [`KernelCallOperationFamily`], [`KernelCallContext`], [`call_kernel_in`], and [`KernelCall`] invoke or stage a
+//!     portable [`KernelDefinition`] across concrete host arrays, array IR tracing and transform contexts, and backend
+//!     execution and compilation domains. Staging first validates the definition with
+//!     [`KernelDefinition::validate_for_staging`].
 //!   - [`mapped_call`] constructs a [`KernelCallOperation`] from a [`Grid`], one [`ParameterWindow`] per parameter, and
 //!     the types of its scalar prefetch values. A window is the whole array or a block whose starts are
 //!     [`MappingExpression`]s over the grid coordinates and the prefetched dimensions, which this function lowers into
@@ -71,11 +72,9 @@ use crate::memory::{
 use crate::operations::{KernelExtension, KernelOperation};
 use crate::validation::KernelParameterAccess;
 
-// TODO(eaplatanios): Review from here onwards.
-
-/// Operation family over [`ArrayIrType`] that can stage or interpret portable [`KernelDefinition`] calls over
-/// `Constant` literals.
-pub trait KernelCallFamily<Constant: Value<Type = ArrayIrType>>: Operation<Type = ArrayIrType> {
+/// Operation family over [`ArrayIrType`] that can represent a portable [`KernelDefinition`] as a call operation and
+/// an attached body program with `Constant` literals.
+pub trait KernelCallOperationFamily<Constant: Value<Type = ArrayIrType>>: Operation<Type = ArrayIrType> {
     /// Validates `definition` with [`KernelDefinition::validate_for_staging`] and converts it into this operation
     /// family's kernel call operation and attached body program. The effects of a staged [`KernelCallOperation`]
     /// rely on this validation.
@@ -89,7 +88,9 @@ pub trait KernelCallFamily<Constant: Value<Type = ArrayIrType>>: Operation<Type 
     ) -> Result<(Self, Program<Constant, Self, Vec<Constant>, Vec<Constant>>), ProgramError>;
 }
 
-impl<Extension: Operation<Type = ArrayIrType>> KernelCallFamily<ArrayIrValue<Array>> for KernelOperation<Extension> {
+impl<Extension: Operation<Type = ArrayIrType>> KernelCallOperationFamily<ArrayIrValue<Array>>
+    for KernelOperation<Extension>
+{
     #[inline]
     fn stage_kernel_call(
         definition: &KernelDefinition,
@@ -104,9 +105,10 @@ impl<Extension: Operation<Type = ArrayIrType>> KernelCallFamily<ArrayIrValue<Arr
 }
 
 impl<Extension: KernelExtension> KernelDefinition<Extension> {
-    /// Validates that a call to this definition can be staged in a program. Every [`KernelCallFamily`] implementation
-    /// calls this method before staging. It runs [`Self::verify`] to reject static failures such as a write-only
-    /// output that the body never writes. Otherwise, simplification could remove an unused call and hide its failure.
+    /// Validates that a call to this definition can be staged in a program. Every [`KernelCallOperationFamily`]
+    /// implementation calls this method before staging. It runs [`Self::verify`] to reject static failures such as a
+    /// write-only output that the body never writes. Otherwise, simplification could remove an unused call and hide
+    /// its failure.
     ///
     /// Validation can defer verification only when [`KernelCallOperation::effects`] declares an
     /// [`EffectClass::OrderedAssertion`] that preserves the call even when its results are unused. For a dynamic grid
@@ -121,11 +123,11 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
     pub fn validate_for_staging(&self) -> Result<(), KernelInitializationError> {
         match self.verify() {
             Ok(_) => Ok(()),
-            // The call predicts which launches may need deferred verification from its metadata alone. If that
-            // prediction misses a case, reject the call so simplification cannot discard a potential failure.
             Err(error)
                 if error.is_deferrable() && self.operation().effects().declares(EffectClass::OrderedAssertion) =>
             {
+                // The call predicts which launches may need deferred verification from its metadata alone. If that
+                // prediction misses a case, reject the call so simplification cannot discard a potential failure.
                 Ok(())
             }
             Err(error) => Err(error),
@@ -133,18 +135,17 @@ impl<Extension: KernelExtension> KernelDefinition<Extension> {
     }
 }
 
-/// Array IR [`Context`] that can bind or execute portable [`KernelDefinition`] calls.
-///
-/// Every [`Context`] over [`ArrayIrType`] whose operation family implements [`KernelCallFamily`] for its constant
-/// family implements this trait automatically, covering eager kernel interpretation, kernel tracing, `ryft-core`
-/// program transforms (i.e., nested tracing, partial evaluation, batching, and differentiation), and backend domains.
+/// Array IR [`Context`] that can bind or execute portable [`KernelDefinition`] calls. Every [`Context`] over
+/// [`ArrayIrType`] whose operation family implements [`KernelCallOperationFamily`] for its constant family implements
+/// this trait automatically, covering eager kernel interpretation, kernel tracing, `ryft-core` program transforms
+/// (i.e., nested tracing, partial evaluation, batching, and differentiation), and backend domains.
 pub trait KernelCallContext: Context<Type = ArrayIrType> {
     /// Binds or executes `definition` on `inputs` in this context, staging it through
-    /// [`KernelCallFamily::stage_kernel_call`], which validates it first.
+    /// [`KernelCallOperationFamily::stage_kernel_call`], which validates it first.
     ///
     /// # Errors
     ///
-    /// Returns the [`ProgramError`] of [`KernelCallFamily::stage_kernel_call`] or [`Context::bind`].
+    /// Returns the [`ProgramError`] of [`KernelCallOperationFamily::stage_kernel_call`] or [`Context::bind`].
     fn call_kernel(
         &self,
         definition: &KernelDefinition,
@@ -154,7 +155,7 @@ pub trait KernelCallContext: Context<Type = ArrayIrType> {
 
 impl<C: Context<Type = ArrayIrType>> KernelCallContext for C
 where
-    C::Operation: KernelCallFamily<C::Constant>,
+    C::Operation: KernelCallOperationFamily<C::Constant>,
 {
     #[inline]
     fn call_kernel(
@@ -215,13 +216,14 @@ pub trait KernelCall: Clone + Typed<Type = ArrayType> {
     /// # Errors
     ///
     /// Returns the [`ProgramError`] of [`KernelDefinition::interpret`] for concrete host [`Array`] inputs, or of
-    /// [`call_kernel_in`] for symbolic [`ProjectedValue`] inputs. Symbolic [`ProjectedValue`] calls with empty
-    /// `inputs` fail with [`ProgramError::Type`] because no context can be recovered from `inputs`, so callers should
-    /// use [`call_kernel_in`] instead.
+    /// [`call_kernel_in`] for symbolic [`ProjectedValue`] inputs. Symbolic [`ProjectedValue`] calls with empty `inputs`
+    /// fail with [`ProgramError::Type`] because no context can be recovered from `inputs`, so callers should use
+    /// [`call_kernel_in`] instead.
     fn call_kernel(definition: &KernelDefinition, inputs: &[Self]) -> Result<Vec<Self>, ProgramError>;
 }
 
 impl KernelCall for Array {
+    #[inline]
     fn call_kernel(definition: &KernelDefinition, inputs: &[Self]) -> Result<Vec<Self>, ProgramError> {
         definition.interpret(inputs.to_vec(), DEFAULT_KERNEL_VERIFICATION_MAXIMUM_PROGRAMS)
     }
@@ -231,6 +233,7 @@ impl<V: Value<Type = ArrayIrType, Dispatch = ValueDomainDispatch>> KernelCall fo
 where
     V::Domain: KernelCallContext,
 {
+    #[inline]
     fn call_kernel(definition: &KernelDefinition, inputs: &[Self]) -> Result<Vec<Self>, ProgramError> {
         let first = inputs.first().ok_or_else(|| {
             ProgramError::Type(TypeError::invalid(
@@ -240,6 +243,8 @@ where
         call_kernel_in(&first.value().domain(), definition, inputs)
     }
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Declares one [`KernelParameter`] whose window is its whole array, using a [`BlockMapping`] with no inputs that
 /// returns zero starts, which suits a rank-0 logical grid. Generated tiled definitions use explicit mappings instead,
@@ -2488,7 +2493,7 @@ mod tests {
     }
 
     #[test]
-    fn test_kernel_call_family_stage_kernel_call() {
+    fn test_kernel_call_operation_family_stage_kernel_call() {
         let definition = filled_output_definition(vector_output_call());
         let expected = indoc! {"
             lambda %0:ref<i32[2]> .
@@ -2506,7 +2511,7 @@ mod tests {
     }
 
     #[test]
-    fn test_kernel_call_family_stage_kernel_call_rejects_incomplete_body() {
+    fn test_kernel_call_operation_family_stage_kernel_call_rejects_incomplete_body() {
         // A call with no effects could be deleted if staging deferred this failure.
         let definition = unwritten_output_definition();
         assert_eq!(
@@ -2516,7 +2521,7 @@ mod tests {
     }
 
     #[test]
-    fn test_kernel_call_family_stage_kernel_call_deferred_qualification() {
+    fn test_kernel_call_operation_family_stage_kernel_call_deferred_qualification() {
         // Dynamic grid extents and exhausted proof budgets both require an assertion on the staged call.
         let assertion = Effects::explicit(EffectClasses::single(EffectClass::OrderedAssertion));
         let dynamic = filled_output_definition(dynamic_output_call());

@@ -372,7 +372,7 @@ pub const KERNEL_CALL_OPERATION_NAME: &str = "kernel_call";
 /// and not here.
 ///
 /// The effects of a call describe a qualified definition. Staging through
-/// [`KernelCallFamily::stage_kernel_call`](crate::KernelCallFamily::stage_kernel_call),
+/// [`KernelCallOperationFamily::stage_kernel_call`](crate::KernelCallOperationFamily::stage_kernel_call),
 /// and therefore through [`KernelCallContext::call_kernel`](crate::KernelCallContext::call_kernel) and
 /// [`call_kernel_in`](crate::call_kernel_in), first calls [`KernelDefinition::validate_for_staging`] to reject
 /// static qualification failures (e.g., a write-only output that the body never writes). A builder that inserts a
