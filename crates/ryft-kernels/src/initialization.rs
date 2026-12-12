@@ -9,8 +9,8 @@
 //! # Entry Points
 //!
 //! [`RegionRefKernelInitializationExtension::validate_kernel_initialization`] checks the attached body against
-//! the [`KernelCallOperation`] that launches it. [`VerifiedKernel::new`](crate::VerifiedKernel::new) requires this
-//! proof before compiler admission. [`KernelDefinition::interpret`](crate::KernelDefinition::interpret) and
+//! the [`KernelCallOperation`] that launches it. [`VerifiedKernel::new`](crate::VerifiedKernel::new) requires
+//! this proof before compiler admission. [`KernelDefinition::interpret`](crate::KernelDefinition::interpret) and
 //! [`KernelDefinition::interpret_interleavings`](crate::KernelDefinition::interpret_interleavings) run the same
 //! checks and reuse the returned [`KernelReferenceSummary`] when they replay the body.
 //!
@@ -20,62 +20,60 @@
 //! allocation), the [`ArrayAddressing`] of that root and a sorted list of the disjoint ranges of its row-major element
 //! offsets that are definitely initialized. Reference inputs of an attached region resolve to the canonical roots of
 //! the attaching region through the bindings of that particular attachment, so a region that is attached in several
-//! places is analyzed separately for each attachment. Read-only and read-write parameters start complete and
-//! write-only parameters start empty, except at the later steps of a carry axis described below. Every access relates
-//! to its root through the root slice axes of its canonical transform path, which form its static selection.
+//! places is analyzed separately for each attachment. Read-only and read-write parameters start complete and write-only
+//! parameters start empty, except at the later steps of a carry axis described below. Every access relates to its root
+//! through the root slice axes of its canonical transform path, which form its static selection.
 //!
 //! # Transfer Rules
 //!
-//! The analysis visits the instructions of a region in execution order and applies one rule to each kind of
-//! operation. Kernel operations without a rule fail with [`KernelInitializationError::UnsupportedOperation`].
+//! The analysis visits the instructions of a region in execution order and applies one rule to each kind of operation.
+//! Kernel operations without a rule fail with [`KernelInitializationError::UnsupportedOperation`].
 //!
-//!   - **Reads and writes.** A pure write (i.e., a write or a swap whose old value is unused, which lowers to a store)
+//!   - **Reads and Writes:** A pure write (i.e., a write or a swap whose old value is unused, which lowers to a store)
 //!     adds the elements that it selects to the coverage of its root. Every other access reads its selection, so each
 //!     element that it selects must be initialized, and otherwise it fails with
 //!     [`KernelInitializationError::UninitializedRead`]. Every read of an instruction is checked against the coverage
 //!     that enters that instruction, and its writes are added only once all of its accesses are checked, so an
-//!     instruction never reads an element that only it writes, whatever the order of its accesses. A
-//!     [`ReferenceNewOperation`](ryft_core::ReferenceNewOperation) allocation starts complete, because it is created
-//!     from a value. A [`TileLoadOperation`](crate::indexing::TileLoadOperation) reads its whole source view and checks
-//!     unmasked window validity across it, whereas a [`TileStoreOperation`](crate::indexing::TileStoreOperation) checks
-//!     liveness and pending copy reservations across its destination view without establishing coverage because its
-//!     tile position is dynamic.
-//!   - **Masked accesses.** A [`MaskedLoadOperation`](crate::memory::MaskedLoadOperation),
-//!     [`MaskedStoreOperation`](crate::memory::MaskedStoreOperation),
-//!     [`MaskedSwapOperation`](crate::memory::MaskedSwapOperation), or
-//!     [`MaskedAtomicAddUpdateOperation`](crate::memory::MaskedAtomicAddUpdateOperation) whose mask is statically known
-//!     from boolean constants, [`ZeroOperation`](ryft_core::ZeroOperation),
-//!     [`OneOperation`](ryft_core::OneOperation), scalar [`BroadcastOperation`](ryft_core::BroadcastOperation), or
-//!     [`NotOperation`](ryft_core::NotOperation), including across forwarded control flow inputs, reads and writes
-//!     only the elements that its mask selects. An unknown runtime mask may select any element, so a masked read
-//!     requires its whole selection to be initialized and a masked write establishes no coverage. The only exceptions
-//!     are two forms of masked pure write (i.e., a [`MaskedStoreOperation`](crate::memory::MaskedStoreOperation) or a
-//!     [`MaskedSwapOperation`](crate::memory::MaskedSwapOperation) whose old value is dead) that provably write every
-//!     element of their selection, namely a write under the
-//!     [`WindowMaskOperation`](crate::memory::WindowMaskOperation) validity mask of the same reference and transforms
-//!     that it writes through, and two writes of the same region with the same selection of the same root under a mask
-//!     and its logical negation, including when those masks are forwarded from an enclosing region. Taking a window
-//!     mask accesses no storage, provided its reference is live.
-//!   - **Dynamic selections.** An access whose transform path is dynamic or otherwise unsupported may select any
-//!     element of its root, so it counts as an access of the whole root and its mask is ignored. A read through such
-//!     a selection requires the whole root to be initialized, and otherwise it fails with
+//!     instruction never reads an element that only it writes, whatever the order of its accesses.
+//!     A [`ReferenceNewOperation`](ryft_core::ReferenceNewOperation) allocation starts complete, because it is created
+//!     from a value. A [`TileLoadOperation`](crate::TileLoadOperation) reads its whole source view and checks unmasked
+//!     window validity across it, whereas a [`TileStoreOperation`](crate::TileStoreOperation) checks liveness and
+//!     pending copy reservations across its destination view without establishing coverage because its tile
+//!     position is dynamic.
+//!   - **Masked Accesses:** A [`MaskedLoadOperation`](crate::MaskedLoadOperation),
+//!     [`MaskedStoreOperation`](crate::MaskedStoreOperation), [`MaskedSwapOperation`](crate::MaskedSwapOperation),
+//!     or [`MaskedAtomicAddUpdateOperation`](crate::MaskedAtomicAddUpdateOperation) whose mask is statically known
+//!     from boolean constants, [`ZeroOperation`](ryft_core::ZeroOperation), [`OneOperation`](ryft_core::OneOperation),
+//!     scalar [`BroadcastOperation`](ryft_core::BroadcastOperation), or [`NotOperation`](ryft_core::NotOperation),
+//!     including across forwarded control flow inputs, reads and writes only the elements that its mask selects.
+//!     An unknown runtime mask may select any element, so a masked read requires its whole selection to be initialized
+//!     and a masked write establishes no coverage. The only exceptions are two forms of masked pure write (i.e., a
+//!     [`MaskedStoreOperation`](crate::MaskedStoreOperation) or a [`MaskedSwapOperation`](crate::MaskedSwapOperation)
+//!     whose old value is dead) that provably write every element of their selection, namely a write under the
+//!     [`WindowMaskOperation`](crate::WindowMaskOperation) validity mask of the same reference and transforms that it
+//!     writes through, and two writes of the same region with the same selection of the same root under a mask and its
+//!     logical negation, including when those masks are forwarded from an enclosing region. Taking a window mask
+//!     accesses no storage, provided its reference is live.
+//!   - **Dynamic Selections:** An access whose transform path is dynamic or otherwise unsupported may select any
+//!     element of its root, so it counts as an access of the whole root and its mask is ignored. A read through
+//!     such a selection requires the whole root to be initialized, and otherwise it fails with
 //!     [`KernelInitializationError::UnknownSelection`]. A write through it establishes no coverage.
-//!   - **Asynchronous copies.** An [`AsyncCopyOperation`](crate::memory::AsyncCopyOperation) requires its source
-//!     selection to be initialized when it starts, rejects source and destination selections that overlap within one
-//!     root, and reserves both selections until a [`WaitOperation`](crate::memory::WaitOperation) of the same region
-//!     consumes its completion token. While a copy is pending, an access that overlaps its destination or a mutation
-//!     that overlaps its source fails with [`KernelInitializationError::PendingCopyAccess`], as does ending (e.g.,
-//!     freezing) a root that the copy reserves, even through an empty selection. Every other instruction input naming
-//!     its token fails with [`KernelInitializationError::InvalidCopyTokenAccess`], except for the extension commits and
-//!     waits at their declared completion inputs described below. The coverage of a static destination selection is
-//!     published only at the wait. An instruction with attached regions may run while copies are pending only when none
-//!     of its transitive accesses touches a reserved root or a pending token, and every copy that a region starts must
-//!     complete in that region.
-//!   - **Scratch allocations.** A [`ScratchOperation`](crate::memory::ScratchOperation) allocation starts empty.
-//!   - **Extensions.** An extension operation declares its timing through [`KernelExtension::memory_semantics`],
+//!   - **Asynchronous Copies:** An [`AsyncCopyOperation`](crate::AsyncCopyOperation) requires its source selection to
+//!     be initialized when it starts, rejects source and destination selections that overlap within one root, and
+//!     reserves both selections until a [`WaitOperation`](crate::WaitOperation) of the same region consumes its
+//!     completion token. While a copy is pending, an access that overlaps its destination or a mutation that overlaps
+//!     its source fails with [`KernelInitializationError::PendingCopyAccess`], as does ending (e.g., freezing) a root
+//!     that the copy reserves, even through an empty selection. Every other instruction input naming its token fails
+//!     with [`KernelInitializationError::InvalidCopyTokenAccess`], except for the extension commits and waits at their
+//!     declared completion inputs described below. The coverage of a static destination selection is published only at
+//!     the wait. An instruction with attached regions may run while copies are pending only when none of its transitive
+//!     accesses touches a reserved root or a pending token, and every copy that a region starts must complete in that
+//!     region.
+//!   - **Scratch Allocations:** A [`ScratchOperation`](crate::ScratchOperation) allocation starts empty.
+//!   - **Extensions:** An extension operation declares its timing through [`KernelExtension::memory_semantics`],
 //!     which must agree with its canonical reference effects, and otherwise it fails with
-//!     [`KernelInitializationError::InvalidExtension`]. The completion input of a commit or a wait must reference a
-//!     scalar token with no reference transforms, and otherwise it fails with
+//!     [`KernelInitializationError::InvalidExtension`]. The completion input of a commit or a wait must
+//!     reference a scalar token with no reference transforms, and otherwise it fails with
 //!     [`KernelInitializationError::InvalidCopyToken`] or [`KernelInitializationError::InvalidExtension`]. Synchronous
 //!     reference aliases must pair physical non-token references with matching referent shapes. These checks are
 //!     structural, so they run once for every extension of the body, including in regions attached in several places,
@@ -85,18 +83,18 @@
 //!     completion allocation from the current region, failing with [`KernelInitializationError::InvalidCopyToken`]
 //!     otherwise. Releases retire a physical non-token allocation of the current region that is neither a pending
 //!     completion nor reserved by one. Extensions with attached regions are rejected.
-//!   - **Completion protocols.** A portable async copy produces a token for a portable wait. An asynchronous
-//!     extension declares the token's protocol in [`KernelExtensionMemorySemantics::Asynchronous`]. A commit or
-//!     wait must declare a matching protocol, and a protocol that requires a commit admits exactly one before the
-//!     wait. An incompatible completion fails with [`KernelInitializationError::IncompatibleCompletion`] before
-//!     any reservation is retired or any deferred write is published.
+//!   - **Completion Protocols:** A portable async copy produces a token for a portable wait. An synchronous extension
+//!     declares the token's protocol in [`KernelExtensionMemorySemantics::Asynchronous`]. A commit or wait must declare
+//!     a matching protocol, and a protocol that requires a commit admits exactly one before the wait. An incompatible
+//!     completion fails with [`KernelInitializationError::IncompatibleCompletion`] before any reservation is retired
+//!     or any deferred write is published.
 //!
 //! # Control Flow
 //!
 //! Each branch of a [`ConditionOperation`](ryft_core::ConditionOperation) is analyzed from the state that enters the
 //! condition, and the coverage after the condition is the intersection of the coverage of its branches. A predicate
-//! that compares a grid coordinate that is known to be zero in the current analysis case with a dimension constant, or
-//! that negates or forwards such a predicate, has a known value, so coverage after the condition comes only from the
+//! that compares a grid coordinate that is known to be zero in the current analysis case with a dimension constant,
+//! or that negates or forwards such a predicate, has a known value, so coverage after the condition comes only from the
 //! selected branch while untaken branches are still checked with complete entering coverage to validate local scratch
 //! initialization and asynchronous copy and completion invariants. A [`WhileOperation`](ryft_core::WhileOperation) loop
 //! must have an iteration bound. Its condition region is analyzed from the entering state and its body region once from
@@ -114,12 +112,12 @@
 //! body may initialize the window only at the first step of the chain (e.g., the Pallas form `pl.when(k == 0)`) and
 //! accumulate into it at every step. The body is analyzed once for every combination of a first case and a later case
 //! of each carry axis. In the first case, the carry coordinate is zero and the parameters carried along that axis start
-//! empty. In the later case, they start complete, because the previous step of the chain left the same window
-//! complete. The coordinate of a grid axis with extent 1 is zero in every case. Every case must leave every
-//! write-only parameter complete, and otherwise it fails with [`KernelInitializationError::IncompleteBody`]. Every
-//! carry axis has an extent of at least 2, so a launch with grid points has at most as many cases as grid points.
-//! Each case is one body analysis, so a launch with more than one case and more cases than `maximum_programs` fails
-//! with [`KernelInitializationError::QualificationLimit`] even when no parameter is enumerated.
+//! empty. In the later case, they start complete, because the previous step of the chain left the same window complete.
+//! The coordinate of a grid axis with extent 1 is zero in every case. Every case must leave every write-only parameter
+//! complete, and otherwise it fails with [`KernelInitializationError::IncompleteBody`]. Every carry axis has an extent
+//! of at least 2, so a launch with grid points has at most as many cases as grid points. Each case is one body
+//! analysis, so a launch with more than one case and more cases than `maximum_programs` fails with
+//! [`KernelInitializationError::QualificationLimit`] even when no parameter is enumerated.
 //!
 //! # Launch Qualification
 //!
@@ -132,16 +130,16 @@
 //! and each grid coordinate is used by at most one block axis. Interpreting the mapping at the maximal grid point
 //! checks every window's bounds and the coverage of a write-only output, and its mutable windows may repeat only along
 //! one sequential grid axis, which orders the grid points that share a window. Qualification likewise skips grid
-//! enumeration at every budget after structural validation for a read-only or read-write parameter whose mapping
-//! starts are each affine in at most one input (i.e., built from `Constant`, `Add`, and `Mul` without dead
-//! instructions), provided any non-atomic, non-empty mutations have at most one unseparated varying grid axis and that
-//! axis is sequential, where a varying grid axis is separated when some block axis advances along it by at least its
-//! logical block extent. Parameters whose clipped edge windows appear unordered on full logical extents and all other
-//! mappings are interpreted at every grid point when the grid has at most `maximum_programs` points, and otherwise the
-//! launch fails with [`KernelInitializationError::QualificationLimit`] before coverage is analyzed. The overlapping
-//! mutable windows of an enumerated mapping must belong to grid points that the grid orders, and the union of its
-//! windows must cover a write-only output. Mutable windows that are only accumulated atomically may overlap freely.
-//! Overlapping windows fail with [`KernelInitializationError::OverlappingWindows`] and uncovered outputs with
+//! enumeration at every budget after structural validation for a read-only or read-write parameter whose mapping starts
+//! are each affine in at most one input (i.e., built from `Constant`, `Add`, and `Mul` without dead instructions),
+//! provided any non-atomic, non-empty mutations have at most one unseparated varying grid axis and that axis is
+//! sequential, where a varying grid axis is separated when some block axis advances along it by at least its logical
+//! block extent. Parameters whose clipped edge windows appear unordered on full logical extents and all other mappings
+//! are interpreted at every grid point when the grid has at most `maximum_programs` points, and otherwise the launch
+//! fails with [`KernelInitializationError::QualificationLimit`] before coverage is analyzed. The overlapping mutable
+//! windows of an enumerated mapping must belong to grid points that the grid orders, and the union of its windows must
+//! cover a write-only output. Mutable windows that are only accumulated atomically may overlap freely. Overlapping
+//! windows fail with [`KernelInitializationError::OverlappingWindows`] and uncovered outputs with
 //! [`KernelInitializationError::IncompleteOutput`]. Finally, every non-empty reading access without a mask that the
 //! body analysis recorded on a masked parameter must stay within the elements that are valid in the window of every
 //! grid point, and otherwise it fails with [`KernelMemoryError::UnmaskedWindowAccess`].
@@ -156,13 +154,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::mem::{replace, take};
 use std::ops::Range;
 
+use thiserror::Error;
+
 use ryft_core::{
     Array, ArrayAddressing, ArrayIrOperation, ArrayIrType, ArrayIrValue, ArrayOperation, ArraySliceAxis, ArrayType,
     Atom, AtomId, ComparisonDirection, DataType, Dimension, DimensionOperation, DimensionValue, InstructionId,
     Operation, ProgramError, ReferenceAccessMode, ReferenceEffect, ReferenceRoot, ReferenceType, ReferenceViewOverlap,
     RegionId, RegionRef, Type, Typed, TypedProgram, ValueId,
 };
-use thiserror::Error;
 
 use crate::calls::{KernelCallOperation, KernelError, KernelParameter};
 use crate::grids::GridExecution;
@@ -173,8 +172,6 @@ use crate::operations::{
     is_completion_compatible,
 };
 use crate::validation::{KernelParameterAccess, KernelReferenceSummary, KernelSwapLowering};
-
-// TODO(eaplatanios): Review this module.
 
 /// A body or launch lacks a definite initialization or disjointness proof.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Error)]
@@ -222,12 +219,7 @@ pub enum KernelInitializationError {
     InvalidExtension { instruction: InstructionId, message: String },
 
     #[error("kernel initialization cannot prove the selection of reference input {input_index} at {instruction}")]
-    UnknownSelection {
-        instruction: InstructionId,
-
-        /// Position among the instruction's inputs of the reference input with a dynamic or unsupported transform path.
-        input_index: usize,
-    },
+    UnknownSelection { instruction: InstructionId, input_index: usize },
 
     #[error("kernel instruction {instruction} reads uninitialized elements of {root}")]
     UninitializedRead { instruction: InstructionId, root: ReferenceRoot },
@@ -236,11 +228,7 @@ pub enum KernelInitializationError {
     IncompleteBody { parameter: usize },
 
     #[error("kernel initialization cannot statically resolve the {boundary} of the launch")]
-    UnsupportedLaunch {
-        /// Launch metadata component that is not statically resolved, such as unspecialized scalar prefetch or grid
-        /// extents.
-        boundary: &'static str,
-    },
+    UnsupportedLaunch { boundary: &'static str },
 
     #[error("kernel qualification requires {programs} programs, exceeding the limit {maximum}")]
     QualificationLimit { programs: usize, maximum: usize },
@@ -251,6 +239,8 @@ pub enum KernelInitializationError {
     #[error("kernel grid does not cover write-only parameter {parameter}")]
     IncompleteOutput { parameter: usize },
 }
+
+// TODO(eaplatanios): Review from here onwards.
 
 /// Checks definite initialization and launch safety for a [`RegionRef`] containing [`KernelOperation`]s.
 /// The analysis uses the concrete array constants and the memory semantics of each operation in the body.
