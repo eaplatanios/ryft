@@ -2,19 +2,23 @@
 //!
 //! [Ordinary host interpretation](KernelDefinition::interpret) runs grid points one at a time. A device
 //! can interleave their instructions, which can change the result of a floating-point atomic accumulation.
-//! [Exhaustive exploration](KernelDefinition::interpret_interleavings) exposes every admitted order up to a
-//! caller-supplied limit. [Random sampling](KernelDefinition::interpret_random_interleavings) explores larger
-//! schedule spaces reproducibly. Both describe legal instruction orders independently of device timing.
+//! [Exhaustive exploration](KernelDefinition::interpret_interleavings) replays all admitted interleavings if their
+//! count is within a caller-supplied limit. [Random sampling](KernelDefinition::interpret_random_interleavings)
+//! provides a reproducible way to explore kernels with too many interleavings to enumerate. Both approaches are
+//! independent of device timing.
 //!
 //! # Interleavings
 //!
-//! An interleaving merges the instruction sequences of all grid points into one order. Each point executes
-//! the body instructions in program order. [`GridExecution::Parallel`] axes allow every merge. Along a
-//! [`GridExecution::Sequential`] axis, a point with a non-zero coordinate waits for its immediate predecessor
-//! to finish. Applying this rule on each sequential axis enforces the full partial order of the [`Grid`].
+//! An interleaving merges the body instructions of all grid points while preserving program order within each point.
+//! [`GridExecution::Parallel`] axes impose no further constraints. Along a [`GridExecution::Sequential`] axis, a point
+//! with a non-zero coordinate waits for its immediate predecessor to finish. Applying this rule on each sequential
+//! axis enforces the full partial order of the [`Grid`].
 //!
-//! The explorer qualifies the specialized definition once and computes the parameter windows once per grid
-//! point. Each order runs with fresh private storage and runtime state, using the same
+//! The [order](KernelInterleaving::order) represents an interleaving as a sequence of row-major grid point indices.
+//! Each index selects the grid point that executes its next body instruction.
+//!
+//! The explorer qualifies the specialized definition once and computes the parameter windows once per grid point.
+//! It replays each interleaving with fresh private storage and runtime state, using the same
 //! [`RegionInterpreter`](ryft_core::RegionInterpreter) and qualified context as
 //! [`KernelDefinition::interpret_with_trace`].
 //!
@@ -48,13 +52,13 @@
 //! [`KernelDebugOptions::maximum_programs`] bounds the number of grid points. For each point, the explorer charges
 //! one replay step for entry into the body, one per built-in instruction, and the declared cost of each extension
 //! instruction. It computes this upper bound with checked arithmetic and checks it against
-//! [`KernelDebugOptions::maximum_steps`] when set. Each order has its own budget.
+//! [`KernelDebugOptions::maximum_steps`] when set. Each interleaving has its own budget.
 //!
-//! Exhaustive exploration fails before replay if the number of orders exceeds `maximum_interleavings`. A launch with
-//! no grid points or no instructions has one empty order. Sampling draws `sample_count` orders with replacement. Each
-//! [`KernelInterleaving`] retains the full order, the trace of attempted bindings selected by the coordinate filter,
-//! and either the functional outputs or the execution error. A failure in one order does not prevent replay of
-//! subsequent orders.
+//! Exhaustive exploration fails before replay if the number of interleavings exceeds `maximum_interleavings`. A launch
+//! with no grid points or no instructions admits one empty interleaving. Sampling draws `sample_count` interleavings
+//! with replacement. Each [`KernelInterleaving`] retains the full grid point order, the trace of attempted bindings
+//! selected by the coordinate filter, and either the functional outputs or the execution error. If replay fails for
+//! one interleaving, the explorer continues with the remaining interleavings.
 
 use std::alloc::Layout;
 use std::hash::{Hash, Hasher};
@@ -194,8 +198,6 @@ impl Hash for KernelInterleaving {
     }
 }
 
-// TODO(eaplatanios): Review from here onwards.
-
 impl<Extension> KernelDefinition<Extension>
 where
     EagerContext<ArrayIrValue<Array>, KernelOperation<Extension>>: Domain<
@@ -206,23 +208,23 @@ where
         >,
     Extension: KernelExtension + InterpretableOperation<EagerContext<ArrayIrValue<Array>, KernelOperation<Extension>>>,
 {
-    /// Replays every instruction order consistent with program order and the grid's sequential axes. Each order
-    /// starts from the same inputs and retains its own outputs or execution error.
+    /// Replays every interleaving that respects program order and the grid's sequential axes. Each replay starts from
+    /// the same inputs and produces a [`KernelInterleaving`] with its own result and trace.
     ///
     /// Scalar prefetch values are specialized from the inputs. The resulting kernel must have static grid extents,
     /// a flat body, [`BoundaryPolicy::InBounds`] windows and atomic updates of at most one element. Extensions must
     /// declare a positive [`KernelExtension::replay_cost`], including for failing bindings. Asynchronous extensions
     /// cannot access atomic-only read-write parameters. Qualification rejects races and uninitialized reads.
     ///
-    /// Planning checks the grid size, replay step bound per order and total number of orders before replay. A
-    /// grid with no points or a body with no instructions still has one empty order.
+    /// Before replay, the interpreter checks the grid size, the replay step bound per interleaving, and the total
+    /// number of interleavings. A grid with no points or a body with no instructions admits one empty interleaving.
     ///
     /// # Parameters
     ///
     ///   - `inputs`: Arrays in the definition's ordinary input order, followed by any scalar prefetch values.
     ///   - `options`: Grid point limit, optional replay step limit, optional NaN and infinity checks, and optional
     ///     coordinate filter applied to the trace recorded for each interleaving.
-    ///   - `maximum_interleavings`: Maximum number of complete instruction orders to execute.
+    ///   - `maximum_interleavings`: Maximum number of interleavings to replay.
     ///
     /// # Errors
     ///
@@ -230,9 +232,9 @@ where
     /// [`KernelDebugOptions::maximum_programs`] (i.e., [`KernelInterpretationError::ProgramLimit`]), when scalar
     /// prefetch specialization or qualification fails (e.g., with a [`KernelInitializationError`] for a dynamic grid
     /// extent, overlapping non-atomic parallel windows, or an uninitialized read), or with a [`KernelSchedulingError`]
-    /// when the kernel is unsupported, the grid or order exceeds the host address space, or the order count or
-    /// planned replay steps exceed their limits. Each [`KernelInterleaving::result`] reports any error encountered
-    /// while executing its order.
+    /// when the kernel is unsupported, the grid or the sequence of grid point indices exceeds the host address
+    /// space, or the interleaving count or planned replay steps exceed their limits. Errors encountered during
+    /// replay are recorded in the corresponding [`KernelInterleaving::result`].
     #[inline]
     pub fn interpret_interleavings(
         &self,
@@ -243,22 +245,22 @@ where
         self.interpret_selected_interleavings(inputs, options, ScheduledSelection::Exhaustive { maximum_interleavings })
     }
 
-    /// Samples `sample_count` instruction orders with replacement from a deterministic stream initialized by
-    /// `seed`. The same admission, qualification and replay step checks as [`Self::interpret_interleavings`] run
-    /// even when `sample_count` is zero.
+    /// Samples `sample_count` interleavings with replacement from a deterministic stream initialized by `seed` and
+    /// replays each one. The same admission, qualification, and replay step checks as [`Self::interpret_interleavings`]
+    /// run even when `sample_count` is zero.
     ///
-    /// Each step chooses a ready grid point in proportion to its remaining instructions plus its share of
-    /// downstream sequential work. For independent chains of remaining lengths `r₁, …, rₙ`, choosing chain `i`
-    /// with probability `rᵢ / ∑ⱼ rⱼ` samples uniformly from the `(∑ⱼ rⱼ)! / ∏ⱼ (rⱼ!)` possible merges. With
-    /// multiple sequential axes, a point can depend on several predecessors. The sampler respects every such
-    /// dependency, but the distribution over complete orders need not be uniform.
+    /// Each step chooses a ready grid point in proportion to its remaining instructions plus its share of downstream
+    /// sequential work. For independent chains of remaining lengths `r₁, …, rₙ`, choosing chain `i` with probability
+    /// `rᵢ / ∑ⱼ rⱼ` samples uniformly from the `(∑ⱼ rⱼ)! / ∏ⱼ (rⱼ!)` possible interleavings. With multiple sequential
+    /// axes, a point can depend on several predecessors. The sampler respects every such dependency, but the
+    /// distribution over interleavings need not be uniform.
     ///
     /// # Parameters
     ///
     ///   - `inputs`: Arrays in the definition's ordinary input order, followed by any scalar prefetch values.
     ///   - `options`: Grid point limit, optional replay step limit, optional NaN and infinity checks, and optional
     ///     coordinate filter applied to the trace recorded for each sampled interleaving.
-    ///   - `sample_count`: Number of complete instruction orders to sample and execute.
+    ///   - `sample_count`: Number of interleavings to sample and replay.
     ///   - `seed`: Seed for deterministic selection weighted by remaining work among ready grid points at each step.
     ///
     /// # Errors
@@ -270,6 +272,7 @@ where
     /// when the kernel is not admitted, the grid or sample list exceeds the host address space, or its replay step
     /// count overflows or exceeds [`KernelDebugOptions::maximum_steps`]. Failures of individual sampled interleavings
     /// are returned in their [`KernelInterleaving::result`] instead.
+    #[inline]
     pub fn interpret_random_interleavings(
         &self,
         inputs: Vec<Array>,
@@ -280,8 +283,8 @@ where
         self.interpret_selected_interleavings(inputs, options, ScheduledSelection::Random { sample_count, seed })
     }
 
-    /// Qualifies this definition once, precomputes parameter windows for each grid point once, generates instruction
-    /// orders according to `selection`, and replays each order with fresh reference storage and trace state.
+    /// Qualifies this definition once and precomputes the parameter windows for each grid point. It then replays each
+    /// interleaving chosen by `selection` with fresh reference storage and trace state.
     fn interpret_selected_interleavings(
         &self,
         inputs: Vec<Array>,
@@ -296,6 +299,7 @@ where
         let extents = grid.static_extents().ok_or_else(|| {
             ProgramError::custom(KernelInitializationError::UnsupportedLaunch { boundary: "grid extents" })
         })?;
+
         let points = grid.points(&extents).map_err(ProgramError::custom)?;
         if points.len() > options.maximum_programs() {
             return Err(ProgramError::custom(KernelInterpretationError::ProgramLimit {
@@ -311,6 +315,7 @@ where
                 .validate_kernel_initialization(specialized.operation(), options.maximum_programs())
                 .map_err(ProgramError::custom)?,
         );
+
         let instructions = costs.len();
         let required = replay_steps(costs, points.len()).map_err(ProgramError::custom)?;
         if let Some(maximum) = options.maximum_steps()
@@ -319,7 +324,7 @@ where
             return Err(ProgramError::custom(KernelSchedulingError::StepLimit { required, maximum }));
         }
 
-        // Plan from the checked grid size before allocating coordinates. Even an empty launch has one order.
+        // Plan from the checked grid size before allocating coordinates. Even an empty launch admits one interleaving.
         let mut exhaustive;
         let mut random;
         let orders: &mut dyn Iterator<Item = Vec<usize>> = match selection {
@@ -361,16 +366,18 @@ where
                 .and_then(|outputs| Self::restore_output_shardings(outputs, &output_types));
             interleavings.push(KernelInterleaving { result, trace, order });
         }
+
         Ok(interleavings)
     }
 
-    /// Checks whether this specialized body can be interleaved at instruction boundaries and returns the replay
-    /// step bound of each instruction in program order.
+    /// Checks whether this specialized body can be interleaved at instruction boundaries and returns the replay step
+    /// bound of each instruction in program order.
     fn scheduled_replay_costs(&self) -> Result<Vec<usize>, ProgramError> {
         let body = self.body().entry_region_ref();
         if body.instructions().iter().any(|instruction| !instruction.regions().is_empty()) {
             return Err(ProgramError::custom(KernelSchedulingError::Unsupported { reason: "attached regions" }));
         }
+
         if self
             .operation()
             .parameters()
@@ -412,9 +419,11 @@ where
                         }
                         Some(cost) => cost,
                     };
-                    // Qualification diagnoses invalid memory declarations before any order is replayed.
+
+                    // Qualification diagnoses invalid memory declarations before replaying any interleaving.
                     let asynchronous =
                         matches!(extension.memory_semantics(), Ok(KernelExtensionMemorySemantics::Asynchronous { .. }));
+
                     (cost, asynchronous)
                 }
             };
@@ -456,14 +465,15 @@ where
                 }
             }
         }
+
         Ok(costs)
     }
 }
 
 impl Grid {
-    /// Enumerates the merges of the instruction orders of all grid points iteratively, avoiding host recursion
-    /// proportional to kernel size. Immediate predecessors along sequential axes suffice to enforce the grid's complete
-    /// partial order.
+    /// Enumerates all admitted interleavings, returning the grid point order of each one. Each order contains one
+    /// row-major grid point index per body instruction step. Iterative backtracking avoids recursion proportional to
+    /// kernel size. Checking immediate predecessors along sequential axes enforces the grid's full partial order.
     fn interleavings(
         &self,
         extents: &[usize],
@@ -474,6 +484,7 @@ impl Grid {
         if maximum == 0 {
             return Err(KernelSchedulingError::InterleavingLimit { maximum });
         }
+
         let steps = order_steps(program_count, instructions)?;
         if steps == 0 {
             return Ok(vec![vec![]]);
@@ -509,9 +520,10 @@ impl Grid {
         Ok(orders)
     }
 
-    /// Samples `sample_count` instruction orders lazily and deterministically from `seed` with SplitMix64, weighting
-    /// each ready point by its remaining instructions and its share of downstream work. A Fenwick tree supports
-    /// selection and weight updates in logarithmic time in the number of points.
+    /// Lazily samples `sample_count` interleavings with replacement, yielding the grid point order of each one in the
+    /// same format as [`Self::interleavings`]. The sampler initializes SplitMix64 with `seed` and weights each ready
+    /// point by its remaining instructions and its share of downstream work. A Fenwick tree supports selection and
+    /// weight updates in logarithmic time in the number of points.
     fn random_interleavings(
         &self,
         extents: &[usize],
@@ -550,6 +562,7 @@ impl Grid {
                 initial_total_weight += weight;
             }
         }
+
         for index in 1..=program_count {
             let parent = index + index.isolate_lowest_one();
             if parent <= program_count {
@@ -589,6 +602,7 @@ impl Grid {
                     fenwick[cursor] -= removed;
                     cursor += cursor.isolate_lowest_one();
                 }
+
                 total_weight -= removed;
                 if finished {
                     for &dependent in &dependents[program] {
@@ -629,19 +643,20 @@ impl Grid {
     }
 }
 
-/// Strategy used by [`KernelDefinition`] to construct admitted instruction orders after qualification.
+// TODO(eaplatanios): Review from here onwards.
+
+/// Strategy used by [`KernelDefinition`] to select interleavings after qualification.
 #[derive(Copy, Clone, Debug)]
 enum ScheduledSelection {
-    /// Enumerates every admitted instruction order up to `maximum_interleavings`.
+    /// Enumerates all admitted interleavings or fails if their count exceeds `maximum_interleavings`.
     Exhaustive {
-        /// Maximum complete instruction orders allowed before failing with
-        /// [`KernelSchedulingError::InterleavingLimit`].
+        /// Maximum number of interleavings allowed before returning [`KernelSchedulingError::InterleavingLimit`].
         maximum_interleavings: usize,
     },
 
-    /// Samples `sample_count` admitted instruction orders deterministically from `seed`.
+    /// Samples interleavings with replacement from a deterministic stream initialized by `seed`.
     Random {
-        /// Number of complete instruction orders to sample.
+        /// Number of interleavings to sample.
         sample_count: usize,
 
         /// Seed initializing the deterministic sampler.
@@ -649,8 +664,8 @@ enum ScheduledSelection {
     },
 }
 
-/// Returns the number of instruction steps in an order. Check the layouts of the per-point coordinate and
-/// predecessor tables and the per-step order before allocating any of them.
+/// Returns the length of the grid point order for one interleaving. Checks the layouts of the order and the
+/// per-point coordinate and predecessor tables before allocating any of them.
 fn order_steps(points: usize, instructions: usize) -> Result<usize, KernelSchedulingError> {
     if Layout::array::<Vec<usize>>(points).is_err() {
         return Err(KernelSchedulingError::Unsupported { reason: "grids beyond the host address space" });
@@ -676,7 +691,7 @@ fn sample_weight(state: &mut u64, total: u64) -> u64 {
     }
 }
 
-/// Bounds the replay steps of one order by charging each grid point one body entry plus the positive replay
+/// Bounds the replay steps for one interleaving by charging each grid point one body entry plus the positive replay
 /// costs of its instructions. A grid without points takes no steps even when the per-point cost would overflow.
 fn replay_steps(costs: impl IntoIterator<Item = usize>, points: usize) -> Result<usize, KernelSchedulingError> {
     let mut steps_per_point = Some(1usize);
@@ -1047,7 +1062,7 @@ mod tests {
         .unwrap()
     }
 
-    /// Replays the unique order of two sequential programs, retaining the trace for the accessor tests.
+    /// Replays the only interleaving of two sequential programs, retaining the trace for the accessor tests.
     fn sequential_interleaving() -> KernelInterleaving {
         let definition = atomic_definition(vec![GridAxis::sequential(2)]);
         let input = Array::scalar(0.0f32).unwrap();
@@ -1125,7 +1140,7 @@ mod tests {
         .unwrap()
     }
 
-    /// Checks all orders for two parallel copies, including that each wait sees only its own pending token.
+    /// Checks every interleaving of two parallel copies, including that each wait sees only its own pending token.
     fn assert_parallel_copy_orders(
         definition: &KernelDefinition<SchedulingAccessExtension>,
         input: Array,
@@ -1245,7 +1260,7 @@ mod tests {
         ]
     }
 
-    /// Checks the unique three-instruction order and the bindings actually attempted, including nested diagnostics.
+    /// Checks the sole interleaving's three grid point indices and attempted bindings, including nested diagnostics.
     fn assert_scalar_extension_order(
         interleavings: &[KernelInterleaving],
         result: Result<Vec<Array>, ProgramError>,
@@ -1403,7 +1418,7 @@ mod tests {
 
     #[test]
     fn test_kernel_definition_interpret_interleavings() {
-        // The two four-instruction programs have exactly 70 merges. Both rounded sums are legal.
+        // The two four-instruction programs admit exactly 70 interleavings. Both rounded sums are legal.
         let definition = atomic_definition(vec![GridAxis::parallel(2)]);
         let input = Array::scalar(0.0f32).unwrap();
         let options = KernelDebugOptions::new().with_maximum_programs(2).with_maximum_steps(10);
@@ -1439,7 +1454,7 @@ mod tests {
 
     #[test]
     fn test_kernel_definition_interpret_interleavings_sequential() {
-        // The only admitted order must agree with ordinary traced interpretation.
+        // Replaying the only admitted interleaving must agree with ordinary traced interpretation.
         let definition = atomic_definition(vec![GridAxis::sequential(2)]);
         let input = Array::scalar(0.0f32).unwrap();
         let options = KernelDebugOptions::new().without_maximum_steps();
@@ -1506,7 +1521,7 @@ mod tests {
 
     #[test]
     fn test_kernel_definition_interpret_interleavings_empty_body() {
-        // An empty body has a single empty order, but entering its region still costs one step per point.
+        // An empty body admits one empty interleaving, but entering its region still costs one step per point.
         let definition = empty_definition(Grid::new(vec![GridAxis::parallel(2)]).unwrap());
         let options = KernelDebugOptions::new().with_maximum_steps(2);
         assert_eq!(
@@ -1531,7 +1546,7 @@ mod tests {
 
     #[test]
     fn test_kernel_definition_interpret_interleavings_oversized_grid() {
-        // Even an empty body has one order. Enforcing a zero order limit needs no coordinate table.
+        // Even an empty body admits one interleaving, so a limit of zero fails before coordinates are allocated.
         let definition = empty_definition(Grid::new(vec![GridAxis::parallel(isize::MAX as usize)]).unwrap());
         let options = KernelDebugOptions::new().with_maximum_programs(usize::MAX).without_maximum_steps();
         assert_eq!(
@@ -1548,7 +1563,7 @@ mod tests {
 
     #[test]
     fn test_kernel_definition_interpret_interleavings_oversized_order() {
-        // The coordinate table fits in the host index range, but each point contributes four instruction indices.
+        // The coordinate table fits in the host index range, but each point contributes four entries to the order.
         let points = isize::MAX as usize / size_of::<usize>() / 4 + 1;
         let definition = atomic_definition(vec![GridAxis::parallel(points)]);
         let options = KernelDebugOptions::new().with_maximum_programs(points).without_maximum_steps();
@@ -1969,7 +1984,7 @@ mod tests {
         let input = Array::scalar(1i32).unwrap();
         assert_eq!(definition.interpret(vec![input.clone()], 2), Ok(vec![Array::scalar(11i32).unwrap()]));
 
-        // Every order fails on the first point's nested start, before its wait or the second point can execute.
+        // Every interleaving fails on the first point's nested start, before its wait or the second point can execute.
         let executions = definition.interpret_interleavings(vec![input], &KernelDebugOptions::new(), 2).unwrap();
         assert_eq!(executions.len(), 2);
         assert_eq!(executions[0].order(), &[0, 1]);
@@ -1999,7 +2014,7 @@ mod tests {
         let outputs = vec![Array::scalar(0.0f32).unwrap()];
         let options = KernelDebugOptions::new().with_maximum_steps(5);
 
-        // One body entry and four bindings cost five steps. Only the three body instructions appear in the order.
+        // One body entry and four bindings cost five steps. Only the three body instructions contribute to the order.
         let mut trace = Vec::new();
         assert_eq!(definition.interpret_with_trace(vec![input.clone()], &options, &mut trace), Ok(outputs.clone()));
         assert_eq!(
@@ -2084,7 +2099,7 @@ mod tests {
 
     #[test]
     fn test_kernel_definition_interpret_interleavings_underestimated_extension_cost() {
-        // A cost of one covers only success. The failing order exhausts its budget on the second subtraction.
+        // A cost of one covers only success. The failing interleaving exhausts its budget on the second subtraction.
         let extension = CostExtension::Diagnose(1);
         let name = extension.name();
         let definition = scalar_extension_definition(DataType::I32, extension);
@@ -2111,7 +2126,7 @@ mod tests {
         assert_eq!(definition.interpret_with_trace(vec![], &options, &mut trace), Ok(vec![]));
         assert!(trace.is_empty());
 
-        // A grid with no points admits one empty order and incurs no body entry or binding costs.
+        // A grid with no points admits one empty interleaving and incurs no body entry or binding costs.
         assert_eq!(
             definition.interpret_interleavings(vec![], &options, 1),
             Ok(vec![KernelInterleaving { result: Ok(vec![]), trace: vec![], order: vec![] }]),
@@ -2136,7 +2151,7 @@ mod tests {
         let executions = definition.interpret_interleavings(vec![input.clone()], &options, 2).unwrap();
         assert_eq!(executions.len(), 2);
         for (program, execution) in executions.iter().enumerate() {
-            // Each trace stops at its first failed binding, while the order retains both planned instructions.
+            // Each trace stops at its first failed binding, but the order still contains both grid point indices.
             assert_eq!(execution.order(), &[program, 1 - program]);
             let error = execution.result().as_ref().unwrap_err();
             assert_eq!(
@@ -2226,7 +2241,7 @@ mod tests {
 
     #[test]
     fn test_kernel_definition_interpret_interleavings_coordinate_filter() {
-        // The second update overflows in both orders. The filter records point one even when point zero fails.
+        // The second update overflows in both interleavings. The filter records point one even when point zero fails.
         let definition = constant_atomic_definition(f32::MAX, BoundaryPolicy::InBounds);
         let options = KernelDebugOptions::new().with_infinity_checks(true).with_coordinate_filter(vec![1]);
         let input = Array::scalar(0.0f32).unwrap();
@@ -2255,7 +2270,7 @@ mod tests {
 
     #[test]
     fn test_kernel_definition_interpret_random_interleavings() {
-        // Four parallel programs have 63,063,000 orders. Sampling needs only the requested orders.
+        // These four parallel programs admit 63,063,000 interleavings. The sampler needs to generate only 64.
         let definition = atomic_definition(vec![GridAxis::parallel(2), GridAxis::parallel(2)]);
         let input = Array::scalar(0.0f32).unwrap();
         let options = KernelDebugOptions::new().with_maximum_programs(4).with_maximum_steps(20);
@@ -2305,7 +2320,7 @@ mod tests {
 
     #[test]
     fn test_kernel_definition_interpret_random_interleavings_sequential() {
-        // Sampling with replacement repeats the sole admitted order.
+        // Sampling with replacement repeats the sole admitted interleaving.
         let definition = atomic_definition(vec![GridAxis::sequential(2)]);
         let input = Array::scalar(0.0f32).unwrap();
         assert_eq!(
@@ -2367,7 +2382,7 @@ mod tests {
 
     #[test]
     fn test_kernel_definition_interpret_random_interleavings_rejects_races() {
-        // Qualification runs before sampling, even when the caller requests no orders.
+        // Qualification runs before sampling, even when the caller requests no samples.
         let definition = racing_definition();
         let input = Array::scalar(0i32).unwrap();
         let options = KernelDebugOptions::new();
@@ -2427,7 +2442,7 @@ mod tests {
 
     #[test]
     fn test_kernel_definition_interpret_random_interleavings_extension_step_count_overflow() {
-        // Sampling zero orders still checks the planned step count.
+        // The interpreter checks the planned step count even when sampling zero interleavings.
         let definition = effect_extension_definition(Grid::empty(), CostExtension::Fixed(usize::MAX));
         assert_eq!(
             definition.interpret_random_interleavings(vec![], &KernelDebugOptions::new(), 0, 0),
@@ -2492,8 +2507,8 @@ mod tests {
 
     #[test]
     fn test_grid_random_interleavings_remaining_work() {
-        // Treat the four instructions as distinct one-step programs. A uniform permutation of those programs,
-        // grouped into pairs, gives each two-program merge exactly four of the 24 possible permutations.
+        // Treat the four instructions as distinct one-step programs. Grouping the programs into pairs maps exactly
+        // four of the 24 possible permutations to each interleaving of the two pairs.
         let single_steps = Grid::new(vec![GridAxis::parallel(4)]).unwrap();
         let expected = single_steps
             .random_interleavings(&[4], 4, 1, 64, 19)
